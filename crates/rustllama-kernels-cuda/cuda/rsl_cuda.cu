@@ -1721,17 +1721,107 @@ extern "C" int rsl_cuda_delta_net_step_f32(
 // 25 KB → still 3 blocks/SM (×3 = 75 KB < 100 KB), so 100% occupancy is preserved.
 #define RSL_Q4K_TC_KT 2
 
-__global__ void gemm_q4_k_w8a8_tc_kernel(const unsigned char *w,
-                                         const signed char *xq, const float *xs,
-                                         const int *xsum, float *out, int M, int K,
-                                         int N) {
-    __shared__ signed char As[RSL_Q4K_TC_BM][32]; // weight nibbles  [m][k]
-    __shared__ signed char Bs[RSL_Q4K_TC_BN][32]; // int8 activations [n][k]
-    __shared__ float dsc[RSL_Q4K_TC_BM];          // per-row d*sc for this sub-block
-    __shared__ float dmn[RSL_Q4K_TC_BM];          // per-row dmin*mn
-    __shared__ float xscl[RSL_Q4K_TC_BN];         // per-token activation scale
-    __shared__ int xsm[RSL_Q4K_TC_BN];            // per-token Σ int8 codes
-    __shared__ int Cs[RSL_Q4K_TC_WARPS][16][16];  // per-warp int32 MMA result
+// Stage one K-tile (RSL_Q4K_TC_KT 32-blocks, KW wide) of the Q4_K weight
+// (nibble-unpacked to int8) + int8 activation operands into the flat shared
+// buffers As_b/Bs_b/dsc_b/dmn_b/xscl_b/xsm_b (row-major: As_b[rl*KW+kk],
+// Bs_b[tl*KW+kk], dsc_b[rl*KT+sub], …). Factored out of the K-loop so the double-
+// buffered pipeline can prefetch tile g+1 into the OFF buffer while the MMA
+// consumes tile g from the ON buffer — this body is byte-for-byte the staging the
+// single-buffer loop did (the per-32 scale fold is unchanged), so the result AND
+// the W8A8 parity verdict are unchanged; only WHEN the loads issue changes. The
+// int8 activation half stages via 16-byte (int4) vector copies (xq is cudaMalloc'd
+// + K%32==0 → 16-aligned); the 4-bit weights are nibble-packed in the 144-byte
+// super-block, so they stage byte-wise with an inline unpack (can't vectorize a
+// nibble load). This is the Q4_K twin of `rsl_gemm_q8_0_stage_tile` — Q4_K carries
+// two per-row scale terms (d*sc, dmin*mn) and the per-token Σ (xsum) for the dmin
+// correction, where Q8_0 has only d.
+template <int BM, int BN, int KT>
+__device__ __forceinline__ void rsl_gemm_q4k_stage_tile(
+    int gt, int spr, int bpr, int M, int N, int K, int rowBase, int tokBase,
+    int tid, int nthreads, const unsigned char *__restrict__ w,
+    const signed char *__restrict__ xq, const float *__restrict__ xs,
+    const int *__restrict__ xsum, signed char *As_b, signed char *Bs_b,
+    float *dsc_b, float *dmn_b, float *xscl_b, int *xsm_b) {
+    const int KW = KT * 32;
+    const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
+    // Per-row weight scales d*sc, dmin*mn for each staged sub-block (ggml
+    // get_scale_min_k4).
+    for (int e = tid; e < BM * KT; e += nthreads) {
+        int rl = e / KT, sub = e % KT, mg = rowBase + rl;
+        float a = 0.0f, b = 0.0f;
+        if (mg < M && sub < nsub) {
+            int g = gt + sub, sbi = g >> 3, s = g & 7;
+            const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
+            float d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+            float dmin = rsl_f16_bits_to_f32((unsigned short)blk[2] | ((unsigned short)blk[3] << 8));
+            const unsigned char *sb = blk + 4;
+            unsigned char sc, mn;
+            if (s < 4) {
+                sc = sb[s] & 0x3F;
+                mn = sb[s + 4] & 0x3F;
+            } else {
+                sc = (sb[s + 4] & 0x0F) | ((sb[s - 4] >> 6) << 4);
+                mn = (sb[s + 4] >> 4) | ((sb[s] >> 6) << 4);
+            }
+            a = d * (float)sc;
+            b = dmin * (float)mn;
+        }
+        dsc_b[rl * KT + sub] = a;
+        dmn_b[rl * KT + sub] = b;
+    }
+    // Stage weight nibbles -> As_b[m][k-tile] (byte-wise inline unpack).
+    for (int e = tid; e < BM * KW; e += nthreads) {
+        int rl = e / KW, kk = e % KW, sub = kk >> 5, kloc = kk & 31, mg = rowBase + rl;
+        signed char nib = 0;
+        if (mg < M && sub < nsub) {
+            int g = gt + sub, sbi = g >> 3, s = g & 7, hi = s & 1;
+            const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
+            unsigned char bqt = blk[16 + (s >> 1) * 32 + kloc];
+            nib = (signed char)(hi ? (bqt >> 4) : (bqt & 0x0F));
+        }
+        As_b[rl * KW + kk] = nib;
+    }
+    // Stage int8 activations -> Bs_b[n][k-tile] via 16-byte (int4) vector copies.
+    for (int e = tid; e < BN * (KW / 16); e += nthreads) {
+        int tl = e / (KW / 16), kk = (e % (KW / 16)) * 16, sub = kk >> 5, ng = tokBase + tl;
+        int4 v;
+        if (ng < N && sub < nsub) {
+            v = *reinterpret_cast<const int4 *>(&xq[(size_t)ng * K + (size_t)gt * 32 + kk]);
+        } else {
+            v = make_int4(0, 0, 0, 0);
+        }
+        *reinterpret_cast<int4 *>(Bs_b + tl * KW + kk) = v;
+    }
+    // Per-token activation scale + Σ for each staged sub-block.
+    for (int e = tid; e < BN * KT; e += nthreads) {
+        int tl = e / KT, sub = e % KT, ng = tokBase + tl;
+        bool ok = (ng < N && sub < nsub);
+        xscl_b[tl * KT + sub] = ok ? xs[(size_t)ng * spr + (gt + sub)] : 0.0f;
+        xsm_b[tl * KT + sub] = ok ? xsum[(size_t)ng * spr + (gt + sub)] : 0;
+    }
+}
+
+// Double-buffered (ping-pong) staging, mirroring the Q8_0 TC GEMM: tile t+1's
+// global loads are issued into the OFF buffer while the MMA consumes tile t from
+// the ON buffer, so the per-tile staging→compute barrier (the old per-sub-block
+// `__syncthreads`) is dissolved — only the prologue pays it — and the load latency
+// overlaps compute across warps. 2x shared ≈ 36 KB caps occupancy at 2 blocks/SM
+// (67%), but the overlap more than pays for it (the batched single-buffer form —
+// same shared, same ld — REGRESSED precisely because it lacked this overlap).
+// Lossless: pure scheduling of identical loads; the per-32 scale fold is unchanged.
+__global__ void __launch_bounds__(RSL_Q4K_TC_WARPS * 32, 2)
+    gemm_q4_k_w8a8_tc_kernel(const unsigned char *__restrict__ w,
+                             const signed char *__restrict__ xq,
+                             const float *__restrict__ xs,
+                             const int *__restrict__ xsum, float *__restrict__ out,
+                             int M, int K, int N) {
+    __shared__ __align__(16) signed char As[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT * 32]; // weight nibbles  [m][k-tile]
+    __shared__ __align__(16) signed char Bs[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT * 32]; // int8 activations [n][k-tile]
+    __shared__ float dsc[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT];  // per-row d*sc, per sub-block
+    __shared__ float dmn[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT];  // per-row dmin*mn
+    __shared__ float xscl[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT]; // per-token activation scale
+    __shared__ int xsm[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT];    // per-token Σ int8 codes
+    __shared__ int Cs[RSL_Q4K_TC_WARPS][16][16];            // per-warp int32 MMA result
 
     const int rowBase = blockIdx.x * RSL_Q4K_TC_BM;
     const int tokBase = blockIdx.y * RSL_Q4K_TC_BN;
@@ -1745,106 +1835,77 @@ __global__ void gemm_q4_k_w8a8_tc_kernel(const unsigned char *w,
     const int n0 = tokBase + wc * 16;
     const int bpr = K / 256; // super-blocks per row
     const int spr = K / 32;  // sub-blocks per row
+    const int KW = RSL_Q4K_TC_KT * 32; // staged K width
 
     float cacc[8];
 #pragma unroll
     for (int c = 0; c < 8; ++c) cacc[c] = 0.0f;
 
-    for (int g = 0; g < spr; ++g) {
-        const int sbi = g >> 3; // super-block (g / 8)
-        const int s = g & 7;    // sub-block within super-block
-        const int hi = s & 1;
-        // Per-row weight scale (d*sc, dmin*mn) — one thread per row, unpack once.
-        if (tid < RSL_Q4K_TC_BM) {
-            int mg = rowBase + tid;
-            float a = 0.0f, b = 0.0f;
-            if (mg < M) {
-                const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
-                float d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
-                float dmin = rsl_f16_bits_to_f32((unsigned short)blk[2] | ((unsigned short)blk[3] << 8));
-                const unsigned char *sb = blk + 4;
-                unsigned char sc, mn;
-                if (s < 4) {
-                    sc = sb[s] & 0x3F;
-                    mn = sb[s + 4] & 0x3F;
-                } else {
-                    sc = (sb[s + 4] & 0x0F) | ((sb[s - 4] >> 6) << 4);
-                    mn = (sb[s + 4] >> 4) | ((sb[s] >> 6) << 4);
-                }
-                a = d * (float)sc;
-                b = dmin * (float)mn;
-            }
-            dsc[tid] = a;
-            dmn[tid] = b;
-        }
-        // Stage weight nibbles -> As[m][k] (int8).
-        for (int e = tid; e < RSL_Q4K_TC_BM * 32; e += nthreads) {
-            int rl = e >> 5;  // row (e / 32)
-            int kk = e & 31;  // k within sub-block
-            int mg = rowBase + rl;
-            signed char nib = 0;
-            if (mg < M) {
-                const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
-                unsigned char bqt = blk[16 + (s >> 1) * 32 + kk];
-                nib = (signed char)(hi ? (bqt >> 4) : (bqt & 0x0F));
-            }
-            As[rl][kk] = nib;
-        }
-        // Stage int8 activations -> Bs[n][k].
-        for (int e = tid; e < RSL_Q4K_TC_BN * 32; e += nthreads) {
-            int tl = e >> 5;
-            int kk = e & 31;
-            int ng = tokBase + tl;
-            Bs[tl][kk] = (ng < N) ? xq[(size_t)ng * K + (size_t)g * 32 + kk] : (signed char)0;
-        }
-        // Per-token activation scale + Σ.
-        if (tid < RSL_Q4K_TC_BN) {
-            int ng = tokBase + tid;
-            xscl[tid] = (ng < N) ? xs[(size_t)ng * spr + g] : 0.0f;
-            xsm[tid] = (ng < N) ? xsum[(size_t)ng * spr + g] : 0;
-        }
-        __syncthreads();
+    // Prologue: stage tile 0 into the ON buffer.
+    const int nTiles = (spr + RSL_Q4K_TC_KT - 1) / RSL_Q4K_TC_KT;
+    rsl_gemm_q4k_stage_tile<RSL_Q4K_TC_BM, RSL_Q4K_TC_BN, RSL_Q4K_TC_KT>(
+        0, spr, bpr, M, N, K, rowBase, tokBase, tid, nthreads, w, xq, xs, xsum,
+        &As[0][0][0], &Bs[0][0][0], &dsc[0][0][0], &dmn[0][0][0], &xscl[0][0][0], &xsm[0][0][0]);
+    __syncthreads();
 
-        // S1 = Σ_k(nibble · q_x) over the 32-wide sub-block, into Cs[warpId].
+    for (int t = 0; t < nTiles; ++t) {
+        const int cur = t & 1;
+        const int gt = t * RSL_Q4K_TC_KT;
+        const int nsub = (spr - gt < RSL_Q4K_TC_KT) ? (spr - gt) : RSL_Q4K_TC_KT;
+        // Prefetch tile t+1 into the off buffer (overlaps the MMA below).
+        if (t + 1 < nTiles) {
+            const int nxt = cur ^ 1;
+            rsl_gemm_q4k_stage_tile<RSL_Q4K_TC_BM, RSL_Q4K_TC_BN, RSL_Q4K_TC_KT>(
+                (t + 1) * RSL_Q4K_TC_KT, spr, bpr, M, N, K, rowBase, tokBase, tid, nthreads, w, xq, xs,
+                xsum, &As[nxt][0][0], &Bs[nxt][0][0], &dsc[nxt][0][0], &dmn[nxt][0][0], &xscl[nxt][0][0],
+                &xsm[nxt][0][0]);
+        }
+
+        for (int sub = 0; sub < nsub; ++sub) {
+            const int kbase = sub * 32;
+            // S1 = Σ_k(nibble · q_x) over this 32-wide sub-block, into Cs[warpId].
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 720)
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, signed char,
-                               nvcuda::wmma::row_major> a_frag;
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, signed char,
-                               nvcuda::wmma::col_major> b_frag;
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, int> acc_frag;
-        nvcuda::wmma::fill_fragment(acc_frag, 0);
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, signed char,
+                                   nvcuda::wmma::row_major> a_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, signed char,
+                                   nvcuda::wmma::col_major> b_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, int> acc_frag;
+            nvcuda::wmma::fill_fragment(acc_frag, 0);
 #pragma unroll
-        for (int kk = 0; kk < 32; kk += 16) {
-            nvcuda::wmma::load_matrix_sync(a_frag, &As[wr * 16][kk], 32);
-            nvcuda::wmma::load_matrix_sync(b_frag, &Bs[wc * 16][kk], 32);
-            nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
-        }
-        nvcuda::wmma::store_matrix_sync(&Cs[warpId][0][0], acc_frag, 16,
-                                        nvcuda::wmma::mem_row_major);
+            for (int kk = 0; kk < 32; kk += 16) {
+                nvcuda::wmma::load_matrix_sync(a_frag, &As[cur][wr * 16][kbase + kk], KW);
+                nvcuda::wmma::load_matrix_sync(b_frag, &Bs[cur][wc * 16][kbase + kk], KW);
+                nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
+            }
+            nvcuda::wmma::store_matrix_sync(&Cs[warpId][0][0], acc_frag, 16,
+                                            nvcuda::wmma::mem_row_major);
 #else
-        // Scalar fallback (arch < sm_72, never in the release list): same int32 dot.
+            // Scalar fallback (arch < sm_72, never in the release list): same int32 dot.
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            int e = lane + c * 32;
-            int mi = e >> 4, nj = e & 15;
-            int acc_i = 0;
-            for (int kk = 0; kk < 32; ++kk)
-                acc_i += (int)As[wr * 16 + mi][kk] * (int)Bs[wc * 16 + nj][kk];
-            Cs[warpId][mi][nj] = acc_i;
-        }
+            for (int c = 0; c < 8; ++c) {
+                int e = lane + c * 32;
+                int mi = e >> 4, nj = e & 15;
+                int acc_i = 0;
+                for (int kk = 0; kk < 32; ++kk)
+                    acc_i += (int)As[cur][wr * 16 + mi][kbase + kk] *
+                             (int)Bs[cur][wc * 16 + nj][kbase + kk];
+                Cs[warpId][mi][nj] = acc_i;
+            }
 #endif
-        __syncwarp();
-        // Scale pass: fold the f32 scales into the running f32 accumulator.
+            __syncwarp();
+            // Scale pass: fold the f32 scales (per-32-sub-block) into the accumulator.
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            int e = lane + c * 32;
-            int mi = e >> 4, nj = e & 15;
-            int row = wr * 16 + mi; // block-tile row (0..63)
-            int tok = wc * 16 + nj; // block-tile token (0..63)
-            cacc[c] += xscl[tok] * (dsc[row] * (float)Cs[warpId][mi][nj] -
-                                    dmn[row] * (float)xsm[tok]);
+            for (int c = 0; c < 8; ++c) {
+                int e = lane + c * 32;
+                int mi = e >> 4, nj = e & 15;
+                int row = wr * 16 + mi; // block-tile row (0..63)
+                int tok = wc * 16 + nj; // block-tile token (0..63)
+                cacc[c] += xscl[cur][tok][sub] * (dsc[cur][row][sub] * (float)Cs[warpId][mi][nj] -
+                                                  dmn[cur][row][sub] * (float)xsm[cur][tok][sub]);
+            }
+            __syncwarp(); // before this warp reuses Cs[warpId] for the next sub-block
         }
-        __syncthreads(); // before the next sub-block overwrites shared
+        __syncthreads(); // prefetched tile visible + current buffer free to reuse
     }
 
     // Write out[token][row].
