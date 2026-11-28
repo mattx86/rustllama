@@ -20,6 +20,9 @@
 # local Claude Code state (settings, plans, scheduled tasks) — never commit
 .claude/
 
+# local SSH keys + host config for test machines — never commit (private keys!)
+.ssh/
+
 # desktop crate build artifacts
 app/desktop/target
 
