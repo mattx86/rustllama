@@ -9554,6 +9554,24 @@ impl CudaMatvecCache {
             self.attn_valid_len = vec![0; n_layers];
         }
 
+        // VRAM reclaim BEFORE the mirror alloc (capture path only — no exec yet). The
+        // prefill-GEMM int8 repack caches (`q4k_repack` / `q6k_q80_pack`) are a DUPLICATE
+        // of the weights in int8 form that are built during prefill and that DECODE NEVER
+        // USES (decode runs the per-row packed matvec, not the batched GEMM). On a VRAM-
+        // tight card they can be GBs and leave no room for the whole-step graph's N-layer
+        // KV mirrors + capture — the exact reason the graph only fit at tiny ctx. Free
+        // them when free VRAM can't hold the mirrors + a headroom margin; they rebuild on
+        // the next prefill (a ~one-time per-prompt re-repack, cheap vs the decode win).
+        if self.step_graph_exec.is_none() {
+            let mir_total = 2u64
+                * n_layers as u64
+                * (d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }) as u64;
+            let need = mir_total + 512 * 1024 * 1024; // mirrors + capture/slab headroom
+            if device_free_bytes(self.stream.device()).map_or(false, |f| f < need) {
+                self.stream.q8_0_repack_reset();
+            }
+        }
+
         // Slab sizing: ONE activation slab (shared across layers — offset-0 hidden
         // carries the residual stream from layer to layer) + an N-LAYER norm slab
         // (each layer's norms must be resident before capture; token-invariant but
