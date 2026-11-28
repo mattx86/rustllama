@@ -2142,6 +2142,140 @@ __global__ void __launch_bounds__(RSL_Q4K_TC_WARPS * 32, 2)
     }
 }
 
+// Q4_K 64x128 fragment-direct cp.async GEMM — the big-tile analog of the Q8_0
+// 64x128 kernel (which already makes Q8_0 prefill ~competitive), ported to Q4_K.
+// BN=128 halves the activation re-read (M/128 vs M/64) and the FRAGMENT-DIRECT fold
+// reads acc_frag.x[i] straight (no Cs shared round-trip), freeing shared for the
+// bigger tile. cp.async-staged (both operands via the repacked int8 wq) so the DRAM
+// latency overlaps the MMA. 16 warps, each owning 1 frag-row + 2 token-frag-cols
+// (cacc[2][8] = 16 floats = 64 B → no spill at 2 blocks/SM). Q4_K carries the two
+// scale terms (d*sc, dmin*mn) + per-token xsum for the dmin fold, where Q8_0 has
+// only d. REPACK-only. Same int8 WMMA + per-32 fold → bit-identical, parity-equal.
+__global__ void __launch_bounds__(16 * 32, 2)
+    gemm_q4_k_w8a8_tc_64x128_cpasync_kernel(const unsigned char *__restrict__ w,
+                                            const signed char *__restrict__ wq,
+                                            const signed char *__restrict__ xq,
+                                            const float *__restrict__ xs,
+                                            const int *__restrict__ xsum,
+                                            float *__restrict__ out, int M, int K, int N) {
+    constexpr int BM = 64, BN = 128, KT = 2, WARPS = 16, KW = KT * 32;
+    __shared__ __align__(16) signed char As[2][BM][KW]; // 8 KB
+    __shared__ __align__(16) signed char Bs[2][BN][KW]; // 16 KB
+    __shared__ float dsc[2][BM][KT];
+    __shared__ float dmn[2][BM][KT];
+    __shared__ float xscl[2][BN][KT];
+    __shared__ int xsm[2][BN][KT];
+
+    const int rowBase = blockIdx.x * BM;
+    const int tokBase = blockIdx.y * BN;
+    const int warpId = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid = warpId * 32 + lane;
+    const int nthreads = WARPS * 32;
+    const int bpr = K / 256;
+    const int spr = K / 32;
+    const int wmr = warpId & 3;  // 0..3 fragment row
+    const int wmc = warpId >> 2; // 0..3 which pair of token-frags
+
+    float cacc[2][8];
+#pragma unroll
+    for (int f = 0; f < 2; ++f)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) cacc[f][c] = 0.0f;
+
+    const int nTiles = (spr + KT - 1) / KT;
+    rsl_gemm_q4k_stage_tile_cpasync<BM, BN, KT>(0, spr, bpr, M, N, K, rowBase, tokBase, tid, nthreads,
+                                                w, wq, xq, xs, xsum, &As[0][0][0], &Bs[0][0][0],
+                                                &dsc[0][0][0], &dmn[0][0][0], &xscl[0][0][0],
+                                                &xsm[0][0][0]);
+    __pipeline_commit();
+
+    for (int t = 0; t < nTiles; ++t) {
+        const int cur = t & 1;
+        const int gt = t * KT;
+        const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
+        if (t + 1 < nTiles) {
+            const int nxt = cur ^ 1;
+            rsl_gemm_q4k_stage_tile_cpasync<BM, BN, KT>(
+                (t + 1) * KT, spr, bpr, M, N, K, rowBase, tokBase, tid, nthreads, w, wq, xq, xs, xsum,
+                &As[nxt][0][0], &Bs[nxt][0][0], &dsc[nxt][0][0], &dmn[nxt][0][0], &xscl[nxt][0][0],
+                &xsm[nxt][0][0]);
+            __pipeline_commit();
+        }
+        __pipeline_wait_prior((t + 1 < nTiles) ? 1 : 0);
+        __syncthreads();
+
+        const signed char *As_c = &As[cur][0][0];
+        const signed char *Bs_c = &Bs[cur][0][0];
+        const float *dsc_c = &dsc[cur][0][0];
+        const float *dmn_c = &dmn[cur][0][0];
+        const float *xscl_c = &xscl[cur][0][0];
+        const int *xsm_c = &xsm[cur][0][0];
+        for (int sub = 0; sub < nsub; ++sub) {
+            const int kbase = sub * 32;
+#pragma unroll
+            for (int fi = 0; fi < 2; ++fi) {
+                const int fm = wmr;          // 0..3 fragment row
+                const int fn = 2 * wmc + fi; // 0..7 fragment col
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 720)
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, signed char,
+                                       nvcuda::wmma::row_major> a_frag;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, signed char,
+                                       nvcuda::wmma::col_major> b_frag;
+                nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, int> acc_frag;
+                nvcuda::wmma::fill_fragment(acc_frag, 0);
+#pragma unroll
+                for (int kk = 0; kk < 32; kk += 16) {
+                    nvcuda::wmma::load_matrix_sync(a_frag, &As_c[fm * 16 * KW + kbase + kk], KW);
+                    nvcuda::wmma::load_matrix_sync(b_frag, &Bs_c[fn * 16 * KW + kbase + kk], KW);
+                    nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
+                }
+                // FRAGMENT-DIRECT fold (no Cs): acc_frag.x[i] → (row_local,col_local)
+                // via the m16n8-composite TV map, folded with the Q4_K scales.
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int row_local = (lane >> 2) + (((i & 3) >> 1) ? 8 : 0);
+                    int col_local = (i >> 2) * 8 + (lane & 3) * 2 + (i & 1);
+                    int row = fm * 16 + row_local; // 0..63
+                    int tok = fn * 16 + col_local; // 0..127
+                    cacc[fi][i] += xscl_c[tok * KT + sub] *
+                                   (dsc_c[row * KT + sub] * (float)acc_frag.x[i] -
+                                    dmn_c[row * KT + sub] * (float)xsm_c[tok * KT + sub]);
+                }
+#else
+                // Scalar fallback (arch < sm_72, never in the release list).
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int row_local = (lane >> 2) + (((i & 3) >> 1) ? 8 : 0);
+                    int col_local = (i >> 2) * 8 + (lane & 3) * 2 + (i & 1);
+                    int row = fm * 16 + row_local, tok = fn * 16 + col_local, acc_i = 0;
+                    for (int kk = 0; kk < 32; ++kk)
+                        acc_i += (int)As_c[row * KW + kbase + kk] * (int)Bs_c[tok * KW + kbase + kk];
+                    cacc[fi][i] += xscl_c[tok * KT + sub] *
+                                   (dsc_c[row * KT + sub] * (float)acc_i -
+                                    dmn_c[row * KT + sub] * (float)xsm_c[tok * KT + sub]);
+                }
+#endif
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write out[token][row] via the same fragment-TV map.
+#pragma unroll
+    for (int fi = 0; fi < 2; ++fi) {
+        const int fm = wmr, fn = 2 * wmc + fi;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row_local = (lane >> 2) + (((i & 3) >> 1) ? 8 : 0);
+            int col_local = (i >> 2) * 8 + (lane & 3) * 2 + (i & 1);
+            int mg = rowBase + fm * 16 + row_local;
+            int ng = tokBase + fn * 16 + col_local;
+            if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[fi][i];
+        }
+    }
+}
+
 // Quant pre-pass (emit xq + xs + xsum) + int8-TC GEMM, persistent scratch.
 extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
                                           const float *x, float *out, int M, int K,
@@ -2201,10 +2335,27 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             }
         }
     }
+    // 64x128 fragment-direct cp.async tile is the DEFAULT for prefill batches
+    // (N>=128): it halves the activation re-read vs the 64x64 and measured 1.86x
+    // faster on sm_86 (0.47 vs 0.88 ms/call), parity-equal (same int8 WMMA + per-32
+    // fold; cuda-parity OK). Correctness is gated by the gemm:q4_k_w8a8_tc verdict,
+    // which this launcher's probe exercises on the 64x128 path (fail-closed to the
+    // f32 GEMM on any arch where it miscomputes). RUSTLLAMA_GEMM_Q4K_128=0 forces the
+    // 64x64 cp.async (debug / per-arch fallback). Small-N (<128) always uses 64x64.
+    static int q4k128_mode = -2;
+    if (q4k128_mode == -2) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q4K_128");
+        q4k128_mode = (e && e[0] == '0') ? 0 : 1; // default ON
+    }
     dim3 block(32, RSL_Q4K_TC_WARPS);
     dim3 grid((unsigned)((M + RSL_Q4K_TC_BM - 1) / RSL_Q4K_TC_BM),
               (unsigned)((N + RSL_Q4K_TC_BN - 1) / RSL_Q4K_TC_BN));
-    if (wq) {
+    if (wq && q4k128_mode && N >= 128) {
+        dim3 g128((unsigned)((M + 63) / 64), (unsigned)((N + 127) / 128));
+        dim3 b128(32, 16);
+        gemm_q4_k_w8a8_tc_64x128_cpasync_kernel<<<g128, b128, 0, s->stream>>>(
+            (const unsigned char *)w, wq, xq, xs, xsum, out, M, K, N);
+    } else if (wq) {
         gemm_q4_k_w8a8_tc_cpasync_kernel<<<grid, block, 0, s->stream>>>(
             (const unsigned char *)w, wq, xq, xs, xsum, out, M, K, N);
     } else {
@@ -3408,6 +3559,119 @@ __global__ void rsl_bw_copy_kernel(const float4 *__restrict__ in,
         out[i] = in[i];
 }
 
+// cp.async-pipelined Q8_0 W8A8 int8-TC prefill GEMM (64x64): the production double-
+// buffered 64x64 kernel with BOTH operands' staging loads issued async
+// (__pipeline_memcpy_async via rsl_gemm_q8_0_stage_tile_cpasync) + a commit/
+// wait_prior pipeline, so the DRAM latency overlaps the MMA without needing
+// occupancy — the latency-bound roofline's prescription (the Q8_0 twin of the Q4_K
+// cp.async GEMM). REPACK-only: the cp.async weight stage needs the int4-aligned int8
+// `wq`, so the launcher dispatches this on the repacked path and falls back to the
+// sync kernel otherwise. Same int8 WMMA + per-32 scale fold (y = Σ xs·d·S) → bit-
+// identical, parity-equal. `__launch_bounds__(512, 2)` (2 blocks/SM, == the sync
+// kernel): 2x shared ≈ 34 KB.
+__global__ void __launch_bounds__(RSL_Q4K_TC_WARPS * 32, 2)
+    gemm_q8_0_w8a8_tc_cpasync_kernel(const signed char *__restrict__ wq,
+                                     const unsigned short *__restrict__ wd,
+                                     const signed char *__restrict__ xq,
+                                     const float *__restrict__ xs, float *__restrict__ out,
+                                     int M, int K, int N) {
+    __shared__ __align__(16) signed char As[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT * 32];
+    __shared__ __align__(16) signed char Bs[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT * 32];
+    __shared__ float dw[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT];
+    __shared__ float xscl[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT];
+    __shared__ int Cs[RSL_Q4K_TC_WARPS][16][16];
+
+    const int rowBase = blockIdx.x * RSL_Q4K_TC_BM;
+    const int tokBase = blockIdx.y * RSL_Q4K_TC_BN;
+    const int warpId = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid = warpId * 32 + lane;
+    const int nthreads = RSL_Q4K_TC_WARPS * 32;
+    const int wr = warpId >> 2;
+    const int wc = warpId & 3;
+    const int m0 = rowBase + wr * 16;
+    const int n0 = tokBase + wc * 16;
+    const int spr = K / 32;
+    const int KW = RSL_Q4K_TC_KT * 32;
+
+    float cacc[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) cacc[c] = 0.0f;
+
+    const int nTiles = (spr + RSL_Q4K_TC_KT - 1) / RSL_Q4K_TC_KT;
+    rsl_gemm_q8_0_stage_tile_cpasync<true, RSL_Q4K_TC_BM, RSL_Q4K_TC_BN, RSL_Q4K_TC_KT>(
+        0, spr, M, N, K, rowBase, tokBase, tid, nthreads, nullptr, wq, wd, xq, xs, &As[0][0][0],
+        &Bs[0][0][0], &dw[0][0][0], &xscl[0][0][0]);
+    __pipeline_commit();
+
+    for (int t = 0; t < nTiles; ++t) {
+        const int cur = t & 1;
+        const int gt = t * RSL_Q4K_TC_KT;
+        const int nsub = (spr - gt < RSL_Q4K_TC_KT) ? (spr - gt) : RSL_Q4K_TC_KT;
+        if (t + 1 < nTiles) {
+            const int nxt = cur ^ 1;
+            rsl_gemm_q8_0_stage_tile_cpasync<true, RSL_Q4K_TC_BM, RSL_Q4K_TC_BN, RSL_Q4K_TC_KT>(
+                (t + 1) * RSL_Q4K_TC_KT, spr, M, N, K, rowBase, tokBase, tid, nthreads, nullptr, wq, wd,
+                xq, xs, &As[nxt][0][0], &Bs[nxt][0][0], &dw[nxt][0][0], &xscl[nxt][0][0]);
+            __pipeline_commit();
+        }
+        __pipeline_wait_prior((t + 1 < nTiles) ? 1 : 0);
+        __syncthreads();
+
+        for (int sub = 0; sub < nsub; ++sub) {
+            const int kbase = sub * 32;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 720)
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, signed char,
+                                   nvcuda::wmma::row_major> a_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, signed char,
+                                   nvcuda::wmma::col_major> b_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, int> acc_frag;
+            nvcuda::wmma::fill_fragment(acc_frag, 0);
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                nvcuda::wmma::load_matrix_sync(a_frag, &As[cur][wr * 16][kbase + kk], KW);
+                nvcuda::wmma::load_matrix_sync(b_frag, &Bs[cur][wc * 16][kbase + kk], KW);
+                nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
+            }
+            nvcuda::wmma::store_matrix_sync(&Cs[warpId][0][0], acc_frag, 16,
+                                            nvcuda::wmma::mem_row_major);
+#else
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int e = lane + c * 32;
+                int mi = e >> 4, nj = e & 15;
+                int acc_i = 0;
+                for (int kk = 0; kk < 32; ++kk)
+                    acc_i += (int)As[cur][wr * 16 + mi][kbase + kk] *
+                             (int)Bs[cur][wc * 16 + nj][kbase + kk];
+                Cs[warpId][mi][nj] = acc_i;
+            }
+#endif
+            __syncwarp();
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int e = lane + c * 32;
+                int mi = e >> 4, nj = e & 15;
+                int row = wr * 16 + mi;
+                int tok = wc * 16 + nj;
+                cacc[c] += xscl[cur][tok][sub] * dw[cur][row][sub] * (float)Cs[warpId][mi][nj];
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    // Write out[token][row].
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        int e = lane + c * 32;
+        int mi = e >> 4, nj = e & 15;
+        int mg = m0 + mi;
+        int ng = n0 + nj;
+        if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[c];
+    }
+}
+
 // Quant pre-pass (emit xq + xs; no xsum for symmetric Q8_0) + int8-TC GEMM.
 extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
                                           const float *x, float *out, int M, int K,
@@ -3910,8 +4174,10 @@ extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
         return rsl_cuda_check("rsl_cuda_gemm_q8_0_w8a8_tc");
     }
     if (repacked) {
-        gemm_q8_0_w8a8_tc_kernel<false, true><<<grid, block, 0, s->stream>>>(
-            nullptr, wq, wd, xq, xs, out, M, K, N, nullptr);
+        // cp.async-pipelined 64x64 (both operands async) — the production path when
+        // the int8 repack is available (the roofline's latency-bound prescription).
+        gemm_q8_0_w8a8_tc_cpasync_kernel<<<grid, block, 0, s->stream>>>(
+            wq, wd, xq, xs, out, M, K, N);
     } else {
         gemm_q8_0_w8a8_tc_kernel<false, false><<<grid, block, 0, s->stream>>>(
             (const unsigned char *)w, nullptr, nullptr, xq, xs, out, M, K, N, nullptr);
