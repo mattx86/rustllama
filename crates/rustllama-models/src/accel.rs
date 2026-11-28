@@ -692,6 +692,30 @@ fn try_gemm_q4k_w8a8_tc_batched(
     guard.gemm_packed_batched_q4k_w8a8_tc(weight_key, w_bytes, x, out, m, k, n)
 }
 
+/// Batched Q6_K prefill GEMM via a one-time Q6_K → Q8_0 re-quant + the optimized
+/// Q8_0 int8-TC 64x128 GEMM. Q6_K has NO native TC GEMM, so its tensors (ffn_down +
+/// attn_v in Q4_K_M) otherwise fall to the slow re-streaming batched matvec — ncu
+/// measured that at ~87% of the 4B prefill. Weights are the SAME packed Q6_K bytes;
+/// the Q8_0 pack is cached device-side. `false` on any miss → the matvec runs.
+#[allow(clippy::too_many_arguments)]
+fn try_gemm_q6_k_via_q8_0_batched(
+    weight_key: usize,
+    w_bytes: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    let Some(cache) = cuda_cache() else {
+        return false;
+    };
+    let Ok(mut guard) = cache.lock() else {
+        return false;
+    };
+    guard.gemm_packed_batched_q6_k_via_q8_0(weight_key, w_bytes, x, out, m, k, n)
+}
+
 /// T3c — batched Q8_0 prefill GEMM via the native CUDA int8 tensor-core kernel
 /// (verdict `gemm:q8_0_w8a8_tc`, W8A8/lossy). Weights are the SAME packed Q8_0
 /// bytes. Mirrors [`try_gemm_q4k_w8a8_tc_batched`].
@@ -1256,6 +1280,31 @@ fn q4k_w8a8_tc_enabled() -> bool {
 fn q8_0_w8a8_tc_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q8_0_W8A8_TC) && cuda_active())
+}
+
+/// Q6_K prefill GEMM via a one-time Q6_K → Q8_0 re-quant (6→8-bit, near-lossless) +
+/// the optimized Q8_0 int8-TC 64x128 GEMM. Q6_K has NO native TC GEMM, so its
+/// tensors (ffn_down + attn_v in Q4_K_M) otherwise fall to the slow re-streaming
+/// batched matvec — ncu measured that at ~87% of the 4B prefill GPU time. Reuses the
+/// Q8_0 TC path, so it is gated on that path being live ([`q8_0_w8a8_tc_enabled`],
+/// which checks the gemm:q8_0_w8a8_tc verdict + cuda_active). `RUSTLLAMA_GEMM_Q6K=0`
+/// force-disables (falls back to the matvec). Correctness rides on the Q8_0 verdict
+/// + the autotune coherence gate (the re-quant is near-lossless).
+fn q6_k_via_q8_0_tc_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    // DEFAULT ON where the Q8_0 int8-TC path is live (it reuses that path's verdict +
+    // kernel). The Q6_K->(wq int8 + wd f16) repack is cached once and the 64x128
+    // fragment-direct Q8_0 kernel runs directly (single launch, like
+    // gemm_q4_k_w8a8_tc). Measured on an RTX 3070 Ti (sm_86): 4B Q4_K_M prefill
+    // 3529 -> 1609 ms (2.19x) — it replaces the Q6_K re-streaming matvec that ncu
+    // found at ~87% of prefill. Near-lossless (6->8-bit): greedy output is BYTE-
+    // IDENTICAL to the matvec. `RUSTLLAMA_GEMM_Q6K=0` force-disables (kill switch).
+    *EN.get_or_init(|| {
+        !matches!(
+            std::env::var("RUSTLLAMA_GEMM_Q6K").ok().as_deref(),
+            Some("0")
+        ) && q8_0_w8a8_tc_enabled()
+    })
 }
 
 /// **AUTOMATIC** — no env var: within the Q8_0 W8A8 TC GEMM path, use the 64x128
@@ -12457,6 +12506,10 @@ pub fn try_prefill_attn_block_cuda_f32(
         q4k_w8a8_tc_enabled(),
         q4k_gemm_f32_enabled(),
     );
+    // Q6_K prefill GEMM (via Q6_K->Q8_0 re-quant + the Q8_0 int8-TC GEMM) — Q6_K has
+    // no native TC GEMM, so without this the device-resident block runs the slow
+    // re-streaming matvec for ffn_down/attn_v (~87% of Q4_K_M prefill per ncu).
+    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     // Tensor-core (fp16) vs scalar flash-attn for this block's attention.
     g.set_prefill_flash_tc(prefill_flash_tc_enabled());
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
@@ -12875,6 +12928,10 @@ pub fn try_prefill_step_cuda_graph_f32(
         q4k_w8a8_tc_enabled(),
         q4k_gemm_f32_enabled(),
     );
+    // Q6_K prefill GEMM (via Q6_K->Q8_0 re-quant + the Q8_0 int8-TC GEMM) — Q6_K has
+    // no native TC GEMM, so without this the device-resident block runs the slow
+    // re-streaming matvec for ffn_down/attn_v (~87% of Q4_K_M prefill per ncu).
+    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     // And the FP16 tensor-core flash-attn selection — WITHOUT this the captured chain
     // would fall back to the ~2.7x-slower scalar flash while the eager block uses TC,
     // which alone made the graph a net prefill REGRESSION in the first on-pod A/B.
@@ -21049,6 +21106,18 @@ pub fn try_matvec_tensor_batched_usm_f32(
                 && n >= 16
                 && k % 32 == 0
                 && try_gemm_q8_0_f32_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
+            {
+                return true;
+            }
+            // Q6_K prefill GEMM via Q6_K→Q8_0 re-quant + the Q8_0 int8-TC 64x128 GEMM.
+            // Q6_K has no native TC GEMM, so without this its tensors (ffn_down, attn_v
+            // in Q4_K_M) fall to the slow re-streaming batched matvec below — ncu
+            // measured that at ~87% of the 4B prefill. A miss falls through.
+            if matches!(ck_kind, ck::CudaPackedKind::Q6_K)
+                && q6_k_via_q8_0_tc_enabled()
+                && n >= 16
+                && k % 256 == 0
+                && try_gemm_q6_k_via_q8_0_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
             {
                 return true;
             }

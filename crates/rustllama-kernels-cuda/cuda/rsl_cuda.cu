@@ -469,6 +469,19 @@ struct rsl_cuda_stream {
         int K;
     };
     std::vector<Q4KRepack> q4k_repack;
+    // Q6_K → Q8_0 prefill-GEMM pack: Q6_K has no native TC GEMM, so its tensors
+    // (ffn_down + attn_v in Q4_K_M) fell to the slow re-streaming batched matvec
+    // (~87% of prefill per ncu). Re-quantize Q6_K → Q8_0 packed blocks ONCE (6-bit →
+    // 8-bit, near-lossless) and run the optimized Q8_0 int8-TC 64x128 GEMM. Keyed +
+    // lifecycled like q4k_repack (device ptr key; freed on destroy + model reload).
+    struct Q6KQ80Pack {
+        const void *w;       // key: original packed Q6_K weight device ptr
+        signed char *wq;     // M*K int8 weights (natural-k), the Q8_0 GEMM's repack
+        unsigned short *wd;  // M*(K/32) f16 per-32 scales (raw bits)
+        int M;
+        int K;
+    };
+    std::vector<Q6KQ80Pack> q6k_q80_pack;
     // Split-KV (FlashDecoding) decode-attention partials scratch:
     // [n_heads * n_splits * (head_dim+2)] floats (per-chunk acc + m + l). Grown on
     // demand + REUSED — allocated on the first EAGER split-eligible decode-attn call
@@ -515,6 +528,10 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
         if (e.wq) cudaFree(e.wq);
         if (e.wsc) cudaFree(e.wsc);
         if (e.wmn) cudaFree(e.wmn);
+    }
+    for (auto &e : s->q6k_q80_pack) {
+        if (e.wq) cudaFree(e.wq);
+        if (e.wd) cudaFree(e.wd);
     }
     if (s->fd_partials) cudaFree(s->fd_partials);
     if (s->fd_counter) cudaFree(s->fd_counter);
@@ -4214,6 +4231,141 @@ extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
     return rsl_cuda_check("rsl_cuda_gemm_q8_0_w8a8_tc");
 }
 
+// Re-quantize one Q6_K super-block → 8 Q8_0 blocks (32 weights each, natural-k
+// order). Q6_K weight = d * scales[k/16] * (q6 - 32), q6 in [0,63]. Q8_0 captures
+// the 6-bit values in 8 bits with a per-32 scale (near-lossless; the per-16 Q6_K
+// scale granularity is folded into the 8-bit mantissa). One thread per (row,
+// 32-group). Group g in a super-block maps to (n=g/4, j=g%4), l=0..31 → natural-k
+// position n*128 + l + 32*j (the ggml Q6_K dequant order), with scale scales[k/16].
+__global__ void q6k_to_q8_0_pack_kernel(const unsigned char *__restrict__ w6,
+                                        signed char *__restrict__ wq,
+                                        unsigned short *__restrict__ wd, int M, int K) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int gpr = K / 32;        // 32-groups per row
+    const long total = (long)M * gpr;
+    if (idx >= total) return;
+    const int m = (int)(idx / gpr), gg = (int)(idx % gpr);
+    const int sb = gg >> 3, g = gg & 7; // super-block + group-within (0..7)
+    const int n = g >> 2, j = g & 3;    // Q6_K sub-structure
+    const unsigned char *blk = w6 + ((size_t)m * (K / 256) + sb) * 210;
+    const unsigned char *ql = blk;
+    const unsigned char *qh = blk + 128;
+    const signed char *scales = (const signed char *)(blk + 192);
+    const float d = rsl_f16_bits_to_f32((unsigned short)blk[208] | ((unsigned short)blk[209] << 8));
+    const int qlbase = 64 * n + (j & 1) * 32; // j=0,2 → +0 ; j=1,3 → +32
+    const int lshift = (j >= 2) ? 4 : 0;      // high nibble for j=2,3
+    const int qhshift = 2 * j;                // which 2 high bits
+    float val[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        int nib = (ql[qlbase + l] >> lshift) & 0x0F;
+        int hib = (qh[32 * n + l] >> qhshift) & 0x03;
+        int q = (nib | (hib << 4)) - 32;
+        int is = (l >> 4) + n * 8 + 2 * j;
+        float v = d * (float)scales[is] * (float)q;
+        val[l] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    float scale = amax / 127.0f;
+    float iscale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    // Write directly into the Q8_0 GEMM's internal repack layout: wq[row*K + k] int8
+    // (natural-k) + wd[row*spr + g] f16-scale bits — so the GEMM kernel runs on these
+    // with NO per-call repack (the whole point of the fix).
+    wd[(size_t)m * gpr + gg] = __half_as_ushort(__float2half(scale));
+    signed char *wqrow = wq + (size_t)m * K + (size_t)gg * 32;
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        int q = __float2int_rn(val[l] * iscale);
+        q = max(-127, min(127, q));
+        wqrow[l] = (signed char)q;
+    }
+}
+
+// Q6_K prefill GEMM via a one-time Q6_K → Q8_0 re-quantization (6→8-bit, near-
+// lossless): Q6_K has no native TC GEMM, so route its prefill batches through the
+// optimized Q8_0 int8-TC 64x128 GEMM. The Q8_0 pack is cached per weight device ptr
+// (reset on reload via rsl_cuda_q8_0_repack_reset). Fail-closed: a pack malloc/launch
+// failure returns -2 so the caller falls back to the re-streaming batched matvec.
+extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
+                                           const float *x, float *out, int M, int K,
+                                           int N) {
+    if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0)
+        return -1;
+    cudaSetDevice(s->device);
+    // Look up / build the cached Q6_K -> (wq int8 + wd f16 per-32) repack, keyed by
+    // the Q6_K weight device ptr. Built ONCE; reused every call — so the hot path is
+    // just the activation quant + the GEMM kernel (NOT the full Q8_0 launcher, whose
+    // per-call malloc/repack-cache/gating made the launcher-reuse ~14x slower).
+    const signed char *wq = nullptr;
+    const unsigned short *wd = nullptr;
+    {
+        rsl_cuda_stream::Q6KQ80Pack *hit = nullptr;
+        for (auto &e : s->q6k_q80_pack)
+            if (e.w == w) {
+                hit = &e;
+                break;
+            }
+        if (hit && (hit->M != M || hit->K != K)) {
+            if (hit->wq) cudaFree(hit->wq);
+            if (hit->wd) cudaFree(hit->wd);
+            hit->wq = nullptr;
+            hit->wd = nullptr;
+        }
+        if (hit && hit->wq) {
+            wq = hit->wq;
+            wd = hit->wd;
+        } else {
+            const int spr = K / 32;
+            signed char *nq = nullptr;
+            unsigned short *nd = nullptr;
+            if (cudaMalloc((void **)&nq, (size_t)M * K) == cudaSuccess &&
+                cudaMalloc((void **)&nd, (size_t)M * spr * sizeof(unsigned short)) == cudaSuccess) {
+                dim3 rb(256);
+                dim3 rg((unsigned)(((size_t)M * spr + 255) / 256));
+                q6k_to_q8_0_pack_kernel<<<rg, rb, 0, s->stream>>>((const unsigned char *)w, nq, nd, M,
+                                                                  K);
+                if (cudaGetLastError() == cudaSuccess) {
+                    if (hit) {
+                        hit->wq = nq;
+                        hit->wd = nd;
+                        hit->M = M;
+                        hit->K = K;
+                    } else {
+                        s->q6k_q80_pack.push_back({w, nq, nd, M, K});
+                    }
+                    wq = nq;
+                    wd = nd;
+                } else {
+                    cudaFree(nq);
+                    cudaFree(nd);
+                }
+            } else {
+                if (nq) cudaFree(nq);
+                if (nd) cudaFree(nd);
+            }
+        }
+    }
+    if (!wq) return -2; // fail-closed → caller uses the batched matvec
+    // Quant the activation to int8 (+ per-32 f32 scale; no xsum — Q8_0 is symmetric),
+    // then run the Q8_0 64x128 fragment-direct tensor-core kernel DIRECTLY on the
+    // pre-repacked wq/wd — a single GEMM launch, exactly like gemm_q4_k_w8a8_tc.
+    size_t ne = (size_t)N * K;
+    size_t nsub = (size_t)N * (K / 32);
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0)
+        return -2;
+    signed char *xq = s->q4k_act_xq;
+    float *xs = s->q4k_act_xs;
+    dim3 qb(32, 8);
+    dim3 qg((unsigned)((ne / 32 + 7) / 8));
+    q4k_quant_act_kernel<<<qg, qb, 0, s->stream>>>(x, xq, xs, nullptr, (int)ne);
+    dim3 g((unsigned)((M + 63) / 64), (unsigned)((N + 127) / 128));
+    dim3 b(32, 16); // 512 threads, 64x128 fragment-direct tile
+    gemm_q8_0_w8a8_tc_64x128_kernel<true><<<g, b, 0, s->stream>>>(nullptr, wq, wd, xq, xs, out, M, K,
+                                                                 N);
+    return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+}
+
 // Free the cached Q8_0 weight repacks (see `rsl_cuda_stream::q80_repack`). Called
 // on model reload via CudaMatvecCache::clear — the weight device addresses the
 // cache keys on are reused across model loads, so a stale repack must not survive.
@@ -4232,6 +4384,11 @@ extern "C" void rsl_cuda_q8_0_repack_reset(rsl_cuda_stream *s) {
         if (e.wmn) cudaFree(e.wmn);
     }
     s->q4k_repack.clear();
+    for (auto &e : s->q6k_q80_pack) {
+        if (e.wq) cudaFree(e.wq);
+        if (e.wd) cudaFree(e.wd);
+    }
+    s->q6k_q80_pack.clear();
 }
 
 // ============================================================

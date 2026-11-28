@@ -345,6 +345,19 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // Q6_K prefill GEMM via a one-time Q6_K -> Q8_0 re-quant (6->8-bit, near-
+    // lossless) + the optimized Q8_0 int8-TC 64x128 GEMM. Q6_K has no native TC
+    // GEMM, so its tensors (ffn_down + attn_v in Q4_K_M) otherwise fall to the slow
+    // re-streaming batched matvec (~87% of prefill per ncu). K % 256 == 0.
+    fn rsl_cuda_gemm_q6_k_via_q8_0(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     // Q4_K W4A8 DECODE matvec (single-row, lossy int8-activation). Selected via
     // the `matvec:q4_k_w4a8` verdict (correct + perf-gated vs the f32 matvec).
     fn rsl_cuda_matvec_q4_k_w4a8(
@@ -2891,6 +2904,33 @@ pub unsafe fn gemm_q8_0_w8a8_tc(
 ) -> Result<(), CudaError> {
     let rc =
         rsl_cuda_gemm_q8_0_w8a8_tc(stream.raw(), w, x, out, m as c_int, k as c_int, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Q6_K prefill GEMM via a one-time Q6_K -> Q8_0 re-quant + the Q8_0 int8-TC GEMM.
+/// Q6_K has no native TC GEMM, so its tensors (ffn_down + attn_v in Q4_K_M) otherwise
+/// run the slow re-streaming batched matvec (~87% of prefill per ncu). Same device-
+/// pointer contract as [`gemm_q8_0_w8a8_tc`]; the Q8_0 pack is cached device-side
+/// keyed by `w`. K % 256 == 0.
+///
+/// SAFETY: `w`/`x`/`out` are device pointers on `stream`'s device sized for the Q6_K
+/// block layout and the given M/K/N.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_q6_k_via_q8_0(
+    stream: &CudaStream,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<(), CudaError> {
+    let rc =
+        rsl_cuda_gemm_q6_k_via_q8_0(stream.raw(), w, x, out, m as c_int, k as c_int, n as c_int);
     if rc == 0 {
         Ok(())
     } else {
@@ -5864,6 +5904,10 @@ pub struct CudaMatvecCache {
     prefill_q8_0_f32: bool,
     prefill_q4_k_w8a8_tc: bool,
     prefill_q4_k_f32: bool,
+    // Route Q6_K prefill batches through the Q6_K->Q8_0 re-quant + Q8_0 int8-TC GEMM
+    // (Q6_K has no native TC GEMM). Set by `accel` from `q6_k_via_q8_0_tc_enabled()`;
+    // fail-closed off ⇒ the slow re-streaming batched matvec runs.
+    prefill_q6_k_via_q8_0: bool,
     // Use the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar f32
     // one) inside the device-resident prefill block. Set by `accel` from the
     // `attn:prefill_tc` verdict before the block runs; lossy (fp16), fail-closed
@@ -6011,6 +6055,7 @@ impl CudaMatvecCache {
             prefill_q8_0_f32: false,
             prefill_q4_k_w8a8_tc: false,
             prefill_q4_k_f32: false,
+            prefill_q6_k_via_q8_0: false,
             prefill_flash_tc: false,
             kv_mirror_f16: false,
             prefill_act: None,
@@ -7091,6 +7136,13 @@ impl CudaMatvecCache {
         self.prefill_q4_k_f32 = q4_k_f32;
     }
 
+    /// Route Q6_K prefill batches through the Q6_K->Q8_0 re-quant + Q8_0 int8-TC GEMM
+    /// (Q6_K has no native TC GEMM). `accel` sets this from `q6_k_via_q8_0_tc_enabled`
+    /// before the device-resident prefill block runs; fail-closed off ⇒ the matvec.
+    pub fn set_prefill_q6k(&mut self, enabled: bool) {
+        self.prefill_q6_k_via_q8_0 = enabled;
+    }
+
     /// Select the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar
     /// f32 one) for the device-resident prefill block's attention. `accel` sets
     /// this from the `attn:prefill_tc` verdict before the block runs; lossy, so
@@ -7160,6 +7212,12 @@ impl CudaMatvecCache {
                 }
                 CudaPackedKind::Q4_K if self.prefill_q4_k_f32 && k % 256 == 0 => {
                     gemm_q4_k_f32(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
+                }
+                // Q6_K via Q6_K->Q8_0 re-quant + Q8_0 int8-TC GEMM (no native Q6_K TC
+                // GEMM). Otherwise ffn_down/attn_v fall to the slow matvec below
+                // (~87% of Q4_K_M prefill per ncu).
+                CudaPackedKind::Q6_K if self.prefill_q6_k_via_q8_0 && k % 256 == 0 => {
+                    gemm_q6_k_via_q8_0(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
                 }
                 CudaPackedKind::Ptq1_0 => {
                     matvec_ptq1_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
@@ -11515,6 +11573,65 @@ impl CudaMatvecCache {
         // SAFETY: device buffers sized for N rows, as `gemm_packed_batched_q4k_f32`.
         let res = unsafe { gemm_q4_k_w8a8_tc(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
         if res.is_err() || consume_error_count() != 0 {
+            return false;
+        }
+        let out_bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
+        self.out_scratch.as_ref().unwrap().download(out_bytes)
+    }
+
+    /// Q6_K prefill GEMM via a one-time Q6_K -> Q8_0 re-quant + the optimized Q8_0
+    /// int8-TC 64x128 GEMM (Q6_K has no native TC GEMM; its tensors otherwise fall to
+    /// the slow re-streaming batched matvec). Mirrors
+    /// [`Self::gemm_packed_batched_q4k_w8a8_tc`]; the device-side Q8_0 pack is cached
+    /// keyed by the weight device ptr. `false` on any miss → caller uses the matvec.
+    pub fn gemm_packed_batched_q6_k_via_q8_0(
+        &mut self,
+        weight_key: usize,
+        w_bytes: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        let kind = CudaPackedKind::Q6_K;
+        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
+            return false;
+        }
+        if k % 256 != 0 || w_bytes.len() < m * kind.row_bytes(k) {
+            return false;
+        }
+        if !self.ensure_weight(weight_key, w_bytes) {
+            return false;
+        }
+        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
+            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
+        {
+            return false;
+        }
+        let x_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
+        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
+            return false;
+        }
+        let w_ptr = self.weights[&weight_key].ptr;
+        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
+        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
+        // SAFETY: device buffers sized for N rows; the FFI re-quantizes the weight to
+        // a cached Q8_0 pack (keyed by `w_ptr`) and runs the Q8_0 int8-TC GEMM.
+        let rc = unsafe {
+            rsl_cuda_gemm_q6_k_via_q8_0(
+                self.stream.raw(),
+                w_ptr,
+                x_ptr,
+                out_ptr,
+                m as c_int,
+                k as c_int,
+                n as c_int,
+            )
+        };
+        if rc != 0 || consume_error_count() != 0 {
             return false;
         }
         let out_bytes: &mut [u8] =
