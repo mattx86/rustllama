@@ -109,6 +109,19 @@ extern "C" int rsl_cuda_device_info(int idx, char *name, int name_cap,
     return 0;
 }
 
+// Current free / total device memory (bytes). Used by the decode step-graph VRAM-fit
+// gate to decline (→ per-layer) BEFORE the capture's scratch allocs would OOM on a
+// near-full card, instead of spamming per-op out-of-memory failures.
+extern "C" int rsl_cuda_mem_info(int idx, unsigned long long *free_b,
+                                 unsigned long long *total_b) {
+    if (cudaSetDevice(idx) != cudaSuccess) return -1;
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;
+    if (free_b) *free_b = (unsigned long long)f;
+    if (total_b) *total_b = (unsigned long long)t;
+    return 0;
+}
+
 // ---- RMSNorm: one block per row, block-reduce sum of squares ----------
 __global__ void rmsnorm_kernel(const float *x, const float *w, float *y,
                                int d, float eps) {
@@ -5916,6 +5929,39 @@ extern "C" int rsl_cuda_kv_scatter_rows_f32_dpos(rsl_cuda_stream *s, float *mirr
     return rsl_cuda_check("rsl_cuda_kv_scatter_rows_f32_dpos");
 }
 
+// f16-mirror twin of kv_scatter_rows_f32_dpos_kernel for the whole-decode-step graph
+// when the shared KV mirror is f16 (the fast-prefill mirror dtype). Writes ONE row
+// (n_new==1) at device column d_pos[0], converting f32 src → f16. Capture-stable (grid
+// + d_pos read inside), identical structure to the f32 twin.
+__global__ void kv_scatter_rows_f16_dpos_kernel(__half *mirror, const float *src,
+                                                int n_kv_heads, int head_dim,
+                                                int max_ctx, const int *d_pos) {
+    int col_base = d_pos[0];
+    long total = (long)n_kv_heads * head_dim;  // n_new == 1
+    long flat = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (flat >= total) return;
+    int e = (int)(flat % head_dim);
+    int h = (int)(flat / head_dim);
+    long dst = ((long)h * max_ctx + col_base) * head_dim + e;
+    mirror[dst] = __float2half(src[flat]);
+}
+
+extern "C" int rsl_cuda_kv_scatter_rows_f16_dpos(rsl_cuda_stream *s, void *mirror,
+                                                 const float *src, int n_kv_heads,
+                                                 int head_dim, int max_ctx,
+                                                 const int *d_pos) {
+    if (!s || !mirror || !src || !d_pos || n_kv_heads <= 0 || head_dim <= 0 ||
+        max_ctx <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    long total = (long)n_kv_heads * head_dim;
+    int t = 256;
+    int b = (int)((total + t - 1) / t);
+    kv_scatter_rows_f16_dpos_kernel<<<b, t, 0, s->stream>>>(
+        (__half *)mirror, src, n_kv_heads, head_dim, max_ctx, d_pos);
+    return rsl_cuda_check("rsl_cuda_kv_scatter_rows_f16_dpos");
+}
+
 // f16 twin of kv_scatter_rows_f32_kernel: scatter n_new post-RoPE rows (f32 in the
 // activation slab) into the head-major KV mirror at col_base, CONVERTING to f16 on
 // store. Serves BOTH the prefill write (n_new rows) and the decode write (n_new=1)
@@ -7919,6 +7965,113 @@ extern "C" int rsl_cuda_flash_attn_decode_f32_dpos(rsl_cuda_stream *s,
         q, k, v, out, n_heads, n_gqa, head_dim, max_ctx, d_pos, scale, window,
         softcap);
     return rsl_cuda_check("rsl_cuda_flash_attn_decode_f32_dpos");
+}
+
+// f16-mirror twin of flash_attn_decode_f32_dpos_kernel for the whole-decode-step graph
+// when the shared KV mirror is f16 (the fast-prefill dtype). IDENTICAL math; only the
+// K/V mirror loads convert __half→float. One block per head, kv_len from d_pos → the
+// grid + shmem stay fixed (capture-stable). No split-KV / pipe f16 variants: the
+// whole-step graph already collapses the per-layer launch overhead (the dominant decode
+// cost), so the base kernel captures cleanly and delivers the launch-collapse win; the
+// split/pipe f16 paths are a later increment.
+__global__ void flash_attn_decode_f16_dpos_kernel(const float *q, const __half *k,
+                                                  const __half *v, float *out,
+                                                  int n_heads, int n_gqa,
+                                                  int head_dim, int max_ctx,
+                                                  const int *d_pos, float scale,
+                                                  int window, float softcap) {
+    int kv_len = d_pos[0] + 1;
+    extern __shared__ float smem[];
+    float *sh_acc = smem;                                   // [W * head_dim]
+    float *sh_m = sh_acc + RSL_FLASH_DECODE_W * head_dim;   // [W]
+    float *sh_l = sh_m + RSL_FLASH_DECODE_W;                // [W]
+
+    const int hh = blockIdx.x;
+    if (hh >= n_heads) return;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int kv_h = hh / n_gqa;
+    const int q_off = hh * head_dim;
+
+    float qreg[(RSL_FLASH_MAX_HEAD_DIM + 31) / 32];
+    float acc[(RSL_FLASH_MAX_HEAD_DIM + 31) / 32];
+    for (int seg = 0, d = lane; d < head_dim; ++seg, d += 32) {
+        qreg[seg] = q[q_off + d];
+        acc[seg] = 0.f;
+    }
+    float m = -INFINITY, l = 0.f;
+
+    const int t_start = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
+    for (int t = warp; t < kv_len; t += RSL_FLASH_DECODE_W) {
+        if (t < t_start) continue;
+        const int kv_off = (kv_h * max_ctx + t) * head_dim;
+        float partial = 0.f;
+        for (int seg = 0, d = lane; d < head_dim; ++seg, d += 32)
+            partial += qreg[seg] * __half2float(k[kv_off + d]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            partial += __shfl_down_sync(0xffffffffu, partial, off);
+        float s_dot = __shfl_sync(0xffffffffu, partial, 0) * scale;
+        if (softcap > 0.f) s_dot = softcap * tanhf(s_dot / softcap);
+        float m_new = fmaxf(m, s_dot);
+        float rescale = isfinite(m) ? expf(m - m_new) : 0.f;
+        float p = expf(s_dot - m_new);
+        l = l * rescale + p;
+        for (int seg = 0, d = lane; d < head_dim; ++seg, d += 32)
+            acc[seg] = acc[seg] * rescale + p * __half2float(v[kv_off + d]);
+        m = m_new;
+    }
+
+    for (int seg = 0, d = lane; d < head_dim; ++seg, d += 32)
+        sh_acc[warp * head_dim + d] = acc[seg];
+    if (lane == 0) {
+        sh_m[warp] = m;
+        sh_l[warp] = l;
+    }
+    __syncthreads();
+
+    float m_g = -INFINITY;
+    #pragma unroll
+    for (int w = 0; w < RSL_FLASH_DECODE_W; ++w) m_g = fmaxf(m_g, sh_m[w]);
+    float l_g = 0.f;
+    #pragma unroll
+    for (int w = 0; w < RSL_FLASH_DECODE_W; ++w)
+        l_g += sh_l[w] * (isfinite(sh_m[w]) ? expf(sh_m[w] - m_g) : 0.f);
+    float inv_l = (l_g > 0.f) ? 1.f / l_g : 0.f;
+    const int tid = warp * 32 + lane;
+    const int nthreads = RSL_FLASH_DECODE_W * 32;
+    const int out_off = hh * head_dim;
+    for (int d = tid; d < head_dim; d += nthreads) {
+        float o = 0.f;
+        #pragma unroll
+        for (int w = 0; w < RSL_FLASH_DECODE_W; ++w)
+            o += sh_acc[w * head_dim + d] *
+                 (isfinite(sh_m[w]) ? expf(sh_m[w] - m_g) : 0.f);
+        out[out_off + d] = o * inv_l;
+    }
+}
+
+extern "C" int rsl_cuda_flash_attn_decode_f16_dpos(rsl_cuda_stream *s, const float *q,
+                                                   const void *k, const void *v,
+                                                   float *out, int n_heads,
+                                                   int n_kv_heads, int head_dim,
+                                                   int max_ctx, const int *d_pos,
+                                                   int window, float softcap) {
+    if (!s || !q || !k || !v || !out || !d_pos) return -1;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0) return -1;
+    if ((n_heads % n_kv_heads) != 0) return -1;
+    if (head_dim > RSL_FLASH_MAX_HEAD_DIM) return -1;
+    cudaSetDevice(s->device);
+    int n_gqa = n_heads / n_kv_heads;
+    float scale = 1.0f / sqrtf((float)head_dim);
+    dim3 block(32, RSL_FLASH_DECODE_W);
+    dim3 grid((unsigned)n_heads);
+    size_t shmem = (size_t)(RSL_FLASH_DECODE_W * head_dim + 2 * RSL_FLASH_DECODE_W) *
+                   sizeof(float);
+    flash_attn_decode_f16_dpos_kernel<<<grid, block, shmem, s->stream>>>(
+        q, (const __half *)k, (const __half *)v, out, n_heads, n_gqa, head_dim,
+        max_ctx, d_pos, scale, window, softcap);
+    return rsl_cuda_check("rsl_cuda_flash_attn_decode_f16_dpos");
 }
 
 // f16-KV twin of flash_attn_decode_f32_kernel (whole-mirror f16 KV): IDENTICAL

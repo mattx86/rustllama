@@ -58,6 +58,7 @@ extern "C" {
         cc_minor: *mut c_int,
         uuid: *mut u8,
     ) -> c_int;
+    fn rsl_cuda_mem_info(idx: c_int, free_b: *mut u64, total_b: *mut u64) -> c_int;
     fn rsl_cuda_rmsnorm_f32(
         x: *const f32,
         w: *const f32,
@@ -1195,6 +1196,32 @@ extern "C" {
         window: c_int,
         softcap: f32,
     ) -> c_int;
+    // f16-mirror twins of the two _dpos entries above, for the whole-decode-step graph
+    // when the shared KV mirror is f16 (the fast-prefill dtype). `mirror`/`k`/`v` are
+    // `__half*` device buffers (passed as void*).
+    fn rsl_cuda_kv_scatter_rows_f16_dpos(
+        s: *mut RslCudaStreamRaw,
+        mirror: *mut std::ffi::c_void,
+        src: *const f32,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        d_pos: *const c_int,
+    ) -> c_int;
+    fn rsl_cuda_flash_attn_decode_f16_dpos(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        k: *const std::ffi::c_void,
+        v: *const std::ffi::c_void,
+        out: *mut f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        d_pos: *const c_int,
+        window: c_int,
+        softcap: f32,
+    ) -> c_int;
     // Process-wide override for the software-pipelined decode flash (driven by the
     // `attn:decode_pipeline` verdict from accel.rs). v: 0=base kernel, 1=pipe kernel,
     // anything else = clear the override (fall back to RUSTLLAMA_DECODE_ATTN_PIPELINE).
@@ -1887,6 +1914,21 @@ pub fn device_info(idx: u32) -> Result<CudaDeviceInfo, CudaError> {
         compute_capability: (maj, min),
         uuid,
     })
+}
+
+/// Current FREE device memory (bytes) on CUDA device `idx`, or `None` if the query
+/// fails. Used by the decode step-graph VRAM-fit gate to decline (→ per-layer) before
+/// a near-full card would OOM the capture's scratch allocs.
+pub fn device_free_bytes(idx: u32) -> Option<u64> {
+    let mut free_b: u64 = 0;
+    let mut total_b: u64 = 0;
+    // SAFETY: both out-pointers reference live stack storage.
+    let rc = unsafe { rsl_cuda_mem_info(idx as c_int, &mut free_b, &mut total_b) };
+    if rc == 0 {
+        Some(free_b)
+    } else {
+        None
+    }
 }
 
 /// RMSNorm over `n_rows` rows of length `d`: `y = x·rsqrt(mean(x²)+eps)·w`.
@@ -4107,6 +4149,74 @@ pub unsafe fn flash_attn_decode_f32_dpos(
     softcap: f32,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_flash_attn_decode_f32_dpos(
+        stream.raw(),
+        q,
+        k,
+        v,
+        out,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        d_pos,
+        window as c_int,
+        softcap,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// f16-mirror twin of [`kv_scatter_rows_f32_dpos`] for the decode step graph when the
+/// shared KV mirror is f16. `mirror` points at the `__half` mirror (passed as `void*`).
+/// SAFETY: as [`kv_scatter_rows_f32_dpos`].
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn kv_scatter_rows_f16_dpos(
+    stream: &CudaStream,
+    mirror: *mut std::ffi::c_void,
+    src: *const f32,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    d_pos: *const c_int,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_kv_scatter_rows_f16_dpos(
+        stream.raw(),
+        mirror,
+        src,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        d_pos,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// f16-mirror twin of [`flash_attn_decode_f32_dpos`] for the decode step graph when the
+/// shared KV mirror is f16. `q`/`out` stay f32; `k`/`v` point at the `__half` mirror
+/// (passed as `void*`). SAFETY: as [`flash_attn_decode_f32_dpos`].
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn flash_attn_decode_f16_dpos(
+    stream: &CudaStream,
+    q: *const f32,
+    k: *const std::ffi::c_void,
+    v: *const std::ffi::c_void,
+    out: *mut f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    d_pos: *const c_int,
+    window: i32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_flash_attn_decode_f16_dpos(
         stream.raw(),
         q,
         k,
@@ -9389,11 +9499,12 @@ impl CudaMatvecCache {
         // W4A8 self-syncs ⇒ uncapturable; force the bit-exact f32 warp matvec for
         // the whole step (same invariant as the per-layer graph).
         self.q4k_w4a8 = false;
-        // PERSISTENT capture-once step graph is F32-KV ONLY: decline an f16 mirror
-        // (the caller falls back to the per-layer graph, the validated f16 path) and
-        // decline AirLLM layer streaming (a bounded window evicts weights between
-        // tokens, which would dangle the captured weight pointers). Both fail-closed.
-        if self.kv_mirror_f16 || self.stream_window_layers > 0 {
+        // The whole-step graph supports BOTH an f32 and an f16 KV mirror (the f16
+        // scatter/flash dpos kernels + the f16->f32 drain below), so the fast-prefill
+        // f16 mirror no longer forecloses it. Still decline AirLLM layer streaming (a
+        // bounded window evicts weights between tokens, dangling the captured weight
+        // pointers). Fail-closed.
+        if self.stream_window_layers > 0 {
             return false;
         }
         let n_layers = layers.len();
@@ -9573,6 +9684,22 @@ impl CudaMatvecCache {
             return false;
         }
 
+        // VRAM-FIT GATE (capture path only): the one-time graph capture allocates
+        // transient scratch (rmsnorm/matvec workspaces) ON TOP of the already-resident
+        // weights + KV mirrors. On a near-full card that OOMs per-op (log spam) and the
+        // chain declines anyway, so decline UP FRONT → the caller runs the per-layer
+        // path (which reuses the same weights/mirrors, no waste). The fast replay path
+        // skips this: its exec already captured successfully, so it is known to fit.
+        // Fail-OPEN if the free-mem query is unavailable (keep prior behavior).
+        if !fast {
+            if let Some(free_b) = device_free_bytes(self.stream.device()) {
+                const CAPTURE_MARGIN: u64 = 128 * 1024 * 1024; // scratch headroom
+                if free_b < CAPTURE_MARGIN {
+                    return false;
+                }
+            }
+        }
+
         if fast {
             // FAST PATH: replay the persistent exec. The async uploads above (hidden
             // + d_pos) are ordered BEFORE the launch on self.stream, so NO pre-launch
@@ -9750,9 +9877,72 @@ impl CudaMatvecCache {
         // ([h*max_ctx + pos]*head_dim), so ONE strided 2-D copy per layer per K/V
         // coalesces what was `n_kv_heads` per-head copies — 28*8*2=448 → 28*2=56
         // copies/token on this model. The per-head loop was the whole-step graph's
-        // dominant per-token cost (nsys: ~55% of API time was cudaMemcpyAsync). The
-        // mirror is F32 here (the f16 branch declines this whole fn above), so a row
-        // is `head_dim*4` bytes with a `max_ctx*head_dim*4`-byte head stride.
+        // dominant per-token cost (nsys: ~55% of API time was cudaMemcpyAsync).
+        //
+        // f16 MIRROR: the row is f16 but the host cache is f32, so a raw 2-D copy would
+        // not convert. Download each layer's [pos] f16 rows CONTIGUOUSLY into host u16
+        // staging (one strided 2-D copy per layer per K/V) + the hidden, do ONE sync,
+        // then convert f16->f32 into the caches. The launch-collapse win lives in the
+        // captured graph; this single post-token sync + the tiny host convert
+        // (n_layers*n_kv_heads*head_dim) are negligible.
+        if self.kv_mirror_f16 {
+            let per = n_kv_heads * head_dim; // f16 elems per layer per K/V
+            let fw = head_dim * 2; // one head's [pos] f16 row (bytes)
+            let fpitch = max_ctx * head_dim * 2; // f16 head stride (bytes)
+            let frow0 = pos * head_dim * 2; // f16 [pos] offset (bytes)
+            let mut kstage: Vec<u16> = vec![0u16; n_layers * per];
+            let mut vstage: Vec<u16> = vec![0u16; n_layers * per];
+            for i in 0..n_layers {
+                let kb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        kstage[i * per..].as_mut_ptr() as *mut u8,
+                        per * 2,
+                    )
+                };
+                let vb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        vstage[i * per..].as_mut_ptr() as *mut u8,
+                        per * 2,
+                    )
+                };
+                let km_ok = self.attn_k_mirror[i]
+                    .as_ref()
+                    .unwrap()
+                    .download_2d_at_async(frow0, fpitch, kb, 0, fw, fw, n_kv_heads);
+                let vm_ok = self.attn_v_mirror[i]
+                    .as_ref()
+                    .unwrap()
+                    .download_2d_at_async(frow0, fpitch, vb, 0, fw, fw, n_kv_heads);
+                if !km_ok || !vm_ok {
+                    return false;
+                }
+            }
+            {
+                let a = self.attn_act.as_ref().unwrap();
+                let hb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(hidden.as_mut_ptr() as *mut u8, d_model * 4)
+                };
+                if !a.download_at_async(0, hb) {
+                    return false;
+                }
+            }
+            if !stream_sync(&self.stream) {
+                return false;
+            }
+            for i in 0..n_layers {
+                for h in 0..n_kv_heads {
+                    let dst = (h * max_ctx + pos) * head_dim;
+                    let src = i * per + h * head_dim;
+                    for e in 0..head_dim {
+                        k_caches[i][dst + e] = half::f16::from_bits(kstage[src + e]).to_f32();
+                        v_caches[i][dst + e] = half::f16::from_bits(vstage[src + e]).to_f32();
+                    }
+                }
+            }
+            return consume_error_count() == 0;
+        }
+        // f32 MIRROR: coalesced 2-D D2H straight into the host f32 caches — a row is
+        // `head_dim*4` bytes with a `max_ctx*head_dim*4`-byte head stride.
         let row_bytes = head_dim * 4; // one head's [pos] row
         let head_pitch = max_ctx * head_dim * 4; // byte stride between heads
         let row0_off = pos * head_dim * 4; // head 0's [pos] row
@@ -10318,54 +10508,106 @@ impl CudaMatvecCache {
             && unsafe { rope_f32_dpos(&self.stream, pq, n_heads, head_dim, d_pos, pif).is_ok() };
         chain_ok = chain_ok
             && unsafe { rope_f32_dpos(&self.stream, pk, n_kv_heads, head_dim, d_pos, pif).is_ok() };
-        // 5. Scatter the post-RoPE K / plain V into the F32 KV mirror at d_pos[0] —
-        //    ONE device kernel each (n_new=1), reading the column from d_pos so the
-        //    captured node is static (a per-head memcpy's dst can't be device-read).
-        chain_ok = chain_ok
-            && unsafe {
-                kv_scatter_rows_f32_dpos(
-                    &self.stream,
-                    km_base,
-                    pk,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    d_pos,
-                )
-                .is_ok()
-            };
-        chain_ok = chain_ok
-            && unsafe {
-                kv_scatter_rows_f32_dpos(
-                    &self.stream,
-                    vm_base,
-                    pv,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    d_pos,
-                )
-                .is_ok()
-            };
+        // 5. Scatter the post-RoPE K / plain V into the KV mirror at d_pos[0] — ONE
+        //    device kernel each (n_new=1), reading the column from d_pos so the captured
+        //    node is static (a per-head memcpy's dst can't be device-read). f16 vs f32
+        //    per the shared-mirror dtype (`km_base`/`vm_base` point at the mirror bytes).
+        let kv_f16 = self.kv_mirror_f16;
+        if kv_f16 {
+            chain_ok = chain_ok
+                && unsafe {
+                    kv_scatter_rows_f16_dpos(
+                        &self.stream,
+                        km_base as *mut std::ffi::c_void,
+                        pk,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        d_pos,
+                    )
+                    .is_ok()
+                };
+            chain_ok = chain_ok
+                && unsafe {
+                    kv_scatter_rows_f16_dpos(
+                        &self.stream,
+                        vm_base as *mut std::ffi::c_void,
+                        pv,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        d_pos,
+                    )
+                    .is_ok()
+                };
+        } else {
+            chain_ok = chain_ok
+                && unsafe {
+                    kv_scatter_rows_f32_dpos(
+                        &self.stream,
+                        km_base,
+                        pk,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        d_pos,
+                    )
+                    .is_ok()
+                };
+            chain_ok = chain_ok
+                && unsafe {
+                    kv_scatter_rows_f32_dpos(
+                        &self.stream,
+                        vm_base,
+                        pv,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        d_pos,
+                    )
+                    .is_ok()
+                };
+        }
         // 6. Flash decode over [0, d_pos[0]+1) against the mirror → attn_out.
-        chain_ok = chain_ok
-            && unsafe {
-                flash_attn_decode_f32_dpos(
-                    &self.stream,
-                    pq,
-                    km_base as *const f32,
-                    vm_base as *const f32,
-                    pat,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    d_pos,
-                    window,
-                    softcap,
-                )
-                .is_ok()
-            };
+        if kv_f16 {
+            chain_ok = chain_ok
+                && unsafe {
+                    flash_attn_decode_f16_dpos(
+                        &self.stream,
+                        pq,
+                        km_base as *const std::ffi::c_void,
+                        vm_base as *const std::ffi::c_void,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        d_pos,
+                        window,
+                        softcap,
+                    )
+                    .is_ok()
+                };
+        } else {
+            chain_ok = chain_ok
+                && unsafe {
+                    flash_attn_decode_f32_dpos(
+                        &self.stream,
+                        pq,
+                        km_base as *const f32,
+                        vm_base as *const f32,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        d_pos,
+                        window,
+                        softcap,
+                    )
+                    .is_ok()
+                };
+        }
         // 7. o projection (device-I/O); 8. fused residual + post-attn RMSNorm.
         chain_ok = chain_ok
             && unsafe { self.matvec_packed_dev_io(wo.0, wo.1, wo.2, pat, po, d_model, d_q) };
