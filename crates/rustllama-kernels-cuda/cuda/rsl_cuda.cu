@@ -452,6 +452,21 @@ struct rsl_cuda_stream {
         int K;
     };
     std::vector<Q80Repack> q80_repack;
+    // Q4_K prefill-GEMM weight repack (cp.async path): the 4-bit nibbles expanded to
+    // a contiguous int8 [M*K] payload, 16-aligned so the GEMM can stage it via
+    // __pipeline_memcpy_async (nibble-packed weights can't async directly). Keyed +
+    // lifecycled exactly like q80_repack (device ptr key; freed on destroy + model
+    // reload via rsl_cuda_q8_0_repack_reset). Scales stay in the original packed
+    // block (read sync — small), so no scale repack. Fail-closed: a malloc/launch
+    // failure leaves the entry absent → the launcher uses the byte-staging double-
+    // buffer kernel (never OOMs).
+    struct Q4KRepack {
+        const void *w;   // key: original packed Q4_K weight device ptr
+        signed char *wq; // M*K contiguous int8 nibble payload
+        int M;
+        int K;
+    };
+    std::vector<Q4KRepack> q4k_repack;
     // Split-KV (FlashDecoding) decode-attention partials scratch:
     // [n_heads * n_splits * (head_dim+2)] floats (per-chunk acc + m + l). Grown on
     // demand + REUSED — allocated on the first EAGER split-eligible decode-attn call
@@ -493,6 +508,9 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     for (auto &e : s->q80_repack) {
         if (e.wq) cudaFree(e.wq);
         if (e.wd) cudaFree(e.wd);
+    }
+    for (auto &e : s->q4k_repack) {
+        if (e.wq) cudaFree(e.wq);
     }
     if (s->fd_partials) cudaFree(s->fd_partials);
     if (s->fd_counter) cudaFree(s->fd_counter);
@@ -1919,6 +1937,211 @@ __global__ void __launch_bounds__(RSL_Q4K_TC_WARPS * 32, 2)
     }
 }
 
+// Expand the packed Q4_K weight nibbles into a contiguous int8 payload
+// wq[mg*K + g*32 + kk] (the As-staging order the GEMM reads) so the cp.async GEMM
+// can stage weights via 16-byte async copies (nibble-packed weights can't async).
+// One thread per (row, sub-block g) unpacks its 32 nibbles. Built once per weight,
+// cached (q4k_repack). bpr = K/256 super-blocks, spr = K/32 sub-blocks per row.
+__global__ void q4k_repack_to_int8_kernel(const unsigned char *__restrict__ w,
+                                          signed char *__restrict__ wq, int M, int K) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int spr = K / 32, bpr = K / 256;
+    const long total = (long)M * spr;
+    if (idx >= total) return;
+    const int mg = (int)(idx / spr), g = (int)(idx % spr);
+    const int sbi = g >> 3, s = g & 7, hi = s & 1;
+    const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
+    signed char *dst = wq + (size_t)mg * K + (size_t)g * 32;
+#pragma unroll
+    for (int kk = 0; kk < 32; ++kk) {
+        unsigned char bqt = blk[16 + (s >> 1) * 32 + kk];
+        dst[kk] = (signed char)(hi ? (bqt >> 4) : (bqt & 0x0F));
+    }
+}
+
+// cp.async staging for the Q4_K TC GEMM: the weight (repacked contiguous int8 `wq`,
+// 16-aligned) + the activation (int8 `xq`, 16-aligned) loads go through
+// __pipeline_memcpy_async so the DRAM latency overlaps the MMA without needing
+// occupancy — the roofline's prescription for this LATENCY-bound GEMM on sm_86. The
+// per-row scales (d*sc, dmin*mn) stay in the original packed super-block (read sync,
+// small) so there is no scale repack. The caller issues __pipeline_commit() after
+// this and __pipeline_wait_prior() before the MMA. OOB rows sync-zero (can't async a
+// constant). The staged values are byte-identical to the sync path → parity-equal.
+template <int BM, int BN, int KT>
+__device__ __forceinline__ void rsl_gemm_q4k_stage_tile_cpasync(
+    int gt, int spr, int bpr, int M, int N, int K, int rowBase, int tokBase, int tid,
+    int nthreads, const unsigned char *__restrict__ w, const signed char *__restrict__ wq,
+    const signed char *__restrict__ xq, const float *__restrict__ xs,
+    const int *__restrict__ xsum, signed char *As_b, signed char *Bs_b, float *dsc_b,
+    float *dmn_b, float *xscl_b, int *xsm_b) {
+    const int KW = KT * 32;
+    const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
+    // Per-row weight scales d*sc, dmin*mn (sync, from the packed super-block).
+    for (int e = tid; e < BM * KT; e += nthreads) {
+        int rl = e / KT, sub = e % KT, mg = rowBase + rl;
+        float a = 0.0f, b = 0.0f;
+        if (mg < M && sub < nsub) {
+            int g = gt + sub, sbi = g >> 3, s = g & 7;
+            const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
+            float d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+            float dmin = rsl_f16_bits_to_f32((unsigned short)blk[2] | ((unsigned short)blk[3] << 8));
+            const unsigned char *sb = blk + 4;
+            unsigned char sc, mn;
+            if (s < 4) {
+                sc = sb[s] & 0x3F;
+                mn = sb[s + 4] & 0x3F;
+            } else {
+                sc = (sb[s + 4] & 0x0F) | ((sb[s - 4] >> 6) << 4);
+                mn = (sb[s + 4] >> 4) | ((sb[s] >> 6) << 4);
+            }
+            a = d * (float)sc;
+            b = dmin * (float)mn;
+        }
+        dsc_b[rl * KT + sub] = a;
+        dmn_b[rl * KT + sub] = b;
+    }
+    // Weights: async int8 from the repacked contiguous payload.
+    for (int e = tid; e < BM * (KW / 16); e += nthreads) {
+        int rl = e / (KW / 16), kk = (e % (KW / 16)) * 16, sub = kk >> 5, mg = rowBase + rl;
+        if (mg < M && sub < nsub)
+            __pipeline_memcpy_async(As_b + rl * KW + kk, &wq[(size_t)mg * K + (size_t)gt * 32 + kk],
+                                    16);
+        else
+            *reinterpret_cast<int4 *>(As_b + rl * KW + kk) = make_int4(0, 0, 0, 0);
+    }
+    // Activations: async int8.
+    for (int e = tid; e < BN * (KW / 16); e += nthreads) {
+        int tl = e / (KW / 16), kk = (e % (KW / 16)) * 16, sub = kk >> 5, ng = tokBase + tl;
+        if (ng < N && sub < nsub)
+            __pipeline_memcpy_async(Bs_b + tl * KW + kk, &xq[(size_t)ng * K + (size_t)gt * 32 + kk],
+                                    16);
+        else
+            *reinterpret_cast<int4 *>(Bs_b + tl * KW + kk) = make_int4(0, 0, 0, 0);
+    }
+    // Per-token activation scale + Σ (sync).
+    for (int e = tid; e < BN * KT; e += nthreads) {
+        int tl = e / KT, sub = e % KT, ng = tokBase + tl;
+        bool ok = (ng < N && sub < nsub);
+        xscl_b[tl * KT + sub] = ok ? xs[(size_t)ng * spr + (gt + sub)] : 0.0f;
+        xsm_b[tl * KT + sub] = ok ? xsum[(size_t)ng * spr + (gt + sub)] : 0;
+    }
+}
+
+// cp.async-pipelined Q4_K W8A8 int8-TC prefill GEMM: the double-buffer kernel with
+// the staging loads issued async (__pipeline_memcpy_async) and a commit/wait_prior
+// pipeline, so BOTH operands' DRAM latency overlaps the MMA — the latency-bound
+// roofline's prescription. Requires the repacked int8 weights `wq`; the launcher
+// falls back to the sync double-buffer kernel when the repack is unavailable.
+// Same per-32 scale fold → bit-identical result, parity-equal.
+__global__ void __launch_bounds__(RSL_Q4K_TC_WARPS * 32, 2)
+    gemm_q4_k_w8a8_tc_cpasync_kernel(const unsigned char *__restrict__ w,
+                                     const signed char *__restrict__ wq,
+                                     const signed char *__restrict__ xq,
+                                     const float *__restrict__ xs,
+                                     const int *__restrict__ xsum, float *__restrict__ out,
+                                     int M, int K, int N) {
+    __shared__ __align__(16) signed char As[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT * 32];
+    __shared__ __align__(16) signed char Bs[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT * 32];
+    __shared__ float dsc[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT];
+    __shared__ float dmn[2][RSL_Q4K_TC_BM][RSL_Q4K_TC_KT];
+    __shared__ float xscl[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT];
+    __shared__ int xsm[2][RSL_Q4K_TC_BN][RSL_Q4K_TC_KT];
+    __shared__ int Cs[RSL_Q4K_TC_WARPS][16][16];
+
+    const int rowBase = blockIdx.x * RSL_Q4K_TC_BM;
+    const int tokBase = blockIdx.y * RSL_Q4K_TC_BN;
+    const int warpId = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid = warpId * 32 + lane;
+    const int nthreads = RSL_Q4K_TC_WARPS * 32;
+    const int wr = warpId >> 2;
+    const int wc = warpId & 3;
+    const int m0 = rowBase + wr * 16;
+    const int n0 = tokBase + wc * 16;
+    const int bpr = K / 256;
+    const int spr = K / 32;
+    const int KW = RSL_Q4K_TC_KT * 32;
+
+    float cacc[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) cacc[c] = 0.0f;
+
+    const int nTiles = (spr + RSL_Q4K_TC_KT - 1) / RSL_Q4K_TC_KT;
+    rsl_gemm_q4k_stage_tile_cpasync<RSL_Q4K_TC_BM, RSL_Q4K_TC_BN, RSL_Q4K_TC_KT>(
+        0, spr, bpr, M, N, K, rowBase, tokBase, tid, nthreads, w, wq, xq, xs, xsum, &As[0][0][0],
+        &Bs[0][0][0], &dsc[0][0][0], &dmn[0][0][0], &xscl[0][0][0], &xsm[0][0][0]);
+    __pipeline_commit();
+
+    for (int t = 0; t < nTiles; ++t) {
+        const int cur = t & 1;
+        const int gt = t * RSL_Q4K_TC_KT;
+        const int nsub = (spr - gt < RSL_Q4K_TC_KT) ? (spr - gt) : RSL_Q4K_TC_KT;
+        if (t + 1 < nTiles) {
+            const int nxt = cur ^ 1;
+            rsl_gemm_q4k_stage_tile_cpasync<RSL_Q4K_TC_BM, RSL_Q4K_TC_BN, RSL_Q4K_TC_KT>(
+                (t + 1) * RSL_Q4K_TC_KT, spr, bpr, M, N, K, rowBase, tokBase, tid, nthreads, w, wq, xq,
+                xs, xsum, &As[nxt][0][0], &Bs[nxt][0][0], &dsc[nxt][0][0], &dmn[nxt][0][0],
+                &xscl[nxt][0][0], &xsm[nxt][0][0]);
+            __pipeline_commit();
+        }
+        __pipeline_wait_prior((t + 1 < nTiles) ? 1 : 0);
+        __syncthreads();
+
+        for (int sub = 0; sub < nsub; ++sub) {
+            const int kbase = sub * 32;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 720)
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, signed char,
+                                   nvcuda::wmma::row_major> a_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, signed char,
+                                   nvcuda::wmma::col_major> b_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, int> acc_frag;
+            nvcuda::wmma::fill_fragment(acc_frag, 0);
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                nvcuda::wmma::load_matrix_sync(a_frag, &As[cur][wr * 16][kbase + kk], KW);
+                nvcuda::wmma::load_matrix_sync(b_frag, &Bs[cur][wc * 16][kbase + kk], KW);
+                nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
+            }
+            nvcuda::wmma::store_matrix_sync(&Cs[warpId][0][0], acc_frag, 16,
+                                            nvcuda::wmma::mem_row_major);
+#else
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int e = lane + c * 32;
+                int mi = e >> 4, nj = e & 15;
+                int acc_i = 0;
+                for (int kk = 0; kk < 32; ++kk)
+                    acc_i += (int)As[cur][wr * 16 + mi][kbase + kk] *
+                             (int)Bs[cur][wc * 16 + nj][kbase + kk];
+                Cs[warpId][mi][nj] = acc_i;
+            }
+#endif
+            __syncwarp();
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int e = lane + c * 32;
+                int mi = e >> 4, nj = e & 15;
+                int row = wr * 16 + mi;
+                int tok = wc * 16 + nj;
+                cacc[c] += xscl[cur][tok][sub] * (dsc[cur][row][sub] * (float)Cs[warpId][mi][nj] -
+                                                  dmn[cur][row][sub] * (float)xsm[cur][tok][sub]);
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    // Write out[token][row].
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        int e = lane + c * 32;
+        int mi = e >> 4, nj = e & 15;
+        int mg = m0 + mi;
+        int ng = n0 + nj;
+        if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[c];
+    }
+}
+
 // Quant pre-pass (emit xq + xs + xsum) + int8-TC GEMM, persistent scratch.
 extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
                                           const float *x, float *out, int M, int K,
@@ -1936,11 +2159,58 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
     dim3 qb(32, 8);
     dim3 qg((unsigned)((ne / 32 + 7) / 8));
     q4k_quant_act_kernel<<<qg, qb, 0, s->stream>>>(x, xq, xs, xsum, (int)ne);
+    // Look up / build the cached int8 weight repack for the cp.async path, keyed by
+    // the weight device ptr (stable across a model's lifetime; reset on reload via
+    // rsl_cuda_q8_0_repack_reset). A malloc/launch failure leaves wq null → fail-
+    // closed to the sync byte-staging double-buffer kernel (never OOMs).
+    const signed char *wq = nullptr;
+    {
+        rsl_cuda_stream::Q4KRepack *hit = nullptr;
+        for (auto &e : s->q4k_repack)
+            if (e.w == w) {
+                hit = &e;
+                break;
+            }
+        if (hit && (hit->M != M || hit->K != K)) {
+            // Device address reused by a different-shaped weight → rebuild.
+            if (hit->wq) cudaFree(hit->wq);
+            hit->wq = nullptr;
+        }
+        if (hit && hit->wq) {
+            wq = hit->wq;
+        } else {
+            signed char *nq = nullptr;
+            if (cudaMalloc((void **)&nq, (size_t)M * K) == cudaSuccess) {
+                const int spr = K / 32;
+                dim3 rb(256);
+                dim3 rg((unsigned)(((size_t)M * spr + 255) / 256));
+                q4k_repack_to_int8_kernel<<<rg, rb, 0, s->stream>>>((const unsigned char *)w, nq, M,
+                                                                    K);
+                if (cudaGetLastError() == cudaSuccess) {
+                    if (hit) {
+                        hit->wq = nq;
+                        hit->M = M;
+                        hit->K = K;
+                    } else {
+                        s->q4k_repack.push_back({w, nq, M, K});
+                    }
+                    wq = nq;
+                } else {
+                    cudaFree(nq); // launch failed → fail-closed to byte staging
+                }
+            }
+        }
+    }
     dim3 block(32, RSL_Q4K_TC_WARPS);
     dim3 grid((unsigned)((M + RSL_Q4K_TC_BM - 1) / RSL_Q4K_TC_BM),
               (unsigned)((N + RSL_Q4K_TC_BN - 1) / RSL_Q4K_TC_BN));
-    gemm_q4_k_w8a8_tc_kernel<<<grid, block, 0, s->stream>>>(
-        (const unsigned char *)w, xq, xs, xsum, out, M, K, N);
+    if (wq) {
+        gemm_q4_k_w8a8_tc_cpasync_kernel<<<grid, block, 0, s->stream>>>(
+            (const unsigned char *)w, wq, xq, xs, xsum, out, M, K, N);
+    } else {
+        gemm_q4_k_w8a8_tc_kernel<<<grid, block, 0, s->stream>>>(
+            (const unsigned char *)w, xq, xs, xsum, out, M, K, N);
+    }
     return rsl_cuda_check("rsl_cuda_gemm_q4_k_w8a8_tc");
 }
 
@@ -3660,6 +3930,11 @@ extern "C" void rsl_cuda_q8_0_repack_reset(rsl_cuda_stream *s) {
         if (e.wd) cudaFree(e.wd);
     }
     s->q80_repack.clear();
+    // Same model-reload hazard for the Q4_K cp.async weight repack (device-addr keyed).
+    for (auto &e : s->q4k_repack) {
+        if (e.wq) cudaFree(e.wq);
+    }
+    s->q4k_repack.clear();
 }
 
 // ============================================================
