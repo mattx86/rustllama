@@ -2470,24 +2470,28 @@ __global__ void __launch_bounds__(8 * 32, 2)
 // Reads the COMPACT Q4_K super-block straight from the model weight (0.5 B/wt) instead
 // of a separate full-weight int8 repack (1 B/wt, the persistent ~3.3GB duplicate + the
 // 104ms cold pre-pass that an ncu breakdown showed costs MORE than the GEMM it feeds).
-// cp.async's the 32 nibble bytes/row/tile into a shared scratch, EXPANDS nibbles ->
-// int8 `As` in-kernel, and unpacks the per-32 Q4_K scales (get_scale_min_k4) in-stage.
-// The MMA compute + per-32 fold are BIT-IDENTICAL to gemm_q4_k_w8a8_mma_kernel (same As
-// int8 + dsc/dmn interface), so this is parity-equal. Halves the weight re-read (the
-// documented BW gap to llama.cpp) AND frees the repack's VRAM + cold time. `gt` is
-// always even (KT=2, K%256==0 => spr%8==0) so a tile's 64 wts/row are exactly 32
-// CONTIGUOUS nibble bytes of the 144-byte super-block (lo nibble = group gt, hi = gt+1).
+// cp.async's the 32 nibble bytes/row/tile into a shared scratch and extracts int8 INLINE
+// in the MMA weight-load (`nib & 0x0F0F0F0F` / `(nib>>4) & 0x0F0F0F0F`) — NO `As` buffer,
+// NO separate expand pass / __syncthreads. The per-32 Q4_K scales (get_scale_min_k4) are
+// unpacked in-stage (sync). The MMA compute + per-32 fold are BIT-IDENTICAL to
+// gemm_q4_k_w8a8_mma_kernel (same int8 + dsc/dmn fold), so this is parity-equal. Halves
+// the weight re-read (the documented BW gap to llama.cpp) AND frees the repack's VRAM +
+// cold time. `gt` is always even (KT=2, K%256==0 => spr%8==0) so a tile's 64 wts/row are
+// exactly 32 CONTIGUOUS nibble bytes of the 144-byte super-block (lo nibble = group gt,
+// hi = gt+1); the 4 int8 of one MMA A-load come from 4 contiguous nibble bytes read as an
+// int, masked per sub-block.
 template <int BM, int BN, int KT>
 __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
     int gt, int spr, int M, int N, int K, int rowBase, int tokBase, int tid, int nthreads,
     const unsigned char *__restrict__ w, const signed char *__restrict__ xq,
     const float *__restrict__ xs, const int *__restrict__ xsum, unsigned char *Nb_b,
-    signed char *Bs_b, float *xscl_b, int *xsm_b) {
+    signed char *Bs_b, float *dsc_b, float *dmn_b, float *xscl_b, int *xsm_b) {
     const int KW = KT * 32;
     const int bpr = K / 256;
     const int sbi = gt >> 3, boff = 16 + ((gt & 7) >> 1) * 32;
     const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
-    // Weights: async the COMPACT nibbles (32 B/row = 2x16) straight from the model.
+    // Weights: async the COMPACT nibbles (32 B/row = 2x16) straight from the model; the
+    // MMA extracts int8 from them inline (no separate expand pass, no `As` buffer).
     for (int e = tid; e < BM * 2; e += nthreads) {
         int rl = e >> 1, half = e & 1, kk16 = half * 16, mg = rowBase + rl;
         if (mg < M)
@@ -2512,32 +2516,13 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
         xscl_b[tl * KT + sub] = ok ? xs[(size_t)ng * spr + (gt + sub)] : 0.0f;
         xsm_b[tl * KT + sub] = ok ? xsum[(size_t)ng * spr + (gt + sub)] : 0;
     }
-}
-
-// Expand the staged nibbles -> int8 As and unpack the per-sub-block Q4_K scales
-// (get_scale_min_k4, byte-identical to q4k_repack_to_int8_kernel) -> dsc/dmn. Runs AFTER
-// __pipeline_wait_prior + __syncthreads (Nb visible); a __syncthreads after it gates the
-// MMA. Nibble map matches the repack: group gt = low nibble (sub 0), gt+1 = high (sub 1).
-template <int BM, int KT>
-__device__ __forceinline__ void rsl_gemm_q4k_direct_expand(int gt, int spr, int M, int K,
-                                                           int rowBase, int tid, int nthreads,
-                                                           const unsigned char *__restrict__ w,
-                                                           const unsigned char *Nb_b,
-                                                           signed char *As_b, float *dsc_b,
-                                                           float *dmn_b) {
-    const int KW = KT * 32;
-    const int bpr = K / 256;
-    const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
-    for (int e = tid; e < BM * 32; e += nthreads) {
-        int rl = e >> 5, kk = e & 31;
-        unsigned char b = Nb_b[rl * 32 + kk];
-        As_b[rl * KW + kk] = (signed char)(b & 0x0F);            // group gt   (sub 0)
-        As_b[rl * KW + 32 + kk] = (signed char)((b >> 4) & 0x0F); // group gt+1 (sub 1)
-    }
+    // Per-sub-block Q4_K weight scales d*sc, dmin*mn (get_scale_min_k4, byte-identical to
+    // q4k_repack_to_int8_kernel) — sync, straight from the super-block scale bytes (tiny,
+    // off the per-weight path). Folded in the MMA, like the repack path's hoisted wsc/wmn.
     for (int rl = tid; rl < BM; rl += nthreads) {
         int mg = rowBase + rl;
         if (mg < M) {
-            const unsigned char *blk = w + ((size_t)mg * bpr + (gt >> 3)) * 144;
+            const unsigned char *blk = w + ((size_t)mg * bpr + sbi) * 144;
             float d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
             float dmin = rsl_f16_bits_to_f32((unsigned short)blk[2] | ((unsigned short)blk[3] << 8));
             const unsigned char *sb = blk + 4;
@@ -2571,8 +2556,9 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_expand(int gt, int spr, int 
 }
 
 // Fused direct-Q4_K MMQ kernel: same 32x32-per-warp mma.sync register-blocked compute as
-// gemm_q4_k_w8a8_mma_kernel, but staged from the compact weight (no repack). Block =
-// BM(64) x BN(128), 8 warps.
+// gemm_q4_k_w8a8_mma_kernel, but staged from the compact weight (no repack) and with the
+// nibble->int8 expansion done INLINE in the MMA weight-load — no `As` buffer, no expand
+// pass. Block = BM(64) x BN(128), 8 warps.
 __global__ void __launch_bounds__(8 * 32, 2)
     gemm_q4_k_w8a8_mma_direct_kernel(const unsigned char *__restrict__ w,
                                      const signed char *__restrict__ xq,
@@ -2583,9 +2569,8 @@ __global__ void __launch_bounds__(8 * 32, 2)
     constexpr int RF = WM / 16;
     constexpr int CF = WN / 8;
     constexpr int WCOLS = BN / WN;
-    __shared__ __align__(16) signed char As[2][BM][KW];       // 8 KB
-    __shared__ __align__(16) signed char Bs[2][BN][KW];       // 16 KB
-    __shared__ __align__(16) unsigned char Nb[2][BM][32];     // 4 KB nibble scratch
+    __shared__ __align__(16) unsigned char Nb[2][BM][32];     // 4 KB nibble scratch (weights)
+    __shared__ __align__(16) signed char Bs[2][BN][KW];       // 16 KB activations
     __shared__ float dsc[2][BM][KT];
     __shared__ float dmn[2][BM][KT];
     __shared__ float xscl[2][BN][KT];
@@ -2613,8 +2598,8 @@ __global__ void __launch_bounds__(8 * 32, 2)
 
     const int nTiles = (spr + KT - 1) / KT;
     rsl_gemm_q4k_direct_stage<BM, BN, KT>(0, spr, M, N, K, rowBase, tokBase, tid, nthreads, w, xq, xs,
-                                          xsum, &Nb[0][0][0], &Bs[0][0][0], &xscl[0][0][0],
-                                          &xsm[0][0][0]);
+                                          xsum, &Nb[0][0][0], &Bs[0][0][0], &dsc[0][0][0],
+                                          &dmn[0][0][0], &xscl[0][0][0], &xsm[0][0][0]);
     __pipeline_commit();
 
     for (int t = 0; t < nTiles; ++t) {
@@ -2625,14 +2610,11 @@ __global__ void __launch_bounds__(8 * 32, 2)
             const int nxt = cur ^ 1;
             rsl_gemm_q4k_direct_stage<BM, BN, KT>((t + 1) * KT, spr, M, N, K, rowBase, tokBase, tid,
                                                   nthreads, w, xq, xs, xsum, &Nb[nxt][0][0],
-                                                  &Bs[nxt][0][0], &xscl[nxt][0][0], &xsm[nxt][0][0]);
+                                                  &Bs[nxt][0][0], &dsc[nxt][0][0], &dmn[nxt][0][0],
+                                                  &xscl[nxt][0][0], &xsm[nxt][0][0]);
             __pipeline_commit();
         }
         __pipeline_wait_prior((t + 1 < nTiles) ? 1 : 0);
-        __syncthreads();
-        // Expand this tile's nibbles -> int8 As + unpack scales (off the per-weight path).
-        rsl_gemm_q4k_direct_expand<BM, KT>(gt, spr, M, K, rowBase, tid, nthreads, w, &Nb[cur][0][0],
-                                           &As[cur][0][0], &dsc[cur][0][0], &dmn[cur][0][0]);
         __syncthreads();
 
         for (int sub = 0; sub < nsub; ++sub) {
@@ -2651,8 +2633,13 @@ __global__ void __launch_bounds__(8 * 32, 2)
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf) {
                     const int r = wrow0 + rf * 16 + gid;
-                    a0[rf] = *reinterpret_cast<const int *>(&As[cur][r][kb + kk + t4 * 4]);
-                    a1[rf] = *reinterpret_cast<const int *>(&As[cur][r + 8][kb + kk + t4 * 4]);
+                    // Extract int8 weights INLINE from the compact nibbles (no `As` expand).
+                    // Nb is indexed 0..31 per 2-sub pair; sub0 = low nibble, sub1 = high. The
+                    // 4 int8 of this A-frag = 4 contiguous nibble bytes read as an int, masked.
+                    int n0 = *reinterpret_cast<const int *>(&Nb[cur][r][kk + t4 * 4]);
+                    int n1 = *reinterpret_cast<const int *>(&Nb[cur][r + 8][kk + t4 * 4]);
+                    a0[rf] = sub == 0 ? (n0 & 0x0F0F0F0F) : ((n0 >> 4) & 0x0F0F0F0F);
+                    a1[rf] = sub == 0 ? (n1 & 0x0F0F0F0F) : ((n1 >> 4) & 0x0F0F0F0F);
                 }
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf) {
@@ -2683,8 +2670,10 @@ __global__ void __launch_bounds__(8 * 32, 2)
                         const int row = wrow0 + rf * 16 + rl;
                         const int tok = wtok0 + cf * 8 + t4 * 2 + (e & 1);
                         int acc = 0;
-                        for (int kk = 0; kk < 32; ++kk)
-                            acc += (int)As[cur][row][kb + kk] * (int)Bs[cur][tok][kb + kk];
+                        for (int kk = 0; kk < 32; ++kk) {
+                            int wnib = sub == 0 ? (Nb[cur][row][kk] & 0x0F) : (Nb[cur][row][kk] >> 4);
+                            acc += wnib * (int)Bs[cur][tok][kb + kk];
+                        }
                         d[rf][cf][e] = acc;
                     }
 #endif
@@ -2719,7 +2708,7 @@ __global__ void __launch_bounds__(8 * 32, 2)
 }
 
 // Gate for the fused direct-Q4_K MMQ (no repack). DEFAULT ON: on an RTX 3070 Ti (sm_86,
-// Qwen3-4B Q4_K_M, ctx2048 pp512) it is 399->269 ms prefill (1.48x) + 40->61 tok/s decode
+// Qwen3-4B Q4_K_M, ctx2048 pp512) it is 399->239 ms prefill (1.68x) + 40->61 tok/s decode
 // (1.52x, the freed 2.43 GB lets the f16 decode step-graph fit) vs the repack MMQ, and
 // bit-parity (gemm:q4_k_w8a8_tc OK vs the CPU f32 ref). When on, the launcher SKIPS the
 // int8 repack entirely (no 104ms cold pass, no ~3.3GB persistent duplicate — an ncu
