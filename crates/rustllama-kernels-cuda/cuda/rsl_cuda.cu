@@ -2314,6 +2314,171 @@ __global__ void __launch_bounds__(16 * 32, 2)
     }
 }
 
+// MMQ-class Q4_K W8A8 int8 GEMM: raw `mma.sync.m16n8k16.s32.s8.s8` with a REGISTER-
+// BLOCKED 32x32 per-warp tile (vs the 64x128 kernel's WMMA 16x32 per warp). Each warp
+// holds a 2x4 grid of m16n8 accumulators and REUSES each loaded A-frag across 4 token
+// col-frags + each B-frag across 2 weight row-frags, cutting the shared re-read the
+// nvcc-WMMA path can't (its bigger tiles spill). int8 frags load by direct shared
+// reads (ldmatrix is 16-bit only). Same repacked int8 wq + per-32 Q4_K scale fold →
+// bit-identical to the WMMA kernels. Block = BM(64) x BN(128), 8 warps (2 row x 4 col).
+__global__ void __launch_bounds__(8 * 32, 2)
+    gemm_q4_k_w8a8_mma_kernel(const signed char *__restrict__ wq,
+                              const float *__restrict__ wsc, const float *__restrict__ wmn,
+                              const signed char *__restrict__ xq, const float *__restrict__ xs,
+                              const int *__restrict__ xsum, float *__restrict__ out, int M,
+                              int K, int N) {
+    constexpr int BM = 64, BN = 128, KT = 2, WARPS = 8, KW = KT * 32;
+    constexpr int WM = 32, WN = 32;    // per-warp output tile
+    constexpr int RF = WM / 16;        // 2 weight row-frags (m16)
+    constexpr int CF = WN / 8;         // 4 token col-frags (n8)
+    constexpr int WCOLS = BN / WN;     // 4 warp-columns
+    __shared__ __align__(16) signed char As[2][BM][KW]; // 8 KB
+    __shared__ __align__(16) signed char Bs[2][BN][KW]; // 16 KB
+    __shared__ float dsc[2][BM][KT];
+    __shared__ float dmn[2][BM][KT];
+    __shared__ float xscl[2][BN][KT];
+    __shared__ int xsm[2][BN][KT];
+
+    const int rowBase = blockIdx.x * BM;
+    const int tokBase = blockIdx.y * BN;
+    const int warpId = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid = warpId * 32 + lane;
+    const int nthreads = WARPS * 32;
+    const int spr = K / 32;
+    const int wrow0 = (warpId / WCOLS) * WM; // 0 or 32 (row offset in block)
+    const int wtok0 = (warpId % WCOLS) * WN; // 0,32,64,96 (token offset in block)
+    const int gid = lane >> 2;               // 0..7 fragment group
+    const int t4 = lane & 3;                 // 0..3 thread-in-group
+
+    float cacc[RF][CF][4];
+#pragma unroll
+    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
+
+    const int nTiles = (spr + KT - 1) / KT;
+    rsl_gemm_q4k_stage_tile_cpasync<BM, BN, KT>(0, spr, M, N, K, rowBase, tokBase, tid, nthreads, wq,
+                                                wsc, wmn, xq, xs, xsum, &As[0][0][0], &Bs[0][0][0],
+                                                &dsc[0][0][0], &dmn[0][0][0], &xscl[0][0][0],
+                                                &xsm[0][0][0]);
+    __pipeline_commit();
+
+    for (int t = 0; t < nTiles; ++t) {
+        const int cur = t & 1;
+        const int gt = t * KT;
+        const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
+        if (t + 1 < nTiles) {
+            const int nxt = cur ^ 1;
+            rsl_gemm_q4k_stage_tile_cpasync<BM, BN, KT>(
+                (t + 1) * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads, wq, wsc, wmn, xq, xs, xsum,
+                &As[nxt][0][0], &Bs[nxt][0][0], &dsc[nxt][0][0], &dmn[nxt][0][0], &xscl[nxt][0][0],
+                &xsm[nxt][0][0]);
+            __pipeline_commit();
+        }
+        __pipeline_wait_prior((t + 1 < nTiles) ? 1 : 0);
+        __syncthreads();
+
+        for (int sub = 0; sub < nsub; ++sub) {
+            const int kb = sub * 32;
+            int d[RF][CF][4];
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) d[rf][cf][e] = 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                int a0[RF], a1[RF], b0[CF];
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf) {
+                    const int r = wrow0 + rf * 16 + gid;
+                    a0[rf] = *reinterpret_cast<const int *>(&As[cur][r][kb + kk + t4 * 4]);
+                    a1[rf] = *reinterpret_cast<const int *>(&As[cur][r + 8][kb + kk + t4 * 4]);
+                }
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf) {
+                    const int n = wtok0 + cf * 8 + gid;
+                    b0[cf] = *reinterpret_cast<const int *>(&Bs[cur][n][kb + kk + t4 * 4]);
+                }
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                            : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
+                              "=r"(d[rf][cf][3])
+                            : "r"(a0[rf]), "r"(a1[rf]), "r"(b0[cf]), "r"(d[rf][cf][0]),
+                              "r"(d[rf][cf][1]), "r"(d[rf][cf][2]), "r"(d[rf][cf][3]));
+                    }
+            }
+#else
+            // Scalar fallback (arch < sm_80 — never in the release list).
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int rl = (e >> 1) ? gid + 8 : gid;
+                        const int row = wrow0 + rf * 16 + rl;
+                        const int tok = wtok0 + cf * 8 + t4 * 2 + (e & 1);
+                        int acc = 0;
+                        for (int kk = 0; kk < 32; ++kk)
+                            acc += (int)As[cur][row][kb + kk] * (int)Bs[cur][tok][kb + kk];
+                        d[rf][cf][e] = acc;
+                    }
+#endif
+            // Fold each m16n8 accumulator element with the Q4_K per-32 scales.
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int rl = (e >> 1) ? gid + 8 : gid;
+                        const int row = wrow0 + rf * 16 + rl;         // 0..BM-1
+                        const int tok = wtok0 + cf * 8 + t4 * 2 + (e & 1); // 0..BN-1
+                        cacc[rf][cf][e] += xscl[cur][tok][sub] *
+                                           (dsc[cur][row][sub] * (float)d[rf][cf][e] -
+                                            dmn[cur][row][sub] * (float)xsm[cur][tok][sub]);
+                    }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int rl = (e >> 1) ? gid + 8 : gid;
+                const int mg = rowBase + wrow0 + rf * 16 + rl;
+                const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
+                if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[rf][cf][e];
+            }
+}
+
+// Process-wide toggle for the MMQ-class Q4_K GEMM (raw mma.sync, register-blocked) vs
+// the WMMA 64x128. DEFAULT ON: on an RTX 3070 Ti (sm_86) it is 0.450 -> 0.346 ms/call
+// (1.30x) on the 2048x4096x512 probe, parity-equal (bit-identical fold). The force
+// setter / `RUSTLLAMA_GEMM_Q4K_MMA=0` disables (A/B + fallback). Both kernels are
+// gated by the same `gemm:q4_k_w8a8_tc` parity verdict; this only picks the faster one.
+static int g_q4k_mma = -1;
+extern "C" void rsl_cuda_set_q4k_mma(int v) { g_q4k_mma = v; }
+static inline bool rsl_q4k_mma_on() {
+    if (g_q4k_mma >= 0) return g_q4k_mma != 0;
+    const char *e = getenv("RUSTLLAMA_GEMM_Q4K_MMA");
+    return !(e && e[0] == '0'); // default ON; =0 disables
+}
+
 // Quant pre-pass (emit xq + xs + xsum) + int8-TC GEMM, persistent scratch.
 extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
                                           const float *x, float *out, int M, int K,
@@ -2414,7 +2579,14 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
     dim3 block(32, RSL_Q4K_TC_WARPS);
     dim3 grid((unsigned)((M + RSL_Q4K_TC_BM - 1) / RSL_Q4K_TC_BM),
               (unsigned)((N + RSL_Q4K_TC_BN - 1) / RSL_Q4K_TC_BN));
-    if (wq && q4k128_mode && N >= 128) {
+    if (wq && rsl_q4k_mma_on() && N >= 128) {
+        // MMQ-class raw-mma.sync register-blocked kernel (A/B probe). Same grid as the
+        // 64x128 (BM=64, BN=128) but 8 warps (256 threads) with a 32x32 per-warp tile.
+        dim3 gmma((unsigned)((M + 63) / 64), (unsigned)((N + 127) / 128));
+        dim3 bmma(32, 8);
+        gemm_q4_k_w8a8_mma_kernel<<<gmma, bmma, 0, s->stream>>>(wq, wsc, wmn, xq, xs, xsum, out, M, K,
+                                                               N);
+    } else if (wq && q4k128_mode && N >= 128) {
         dim3 g128((unsigned)((M + 63) / 64), (unsigned)((N + 127) / 128));
         dim3 b128(32, 16);
         gemm_q4_k_w8a8_tc_64x128_cpasync_kernel<<<g128, b128, 0, s->stream>>>(
