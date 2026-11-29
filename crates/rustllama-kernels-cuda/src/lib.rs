@@ -9194,6 +9194,26 @@ impl CudaMatvecCache {
         if pos as u32 > valid {
             return false; // mirror gap: caller seeds the prefill history / falls back
         }
+        // OOM fix for the DEFAULT (per-layer) decode path: the prefill-GEMM int8 repack
+        // caches (`q4k_repack` / `q6k_q80_pack`) are a ~GB duplicate of the weights that
+        // DECODE NEVER USES (decode runs the per-row packed matvec, not the batched
+        // GEMM). Built during prefill, they otherwise leave no room for this path's
+        // N-layer KV mirrors at large ctx on a VRAM-tight card — the 4B-on-8GB decode
+        // OOM. On the FIRST mirror alloc of the decode phase (layer 0, not yet resident),
+        // reclaim them ONCE if free VRAM can't hold all N layers' mirrors + a margin;
+        // they rebuild on the next prefill (a ~one-time per-prompt re-repack). Checked
+        // once per token (layer 0); the reset is idempotent (no-op once the repacks are
+        // gone), so after the first reclaim subsequent tokens free enough and skip it.
+        // Fail-open if the free-VRAM query is unavailable.
+        if layer_idx == 0 {
+            let mir_total = 2u64
+                * n_layers as u64
+                * (d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }) as u64;
+            let need = mir_total + 512 * 1024 * 1024;
+            if device_free_bytes(self.stream.device()).map_or(false, |f| f < need) {
+                self.stream.q8_0_repack_reset();
+            }
+        }
         let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * 4;
         let norm_bytes = (2 * d_model + 2 * head_dim + head_dim / 2) * 4;
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
