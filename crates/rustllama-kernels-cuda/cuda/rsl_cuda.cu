@@ -2391,6 +2391,11 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
                 if (nq) cudaFree(nq);
                 if (nsc) cudaFree(nsc);
                 if (nmn) cudaFree(nmn);
+                // The repack malloc failed (expected on a VRAM-tight card — e.g. a big
+                // KV mirror left no room). This is FAIL-CLOSED: the launcher uses the
+                // byte-staging double-buffer kernel instead. Clear the sticky OOM so a
+                // later rsl_cuda_check() doesn't print a misleading "out of memory".
+                cudaGetLastError();
             }
         }
     }
@@ -3799,6 +3804,9 @@ extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
             } else {
                 if (nq) cudaFree(nq);
                 if (nd) cudaFree(nd);
+                // Repack malloc failed (VRAM-tight). Fail-closed to byte staging; clear
+                // the sticky OOM so a later rsl_cuda_check() doesn't print it.
+                cudaGetLastError();
             }
         }
     }
@@ -4356,6 +4364,10 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
             } else {
                 if (nq) cudaFree(nq);
                 if (nd) cudaFree(nd);
+                // Repack malloc failed (VRAM-tight — e.g. a big KV mirror). Fail-closed
+                // to the batched matvec; clear the sticky OOM so a later rsl_cuda_check()
+                // doesn't print a misleading "out of memory".
+                cudaGetLastError();
             }
         }
     }
