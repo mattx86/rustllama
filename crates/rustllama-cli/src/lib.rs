@@ -684,6 +684,13 @@ pub enum Command {
         /// (Stage 1e-e).
         #[arg(long)]
         decode_split_fused: bool,
+        /// Fused direct-Q4_K MMQ vs int8-repack MMQ A/B: measure PREFILL ms with each
+        /// (fresh load per arm, so the repack arm re-incurs its ~3.3GB reclaim-thrash) and
+        /// persist the PERF verdict `gemm:q4_k_direct_faster`. Direct is the DEFAULT, so this
+        /// only flips to the repack MMQ where repack is >3% faster end-to-end (a VRAM-rich
+        /// card that never thrashes). CUDA-only; a first-load sub-stage (Stage 1e-g).
+        #[arg(long)]
+        q4k_direct: bool,
         /// FLOAT4 + depth-2-prefetch decode-flash A/B (`pipe4`): with the whole-decode
         /// step graph forced ON, measure DECODE tok/s with the split-fused kernel then
         /// pipe4 (vectorized K/V loads + register prefetch that hide the ~87%
@@ -1506,6 +1513,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             decode_pipeline,
             decode_split_fused,
             decode_flash_pipe4,
+            q4k_direct,
             kv_mirror_f16,
             moe_vram_margin,
             cacheblend,
@@ -1849,6 +1857,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             if decode_flash_pipe4 {
                 return cmd_tune_decode_flash_pipe4(&config_path, model, repeats);
+            }
+            if q4k_direct {
+                return cmd_tune_q4k_direct(&config_path, model, repeats);
             }
             if kv_mirror_f16 {
                 return cmd_tune_kv_mirror_f16(&config_path, model, repeats);
@@ -7303,6 +7314,122 @@ fn cmd_tune_decode_split_fused(
     Ok(())
 }
 
+/// `tune --q4k-direct`: A/B the fused direct-Q4_K MMQ vs the int8-repack MMQ by measured
+/// PREFILL ms and persist the PERF verdict `gemm:q4_k_direct_faster`, which
+/// `accel::q4k_direct_enabled` reads. Each arm is a `model bench` SUBPROCESS with
+/// `RUSTLLAMA_GEMM_Q4K_DIRECT=1/0` (the env wins over the verdict in `q4k_direct_enabled`),
+/// so it runs on the real serve-mirroring prefill path — which is what makes the repack's
+/// ~3.3GB reclaim-thrash cost visible, and which avoids the fresh-engine repack+device-
+/// resident hang an in-process A/B hit. Direct is the DEFAULT (tied/faster at the real model
+/// shapes per per-shape ncu, and it frees the repack's VRAM + cold pass), so this only flips
+/// to repack where repack is >3% faster end-to-end (a VRAM-rich card that never thrashes AND
+/// wins per-call). CUDA-only; off NVIDIA it skips and persists nothing (direct stays on).
+fn cmd_tune_q4k_direct(
+    config_path: &std::path::Path,
+    model_override: Option<String>,
+    repeats: u32,
+) -> anyhow::Result<()> {
+    let cfg = rustllama_config::load(config_path).unwrap_or_default();
+    let model_path = effective_model_path(model_override, &cfg, config_path)?;
+
+    println!("rustllama tune --q4k-direct");
+    println!("  model = {}", model_path.display());
+
+    if !rustllama_models::accel::cuda_active() {
+        println!(
+            "  → skipped (no active NVIDIA GPU) — the Q4_K direct/repack MMQ is CUDA-only; \
+             verdict left unset"
+        );
+        return Ok(());
+    }
+
+    // Run the A/B as `model bench` SUBPROCESSES with RUSTLLAMA_GEMM_Q4K_DIRECT=1/0 rather
+    // than an in-process fresh engine: the subprocess reuses the exact serve-mirroring
+    // prefill path (device-resident GPU GEMM), which is what makes the repack's real cost
+    // visible AND avoids the fresh-engine repack+device-resident hang. The env wins over the
+    // banked verdict in `accel::q4k_direct_enabled`, so each arm runs the kernel we ask for.
+    let exe = std::env::current_exe()?;
+    let reps = repeats.max(3).to_string();
+    let model_str = model_path.to_string_lossy().to_string();
+    let bench_prefill_ms = |direct: bool| -> Option<f64> {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "model",
+                "bench",
+                "--model",
+                &model_str,
+                "--ctx-size",
+                "2048",
+                "--prompt-tokens",
+                "512",
+                "--decode-tokens",
+                "16",
+                "--repeats",
+                &reps,
+            ])
+            .env("RUSTLLAMA_GEMM_Q4K_DIRECT", if direct { "1" } else { "0" })
+            .output()
+            .ok()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Parse "  prefill       : min   239.50 ms  median ...".
+        for line in text.lines() {
+            if line.contains("prefill") {
+                if let Some(j) = line.find("min") {
+                    let num: String = line[j + 3..]
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if let Ok(v) = num.parse::<f64>() {
+                        if v > 0.0 {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let direct_ms = bench_prefill_ms(true);
+    let repack_ms = bench_prefill_ms(false);
+
+    match (direct_ms, repack_ms) {
+        (Some(d), Some(r)) => {
+            // Direct wins ties (it also frees ~3.3GB); fall to repack only if it is >3%
+            // faster end-to-end — a VRAM-rich card that never thrashes AND wins per-call.
+            let fast = d < r * 1.03;
+            println!("  direct MMQ  = {d:.1} ms prefill");
+            println!(
+                "  repack MMQ  = {r:.1} ms prefill  ({:+.1}%)",
+                (r / d - 1.0) * 100.0
+            );
+            println!(
+                "  → {}",
+                if fast {
+                    "DIRECT — the fused direct MMQ wins here (and frees ~3.3GB)"
+                } else {
+                    "repack MMQ — it is >3% faster end-to-end on this device"
+                }
+            );
+            let name = rustllama_tuner::VERDICT_GEMM_Q4K_DIRECT_FASTER;
+            persist_kernel_verdicts(&[(name.to_string(), fast)])?;
+            println!("  → persisted verdict {name} = {fast}");
+        }
+        _ => {
+            println!(
+                "  → not measured (a `model bench` arm produced no prefill timing); \
+                 verdict left unset — direct stays default-on"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `tune --decode-flash-pipe4` (Stage 1e-f): A/B the FLOAT4 + depth-2-prefetch decode
 /// flash (`pipe4`) against the SPLIT-FUSED baseline and persist the PERF verdict
 /// `attn:decode_flash_pipe4_faster`, which — ANDed with the `attn:decode_flash_pipe4`
@@ -9775,6 +9902,17 @@ fn cmd_tune_all(
                 && t.kernel_build_id == build_id
         })
         .unwrap_or(false);
+    // Fused direct-Q4_K vs int8-repack MMQ prefill PERF verdict — build-stamped (a kernel-
+    // source edit changes both kernels' cost), its own (CUDA-only) key. `Some(false)`
+    // (repack measured faster) still counts as decided, so use `contains_key`.
+    let has_q4k_direct = cached
+        .as_ref()
+        .map(|t| {
+            t.kernel_verdicts
+                .contains_key(rustllama_tuner::VERDICT_GEMM_Q4K_DIRECT_FASTER)
+                && t.kernel_build_id == build_id
+        })
+        .unwrap_or(false);
     // Whole-mirror f16 KV perf verdict — build-stamped like dev-prefill, its own
     // (CUDA-only) key. `Some(false)` (measured no-win) still counts as decided, so
     // use `contains_key` (re-runs on a kernel-source/build change via build_id).
@@ -10067,6 +10205,30 @@ fn cmd_tune_all(
             &[],
         ) {
             tracing::warn!(error = %e, "stage 1e-f (decode-flash-pipe4 perf) failed; continuing");
+        }
+    }
+
+    println!();
+    println!(
+        "Stage 1e-g/10: q4k-direct perf (A/B fused direct-Q4_K MMQ vs the int8-repack MMQ by prefill ms)"
+    );
+    println!("--------");
+    if skip(has_q4k_direct) {
+        println!("(skipped: q4k-direct verdict already cached for this build)");
+    } else {
+        // End-to-end prefill A/B; CUDA-only (the stage self-skips off CUDA). Fresh load per
+        // arm so the repack arm re-incurs its ~3.3GB reclaim-thrash (the real cost an
+        // isolated-kernel A/B misses). Direct is the default, so this only flips to repack
+        // where repack is >3% faster. Subprocess for a clean GPU context.
+        if let Err(e) = run_tune_stage_subprocess(
+            config_path,
+            &model_clone_for_stages,
+            "--q4k-direct",
+            thorough,
+            "1e-g (q4k-direct perf)",
+            &[],
+        ) {
+            tracing::warn!(error = %e, "stage 1e-g (q4k-direct perf) failed; continuing");
         }
     }
 

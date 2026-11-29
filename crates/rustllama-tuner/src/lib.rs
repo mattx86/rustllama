@@ -213,6 +213,16 @@ pub const VERDICT_GEMM_Q8_0_F32: &str = "gemm:q8_0_f32";
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.
 pub const VERDICT_GEMM_Q4K_W8A8_TC: &str = "gemm:q4_k_w8a8_tc";
 
+/// Fused direct-Q4_K MMQ vs the int8-repack MMQ — a per-(system,model) END-TO-END
+/// prefill A/B (NOT an isolated-kernel probe: the repack's real cost is the ~3.3GB
+/// duplicate it reclaims+rebuilds each prefill under VRAM pressure, which an isolated
+/// GEMM A/B can't see). Banked by `cmd_tune_q4k_direct`. `accel::q4k_direct_enabled`
+/// reads it: `Some(false)` (repack measured clearly faster, e.g. a VRAM-rich card where
+/// it never thrashes AND wins per-call) ⇒ repack; `Some(true)` OR absent ⇒ direct
+/// (direct is tied/faster at real shapes AND frees the VRAM, so it is the DEFAULT —
+/// unlike the fail-closed TC gates, absence keeps direct ON).
+pub const VERDICT_GEMM_Q4K_DIRECT_FASTER: &str = "gemm:q4_k_direct_faster";
+
 /// Q8_0 int8 tensor-core PREFILL GEMM (W8A8, lossy; T3c). Graded by a FAIR W8A8
 /// probe (int8 activations) + the perf gate vs the f32 batched path, so it
 /// auto-enables only where correct AND faster. The Q8_0 analog of

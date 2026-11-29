@@ -689,6 +689,9 @@ fn try_gemm_q4k_w8a8_tc_batched(
     let Ok(mut guard) = cache.lock() else {
         return false;
     };
+    // Push the verdict-driven direct-vs-repack decision (gemm:q4_k_direct_faster), like
+    // the q8_0 64x128 tile override below. Default-on; a measured no-win falls to repack.
+    ck::set_q4k_direct(Some(q4k_direct_enabled()));
     guard.gemm_packed_batched_q4k_w8a8_tc(weight_key, w_bytes, x, out, m, k, n)
 }
 
@@ -11641,6 +11644,56 @@ pub fn set_decode_split_fused_force(v: Option<bool>) {
         Some(true) => 1,
     };
     DECODE_SPLIT_FUSED_FORCE.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+static Q4K_DIRECT_FORCE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+/// Force the fused direct-Q4_K MMQ (`Some(true)`) vs the int8-repack MMQ (`Some(false)`)
+/// for the current process — the `tune --q4k-direct` A/B harness only. `None` clears the
+/// override → `q4k_direct_enabled` falls back to the verdict / env default. Each arm sets
+/// this, reloads, measures prefill ms (the repack's real cost is the ~3.3GB reclaim-thrash
+/// a fresh load re-incurs).
+pub fn set_q4k_direct_force(v: Option<bool>) {
+    let code: i8 = match v {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    Q4K_DIRECT_FORCE.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Resolve the direct-vs-repack Q4_K prefill-GEMM decision. The `tune --q4k-direct` force
+/// wins; otherwise the end-to-end A/B verdict `gemm:q4_k_direct_faster` decides, DEFAULTING
+/// ON — direct is tied/faster at the real model shapes (per-shape ncu) AND frees the
+/// repack's VRAM + cold pass, so unlike the fail-closed TC gates, an ABSENT verdict keeps
+/// direct on; only a measured `Some(false)` (repack clearly faster, e.g. a VRAM-rich card
+/// that never thrashes) falls back to the repack MMQ.
+pub(crate) fn q4k_direct_enabled() -> bool {
+    match Q4K_DIRECT_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    // Env escape hatch — also how the `tune --q4k-direct` subprocess A/B forces each arm
+    // (it spawns `model bench` with RUSTLLAMA_GEMM_Q4K_DIRECT=0/1). Checked before the
+    // cached verdict so it always wins; the C++ launcher honors the same env on its own,
+    // but accel pushes the decision explicitly, so it must re-honor it here.
+    match std::env::var("RUSTLLAMA_GEMM_Q4K_DIRECT").ok().as_deref() {
+        Some("0") => return false,
+        Some("1") => return true,
+        _ => {}
+    }
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        // Raw-map read (not `kernel_verdict`, which collapses absent→false) so absence
+        // keeps direct ON.
+        !matches!(
+            load_kernel_verdicts_once()
+                .get(rustllama_tuner::VERDICT_GEMM_Q4K_DIRECT_FASTER)
+                .copied(),
+            Some(false)
+        )
+    })
 }
 
 static DECODE_FLASH_GQA_FORCE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);

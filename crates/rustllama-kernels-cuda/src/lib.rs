@@ -1241,6 +1241,9 @@ extern "C" {
     // Capture-safe override for the 64x128 fragment-direct prefill GEMM tile
     // (1 on / 0 off / -1 env). accel pushes the verdict-driven decision.
     fn rsl_cuda_set_gemm_64x128(v: c_int);
+    // Override for the fused direct-Q4_K MMQ vs the int8-repack MMQ prefill GEMM
+    // (1 direct / 0 repack / -1 env-default-on). accel pushes the verdict decision.
+    fn rsl_cuda_set_q4k_direct(v: c_int);
     // Eager pre-capture allocation of the split-KV fused decode scratch (partials +
     // per-head arrival counter). No-op unless the fused-split gate is on; MUST be
     // called OUTSIDE graph capture (cudaMalloc is illegal mid-capture). Best-effort.
@@ -3857,6 +3860,20 @@ pub fn set_gemm_64x128(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_gemm_64x128(v) }
+}
+
+/// Push the direct-vs-repack decision for the Q4_K prefill GEMM (`Some(true)` = the
+/// fused direct MMQ, `Some(false)` = the int8-repack MMQ, `None` = fall back to the
+/// `RUSTLLAMA_GEMM_Q4K_DIRECT` env, default-on). accel pushes the verdict decision
+/// (`gemm:q4_k_direct_faster`) before each batched Q4_K GEMM, like `set_gemm_64x128`.
+pub fn set_q4k_direct(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_q4k_direct(v) }
 }
 
 /// Fused split-KV decode attention (atomic last-block-combines) — standalone EAGER
