@@ -1101,8 +1101,11 @@ __device__ __forceinline__ float q4_k_row_dot_warp(const unsigned char *row,
     float acc = 0.0f;
     for (int b = 0; b < bpr; ++b) {
         const unsigned char *blk = row + b * 144;
-        float d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
-        float dmin = rsl_f16_bits_to_f32((unsigned short)blk[2] | ((unsigned short)blk[3] << 8));
+        // One 32-bit load for the two f16 block scales (blk is 144B-aligned); the
+        // low/high halves are blk[0..1]/blk[2..3] on little-endian ⇒ bit-exact.
+        const unsigned int ddm = *reinterpret_cast<const unsigned int *>(blk);
+        float d = rsl_f16_bits_to_f32((unsigned short)(ddm & 0xFFFFu));
+        float dmin = rsl_f16_bits_to_f32((unsigned short)(ddm >> 16));
         const unsigned char *sb = blk + 4;
         // This lane's group only (ggml get_scale_min_k4): two scales + two mins.
         unsigned char sc0, sc1, mn0, mn1;
@@ -1120,12 +1123,23 @@ __device__ __forceinline__ float q4_k_row_dot_warp(const unsigned char *row,
         const unsigned char *qc = blk + 16 + group * 32 + lbase; // this lane's 4 bytes
         const int x_lo = b * 256 + group * 64 + lbase;
         const int x_hi = x_lo + 32;
+        // Vectorized loads: one 32-bit weight load + two 128-bit activation loads
+        // instead of 4 byte + 8 scalar loads. The byte-wise form made this kernel
+        // L1tex/LSU-bound (~72% LSU vs ~32% DRAM); fewer, wider loads let it approach
+        // DRAM BW. qc is 4-byte aligned (blk @144B + 16 + lane*4); x_lo/x_hi are
+        // multiples of 4 floats → float4-aligned. Little-endian byte extract +
+        // identical arithmetic ⇒ bit-exact with the scalar form.
+        const unsigned int qw = *reinterpret_cast<const unsigned int *>(qc);
+        const float4 xl4 = *reinterpret_cast<const float4 *>(x + x_lo);
+        const float4 xh4 = *reinterpret_cast<const float4 *>(x + x_hi);
+        const float xls[4] = {xl4.x, xl4.y, xl4.z, xl4.w};
+        const float xhs[4] = {xh4.x, xh4.y, xh4.z, xh4.w};
         float dot_lo = 0.0f, dot_hi = 0.0f, xsum_lo = 0.0f, xsum_hi = 0.0f;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            unsigned char qb = qc[k];
-            float xl = x[x_lo + k];
-            float xh = x[x_hi + k];
+            unsigned char qb = (unsigned char)((qw >> (k * 8)) & 0xFFu);
+            float xl = xls[k];
+            float xh = xhs[k];
             dot_lo += (float)(qb & 0x0F) * xl;
             dot_hi += (float)(qb >> 4) * xh;
             xsum_lo += xl;
