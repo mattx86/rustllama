@@ -1261,6 +1261,119 @@ __device__ __forceinline__ float q4k_mmvq_partial(const unsigned char *wrow, con
     return acc;
 }
 
+// R ROWS PER BLOCK variant of the Q4_K body. ncu (RTX 3070 Ti, same 2560-row shape):
+// the Q4_K MMVQ sits at ~85% L1 throughput vs Q6_K's ~65% at equal registers/
+// occupancy — it is L1-bound, not DRAM-bound, and the L1 traffic is the f32
+// ACTIVATIONS: a super-block reads 1 KB of x from L1 against only 144 B of Q4_K weight
+// (210 B for Q6_K) → 7.1 vs 4.9 L1 bytes per DRAM byte, the same 1.46× as the DRAM
+// gap (57% vs 78%). Thread-map changes can't fix that ratio (re-coalescing x: 98 → 93
+// tok/s; warp-per-row: 97 → 64). Reusing each loaded x float4 (and its Σx) for R rows
+// divides the activation traffic per weight byte by R, losslessly. Same per-row math +
+// summation order as q4k_mmvq_partial (R=1 is bit-identical to it). Tail rows clamp
+// to the last valid row (branch-free loads; only valid rows are stored).
+template <int NW, int R>
+__device__ __forceinline__ void q4k_mmvq_partial_rows(const unsigned char *w0, size_t rstride,
+                                                      int nrows, const float *x, int bpr,
+                                                      int tid, float (&acc)[R]) {
+    const int t = tid & 15;
+    const int g = t >> 2;
+    const int j = t & 3;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 4; b < bpr; b += 2 * NW) {
+        const float *xb = x + b * 256 + g * 64 + j * 4;
+        const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+        const float4 a1 = *reinterpret_cast<const float4 *>(xb + 16);
+        const float4 a2 = *reinterpret_cast<const float4 *>(xb + 32);
+        const float4 a3 = *reinterpret_cast<const float4 *>(xb + 48);
+        const float al[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float ah[8] = {a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+        float slo = 0.0f, shi = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            slo += al[k];
+            shi += ah[k];
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = w0 + (size_t)rr * rstride + (size_t)b * 144;
+            const unsigned int ddm = *reinterpret_cast<const unsigned int *>(blk);
+            const float d = rsl_f16_bits_to_f32((unsigned short)(ddm & 0xFFFFu));
+            const float dmin = rsl_f16_bits_to_f32((unsigned short)(ddm >> 16));
+            unsigned char sc0, mn0, sc1, mn1;
+            q4k_get_scale_min(blk + 4, 2 * g, sc0, mn0);
+            q4k_get_scale_min(blk + 4, 2 * g + 1, sc1, mn1);
+            const unsigned char *qs = blk + 16 + g * 32 + j * 4;
+            const unsigned int q0 = *reinterpret_cast<const unsigned int *>(qs);
+            const unsigned int q1 = *reinterpret_cast<const unsigned int *>(qs + 16);
+            float dlo = 0.0f, dhi = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned int qw = (k < 4) ? q0 : q1;
+                const unsigned int qb = (qw >> ((k & 3) * 8)) & 0xFFu;
+                dlo += (float)(qb & 0x0F) * al[k];
+                dhi += (float)(qb >> 4) * ah[k];
+            }
+            acc[r] += d * ((float)sc0 * dlo + (float)sc1 * dhi) -
+                      dmin * ((float)mn0 * slo + (float)mn1 * shi);
+        }
+    }
+}
+
+// Block combine for R rows: per-row warp shfl-reduce → part[r][warp]; threads 0..R-1
+// sum their row's NW slots in fixed order (deterministic) and store valid rows.
+template <int NW, int R>
+__device__ __forceinline__ void mmvq_reduce_store_rows(float (&acc)[R], float *part,
+                                                       float *out_row0, int nrows, int tid) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        if (threadIdx.x == 0) part[r * NW + threadIdx.y] = a;
+    }
+    __syncthreads();
+    if (tid < nrows) {
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) s += part[tid * NW + i];
+        out_row0[tid] = s;
+    }
+}
+
+// Q4_K rows per block (RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4; default 2). Only with the default
+// NW=4 (a pinned RUSTLLAMA_MMVQ_NW forces 1 row) so the standalone + fused kernels
+// always pick the same body.
+static int rsl_q4k_rows() {
+    static int r = -1;
+    if (r < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q4K_MMVQ_ROWS");
+        const int v = e ? std::atoi(e) : 0;
+        r = (v == 1 || v == 2 || v == 4) ? v : 2;
+    }
+    return r;
+}
+
+// No __launch_bounds__ min-blocks cap: R=2 takes 56 regs (65% warps active), but
+// capping it at full occupancy (≤42 regs) SPILLS — kernel time ~1.75×, decode
+// 96 → 84 tok/s (the spill traffic reads as higher "DRAM %" in ncu).
+template <int R>
+__global__ void __launch_bounds__(32 * 4)
+matvec_q4_k_mmvq_rows_kernel(const unsigned char *w, const float *x, float *out, int M,
+                             int K) {
+    __shared__ float part[R * 4];
+    const int row0 = blockIdx.x * R;
+    const int nrows = min(R, M - row0);
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int bpr = K / 256;
+    const size_t rstride = (size_t)bpr * 144;
+    float acc[R];
+    q4k_mmvq_partial_rows<4, R>(w + (size_t)row0 * rstride, rstride, nrows, x, bpr, tid, acc);
+    mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid);
+}
+
 template <int NW>
 __global__ void __launch_bounds__(32 * NW)
 matvec_q4_k_mmvq_f32_kernel(const unsigned char *w, const float *x, float *out, int M,
@@ -1617,33 +1730,48 @@ struct RslMmvqMulti {
     const unsigned char *w[RSL_MMVQ_MULTI_MAX];
     float *out[RSL_MMVQ_MULTI_MAX];
     int m[RSL_MMVQ_MULTI_MAX];
+    int nblk[RSL_MMVQ_MULTI_MAX]; // blocks of this segment (m, or ceil(m/R) for Q4_K)
     int kind[RSL_MMVQ_MULTI_MAX];
 };
 
-template <int NW>
+// R = Q4_K rows per block (as the standalone entry: R > 1 only with NW == 4); Q6_K
+// segments stay one row per block.
+template <int NW, int R>
 __global__ void __launch_bounds__(32 * NW)
 matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K) {
-    __shared__ float part[NW];
-    int row = blockIdx.x;
+    __shared__ float part[NW * R];
+    int lb = blockIdx.x; // block index within the selected segment
     // Select the matrix with ternaries (no dynamic param-space indexing → no local
     // memory copy of the struct).
     const unsigned char *w = p.w[0];
     float *out = p.out[0];
-    int kind = p.kind[0];
-    if (row >= p.m[0]) {
-        row -= p.m[0];
+    int kind = p.kind[0], m = p.m[0];
+    if (lb >= p.nblk[0]) {
+        lb -= p.nblk[0];
         w = p.w[1];
         out = p.out[1];
         kind = p.kind[1];
-        if (row >= p.m[1]) {
-            row -= p.m[1];
+        m = p.m[1];
+        if (lb >= p.nblk[1]) {
+            lb -= p.nblk[1];
             w = p.w[2];
             out = p.out[2];
             kind = p.kind[2];
+            m = p.m[2];
         }
     }
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int bpr = K / 256;
+    if (R > 1 && kind == RSL_MMVQ_KIND_Q4_K) { // block-uniform
+        const int row0 = lb * R;
+        const size_t rstride = (size_t)bpr * 144;
+        float acc[R];
+        q4k_mmvq_partial_rows<NW, R>(w + (size_t)row0 * rstride, rstride, min(R, m - row0), x,
+                                     bpr, tid, acc);
+        mmvq_reduce_store_rows<NW, R>(acc, part, out + row0, min(R, m - row0), tid);
+        return;
+    }
+    const int row = lb;
     const float acc = (kind == RSL_MMVQ_KIND_Q6_K)
                           ? q6k_mmvq_partial<NW>(w + (size_t)row * bpr * 210, x, bpr, tid)
                           : q4k_mmvq_partial<NW>(w + (size_t)row * bpr * 144, x, bpr, tid);
@@ -1670,17 +1798,22 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
         n > RSL_MMVQ_MULTI_MAX || K <= 0 || (K % 256) != 0)
         return 1;
     RslMmvqMulti p;
-    long long total = 0;
+    long long total = 0; // blocks
+    const int nw = rsl_mmvq_nw(K / 256);
+    const int rows = nw == 4 ? rsl_q4k_rows() : 1; // same choice as the standalone Q4_K
     for (int i = 0; i < RSL_MMVQ_MULTI_MAX; ++i) {
         p.w[i] = nullptr;
         p.out[i] = nullptr;
         p.m[i] = 0;
+        p.nblk[i] = 0;
         p.kind[i] = RSL_MMVQ_KIND_Q4_K;
     }
     for (int i = 0; i < n; ++i) {
         if (!w[i] || !outs[i] || ms[i] <= 0) return 1;
+        int nblk = ms[i];
         if (kinds[i] == RSL_MMVQ_KIND_Q4_K) {
             if (!rsl_q4k_mmvq_on()) return 1;
+            nblk = (ms[i] + rows - 1) / rows;
         } else if (kinds[i] == RSL_MMVQ_KIND_Q6_K) {
             if (!rsl_q6k_mmvq_on()) return 1;
         } else {
@@ -1689,12 +1822,26 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
         p.w[i] = (const unsigned char *)w[i];
         p.out[i] = outs[i];
         p.m[i] = ms[i];
+        p.nblk[i] = nblk;
         p.kind[i] = kinds[i];
-        total += ms[i];
+        total += nblk;
     }
     if (total > 0x7FFFFFFF) return 1;
     cudaSetDevice(s->device);
-    RSL_MMVQ_LAUNCH(matvec_mmvq_multi_f32_kernel, (unsigned)total, s->stream, p, x, K);
+    const unsigned grid = (unsigned)total;
+    cudaStream_t st = s->stream;
+    if (rows == 4) {
+        matvec_mmvq_multi_f32_kernel<4, 4><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
+    } else if (rows == 2) {
+        matvec_mmvq_multi_f32_kernel<4, 2><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
+    } else {
+        switch (nw) {
+        case 5: matvec_mmvq_multi_f32_kernel<5, 1><<<grid, dim3(32, 5), 0, st>>>(p, x, K); break;
+        case 6: matvec_mmvq_multi_f32_kernel<6, 1><<<grid, dim3(32, 6), 0, st>>>(p, x, K); break;
+        case 8: matvec_mmvq_multi_f32_kernel<8, 1><<<grid, dim3(32, 8), 0, st>>>(p, x, K); break;
+        default: matvec_mmvq_multi_f32_kernel<4, 1><<<grid, dim3(32, 4), 0, st>>>(p, x, K); break;
+        }
+    }
     return rsl_cuda_check("rsl_cuda_matvec_mmvq_multi_f32");
 }
 extern "C" int rsl_cuda_matvec_q6_k_packed_f32_batched(rsl_cuda_stream *s, const void *w,
@@ -1788,6 +1935,17 @@ extern "C" int rsl_cuda_matvec_q4_k_packed_f32(rsl_cuda_stream *s, const void *w
     // back to the 1-warp kernel.
     if (rsl_q4k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0) {
         cudaSetDevice(s->device);
+        const int rows = rsl_mmvq_nw(K / 256) == 4 ? rsl_q4k_rows() : 1;
+        if (rows > 1) {
+            const unsigned grid = (unsigned)((M + rows - 1) / rows);
+            if (rows == 4)
+                matvec_q4_k_mmvq_rows_kernel<4><<<grid, dim3(32, 4), 0, s->stream>>>(
+                    (const unsigned char *)w, x, out, M, K);
+            else
+                matvec_q4_k_mmvq_rows_kernel<2><<<grid, dim3(32, 4), 0, s->stream>>>(
+                    (const unsigned char *)w, x, out, M, K);
+            return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_rows_f32");
+        }
         RSL_MMVQ_LAUNCH(matvec_q4_k_mmvq_f32_kernel, (unsigned)M, s->stream,
                         (const unsigned char *)w, x, out, M, K);
         return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_f32");

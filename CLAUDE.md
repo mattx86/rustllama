@@ -131,6 +131,8 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   **MMVQ-style f32 matvec** — one row per 4-warp block, 8 super-blocks of weight
   loads in flight, for Q4_K and Q6_K; graph-capturable, graded vs the CPU ref;
   `RUSTLLAMA_Q4K_MMVQ=0` / `RUSTLLAMA_Q6K_MMVQ=0` fall back to the 1-warp kernel;
+  Q4_K runs 2 rows per block so each f32 activation load serves both rows (it was
+  L1-bound on activation reads, not DRAM-bound) — `RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4`;
   the decode block runs q/k/v and gate/up each as ONE fused multi-matrix MMVQ
   launch, mixed Q4_K/Q6_K, bit-identical to the separate launches —
   `RUSTLLAMA_MMVQ_FUSE=0` disables; decode attention over the f16 KV mirror is
