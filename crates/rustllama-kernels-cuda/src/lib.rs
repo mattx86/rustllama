@@ -433,6 +433,19 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // W4A8 fused twin (one int8 quant pass of x; Q4_K rows via DP4A). Same codes.
+    fn rsl_cuda_matvec_mmvq_multi_w4a8(
+        s: *mut RslCudaStreamRaw,
+        n: c_int,
+        w: *const *const c_void,
+        kinds: *const c_int,
+        outs: *const *mut f32,
+        ms: *const c_int,
+        x: *const f32,
+        k: c_int,
+    ) -> c_int;
+    // Pre-size the int8-activation scratch for K ≤ max_k (call OUTSIDE capture).
+    fn rsl_cuda_ensure_q4k_act_scratch(s: *mut RslCudaStreamRaw, max_k: c_int) -> c_int;
     // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x).
     // Returns 0 = launched, 1 = not handled (caller runs separate matvecs).
     fn rsl_cuda_matvec_mmvq_multi_f32(
@@ -2784,6 +2797,21 @@ pub unsafe fn matvec_mmvq_multi_f32(
     x: *const f32,
     k: usize,
 ) -> Result<bool, CudaError> {
+    unsafe { matvec_mmvq_multi(stream, mats, x, k, false) }
+}
+
+/// [`matvec_mmvq_multi_f32`] with an int8 choice: `int8 = true` quantizes `x` once
+/// and runs the Q4_K segments through the LOSSY W4A8 DP4A body (Q6_K segments stay
+/// f32) — the fused twin of [`matvec_q4_k_w4a8`]. `Ok(false)` = not handled (no Q4_K
+/// segment, gates off, or mid-capture without the pre-sized int8 scratch).
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn matvec_mmvq_multi(
+    stream: &CudaStream,
+    mats: &[(bool, *const c_void, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+    int8: bool,
+) -> Result<bool, CudaError> {
     if mats.is_empty() || mats.len() > 3 {
         return Ok(false);
     }
@@ -2797,8 +2825,13 @@ pub unsafe fn matvec_mmvq_multi_f32(
         outs[i] = op;
         ms[i] = m as c_int;
     }
+    let entry = if int8 {
+        rsl_cuda_matvec_mmvq_multi_w4a8
+    } else {
+        rsl_cuda_matvec_mmvq_multi_f32
+    };
     let rc = unsafe {
-        rsl_cuda_matvec_mmvq_multi_f32(
+        entry(
             stream.raw(),
             mats.len() as c_int,
             w.as_ptr(),
@@ -3124,6 +3157,18 @@ fn q8_repack_decode_enabled() -> bool {
 /// env-gated off) for a non-MIG ncu box where the fused kernel could be retuned to
 /// win; the same wall applies to qkv fusion (not built). Same launch-overhead-vs-
 /// real-kernel-time trap as the whole-step graph + the 128x128 GEMM tile.
+/// A/B override for the Q4_K W4A8 (int8-activation, LOSSY) decode matvecs:
+/// `RUSTLLAMA_Q4K_W4A8=0` forces the lossless f32 MMVQ, `=1` forces W4A8; unset ⇒
+/// the on-device `matvec:q4_k_w4a8` verdict decides (fail-closed).
+fn q4k_w4a8_override() -> Option<bool> {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("RUSTLLAMA_Q4K_W4A8").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+}
+
 fn decode_fused_gate_up_enabled() -> bool {
     static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EN.get_or_init(|| {
@@ -6077,6 +6122,10 @@ pub struct CudaMatvecCache {
     // the caller's `q4k_w4a8_enabled()` decision; forced OFF in the graph twin
     // (the W4A8 wrapper synchronizes, so it is not CUDA-graph-capturable).
     q4k_w4a8: bool,
+    // The process-wide W4A8 decision for the GRAPH decode paths (the eager block
+    // gets it per call): `q4k_w4a8_enabled()` pushed by accel.rs before the graph
+    // entries. W4A8 is capturable now (int8 scratch pre-sized before capture).
+    q4k_w4a8_allowed: bool,
     // Device-resident PREFILL block (the batched prefill twin of the decode #2
     // block). The caller sets these per-model from the prefill-GEMM verdicts
     // before `prefill_attn_block_f32`, so the batched device-I/O GEMM selects the
@@ -6234,6 +6283,7 @@ impl CudaMatvecCache {
             prefill_step_graph_key: None,
             d_pos: None,
             q4k_w4a8: false,
+            q4k_w4a8_allowed: false,
             prefill_q8_0_w8a8_tc: false,
             prefill_q8_0_f32: false,
             prefill_q4_k_w8a8_tc: false,
@@ -7173,11 +7223,19 @@ impl CudaMatvecCache {
     /// `x_dev` (≥ `k` f32) and `out_dev` (≥ `m` f32) are live device pointers on
     /// this cache's stream for the call; the wrapper synchronizes before return.
     #[allow(clippy::too_many_arguments)]
+    /// Push the process-wide Q4_K W4A8 decision (`q4k_w4a8_enabled()`) for the
+    /// GRAPH decode paths; call before `decode_attn_block_f32_graph` /
+    /// `decode_step_graph_f32` (it is read at capture time).
+    pub fn set_q4k_w4a8_allowed(&mut self, on: bool) {
+        self.q4k_w4a8_allowed = on;
+    }
+
     /// Several decode projections that read the SAME device input `x_dev` (length
     /// `k`): q/k/v off the attn-norm, gate/up off the ffn-norm. Each entry is
     /// `(kind, weight_key, weight_bytes, out_dev, m)`. When every matrix is Q4_K /
-    /// Q6_K (and the lossy W4A8 path isn't selected) they run as ONE fused MMVQ
-    /// launch — bit-identical to the separate MMVQ matvecs, minus the per-launch
+    /// Q6_K they run as ONE fused MMVQ launch (with W4A8 selected: one int8 quant
+    /// pass + the DP4A body on the Q4_K rows) — bit-identical to the separate
+    /// matvecs of the same flavor, minus the per-launch
     /// ramp/tail that left the small k/v projections under-filling the GPU.
     /// Otherwise (other kinds, `RUSTLLAMA_MMVQ_FUSE=0`, …) it runs the separate
     /// `matvec_packed_dev_io` calls. Plain launches only → graph-capturable.
@@ -7198,12 +7256,7 @@ impl CudaMatvecCache {
                 m > 0
                     && !out.is_null()
                     && bytes.len() >= m * kind.row_bytes(k)
-                    && match kind {
-                        CudaPackedKind::Q6_K => true,
-                        // W4A8 (lossy, verdict-gated, eager-only) keeps its own kernel.
-                        CudaPackedKind::Q4_K => !self.q4k_w4a8,
-                        _ => false,
-                    }
+                    && matches!(kind, CudaPackedKind::Q6_K | CudaPackedKind::Q4_K)
             });
         if fusable
             && mats
@@ -7222,8 +7275,10 @@ impl CudaMatvecCache {
             }
             // SAFETY: weights are cached device buffers sized (m,k); x/outs are
             // caller-guaranteed live device pointers on this stream.
+            // W4A8 selected (lossy, verdict-gated): one int8 quant pass for the group.
+            let int8 = self.q4k_w4a8;
             if let Ok(true) =
-                unsafe { matvec_mmvq_multi_f32(&self.stream, &fm[..mats.len()], x_dev, k) }
+                unsafe { matvec_mmvq_multi(&self.stream, &fm[..mats.len()], x_dev, k, int8) }
             {
                 return true;
             }
@@ -7618,7 +7673,7 @@ impl CudaMatvecCache {
     ) -> bool {
         // Record the per-call W4A8 preference the matvecs below read. Eager path
         // only — the graph twin forces this OFF (W4A8 is not capturable).
-        self.q4k_w4a8 = w4a8_q4k;
+        self.q4k_w4a8 = q4k_w4a8_override().unwrap_or(w4a8_q4k);
         let d_q = n_heads * head_dim;
         let d_kv = n_kv_heads * head_dim;
         let d_ff = dense_ffn.as_ref().map(|f| f.3).unwrap_or(0);
@@ -9287,10 +9342,9 @@ impl CudaMatvecCache {
         upload_hidden: bool,
         download_hidden: bool,
     ) -> bool {
-        // A1: the W4A8 matvec synchronizes internally, so it is NOT CUDA-graph
-        // capturable — force the flag off for the whole captured chain so the
-        // Q4_K matvecs stay on the bit-exact f32 warp kernel.
-        self.q4k_w4a8 = false;
+        // W4A8 per the pushed verdict (or the A/B override). Capturable: its int8
+        // scratch is pre-sized below, before capture.
+        self.q4k_w4a8 = q4k_w4a8_override().unwrap_or(self.q4k_w4a8_allowed);
         let d_q = n_heads * head_dim;
         let d_kv = n_kv_heads * head_dim;
         let d_ff = dense_ffn.as_ref().map(|f| f.3).unwrap_or(0);
@@ -9482,6 +9536,12 @@ impl CudaMatvecCache {
         unsafe {
             rsl_cuda_ensure_fd_scratch(self.stream.raw(), n_heads as c_int, head_dim as c_int);
         }
+        // Likewise the W4A8 int8-activation scratch (largest K this layer quantizes);
+        // short ⇒ the captured W4A8 entries degrade to the f32 MMVQ, never malloc.
+        if self.q4k_w4a8 {
+            let max_k = d_model.max(d_q).max(d_ff);
+            unsafe { rsl_cuda_ensure_q4k_act_scratch(self.stream.raw(), max_k as c_int) };
+        }
         // ================= BEGIN CAPTURE =================
         if !graph_begin_capture(&self.stream) {
             return false;
@@ -9664,9 +9724,9 @@ impl CudaMatvecCache {
         max_ctx: usize,
         rms_eps: f32,
     ) -> bool {
-        // W4A8 self-syncs ⇒ uncapturable; force the bit-exact f32 warp matvec for
-        // the whole step (same invariant as the per-layer graph).
-        self.q4k_w4a8 = false;
+        // W4A8 per the pushed verdict (or the A/B override); its int8 scratch is
+        // pre-sized at the pre-capture point below.
+        self.q4k_w4a8 = q4k_w4a8_override().unwrap_or(self.q4k_w4a8_allowed);
         // The whole-step graph supports BOTH an f32 and an f16 KV mirror (the f16
         // scatter/flash dpos kernels + the f16->f32 drain below), so the fast-prefill
         // f16 mirror no longer forecloses it. Still decline AirLLM layer streaming (a
@@ -9908,6 +9968,10 @@ impl CudaMatvecCache {
             // there), and prefill no longer reliably hits its own prealloc. Best-effort:
             // on failure the dpos split branch simply falls through to the pipe kernel.
             rsl_cuda_ensure_fd_scratch(self.stream.raw(), n_heads as c_int, head_dim as c_int);
+            if self.q4k_w4a8 {
+                let max_k = d_model.max(d_q).max(d_ff);
+                rsl_cuda_ensure_q4k_act_scratch(self.stream.raw(), max_k as c_int);
+            }
             // Shared activation-slab ptrs (offset-0 hidden carries the residual
             // across layers; the chain overwrites the rest per layer).
             let (o_hidden, o_hnorm, o_q, o_k, o_v, o_attn, o_o, o_hn2) = (

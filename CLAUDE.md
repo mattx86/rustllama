@@ -137,7 +137,11 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   launch, mixed Q4_K/Q6_K, bit-identical to the separate launches —
   `RUSTLLAMA_MMVQ_FUSE=0` disables; decode attention over the f16 KV mirror is
   split-KV and GQA-group-shared, K/V read once per KV head —
-  `RUSTLLAMA_DECODE_F16_GQA=0` / `RUSTLLAMA_DECODE_F16_SPLIT=0` step back):
+  `RUSTLLAMA_DECODE_F16_GQA=0` / `RUSTLLAMA_DECODE_F16_SPLIT=0` step back; the Q4_K
+  decode matvecs can also run **W4A8** (int8 activations, LOSSY, graph-capturable +
+  fused — one quant pass per q/k/v or gate/up group), auto-enabled only where the
+  `matvec:q4_k_w4a8` verdict is correct AND faster, `RUSTLLAMA_Q4K_W4A8=0|1` to
+  override — a WASH on Ampere vs the 2-row f32 kernel, so it auto-disables there):
   **int8 tensor cores** (`gemm_q4_k_w8a8_tc`, nvcuda::wmma
   s8, W8A8 — LOSSY, graded vs a fair W8A8 ref, `kernel_verdict("gemm:q4_k_w8a8_tc")`,
   enabled only where it beats the f32 GEMM) then the **register-blocked f32 GEMM**

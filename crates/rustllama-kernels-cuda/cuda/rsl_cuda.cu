@@ -1388,17 +1388,13 @@ matvec_q4_k_mmvq_f32_kernel(const unsigned char *w, const float *x, float *out, 
 
 // W4A8 twin: int8 activations (the q4k_quant_act pre-pass → xq + per-32 scale xs),
 // DP4A dots. Same thread mapping; the 4 int8 act words are 16 B vs 64 B of f32.
-__global__ void __launch_bounds__(32 * Q4K_MMVQ_WARPS)
-matvec_q4_k_w4a8_mmvq_kernel(const unsigned char *w, const signed char *xq,
-                             const float *xs, float *out, int M, int K) {
-    __shared__ float part[Q4K_MMVQ_WARPS];
-    const int row = blockIdx.x;
-    const int tid = threadIdx.y * 32 + threadIdx.x;
+// One thread's W4A8 partial of a Q4_K row (row base `wrow`); 4-warp block map.
+__device__ __forceinline__ float q4k_w4a8_partial(const unsigned char *wrow,
+                                                  const signed char *xq, const float *xs,
+                                                  int bpr, int tid) {
     const int t = tid & 15, g = t >> 2, j = t & 3;
-    const int bpr = K / 256;
-    const unsigned char *wrow = w + (size_t)row * bpr * 144;
     float acc = 0.0f;
-    for (int b = tid >> 4; b < bpr; b += 8) {
+    for (int b = tid >> 4; b < bpr; b += 2 * Q4K_MMVQ_WARPS) {
         const unsigned char *blk = wrow + (size_t)b * 144;
         const unsigned int ddm = *reinterpret_cast<const unsigned int *>(blk);
         const float d = rsl_f16_bits_to_f32((unsigned short)(ddm & 0xFFFFu));
@@ -1424,17 +1420,18 @@ matvec_q4_k_w4a8_mmvq_kernel(const unsigned char *w, const signed char *xq,
         acc += xlo * (d * (float)sc0 * (float)dlo - dmin * (float)mn0 * (float)slo) +
                xhi * (d * (float)sc1 * (float)dhi - dmin * (float)mn1 * (float)shi);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        acc += __shfl_down_sync(0xffffffffu, acc, off);
-    if (threadIdx.x == 0) part[threadIdx.y] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        float s = 0.0f;
-#pragma unroll
-        for (int i = 0; i < Q4K_MMVQ_WARPS; ++i) s += part[i];
-        out[row] = s;
-    }
+    return acc;
+}
+
+__global__ void __launch_bounds__(32 * Q4K_MMVQ_WARPS)
+matvec_q4_k_w4a8_mmvq_kernel(const unsigned char *w, const signed char *xq,
+                             const float *xs, float *out, int M, int K) {
+    __shared__ float part[Q4K_MMVQ_WARPS];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int bpr = K / 256;
+    const float acc = q4k_w4a8_partial(w + (size_t)row * bpr * 144, xq, xs, bpr, tid);
+    mmvq_reduce_store<Q4K_MMVQ_WARPS>(acc, part, out + row, tid);
 }
 
 // Q6_K: 210 B / 256-weight super-block. K % 256 == 0.
@@ -5436,9 +5433,41 @@ extern "C" void rsl_cuda_q8_0_repack_reset(rsl_cuda_stream *s) {
 // Σ(nibble·xq) − dmin·mn·Σxq). The int8 dot is exact; only the activation int8
 // rounding is lossy vs f32, so it is graded vs the FAIR W8A8 reference + perf-gated
 // (verdict `matvec:q4_k_w4a8`), auto-enabled only where correct AND faster than the
-// f32 matvec. Eager decode only: the scratch growth can cudaFree, so the graph
-// twins force it off. K % 256 == 0.
+// f32 matvec. Graph-capturable: the int8 scratch is pre-sized before capture
+// (rsl_cuda_ensure_q4k_act_scratch), and a mid-capture short-scratch entry degrades
+// to the f32 MMVQ instead of growing it. K % 256 == 0.
+//
+// NOTE (RTX 3070 Ti, Qwen3-4B): with the 2-row f32 MMVQ already amortizing the
+// activation L1 traffic, W4A8 was a WASH on this box (decode within ±0.5% either way
+// at ctx 512/2048/8192; the probe's 4096² perf gate reads ~SLOW), so the verdict
+// auto-disables it here. The 4× smaller activations still matter where f32 stays
+// activation-bound (less L1, larger K), so it self-enables there — fail-closed.
 // ============================================================
+
+// CUDA-graph capturability: the int8-activation scratch (xq / xs) is grown by
+// rsl_q4k_ensure_scratch, which cudaFree/cudaMallocs — illegal mid-capture. So the
+// graph decode paths pre-size it (rsl_cuda_ensure_q4k_act_scratch, called before
+// capture with the layer's largest K), and inside a capture a W4A8 entry whose
+// scratch is short does NOT allocate: it degrades to the f32 MMVQ (standalone) or
+// reports not-handled (fused). Reuse is safe across the captured matvecs: they are
+// serialized on s->stream, so each quant pass runs after the previous dot read xq.
+static bool rsl_stream_capturing(rsl_cuda_stream *s) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(s->stream, &cap);
+    return cap != cudaStreamCaptureStatusNone;
+}
+static bool rsl_q4k_act_scratch(rsl_cuda_stream *s, int K) {
+    const size_t ne = (size_t)K, nsub = (size_t)(K / 32);
+    if (s->q4k_act_xq && s->q4k_act_xs && s->q4k_act_xq_cap >= ne && s->q4k_act_xs_cap >= nsub)
+        return true;
+    if (rsl_stream_capturing(s)) return false; // never allocate mid-capture
+    return rsl_q4k_ensure_scratch(s, ne, nsub, 0) == 0;
+}
+extern "C" int rsl_cuda_ensure_q4k_act_scratch(rsl_cuda_stream *s, int max_k) {
+    if (!s || max_k <= 0) return -1;
+    cudaSetDevice(s->device);
+    return rsl_q4k_act_scratch(s, max_k) ? 0 : -2;
+}
 
 // Quant pre-pass (N=1) + the W4A8 decode matvec, reusing the persistent scratch.
 extern "C" int rsl_cuda_matvec_q4_k_w4a8(rsl_cuda_stream *s, const void *w,
@@ -5447,10 +5476,12 @@ extern "C" int rsl_cuda_matvec_q4_k_w4a8(rsl_cuda_stream *s, const void *w,
         return -1;
     cudaSetDevice(s->device);
     size_t ne = (size_t)K;        // single activation row
-    size_t nsub = (size_t)(K / 32);
     // No xsum scratch: the matvec computes the per-lane Σ-acts via DP4A in-kernel.
-    if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0)
+    if (!rsl_q4k_act_scratch(s, K)) {
+        // Mid-capture with a short scratch: the lossless f32 MMVQ instead (capturable).
+        if (rsl_stream_capturing(s)) return rsl_cuda_matvec_q4_k_packed_f32(s, w, x, out, M, K);
         return -2;
+    }
     signed char *xq = s->q4k_act_xq;
     float *xs = s->q4k_act_xs;
     dim3 qb(32, 8);
@@ -5459,6 +5490,89 @@ extern "C" int rsl_cuda_matvec_q4_k_w4a8(rsl_cuda_stream *s, const void *w,
     matvec_q4_k_w4a8_mmvq_kernel<<<(unsigned)M, dim3(32, Q4K_MMVQ_WARPS), 0, s->stream>>>(
         (const unsigned char *)w, xq, xs, out, M, K);
     return rsl_cuda_check("rsl_cuda_matvec_q4_k_w4a8");
+}
+
+// Fused multi-matrix twin of the above for the decode q/k/v and gate/up groups: ONE
+// int8 quant pass of the shared input, then ONE launch where Q4_K segments run the
+// W4A8 DP4A body (q4k_w4a8_partial) and Q6_K segments the f32 MMVQ body — 4× less
+// activation traffic on the Q4_K rows, which were L1-bound on f32 activation reads.
+// One row per 4-warp block for both kinds. Lossy on the Q4_K rows exactly like the
+// standalone W4A8 (same body + reduction ⇒ bit-identical to it).
+__global__ void __launch_bounds__(32 * Q4K_MMVQ_WARPS)
+matvec_mmvq_multi_w4a8_kernel(RslMmvqMulti p, const float *x, const signed char *xq,
+                              const float *xs, int K) {
+    __shared__ float part[Q4K_MMVQ_WARPS];
+    int row = blockIdx.x;
+    const unsigned char *w = p.w[0];
+    float *out = p.out[0];
+    int kind = p.kind[0];
+    if (row >= p.nblk[0]) {
+        row -= p.nblk[0];
+        w = p.w[1];
+        out = p.out[1];
+        kind = p.kind[1];
+        if (row >= p.nblk[1]) {
+            row -= p.nblk[1];
+            w = p.w[2];
+            out = p.out[2];
+            kind = p.kind[2];
+        }
+    }
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int bpr = K / 256;
+    const float acc =
+        (kind == RSL_MMVQ_KIND_Q6_K)
+            ? q6k_mmvq_partial<Q4K_MMVQ_WARPS>(w + (size_t)row * bpr * 210, x, bpr, tid)
+            : q4k_w4a8_partial(w + (size_t)row * bpr * 144, xq, xs, bpr, tid);
+    mmvq_reduce_store<Q4K_MMVQ_WARPS>(acc, part, out + row, tid);
+}
+
+// Same contract as rsl_cuda_matvec_mmvq_multi_f32 (0 = launched, 1 = not handled):
+// not handled when there's no Q4_K segment, the fuse/MMVQ gates are off, or (mid-
+// capture) the int8 scratch isn't pre-sized.
+extern "C" int rsl_cuda_matvec_mmvq_multi_w4a8(rsl_cuda_stream *s, int n,
+                                               const void *const *w, const int *kinds,
+                                               float *const *outs, const int *ms,
+                                               const float *x, int K) {
+    if (!rsl_mmvq_fuse_on() || !s || !w || !kinds || !outs || !ms || !x || n < 1 ||
+        n > RSL_MMVQ_MULTI_MAX || K <= 0 || (K % 256) != 0)
+        return 1;
+    RslMmvqMulti p;
+    long long total = 0;
+    bool any_q4 = false;
+    for (int i = 0; i < RSL_MMVQ_MULTI_MAX; ++i) {
+        p.w[i] = nullptr;
+        p.out[i] = nullptr;
+        p.m[i] = 0;
+        p.nblk[i] = 0;
+        p.kind[i] = RSL_MMVQ_KIND_Q4_K;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!w[i] || !outs[i] || ms[i] <= 0) return 1;
+        if (kinds[i] == RSL_MMVQ_KIND_Q4_K) {
+            any_q4 = true;
+        } else if (kinds[i] == RSL_MMVQ_KIND_Q6_K) {
+            if (!rsl_q6k_mmvq_on()) return 1;
+        } else {
+            return 1;
+        }
+        p.w[i] = (const unsigned char *)w[i];
+        p.out[i] = outs[i];
+        p.m[i] = ms[i];
+        p.nblk[i] = ms[i];
+        p.kind[i] = kinds[i];
+        total += ms[i];
+    }
+    if (!any_q4 || total > 0x7FFFFFFF) return 1;
+    cudaSetDevice(s->device);
+    if (!rsl_q4k_act_scratch(s, K)) return 1;
+    signed char *xq = s->q4k_act_xq;
+    float *xs = s->q4k_act_xs;
+    q4k_quant_act_kernel<<<(unsigned)((K / 32 + 7) / 8), dim3(32, 8), 0, s->stream>>>(
+        x, xq, xs, nullptr, K);
+    matvec_mmvq_multi_w4a8_kernel<<<(unsigned)total, dim3(32, Q4K_MMVQ_WARPS), 0, s->stream>>>(
+        p, x, xq, xs, K);
+    return rsl_cuda_check("rsl_cuda_matvec_mmvq_multi_w4a8");
 }
 
 // ============================================================

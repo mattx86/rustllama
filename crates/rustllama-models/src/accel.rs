@@ -12734,6 +12734,9 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // Whole-mirror f16 KV: set BEFORE the seed (same shared-mirror dtype as the
     // eager/prefill paths); the captured graph then reads/writes an f16 mirror.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Q4_K W4A8 decode matvecs (lossy, verdict-gated) are graph-capturable now; push
+    // the decision BEFORE capture so the graph records it.
+    g.set_q4k_w4a8_allowed(q4k_w4a8_enabled());
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror. The graph
     // method seeds the mirror's prefill history then captures + replays the block.
@@ -12912,6 +12915,8 @@ pub fn try_decode_step_cuda_graph_f32(
     // flash kernels (the .cu dpos entry orders the pipe4 branch first). Pushed before
     // capture so the graph records it; shares the split-fused scratch (no extra alloc).
     ck::set_decode_flash_pipe4(Some(decode_flash_pipe4_enabled()));
+    // Q4_K W4A8 decode matvecs (lossy, verdict-gated): pushed before capture likewise.
+    g.set_q4k_w4a8_allowed(q4k_w4a8_enabled());
     let ok = unsafe {
         g.decode_step_graph_f32(
             layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model, pos,
