@@ -127,8 +127,11 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   the ~2.3× prefill win): prefill was matvec-compute-bound, so the batched Q4_K
   matvec routes through a **weight-reusing tiled GEMM** instead of a per-token
   re-streaming matvec. Two kernels, both verdict + perf-gated like the TC paths,
-  tried in order on the batched path (`n >= 16`, decode/single-row stays on the
-  bit-exact warp matvec): **int8 tensor cores** (`gemm_q4_k_w8a8_tc`, nvcuda::wmma
+  tried in order on the batched path (`n >= 16`; decode/single-row runs the
+  **MMVQ-style f32 matvec** — one row per 4-warp block, 8 super-blocks of weight
+  loads in flight, for Q4_K and Q6_K; graph-capturable, graded vs the CPU ref;
+  `RUSTLLAMA_Q4K_MMVQ=0` / `RUSTLLAMA_Q6K_MMVQ=0` fall back to the 1-warp kernel):
+  **int8 tensor cores** (`gemm_q4_k_w8a8_tc`, nvcuda::wmma
   s8, W8A8 — LOSSY, graded vs a fair W8A8 ref, `kernel_verdict("gemm:q4_k_w8a8_tc")`,
   enabled only where it beats the f32 GEMM) then the **register-blocked f32 GEMM**
   (`gemm_q4_k_f32`, BIT-EXACT, `kernel_verdict("gemm:q4_k_f32")`, the lossless
