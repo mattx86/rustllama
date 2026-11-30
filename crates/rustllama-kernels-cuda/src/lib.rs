@@ -433,6 +433,18 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x).
+    // Returns 0 = launched, 1 = not handled (caller runs separate matvecs).
+    fn rsl_cuda_matvec_mmvq_multi_f32(
+        s: *mut RslCudaStreamRaw,
+        n: c_int,
+        w: *const *const c_void,
+        kinds: *const c_int,
+        outs: *const *mut f32,
+        ms: *const c_int,
+        x: *const f32,
+        k: c_int,
+    ) -> c_int;
 
     // Additional packed matvecs (K-quants Q5_K/Q2_K/Q8_K, legacy quants
     // Q4_0/Q5_0/Q4_1/Q5_1, IQ family, NVFP4). One thread per output row.
@@ -2758,6 +2770,50 @@ macro_rules! cuda_packed_matvec {
             }
         }
     };
+}
+
+/// Fused multi-matrix MMVQ decode matvec: 1..=3 matrices sharing the input `x`
+/// (length `k`, `k % 256 == 0`), each `(is_q6_k, w, out, m)` — `is_q6_k` false =
+/// Q4_K. One launch, bit-identical to the separate Q4_K/Q6_K MMVQ matvecs.
+/// `Ok(false)` = not handled (gate `RUSTLLAMA_MMVQ_FUSE=0`, an MMVQ escape hatch
+/// set, or an unsupported shape) — nothing was launched; run the separate matvecs.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn matvec_mmvq_multi_f32(
+    stream: &CudaStream,
+    mats: &[(bool, *const c_void, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+) -> Result<bool, CudaError> {
+    if mats.is_empty() || mats.len() > 3 {
+        return Ok(false);
+    }
+    let mut w = [std::ptr::null::<c_void>(); 3];
+    let mut kinds = [0 as c_int; 3];
+    let mut outs = [std::ptr::null_mut::<f32>(); 3];
+    let mut ms = [0 as c_int; 3];
+    for (i, &(q6, wp, op, m)) in mats.iter().enumerate() {
+        w[i] = wp;
+        kinds[i] = q6 as c_int;
+        outs[i] = op;
+        ms[i] = m as c_int;
+    }
+    let rc = unsafe {
+        rsl_cuda_matvec_mmvq_multi_f32(
+            stream.raw(),
+            mats.len() as c_int,
+            w.as_ptr(),
+            kinds.as_ptr(),
+            outs.as_ptr(),
+            ms.as_ptr(),
+            x,
+            k as c_int,
+        )
+    };
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
 }
 
 cuda_packed_matvec!(
@@ -7117,6 +7173,66 @@ impl CudaMatvecCache {
     /// `x_dev` (≥ `k` f32) and `out_dev` (≥ `m` f32) are live device pointers on
     /// this cache's stream for the call; the wrapper synchronizes before return.
     #[allow(clippy::too_many_arguments)]
+    /// Several decode projections that read the SAME device input `x_dev` (length
+    /// `k`): q/k/v off the attn-norm, gate/up off the ffn-norm. Each entry is
+    /// `(kind, weight_key, weight_bytes, out_dev, m)`. When every matrix is Q4_K /
+    /// Q6_K (and the lossy W4A8 path isn't selected) they run as ONE fused MMVQ
+    /// launch — bit-identical to the separate MMVQ matvecs, minus the per-launch
+    /// ramp/tail that left the small k/v projections under-filling the GPU.
+    /// Otherwise (other kinds, `RUSTLLAMA_MMVQ_FUSE=0`, …) it runs the separate
+    /// `matvec_packed_dev_io` calls. Plain launches only → graph-capturable.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::matvec_packed_dev_io`] for every entry.
+    pub unsafe fn matvec_packed_dev_io_multi(
+        &mut self,
+        mats: &[(CudaPackedKind, usize, &[u8], *mut f32, usize)],
+        x_dev: *const f32,
+        k: usize,
+    ) -> bool {
+        let fusable = (1..=3).contains(&mats.len())
+            && k > 0
+            && k % 256 == 0
+            && !x_dev.is_null()
+            && mats.iter().all(|&(kind, _, bytes, out, m)| {
+                m > 0
+                    && !out.is_null()
+                    && bytes.len() >= m * kind.row_bytes(k)
+                    && match kind {
+                        CudaPackedKind::Q6_K => true,
+                        // W4A8 (lossy, verdict-gated, eager-only) keeps its own kernel.
+                        CudaPackedKind::Q4_K => !self.q4k_w4a8,
+                        _ => false,
+                    }
+            });
+        if fusable
+            && mats
+                .iter()
+                .all(|&(_, key, bytes, _, _)| self.ensure_weight(key, bytes))
+        {
+            let mut fm = [(
+                false,
+                std::ptr::null::<c_void>(),
+                std::ptr::null_mut::<f32>(),
+                0,
+            ); 3];
+            for (i, &(kind, key, _, out, m)) in mats.iter().enumerate() {
+                let wp = self.weights[&key].ptr as *const c_void;
+                fm[i] = (kind == CudaPackedKind::Q6_K, wp, out, m);
+            }
+            // SAFETY: weights are cached device buffers sized (m,k); x/outs are
+            // caller-guaranteed live device pointers on this stream.
+            if let Ok(true) =
+                unsafe { matvec_mmvq_multi_f32(&self.stream, &fm[..mats.len()], x_dev, k) }
+            {
+                return true;
+            }
+        }
+        mats.iter().all(|&(kind, key, bytes, out, m)| unsafe {
+            self.matvec_packed_dev_io(kind, key, bytes, x_dev, out, m, k)
+        })
+    }
+
     pub unsafe fn matvec_packed_dev_io(
         &mut self,
         kind: CudaPackedKind,
@@ -7670,10 +7786,12 @@ impl CudaMatvecCache {
             db[2] += tmark.elapsed().as_nanos() as u64; // glue (rmsnorm)
             tmark = std::time::Instant::now();
         }
-        if !unsafe { self.matvec_packed_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model) }
-            || !unsafe { self.matvec_packed_dev_io(wk.0, wk.1, wk.2, phn, pk, d_kv, d_model) }
-            || !unsafe { self.matvec_packed_dev_io(wv.0, wv.1, wv.2, phn, pv, d_kv, d_model) }
-        {
+        let qkv = [
+            (wq.0, wq.1, wq.2, pq, d_q),
+            (wk.0, wk.1, wk.2, pk, d_kv),
+            (wv.0, wv.1, wv.2, pv, d_kv),
+        ];
+        if !unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) } {
             return false;
         }
         if prof {
@@ -7901,8 +8019,14 @@ impl CudaMatvecCache {
                         wg.0, wg.1, wg.2, wu.1, wu.2, phn2, p_gate, p_up, d_ff, d_model,
                     );
                 if !fused
-                    && (!self.matvec_packed_dev_io(wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model)
-                        || !self.matvec_packed_dev_io(wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model))
+                    && !self.matvec_packed_dev_io_multi(
+                        &[
+                            (wg.0, wg.1, wg.2, p_gate, d_ff),
+                            (wu.0, wu.1, wu.2, p_up, d_ff),
+                        ],
+                        phn2,
+                        d_model,
+                    )
                 {
                     return false;
                 }
@@ -10114,13 +10238,14 @@ impl CudaMatvecCache {
         // 1. attn RMSNorm.
         chain_ok = chain_ok
             && unsafe { rmsnorm_dev_f32(&self.stream, ph, pan, phn, 1, d_model, rms_eps).is_ok() };
-        // 2. q/k/v projections (device-I/O; weights pre-warmed so no upload).
-        chain_ok = chain_ok
-            && unsafe { self.matvec_packed_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model) };
-        chain_ok = chain_ok
-            && unsafe { self.matvec_packed_dev_io(wk.0, wk.1, wk.2, phn, pk, d_kv, d_model) };
-        chain_ok = chain_ok
-            && unsafe { self.matvec_packed_dev_io(wv.0, wv.1, wv.2, phn, pv, d_kv, d_model) };
+        // 2. q/k/v projections (device-I/O; weights pre-warmed so no upload) —
+        //    one fused MMVQ launch where the kinds allow.
+        let qkv = [
+            (wq.0, wq.1, wq.2, pq, d_q),
+            (wk.0, wk.1, wk.2, pk, d_kv),
+            (wv.0, wv.1, wv.2, pv, d_kv),
+        ];
+        chain_ok = chain_ok && unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) };
         // 3. Qwen3 qk-head-norm (in place, device).
         if has_q_norm {
             chain_ok = chain_ok
@@ -10232,11 +10357,14 @@ impl CudaMatvecCache {
         if let Some((wg, wu, wd, _)) = dense_ffn {
             chain_ok = chain_ok
                 && unsafe {
-                    self.matvec_packed_dev_io(wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model)
-                };
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_dev_io(wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model)
+                    self.matvec_packed_dev_io_multi(
+                        &[
+                            (wg.0, wg.1, wg.2, p_gate, d_ff),
+                            (wu.0, wu.1, wu.2, p_up, d_ff),
+                        ],
+                        phn2,
+                        d_model,
+                    )
                 };
             chain_ok = chain_ok
                 && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, d_ff).is_ok() };
@@ -10545,13 +10673,14 @@ impl CudaMatvecCache {
         // 1. attn RMSNorm.
         chain_ok = chain_ok
             && unsafe { rmsnorm_dev_f32(&self.stream, ph, pan, phn, 1, d_model, rms_eps).is_ok() };
-        // 2. q/k/v projections (device-I/O; weights pre-warmed so no upload).
-        chain_ok = chain_ok
-            && unsafe { self.matvec_packed_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model) };
-        chain_ok = chain_ok
-            && unsafe { self.matvec_packed_dev_io(wk.0, wk.1, wk.2, phn, pk, d_kv, d_model) };
-        chain_ok = chain_ok
-            && unsafe { self.matvec_packed_dev_io(wv.0, wv.1, wv.2, phn, pv, d_kv, d_model) };
+        // 2. q/k/v projections (device-I/O; weights pre-warmed so no upload) —
+        //    one fused MMVQ launch where the kinds allow.
+        let qkv = [
+            (wq.0, wq.1, wq.2, pq, d_q),
+            (wk.0, wk.1, wk.2, pk, d_kv),
+            (wv.0, wv.1, wv.2, pv, d_kv),
+        ];
+        chain_ok = chain_ok && unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) };
         // 3. Qwen3 qk-head-norm (in place, device).
         if has_q_norm {
             chain_ok = chain_ok
@@ -10681,11 +10810,14 @@ impl CudaMatvecCache {
         if let Some((wg, wu, wd, _)) = dense_ffn {
             chain_ok = chain_ok
                 && unsafe {
-                    self.matvec_packed_dev_io(wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model)
-                };
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_dev_io(wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model)
+                    self.matvec_packed_dev_io_multi(
+                        &[
+                            (wg.0, wg.1, wg.2, p_gate, d_ff),
+                            (wu.0, wu.1, wu.2, p_up, d_ff),
+                        ],
+                        phn2,
+                        d_model,
+                    )
                 };
             chain_ok = chain_ok
                 && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, d_ff).is_ok() };

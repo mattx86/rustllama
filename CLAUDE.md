@@ -130,7 +130,12 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   tried in order on the batched path (`n >= 16`; decode/single-row runs the
   **MMVQ-style f32 matvec** — one row per 4-warp block, 8 super-blocks of weight
   loads in flight, for Q4_K and Q6_K; graph-capturable, graded vs the CPU ref;
-  `RUSTLLAMA_Q4K_MMVQ=0` / `RUSTLLAMA_Q6K_MMVQ=0` fall back to the 1-warp kernel):
+  `RUSTLLAMA_Q4K_MMVQ=0` / `RUSTLLAMA_Q6K_MMVQ=0` fall back to the 1-warp kernel;
+  the decode block runs q/k/v and gate/up each as ONE fused multi-matrix MMVQ
+  launch, mixed Q4_K/Q6_K, bit-identical to the separate launches —
+  `RUSTLLAMA_MMVQ_FUSE=0` disables; decode attention over the f16 KV mirror is
+  split-KV and GQA-group-shared, K/V read once per KV head —
+  `RUSTLLAMA_DECODE_F16_GQA=0` / `RUSTLLAMA_DECODE_F16_SPLIT=0` step back):
   **int8 tensor cores** (`gemm_q4_k_w8a8_tc`, nvcuda::wmma
   s8, W8A8 — LOSSY, graded vs a fair W8A8 ref, `kernel_verdict("gemm:q4_k_w8a8_tc")`,
   enabled only where it beats the f32 GEMM) then the **register-blocked f32 GEMM**

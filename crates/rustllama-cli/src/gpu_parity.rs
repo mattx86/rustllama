@@ -6241,6 +6241,103 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Fused multi-matrix MMVQ (decode q/k/v + gate/up in one launch) ----
+    // Qwen3-like mixed q/k/v: Q4_K q + Q4_K k + Q6_K v sharing one input, at
+    // K=2560 (bpr 10 → the 5-warp MMVQ instantiation, not the MV_K=2048 one). Graded
+    // vs the CPU reference AND required BIT-IDENTICAL to the separate MMVQ matvecs
+    // (same per-row body + warp count — the fusion must change nothing but launches).
+    'mmvq_multi: {
+        let name = "matvec:mmvq_multi";
+        const FK: usize = 2560;
+        let shapes: [(&str, usize); 3] = [("q4_k", 192), ("q4_k", 64), ("q6_k", 64)];
+        let x = gen_x(FK, 4242);
+        let mut ws = Vec::new();
+        let mut cpu_all = Vec::new();
+        for (si, &(dt, m)) in shapes.iter().enumerate() {
+            let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+            let w = gen_quant_bytes(layout, m, FK, 0xFACE ^ (si as u32 * 7919));
+            let mut r = vec![0f32; m];
+            cpu_matvec_for(dt)(&w, &x, &mut r, m, FK);
+            cpu_all.extend_from_slice(&r);
+            ws.push(w);
+        }
+        let total: usize = shapes.iter().map(|s| s.1).sum();
+        let bufs: Vec<_> = ws
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
+            .collect();
+        let (Some(xb), Some(mut fo), Some(mut so)) = (
+            cu_upload_f32(&stream, &x),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            break 'mmvq_multi;
+        };
+        if bufs.iter().any(|b| b.is_none()) || !cpu_all.iter().all(|v| v.is_finite()) {
+            cu_emit(name, "SKIP", "alloc-or-nonfinite-ref");
+            *counts.entry("SKIP").or_default() += 1;
+        } else {
+            let xp = xb.as_ptr() as *const f32;
+            let fp = fo.as_mut_ptr() as *mut f32;
+            let sp = so.as_mut_ptr() as *mut f32;
+            let mut mats = Vec::new();
+            let mut off = 0usize;
+            // SAFETY: every weight buffer is (m, FK) packed; fo/so hold `total` f32s;
+            // all live on `stream`. Separate + fused write disjoint row ranges.
+            let res = unsafe {
+                let mut sep: Result<(), ck::CudaError> = Ok(());
+                for (si, &(dt, m)) in shapes.iter().enumerate() {
+                    let wp = bufs[si].as_ref().unwrap().as_ptr();
+                    mats.push((dt == "q6_k", wp, fp.add(off), m));
+                    if sep.is_ok() {
+                        sep = if dt == "q6_k" {
+                            ck::matvec_q6_k_packed_f32(&stream, wp, xp, sp.add(off), m, FK)
+                        } else {
+                            ck::matvec_q4_k_packed_f32(&stream, wp, xp, sp.add(off), m, FK)
+                        };
+                    }
+                    off += m;
+                }
+                sep.and_then(|()| ck::matvec_mmvq_multi_f32(&stream, &mats, xp, FK))
+            };
+            match res {
+                Err(e) => {
+                    cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                Ok(false) => {
+                    cu_emit(
+                        name,
+                        "SKIP",
+                        "fusion-disabled (RUSTLLAMA_MMVQ_FUSE=0 / MMVQ off)",
+                    );
+                    *counts.entry("SKIP").or_default() += 1;
+                }
+                Ok(true) => {
+                    let fused = cu_download_f32(&fo, total);
+                    let sep = cu_download_f32(&so, total);
+                    let ndiff = fused
+                        .iter()
+                        .zip(&sep)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    if ndiff != 0 {
+                        cu_emit(
+                            name,
+                            "MISCOMPUTE",
+                            &format!("{ndiff}/{total} differ from separate MMVQ"),
+                        );
+                        *counts.entry("MISCOMPUTE").or_default() += 1;
+                    } else {
+                        cu_grade(name, &fused, &cpu_all, 0.999, 0.02, &mut counts);
+                    }
+                }
+            }
+        }
+    }
+
     // ---- iq3_xxs per-weight divergence diagnostic (multi-block) ----
     // iq3_xxs miscomputes on-device though its arithmetic matches the CPU/SYCL
     // reference. A single-block (K=256) sweep MATCHES, but the full matvec
