@@ -9351,6 +9351,13 @@ impl CudaMatvecCache {
         let km_base = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr as *mut f32;
         let vm_base = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr as *mut f32;
 
+        // Size the split-KV decode-flash scratch BEFORE capture: the flash entry inside
+        // this captured chain can't cudaMalloc, so without this the f16-mirror split-KV
+        // decode (and the f32 split variants) silently fall back to the 1-block-per-head
+        // base kernel on this per-layer graph path. Idempotent + cheap once sized.
+        unsafe {
+            rsl_cuda_ensure_fd_scratch(self.stream.raw(), n_heads as c_int, head_dim as c_int);
+        }
         // ================= BEGIN CAPTURE =================
         if !graph_begin_capture(&self.stream) {
             return false;

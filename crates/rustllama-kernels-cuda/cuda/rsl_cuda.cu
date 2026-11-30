@@ -7150,6 +7150,20 @@ static inline int rsl_flash_pipe4_on() {
     return e;
 }
 
+// f16-mirror split-KV decode gate (rsl_launch_decode_f16_split). DEFAULT ON: the f16
+// base decode kernel is a 1-block-per-head serial walk (~4.5% of DRAM BW at kv 2048,
+// 56% of decode), and the split path is the same pipe4 body (graded by the
+// attn:kv_mirror_f16 probe at a split-engaging long-ctx shape, f16 tolerance).
+// RUSTLLAMA_DECODE_F16_SPLIT=0 is the escape hatch back to the base kernel.
+static inline int rsl_f16_split_on() {
+    static int e = -1;
+    if (e < 0) {
+        const char *s = std::getenv("RUSTLLAMA_DECODE_F16_SPLIT");
+        e = (s && s[0] == '0') ? 0 : 1;
+    }
+    return e;
+}
+
 // Eagerly allocate the split-KV fused decode scratch (partials + per-head arrival
 // counter) BEFORE the whole-decode-step graph captures. Why a dedicated entry: the
 // dpos decode kernel entry is ONLY ever called DURING capture (where cudaMalloc is
@@ -7166,22 +7180,30 @@ extern "C" int rsl_cuda_ensure_fd_scratch(rsl_cuda_stream *s, int n_heads,
     const int gqa_on = rsl_flash_gqa_on();
     // pipe4 shares the split-fused scratch layout (per-q-head partials, n_heads-based
     // n_splits), so it needs the scratch allocated but NOT the GQA over-sizing.
-    if (!rsl_splitfused_on() && !gqa_on && !rsl_flash_pipe4_on()) return 0;
+    if (!rsl_splitfused_on() && !gqa_on && !rsl_flash_pipe4_on() && !rsl_f16_split_on())
+        return 0;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(s->stream, &cap);
     if (cap != cudaStreamCaptureStatusNone) return 0;  // never malloc mid-capture
-    cudaSetDevice(s->device);
-    int nsm = 0;
-    cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, s->device);
+    // Called before every per-layer decode-graph capture → keep the sized case cheap
+    // (SM count cached; the early return below skips all CUDA calls once sized).
+    static int nsm = -1;
+    if (nsm < 0) cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, s->device);
     int n_splits = rsl_decode_attn_n_splits(nsm, n_heads);
     // The GQA-shared decode grid keys on kv-heads (fewer than n_heads), so it uses
     // MORE splits (rsl_decode_attn_n_splits(nsm, n_kv_heads) ≥ this n_heads-based
     // value, clamped at 16). n_kv_heads isn't passed here, so size the partials for
     // the clamp max (16) when GQA may engage — a tiny over-allocation (≤ n_heads×16×
     // (head_dim+2) floats) that guarantees the launch's `fd_*_cap >= need` passes.
-    int ns_alloc = gqa_on ? 16 : n_splits;
+    // The f16-mirror split decode (rsl_launch_decode_f16_split, default-on gate) keys
+    // its split count on max_ctx up to RSL_F16_DECODE_MAX_SPLITS (16), so it needs
+    // the same clamp-max sizing.
+    int ns_alloc = (gqa_on || rsl_f16_split_on()) ? 16 : n_splits;
     if (ns_alloc <= 1) return 0;  // grid not starved / nothing to split
     size_t need = (size_t)n_heads * ns_alloc * (head_dim + 2);
+    if (s->fd_partials_cap >= need && s->fd_counter_cap >= (size_t)n_heads)
+        return 0;  // already sized — the common (per-capture) case
+    cudaSetDevice(s->device);
     if (s->fd_partials_cap < need) {
         if (s->fd_partials) cudaFree(s->fd_partials);
         if (cudaMalloc(&s->fd_partials, need * sizeof(float)) == cudaSuccess) {
@@ -7985,11 +8007,37 @@ extern "C" int rsl_cuda_flash_attn_decode_splitfused_gqa_f32(
 // fused reassociation tolerance (cos>0.9999), not bit-exact; the V-accumulate + combine
 // are per-dim identical. Templated on VC ∈ {1,2} (head_dim 128 / 256); other head_dims
 // keep the scalar split-fused path. In-graph-safe (pure compute + register prefetch).
-template <int VC>
+//
+// Also templated on the KV element type KT (float = the f32 mirror, __half = the f16
+// mirror). A lane's 4 contiguous dims are one 16-byte (f32) or 8-byte (f16) load. The
+// depth-2 prefetch registers hold the RAW word (RslKV4<KT>::raw_t) and convert at USE —
+// converting at load time would stall on the load right there and defeat the prefetch.
+template <typename KT> struct RslKV4;
+template <> struct RslKV4<float> {
+    using raw_t = float4;
+    __device__ static __forceinline__ raw_t load(const float *p) {
+        return *reinterpret_cast<const float4 *>(p);
+    }
+    __device__ static __forceinline__ float4 cvt(const raw_t &r) { return r; }
+};
+template <> struct RslKV4<__half> {
+    using raw_t = uint2; // 4 halves, little-endian: .x = h0|h1, .y = h2|h3
+    __device__ static __forceinline__ raw_t load(const __half *p) {
+        return *reinterpret_cast<const uint2 *>(p);
+    }
+    __device__ static __forceinline__ float4 cvt(const raw_t &r) {
+        const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&r.x));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&r.y));
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+};
+
+template <int VC, typename KT>
 __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
-    const float *q, const float *k, const float *v, float *partials, int *counter,
+    const float *q, const KT *k, const KT *v, float *partials, int *counter,
     float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, int kv_len,
     int n_splits, float scale, int window, float softcap) {
+    using KV = RslKV4<KT>;
     extern __shared__ float smem[];
     const int W = RSL_FLASH_DECODE_W;
     float *sh_acc = smem;
@@ -8013,8 +8061,8 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
     // too), so advance to the first valid position once; no mid-loop skips (clean pipe).
     int t0 = c0 + warp;
     if (t0 < t_start) t0 += ((t_start - t0 + W - 1) / W) * W;
-    // Depth-2 register prefetch over t = t0, t0+W, ... < c1.
-    float4 kb[2][VC], vb[2][VC];
+    // Depth-2 register prefetch over t = t0, t0+W, ... < c1 (raw words; see RslKV4).
+    typename KV::raw_t kb[2][VC], vb[2][VC];
     int nload = t0;
 #pragma unroll
     for (int s2 = 0; s2 < 2; ++s2) {
@@ -8022,8 +8070,8 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
             const int kv_off = (kv_h * max_ctx + nload) * head_dim;
 #pragma unroll
             for (int c = 0; c < VC; ++c) {
-                kb[s2][c] = reinterpret_cast<const float4 *>(k + kv_off + 128 * c)[lane];
-                vb[s2][c] = reinterpret_cast<const float4 *>(v + kv_off + 128 * c)[lane];
+                kb[s2][c] = KV::load(k + kv_off + 128 * c + 4 * lane);
+                vb[s2][c] = KV::load(v + kv_off + 128 * c + 4 * lane);
             }
             nload += W;
         }
@@ -8034,9 +8082,11 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
         const int sl = i & 1;
         float partial = 0.f;
 #pragma unroll
-        for (int c = 0; c < VC; ++c)
-            partial += qreg[c].x * kb[sl][c].x + qreg[c].y * kb[sl][c].y +
-                       qreg[c].z * kb[sl][c].z + qreg[c].w * kb[sl][c].w;
+        for (int c = 0; c < VC; ++c) {
+            const float4 kf = KV::cvt(kb[sl][c]);
+            partial += qreg[c].x * kf.x + qreg[c].y * kf.y + qreg[c].z * kf.z +
+                       qreg[c].w * kf.w;
+        }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             partial += __shfl_down_sync(0xffffffffu, partial, off);
@@ -8048,18 +8098,19 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
         l = l * rescale + p;
 #pragma unroll
         for (int c = 0; c < VC; ++c) {
-            accf[c].x = accf[c].x * rescale + p * vb[sl][c].x;
-            accf[c].y = accf[c].y * rescale + p * vb[sl][c].y;
-            accf[c].z = accf[c].z * rescale + p * vb[sl][c].z;
-            accf[c].w = accf[c].w * rescale + p * vb[sl][c].w;
+            const float4 vf = KV::cvt(vb[sl][c]);
+            accf[c].x = accf[c].x * rescale + p * vf.x;
+            accf[c].y = accf[c].y * rescale + p * vf.y;
+            accf[c].z = accf[c].z * rescale + p * vf.z;
+            accf[c].w = accf[c].w * rescale + p * vf.w;
         }
         m = m_new;
         if (nload < c1) {
             const int kv_off = (kv_h * max_ctx + nload) * head_dim;
 #pragma unroll
             for (int c = 0; c < VC; ++c) {
-                kb[sl][c] = reinterpret_cast<const float4 *>(k + kv_off + 128 * c)[lane];
-                vb[sl][c] = reinterpret_cast<const float4 *>(v + kv_off + 128 * c)[lane];
+                kb[sl][c] = KV::load(k + kv_off + 128 * c + 4 * lane);
+                vb[sl][c] = KV::load(v + kv_off + 128 * c + 4 * lane);
             }
             nload += W;
         }
@@ -8136,9 +8187,9 @@ __global__ void flash_attn_decode_splitfused_pipe4_f32_kernel(
     const float *q, const float *k, const float *v, float *partials, int *counter,
     float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, int kv_len,
     int n_splits, float scale, int window, float softcap) {
-    flash_decode_splitfused_pipe4_body<VC>(q, k, v, partials, counter, out, n_heads,
-                                           n_gqa, head_dim, max_ctx, kv_len, n_splits,
-                                           scale, window, softcap);
+    flash_decode_splitfused_pipe4_body<VC, float>(q, k, v, partials, counter, out,
+                                                  n_heads, n_gqa, head_dim, max_ctx,
+                                                  kv_len, n_splits, scale, window, softcap);
 }
 
 template <int VC>
@@ -8146,9 +8197,102 @@ __global__ void flash_attn_decode_splitfused_pipe4_f32_dpos_kernel(
     const float *q, const float *k, const float *v, float *partials, int *counter,
     float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, const int *d_pos,
     int n_splits, float scale, int window, float softcap) {
-    flash_decode_splitfused_pipe4_body<VC>(q, k, v, partials, counter, out, n_heads,
-                                           n_gqa, head_dim, max_ctx, d_pos[0] + 1,
-                                           n_splits, scale, window, softcap);
+    flash_decode_splitfused_pipe4_body<VC, float>(q, k, v, partials, counter, out,
+                                                  n_heads, n_gqa, head_dim, max_ctx,
+                                                  d_pos[0] + 1, n_splits, scale, window,
+                                                  softcap);
+}
+
+// f16-mirror twins (the KV mirror decode reads when `kv_mirror_f16` is on — the
+// production dtype). Before these, the f16 path only had the 1-block-per-head base
+// kernels: grid = n_heads (32 blocks on a 48-SM part), each warp walking ~kv_len/8
+// positions serially with 2-byte loads → 304 us/layer at kv 2048 (~4.5% of DRAM BW,
+// 56% of decode). Same split-KV + float4-lane + depth-2 prefetch body as f32.
+template <int VC>
+__global__ void flash_attn_decode_splitfused_pipe4_f16_kernel(
+    const float *q, const __half *k, const __half *v, float *partials, int *counter,
+    float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, int kv_len,
+    int n_splits, float scale, int window, float softcap) {
+    flash_decode_splitfused_pipe4_body<VC, __half>(q, k, v, partials, counter, out,
+                                                   n_heads, n_gqa, head_dim, max_ctx,
+                                                   kv_len, n_splits, scale, window, softcap);
+}
+
+template <int VC>
+__global__ void flash_attn_decode_splitfused_pipe4_f16_dpos_kernel(
+    const float *q, const __half *k, const __half *v, float *partials, int *counter,
+    float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, const int *d_pos,
+    int n_splits, float scale, int window, float softcap) {
+    flash_decode_splitfused_pipe4_body<VC, __half>(q, k, v, partials, counter, out,
+                                                   n_heads, n_gqa, head_dim, max_ctx,
+                                                   d_pos[0] + 1, n_splits, scale, window,
+                                                   softcap);
+}
+
+// Split count for the f16-mirror decode: keyed on max_ctx (fixed for the model load ⇒
+// the grid is capture-stable for the device-pos step graph), ~256 positions per split
+// (⇒ ~32 per warp at W=8), clamped to [1, RSL_F16_DECODE_MAX_SPLITS]. The SM-fill
+// formula (ceil(SMs/n_heads) = 2 at 32 heads) leaves each warp ~kv_len/16 serial
+// positions — the split must shorten the per-warp chain, not just fill the SMs.
+#define RSL_F16_DECODE_MAX_SPLITS 16
+static_assert(RSL_F16_DECODE_MAX_SPLITS <= 16,
+              "rsl_cuda_ensure_fd_scratch sizes the partials for 16 splits");
+static inline int rsl_f16_decode_n_splits(int max_ctx) {
+    int ns = (max_ctx + 255) / 256;
+    if (ns < 1) ns = 1;
+    if (ns > RSL_F16_DECODE_MAX_SPLITS) ns = RSL_F16_DECODE_MAX_SPLITS;
+    return ns;
+}
+
+// Launch the f16 split-KV decode (kv_len >= 1, or d_pos != nullptr for the graph twin).
+// Pure launch — capture-safe. Returns false when ineligible (head_dim not 128/256,
+// split count 1, or the partials/counter scratch not pre-sized) → caller falls back.
+static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *q,
+                                               const __half *k, const __half *v, float *out,
+                                               int n_heads, int n_gqa, int head_dim,
+                                               int max_ctx, int kv_len, const int *d_pos,
+                                               float scale, int window, float softcap) {
+    if (head_dim % 128 != 0 || head_dim / 128 > 2) return false;
+    const int n_splits = rsl_f16_decode_n_splits(max_ctx);
+    if (n_splits <= 1) return false;
+    const size_t need = (size_t)n_heads * n_splits * (head_dim + 2);
+    if (!s->fd_partials || s->fd_partials_cap < need || !s->fd_counter ||
+        s->fd_counter_cap < (size_t)n_heads)
+        return false;
+    static int logged = 0;
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr,
+                "[rustllama] decode flash: f16-mirror split-KV ENGAGED (n_heads=%d "
+                "n_splits=%d -> %d blocks; 8-byte lane loads + depth-2 prefetch) "
+                "(logged once)\n",
+                n_heads, n_splits, n_heads * n_splits);
+    }
+    dim3 block(32, RSL_FLASH_DECODE_W);
+    dim3 grid((unsigned)n_heads, (unsigned)n_splits);
+    size_t shmem =
+        (size_t)(RSL_FLASH_DECODE_W * head_dim + 2 * RSL_FLASH_DECODE_W) * sizeof(float);
+    const bool vc2 = (head_dim / 128) == 2;
+    if (d_pos) {
+        if (vc2)
+            flash_attn_decode_splitfused_pipe4_f16_dpos_kernel<2><<<grid, block, shmem, s->stream>>>(
+                q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
+                max_ctx, d_pos, n_splits, scale, window, softcap);
+        else
+            flash_attn_decode_splitfused_pipe4_f16_dpos_kernel<1><<<grid, block, shmem, s->stream>>>(
+                q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
+                max_ctx, d_pos, n_splits, scale, window, softcap);
+    } else {
+        if (vc2)
+            flash_attn_decode_splitfused_pipe4_f16_kernel<2><<<grid, block, shmem, s->stream>>>(
+                q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
+                max_ctx, kv_len, n_splits, scale, window, softcap);
+        else
+            flash_attn_decode_splitfused_pipe4_f16_kernel<1><<<grid, block, shmem, s->stream>>>(
+                q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
+                max_ctx, kv_len, n_splits, scale, window, softcap);
+    }
+    return true;
 }
 
 // Host launch switch by VC = head_dim/128 (head_dim%128==0 required). Capture-safe.
@@ -8736,6 +8880,13 @@ extern "C" int rsl_cuda_flash_attn_decode_f16_dpos(rsl_cuda_stream *s, const flo
     cudaSetDevice(s->device);
     int n_gqa = n_heads / n_kv_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
+    // Split-KV f16 decode (default-on gate). Capture-safe pure launch; the scratch is
+    // pre-sized by rsl_cuda_ensure_fd_scratch at the step graph's pre-capture point.
+    if (rsl_f16_split_on() &&
+        rsl_launch_decode_f16_split(s, q, (const __half *)k, (const __half *)v, out,
+                                    n_heads, n_gqa, head_dim, max_ctx, 0, d_pos, scale,
+                                    window, softcap))
+        return rsl_cuda_check("rsl_cuda_flash_attn_decode_f16_dpos");
     dim3 block(32, RSL_FLASH_DECODE_W);
     dim3 grid((unsigned)n_heads);
     size_t shmem = (size_t)(RSL_FLASH_DECODE_W * head_dim + 2 * RSL_FLASH_DECODE_W) *
@@ -8850,6 +9001,23 @@ extern "C" int rsl_cuda_flash_attn_decode_f16kv(rsl_cuda_stream *s,
     }
     int n_gqa = n_heads / n_kv_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
+    // Split-KV f16 decode (default-on gate). This entry also runs inside the per-layer
+    // attention graph's capture, so only (lazily) size the scratch when NOT capturing;
+    // mid-capture with no scratch it falls back to the base kernel.
+    if (rsl_f16_split_on()) {
+        const size_t need =
+            (size_t)n_heads * rsl_f16_decode_n_splits(max_ctx) * (head_dim + 2);
+        if (s->fd_partials_cap < need || s->fd_counter_cap < (size_t)n_heads) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            cudaStreamIsCapturing(s->stream, &cap);
+            if (cap == cudaStreamCaptureStatusNone)
+                rsl_cuda_ensure_fd_scratch(s, n_heads, head_dim);
+        }
+        if (rsl_launch_decode_f16_split(s, q, k, v, out, n_heads, n_gqa, head_dim,
+                                        max_ctx, kv_len, nullptr, scale, window,
+                                        softcap))
+            return rsl_cuda_check("rsl_cuda_flash_attn_decode_f16kv");
+    }
     dim3 block(32, RSL_FLASH_DECODE_W);
     dim3 grid((unsigned)n_heads);
     size_t shmem = (size_t)(RSL_FLASH_DECODE_W * head_dim +

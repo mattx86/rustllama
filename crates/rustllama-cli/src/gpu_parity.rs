@@ -8348,13 +8348,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // KV is lossy). head_dim=128 (the feature only engages for 16-aligned
         // head_dim). Same 3 folded cases (passthrough / swa16 / softcap50). The
         // (lossy) f16-of-the-f32-history IS the kernel's real input, so a kernel bug
-        // still shows (cos collapses). WRITE-BLIND (no NVIDIA here) — pod-validated.
+        // still shows (cos collapses). Two shapes: max_ctx 256 (one split ⇒ the base
+        // 1-block-per-head kernel) and a Qwen3-like 32q/8kv max_ctx 2048 that engages
+        // the f16 split-KV path (8 splits; swa16 there also leaves most splits empty,
+        // exercising the empty-partial combine). Worst case across both is graded.
         {
-            let (n_heads, n_kv_heads, head_dim, max_ctx, kv_len) =
-                (8usize, 2usize, 128usize, 256usize, 200usize);
-            let q = gen_x(n_heads * head_dim, 71);
-            let kc = gen_x(n_kv_heads * max_ctx * head_dim, 73);
-            let vc = gen_x(n_kv_heads * max_ctx * head_dim, 79);
             let to_f16_bytes = |v: &[f32]| -> Vec<u8> {
                 let bits: Vec<u16> = v
                     .iter()
@@ -8364,14 +8362,29 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     .to_vec()
             };
             let dec_cases: [(u32, f32); 3] = [(0, 0.0), (16, 0.0), (0, 50.0)];
-            if let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
-                cu_upload_f32(&stream, &q),
-                ck::CudaDeviceBuffer::from_host(&stream, &to_f16_bytes(&kc)),
-                ck::CudaDeviceBuffer::from_host(&stream, &to_f16_bytes(&vc)),
-                ck::CudaDeviceBuffer::alloc(&stream, n_heads * head_dim * 4),
-            ) {
-                let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
-                let mut err: Option<String> = None;
+            let shapes: [(usize, usize, usize, usize, usize); 2] =
+                [(8, 2, 128, 256, 200), (32, 8, 128, 2048, 1900)];
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let mut err: Option<String> = None;
+            let mut ran = false;
+            for (si, (n_heads, n_kv_heads, head_dim, max_ctx, kv_len)) in
+                shapes.into_iter().enumerate()
+            {
+                if err.is_some() {
+                    break;
+                }
+                let q = gen_x(n_heads * head_dim, 71 + si as u32 * 100);
+                let kc = gen_x(n_kv_heads * max_ctx * head_dim, 73 + si as u32 * 100);
+                let vc = gen_x(n_kv_heads * max_ctx * head_dim, 79 + si as u32 * 100);
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    cu_upload_f32(&stream, &q),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16_bytes(&kc)),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16_bytes(&vc)),
+                    ck::CudaDeviceBuffer::alloc(&stream, n_heads * head_dim * 4),
+                ) else {
+                    continue;
+                };
+                ran = true;
                 for (window, softcap) in dec_cases {
                     let mut cpu = vec![0f32; n_heads * head_dim];
                     k::gqa_attention_flash_decode_capped_windowed(
@@ -8412,6 +8425,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     worst_cos = worst_cos.min(cos);
                     worst_rel = worst_rel.max(max_rel);
                 }
+            }
+            if ran {
                 match err {
                     Some(e) => {
                         cu_emit("attn:kv_mirror_f16", "KERNEL_ERR", &e);
@@ -8429,7 +8444,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         cu_emit(
                             "attn:kv_mirror_f16",
                             key,
-                            &format!("cos={worst_cos:.6} max_rel={worst_rel:.4} f16-KV (pass+swa16+cap50)"),
+                            &format!(
+                                "cos={worst_cos:.6} max_rel={worst_rel:.4} f16-KV \
+                                 (pass+swa16+cap50; base ctx256 + split ctx2048)"
+                            ),
                         );
                     }
                 }
