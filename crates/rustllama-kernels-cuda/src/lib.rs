@@ -1054,6 +1054,17 @@ extern "C" {
         n_rows: c_int,
         eps: f32,
     ) -> c_int;
+    // Device-pos fused qk-norm + RoPE (base_pos from d_pos[0], single decode row).
+    fn rsl_cuda_qk_norm_rope_f32_dpos(
+        s: *mut RslCudaStreamRaw,
+        buf: *mut f32,
+        w: *const f32,
+        inv_freq: *const f32,
+        n_heads: c_int,
+        head_dim: c_int,
+        d_pos: *const c_int,
+        eps: f32,
+    ) -> c_int;
     fn rsl_cuda_silu_mul_f32(
         s: *mut RslCudaStreamRaw,
         x: *const f32,
@@ -3697,6 +3708,40 @@ pub unsafe fn qk_norm_rope_f32(
         head_dim as c_int,
         base_pos as c_int,
         n_rows as c_int,
+        eps,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Device-pos fused qk-norm + RoPE (the whole-decode-step graph twin of
+/// [`qk_norm_rope_f32`]): the absolute position is read from `d_pos[0]`, single row.
+///
+/// # Safety
+/// `buf`/`w`/`inv_freq`/`d_pos` are live device pointers on `stream` sized for a
+/// decode row of `(n_heads, head_dim)`; `head_dim` even and ≤ 2048.
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn qk_norm_rope_f32_dpos(
+    stream: &CudaStream,
+    buf: *mut f32,
+    w: *const f32,
+    inv_freq: *const f32,
+    n_heads: usize,
+    head_dim: usize,
+    d_pos: *const c_int,
+    eps: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_qk_norm_rope_f32_dpos(
+        stream.raw(),
+        buf,
+        w,
+        inv_freq,
+        n_heads as c_int,
+        head_dim as c_int,
+        d_pos,
         eps,
     );
     if rc == 0 {
@@ -10310,24 +10355,57 @@ impl CudaMatvecCache {
             (wv.0, wv.1, wv.2, pv, d_kv),
         ];
         chain_ok = chain_ok && unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) };
-        // 3. Qwen3 qk-head-norm (in place, device).
-        if has_q_norm {
+        // 3+4. qk-head-norm then RoPE. Fuse into ONE kernel per tensor when both q/k are
+        //       normed (Qwen3) — this graph path previously always ran 4 separate glue
+        //       kernels, ~4.6% of decode; the fused kernel is bit-exact (same body the
+        //       eager block uses). Else the separate norm(s) + rope.
+        if decode_fuse_qknorm_rope_enabled() && has_q_norm && has_k_norm {
             chain_ok = chain_ok
                 && unsafe {
-                    qk_head_norm_f32(&self.stream, pq, pqn, n_heads, head_dim, rms_eps).is_ok()
+                    qk_norm_rope_f32(
+                        &self.stream,
+                        pq,
+                        pqn,
+                        pif,
+                        n_heads,
+                        head_dim,
+                        pos,
+                        1,
+                        rms_eps,
+                    )
+                    .is_ok()
+                        && qk_norm_rope_f32(
+                            &self.stream,
+                            pk,
+                            pkn,
+                            pif,
+                            n_kv_heads,
+                            head_dim,
+                            pos,
+                            1,
+                            rms_eps,
+                        )
+                        .is_ok()
                 };
-        }
-        if has_k_norm {
+        } else {
+            if has_q_norm {
+                chain_ok = chain_ok
+                    && unsafe {
+                        qk_head_norm_f32(&self.stream, pq, pqn, n_heads, head_dim, rms_eps).is_ok()
+                    };
+            }
+            if has_k_norm {
+                chain_ok = chain_ok
+                    && unsafe {
+                        qk_head_norm_f32(&self.stream, pk, pkn, n_kv_heads, head_dim, rms_eps)
+                            .is_ok()
+                    };
+            }
             chain_ok = chain_ok
-                && unsafe {
-                    qk_head_norm_f32(&self.stream, pk, pkn, n_kv_heads, head_dim, rms_eps).is_ok()
-                };
+                && unsafe { rope_f32(&self.stream, pq, n_heads, head_dim, pos, pif).is_ok() };
+            chain_ok = chain_ok
+                && unsafe { rope_f32(&self.stream, pk, n_kv_heads, head_dim, pos, pif).is_ok() };
         }
-        // 4. RoPE (both device, in place) at absolute `pos`.
-        chain_ok =
-            chain_ok && unsafe { rope_f32(&self.stream, pq, n_heads, head_dim, pos, pif).is_ok() };
-        chain_ok = chain_ok
-            && unsafe { rope_f32(&self.stream, pk, n_kv_heads, head_dim, pos, pif).is_ok() };
         // 5. Scatter the post-RoPE K / plain V into the KV mirror at `pos`, via
         //    async DEVICE→DEVICE launches (NO host round-trip — that is what makes
         //    the chain capturable). Whole-mirror f16 KV: a single convert-scatter
@@ -10745,24 +10823,58 @@ impl CudaMatvecCache {
             (wv.0, wv.1, wv.2, pv, d_kv),
         ];
         chain_ok = chain_ok && unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) };
-        // 3. Qwen3 qk-head-norm (in place, device).
-        if has_q_norm {
+        // 3+4. qk-head-norm then RoPE at the device position d_pos[0]. Fuse into ONE
+        //       kernel per tensor when both q/k are normed (the device-pos twin of the
+        //       host-pos path's fusion; bit-exact). Else separate norm(s) + dpos rope.
+        if decode_fuse_qknorm_rope_enabled() && has_q_norm && has_k_norm {
             chain_ok = chain_ok
                 && unsafe {
-                    qk_head_norm_f32(&self.stream, pq, pqn, n_heads, head_dim, rms_eps).is_ok()
+                    qk_norm_rope_f32_dpos(
+                        &self.stream,
+                        pq,
+                        pqn,
+                        pif,
+                        n_heads,
+                        head_dim,
+                        d_pos,
+                        rms_eps,
+                    )
+                    .is_ok()
+                        && qk_norm_rope_f32_dpos(
+                            &self.stream,
+                            pk,
+                            pkn,
+                            pif,
+                            n_kv_heads,
+                            head_dim,
+                            d_pos,
+                            rms_eps,
+                        )
+                        .is_ok()
                 };
-        }
-        if has_k_norm {
+        } else {
+            if has_q_norm {
+                chain_ok = chain_ok
+                    && unsafe {
+                        qk_head_norm_f32(&self.stream, pq, pqn, n_heads, head_dim, rms_eps).is_ok()
+                    };
+            }
+            if has_k_norm {
+                chain_ok = chain_ok
+                    && unsafe {
+                        qk_head_norm_f32(&self.stream, pk, pkn, n_kv_heads, head_dim, rms_eps)
+                            .is_ok()
+                    };
+            }
             chain_ok = chain_ok
                 && unsafe {
-                    qk_head_norm_f32(&self.stream, pk, pkn, n_kv_heads, head_dim, rms_eps).is_ok()
+                    rope_f32_dpos(&self.stream, pq, n_heads, head_dim, d_pos, pif).is_ok()
+                };
+            chain_ok = chain_ok
+                && unsafe {
+                    rope_f32_dpos(&self.stream, pk, n_kv_heads, head_dim, d_pos, pif).is_ok()
                 };
         }
-        // 4. RoPE (both device, in place) at the device position d_pos[0].
-        chain_ok = chain_ok
-            && unsafe { rope_f32_dpos(&self.stream, pq, n_heads, head_dim, d_pos, pif).is_ok() };
-        chain_ok = chain_ok
-            && unsafe { rope_f32_dpos(&self.stream, pk, n_kv_heads, head_dim, d_pos, pif).is_ok() };
         // 5. Scatter the post-RoPE K / plain V into the KV mirror at d_pos[0] — ONE
         //    device kernel each (n_new=1), reading the column from d_pos so the captured
         //    node is static (a per-head memcpy's dst can't be device-read). f16 vs f32

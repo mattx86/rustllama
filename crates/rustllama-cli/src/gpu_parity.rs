@@ -8361,6 +8361,99 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Fused qk-norm + RoPE: device-pos twin vs host-pos + CPU ref ----
+    // The whole-step graph fuses qk-head-norm + RoPE reading the position from a device
+    // buffer (qk_norm_rope_f32_dpos). Validate it (1) BIT-IDENTICAL to the trusted
+    // host-pos fused kernel at the same position, and (2) vs the CPU reference
+    // (per-head RMSNorm·w then RoPE).
+    'qknr_dpos: {
+        let name = "attn:qk_norm_rope_dpos";
+        let n_heads = 8usize;
+        let head_dim = 128usize;
+        let pos = 37i32;
+        let buf = gen_x(n_heads * head_dim, 61);
+        let w = gen_x(head_dim, 62);
+        let eps = 1e-6f32;
+        let inv_freq: Vec<f32> = (0..head_dim / 2)
+            .map(|j| (10000f32).powf(-2.0 * j as f32 / head_dim as f32))
+            .collect();
+        // CPU ref: per-head RMSNorm(×w) then RoPE at `pos`.
+        let mut cpu = buf.clone();
+        for h in 0..n_heads {
+            let row = &mut cpu[h * head_dim..(h + 1) * head_dim];
+            let ss: f32 = row.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+            let inv = 1.0 / (ss + eps).sqrt();
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = *v * inv * w[i];
+            }
+        }
+        ref_rope(&mut cpu, n_heads, head_dim, pos as usize, &inv_freq);
+        let dpos_bytes = pos.to_ne_bytes();
+        let (Some(mut bh), Some(mut bd), Some(wb), Some(fb), Some(pb)) = (
+            cu_upload_f32(&stream, &buf),
+            cu_upload_f32(&stream, &buf),
+            cu_upload_f32(&stream, &w),
+            cu_upload_f32(&stream, &inv_freq),
+            ck::CudaDeviceBuffer::from_host(&stream, &dpos_bytes),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            break 'qknr_dpos;
+        };
+        // SAFETY: all live device buffers on `stream`; bh/bd are (n_heads·head_dim)
+        // f32, wb is head_dim f32, fb is head_dim/2 f32, pb holds one i32.
+        let res = unsafe {
+            ck::qk_norm_rope_f32(
+                &stream,
+                bh.as_mut_ptr() as *mut f32,
+                wb.as_ptr() as *const f32,
+                fb.as_ptr() as *const f32,
+                n_heads,
+                head_dim,
+                pos as usize,
+                1,
+                eps,
+            )
+            .and_then(|()| {
+                ck::qk_norm_rope_f32_dpos(
+                    &stream,
+                    bd.as_mut_ptr() as *mut f32,
+                    wb.as_ptr() as *const f32,
+                    fb.as_ptr() as *const f32,
+                    n_heads,
+                    head_dim,
+                    pb.as_ptr() as *const i32,
+                    eps,
+                )
+            })
+        };
+        match res {
+            Err(e) => {
+                cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+            }
+            Ok(()) => {
+                let host = cu_download_f32(&bh, n_heads * head_dim);
+                let dpos = cu_download_f32(&bd, n_heads * head_dim);
+                let ndiff = host
+                    .iter()
+                    .zip(&dpos)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                if ndiff != 0 {
+                    cu_emit(
+                        name,
+                        "MISCOMPUTE",
+                        &format!("{ndiff}/{} differ from host-pos fused", host.len()),
+                    );
+                    *counts.entry("MISCOMPUTE").or_default() += 1;
+                } else {
+                    cu_grade(name, &dpos, &cpu, 0.9999, 0.01, &mut counts);
+                }
+            }
+        }
+    }
+
     // ---- SwiGLU (device-resident) ----
     {
         let n = 4096usize;
