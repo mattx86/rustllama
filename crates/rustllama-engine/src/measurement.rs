@@ -1711,6 +1711,13 @@ pub fn measure_batch_size_candidates(
     repeats: u32,
     cfg: &MeasurementConfig,
 ) -> crate::Result<BatchSizeMeasurementReport> {
+    // The prefill-chunk win lives on the BATCHED device-resident prefill path, which
+    // the config enables by default but which `accel::prefill_batched()` reads from a
+    // process cell that defaults OFF. `bench`/`serve` flip it via
+    // `promote_memory_env_from_config`; this standalone measurement harness doesn't,
+    // so without this the sweep ran the SERIAL per-token prefill (host-restaged, chunk
+    // size irrelevant) and could never rank the candidates. Mirror serve's default.
+    rustllama_models::accel::set_prefill_batched(true);
     let load_start = std::time::Instant::now();
     // Pick a context size that comfortably holds the synthetic
     // prompt + 1 decode token, regardless of what the user configured.

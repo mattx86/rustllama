@@ -3840,13 +3840,9 @@ fn run_batch_size_sweep_blocking(
 ) -> std::result::Result<TuneBatchSizeResponse, (StatusCode, String)> {
     use rustllama_engine::measurement::{measure_batch_size_candidates, MeasurementConfig};
 
-    let k = cfg.inference.resolved_kv_dtype();
-    let kv_dtype = rustllama_engine::KvDtype::parse(&k.to_string()).ok_or_else(|| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unrecognized kv_dtype: {k:?}"),
-        )
-    })?;
+    // Measure the batch (prefill-chunk) sweep on the device-resident prefill path
+    // (f32 KV), where chunk size matters — mirrors cmd_tune_batch_size (cli).
+    let kv_dtype = rustllama_engine::KvDtype::F32;
     let m_cfg = MeasurementConfig {
         kv_dtype,
         kv_cache_layout: cfg.inference.kv_cache_layout.clone(),

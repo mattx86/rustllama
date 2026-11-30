@@ -315,6 +315,13 @@ pub struct InferenceConfig {
     /// even above the model's trained length (relies on the model's RoPE
     /// scaling to stay coherent past its training window).
     pub ctx_size: u32,
+    /// Prefill chunk size in tokens (how many prompt tokens are forwarded per
+    /// batched prefill call). `0` = **AUTO** (the default): on the device-resident
+    /// CUDA prefill path the engine sizes the chunk up to the measured sweet spot
+    /// (2048) subject to a free-VRAM budget — a larger chunk amortizes the prefill
+    /// GEMM's weight re-reads (~1.13x prefill @2048 on Ampere) — and falls back to
+    /// 512 on the host path. Any non-zero value pins the chunk explicitly (honored
+    /// as-is; the autotuner's batch-size sweep can also bank a winner).
     pub batch_size: u32,
     pub threads: u32,
     pub flash_attention: bool,
@@ -1094,7 +1101,9 @@ impl Default for InferenceConfig {
             // `context_length` at load, capped to a sane ceiling. See
             // [`CTX_SIZE_AUTO`] + the `ctx_size` field doc.
             ctx_size: CTX_SIZE_AUTO,
-            batch_size: 512,
+            // AUTO: the engine picks the prefill chunk (device-resident → up to 2048
+            // VRAM-budgeted, host → 512). See the `batch_size` field doc.
+            batch_size: 0,
             threads: 0,
             flash_attention: true,
             flash_attention_kv_min: 256,

@@ -1547,19 +1547,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             if show {
                 return cmd_tuning_show(&config_path);
             }
-            // The batch-size sweep measures prefill throughput, so it
-            // uses a long synthetic prompt rather than the shared
-            // `--prompt-tokens` (which is sized for decode measurements).
-            // Quick by default (256 tokens keeps prefill dominant while
-            // finishing fast; prefill tok/s ranking is size-independent);
-            // `--thorough` restores the old exhaustive 2048-token prompt.
+            // The batch-size sweep measures prefill throughput, so it uses a long
+            // synthetic prompt rather than the shared `--prompt-tokens` (sized for
+            // decode). Prefill chunk size is size-DEPENDENT on the device-resident
+            // path (a larger chunk amortizes the prefill GEMM's weight re-reads,
+            // ~1.13x pp2048 on Ampere), so a 256-token prompt would cap every
+            // candidate to one chunk and hide the difference. Use the 2048-token
+            // prompt in BOTH modes — the sweep now engages the batched device-
+            // resident prefill, so it's ~1s/candidate here, not the old slow path.
             const BATCH_SWEEP_PROMPT_TOKENS: u32 = 2048;
-            const QUICK_BATCH_SWEEP_PROMPT_TOKENS: u32 = 256;
-            let batch_prompt_tokens = if thorough {
-                BATCH_SWEEP_PROMPT_TOKENS
-            } else {
-                QUICK_BATCH_SWEEP_PROMPT_TOKENS
-            };
+            let batch_prompt_tokens = BATCH_SWEEP_PROMPT_TOKENS;
             // Quick-by-default measurement sizing for the decode sweeps.
             // `--thorough` restores the old exhaustive decode-tokens (32)
             // and repeats (7). `.max()` keeps any user override that goes
@@ -1575,18 +1572,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 decode_tokens
             };
             let eff_repeats = if thorough { repeats.max(7) } else { repeats };
-            // Quick-by-default batch-size candidate grid. The quick batch sweep
-            // uses a 256-token prompt (QUICK_BATCH_SWEEP_PROMPT_TOKENS), so any
-            // chunk-size candidate >= that prompt length degenerates to a single
-            // chunk and just re-measures the same thing — trim the grid to the
-            // two candidates that actually differ at 256 tokens. `--thorough`
-            // restores the full user-supplied grid (default 128..=2048) paired
-            // with the 2048-token prefill. batch_size is the slowest single
-            // stage, so cutting redundant candidates is the biggest quick win.
+            // Quick-by-default batch-size candidate grid. With the 2048-token prefill
+            // and the device-resident path engaged, quick keeps the chunk sizes that
+            // matter on that path: 512 (the shipped floor) through 2048. `--thorough`
+            // runs the full user-supplied grid (default 128..=2048).
             let eff_batch_candidates: &str = if thorough {
                 batch_candidates.as_str()
             } else {
-                "128,256"
+                "512,1024,2048"
             };
             let exclusive = [
                 placement,
@@ -12101,8 +12094,10 @@ pub fn measure_batch_size_candidates(
         measure_batch_size_candidates as engine_measure_batch, MeasurementConfig,
     };
 
-    let k = cfg.inference.resolved_kv_dtype();
-    let kv_dtype = parse_kv_dtype(k)?;
+    // Measure on the device-resident prefill path (f32 KV), where chunk size matters
+    // — on a non-f32 serve the block is off and the chunk is ~irrelevant, so an
+    // f32-chosen winner does no harm there.
+    let kv_dtype = parse_kv_dtype("f32")?;
     let m_cfg = MeasurementConfig {
         kv_dtype,
         kv_cache_layout: cfg.inference.kv_cache_layout.clone(),
@@ -12481,6 +12476,30 @@ fn bench(
             exit_layer: cfg.inference.self_exit_layer as usize,
             n_draft: cfg.inference.self_n_draft as usize,
         }));
+    }
+    // Apply the tuned prefill chunk size (= [inference].batch_size) exactly as
+    // serve does, so `model bench` measures the served prefill path. Cache winner
+    // (auto_apply_batch_size) > config default; the env override below still wins.
+    let applied_batch_size = batch_size_from_cache_or_default(
+        cfg.inference.batch_size,
+        cfg.tuning.auto_apply_batch_size,
+    );
+    cpu.set_prefill_chunk_size(applied_batch_size as usize);
+    // pp-chunk perf A/B knob (temporary experiment — env-gated, default off).
+    // `bench` otherwise inherits the engine's DEFAULT_PREFILL_CHUNK (512), so a
+    // 2048-token prefill runs as 4×512 chunks and the Q4_K GEMM / flash-attn
+    // prefill always launch at N=512. Overriding the chunk lets us A/B whether
+    // the 32%-occupancy GEMM is wave-quantization-limited at N=512 (one N=2048
+    // launch → 4× the blocks/waves) and how flash-attn prefill scales with a
+    // wider query tile. Mathematically equivalent to chunked prefill (causal
+    // within-chunk + prior-chunk KV), modulo fp accumulation order.
+    if let Ok(s) = std::env::var("RUSTLLAMA_PREFILL_CHUNK") {
+        if let Ok(n) = s.parse::<usize>() {
+            if n > 0 {
+                cpu.set_prefill_chunk_size(n);
+                println!("  prefill_chunk = {n} (env override)");
+            }
+        }
     }
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     println!("  load          = {load_ms:.1} ms");

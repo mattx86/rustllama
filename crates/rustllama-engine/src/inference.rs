@@ -4148,9 +4148,13 @@ impl ContiguousEngine {
     /// Override the prefill chunk size (default: 512). Smaller values give
     /// finer partial-cache snapshots on cancellation at the cost of slightly
     /// more bookkeeping; larger values mean less bookkeeping but a longer
-    /// gap between cancel-recovery checkpoints. Clamped to at least 1.
+    /// gap between cancel-recovery checkpoints.
+    ///
+    /// `0` = AUTO: the engine picks the chunk per-prefill (device-resident CUDA
+    /// path → up to 2048 VRAM-budgeted, host path → 512; see
+    /// [`resolve_prefill_chunk`]). A non-zero value is pinned as-is.
     pub fn set_prefill_chunk_size(&mut self, size: usize) {
-        self.prefill_chunk_size = size.max(1);
+        self.prefill_chunk_size = size; // 0 = AUTO (resolved per-prefill)
     }
 
     pub fn prefill_chunk_size(&self) -> usize {
@@ -6833,6 +6837,42 @@ fn cacheblend_get_or_build_snapshot(
     snap
 }
 
+/// A3 — resolve an AUTO (`0`) prefill chunk to a concrete size. The device-resident
+/// CUDA prefill block amortizes the prefill GEMM's weight re-reads over the chunk, so
+/// a larger chunk is faster there (~1.13x pp2048 measured on Ampere sm_86). When
+/// `batch_size` is AUTO we size up to the measured sweet spot (2048) subject to a
+/// free-VRAM budget; on the host (non-device-resident) path the dense DEFAULT (512)
+/// is kept. The device-resident prefill GEMM's OOM fallback is the final safety net,
+/// so this errs toward the win. A non-zero `configured` is honored as-is (an explicit
+/// `[inference].batch_size` or the autotuner's banked batch-size winner).
+fn resolve_prefill_chunk(model: &LlamaModel, state: &EngineState, configured: usize) -> usize {
+    if configured != 0 {
+        return configured;
+    }
+    const SWEET: usize = 2048;
+    let device_resident = !model.weights.is_hybrid()
+        && matches!(state.kv_backend, KvBackend::Contiguous(_))
+        && state.kv_backend.kv_dtype() == KvDtype::F32
+        && rustllama_models::accel::dev_prefill_enabled()
+        && rustllama_models::accel::cuda_active();
+    if !device_resident {
+        return DEFAULT_PREFILL_CHUNK;
+    }
+    // Per-token device-resident prefill scratch ~ (d_model + d_ff) f32 activations
+    // with a safety factor; keep a 512 MiB margin and clamp to [DEFAULT, SWEET]. A
+    // failed free-VRAM query trusts the GEMM OOM fallback and uses the sweet spot.
+    let per_tok = (model.cfg.d_model + model.cfg.d_ff) as u64 * 4 * 4;
+    const MARGIN: u64 = 512 << 20;
+    match rustllama_kernels_cuda::device_free_bytes(0) {
+        Some(free) if free > MARGIN => {
+            let by_vram = ((free - MARGIN) / per_tok.max(1)) as usize;
+            SWEET.min(by_vram.max(DEFAULT_PREFILL_CHUNK))
+        }
+        Some(_) => DEFAULT_PREFILL_CHUNK,
+        None => SWEET,
+    }
+}
+
 /// Walk `prefill[effective..]` in chunks of `chunk_size` tokens, calling
 /// `forward_one` per token. After each chunk completes, snapshot the
 /// partial prefix into `state.last_ids` so a cancellation mid-prefill
@@ -6854,7 +6894,7 @@ fn run_chunked_prefill(
     chrome: &mut ChromeTracer,
     mut should_stop: impl FnMut() -> bool,
 ) -> usize {
-    let chunk = chunk_size.max(1);
+    let chunk = resolve_prefill_chunk(model, state, chunk_size).max(1);
     // C1: a new prefill (re)writes the host recurrent state, so any resident GPU
     // DeltaNet state carried over from a prior sequence on the shared device cache
     // is stale — mark it so the first decode step re-uploads from host. Cheap

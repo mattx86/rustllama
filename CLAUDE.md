@@ -227,6 +227,17 @@ commands in the chat REPL/TUI mirror this verb set):
   (`resolve_config_ctx` → `peek_gguf_ctx_train`) so the KV-cost pricing + logs
   use the real window. There is no `serve --ctx-size` flag — set the config key
   (or a `--profile`).
+- **Auto prefill chunk (batch_size):** `[inference].batch_size` is the prefill
+  chunk size in tokens and defaults to `0` = **AUTO**: on the device-resident
+  CUDA prefill path the engine sizes the chunk up to the measured sweet spot
+  (2048) under a free-VRAM budget (a larger chunk amortizes the prefill GEMM's
+  weight re-reads — ~1.13× pp2048 on Ampere), and falls back to 512 on the host
+  path. `resolve_prefill_chunk` (engine) does the resolution per-prefill; the
+  device-resident prefill GEMM's OOM fallback is the safety net. Any explicit
+  non-zero `batch_size` is pinned as-is (manual override), and the autotuner's
+  `tune --batch-size` sweep can bank a per-(system,model) winner — the sweep now
+  engages the batched device-resident path (`set_prefill_batched`) so it measures
+  where chunk size actually matters.
 - **VLM / vision:** set `[model].mmproj` to a paired vision-tower (mmproj) GGUF
   to enable image inputs on `/v1/chat/completions` (OpenAI `image_url` content
   blocks) and `chat --image`; the loader verifies projector/decoder dims and
