@@ -4871,55 +4871,69 @@ extern "C" void rsl_cuda_q8_0_repack_reset(rsl_cuda_stream *s) {
 
 // ============================================================
 // W4A8 Q4_K DECODE matvec — the single-row (decode) twin of the W8A8 TC GEMM.
-// Decode (N=1) can't use the 64x64 WMMA GEMM efficiently, so this is a plain
-// warp-per-row int8 matvec: activations are int8-quantized (the SAME
-// q4k_quant_act pre-pass → xq + per-sub-block scale xs + Σ xsum), and each
-// Q4_K sub-block's int dot S1 = Σ(nibble·xq) is a per-lane int multiply +
-// warp shuffle-reduce (DP4A-class int ALU, not f32 dequant-then-FMA). Folds the
-// per-row weight scale + per-token activation scale in f32 via the SAME ggml
-// identity the W8A8 GEMM uses: out[m] = Σ_sub xs·(d·sc·S1 − dmin·mn·Σxq). So it
-// is bit-identical to the W8A8 path's result (int8 dot is exact; only the
-// activation int8 rounding is lossy vs f32) → graded vs the FAIR W8A8 reference
-// + perf-gated (verdict `matvec:q4_k_w4a8`), auto-enabled only where correct AND
-// faster than the bit-exact f32 warp matvec. K % 256 == 0.
+// Decode (N=1) can't use the 64x64 WMMA GEMM efficiently, so this is an MMVQ-style
+// DP4A warp matvec: activations are int8-quantized (the q4k_quant_act pre-pass →
+// xq + per-32 scale xs), and each lane owns a fixed 4-lo + 4-hi nibble slice of
+// every super-block (the q4_k_row_dot_warp layout), accumulating d·sc·DP4A(nibbles,
+// xq) − dmin·mn·DP4A(1, xq) across all blocks with ONE warp-reduce at the end —
+// the ggml identity out[m] = Σ_sub xs·(d·sc·Σ(nibble·xq) − dmin·mn·Σxq). The int8
+// dot is exact; only the activation int8 rounding is lossy vs f32, so it is graded
+// vs the FAIR W8A8 reference + perf-gated (verdict `matvec:q4_k_w4a8`), auto-enabled
+// only where correct AND faster than the bit-exact f32 warp matvec. K % 256 == 0.
 // ============================================================
 __global__ void matvec_q4_k_w4a8_decode_kernel(const unsigned char *w,
                                                 const signed char *xq, const float *xs,
-                                                const int *xsum, float *out, int M, int K) {
+                                                float *out, int M, int K) {
     int row = blockIdx.x * blockDim.y + threadIdx.y; // one warp per output row
     if (row >= M) return;
-    int lane = threadIdx.x; // 0..31 — owns element `lane` of each 32-wide sub-block
-    const int bpr = K / 256; // super-blocks per row
-    const int spr = K / 32;  // sub-blocks per row
+    const int lane = threadIdx.x;         // 0..31
+    const int group = lane >> 3;          // 0..3 — this lane's 64-weight group
+    const int lbase = (lane & 7) * 4;     // 0..28 — byte offset within the group
+    const int j0 = group * 2, j1 = group * 2 + 1; // the lo/hi sub-block indices
+    const int bpr = K / 256;              // super-blocks per row
+    // Same lane layout as q4_k_row_dot_warp (lane owns 4 lo + 4 hi nibbles per
+    // super-block), so the scale fold distributes over the warp and we reduce ONCE
+    // at the end — vs the old per-sub-block shfl-reduce + lane-0-serial fold that
+    // made this 6.7x SLOWER than f32. The dot is a DP4A over int8 activations: the
+    // 4 lo/hi nibbles pack straight to int8x4 (lo = qw & 0x0F0F0F0F), the 4 int8
+    // acts are one 32-bit load. xsum is the per-lane DP4A of the acts with 1s.
     float acc = 0.0f;
-    for (int g = 0; g < spr; ++g) {
-        const int sbi = g >> 3; // super-block (g / 8)
-        const int s = g & 7;    // sub-block within super-block
-        const int hi = s & 1;
-        const unsigned char *blk = w + ((size_t)row * bpr + sbi) * 144;
-        unsigned char bqt = blk[16 + (s >> 1) * 32 + lane];
-        int nib = hi ? (bqt >> 4) : (bqt & 0x0F);
-        int prod = nib * (int)xq[(size_t)g * 32 + lane];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            prod += __shfl_down_sync(0xffffffffu, prod, off);
-        // lane 0 holds S1 = Σ(nibble·xq); unpack this sub-block's d*sc / dmin*mn
-        // (ggml 6-bit scale/min shuffle, identical to the W8A8 kernel) + fold.
-        if (lane == 0) {
-            float d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
-            float dmin = rsl_f16_bits_to_f32((unsigned short)blk[2] | ((unsigned short)blk[3] << 8));
-            const unsigned char *sb = blk + 4;
-            unsigned char sc, mn;
-            if (s < 4) {
-                sc = sb[s] & 0x3F;
-                mn = sb[s + 4] & 0x3F;
-            } else {
-                sc = (sb[s + 4] & 0x0F) | ((sb[s - 4] >> 6) << 4);
-                mn = (sb[s + 4] >> 4) | ((sb[s] >> 6) << 4);
-            }
-            acc += xs[g] * (d * (float)sc * (float)prod - dmin * (float)mn * (float)xsum[g]);
+    for (int b = 0; b < bpr; ++b) {
+        const unsigned char *blk = w + ((size_t)row * bpr + b) * 144;
+        const unsigned int ddm = *reinterpret_cast<const unsigned int *>(blk);
+        float d = rsl_f16_bits_to_f32((unsigned short)(ddm & 0xFFFFu));
+        float dmin = rsl_f16_bits_to_f32((unsigned short)(ddm >> 16));
+        const unsigned char *sb = blk + 4;
+        unsigned char sc0, sc1, mn0, mn1; // ggml get_scale_min_k4, lane's group only
+        if (group < 2) {
+            sc0 = sb[j0] & 0x3F;
+            mn0 = sb[j0 + 4] & 0x3F;
+            sc1 = sb[j1] & 0x3F;
+            mn1 = sb[j1 + 4] & 0x3F;
+        } else {
+            sc0 = (sb[j0 + 4] & 0x0F) | ((sb[j0 - 4] >> 6) << 4);
+            mn0 = (sb[j0 + 4] >> 4) | ((sb[j0] >> 6) << 4);
+            sc1 = (sb[j1 + 4] & 0x0F) | ((sb[j1 - 4] >> 6) << 4);
+            mn1 = (sb[j1 + 4] >> 4) | ((sb[j1] >> 6) << 4);
         }
+        const unsigned int qw = *reinterpret_cast<const unsigned int *>(blk + 16 + lane * 4);
+        const int lo = (int)(qw & 0x0F0F0F0Fu);        // 4 lo nibbles as int8x4
+        const int hi = (int)((qw >> 4) & 0x0F0F0F0Fu); // 4 hi nibbles as int8x4
+        const int x_lo = b * 256 + group * 64 + lbase;
+        const int xqlo = *reinterpret_cast<const int *>(xq + x_lo);
+        const int xqhi = *reinterpret_cast<const int *>(xq + x_lo + 32);
+        const int dot_lo = __dp4a(lo, xqlo, 0);
+        const int dot_hi = __dp4a(hi, xqhi, 0);
+        const int sum_lo = __dp4a(0x01010101, xqlo, 0); // Σ of this lane's 4 lo acts
+        const int sum_hi = __dp4a(0x01010101, xqhi, 0);
+        const float xs_lo = xs[b * 8 + j0];
+        const float xs_hi = xs[b * 8 + j1];
+        acc += xs_lo * (d * (float)sc0 * (float)dot_lo - dmin * (float)mn0 * (float)sum_lo) +
+               xs_hi * (d * (float)sc1 * (float)dot_hi - dmin * (float)mn1 * (float)sum_hi);
     }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
     if (lane == 0) out[row] = acc;
 }
 
@@ -4931,18 +4945,18 @@ extern "C" int rsl_cuda_matvec_q4_k_w4a8(rsl_cuda_stream *s, const void *w,
     cudaSetDevice(s->device);
     size_t ne = (size_t)K;        // single activation row
     size_t nsub = (size_t)(K / 32);
-    if (rsl_q4k_ensure_scratch(s, ne, nsub, nsub) != 0)
+    // No xsum scratch: the matvec computes the per-lane Σ-acts via DP4A in-kernel.
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0)
         return -2;
     signed char *xq = s->q4k_act_xq;
     float *xs = s->q4k_act_xs;
-    int *xsum = s->q4k_xsum;
     dim3 qb(32, 8);
     dim3 qg((unsigned)((ne / 32 + 7) / 8));
-    q4k_quant_act_kernel<<<qg, qb, 0, s->stream>>>(x, xq, xs, xsum, (int)ne);
+    q4k_quant_act_kernel<<<qg, qb, 0, s->stream>>>(x, xq, xs, nullptr, (int)ne);
     dim3 block(32, 8);
     dim3 grid((unsigned)((M + 7) / 8));
     matvec_q4_k_w4a8_decode_kernel<<<grid, block, 0, s->stream>>>(
-        (const unsigned char *)w, xq, xs, xsum, out, M, K);
+        (const unsigned char *)w, xq, xs, out, M, K);
     return rsl_cuda_check("rsl_cuda_matvec_q4_k_w4a8");
 }
 
