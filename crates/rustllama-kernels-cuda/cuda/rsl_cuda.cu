@@ -3369,18 +3369,39 @@ __global__ void __launch_bounds__(8 * 32, 2)
                         d[rf][cf][e] = acc;
                     }
 #endif
+            // Hoist the per-sub scale reads into registers: each is reused across the
+            // RF×CF×4 fold but was re-read from shared per output element (a shared-load /
+            // mio stall). A thread's rows are {gid, gid+8} per rf (e>>1 selects); its
+            // tokens {t4*2, t4*2+1} per cf (e&1 selects). Same values/order ⇒ the
+            // accumulation is BIT-IDENTICAL to the per-element reads.
+            float dsc_g[RF][2], dmn_g[RF][2];
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf) {
+                const int r0 = wrow0 + rf * 16 + gid;
+                dsc_g[rf][0] = dsc[cur][r0][sub];
+                dmn_g[rf][0] = dmn[cur][r0][sub];
+                dsc_g[rf][1] = dsc[cur][r0 + 8][sub];
+                dmn_g[rf][1] = dmn[cur][r0 + 8][sub];
+            }
+            float xscl_t[CF][2], xsm_f[CF][2];
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf) {
+                const int t0 = wtok0 + cf * 8 + t4 * 2;
+                xscl_t[cf][0] = xscl[cur][t0][sub];
+                xsm_f[cf][0] = (float)xsm[cur][t0][sub];
+                xscl_t[cf][1] = xscl[cur][t0 + 1][sub];
+                xsm_f[cf][1] = (float)xsm[cur][t0 + 1][sub];
+            }
 #pragma unroll
             for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        const int rl = (e >> 1) ? gid + 8 : gid;
-                        const int row = wrow0 + rf * 16 + rl;
-                        const int tok = wtok0 + cf * 8 + t4 * 2 + (e & 1);
-                        cacc[rf][cf][e] += xscl[cur][tok][sub] *
-                                           (dsc[cur][row][sub] * (float)d[rf][cf][e] -
-                                            dmn[cur][row][sub] * (float)xsm[cur][tok][sub]);
+                        const int gsel = e >> 1, tsel = e & 1;
+                        cacc[rf][cf][e] += xscl_t[cf][tsel] *
+                                           (dsc_g[rf][gsel] * (float)d[rf][cf][e] -
+                                            dmn_g[rf][gsel] * xsm_f[cf][tsel]);
                     }
         }
         __syncthreads();
