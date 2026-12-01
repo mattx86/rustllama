@@ -4216,6 +4216,18 @@ pub fn measure_dev_attn(
     cpu.set_prefix_cache(false);
     cpu.set_flash_attention(cfg.flash_attention);
     apply_measurement_placement(&mut cpu, cfg.n_gpu_layers);
+    // The device-resident paths under test here (the #2 attention block AND the
+    // whole-step decode graph) are SINGLE-GPU by construction — the step graph
+    // captures EVERY layer on ONE device, so it declines outright under a multi-GPU
+    // plan (`!multi_gpu_plan_active()` is one of its preconditions). On a multi-GPU
+    // box `auto_place_heat` can leave a per-tensor/heat plan active, which (a) makes
+    // the whole-step arm never engage — so its win is never measured or banked — and
+    // (b) makes the whole A/B non-representative of the single-GPU decode the verdicts
+    // actually govern (at multi-GPU serve the caller gates the step graph off anyway).
+    // Clear it so all arms measure the single-GPU device-resident path. A model that
+    // genuinely needs >1 GPU then won't fit → the block simply won't engage → the
+    // engagement check below leaves every verdict unset (fail-closed), which is correct.
+    rustllama_models::accel::set_multi_gpu_plan(None);
 
     let vocab = cpu.vocab_size() as i32;
     let prompt_ids: Vec<i32> = (0..PROMPT_TOKENS as i32)
@@ -4302,13 +4314,18 @@ pub fn measure_dev_attn(
         (None, false)
     };
 
-    // STEP arm (whole-step graph, CUDA only): the whole-step graph runs at the
-    // FORWARD level (it bypasses the per-layer loop), so force the dev_attn / graph
-    // overrides OFF to isolate it, then force the step graph on and time decode.
-    // Engagement via `dev_step_hits`. Measures the whole-step graph vs the per-layer
-    // path (it was a +34% decode regression on sm_120 MIG — this gates it).
+    // STEP arm (whole-step graph, CUDA only): tried at the FORWARD level and
+    // SUPERSEDING the per-layer loop (checked before it at dispatch), so the step
+    // graph — not the per-layer block — is what gets timed here. Keep dev_attn
+    // AVAILABLE (force ON, not off) so that if the step graph ever declines on a
+    // given token the fallback is the fast device per-layer path, not the slow host
+    // path — this keeps step_tps honest without affecting what engages. The per-layer
+    // GRAPH override stays off. Engagement via `dev_step_hits`; measured vs the BEST
+    // per-layer path (+34% decode regression on sm_120 MIG — this gates it,
+    // fail-closed where it is not a win). (The real reason this arm used to never
+    // engage was a stale multi-GPU plan — cleared above at load.)
     let (step_tps, step_engaged) = if is_cuda {
-        rustllama_models::accel::set_dev_attn_force(Some(false));
+        rustllama_models::accel::set_dev_attn_force(Some(true));
         rustllama_models::accel::set_dev_attn_graph_force(Some(false));
         let sh_before = rustllama_models::accel::dev_step_hits();
         rustllama_models::accel::set_dev_step_force(Some(true));
