@@ -1356,11 +1356,29 @@ static int rsl_q4k_rows() {
     return r;
 }
 
-// No __launch_bounds__ min-blocks cap: R=2 takes 56 regs (65% warps active), but
-// capping it at full occupancy (≤42 regs) SPILLS — kernel time ~1.75×, decode
-// 96 → 84 tok/s (the spill traffic reads as higher "DRAM %" in ncu).
-template <int R>
-__global__ void __launch_bounds__(32 * 4)
+// __launch_bounds__ min-blocks/SM for the R=2 Q4_K body: it is occupancy-bound (56
+// regs ⇒ 9 blocks ⇒ 65% warps active) vs Q6_K's 90%. Asking the compiler for
+// RSL_Q4K_MINB (10) resident blocks (≤51 regs/thread) is a gentle cut that lifts
+// occupancy toward ~80% without the spill cliff of full occupancy (min 12 / ≤42 regs
+// SPILLED: ~1.75× time, 96 → 84 tok/s, the spill traffic reading as higher ncu
+// "DRAM %"). Templated on CAP so RUSTLLAMA_Q4K_CAP=0 gives a same-build A/B.
+#ifndef RSL_Q4K_MINB
+#define RSL_Q4K_MINB 10
+#endif
+// The FUSED multi kernel (qkv + gate/up) carries the Q4_K 2-row body AND the Q6_K
+// body in one kernel ⇒ 75 regs uncapped ⇒ only 45% warps active (worse than either
+// standalone body). The cap lifts it to 48 regs / ~78% warps, the single biggest
+// decode lever. DEFAULT ON for the multi kernel only; RUSTLLAMA_Q4K_CAP=0 A/B.
+static bool rsl_q4k_cap_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q4K_CAP");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+template <int R, bool CAP>
+__global__ void __launch_bounds__(32 * 4, CAP ? RSL_Q4K_MINB : 1)
 matvec_q4_k_mmvq_rows_kernel(const unsigned char *w, const float *x, float *out, int M,
                              int K) {
     __shared__ float part[R * 4];
@@ -1732,9 +1750,10 @@ struct RslMmvqMulti {
 };
 
 // R = Q4_K rows per block (as the standalone entry: R > 1 only with NW == 4); Q6_K
-// segments stay one row per block.
-template <int NW, int R>
-__global__ void __launch_bounds__(32 * NW)
+// segments stay one row per block. Same R=2 occupancy cap as the standalone rows kernel
+// (binds only the R>1 instantiations; the Q6_K body here wants ≤40 regs anyway).
+template <int NW, int R, bool CAP>
+__global__ void __launch_bounds__(32 * NW, (R > 1 && CAP) ? RSL_Q4K_MINB : 1)
 matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K) {
     __shared__ float part[NW * R];
     int lb = blockIdx.x; // block index within the selected segment
@@ -1827,16 +1846,19 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
     cudaSetDevice(s->device);
     const unsigned grid = (unsigned)total;
     cudaStream_t st = s->stream;
+    const bool cap = rsl_q4k_cap_on();
     if (rows == 4) {
-        matvec_mmvq_multi_f32_kernel<4, 4><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
+        cap ? matvec_mmvq_multi_f32_kernel<4, 4, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K)
+            : matvec_mmvq_multi_f32_kernel<4, 4, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
     } else if (rows == 2) {
-        matvec_mmvq_multi_f32_kernel<4, 2><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
+        cap ? matvec_mmvq_multi_f32_kernel<4, 2, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K)
+            : matvec_mmvq_multi_f32_kernel<4, 2, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
     } else {
         switch (nw) {
-        case 5: matvec_mmvq_multi_f32_kernel<5, 1><<<grid, dim3(32, 5), 0, st>>>(p, x, K); break;
-        case 6: matvec_mmvq_multi_f32_kernel<6, 1><<<grid, dim3(32, 6), 0, st>>>(p, x, K); break;
-        case 8: matvec_mmvq_multi_f32_kernel<8, 1><<<grid, dim3(32, 8), 0, st>>>(p, x, K); break;
-        default: matvec_mmvq_multi_f32_kernel<4, 1><<<grid, dim3(32, 4), 0, st>>>(p, x, K); break;
+        case 5: matvec_mmvq_multi_f32_kernel<5, 1, false><<<grid, dim3(32, 5), 0, st>>>(p, x, K); break;
+        case 6: matvec_mmvq_multi_f32_kernel<6, 1, false><<<grid, dim3(32, 6), 0, st>>>(p, x, K); break;
+        case 8: matvec_mmvq_multi_f32_kernel<8, 1, false><<<grid, dim3(32, 8), 0, st>>>(p, x, K); break;
+        default: matvec_mmvq_multi_f32_kernel<4, 1, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K); break;
         }
     }
     return rsl_cuda_check("rsl_cuda_matvec_mmvq_multi_f32");
@@ -1935,11 +1957,17 @@ extern "C" int rsl_cuda_matvec_q4_k_packed_f32(rsl_cuda_stream *s, const void *w
         const int rows = rsl_mmvq_nw(K / 256) == 4 ? rsl_q4k_rows() : 1;
         if (rows > 1) {
             const unsigned grid = (unsigned)((M + rows - 1) / rows);
+            // The STANDALONE rows kernel (pure Q4_K: o_proj / ffn_down) is faster
+            // UNCAPPED: ncu (RTX 3070 Ti) 22.1 us @ 71 regs / 51% warps / 63.5% DRAM vs
+            // 25.4 us @ 48 regs / 72% warps / 55.8% when capped — the register-level ILP
+            // outweighs the occupancy here. (The FUSED multi kernel is the opposite; see
+            // its dispatch.) So this path never caps.
+            const dim3 blk(32, 4);
             if (rows == 4)
-                matvec_q4_k_mmvq_rows_kernel<4><<<grid, dim3(32, 4), 0, s->stream>>>(
+                matvec_q4_k_mmvq_rows_kernel<4, false><<<grid, blk, 0, s->stream>>>(
                     (const unsigned char *)w, x, out, M, K);
             else
-                matvec_q4_k_mmvq_rows_kernel<2><<<grid, dim3(32, 4), 0, s->stream>>>(
+                matvec_q4_k_mmvq_rows_kernel<2, false><<<grid, blk, 0, s->stream>>>(
                     (const unsigned char *)w, x, out, M, K);
             return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_rows_f32");
         }
