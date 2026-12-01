@@ -1043,6 +1043,8 @@ extern "C" {
         eps: f32,
     ) -> c_int;
     // Fused per-head RMSNorm + RoPE (bit-exact to qk_head_norm_f32 then rope_rows_f32).
+    // `kmirror` (null for q) + `max_ctx`: when non-null, also scatter the post-RoPE row
+    // to the f16 KV mirror at [head, base_pos+row, :] (fuses the decode K scatter).
     fn rsl_cuda_qk_norm_rope_f32(
         s: *mut RslCudaStreamRaw,
         buf: *mut f32,
@@ -1053,6 +1055,8 @@ extern "C" {
         base_pos: c_int,
         n_rows: c_int,
         eps: f32,
+        kmirror: *mut c_void,
+        max_ctx: c_int,
     ) -> c_int;
     // Device-pos fused qk-norm + RoPE (base_pos from d_pos[0], single decode row).
     fn rsl_cuda_qk_norm_rope_f32_dpos(
@@ -1064,6 +1068,8 @@ extern "C" {
         head_dim: c_int,
         d_pos: *const c_int,
         eps: f32,
+        kmirror: *mut c_void,
+        max_ctx: c_int,
     ) -> c_int;
     fn rsl_cuda_silu_mul_f32(
         s: *mut RslCudaStreamRaw,
@@ -3207,6 +3213,20 @@ fn decode_fuse_qknorm_rope_enabled() -> bool {
     })
 }
 
+/// Whether the decode graph paths fold the K scatter into the fused K norm-rope kernel
+/// (write the post-RoPE K straight to the f16 KV mirror, dropping the separate K scatter
+/// kernel). Default on; `RUSTLLAMA_DECODE_FUSE_KSCATTER=0` for the A/B. Only engages on
+/// the f16-mirror graph decode paths; bit-exact (the mirror gets f16(rotated K), exactly
+/// what the separate scatter wrote).
+fn decode_fuse_kscatter_enabled() -> bool {
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var("RUSTLLAMA_DECODE_FUSE_KSCATTER")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// Whether the decode block folds the FFN final residual-add INTO the down matvec
 /// (`hidden += W_down·act`, Q8_0 repacked path), deleting the separate `add_f32`
 /// glue kernel. Default ON (`RUSTLLAMA_DECODE_FUSE_FINAL_ADD=0` disables). Bit-exact
@@ -3698,6 +3718,8 @@ pub unsafe fn qk_norm_rope_f32(
     base_pos: usize,
     n_rows: usize,
     eps: f32,
+    kmirror: *mut c_void,
+    max_ctx: usize,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qk_norm_rope_f32(
         stream.raw(),
@@ -3709,6 +3731,8 @@ pub unsafe fn qk_norm_rope_f32(
         base_pos as c_int,
         n_rows as c_int,
         eps,
+        kmirror,
+        max_ctx as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -3733,6 +3757,8 @@ pub unsafe fn qk_norm_rope_f32_dpos(
     head_dim: usize,
     d_pos: *const c_int,
     eps: f32,
+    kmirror: *mut c_void,
+    max_ctx: usize,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qk_norm_rope_f32_dpos(
         stream.raw(),
@@ -3743,6 +3769,8 @@ pub unsafe fn qk_norm_rope_f32_dpos(
         head_dim as c_int,
         d_pos,
         eps,
+        kmirror,
+        max_ctx as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -7905,6 +7933,7 @@ impl CudaMatvecCache {
         let fuse_qkr = decode_fuse_qknorm_rope_enabled() && q_norm.is_some() && k_norm.is_some();
         unsafe {
             if fuse_qkr {
+                // Eager path keeps the separate K scatter (no fusion here); pass null.
                 if qk_norm_rope_f32(
                     &self.stream,
                     pq,
@@ -7915,6 +7944,8 @@ impl CudaMatvecCache {
                     pos,
                     1,
                     rms_eps,
+                    std::ptr::null_mut(),
+                    0,
                 )
                 .is_err()
                     || qk_norm_rope_f32(
@@ -7927,6 +7958,8 @@ impl CudaMatvecCache {
                         pos,
                         1,
                         rms_eps,
+                        std::ptr::null_mut(),
+                        0,
                     )
                     .is_err()
                 {
@@ -10359,7 +10392,16 @@ impl CudaMatvecCache {
         //       normed (Qwen3) — this graph path previously always ran 4 separate glue
         //       kernels, ~4.6% of decode; the fused kernel is bit-exact (same body the
         //       eager block uses). Else the separate norm(s) + rope.
-        if decode_fuse_qknorm_rope_enabled() && has_q_norm && has_k_norm {
+        let fuse_qkr = decode_fuse_qknorm_rope_enabled() && has_q_norm && has_k_norm;
+        // Fold the K scatter into the K norm-rope (write the post-RoPE K straight to the
+        // f16 mirror) when fusing AND the mirror is f16 — dropping the separate K scatter.
+        let fuse_kscatter = fuse_qkr && self.kv_mirror_f16 && decode_fuse_kscatter_enabled();
+        let k_mirror = if fuse_kscatter {
+            km_base as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        };
+        if fuse_qkr {
             chain_ok = chain_ok
                 && unsafe {
                     qk_norm_rope_f32(
@@ -10372,6 +10414,8 @@ impl CudaMatvecCache {
                         pos,
                         1,
                         rms_eps,
+                        std::ptr::null_mut(),
+                        0,
                     )
                     .is_ok()
                         && qk_norm_rope_f32(
@@ -10384,6 +10428,8 @@ impl CudaMatvecCache {
                             pos,
                             1,
                             rms_eps,
+                            k_mirror,
+                            max_ctx,
                         )
                         .is_ok()
                 };
@@ -10410,21 +10456,23 @@ impl CudaMatvecCache {
         //    async DEVICE→DEVICE launches (NO host round-trip — that is what makes
         //    the chain capturable). Whole-mirror f16 KV: a single convert-scatter
         //    per K/V (n_new=1) into the f16 mirror; else the per-head f32 memcpy.
+        //    The K scatter is skipped when it was folded into the K norm-rope above.
         if self.kv_mirror_f16 {
             chain_ok = chain_ok
-                && unsafe {
-                    kv_scatter_rows_f16(
-                        &self.stream,
-                        km_base as *mut u16,
-                        pk,
-                        1,
-                        n_kv_heads,
-                        head_dim,
-                        max_ctx,
-                        pos,
-                    )
-                    .is_ok()
-                };
+                && (fuse_kscatter
+                    || unsafe {
+                        kv_scatter_rows_f16(
+                            &self.stream,
+                            km_base as *mut u16,
+                            pk,
+                            1,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            pos,
+                        )
+                        .is_ok()
+                    });
             chain_ok = chain_ok
                 && unsafe {
                     kv_scatter_rows_f16(
@@ -10826,7 +10874,17 @@ impl CudaMatvecCache {
         // 3+4. qk-head-norm then RoPE at the device position d_pos[0]. Fuse into ONE
         //       kernel per tensor when both q/k are normed (the device-pos twin of the
         //       host-pos path's fusion; bit-exact). Else separate norm(s) + dpos rope.
-        if decode_fuse_qknorm_rope_enabled() && has_q_norm && has_k_norm {
+        let fuse_qkr = decode_fuse_qknorm_rope_enabled() && has_q_norm && has_k_norm;
+        // Fold the K scatter into the K norm-rope when fusing + f16 mirror (see the
+        // host-pos path); the dpos kernel reads the column from d_pos so it stays
+        // capture-static.
+        let fuse_kscatter = fuse_qkr && self.kv_mirror_f16 && decode_fuse_kscatter_enabled();
+        let k_mirror = if fuse_kscatter {
+            km_base as *mut c_void
+        } else {
+            std::ptr::null_mut()
+        };
+        if fuse_qkr {
             chain_ok = chain_ok
                 && unsafe {
                     qk_norm_rope_f32_dpos(
@@ -10838,6 +10896,8 @@ impl CudaMatvecCache {
                         head_dim,
                         d_pos,
                         rms_eps,
+                        std::ptr::null_mut(),
+                        0,
                     )
                     .is_ok()
                         && qk_norm_rope_f32_dpos(
@@ -10849,6 +10909,8 @@ impl CudaMatvecCache {
                             head_dim,
                             d_pos,
                             rms_eps,
+                            k_mirror,
+                            max_ctx,
                         )
                         .is_ok()
                 };
@@ -10879,21 +10941,23 @@ impl CudaMatvecCache {
         //    device kernel each (n_new=1), reading the column from d_pos so the captured
         //    node is static (a per-head memcpy's dst can't be device-read). f16 vs f32
         //    per the shared-mirror dtype (`km_base`/`vm_base` point at the mirror bytes).
+        //    The K scatter is skipped when it was folded into the K norm-rope above.
         let kv_f16 = self.kv_mirror_f16;
         if kv_f16 {
             chain_ok = chain_ok
-                && unsafe {
-                    kv_scatter_rows_f16_dpos(
-                        &self.stream,
-                        km_base as *mut std::ffi::c_void,
-                        pk,
-                        n_kv_heads,
-                        head_dim,
-                        max_ctx,
-                        d_pos,
-                    )
-                    .is_ok()
-                };
+                && (fuse_kscatter
+                    || unsafe {
+                        kv_scatter_rows_f16_dpos(
+                            &self.stream,
+                            km_base as *mut std::ffi::c_void,
+                            pk,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            d_pos,
+                        )
+                        .is_ok()
+                    });
             chain_ok = chain_ok
                 && unsafe {
                     kv_scatter_rows_f16_dpos(

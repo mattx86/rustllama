@@ -8402,6 +8402,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         };
         // SAFETY: all live device buffers on `stream`; bh/bd are (n_heads·head_dim)
         // f32, wb is head_dim f32, fb is head_dim/2 f32, pb holds one i32.
+        // Fused-K-scatter validation: run the host kernel again WITH a mirror and check
+        // it writes the rotated K (as f16) to [head, pos, :]. max_ctx chosen > pos.
+        const MC: usize = 64;
+        let (Some(mut bm), Some(mut km)) = (
+            cu_upload_f32(&stream, &buf),
+            ck::CudaDeviceBuffer::alloc(&stream, n_heads * MC * head_dim * 2),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "mirror-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            break 'qknr_dpos;
+        };
         let res = unsafe {
             ck::qk_norm_rope_f32(
                 &stream,
@@ -8413,6 +8424,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 pos as usize,
                 1,
                 eps,
+                std::ptr::null_mut(),
+                0,
             )
             .and_then(|()| {
                 ck::qk_norm_rope_f32_dpos(
@@ -8424,6 +8437,23 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     head_dim,
                     pb.as_ptr() as *const i32,
                     eps,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            })
+            .and_then(|()| {
+                ck::qk_norm_rope_f32(
+                    &stream,
+                    bm.as_mut_ptr() as *mut f32,
+                    wb.as_ptr() as *const f32,
+                    fb.as_ptr() as *const f32,
+                    n_heads,
+                    head_dim,
+                    pos as usize,
+                    1,
+                    eps,
+                    km.as_mut_ptr() as *mut std::ffi::c_void,
+                    MC,
                 )
             })
         };
@@ -8440,11 +8470,45 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     .zip(&dpos)
                     .filter(|(a, b)| a.to_bits() != b.to_bits())
                     .count();
+                // Fused-scatter: the mirror at [h, pos, :] must equal f16(rotated K).
+                let mirror: Vec<u16> = {
+                    let raw = cu_download_f32(&km, n_heads * MC * head_dim / 2); // reinterpret
+                    let mut v = vec![0u16; n_heads * MC * head_dim];
+                    for (i, f) in raw.iter().enumerate() {
+                        let b = f.to_bits();
+                        v[2 * i] = (b & 0xFFFF) as u16;
+                        v[2 * i + 1] = (b >> 16) as u16;
+                    }
+                    v
+                };
+                let mref = cu_download_f32(&bm, n_heads * head_dim); // host rotated K (f32)
+                let mut sdiff = 0usize;
+                for h in 0..n_heads {
+                    for e in 0..head_dim {
+                        let got =
+                            half::f16::from_bits(mirror[(h * MC + pos as usize) * head_dim + e])
+                                .to_f32();
+                        let want = half::f16::from_f32(mref[h * head_dim + e]).to_f32();
+                        if got.to_bits() != want.to_bits() {
+                            sdiff += 1;
+                        }
+                    }
+                }
                 if ndiff != 0 {
                     cu_emit(
                         name,
                         "MISCOMPUTE",
                         &format!("{ndiff}/{} differ from host-pos fused", host.len()),
+                    );
+                    *counts.entry("MISCOMPUTE").or_default() += 1;
+                } else if sdiff != 0 {
+                    cu_emit(
+                        name,
+                        "MISCOMPUTE",
+                        &format!(
+                            "{sdiff}/{} fused K-scatter f16 mismatches",
+                            n_heads * head_dim
+                        ),
                     );
                     *counts.entry("MISCOMPUTE").or_default() += 1;
                 } else {
