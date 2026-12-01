@@ -1343,6 +1343,54 @@ __device__ __forceinline__ void mmvq_reduce_store_rows(float (&acc)[R], float *p
     }
 }
 
+// Atomic-arrival variant of mmvq_reduce_store_rows: instead of a block barrier (where
+// the fast warps spin waiting for the imbalanced slow warp — the #1 decode stall at
+// K=2560/bpr=10), each warp publishes its partials then increments a shared counter;
+// only the LAST warp to arrive does the combine, and the early warps return so their
+// SM slots free for other resident blocks. `arrive` is block-shared, pre-zeroed with a
+// START barrier (balanced — all warps enter together — so near-free). The per-warp
+// __threadfence_block before the increment + the atomic's total order make every warp's
+// part[] writes visible to the last warp (the split-KV counter-combine pattern).
+template <int NW, int R>
+__device__ __forceinline__ void mmvq_reduce_store_rows_atomic(float (&acc)[R], float *part,
+                                                              int *arrive, float *out_row0,
+                                                              int nrows, int tid) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        if (threadIdx.x == 0) part[r * NW + threadIdx.y] = a;
+    }
+    __threadfence_block();
+    int prev = -1;
+    if (threadIdx.x == 0) prev = atomicAdd(arrive, 1);
+    prev = __shfl_sync(0xffffffffu, prev, 0);
+    if (prev != NW - 1) return; // not the last warp — exit, no spin
+    if (threadIdx.x < nrows) {
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) s += part[threadIdx.x * NW + i];
+        out_row0[threadIdx.x] = s;
+    }
+}
+
+// Atomic-arrival reduction in the fused multi kernel. DEFAULT ON
+// (RUSTLLAMA_Q4K_ATOMIC_RED=0 for the barrier A/B). Measured (RTX 3070 Ti): it cuts the
+// block-barrier stall 5× (1727 → 335) — but only ~1% decode, because the kernel is
+// memory-latency-bound and the barrier was already mostly hidden by occupancy, so the
+// freed cycles shift to the global-load stall. Bit-identical to the barrier reduce
+// (same summation order).
+static bool rsl_q4k_atomic_red_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q4K_ATOMIC_RED");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+
 // Q4_K rows per block (RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4; default 2). Only with the default
 // NW=4 (a pinned RUSTLLAMA_MMVQ_NW forces 1 row) so the standalone + fused kernels
 // always pick the same body.
@@ -1754,8 +1802,9 @@ struct RslMmvqMulti {
 // (binds only the R>1 instantiations; the Q6_K body here wants ≤40 regs anyway).
 template <int NW, int R, bool CAP>
 __global__ void __launch_bounds__(32 * NW, (R > 1 && CAP) ? RSL_Q4K_MINB : 1)
-matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K) {
+matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K, int atomic) {
     __shared__ float part[NW * R];
+    __shared__ int arrive; // atomic-arrival reduction counter (R>1 Q4_K path only)
     int lb = blockIdx.x; // block index within the selected segment
     // Select the matrix with ternaries (no dynamic param-space indexing → no local
     // memory copy of the struct).
@@ -1781,10 +1830,20 @@ matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K) {
     if (R > 1 && kind == RSL_MMVQ_KIND_Q4_K) { // block-uniform
         const int row0 = lb * R;
         const size_t rstride = (size_t)bpr * 144;
+        // Pre-zero the arrival counter with a START barrier (balanced ⇒ near-free) when
+        // the atomic-arrival reduction is on.
+        if (atomic) {
+            if (tid == 0) arrive = 0;
+            __syncthreads();
+        }
         float acc[R];
         q4k_mmvq_partial_rows<NW, R>(w + (size_t)row0 * rstride, rstride, min(R, m - row0), x,
                                      bpr, tid, acc);
-        mmvq_reduce_store_rows<NW, R>(acc, part, out + row0, min(R, m - row0), tid);
+        if (atomic)
+            mmvq_reduce_store_rows_atomic<NW, R>(acc, part, &arrive, out + row0, min(R, m - row0),
+                                                 tid);
+        else
+            mmvq_reduce_store_rows<NW, R>(acc, part, out + row0, min(R, m - row0), tid);
         return;
     }
     const int row = lb;
@@ -1847,18 +1906,19 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
     const unsigned grid = (unsigned)total;
     cudaStream_t st = s->stream;
     const bool cap = rsl_q4k_cap_on();
+    const int atm = rsl_q4k_atomic_red_on() ? 1 : 0;
     if (rows == 4) {
-        cap ? matvec_mmvq_multi_f32_kernel<4, 4, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K)
-            : matvec_mmvq_multi_f32_kernel<4, 4, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
+        cap ? matvec_mmvq_multi_f32_kernel<4, 4, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm)
+            : matvec_mmvq_multi_f32_kernel<4, 4, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm);
     } else if (rows == 2) {
-        cap ? matvec_mmvq_multi_f32_kernel<4, 2, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K)
-            : matvec_mmvq_multi_f32_kernel<4, 2, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K);
+        cap ? matvec_mmvq_multi_f32_kernel<4, 2, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm)
+            : matvec_mmvq_multi_f32_kernel<4, 2, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm);
     } else {
         switch (nw) {
-        case 5: matvec_mmvq_multi_f32_kernel<5, 1, false><<<grid, dim3(32, 5), 0, st>>>(p, x, K); break;
-        case 6: matvec_mmvq_multi_f32_kernel<6, 1, false><<<grid, dim3(32, 6), 0, st>>>(p, x, K); break;
-        case 8: matvec_mmvq_multi_f32_kernel<8, 1, false><<<grid, dim3(32, 8), 0, st>>>(p, x, K); break;
-        default: matvec_mmvq_multi_f32_kernel<4, 1, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K); break;
+        case 5: matvec_mmvq_multi_f32_kernel<5, 1, false><<<grid, dim3(32, 5), 0, st>>>(p, x, K, 0); break;
+        case 6: matvec_mmvq_multi_f32_kernel<6, 1, false><<<grid, dim3(32, 6), 0, st>>>(p, x, K, 0); break;
+        case 8: matvec_mmvq_multi_f32_kernel<8, 1, false><<<grid, dim3(32, 8), 0, st>>>(p, x, K, 0); break;
+        default: matvec_mmvq_multi_f32_kernel<4, 1, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K, 0); break;
         }
     }
     return rsl_cuda_check("rsl_cuda_matvec_mmvq_multi_f32");
