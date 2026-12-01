@@ -433,6 +433,24 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // Q4_K / Q6_K matvecs that ACCUMULATE into `out` (out += W·x) for the FFN down
+    // residual fold. Return -1 ("not handled") when the MMVQ path is unavailable.
+    fn rsl_cuda_matvec_q4_k_accum_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_q6_k_accum_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
     // W4A8 fused twin (one int8 quant pass of x; Q4_K rows via DP4A). Same codes.
     fn rsl_cuda_matvec_mmvq_multi_w4a8(
         s: *mut RslCudaStreamRaw,
@@ -2878,6 +2896,40 @@ cuda_packed_matvec!(
     rsl_cuda_matvec_q4_k_packed_f32,
     rsl_cuda_matvec_q4_k_packed_f32_batched
 );
+
+/// Q4_K / Q6_K matvecs that ACCUMULATE into `out` (out += W·x) — the FFN down residual
+/// fold. `Ok(true)` = accumulated, `Ok(false)` = the MMVQ accum path was unavailable
+/// (caller runs the separate matvec + add), `Err` = a CUDA error.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn matvec_q4_k_accum_f32(
+    stream: &CudaStream,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+) -> Result<bool, CudaError> {
+    match rsl_cuda_matvec_q4_k_accum_f32(stream.raw(), w, x, out, m as c_int, k as c_int) {
+        0 => Ok(true),
+        -1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn matvec_q6_k_accum_f32(
+    stream: &CudaStream,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+) -> Result<bool, CudaError> {
+    match rsl_cuda_matvec_q6_k_accum_f32(stream.raw(), w, x, out, m as c_int, k as c_int) {
+        0 => Ok(true),
+        -1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
 
 /// Generate the safe wrapper for a fused gate+up matvec (decode). One launch
 /// computes gate_out + up_out, reusing the parity-validated per-format row_dot.
@@ -7361,6 +7413,61 @@ impl CudaMatvecCache {
         })
     }
 
+    /// FFN down-projection that ACCUMULATES into `ph_dev` (the residual stream):
+    /// `ph += W_down·act`, folding the separate `add_f32` into the matvec store. Only
+    /// Q4_K / Q6_K (via their MMVQ accum entries); returns false for other kinds or when
+    /// the MMVQ path is unavailable, so the caller runs the matvec + separate add.
+    /// Bit-exact to that path (the dot is unchanged; the store adds instead of sets).
+    ///
+    /// # Safety
+    /// Same contract as [`Self::matvec_packed_dev_io`] (`ph_dev` is the device residual
+    /// vector of length `m`).
+    pub unsafe fn matvec_down_accum_dev_io(
+        &mut self,
+        kind: CudaPackedKind,
+        weight_key: usize,
+        w_bytes: &[u8],
+        x_dev: *const f32,
+        ph_dev: *mut f32,
+        m: usize,
+        k: usize,
+    ) -> bool {
+        if m == 0 || k == 0 || k % 256 != 0 || x_dev.is_null() || ph_dev.is_null() {
+            return false;
+        }
+        if !matches!(kind, CudaPackedKind::Q4_K | CudaPackedKind::Q6_K) {
+            return false;
+        }
+        if w_bytes.len() < m * kind.row_bytes(k) || !self.ensure_weight(weight_key, w_bytes) {
+            return false;
+        }
+        let w_ptr = self.weights[&weight_key].ptr as *const c_void;
+        // SAFETY: w is a cached device buffer sized (m,k); x/ph are caller-guaranteed
+        // live device pointers on this stream. -1 ⇒ MMVQ path unavailable (caller falls
+        // back); 0 ⇒ accumulated; else a CUDA error.
+        let rc = unsafe {
+            match kind {
+                CudaPackedKind::Q4_K => rsl_cuda_matvec_q4_k_accum_f32(
+                    self.stream.raw(),
+                    w_ptr,
+                    x_dev,
+                    ph_dev,
+                    m as c_int,
+                    k as c_int,
+                ),
+                _ => rsl_cuda_matvec_q6_k_accum_f32(
+                    self.stream.raw(),
+                    w_ptr,
+                    x_dev,
+                    ph_dev,
+                    m as c_int,
+                    k as c_int,
+                ),
+            }
+        };
+        rc == 0
+    }
+
     pub unsafe fn matvec_packed_dev_io(
         &mut self,
         kind: CudaPackedKind,
@@ -8167,12 +8274,13 @@ impl CudaMatvecCache {
                     return false;
                 }
                 // Fold the final residual (hidden += W_down·act) INTO the down matvec
-                // when enabled + Q8_0 repack available (one kernel instead of matvec
-                // + add_f32); bit-exact. Else the matvec + separate add.
+                // when enabled: Q8_0 repack accum, else the Q4_K/Q6_K MMVQ accum (one
+                // kernel instead of matvec + add_f32; bit-exact). Else matvec + add.
                 let folded = decode_fuse_final_add_enabled()
-                    && self.matvec_q8_0_repacked_accum_dev_io(
+                    && (self.matvec_q8_0_repacked_accum_dev_io(
                         wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff,
-                    );
+                    ) || self
+                        .matvec_down_accum_dev_io(wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff));
                 if !folded {
                     if !self.matvec_packed_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff) {
                         return false;
@@ -10558,9 +10666,19 @@ impl CudaMatvecCache {
                 };
             chain_ok = chain_ok
                 && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, d_ff).is_ok() };
-            chain_ok = chain_ok
-                && unsafe { self.matvec_packed_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff) };
-            chain_ok = chain_ok && unsafe { add_f32(&self.stream, ph, po, d_model).is_ok() };
+            // Fold the residual add into the down matvec (hidden += W_down·act) for
+            // Q4_K/Q6_K, dropping the separate add_f32; else matvec + add.
+            let folded = decode_fuse_final_add_enabled()
+                && unsafe {
+                    self.matvec_down_accum_dev_io(wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff)
+                };
+            if !folded {
+                chain_ok = chain_ok
+                    && unsafe {
+                        self.matvec_packed_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff)
+                    };
+                chain_ok = chain_ok && unsafe { add_f32(&self.stream, ph, po, d_model).is_ok() };
+            }
         }
         chain_ok
     }
@@ -11061,9 +11179,19 @@ impl CudaMatvecCache {
                 };
             chain_ok = chain_ok
                 && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, d_ff).is_ok() };
-            chain_ok = chain_ok
-                && unsafe { self.matvec_packed_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff) };
-            chain_ok = chain_ok && unsafe { add_f32(&self.stream, ph, po, d_model).is_ok() };
+            // Fold the residual add into the down matvec (hidden += W_down·act) for
+            // Q4_K/Q6_K, dropping the separate add_f32; else matvec + add.
+            let folded = decode_fuse_final_add_enabled()
+                && unsafe {
+                    self.matvec_down_accum_dev_io(wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff)
+                };
+            if !folded {
+                chain_ok = chain_ok
+                    && unsafe {
+                        self.matvec_packed_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff)
+                    };
+                chain_ok = chain_ok && unsafe { add_f32(&self.stream, ph, po, d_model).is_ok() };
+            }
         }
         chain_ok
     }

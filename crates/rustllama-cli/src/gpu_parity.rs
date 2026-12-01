@@ -6434,6 +6434,81 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Q4_K / Q6_K accumulate matvec (FFN down residual fold) ----
+    // out += W·x must equal (init + base matvec), BIT-FOR-BIT (the dot is unchanged; only
+    // the store adds instead of sets). Validates the decode_fuse_final_add fold.
+    for dt in ["q4_k", "q6_k"] {
+        let name = format!("matvec:{dt}_accum");
+        let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+        let x = gen_x(MV_K, 909);
+        let Some((w, _)) = finite_ref(layout, cpu_matvec_for(dt), &x) else {
+            cu_emit(&name, "SKIP", "no-finite-reference");
+            *counts.entry("SKIP").or_default() += 1;
+            continue;
+        };
+        let init = gen_x(MV_M, 707); // the pre-existing residual in `out`
+        let (Some(wb), Some(xb), Some(mut ob), Some(mut oacc)) = (
+            ck::CudaDeviceBuffer::from_host(&stream, &w),
+            cu_upload_f32(&stream, &x),
+            ck::CudaDeviceBuffer::alloc(&stream, MV_M * 4),
+            cu_upload_f32(&stream, &init),
+        ) else {
+            cu_emit(&name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            continue;
+        };
+        // SAFETY: wb (M,K) packed, xb (K) f32, ob/oacc (M) f32, all live on `stream`.
+        let res = unsafe {
+            let (wp, xp) = (wb.as_ptr(), xb.as_ptr() as *const f32);
+            let base = if dt == "q4_k" {
+                ck::matvec_q4_k_packed_f32(&stream, wp, xp, ob.as_mut_ptr() as *mut f32, MV_M, MV_K)
+            } else {
+                ck::matvec_q6_k_packed_f32(&stream, wp, xp, ob.as_mut_ptr() as *mut f32, MV_M, MV_K)
+            };
+            base.and_then(|()| {
+                if dt == "q4_k" {
+                    ck::matvec_q4_k_accum_f32(
+                        &stream,
+                        wp,
+                        xp,
+                        oacc.as_mut_ptr() as *mut f32,
+                        MV_M,
+                        MV_K,
+                    )
+                } else {
+                    ck::matvec_q6_k_accum_f32(
+                        &stream,
+                        wp,
+                        xp,
+                        oacc.as_mut_ptr() as *mut f32,
+                        MV_M,
+                        MV_K,
+                    )
+                }
+            })
+        };
+        match res {
+            Err(e) => {
+                cu_emit(&name, "KERNEL_ERR", &format!("{e}"));
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+            }
+            Ok(false) => {
+                cu_emit(&name, "SKIP", "accum path unavailable (MMVQ off)");
+                *counts.entry("SKIP").or_default() += 1;
+            }
+            Ok(true) => {
+                let base = cu_download_f32(&ob, MV_M);
+                let acc = cu_download_f32(&oacc, MV_M);
+                let ndiff = (0..MV_M)
+                    .filter(|&i| acc[i].to_bits() != (init[i] + base[i]).to_bits())
+                    .count();
+                let key: &'static str = if ndiff == 0 { "OK" } else { "MISCOMPUTE" };
+                *counts.entry(key).or_default() += 1;
+                cu_emit(&name, key, &format!("{ndiff}/{MV_M} != init+base"));
+            }
+        }
+    }
+
     // ---- iq3_xxs per-weight divergence diagnostic (multi-block) ----
     // iq3_xxs miscomputes on-device though its arithmetic matches the CPU/SYCL
     // reference. A single-block (K=256) sweep MATCHES, but the full matvec

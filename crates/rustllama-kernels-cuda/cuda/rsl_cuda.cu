@@ -1200,9 +1200,12 @@ static int rsl_mmvq_nw(int /*bpr*/) {
 }
 
 // Block-level combine for the MMVQ kernels: warp shfl-reduce, then an NW-slot shared
-// sum by thread 0 (fixed order → deterministic).
+// sum by thread 0 (fixed order → deterministic). `accum`!=0 ADDS into *dst (the FFN
+// down matvec folds its residual add — ph += W_down·act — into the store, dropping the
+// separate add_f32 kernel); bit-exact to matvec-then-add.
 template <int NW>
-__device__ __forceinline__ void mmvq_reduce_store(float acc, float *part, float *dst, int tid) {
+__device__ __forceinline__ void mmvq_reduce_store(float acc, float *part, float *dst, int tid,
+                                                  int accum = 0) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         acc += __shfl_down_sync(0xffffffffu, acc, off);
@@ -1212,7 +1215,7 @@ __device__ __forceinline__ void mmvq_reduce_store(float acc, float *part, float 
         float s = 0.0f;
 #pragma unroll
         for (int i = 0; i < NW; ++i) s += part[i];
-        *dst = s;
+        *dst = accum ? (*dst + s) : s;
     }
 }
 
@@ -1325,7 +1328,8 @@ __device__ __forceinline__ void q4k_mmvq_partial_rows(const unsigned char *w0, s
 // sum their row's NW slots in fixed order (deterministic) and store valid rows.
 template <int NW, int R>
 __device__ __forceinline__ void mmvq_reduce_store_rows(float (&acc)[R], float *part,
-                                                       float *out_row0, int nrows, int tid) {
+                                                       float *out_row0, int nrows, int tid,
+                                                       int accum = 0) {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         float a = acc[r];
@@ -1339,7 +1343,7 @@ __device__ __forceinline__ void mmvq_reduce_store_rows(float (&acc)[R], float *p
         float s = 0.0f;
 #pragma unroll
         for (int i = 0; i < NW; ++i) s += part[tid * NW + i];
-        out_row0[tid] = s;
+        out_row0[tid] = accum ? (out_row0[tid] + s) : s;
     }
 }
 
@@ -1354,7 +1358,8 @@ __device__ __forceinline__ void mmvq_reduce_store_rows(float (&acc)[R], float *p
 template <int NW, int R>
 __device__ __forceinline__ void mmvq_reduce_store_rows_atomic(float (&acc)[R], float *part,
                                                               int *arrive, float *out_row0,
-                                                              int nrows, int tid) {
+                                                              int nrows, int tid,
+                                                              int accum = 0) {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         float a = acc[r];
@@ -1372,7 +1377,7 @@ __device__ __forceinline__ void mmvq_reduce_store_rows_atomic(float (&acc)[R], f
         float s = 0.0f;
 #pragma unroll
         for (int i = 0; i < NW; ++i) s += part[threadIdx.x * NW + i];
-        out_row0[threadIdx.x] = s;
+        out_row0[threadIdx.x] = accum ? (out_row0[threadIdx.x] + s) : s;
     }
 }
 
@@ -1428,7 +1433,7 @@ static bool rsl_q4k_cap_on() {
 template <int R, bool CAP>
 __global__ void __launch_bounds__(32 * 4, CAP ? RSL_Q4K_MINB : 1)
 matvec_q4_k_mmvq_rows_kernel(const unsigned char *w, const float *x, float *out, int M,
-                             int K) {
+                             int K, int accum) {
     __shared__ float part[R * 4];
     const int row0 = blockIdx.x * R;
     const int nrows = min(R, M - row0);
@@ -1437,19 +1442,19 @@ matvec_q4_k_mmvq_rows_kernel(const unsigned char *w, const float *x, float *out,
     const size_t rstride = (size_t)bpr * 144;
     float acc[R];
     q4k_mmvq_partial_rows<4, R>(w + (size_t)row0 * rstride, rstride, nrows, x, bpr, tid, acc);
-    mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid);
+    mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid, accum);
 }
 
 template <int NW>
 __global__ void __launch_bounds__(32 * NW)
 matvec_q4_k_mmvq_f32_kernel(const unsigned char *w, const float *x, float *out, int M,
-                            int K) {
+                            int K, int accum) {
     __shared__ float part[NW];
     const int row = blockIdx.x; // grid == M: one row per block
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int bpr = K / 256;
     const float acc = q4k_mmvq_partial<NW>(w + (size_t)row * bpr * 144, x, bpr, tid);
-    mmvq_reduce_store<NW>(acc, part, out + row, tid);
+    mmvq_reduce_store<NW>(acc, part, out + row, tid, accum);
 }
 
 // W4A8 twin: int8 activations (the q4k_quant_act pre-pass → xq + per-32 scale xs),
@@ -1723,13 +1728,13 @@ __device__ __forceinline__ float q6k_mmvq_partial(const unsigned char *wrow, con
 template <int NW>
 __global__ void __launch_bounds__(32 * NW)
 matvec_q6_k_mmvq_f32_kernel(const unsigned char *w, const float *x, float *out, int M,
-                            int K) {
+                            int K, int accum) {
     __shared__ float part[NW];
     const int row = blockIdx.x; // grid == M: one row per block
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int bpr = K / 256;
     const float acc = q6k_mmvq_partial<NW>(w + (size_t)row * bpr * 210, x, bpr, tid);
-    mmvq_reduce_store<NW>(acc, part, out + row, tid);
+    mmvq_reduce_store<NW>(acc, part, out + row, tid, accum);
 }
 
 // Launch an NW-templated MMVQ kernel with NW picked from bpr (rsl_mmvq_nw).
@@ -1769,10 +1774,24 @@ extern "C" int rsl_cuda_matvec_q6_k_packed_f32(rsl_cuda_stream *s, const void *w
     if (rsl_q6k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0) {
         cudaSetDevice(s->device);
         RSL_MMVQ_LAUNCH(matvec_q6_k_mmvq_f32_kernel, (unsigned)M, s->stream,
-                        (const unsigned char *)w, x, out, M, K);
+                        (const unsigned char *)w, x, out, M, K, 0);
         return rsl_cuda_check("rsl_cuda_matvec_q6_k_mmvq_f32");
     }
     return rsl_cuda_matvec_q6_k_bitexact(s, w, x, out, M, K);
+}
+
+// Q6_K matvec that ACCUMULATES into `out` (out += W·x), for the FFN down residual fold.
+// Only via the MMVQ path (K%256==0, mmvq on); else -1 so the caller runs the separate
+// matvec + add. Bit-exact to that (the dot is unchanged; the store adds instead of sets).
+extern "C" int rsl_cuda_matvec_q6_k_accum_f32(rsl_cuda_stream *s, const void *w,
+                                              const float *x, float *out, int M, int K) {
+    if (rsl_q6k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0) {
+        cudaSetDevice(s->device);
+        RSL_MMVQ_LAUNCH(matvec_q6_k_mmvq_f32_kernel, (unsigned)M, s->stream,
+                        (const unsigned char *)w, x, out, M, K, 1);
+        return rsl_cuda_check("rsl_cuda_matvec_q6_k_accum_f32");
+    }
+    return -1;
 }
 
 // ============================================================
@@ -2004,6 +2023,32 @@ static int rsl_q4k_ensure_scratch(rsl_cuda_stream *s, size_t need_xq, size_t nee
 // path. The faster prefill GEMM variants (f32 / int8-TC) are reached via their
 // dedicated rsl_cuda_gemm_q4_k_* entries, which accel.rs selects on the prefill
 // path per the per-device `gemm:q4_k_f32` / `gemm:q4_k_w8a8_tc` verdicts.
+// Shared Q4_K MMVQ dispatch; `accum`!=0 ADDS into `out` (the FFN down residual fold).
+static int rsl_q4k_mmvq_dispatch(rsl_cuda_stream *s, const void *w, const float *x,
+                                 float *out, int M, int K, int accum) {
+    cudaSetDevice(s->device);
+    const int rows = rsl_mmvq_nw(K / 256) == 4 ? rsl_q4k_rows() : 1;
+    if (rows > 1) {
+        const unsigned grid = (unsigned)((M + rows - 1) / rows);
+        // The STANDALONE rows kernel (pure Q4_K: o_proj / ffn_down) is faster
+        // UNCAPPED: ncu (RTX 3070 Ti) 22.1 us @ 71 regs / 51% warps / 63.5% DRAM vs
+        // 25.4 us @ 48 regs / 72% warps / 55.8% when capped — the register-level ILP
+        // outweighs the occupancy here. (The FUSED multi kernel is the opposite; see
+        // its dispatch.) So this path never caps.
+        const dim3 blk(32, 4);
+        if (rows == 4)
+            matvec_q4_k_mmvq_rows_kernel<4, false><<<grid, blk, 0, s->stream>>>(
+                (const unsigned char *)w, x, out, M, K, accum);
+        else
+            matvec_q4_k_mmvq_rows_kernel<2, false><<<grid, blk, 0, s->stream>>>(
+                (const unsigned char *)w, x, out, M, K, accum);
+        return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_rows_f32");
+    }
+    RSL_MMVQ_LAUNCH(matvec_q4_k_mmvq_f32_kernel, (unsigned)M, s->stream,
+                    (const unsigned char *)w, x, out, M, K, accum);
+    return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_f32");
+}
+
 extern "C" int rsl_cuda_matvec_q4_k_packed_f32(rsl_cuda_stream *s, const void *w,
                                                const float *x, float *out,
                                                int M, int K) {
@@ -2012,30 +2057,19 @@ extern "C" int rsl_cuda_matvec_q4_k_packed_f32(rsl_cuda_stream *s, const void *w
     // +5% decode). A plain launch — no scratch, no sync — so it is CUDA-graph-
     // capturable like the 1-warp kernel. RUSTLLAMA_Q4K_MMVQ=0 is the escape hatch
     // back to the 1-warp kernel.
-    if (rsl_q4k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0) {
-        cudaSetDevice(s->device);
-        const int rows = rsl_mmvq_nw(K / 256) == 4 ? rsl_q4k_rows() : 1;
-        if (rows > 1) {
-            const unsigned grid = (unsigned)((M + rows - 1) / rows);
-            // The STANDALONE rows kernel (pure Q4_K: o_proj / ffn_down) is faster
-            // UNCAPPED: ncu (RTX 3070 Ti) 22.1 us @ 71 regs / 51% warps / 63.5% DRAM vs
-            // 25.4 us @ 48 regs / 72% warps / 55.8% when capped — the register-level ILP
-            // outweighs the occupancy here. (The FUSED multi kernel is the opposite; see
-            // its dispatch.) So this path never caps.
-            const dim3 blk(32, 4);
-            if (rows == 4)
-                matvec_q4_k_mmvq_rows_kernel<4, false><<<grid, blk, 0, s->stream>>>(
-                    (const unsigned char *)w, x, out, M, K);
-            else
-                matvec_q4_k_mmvq_rows_kernel<2, false><<<grid, blk, 0, s->stream>>>(
-                    (const unsigned char *)w, x, out, M, K);
-            return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_rows_f32");
-        }
-        RSL_MMVQ_LAUNCH(matvec_q4_k_mmvq_f32_kernel, (unsigned)M, s->stream,
-                        (const unsigned char *)w, x, out, M, K);
-        return rsl_cuda_check("rsl_cuda_matvec_q4_k_mmvq_f32");
-    }
+    if (rsl_q4k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0)
+        return rsl_q4k_mmvq_dispatch(s, w, x, out, M, K, 0);
     return rsl_cuda_matvec_q4_k_bitexact(s, w, x, out, M, K);
+}
+
+// Q4_K matvec that ACCUMULATES into `out` (out += W·x), for the FFN down residual fold.
+// Only via the MMVQ path (K%256==0, mmvq on); else -1 so the caller runs the separate
+// matvec + add. Bit-exact to that (the dot is unchanged; the store adds instead of sets).
+extern "C" int rsl_cuda_matvec_q4_k_accum_f32(rsl_cuda_stream *s, const void *w,
+                                              const float *x, float *out, int M, int K) {
+    if (rsl_q4k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0)
+        return rsl_q4k_mmvq_dispatch(s, w, x, out, M, K, 1);
+    return -1;
 }
 extern "C" int rsl_cuda_matvec_q4_k_packed_f32_batched(rsl_cuda_stream *s,
                                                        const void *w,
