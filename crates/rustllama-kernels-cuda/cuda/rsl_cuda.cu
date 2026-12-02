@@ -7285,6 +7285,50 @@ extern "C" int rsl_cuda_qk_norm_rope_f32_dpos(rsl_cuda_stream *s, float *buf,
     return rsl_cuda_check("rsl_cuda_qk_norm_rope_f32_dpos");
 }
 
+// Gather column d_pos[0] of `n_bufs` head-major KV mirrors ([n_kv_heads, max_ctx,
+// head_dim] each, base pointers in the device table `mirrors`) into ONE contiguous
+// staging buffer: stage[b, h, e] = mirrors[b][h, d_pos, e]. Captured as the LAST node
+// of the whole-decode-step graph so this token's K/V for every layer reaches the host
+// in ONE D2H instead of 2 strided copies per layer (72 API calls + a second sync per
+// token on a 36-layer model = 0.9 ms of a 7.5 ms decode step). Reads d_pos at
+// execution like the other *_dpos kernels, so the node is static across replays.
+template <typename T>
+__global__ void kv_gather_cols_dpos_kernel(T *stage, const T *const *mirrors, int n_bufs,
+                                           int n_kv_heads, int head_dim, int max_ctx,
+                                           const int *d_pos) {
+    int d_kv = n_kv_heads * head_dim;
+    long total = (long)n_bufs * d_kv;
+    long flat = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (flat >= total) return;
+    int b = (int)(flat / d_kv);
+    int rem = (int)(flat % d_kv);
+    int h = rem / head_dim;
+    int e = rem % head_dim;
+    stage[flat] = mirrors[b][((long)h * max_ctx + d_pos[0]) * head_dim + e];
+}
+
+extern "C" int rsl_cuda_kv_gather_cols_dpos(rsl_cuda_stream *s, void *stage,
+                                            const void *mirrors, int n_bufs,
+                                            int n_kv_heads, int head_dim, int max_ctx,
+                                            const int *d_pos, int f16) {
+    if (!s || !stage || !mirrors || !d_pos || n_bufs <= 0 || n_kv_heads <= 0 ||
+        head_dim <= 0 || max_ctx <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    long total = (long)n_bufs * n_kv_heads * head_dim;
+    int t = 256;
+    int b = (int)((total + t - 1) / t);
+    if (f16)
+        kv_gather_cols_dpos_kernel<unsigned short><<<b, t, 0, s->stream>>>(
+            (unsigned short *)stage, (const unsigned short *const *)mirrors, n_bufs,
+            n_kv_heads, head_dim, max_ctx, d_pos);
+    else
+        kv_gather_cols_dpos_kernel<float><<<b, t, 0, s->stream>>>(
+            (float *)stage, (const float *const *)mirrors, n_bufs, n_kv_heads, head_dim,
+            max_ctx, d_pos);
+    return rsl_cuda_check("rsl_cuda_kv_gather_cols_dpos");
+}
+
 // Scatter n_new post-RoPE K/V rows from the token-major activation layout
 // [n_new, n_kv_heads, head_dim] into the head-major KV mirror
 // [n_kv_heads, max_ctx, head_dim] at column `col_base`, so that

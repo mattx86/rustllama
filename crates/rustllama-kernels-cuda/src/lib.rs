@@ -1268,6 +1268,19 @@ extern "C" {
         window: c_int,
         softcap: f32,
     ) -> c_int;
+    // One-launch gather of column d_pos of `n_bufs` KV mirrors (device pointer table)
+    // into a contiguous staging buffer - the decode step graph's host-drain source.
+    fn rsl_cuda_kv_gather_cols_dpos(
+        s: *mut RslCudaStreamRaw,
+        stage: *mut std::ffi::c_void,
+        mirrors: *const std::ffi::c_void,
+        n_bufs: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        d_pos: *const c_int,
+        f16: c_int,
+    ) -> c_int;
     // f16-mirror twins of the two _dpos entries above, for the whole-decode-step graph
     // when the shared KV mirror is f16 (the fast-prefill dtype). `mirror`/`k`/`v` are
     // `__half*` device buffers (passed as void*).
@@ -2210,16 +2223,20 @@ pub mod phase_prof {
     // device phase above (scratch alloc + embed, the host KV-cache scatter, the final
     // hidden drain, the tail norm + LM head) plus the two enclosing walls (whole layer
     // loop, whole device-block call) so the remainder is attributable. Totals in ms.
-    pub const HOST_NAMES: [&str; 6] = [
+    pub const HOST_NAMES: [&str; 10] = [
         "embed + scratch alloc",
         "layer loop (wall)",
         "device block call (wall, incl. setup)",
         "host K/V scatter",
         "resident hidden drain",
         "final norm + lm head",
+        "decode step: setup + uploads",
+        "decode step: graph launch + sync",
+        "decode step: K/V + hidden drain",
+        "decode step call (wall, incl. lock)",
     ];
-    static HOST_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-    static HOST_CALLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static HOST_NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static HOST_CALLS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     /// Record `ns` against host bucket `idx` (see [`HOST_NAMES`]). No-op when disabled.
     pub fn add_host(idx: usize, ns: u64) {
         if enabled() && idx < HOST_NS.len() {
@@ -2361,11 +2378,15 @@ pub mod phase_prof {
                 ms(ld(&PB_D2H)),
                 ms(ld(&PB_H2D) + ld(&PB_COMPUTE) + ld(&PB_ATTN) + ld(&PB_D2H))
             );
-            for (i, name) in HOST_NAMES.iter().enumerate() {
-                let (n, c) = (ld(&HOST_NS[i]), ld(&HOST_CALLS[i]));
-                if c > 0 {
-                    s += &format!("  host: {name:<38} {:>8.1} ms  (calls={c})\n", ms(n));
-                }
+        }
+        for (i, name) in HOST_NAMES.iter().enumerate() {
+            let (n, c) = (ld(&HOST_NS[i]), ld(&HOST_CALLS[i]));
+            if c > 0 {
+                s += &format!(
+                    "  host: {name:<38} {:>8.1} ms  (calls={c}, {:.1} us/call)\n",
+                    n as f64 / 1e6,
+                    per(n, c)
+                );
             }
         }
         if pg > 0 {
@@ -2705,6 +2726,17 @@ fn prefill_kv_drain_async() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `RUSTLLAMA_DECODE_KV_GATHER=0` steps the decode step graph's host K/V drain back
+/// to the per-layer strided copies (default: one captured gather node + one D2H).
+fn decode_kv_gather_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_DECODE_KV_GATHER")
             .map(|v| v != "0")
             .unwrap_or(true)
     })
@@ -6314,6 +6346,14 @@ pub struct CudaMatvecCache {
     /// eager prefill, then the step graph's fast path decoded with the last layer's norms in
     /// layer 0 => garbage). Every slot-0 writer clears this; a step graph re-uploads when clear.
     step_norms_resident: bool,
+    /// Decode step graph host drain: device staging the captured gather node fills with
+    /// this token's K then V row of every layer (`[2 * n_layers, d_kv]`, mirror dtype),
+    /// the device table of mirror base pointers it reads, the reused host landing buffer
+    /// (staging bytes then the hidden row), and whether the CURRENT exec has the node.
+    step_kv_stage: Option<RawDevBuf>,
+    step_kv_table: Option<RawDevBuf>,
+    step_kv_host: Vec<u32>,
+    step_kv_gather_live: bool,
     /// Host-KV identity epoch the device KV mirrors were last validated under (see
     /// [`Self::sync_attn_kv`]). 0 = never bound.
     attn_kv_epoch: u64,
@@ -6524,6 +6564,10 @@ impl CudaMatvecCache {
             attn_act: None,
             attn_norms: None,
             step_norms_resident: false,
+            step_kv_stage: None,
+            step_kv_table: None,
+            step_kv_host: Vec::new(),
+            step_kv_gather_live: false,
             attn_kv_epoch: 0,
             attn_graph_exec: Vec::new(),
             step_graph_exec: None,
@@ -10172,8 +10216,9 @@ impl CudaMatvecCache {
         max_ctx: usize,
         rms_eps: f32,
     ) -> bool {
-        // W4A8 per the pushed verdict (or the A/B override); its int8 scratch is
-        // pre-sized at the pre-capture point below.
+        let mut dmark = phase_prof::host_mark(); // RUSTLLAMA_PHASE_PROFILE host buckets
+                                                 // W4A8 per the pushed verdict (or the A/B override); its int8 scratch is
+                                                 // pre-sized at the pre-capture point below.
         self.q4k_w4a8 = q4k_w4a8_override().unwrap_or(self.q4k_w4a8_allowed);
         // The whole-step graph supports BOTH an f32 and an f16 KV mirror (the f16
         // scatter/flash dpos kernels + the f16->f32 drain below), so the fast-prefill
@@ -10399,6 +10444,7 @@ impl CudaMatvecCache {
             }
         }
 
+        phase_prof::host_lap(&mut dmark, 6);
         if fast {
             // FAST PATH: replay the persistent exec. The async uploads above (hidden
             // + d_pos) are ordered BEFORE the launch on self.stream, so NO pre-launch
@@ -10415,6 +10461,29 @@ impl CudaMatvecCache {
             if !stream_sync(&self.stream) {
                 return false;
             }
+            // Host-drain gather (pre-capture, non-capturing): the staging the captured
+            // gather node fills + the device table of the 2*n_layers mirror base
+            // pointers it reads (K_i, V_i interleaved). Both must keep a stable device
+            // address for the life of the exec, like the mirrors the graph bakes. A
+            // failed alloc/upload just captures without the node (per-layer drain).
+            let elem = if self.kv_mirror_f16 { 2 } else { 4 };
+            let use_gather = decode_kv_gather_enabled()
+                && Self::ensure_scratch(
+                    &mut self.step_kv_stage,
+                    &self.stream,
+                    2 * n_layers * d_kv * elem,
+                )
+                && Self::ensure_scratch(&mut self.step_kv_table, &self.stream, 2 * n_layers * 8)
+                && {
+                    let mut tbl: Vec<u8> = Vec::with_capacity(2 * n_layers * 8);
+                    for i in 0..n_layers {
+                        let km = self.attn_k_mirror[i].as_ref().unwrap().ptr as u64;
+                        let vm = self.attn_v_mirror[i].as_ref().unwrap().ptr as u64;
+                        tbl.extend_from_slice(&km.to_ne_bytes());
+                        tbl.extend_from_slice(&vm.to_ne_bytes());
+                    }
+                    self.step_kv_table.as_mut().unwrap().upload_at(0, &tbl)
+                };
             // Eagerly allocate the split-KV fused scratch (if that path is gated on)
             // HERE — the one guaranteed pre-capture, NON-capturing moment with the dims
             // known. The decode dpos entry runs only DURING capture (can't malloc
@@ -10533,6 +10602,23 @@ impl CudaMatvecCache {
                         )
                     };
             }
+            if use_gather {
+                // LAST node: every layer's mirror row [pos] -> the contiguous staging.
+                chain_ok = chain_ok
+                    && unsafe {
+                        rsl_cuda_kv_gather_cols_dpos(
+                            self.stream.raw(),
+                            self.step_kv_stage.as_ref().unwrap().ptr as *mut std::ffi::c_void,
+                            self.step_kv_table.as_ref().unwrap().ptr as *const std::ffi::c_void,
+                            (2 * n_layers) as c_int,
+                            n_kv_heads as c_int,
+                            head_dim as c_int,
+                            max_ctx as c_int,
+                            d_pos_ptr,
+                            self.kv_mirror_f16 as c_int,
+                        )
+                    } == 0;
+            }
             // ================= END CAPTURE (always) ==============================
             let graph = graph_end_capture(&self.stream);
             let Some(graph) = graph else {
@@ -10555,8 +10641,35 @@ impl CudaMatvecCache {
             }
             unsafe { graph_destroy(graph) };
             self.step_graph_key = Some(key);
+            self.step_kv_gather_live = use_gather;
             let e = self.step_graph_exec.as_ref().unwrap();
             if !unsafe { graph_launch(e, &self.stream) } {
+                return false;
+            }
+        }
+        // GATHER DRAIN (the exec ends in the gather node): queue the ONE staging D2H +
+        // the hidden row behind the launch, so a single sync covers the graph and the
+        // drain. Both land in the reused host buffer; `hidden` and the caches are only
+        // written after the sync + error check (fail-soft contract unchanged).
+        let gather = self.step_kv_gather_live;
+        let elem = if self.kv_mirror_f16 { 2 } else { 4 };
+        let stage_bytes = 2 * n_layers * d_kv * elem; // a multiple of 4
+        if gather {
+            let need = stage_bytes / 4 + d_model;
+            if self.step_kv_host.len() != need {
+                self.step_kv_host = vec![0u32; need];
+            }
+            let hb: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(self.step_kv_host.as_mut_ptr() as *mut u8, need * 4)
+            };
+            let (sb, hid) = hb.split_at_mut(stage_bytes);
+            if !self
+                .step_kv_stage
+                .as_ref()
+                .unwrap()
+                .download_at_async(0, sb)
+                || !self.attn_act.as_ref().unwrap().download_at_async(0, hid)
+            {
                 return false;
             }
         }
@@ -10565,6 +10678,52 @@ impl CudaMatvecCache {
         }
         if consume_error_count() != 0 {
             return false;
+        }
+        phase_prof::host_lap(&mut dmark, 7);
+        if gather {
+            for i in 0..n_layers {
+                if pos as u32 <= self.attn_valid_len[i] {
+                    self.attn_valid_len[i] = pos as u32 + 1;
+                }
+            }
+            let base = self.step_kv_host.as_ptr();
+            // Staging row b = 2*i (K) / 2*i+1 (V), head-major [h, e]; the host cache row
+            // is [(h*max_ctx + pos)*head_dim ..][..head_dim].
+            if self.kv_mirror_f16 {
+                use half::slice::HalfFloatSliceExt;
+                let st: &[half::f16] = unsafe {
+                    std::slice::from_raw_parts(base as *const half::f16, 2 * n_layers * d_kv)
+                };
+                for i in 0..n_layers {
+                    for h in 0..n_kv_heads {
+                        let dst = (h * max_ctx + pos) * head_dim;
+                        let ks = 2 * i * d_kv + h * head_dim;
+                        let vs = ks + d_kv;
+                        st[ks..ks + head_dim]
+                            .convert_to_f32_slice(&mut k_caches[i][dst..dst + head_dim]);
+                        st[vs..vs + head_dim]
+                            .convert_to_f32_slice(&mut v_caches[i][dst..dst + head_dim]);
+                    }
+                }
+            } else {
+                let st: &[f32] =
+                    unsafe { std::slice::from_raw_parts(base as *const f32, 2 * n_layers * d_kv) };
+                for i in 0..n_layers {
+                    for h in 0..n_kv_heads {
+                        let dst = (h * max_ctx + pos) * head_dim;
+                        let ks = 2 * i * d_kv + h * head_dim;
+                        let vs = ks + d_kv;
+                        k_caches[i][dst..dst + head_dim].copy_from_slice(&st[ks..ks + head_dim]);
+                        v_caches[i][dst..dst + head_dim].copy_from_slice(&st[vs..vs + head_dim]);
+                    }
+                }
+            }
+            let hid: &[f32] = unsafe {
+                std::slice::from_raw_parts((base as *const f32).add(stage_bytes / 4), d_model)
+            };
+            hidden.copy_from_slice(hid);
+            phase_prof::host_lap(&mut dmark, 8);
+            return true;
         }
 
         // Advance each layer's valid range (mirror row [pos] is now written).
@@ -10642,6 +10801,7 @@ impl CudaMatvecCache {
                     }
                 }
             }
+            phase_prof::host_lap(&mut dmark, 8);
             return consume_error_count() == 0;
         }
         // f32 MIRROR: coalesced 2-D D2H straight into the host f32 caches — a row is

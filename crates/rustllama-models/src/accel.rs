@@ -12912,6 +12912,7 @@ pub fn try_decode_step_cuda_graph_f32(
     if !dev_step_cuda_graph_enabled() || !cuda_active() || stream_window() != 0 {
         return false;
     }
+    let mut hmark = ck::phase_prof::host_mark();
     let Some(cache) = cuda_cache() else {
         return false;
     };
@@ -12952,6 +12953,7 @@ pub fn try_decode_step_cuda_graph_f32(
             max_ctx, rms_eps,
         )
     };
+    ck::phase_prof::host_lap(&mut hmark, 9);
     if ok {
         note_dev_step_hit();
         static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

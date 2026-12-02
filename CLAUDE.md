@@ -411,6 +411,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC=0` — step the CUDA device-resident prefill
   block's K/V host-cache drain back to the in-line copy at layer end (default: a
   helper thread + side stream drain it while the layer's remaining kernels run).
+- `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
+  K/V host drain back to two strided copies per layer (default: one captured
+  gather node + one D2H).
 - `RUSTLLAMA_PHASE_PROFILE=1` — `model bench` prints a per-phase prefill/decode
   split (device phases + host-side buckets, last run only).
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
