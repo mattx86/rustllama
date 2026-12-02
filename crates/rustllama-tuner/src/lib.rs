@@ -247,6 +247,13 @@ pub const VERDICT_GEMM_Q8_0_64X128_FASTER: &str = "gemm:q8_0_w8a8_tc_64x128_fast
 /// perf gate, so it auto-enables only where correct AND faster than the f32
 /// matvec. The decode twin of [`VERDICT_GEMM_Q4K_W8A8_TC`].
 pub const VERDICT_MATVEC_Q4K_W4A8: &str = "matvec:q4_k_w4a8";
+/// Per-system decode choice: the 4-rows-per-block Q4_K MMVQ body (LOSSLESS — reuses
+/// each loaded f32 activation across 4 weight rows, bit-identical to the 2-row body but
+/// with half the L1 activation traffic per weight byte) vs the 2-row default. Perf-only
+/// gate: banked OK only where 4-row measured FASTER than 2-row on a decode-shape matvec
+/// (the extra registers can cost occupancy, so it is GPU-dependent). accel pushes the
+/// choice via `set_q4k_rows`; fail-closed to the 2-row default.
+pub const VERDICT_MATVEC_Q4K_ROWS4: &str = "matvec:q4_k_rows4";
 /// T3a — the Q8_0 W8A8 int-dot DECODE matvec (int8 activations, LOSSY; MMVQ-style,
 /// symmetric so no min term). On where its probe passed: graded by a FAIR W8A8
 /// reference (int8 activations) AND perf-gated vs the bit-exact f32 warp matvec,

@@ -1398,15 +1398,24 @@ static bool rsl_q4k_atomic_red_on() {
 
 // Q4_K rows per block (RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4; default 2). Only with the default
 // NW=4 (a pinned RUSTLLAMA_MMVQ_NW forces 1 row) so the standalone + fused kernels
-// always pick the same body.
+// always pick the same body. Precedence: explicit user env > the per-system verdict
+// override accel pushes (matvec:q4_k_rows4 → 4, else 2) > the default 2. The 4-row body
+// reuses each loaded f32 activation across 4 weight rows (less L1 traffic, bit-identical),
+// a win only where the extra registers don't cost too much occupancy — hence per-system.
+static int g_q4k_rows_override = -1; // {1,2,4} = forced by accel's verdict push; else unset
+extern "C" void rsl_cuda_set_q4k_rows(int v) {
+    g_q4k_rows_override = (v == 1 || v == 2 || v == 4) ? v : -1;
+}
 static int rsl_q4k_rows() {
-    static int r = -1;
-    if (r < 0) {
+    static int env_r = -2; // -2 = unread; 0 = env unset
+    if (env_r == -2) {
         const char *e = std::getenv("RUSTLLAMA_Q4K_MMVQ_ROWS");
         const int v = e ? std::atoi(e) : 0;
-        r = (v == 1 || v == 2 || v == 4) ? v : 2;
+        env_r = (v == 1 || v == 2 || v == 4) ? v : 0;
     }
-    return r;
+    if (env_r) return env_r;                                 // explicit user env wins
+    if (g_q4k_rows_override > 0) return g_q4k_rows_override;  // per-system verdict push
+    return 2;                                                // default
 }
 
 // __launch_bounds__ min-blocks/SM for the R=2 Q4_K body: it is occupancy-bound (56

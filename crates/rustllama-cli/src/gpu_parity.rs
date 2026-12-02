@@ -7755,6 +7755,138 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Q4_K MMVQ rows-per-block: 4-row vs 2-row, per-system (verdict:
+    // matvec:q4_k_rows4, LOSSLESS + perf-gated) ----
+    // The 4-row body reuses each loaded f32 activation across 4 weight rows, halving the
+    // L1 activation traffic per weight byte vs the 2-row default — the output is bit-
+    // identical, but the extra per-row accumulators cost registers/occupancy, so the win
+    // is GPU- AND shape-dependent: it shows up in the FUSED decode matvec (qkv + gate/up
+    // sharing one post-norm input), NOT a lone square matvec (measured ~neutral there). So
+    // time the fused multi kernel at a Q4_K_M layer's real decode shapes, both via
+    // set_q4k_rows. accel pushes rows=4 where OK, else the 2-row default. Lossless ⇒ a
+    // perf-only gate (the separate `matvec:mmvq_multi` probe grades the fused output).
+    'q4k_rows4: {
+        let name = "matvec:q4_k_rows4";
+        const FK: usize = 2560; // d_model — qkv + gate/up share the post-norm input
+                                // (is_q6_k, M): a Q4_K_M layer's qkv (q,k Q4_K + v Q6_K) and gate/up (both Q4_K).
+        let shapes: [(bool, usize); 5] = [
+            (false, 4096),
+            (false, 1024),
+            (true, 1024),
+            (false, 9728),
+            (false, 9728),
+        ];
+        let x = gen_x(FK, 4344);
+        let mut wbufs: Vec<ck::CudaDeviceBuffer> = Vec::with_capacity(5);
+        for (i, &(q6k, m)) in shapes.iter().enumerate() {
+            let layout = LAYOUTS
+                .iter()
+                .find(|l| l.name == if q6k { "q6_k" } else { "q4_k" })
+                .expect("layout");
+            let seed = 0x51D5u32.wrapping_add((i as u32).wrapping_mul(40503));
+            let w = gen_quant_bytes(layout, m, FK, seed);
+            match ck::CudaDeviceBuffer::from_host(&stream, &w) {
+                Some(b) => wbufs.push(b),
+                None => break,
+            }
+        }
+        let (Some(xb), Some(mut oq), Some(mut og)) = (
+            cu_upload_f32(&stream, &x),
+            ck::CudaDeviceBuffer::alloc(&stream, (4096 + 1024 + 1024) * 4),
+            ck::CudaDeviceBuffer::alloc(&stream, (9728 + 9728) * 4),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            break 'q4k_rows4;
+        };
+        if wbufs.len() != 5 {
+            cu_emit(name, "KERNEL_ERR", "weight-upload-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            break 'q4k_rows4;
+        }
+        let xp = xb.as_ptr() as *const f32;
+        let qp = oq.as_mut_ptr() as *mut f32;
+        let gp = og.as_mut_ptr() as *mut f32;
+        // SAFETY: out offsets lie within the 6144/19456-f32 allocs; wbufs live on `stream`.
+        let (qkv_mats, gu_mats) = unsafe {
+            (
+                vec![
+                    (false, wbufs[0].as_ptr(), qp, 4096usize),
+                    (false, wbufs[1].as_ptr(), qp.add(4096), 1024usize),
+                    (true, wbufs[2].as_ptr(), qp.add(5120), 1024usize),
+                ],
+                vec![
+                    (false, wbufs[3].as_ptr(), gp, 9728usize),
+                    (false, wbufs[4].as_ptr(), gp.add(9728), 9728usize),
+                ],
+            )
+        };
+        // Confirm the fused path is actually handled (else the rows body isn't exercised).
+        ck::set_q4k_rows(Some(4));
+        // SAFETY: mats/x/out live on `stream`.
+        match unsafe { ck::matvec_mmvq_multi_f32(&stream, &qkv_mats, xp, FK) } {
+            Err(e) => {
+                ck::set_q4k_rows(None);
+                cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+                break 'q4k_rows4;
+            }
+            Ok(false) => {
+                ck::set_q4k_rows(None);
+                cu_emit(
+                    name,
+                    "SKIP",
+                    "fusion-disabled (RUSTLLAMA_MMVQ_FUSE=0 / MMVQ off)",
+                );
+                *counts.entry("SKIP").or_default() += 1;
+                break 'q4k_rows4;
+            }
+            Ok(true) => {}
+        }
+        const WARMUP: usize = 5;
+        const ITERS: usize = 60;
+        // SAFETY: as above; each wrapper syncs, so elapsed covers kernel execution.
+        let t_r4 = unsafe {
+            ck::set_q4k_rows(Some(4));
+            for _ in 0..WARMUP {
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &qkv_mats, xp, FK);
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &gu_mats, xp, FK);
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..ITERS {
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &qkv_mats, xp, FK);
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &gu_mats, xp, FK);
+            }
+            t0.elapsed().as_secs_f64()
+        };
+        let t_r2 = unsafe {
+            ck::set_q4k_rows(Some(2));
+            for _ in 0..WARMUP {
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &qkv_mats, xp, FK);
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &gu_mats, xp, FK);
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..ITERS {
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &qkv_mats, xp, FK);
+                let _ = ck::matvec_mmvq_multi_f32(&stream, &gu_mats, xp, FK);
+            }
+            t0.elapsed().as_secs_f64()
+        };
+        ck::set_q4k_rows(None); // reset the override for the rest of the harness
+        let detail = format!(
+            "rows4 {:.4} vs rows2 {:.4} ms/iter (qkv+gate/up, FK={FK})",
+            t_r4 * 1e3 / ITERS as f64,
+            t_r2 * 1e3 / ITERS as f64,
+        );
+        if t_r4 < t_r2 * 0.97 {
+            cu_emit(name, "OK", &detail);
+            *counts.entry("OK").or_default() += 1;
+        } else {
+            cu_emit(name, "SLOW", &detail);
+            *counts.entry("SLOW").or_default() += 1;
+        }
+    }
+
     // ---- Q8_0 W8A8 DECODE matvec (verdict: matvec:q8_0_w8a8, LOSSY + perf-gated) ----
     // T3a — the Q8_0 (symmetric, no min term) analog of the Q4_K W4A8 probe above.
     // Same two-part gate: (1) correctness vs the FAIR W8A8 reference (int8-activation

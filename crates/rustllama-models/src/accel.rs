@@ -1362,6 +1362,14 @@ fn q4k_w4a8_enabled() -> bool {
     *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_MATVEC_Q4K_W4A8) && cuda_active())
 }
 
+/// The 4-rows-per-block Q4_K MMVQ decode body is selected where its per-system probe
+/// (`matvec:q4_k_rows4`) measured it FASTER than the 2-row default (LOSSLESS — more
+/// activation reuse, bit-identical output). Fail-closed to the 2-row default; cached.
+fn q4k_rows4_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_MATVEC_Q4K_ROWS4) && cuda_active())
+}
+
 /// Single-row Q4_K W4A8 decode matvec via the native CUDA backend (int8
 /// activations, lossy — gated by [`q4k_w4a8_enabled`]). Returns false on any
 /// miss so the caller falls through to the bit-exact f32 matvec.
@@ -12734,6 +12742,9 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // Whole-mirror f16 KV: set BEFORE the seed (same shared-mirror dtype as the
     // eager/prefill paths); the captured graph then reads/writes an f16 mirror.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Per-system Q4_K MMVQ rows choice (matvec:q4_k_rows4, LOSSLESS): push the process-
+    // global override BEFORE capture so the graph records the chosen rows kernel.
+    ck::set_q4k_rows(Some(if q4k_rows4_enabled() { 4 } else { 2 }));
     // Q4_K W4A8 decode matvecs (lossy, verdict-gated) are graph-capturable now; push
     // the decision BEFORE capture so the graph records it.
     g.set_q4k_w4a8_allowed(q4k_w4a8_enabled());
@@ -12915,6 +12926,9 @@ pub fn try_decode_step_cuda_graph_f32(
     // flash kernels (the .cu dpos entry orders the pipe4 branch first). Pushed before
     // capture so the graph records it; shares the split-fused scratch (no extra alloc).
     ck::set_decode_flash_pipe4(Some(decode_flash_pipe4_enabled()));
+    // Per-system Q4_K MMVQ rows choice (matvec:q4_k_rows4, LOSSLESS): pushed before
+    // capture so the graph records the chosen rows kernel.
+    ck::set_q4k_rows(Some(if q4k_rows4_enabled() { 4 } else { 2 }));
     // Q4_K W4A8 decode matvecs (lossy, verdict-gated): pushed before capture likewise.
     g.set_q4k_w4a8_allowed(q4k_w4a8_enabled());
     let ok = unsafe {

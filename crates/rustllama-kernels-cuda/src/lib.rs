@@ -1304,6 +1304,9 @@ extern "C" {
     // Override for the fused direct-Q4_K MMQ vs the int8-repack MMQ prefill GEMM
     // (1 direct / 0 repack / -1 env-default-on). accel pushes the verdict decision.
     fn rsl_cuda_set_q4k_direct(v: c_int);
+    // Override for the Q4_K MMVQ decode rows-per-block body (1/2/4; else clears to the
+    // env/default 2). accel pushes the per-system `matvec:q4_k_rows4` verdict decision.
+    fn rsl_cuda_set_q4k_rows(v: c_int);
     // Eager pre-capture allocation of the split-KV fused decode scratch (partials +
     // per-head arrival counter). No-op unless the fused-split gate is on; MUST be
     // called OUTSIDE graph capture (cudaMalloc is illegal mid-capture). Best-effort.
@@ -4100,6 +4103,16 @@ pub fn set_q4k_direct(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_q4k_direct(v) }
+}
+
+/// Override the Q4_K MMVQ decode rows-per-block body. `Some(4)` forces the 4-row
+/// activation-reuse body (lossless — bit-identical to 2-row, just less L1 activation
+/// traffic), `Some(2)` the 2-row, `None` clears to the env/default. accel pushes the
+/// per-system `matvec:q4_k_rows4` verdict here, like [`set_q4k_direct`].
+pub fn set_q4k_rows(rows: Option<i32>) {
+    let v: c_int = rows.unwrap_or(-1);
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_q4k_rows(v) }
 }
 
 /// Fused split-KV decode attention (atomic last-block-combines) — standalone EAGER
