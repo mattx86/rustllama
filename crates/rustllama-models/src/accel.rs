@@ -9790,6 +9790,26 @@ pub fn usm_attn_kv_epoch_bump() {
     USM_KV_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Pending truncation of the CUDA device KV mirrors' valid length (`usize::MAX` = none).
+static CUDA_KV_TRUNC: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Announce that the host KV cache kept only its first `len` positions of the live sequence
+/// (prefix reuse / rewind). The CUDA device mirrors drop their valid length to `len` at the
+/// next device attention block, so rows past it are re-seeded or rewritten, never trusted.
+pub fn attn_kv_mirror_truncate(len: usize) {
+    CUDA_KV_TRUNC.fetch_min(len, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bind the CUDA device KV mirrors to the host KV's current identity before a device
+/// attention block: the same epoch the USM mirrors use (bumped by `KvCache::reset` /
+/// `restore_prefix`) plus any pending truncation. See `CudaMatvecCache::sync_attn_kv`.
+fn cuda_sync_attn_kv(g: &mut ck::CudaMatvecCache) {
+    let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = CUDA_KV_TRUNC.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    g.sync_attn_kv(epoch, (cap != usize::MAX).then_some(cap));
+}
+
 /// After this many consecutive SYCL kernel failures, the per-thread
 /// `SYCL_HEALTHY` flag flips to `false` and we stop trying SYCL for
 /// the rest of this thread's lifetime. 8 is small enough that we
@@ -12389,6 +12409,7 @@ pub fn try_decode_attn_block_cuda_f32(
     // Whole-mirror f16 KV: set BEFORE the seed (the seed allocs + fills the mirror
     // at this dtype). Shared with the prefill/graph paths via the same helper.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    cuda_sync_attn_kv(&mut g);
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
     let ok = unsafe {
@@ -12576,6 +12597,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
     // prefill-TC and decode read it). Gated to 16-aligned head_dim + TC prefill.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    cuda_sync_attn_kv(&mut g);
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
     let ok = unsafe {
@@ -12742,6 +12764,7 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // Whole-mirror f16 KV: set BEFORE the seed (same shared-mirror dtype as the
     // eager/prefill paths); the captured graph then reads/writes an f16 mirror.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    cuda_sync_attn_kv(&mut g);
     // Per-system Q4_K MMVQ rows choice (matvec:q4_k_rows4, LOSSLESS): push the process-
     // global override BEFORE capture so the graph records the chosen rows kernel.
     ck::set_q4k_rows(Some(if q4k_rows4_enabled() { 4 } else { 2 }));
@@ -12907,6 +12930,7 @@ pub fn try_decode_step_cuda_graph_f32(
     // Whole-mirror f16 KV: same shared-mirror dtype as the other block paths (the
     // step graph seeds + writes + reads the mirror through `issue_layer_chain`).
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    cuda_sync_attn_kv(&mut g);
     // Select the software-pipelined decode-flash kernel per the on-device verdict,
     // BEFORE the first capture so the graph records the chosen kernel (the pipe win
     // lands here, in the captured graph). Idempotent re-push each token; robust across
@@ -12990,6 +13014,7 @@ pub fn try_prefill_step_cuda_graph_f32(
     // f32-mirror only) and the eager prefill block — which handles f16 — runs, so
     // the mirror dtype never mismatches what decode expects.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    cuda_sync_attn_kv(&mut g);
     // Same batched device-I/O GEMM selection the eager prefill block makes, so the
     // captured GEMMs take the per-model-verdict-selected path (W8A8-TC / f32), incl.
     // the 64x128 fragment-direct tile (its override must be set before capture).

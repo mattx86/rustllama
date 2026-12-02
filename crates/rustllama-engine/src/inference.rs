@@ -1080,6 +1080,7 @@ impl EngineState {
             }
             if live_exact {
                 kv.seq_len = live_lcp;
+                rustllama_models::accel::attn_kv_mirror_truncate(live_lcp);
                 return live_lcp;
             }
             kv.reset();
@@ -1135,6 +1136,8 @@ impl EngineState {
             0
         } else if live_lcp >= min_reuse {
             kv.seq_len = live_lcp;
+            // The device KV mirrors may still hold the previous, longer sequence past the LCP.
+            rustllama_models::accel::attn_kv_mirror_truncate(live_lcp);
             // Keep last_ids as-is; the LCP guarantees the relevant
             // prefix matches prompt_u32, and downstream code overwrites
             // last_ids after generation anyway.

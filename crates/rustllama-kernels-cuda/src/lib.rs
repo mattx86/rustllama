@@ -6219,6 +6219,9 @@ pub struct CudaMatvecCache {
     /// eager prefill, then the step graph's fast path decoded with the last layer's norms in
     /// layer 0 => garbage). Every slot-0 writer clears this; a step graph re-uploads when clear.
     step_norms_resident: bool,
+    /// Host-KV identity epoch the device KV mirrors were last validated under (see
+    /// [`Self::sync_attn_kv`]). 0 = never bound.
+    attn_kv_epoch: u64,
     // Feature 1b: one cached CUDA-graph executable per layer for the graph-mode
     // attention block (`decode_attn_block_f32_graph`). `None` until the first
     // graph capture for that layer instantiates it; refreshed every step via
@@ -6422,6 +6425,7 @@ impl CudaMatvecCache {
             attn_act: None,
             attn_norms: None,
             step_norms_resident: false,
+            attn_kv_epoch: 0,
             attn_graph_exec: Vec::new(),
             step_graph_exec: None,
             step_graph_key: None,
@@ -7655,6 +7659,32 @@ impl CudaMatvecCache {
     /// the `attn:kv_mirror_f16` verdict, gated to head_dim % 16 == 0 AND the TC
     /// prefill path. The mirror shape key includes this flag, so a toggle reallocs
     /// the mirror; fail-closed off ⇒ the f32 mirror path is byte-identical.
+    /// Bind the per-layer device KV mirrors to the host KV cache's current identity.
+    ///
+    /// `epoch` is the caller's host-KV content epoch (bumped whenever the host cache is reset
+    /// or restored from a prefix snapshot WITHOUT replaying a prefill): if it differs from the
+    /// one the mirrors were validated under, every layer's valid length drops to 0 so the next
+    /// block re-seeds from the host cache instead of attending over another sequence's rows.
+    /// `cap` (when `Some`) additionally truncates the valid length - the host kept only that
+    /// many positions of the live sequence, so anything past it in the mirror is stale.
+    /// Without this, a prompt served from the cross-request prefix-cache pool decoded against
+    /// the PREVIOUS request's K/V (same prompt, temp 0, answer mixed with another prompt).
+    pub fn sync_attn_kv(&mut self, epoch: u64, cap: Option<usize>) {
+        if self.attn_kv_epoch != epoch {
+            self.attn_kv_epoch = epoch;
+            for v in self.attn_valid_len.iter_mut() {
+                *v = 0;
+            }
+        }
+        if let Some(c) = cap {
+            for v in self.attn_valid_len.iter_mut() {
+                if *v as usize > c {
+                    *v = c as u32;
+                }
+            }
+        }
+    }
+
     pub fn set_kv_mirror_f16(&mut self, enabled: bool) {
         self.kv_mirror_f16 = enabled;
     }
@@ -8189,7 +8219,7 @@ impl CudaMatvecCache {
                 }
             }
         }
-        if pos as u32 == valid {
+        if pos as u32 <= valid {
             self.attn_valid_len[layer_idx] = pos as u32 + 1;
         }
         if prof {
@@ -9865,9 +9895,9 @@ impl CudaMatvecCache {
             return false;
         }
 
-        // Mirror row [pos] is now written by the graph; advance the valid range
-        // exactly like the eager block (only when filling the next contiguous pos).
-        if pos as u32 == valid {
+        // Mirror row [pos] is now written by the graph; the valid range becomes pos+1
+        // exactly like the eager block (a write at an earlier pos truncates it).
+        if pos as u32 <= valid {
             self.attn_valid_len[layer_idx] = pos as u32 + 1;
         }
 
@@ -10338,7 +10368,7 @@ impl CudaMatvecCache {
 
         // Advance each layer's valid range (mirror row [pos] is now written).
         for i in 0..n_layers {
-            if pos as u32 == self.attn_valid_len[i] {
+            if pos as u32 <= self.attn_valid_len[i] {
                 self.attn_valid_len[i] = pos as u32 + 1;
             }
         }
