@@ -6212,6 +6212,13 @@ pub struct CudaMatvecCache {
     attn_mirror_ctx: (u32, u32, u32, u32), // (n_layers, n_kv_heads*head_dim, max_ctx, f16?) — rebuild on change
     attn_act: Option<RawDevBuf>, // activation slab: hidden|h_norm|q|k|v|attn_out|o|h_norm2
     attn_norms: Option<RawDevBuf>, // norm-weight slab: attn_norm|post_norm|q_norm|k_norm|inv_freq
+    /// Whether `attn_norms` currently holds the N-LAYER resident layout the whole-step graphs
+    /// replay against (layer i's norms at `i * norm_floats`). The per-layer eager / per-layer-
+    /// graph blocks reuse SLOT 0 of the same slab for whichever layer they run, which silently
+    /// replaced layer 0's norms under a persistent step graph (second request on a server:
+    /// eager prefill, then the step graph's fast path decoded with the last layer's norms in
+    /// layer 0 => garbage). Every slot-0 writer clears this; a step graph re-uploads when clear.
+    step_norms_resident: bool,
     // Feature 1b: one cached CUDA-graph executable per layer for the graph-mode
     // attention block (`decode_attn_block_f32_graph`). `None` until the first
     // graph capture for that layer instantiates it; refreshed every step via
@@ -6414,6 +6421,7 @@ impl CudaMatvecCache {
             attn_mirror_ctx: (0, 0, 0, 0),
             attn_act: None,
             attn_norms: None,
+            step_norms_resident: false,
             attn_graph_exec: Vec::new(),
             step_graph_exec: None,
             step_graph_key: None,
@@ -7952,6 +7960,8 @@ impl CudaMatvecCache {
             return false;
         }
         {
+            // Slot 0 of the shared norm slab: invalidates the step graphs' resident layout.
+            self.step_norms_resident = false;
             let nrm = self.attn_norms.as_mut().unwrap();
             if !nrm.upload_at(no_attn * 4, fb(attn_norm))
                 || !nrm.upload_at(no_post * 4, fb(post_norm))
@@ -8560,6 +8570,8 @@ impl CudaMatvecCache {
             return false;
         }
         {
+            // Slot 0 of the shared norm slab: invalidates the step graphs' resident layout.
+            self.step_norms_resident = false;
             let nrm = self.attn_norms.as_mut().unwrap();
             if !nrm.upload_at(no_attn * 4, fb(attn_norm))
                 || !nrm.upload_at(no_post * 4, fb(post_norm))
@@ -9091,7 +9103,8 @@ impl CudaMatvecCache {
         }
         // Layer norms are CALL-INVARIANT: upload them only on the CAPTURE path (first
         // call / key change); on the fast path they persist in the slab.
-        if !fast {
+        let upload_norms = !fast || !self.step_norms_resident;
+        if upload_norms {
             let nrm = self.attn_norms.as_mut().unwrap();
             for (i, l) in layers.iter().enumerate() {
                 let base = i * norm_floats;
@@ -9114,6 +9127,9 @@ impl CudaMatvecCache {
             }
         }
 
+        if upload_norms {
+            self.step_norms_resident = true;
+        }
         if fast {
             // FAST PATH: replay the persistent exec. The async hidden upload above is
             // ordered BEFORE the launch on self.stream, so NO pre-launch sync is
@@ -9675,6 +9691,8 @@ impl CudaMatvecCache {
             return false;
         }
         {
+            // Slot 0 of the shared norm slab: invalidates the step graphs' resident layout.
+            self.step_norms_resident = false;
             let nrm = self.attn_norms.as_mut().unwrap();
             if !nrm.upload_at_async(no_attn * 4, fb(attn_norm))
                 || !nrm.upload_at_async(no_post * 4, fb(post_norm))
@@ -10098,9 +10116,11 @@ impl CudaMatvecCache {
         {
             return false;
         }
-        // Layer norms are token-INVARIANT: upload them only on the CAPTURE path
-        // (first token / key change); on the fast path they persist in the slab.
-        if !fast {
+        // Layer norms are token-INVARIANT: upload them on the CAPTURE path (first token /
+        // key change) and whenever a slot-0 writer has disturbed the resident layout since;
+        // otherwise they persist in the slab.
+        let upload_norms = !fast || !self.step_norms_resident;
+        if upload_norms {
             let nrm = self.attn_norms.as_mut().unwrap();
             for (i, l) in layers.iter().enumerate() {
                 let base = i * norm_floats;
@@ -10121,6 +10141,9 @@ impl CudaMatvecCache {
                     }
                 }
             }
+        }
+        if upload_norms {
+            self.step_norms_resident = true;
         }
         // Upload this token's position into the device `d_pos` buffer (both paths).
         // The captured `*_dpos` kernels read it at EXECUTION, so the captured nodes
