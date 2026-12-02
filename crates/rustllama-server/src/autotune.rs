@@ -202,6 +202,23 @@ impl TuneScope {
     }
 }
 
+/// Env marker set on every subprocess a `tune` run spawns (and inherited by their
+/// children): "this process belongs to a tune sweep". Internal — not a user knob.
+///
+/// Some stages measure through a `model bench` SUBPROCESS (the q4k-direct A/B), and
+/// `model bench` mirrors `serve` by auto-tuning an untuned model before it loads. A
+/// model stays "untuned" until the placement stage persists its entry, so without this
+/// marker the bench started a second full sweep, whose own bench stage started a
+/// third, and so on: the stage ran into its wall-clock budget and the orphaned
+/// descendants kept VRAM pinned under every later stage.
+pub const TUNE_CHILD_ENV: &str = "RUSTLLAMA_TUNE_CHILD";
+
+/// True when this process runs inside a `tune` sweep's process tree (see
+/// [`TUNE_CHILD_ENV`]). Such a process must never start a sweep of its own.
+pub fn inside_tune_tree() -> bool {
+    std::env::var_os(TUNE_CHILD_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Run a tune against `model_path` as a subprocess, streaming its
 /// stdout/stderr into the global [`TuneProgress`]. Blocks until the child
 /// exits. For `Full`, `force` re-runs every stage (else cached stages are
@@ -308,6 +325,8 @@ pub fn run_autotune_blocking(
     // Ask the child's tracing layer not to colorize — belt-and-suspenders
     // alongside strip_ansi(), so the progress log stays clean text.
     cmd.env("NO_COLOR", "1");
+    // Everything below this child is part of the sweep (see `TUNE_CHILD_ENV`).
+    cmd.env(TUNE_CHILD_ENV, "1");
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
@@ -404,6 +423,12 @@ pub fn maybe_first_load_autotune(model_path: &Path, console: bool) {
         .and_then(|s| s.to_str())
         .unwrap_or("unknown-model")
         .to_string();
+    // A sweep's own measurement subprocess (`model bench` under a tune stage) loads a
+    // model that is by definition not tuned yet — it must measure, not recurse into
+    // another sweep. `is_active()` only sees THIS process, hence the env marker.
+    if inside_tune_tree() {
+        return;
+    }
     if is_active() {
         return;
     }

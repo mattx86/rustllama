@@ -7344,8 +7344,28 @@ fn cmd_tune_q4k_direct(
     let exe = std::env::current_exe()?;
     let reps = repeats.max(3).to_string();
     let model_str = model_path.to_string_lossy().to_string();
+    // Each arm is BOUNDED: the stage runner's budget kill reaches only the stage process,
+    // so an arm that outlived it would be orphaned with the model still resident in VRAM
+    // under every later stage. A third of the stage budget per arm keeps both arms inside
+    // it (same env override; 0 = no limit).
+    let arm_budget_secs = std::env::var("RUSTLLAMA_TUNE_STAGE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1800)
+        / 3;
+    fn drain_pipe<R: std::io::Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+        pipe.map(|mut r| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = r.read_to_end(&mut buf);
+                buf
+            })
+        })
+    }
     let bench_prefill_ms = |direct: bool| -> Option<f64> {
-        let out = std::process::Command::new(&exe)
+        let mut child = std::process::Command::new(&exe)
             .args([
                 "model",
                 "bench",
@@ -7361,12 +7381,44 @@ fn cmd_tune_q4k_direct(
                 &reps,
             ])
             .env("RUSTLLAMA_GEMM_Q4K_DIRECT", if direct { "1" } else { "0" })
-            .output()
+            // `model bench` mirrors serve's first-load auto-tune; this model is mid-sweep
+            // (no placement entry yet), so without the marker the arm would start a nested
+            // `tune --all` — also when this stage is run by hand, outside `tune --all`.
+            .env(rustllama_server::TUNE_CHILD_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .ok()?;
+        // Drain both pipes on helper threads so a chatty child cannot block on a full
+        // pipe while we poll for exit.
+        let out = drain_pipe(child.stdout.take());
+        let err = drain_pipe(child.stderr.take());
+        let deadline = (arm_budget_secs > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(arm_budget_secs));
+        let finished = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() > d) => break false,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(250)),
+                Err(_) => break false,
+            }
+        };
+        if !finished {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+            h.and_then(|h| h.join().ok()).unwrap_or_default()
+        };
+        let (out, err) = (join(out), join(err));
+        if !finished {
+            return None;
+        }
         let text = format!(
             "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
         );
         // Parse "  prefill       : min   239.50 ms  median ...".
         for line in text.lines() {
@@ -9572,6 +9624,10 @@ fn run_tune_stage_subprocess(
     for a in extra_args {
         cmd.arg(a);
     }
+    // Mark the stage (and anything it spawns — the q4k-direct stage measures through
+    // `model bench` subprocesses) as part of this sweep, so a measurement subprocess
+    // never auto-tunes the still-untuned model into a nested `tune --all`.
+    cmd.env(rustllama_server::TUNE_CHILD_ENV, "1");
     // Hard wall-clock BACKSTOP for a truly WEDGED stage — a forward that never
     // returns (the spec-strategy stage 9b's historical failure under speculation) —
     // which would block `.status()` FOREVER and stall the whole `tune --all`. This is

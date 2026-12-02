@@ -398,6 +398,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   env > config). Non-empty ⇒ `Authorization: Bearer` required (loopback exempt
   unless `[server].require_auth_loopback`).
 - `RUSTLLAMA_GUI_EMBEDDED` — set by the GUI; skips the blocking startup autotune.
+- `RUSTLLAMA_TUNE_CHILD` — internal marker a `tune` run sets on its subprocesses
+  (`rustllama_server::TUNE_CHILD_ENV`); `maybe_first_load_autotune` is a no-op under
+  it, so a stage's `model bench` measurement subprocess never starts a nested sweep.
 - `RUSTLLAMA_DISABLED_GPUS` — exclude specific GPUs from selection.
 - `RUSTLLAMA_DISABLED_NPUS` — exclude specific NPUs by index (the NPU analog of
   `RUSTLLAMA_DISABLED_GPUS`); `RUSTLLAMA_NPU_ENABLED=0` sidelines all NPUs. NPUs

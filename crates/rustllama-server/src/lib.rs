@@ -27,6 +27,9 @@ mod autotune;
 // handler below and the CLI `serve` startup load so both paths auto-tune a
 // never-seen model exactly once before loading it.
 pub use autotune::maybe_first_load_autotune;
+// The "inside a tune sweep" marker the CLI's stage runner sets on its children so
+// their measurement subprocesses never start a nested sweep.
+pub use autotune::{inside_tune_tree, TUNE_CHILD_ENV};
 mod chat;
 mod completions;
 mod decide;
