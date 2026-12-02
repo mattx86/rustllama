@@ -10863,6 +10863,192 @@ __global__ void __launch_bounds__(NW * 32, 2) flash_attn_prefill_f16_tc_rego_ker
 #endif
 }
 
+// Pack two halves lo|hi into a .b32 (for raw-mma f16 fragment operands).
+__device__ __forceinline__ unsigned rsl_pack2h(half lo, half hi) {
+    return (unsigned)__half_as_ushort(lo) | ((unsigned)__half_as_ushort(hi) << 16);
+}
+
+// REGISTER-RESIDENT FA2 prefill attention (raw mma.sync, no WMMA, no S/P/O shared
+// round-trips). Validated mechanism (standalone probes mma_f16/pv/fa2_tile): QK^T and
+// P·V via mma.sync.m16n8k16.f16; the online softmax runs in registers with a cross-lane
+// (__shfl_xor over each gid-group's 4 t4-lanes) row max/sum. Shared holds only the Q tile
+// + one K/V tile (~24 KB for BQ64/HD128) and the explicit mma fragments are far leaner
+// than WMMA's opaque ones → targets 3+ blocks/SM (vs the rego kernel's 2 at 217 regs /
+// 35.5 KB). LOSSY (fp16), graded vs the CPU ref by `attn:prefill_tc`. HD % 16 == 0; each
+// warp owns 16 query rows. RUSTLLAMA_FLASH_PREFILL_FA2=1 selects it (HD==128).
+template <int NW, int HD, int MINBLK>
+__global__ void __launch_bounds__(NW * 32, MINBLK) flash_attn_prefill_fa2_kernel(
+    const float *q, const float *k, const float *v, float *out, int n_heads, int n_gqa,
+    int head_dim, int max_ctx, int kv_len_base, int n_new, float scale, int window,
+    float softcap, int kv_f16) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int D = HD;
+    const int BQ = 16 * NW;
+    const int NDC = HD / 16; // QK d-chunks (k=16 each)
+    const int NDP = HD / 8;  // P·V mmas (n=8 d each)
+    (void)head_dim;
+    extern __shared__ char smem_raw[];
+    half *Qh = (half *)smem_raw;  // [BQ, D]
+    half *Kh = Qh + BQ * D;       // [16, D] (one K tile)
+    half *Vh = Kh + 16 * D;       // [16, D] (one V tile)
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2; // 0..7 → query rows gid, gid+8
+    const int t4 = lane & 3;   // 0..3
+    const int nthr = NW * 32;
+    const int hh = blockIdx.y;
+    const int q_base = blockIdx.x * BQ;
+    const int kv_h = hh / n_gqa;
+    const int wq_base = q_base + warp * 16;
+    half *Qw = Qh + warp * 16 * D;
+
+    float Oreg[NDP * 4]; // c0..c3 per P·V mma (64 floats for HD=128)
+#pragma unroll
+    for (int i = 0; i < NDP * 4; i++) Oreg[i] = 0.f;
+    float m2[2] = {-INFINITY, -INFINITY}; // running max for rows gid, gid+8
+    float l2[2] = {0.f, 0.f};             // running denom
+
+    for (int e = tid; e < BQ * D; e += nthr) {
+        int row = e / D, d = e - row * D, qp = q_base + row;
+        Qh[e] = (qp < n_new) ? __float2half(q[(qp * n_heads + hh) * D + d]) : __float2half(0.f);
+    }
+    __syncthreads();
+
+    const int q_last_block = min(q_base + BQ - 1, n_new - 1);
+    const int p_block_max = kv_len_base + q_last_block;
+
+    for (int t0 = 0; t0 <= p_block_max; t0 += 16) {
+        for (int e = tid; e < 16 * D; e += nthr) {
+            int row = e / D, d = e - row * D, t = t0 + row;
+            if (t < max_ctx) {
+                int off = (kv_h * max_ctx + t) * D + d;
+                Kh[e] = kv_f16 ? ((const __half *)k)[off] : __float2half(k[off]);
+                Vh[e] = kv_f16 ? ((const __half *)v)[off] : __float2half(v[off]);
+            } else {
+                Kh[e] = __float2half(0.f);
+                Vh[e] = __float2half(0.f);
+            }
+        }
+        __syncthreads();
+
+        // QK: S[16q × 16key] for this warp. s[row][j]: j=0,1 → keys 2t4,2t4+1 ;
+        // j=2,3 → keys 8+2t4,8+2t4+1. Two mma sequences (keys 0-7, 8-15), each summing
+        // NDC d-chunks; the Q A-frag is loaded once per chunk and reused across both.
+        float s[2][4];
+        {
+            float c1_0 = 0, c1_1 = 0, c1_2 = 0, c1_3 = 0;
+            float c2_0 = 0, c2_1 = 0, c2_2 = 0, c2_3 = 0;
+#pragma unroll
+            for (int c = 0; c < NDC; ++c) {
+                unsigned a0 = *reinterpret_cast<const unsigned *>(&Qw[(gid) * D + c * 16 + 2 * t4]);
+                unsigned a1 = *reinterpret_cast<const unsigned *>(&Qw[(gid + 8) * D + c * 16 + 2 * t4]);
+                unsigned a2 = *reinterpret_cast<const unsigned *>(&Qw[(gid) * D + c * 16 + 2 * t4 + 8]);
+                unsigned a3 = *reinterpret_cast<const unsigned *>(&Qw[(gid + 8) * D + c * 16 + 2 * t4 + 8]);
+                unsigned kb0 = *reinterpret_cast<const unsigned *>(&Kh[(gid) * D + c * 16 + 2 * t4]);
+                unsigned kb1 = *reinterpret_cast<const unsigned *>(&Kh[(gid) * D + c * 16 + 2 * t4 + 8]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(c1_0), "+f"(c1_1), "+f"(c1_2), "+f"(c1_3)
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(kb0), "r"(kb1));
+                unsigned kb0b = *reinterpret_cast<const unsigned *>(&Kh[(gid + 8) * D + c * 16 + 2 * t4]);
+                unsigned kb1b = *reinterpret_cast<const unsigned *>(&Kh[(gid + 8) * D + c * 16 + 2 * t4 + 8]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                             : "+f"(c2_0), "+f"(c2_1), "+f"(c2_2), "+f"(c2_3)
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(kb0b), "r"(kb1b));
+            }
+            s[0][0] = c1_0; s[0][1] = c1_1; s[1][0] = c1_2; s[1][1] = c1_3;
+            s[0][2] = c2_0; s[0][3] = c2_1; s[1][2] = c2_2; s[1][3] = c2_3;
+        }
+
+        // Register-resident online softmax (per row), masked (causal + window + softcap).
+        half p[2][4];
+        float rescale2[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int qp = wq_base + (r ? gid + 8 : gid);
+            int p_self = kv_len_base + qp;
+            int t_start = (window > 0 && p_self - window + 1 > 0) ? (p_self - window + 1) : 0;
+            const int keyj[4] = {2 * t4, 2 * t4 + 1, 8 + 2 * t4, 8 + 2 * t4 + 1};
+            float sv[4];
+            float lm = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int pos = t0 + keyj[j];
+                float x = s[r][j] * scale;
+                if (softcap > 0.f) x = softcap * tanhf(x / softcap);
+                bool ok = (qp < n_new) && (pos <= p_self) && (pos >= t_start);
+                sv[j] = ok ? x : -INFINITY;
+                lm = fmaxf(lm, sv[j]);
+            }
+            float mt = lm;
+            mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 1));
+            mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 2));
+            float m_old = m2[r];
+            float m_new = fmaxf(m_old, mt);
+            float rescale = isfinite(m_old) ? __expf(m_old - m_new) : 0.f;
+            float e4[4], ls = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                e4[j] = isfinite(sv[j]) ? __expf(sv[j] - m_new) : 0.f;
+                ls += e4[j];
+            }
+            float st = ls;
+            st += __shfl_xor_sync(0xffffffffu, st, 1);
+            st += __shfl_xor_sync(0xffffffffu, st, 2);
+            l2[r] = l2[r] * rescale + st;
+            m2[r] = m_new;
+            rescale2[r] = rescale;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) p[r][j] = __float2half(e4[j]);
+        }
+        // P·V A-frag (P): a0=P[gid][keys 2t4,2t4+1], a1=P[gid+8][..], a2=P[gid][keys 8+2t4,..], a3=..
+        unsigned pa0 = rsl_pack2h(p[0][0], p[0][1]);
+        unsigned pa1 = rsl_pack2h(p[1][0], p[1][1]);
+        unsigned pa2 = rsl_pack2h(p[0][2], p[0][3]);
+        unsigned pa3 = rsl_pack2h(p[1][2], p[1][3]);
+#pragma unroll
+        for (int dm = 0; dm < NDP; ++dm) {
+            int dbase = dm * 8, d = dbase + gid;
+            unsigned vb0 = rsl_pack2h(Vh[(2 * t4) * D + d], Vh[(2 * t4 + 1) * D + d]);
+            unsigned vb1 = rsl_pack2h(Vh[(2 * t4 + 8) * D + d], Vh[(2 * t4 + 9) * D + d]);
+            float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                         : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(vb0), "r"(vb1));
+            Oreg[dm * 4 + 0] = Oreg[dm * 4 + 0] * rescale2[0] + c0;
+            Oreg[dm * 4 + 1] = Oreg[dm * 4 + 1] * rescale2[0] + c1;
+            Oreg[dm * 4 + 2] = Oreg[dm * 4 + 2] * rescale2[1] + c2;
+            Oreg[dm * 4 + 3] = Oreg[dm * 4 + 3] * rescale2[1] + c3;
+        }
+        __syncthreads(); // before the next tile overwrites Kh/Vh
+    }
+
+    float inv0 = (l2[0] > 0.f) ? 1.f / l2[0] : 0.f;
+    float inv1 = (l2[1] > 0.f) ? 1.f / l2[1] : 0.f;
+    int qp0 = wq_base + gid, qp1 = wq_base + gid + 8;
+#pragma unroll
+    for (int dm = 0; dm < NDP; ++dm) {
+        int dbase = dm * 8;
+        if (qp0 < n_new) {
+            out[(qp0 * n_heads + hh) * D + dbase + 2 * t4 + 0] = Oreg[dm * 4 + 0] * inv0;
+            out[(qp0 * n_heads + hh) * D + dbase + 2 * t4 + 1] = Oreg[dm * 4 + 1] * inv0;
+        }
+        if (qp1 < n_new) {
+            out[(qp1 * n_heads + hh) * D + dbase + 2 * t4 + 0] = Oreg[dm * 4 + 2] * inv1;
+            out[(qp1 * n_heads + hh) * D + dbase + 2 * t4 + 1] = Oreg[dm * 4 + 3] * inv1;
+        }
+    }
+#else
+    (void)q; (void)k; (void)v; (void)out; (void)n_heads; (void)n_gqa; (void)head_dim;
+    (void)max_ctx; (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
+    (void)kv_f16;
+#endif
+}
+
 // Launcher for the TC flash-attn prefill. Same signature as the scalar
 // `rsl_cuda_flash_attn_prefill_f32`; returns -1 (→ Rust falls back to the scalar
 // kernel) when head_dim is not 16-aligned or the shape is otherwise unsupported.
@@ -10886,6 +11072,32 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
     int n_gqa = n_heads / n_kv_heads;
     float scale = 1.0f / sqrtf((float)head_dim);
     int D = head_dim;
+
+    // FA2 register-resident prefill attention — DEFAULT for head_dim==128. Raw mma.sync
+    // with register-resident online softmax (no WMMA, no S/P/O shared round-trips): 138
+    // regs / 24 KB dyn-shared → 3 blocks/SM vs the rego kernel's 217 regs / 2 blocks, so
+    // ~30% faster per launch and -10% prefill at pp2048 on an RTX 3070 Ti (sm_86), gap
+    // 2.80x->2.52x. Same math/semantics (causal+window+softcap+GQA+f16/f32 KV), graded by
+    // attn:prefill_tc (cos=1.0). `RUSTLLAMA_FLASH_PREFILL_FA2=0` falls back to the rego/v2
+    // selection below. Bypasses that selection; HD==128 only (the mma tiling is HD-fixed).
+    {
+        static int fa2_env = -2;
+        if (fa2_env == -2) {
+            const char *e = std::getenv("RUSTLLAMA_FLASH_PREFILL_FA2");
+            fa2_env = (e && e[0] == '0') ? 0 : 1; // DEFAULT ON for HD==128
+        }
+        if (fa2_env && D == 128) {
+            constexpr int NWF = 4;
+            constexpr int BQF = 16 * NWF;
+            size_t shmem_fa2 = (size_t)(BQF * 128 + 16 * 128 + 16 * 128) * sizeof(half); // 24 KB
+            dim3 blockF((unsigned)(NWF * 32), 1);
+            dim3 gridF((unsigned)((n_new + BQF - 1) / BQF), (unsigned)n_heads);
+            flash_attn_prefill_fa2_kernel<NWF, 128, 3><<<gridF, blockF, shmem_fa2, s->stream>>>(
+                q, k, v, out, n_heads, n_gqa, head_dim, max_ctx, kv_len_base, n_new, scale,
+                window, softcap, kv_f16);
+            return rsl_cuda_check("rsl_cuda_flash_attn_prefill_fa2");
+        }
+    }
 
     // --- Prefill-attention kernel selection ---
     // DEFAULT = register-O BQ=64 for head_dim==128
