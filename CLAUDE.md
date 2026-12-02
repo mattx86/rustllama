@@ -408,6 +408,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (not read at runtime): point the NPU-runtime bundling at an OpenVINO / XRT SDK
   (see Release builds). The shipped binary dlopen's the bundled libs, no env var.
 - `RUSTLLAMA_IQ_GPU=1` — run IQ1_S imatrix weighting on the GPU during quantize.
+- `RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC=0` — step the CUDA device-resident prefill
+  block's K/V host-cache drain back to the in-line copy at layer end (default: a
+  helper thread + side stream drain it while the layer's remaining kernels run).
+- `RUSTLLAMA_PHASE_PROFILE=1` — `model bench` prints a per-phase prefill/decode
+  split (device phases + host-side buckets, last run only).
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
   on a CUDA box automatically promotes its hottest experts (usage-ranked from the
   per-model sidecar) into the GPU's device (managed) memory at load so they run

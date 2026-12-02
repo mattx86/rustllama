@@ -197,6 +197,18 @@ extern "C" {
         width_bytes: u64,
         height: u64,
     ) -> c_int;
+    // Side-stream strided D2H: overlaps a host-bound drain with compute on the main
+    // stream (`ensure` on the owning thread, the copy from a helper thread).
+    fn rsl_cuda_side_stream_ensure(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_side_d2h_2d(
+        s: *mut RslCudaStreamRaw,
+        dst_host: *mut c_void,
+        dpitch: u64,
+        src_dev: *const c_void,
+        spitch: u64,
+        width_bytes: u64,
+        height: u64,
+    ) -> c_int;
     // PP-0 multi-GPU transport: enable P2P + cross-device peer copy.
     fn rsl_cuda_enable_peer_access(accessing_dev: c_int, peer_dev: c_int) -> c_int;
     fn rsl_cuda_memcpy_peer(
@@ -2668,6 +2680,36 @@ unsafe fn graph_launch(exec: &CudaGraphExecHandle, stream: &CudaStream) -> bool 
 }
 
 /// Block until all queued stream work (incl. a graph launch) completes.
+/// The prefill block's K/V host-cache drain helper thread (see
+/// `CudaMatvecCache::prefill_attn_block_f32`). The thread writes through raw
+/// pointers into the caller's host KV slabs and reads the device staging buffer, so
+/// it MUST be joined before either can be touched or released: `Drop` joins on every
+/// exit path, `finish` joins and reports whether both copies landed.
+struct KvDrainJoin(Option<std::thread::JoinHandle<bool>>);
+impl KvDrainJoin {
+    fn finish(&mut self) -> bool {
+        self.0.take().is_some_and(|h| h.join().unwrap_or(false))
+    }
+}
+impl Drop for KvDrainJoin {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// `RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC=0` steps the prefill K/V host-cache drain back
+/// to the in-line copy at layer end (default: helper thread + side stream).
+fn prefill_kv_drain_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 fn stream_sync(stream: &CudaStream) -> bool {
     // SAFETY: FFI; the stream handle is live for the call.
     unsafe { rsl_cuda_stream_sync(stream.raw()) == 0 }
@@ -8549,7 +8591,8 @@ impl CudaMatvecCache {
         let d_ff = dense_ffn.as_ref().map(|f| f.3).unwrap_or(0);
         if n_new == 0
             || hidden.len() != n_new * d_model
-            || h_norm2.len() != n_new * d_model
+            // h_norm2 is only written when the FFN runs on the HOST.
+            || (dense_ffn.is_none() && h_norm2.len() != n_new * d_model)
             || k_cache.len() < d_kv * max_ctx
             || v_cache.len() < d_kv * max_ctx
             || attn_norm.len() != d_model
@@ -8861,6 +8904,56 @@ impl CudaMatvecCache {
                 return false;
             }
         }
+        // 5b. Start draining that staging into the host KV cache NOW, on a helper
+        //     thread + the side stream: the 2 x n_new*d_kv*4-byte pageable D2H (70 ms
+        //     of a 701 ms pp2048 prefill on Qwen3-4B when it ran in-line at layer end,
+        //     with the GPU idle) then overlaps the attention / o-proj / FFN kernels
+        //     below. The staging is final (stream synced) and is not written again
+        //     until the next call; `drain` is joined in step 9 and on every early
+        //     return. Small chunks keep the in-line copy (a thread costs more).
+        let kv_row = n_new * head_dim * 4; // one head, all new columns (bytes)
+        let kv_pitch = max_ctx * head_dim * 4; // host head stride (bytes)
+        let kv_col0 = kv_len_base * head_dim * 4;
+        let mut drain = KvDrainJoin(None);
+        const DRAIN_THREAD_MIN_BYTES: usize = 1 << 20;
+        if stage_bytes >= DRAIN_THREAD_MIN_BYTES
+            && prefill_kv_drain_async()
+            && stream_sync(&self.stream)
+            && unsafe { rsl_cuda_side_stream_ensure(self.stream.raw()) } == 0
+        {
+            // Raw addresses (not Send as pointers). In bounds: k/v_cache hold at least
+            // d_kv*max_ctx floats and kv_len_base + n_new <= max_ctx (checked above).
+            let raw = self.stream.raw() as usize;
+            let sk = self.prefill_kv_stage.as_ref().unwrap().ptr as usize;
+            let sv = sk + n_new * d_kv * 4;
+            let kp = k_cache.as_mut_ptr() as usize + kv_col0;
+            let vp = v_cache.as_mut_ptr() as usize + kv_col0;
+            let (row, pitch, nh) = (kv_row as u64, kv_pitch as u64, n_kv_heads as u64);
+            drain.0 = std::thread::Builder::new()
+                .name("rsl-kv-drain".into())
+                .spawn(move || unsafe {
+                    let raw = raw as *mut RslCudaStreamRaw;
+                    rsl_cuda_side_d2h_2d(
+                        raw,
+                        kp as *mut c_void,
+                        pitch,
+                        sk as *const c_void,
+                        row,
+                        row,
+                        nh,
+                    ) == 0
+                        && rsl_cuda_side_d2h_2d(
+                            raw,
+                            vp as *mut c_void,
+                            pitch,
+                            sv as *const c_void,
+                            row,
+                            row,
+                            nh,
+                        ) == 0
+                })
+                .ok();
+        }
         if (self.attn_valid_len[layer_idx] as usize) < kv_len_base + n_new {
             self.attn_valid_len[layer_idx] = (kv_len_base + n_new) as u32;
         }
@@ -8981,27 +9074,45 @@ impl CudaMatvecCache {
             pb[1] += tmark.elapsed().as_nanos() as u64; // compute (post-attn: o + FFN)
             tmark = std::time::Instant::now();
         }
-        // 9. Deferred K/V host-cache drain (P1c): one strided 2-D D2H per K/V from
-        //    the head-major staging (rows = heads, pitch n_new) straight into the
-        //    host cache columns [kv_len_base, +n_new) (pitch max_ctx) - no host
-        //    re-scatter. Then the updated hidden (unless it stays resident for the
-        //    next layer); h_norm2 is downloaded only when the FFN runs on the HOST.
+        // 9. K/V host-cache drain: join the helper started in 5b, or (small chunk /
+        //    no helper) copy in-line: one strided 2-D D2H per K/V from the head-major
+        //    staging (rows = heads, pitch n_new) straight into the host cache columns
+        //    [kv_len_base, +n_new) (pitch max_ctx) - no host re-scatter. Then the
+        //    updated hidden (unless it stays resident for the next layer); h_norm2
+        //    is downloaded only when the FFN runs on the HOST.
         {
-            let st = self.prefill_kv_stage.as_ref().unwrap();
-            let row = n_new * head_dim * 4; // one head, all new columns (bytes)
-            let pitch = max_ctx * head_dim * 4; // host head stride (bytes)
-            let col0 = kv_len_base * head_dim * 4;
-            let kb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(k_cache.as_mut_ptr() as *mut u8, k_cache.len() * 4)
-            };
-            let vb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(v_cache.as_mut_ptr() as *mut u8, v_cache.len() * 4)
-            };
-            if !st.download_2d_at_async(0, row, kb, col0, pitch, row, n_kv_heads)
-                || !st.download_2d_at_async(n_new * d_kv * 4, row, vb, col0, pitch, row, n_kv_heads)
-                || !stream_sync(&self.stream)
-            {
-                return false;
+            if drain.0.is_some() {
+                if !drain.finish() {
+                    return false;
+                }
+            } else {
+                let st = self.prefill_kv_stage.as_ref().unwrap();
+                let kb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        k_cache.as_mut_ptr() as *mut u8,
+                        k_cache.len() * 4,
+                    )
+                };
+                let vb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        v_cache.as_mut_ptr() as *mut u8,
+                        v_cache.len() * 4,
+                    )
+                };
+                if !st.download_2d_at_async(0, kv_row, kb, kv_col0, kv_pitch, kv_row, n_kv_heads)
+                    || !st.download_2d_at_async(
+                        n_new * d_kv * 4,
+                        kv_row,
+                        vb,
+                        kv_col0,
+                        kv_pitch,
+                        kv_row,
+                        n_kv_heads,
+                    )
+                    || !stream_sync(&self.stream)
+                {
+                    return false;
+                }
             }
             let a = self.prefill_act.as_ref().unwrap();
             if download_hidden {

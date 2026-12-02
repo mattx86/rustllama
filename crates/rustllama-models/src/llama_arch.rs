@@ -17090,17 +17090,19 @@ impl LlamaModel {
             );
         }
 
-        // Scratch sized for the batched layer body.
-        let mut h_norm = vec![0f32; n_new * d];
-        let mut q_buf = vec![0f32; n_new * d_q];
-        let mut k_buf = vec![0f32; n_new * d_kv];
-        let mut v_buf = vec![0f32; n_new * d_kv];
-        let mut attn_out = vec![0f32; n_new * d_q];
-        let mut attn_proj = vec![0f32; n_new * d];
-        let mut gate_buf = vec![0f32; n_new * d_ff];
-        let mut up_buf = vec![0f32; n_new * d_ff];
-        let mut ffn_buf = vec![0f32; n_new * d_ff];
-        let mut ffn_out = vec![0f32; n_new * d];
+        // Scratch for the HOST batched layer body, sized on its first use (below).
+        // The device-resident path never touches it, and zero-filling it up front
+        // cost ~10 ms per prefill (the sub-mmap-threshold buffers are memset).
+        let mut h_norm: Vec<f32> = Vec::new();
+        let mut q_buf: Vec<f32> = Vec::new();
+        let mut k_buf: Vec<f32> = Vec::new();
+        let mut v_buf: Vec<f32> = Vec::new();
+        let mut attn_out: Vec<f32> = Vec::new();
+        let mut attn_proj: Vec<f32> = Vec::new();
+        let mut gate_buf: Vec<f32> = Vec::new();
+        let mut up_buf: Vec<f32> = Vec::new();
+        let mut ffn_buf: Vec<f32> = Vec::new();
+        let mut ffn_out: Vec<f32> = Vec::new();
 
         // MoE FFN runs per-token through `moe::moe_ffn_one_into`. Its
         // signature consumes `&mut [f32]` slices the size of ONE token's
@@ -17344,6 +17346,19 @@ impl LlamaModel {
             if hidden_dev_resident {
                 crate::accel::fetch_resident_prefill_hidden_cuda_f32(&mut hidden, n_new, d);
                 hidden_dev_resident = false;
+            }
+
+            if h_norm.is_empty() {
+                h_norm = vec![0f32; n_new * d];
+                q_buf = vec![0f32; n_new * d_q];
+                k_buf = vec![0f32; n_new * d_kv];
+                v_buf = vec![0f32; n_new * d_kv];
+                attn_out = vec![0f32; n_new * d_q];
+                attn_proj = vec![0f32; n_new * d];
+                gate_buf = vec![0f32; n_new * d_ff];
+                up_buf = vec![0f32; n_new * d_ff];
+                ffn_buf = vec![0f32; n_new * d_ff];
+                ffn_out = vec![0f32; n_new * d];
             }
 
             // ---- attention ----

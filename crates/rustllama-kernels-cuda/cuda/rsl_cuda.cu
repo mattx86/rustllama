@@ -432,6 +432,11 @@ extern "C" int rsl_cuda_delta_net_chunk_f32(
 struct rsl_cuda_stream {
     int device;
     cudaStream_t stream;
+    // Side stream for host-bound drains that must OVERLAP compute on `stream` (the
+    // prefill block's per-layer K/V host-cache drain, issued from a helper thread).
+    // A copy queued on `stream` itself runs in FIFO order and stalls every kernel
+    // behind it. Created on demand (rsl_cuda_side_stream_ensure), freed on destroy.
+    cudaStream_t side = nullptr;
     // Persistent Q4_K int8-activation scratch (int8 codes + per-sub-block scales)
     // for the int8-TC GEMM, grown on demand and REUSED across calls. Allocating
     // this per call in the decode hot loop was what made the int8-activation path
@@ -548,6 +553,7 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     }
     if (s->fd_partials) cudaFree(s->fd_partials);
     if (s->fd_counter) cudaFree(s->fd_counter);
+    if (s->side) cudaStreamDestroy(s->side);
     cudaStreamDestroy(s->stream);
     delete s;
 }
@@ -728,6 +734,33 @@ extern "C" int rsl_cuda_memcpy_d2h_2d_async(rsl_cuda_stream *s, void *dst_host,
                              cudaMemcpyDeviceToHost, s->stream) == cudaSuccess
                ? 0
                : -1;
+}
+
+// Side-stream strided D2H (see rsl_cuda_stream::side). `ensure` is called by the
+// stream's owning thread; `rsl_cuda_side_d2h_2d` may then be called from ANOTHER
+// thread: it queues the 2-D copy on the side stream and blocks only that thread
+// until it lands, so the owner keeps launching kernels on `stream` meanwhile. The
+// caller guarantees the source bytes are already final on the device (the owner
+// synced `stream` after the kernels that wrote them) and stay untouched until this
+// returns. Never used inside a graph capture. Return 0 on success.
+extern "C" int rsl_cuda_side_stream_ensure(rsl_cuda_stream *s) {
+    if (!s) return -1;
+    if (s->side) return 0;
+    cudaSetDevice(s->device);
+    return cudaStreamCreateWithFlags(&s->side, cudaStreamNonBlocking) == cudaSuccess ? 0 : -1;
+}
+extern "C" int rsl_cuda_side_d2h_2d(rsl_cuda_stream *s, void *dst_host,
+                                    unsigned long long dpitch, const void *src_dev,
+                                    unsigned long long spitch,
+                                    unsigned long long width_bytes,
+                                    unsigned long long height) {
+    if (!s || !s->side) return -1;
+    cudaSetDevice(s->device);
+    if (cudaMemcpy2DAsync(dst_host, (size_t)dpitch, src_dev, (size_t)spitch,
+                          (size_t)width_bytes, (size_t)height, cudaMemcpyDeviceToHost,
+                          s->side) != cudaSuccess)
+        return -1;
+    return cudaStreamSynchronize(s->side) == cudaSuccess ? 0 : -1;
 }
 
 // ============================================================
