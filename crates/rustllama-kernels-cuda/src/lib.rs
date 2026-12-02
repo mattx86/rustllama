@@ -2194,6 +2194,38 @@ pub mod phase_prof {
         DB_XFER.fetch_add(xfer, Ordering::Relaxed);
         DB_CALLS.fetch_add(1, Ordering::Relaxed);
     }
+    // HOST-side wall buckets of one batched prefill forward — the time that is in NO
+    // device phase above (scratch alloc + embed, the host KV-cache scatter, the final
+    // hidden drain, the tail norm + LM head) plus the two enclosing walls (whole layer
+    // loop, whole device-block call) so the remainder is attributable. Totals in ms.
+    pub const HOST_NAMES: [&str; 6] = [
+        "embed + scratch alloc",
+        "layer loop (wall)",
+        "device block call (wall, incl. setup)",
+        "host K/V scatter",
+        "resident hidden drain",
+        "final norm + lm head",
+    ];
+    static HOST_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static HOST_CALLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// Record `ns` against host bucket `idx` (see [`HOST_NAMES`]). No-op when disabled.
+    pub fn add_host(idx: usize, ns: u64) {
+        if enabled() && idx < HOST_NS.len() {
+            HOST_NS[idx].fetch_add(ns, Ordering::Relaxed);
+            HOST_CALLS[idx].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    /// `Some(now)` when profiling is on — pair with [`host_lap`].
+    pub fn host_mark() -> Option<std::time::Instant> {
+        enabled().then(std::time::Instant::now)
+    }
+    /// Charge the time since `mark` to bucket `idx` and restart the mark.
+    pub fn host_lap(mark: &mut Option<std::time::Instant>, idx: usize) {
+        if let Some(t) = mark {
+            add_host(idx, t.elapsed().as_nanos() as u64);
+            *t = std::time::Instant::now();
+        }
+    }
     /// Record one decode (single-row) matvec's H2D/kernel/D2H nanoseconds.
     pub fn add_single(h2d: u64, ker: u64, d2h: u64) {
         S_H2D.fetch_add(h2d, Ordering::Relaxed);
@@ -2234,6 +2266,9 @@ pub mod phase_prof {
             &DB_FFN,
             &DB_CALLS,
         ] {
+            c.store(0, Ordering::Relaxed);
+        }
+        for c in HOST_NS.iter().chain(HOST_CALLS.iter()) {
             c.store(0, Ordering::Relaxed);
         }
     }
@@ -2302,6 +2337,24 @@ pub mod phase_prof {
                     0.0
                 }
             );
+        }
+        if pb > 0 {
+            // Whole-run totals (ms): the device phases above, then the host buckets.
+            let ms = |n: u64| n as f64 / 1e6;
+            s += &format!(
+                "  dev-prefill block TOTAL ms: h2d={:.1} compute={:.1} attn={:.1} d2h={:.1} sum={:.1}\n",
+                ms(ld(&PB_H2D)),
+                ms(ld(&PB_COMPUTE)),
+                ms(ld(&PB_ATTN)),
+                ms(ld(&PB_D2H)),
+                ms(ld(&PB_H2D) + ld(&PB_COMPUTE) + ld(&PB_ATTN) + ld(&PB_D2H))
+            );
+            for (i, name) in HOST_NAMES.iter().enumerate() {
+                let (n, c) = (ld(&HOST_NS[i]), ld(&HOST_CALLS[i]));
+                if c > 0 {
+                    s += &format!("  host: {name:<38} {:>8.1} ms  (calls={c})\n", ms(n));
+                }
+            }
         }
         if pg > 0 {
             s += &format!(
@@ -6306,6 +6359,10 @@ pub struct CudaMatvecCache {
     // ×n_new rows. Separate from the single-row `attn_act` so prefill and decode
     // don't contend for one slab's size.
     prefill_act: Option<RawDevBuf>,
+    /// Head-major f32 staging of one prefill chunk's post-RoPE K then V
+    /// (`[n_kv_heads, n_new, head_dim]` each) - the device-side transpose that lets
+    /// the host KV cache be filled by ONE strided D2H per K/V with no host re-scatter.
+    prefill_kv_stage: Option<RawDevBuf>,
     // AirLLM-style layer streaming: a bounded VRAM window that cycles whole
     // layers' weights through the cache (admit-by-evicting the COLDEST layer)
     // instead of declining once full. `stream_window_layers == 0` (the default)
@@ -6442,6 +6499,7 @@ impl CudaMatvecCache {
             prefill_flash_tc: false,
             kv_mirror_f16: false,
             prefill_act: None,
+            prefill_kv_stage: None,
             stream_window_layers: 0,
             current_layer_tag: 0,
             tick: 0,
@@ -8429,9 +8487,13 @@ impl CudaMatvecCache {
     /// scatter]→flash_prefill(q,mirror)→o=batched_dev_io→add_rmsnorm(hidden+=o)
     /// →[gate/up→silu→down→hidden+=ffn_out]`.
     ///
-    /// `hidden` is `[n_new, d_model]` (token-major). `k_rows_out`/`v_rows_out`
-    /// receive the post-RoPE K/V `[n_new, d_kv]` (token-major) so the caller
-    /// scatters them into its host head-major KV cache. The device KV mirror for
+    /// `hidden` is `[n_new, d_model]` (token-major). `k_cache`/`v_cache` are the
+    /// layer's host head-major KV slabs (`[n_kv_heads, max_ctx, head_dim]`): the
+    /// post-RoPE K/V is transposed to head-major ON DEVICE and lands in columns
+    /// `[kv_len_base, kv_len_base + n_new)` by one strided D2H per K/V - the host no
+    /// longer re-scatters a token-major download (that re-scatter was 128 ms of an
+    /// 842 ms pp2048 prefill on Qwen3-4B; its 2^21-byte head pitch made all the
+    /// per-head write streams alias the same cache sets). The device KV mirror for
     /// this layer holds `[0, kv_len_base + n_new)` after the call (the prefix is
     /// seeded from the host cache when `kv_len_base > 0`), so a following decode
     /// continues from it. F32 KV only; no qkv bias; same `(upload_hidden,
@@ -8457,12 +8519,10 @@ impl CudaMatvecCache {
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
         inv_freq: &[f32],
-        hidden: &mut [f32],     // [n_new * d_model]
-        h_norm2: &mut [f32],    // [n_new * d_model] (FFN input when host FFN)
-        k_rows_out: &mut [f32], // [n_new * d_kv] post-RoPE K (token-major)
-        v_rows_out: &mut [f32], // [n_new * d_kv] post-RoPE V (token-major)
-        k_cache: &[f32],        // host head-major KV cache (prefix seed; unused at base 0)
-        v_cache: &[f32],
+        hidden: &mut [f32],  // [n_new * d_model]
+        h_norm2: &mut [f32], // [n_new * d_model] (FFN input when host FFN)
+        k_cache: &mut [f32], // host head-major KV cache: prefix seed in, new columns out
+        v_cache: &mut [f32],
         dense_ffn: Option<(
             (CudaPackedKind, usize, &[u8]),
             (CudaPackedKind, usize, &[u8]),
@@ -8490,8 +8550,8 @@ impl CudaMatvecCache {
         if n_new == 0
             || hidden.len() != n_new * d_model
             || h_norm2.len() != n_new * d_model
-            || k_rows_out.len() != n_new * d_kv
-            || v_rows_out.len() != n_new * d_kv
+            || k_cache.len() < d_kv * max_ctx
+            || v_cache.len() < d_kv * max_ctx
             || attn_norm.len() != d_model
             || post_norm.len() != d_model
             || inv_freq.len() != head_dim / 2
@@ -8543,7 +8603,9 @@ impl CudaMatvecCache {
         let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * n_new * 4;
         let norm_bytes = (2 * d_model + 2 * head_dim + head_dim / 2) * 4;
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
+        let stage_bytes = 2 * n_new * d_kv * 4; // head-major K then V
         if !Self::ensure_scratch(&mut self.prefill_act, &self.stream, act_bytes)
+            || !Self::ensure_scratch(&mut self.prefill_kv_stage, &self.stream, stage_bytes)
             || !Self::ensure_scratch(&mut self.attn_norms, &self.stream, norm_bytes)
             || !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
             || !Self::ensure_scratch(&mut self.attn_v_mirror[layer_idx], &self.stream, mir_bytes)
@@ -8715,9 +8777,7 @@ impl CudaMatvecCache {
         //    kv_len_base (device→device, one launch) and advance valid_len. P1c:
         //    the host-cache K/V download is DEFERRED to step 9 (after the FFN) so
         //    the whole attention+FFN chain runs as one async stream segment with no
-        //    mid-layer D2H sync; the o_k/o_v slab regions are untouched by the
-        //    o-proj/residual/FFN below, so the deferred read is still the post-RoPE
-        //    K/V.
+        //    mid-layer D2H sync; it reads the head-major staging filled here.
         {
             let km = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
             let vm = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
@@ -8775,6 +8835,29 @@ impl CudaMatvecCache {
                 }
             };
             if !scatter_ok {
+                return false;
+            }
+            // Same transpose into the chunk-sized f32 staging (pitch n_new, column 0)
+            // for the host-cache drain in step 9: f32 regardless of the mirror dtype,
+            // so the host cache keeps full-precision K/V.
+            let st = self.prefill_kv_stage.as_ref().unwrap();
+            let (sk, sv) = (st.f32_ptr_at(0), st.f32_ptr_at(n_new * d_kv));
+            let stage_ok = unsafe {
+                kv_scatter_rows_f32(&self.stream, sk, pk, n_new, n_kv_heads, head_dim, n_new, 0)
+                    .is_ok()
+                    && kv_scatter_rows_f32(
+                        &self.stream,
+                        sv,
+                        pv,
+                        n_new,
+                        n_kv_heads,
+                        head_dim,
+                        n_new,
+                        0,
+                    )
+                    .is_ok()
+            };
+            if !stage_ok {
                 return false;
             }
         }
@@ -8898,22 +8981,29 @@ impl CudaMatvecCache {
             pb[1] += tmark.elapsed().as_nanos() as u64; // compute (post-attn: o + FFN)
             tmark = std::time::Instant::now();
         }
-        // 9. Deferred K/V host-cache download (P1c, post-RoPE from the preserved
-        //    o_k/o_v slab regions) + the updated hidden (unless it stays resident
-        //    for the next layer). h_norm2 is downloaded only when the FFN runs on
-        //    the HOST. Batching the K/V download here (one sync at layer end)
-        //    instead of mid-layer lets the attention+FFN chain run async.
+        // 9. Deferred K/V host-cache drain (P1c): one strided 2-D D2H per K/V from
+        //    the head-major staging (rows = heads, pitch n_new) straight into the
+        //    host cache columns [kv_len_base, +n_new) (pitch max_ctx) - no host
+        //    re-scatter. Then the updated hidden (unless it stays resident for the
+        //    next layer); h_norm2 is downloaded only when the FFN runs on the HOST.
         {
-            let a = self.prefill_act.as_ref().unwrap();
+            let st = self.prefill_kv_stage.as_ref().unwrap();
+            let row = n_new * head_dim * 4; // one head, all new columns (bytes)
+            let pitch = max_ctx * head_dim * 4; // host head stride (bytes)
+            let col0 = kv_len_base * head_dim * 4;
             let kb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(k_rows_out.as_mut_ptr() as *mut u8, n_new * d_kv * 4)
+                std::slice::from_raw_parts_mut(k_cache.as_mut_ptr() as *mut u8, k_cache.len() * 4)
             };
             let vb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(v_rows_out.as_mut_ptr() as *mut u8, n_new * d_kv * 4)
+                std::slice::from_raw_parts_mut(v_cache.as_mut_ptr() as *mut u8, v_cache.len() * 4)
             };
-            if !a.download_at(o_k * 4, kb) || !a.download_at(o_v * 4, vb) {
+            if !st.download_2d_at_async(0, row, kb, col0, pitch, row, n_kv_heads)
+                || !st.download_2d_at_async(n_new * d_kv * 4, row, vb, col0, pitch, row, n_kv_heads)
+                || !stream_sync(&self.stream)
+            {
                 return false;
             }
+            let a = self.prefill_act.as_ref().unwrap();
             if download_hidden {
                 let hb: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(

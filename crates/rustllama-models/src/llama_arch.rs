@@ -17075,6 +17075,8 @@ impl LlamaModel {
             "prefill batch overflows max_ctx: {kv_len_base} + {n_new} > {max_ctx}"
         );
 
+        // RUSTLLAMA_PHASE_PROFILE host buckets (None = off, no timing).
+        let mut hmark = rustllama_kernels_cuda::phase_prof::host_mark();
         // Per-token embed → hidden state `[n_new, d]`. The body
         // below treats this as a contiguous row-major buffer; row
         // `i` lives at `hidden[i*d..(i+1)*d]`.
@@ -17142,6 +17144,7 @@ impl LlamaModel {
             .unwrap_or(attn_views.len())
             .min(attn_views.len());
 
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 0);
         // P1b cross-layer residency: true while the device activation slab holds
         // the current `hidden` and the HOST `hidden` is stale. The device-resident
         // prefill block keeps `hidden` on device across consecutive qualifying
@@ -17311,8 +17314,6 @@ impl LlamaModel {
                     &self.rope_inv_freq,
                     &mut hidden,
                     &mut h_norm,
-                    &mut k_buf,
-                    &mut v_buf,
                     kc,
                     vc,
                     dense_ffn,
@@ -17514,11 +17515,13 @@ impl LlamaModel {
             // forward_one (at the very end); we do it once after
             // the batched layer so the invariants line up.
         }
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 1);
         // P1b: if the last layers ran device-resident, `hidden` is still on device
         // — drain it to host before the final norm / LM head read it.
         if hidden_dev_resident {
             crate::accel::fetch_resident_prefill_hidden_cuda_f32(&mut hidden, n_new, d);
         }
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 4);
         kv.seq_len = kv.seq_len.max(kv_len_base + n_new);
 
         // Final norm + LM head — dispatch on `mode`. `Last` writes
@@ -17566,6 +17569,7 @@ impl LlamaModel {
                 );
             }
         }
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 5);
     }
 
     /// Multi-query batched prefill — TurboQuant KV variant.

@@ -12558,6 +12558,10 @@ fn bench(
     rustllama_kernels_cuda::phase_prof::reset(); // RUSTLLAMA_PHASE_PROFILE accounting
     for r in 0..repeats {
         cpu.clear_prefix_cache();
+        // Profile the LAST run only: earlier runs carry one-time warm-up (allocs, staging).
+        if rustllama_kernels_cuda::phase_prof::enabled() {
+            rustllama_kernels_cuda::phase_prof::reset();
+        }
         let t = std::time::Instant::now();
         let _generated = cpu
             .generate_token_ids(&prompt_ids, decode_tokens, &sampling)

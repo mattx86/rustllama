@@ -12481,8 +12481,8 @@ pub fn try_decode_attn_block_cuda_f32(
 /// [`try_decode_attn_block_cuda_f32`]. Runs a whole dense layer (attention + the
 /// dense SwiGLU FFN) for `n_new` prefill tokens GPU-resident, deleting the
 /// per-GEMM H2D(x)/D2H(out) transfers that dominate prefill. Keeps the host F32
-/// KV cache coherent: on success it scatters the post-RoPE K/V (returned in
-/// `k_rows`/`v_rows`, token-major) into the layer's head-major host cache at
+/// KV cache coherent: on success the block has drained the post-RoPE K/V
+/// (transposed to head-major on device) into the layer's head-major host cache at
 /// `[kv_len_base, kv_len_base+n_new)`, so a following decode (or a fallback)
 /// reads a correct cache.
 ///
@@ -12508,9 +12508,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     inv_freq: &[f32],
     hidden: &mut [f32],  // [n_new * d_model]
     h_norm2: &mut [f32], // [n_new * d_model] scratch
-    k_rows: &mut [f32],  // [n_new * d_kv] post-RoPE K (token-major)
-    v_rows: &mut [f32],  // [n_new * d_kv] post-RoPE V (token-major)
-    k_cache: &mut [f32], // layer's host head-major F32 K cache
+    k_cache: &mut [f32], // layer's host head-major F32 K cache (new columns written)
     v_cache: &mut [f32],
     dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
     n_heads: usize,
@@ -12598,6 +12596,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     // prefill-TC and decode read it). Gated to 16-aligned head_dim + TC prefill.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
+    let mut hmark = ck::phase_prof::host_mark();
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
     let ok = unsafe {
@@ -12613,8 +12612,6 @@ pub fn try_prefill_attn_block_cuda_f32(
             inv_freq,
             hidden,
             h_norm2,
-            k_rows,
-            v_rows,
             k_cache,
             v_cache,
             ffn_dev,
@@ -12634,18 +12631,12 @@ pub fn try_prefill_attn_block_cuda_f32(
             download_hidden,
         )
     };
+    ck::phase_prof::host_lap(&mut hmark, 2);
     if ok {
-        // Scatter the post-RoPE K/V (token-major [n_new, n_kv_heads, head_dim])
-        // into the host head-major KV cache at [kv_len_base, kv_len_base+n_new),
-        // so the host cache matches what a later decode / fallback expects.
-        for i in 0..n_new {
-            for h in 0..n_kv_heads {
-                let dst = (h * max_ctx + kv_len_base + i) * head_dim;
-                let src = (i * n_kv_heads + h) * head_dim;
-                k_cache[dst..dst + head_dim].copy_from_slice(&k_rows[src..src + head_dim]);
-                v_cache[dst..dst + head_dim].copy_from_slice(&v_rows[src..src + head_dim]);
-            }
-        }
+        // The block already drained the post-RoPE K/V into the host head-major KV
+        // cache at [kv_len_base, kv_len_base+n_new) (device-side transpose + one
+        // strided D2H), so the host cache matches what a later decode / fallback /
+        // prefix snapshot expects with no host re-scatter here.
         if DEV_PREFILL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             tracing::info!(
                 "device-resident PREFILL block ENGAGED — the whole dense layer \
