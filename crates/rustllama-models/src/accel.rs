@@ -9804,6 +9804,8 @@ pub fn attn_kv_mirror_truncate(len: usize) {
 /// Bind the CUDA device KV mirrors to the host KV's current identity before a device
 /// attention block: the same epoch the USM mirrors use (bumped by `KvCache::reset` /
 /// `restore_prefix`) plus any pending truncation. See `CudaMatvecCache::sync_attn_kv`.
+/// Every caller follows it with `bind_attn_kv` for the layer(s) it runs, which ties the
+/// mirror to the specific host slab (another loaded model has its own).
 fn cuda_sync_attn_kv(g: &mut ck::CudaMatvecCache) {
     let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     let cap = CUDA_KV_TRUNC.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -12410,6 +12412,7 @@ pub fn try_decode_attn_block_cuda_f32(
     // at this dtype). Shared with the prefill/graph paths via the same helper.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
+    g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
     let ok = unsafe {
@@ -12596,6 +12599,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     // prefill-TC and decode read it). Gated to 16-aligned head_dim + TC prefill.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
+    g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
     let mut hmark = ck::phase_prof::host_mark();
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
@@ -12756,6 +12760,7 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // eager/prefill paths); the captured graph then reads/writes an f16 mirror.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
+    g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
     // Per-system Q4_K MMVQ rows choice (matvec:q4_k_rows4, LOSSLESS): push the process-
     // global override BEFORE capture so the graph records the chosen rows kernel.
     ck::set_q4k_rows(Some(if q4k_rows4_enabled() { 4 } else { 2 }));
@@ -12923,6 +12928,9 @@ pub fn try_decode_step_cuda_graph_f32(
     // step graph seeds + writes + reads the mirror through `issue_layer_chain`).
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
+    for (i, kc) in k_caches.iter().enumerate() {
+        g.bind_attn_kv(i, kc.as_ptr() as usize);
+    }
     // Select the software-pipelined decode-flash kernel per the on-device verdict,
     // BEFORE the first capture so the graph records the chosen kernel (the pipe win
     // lands here, in the captured graph). Idempotent re-push each token; robust across
@@ -13008,6 +13016,9 @@ pub fn try_prefill_step_cuda_graph_f32(
     // the mirror dtype never mismatches what decode expects.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
+    for (i, kc) in k_caches.iter().enumerate() {
+        g.bind_attn_kv(i, kc.as_ptr() as usize);
+    }
     // Same batched device-I/O GEMM selection the eager prefill block makes, so the
     // captured GEMMs take the per-model-verdict-selected path (W8A8-TC / f32), incl.
     // the 64x128 fragment-direct tile (its override must be set before capture).

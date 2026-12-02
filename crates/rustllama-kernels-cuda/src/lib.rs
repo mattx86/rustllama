@@ -6346,6 +6346,9 @@ pub struct CudaMatvecCache {
     /// eager prefill, then the step graph's fast path decoded with the last layer's norms in
     /// layer 0 => garbage). Every slot-0 writer clears this; a step graph re-uploads when clear.
     step_norms_resident: bool,
+    /// Host K-slab base address each layer's device KV mirror was last bound to
+    /// (0 = unbound). See [`Self::bind_attn_kv`].
+    attn_kv_ident: Vec<usize>,
     /// Decode step graph host drain: device staging the captured gather node fills with
     /// this token's K then V row of every layer (`[2 * n_layers, d_kv]`, mirror dtype),
     /// the device table of mirror base pointers it reads, the reused host landing buffer
@@ -6377,7 +6380,11 @@ pub struct CudaMatvecCache {
     // (n_layers, d_kv, max_ctx, d_ff, has_q_norm, has_k_norm). Per-layer window /
     // softcap are MODEL-CONSTANT, so a model reload (`clear`) or a mirror-ctx
     // realloc — both of which also drop `step_graph_exec` — invalidates the graph.
-    step_graph_key: Option<(usize, usize, usize, usize, bool, bool)>,
+    // The trailing u64 is the identity of the DEVICE weight buffers the graph baked
+    // (`step_weights_id`): this cache is one process-global object, so a second loaded
+    // model of the same shape must not replay a graph that points at the first one's
+    // weights, and neither may a weight that was re-uploaded to a new device address.
+    step_graph_key: Option<(usize, usize, usize, usize, bool, bool, u64)>,
     // T-prefill-graph: the ONE cached executable graph for the WHOLE-PREFILL-STEP
     // graph — every dense layer's BATCHED (n_new>1) attention+FFN chain captured
     // into a single graph and replayed with one launch + one `stream_sync` for the
@@ -6393,7 +6400,7 @@ pub struct CudaMatvecCache {
     // resident mirror: (n_layers, n_new, d_ff, has_q_norm, has_k_norm). `kv_len_base`
     // is always 0 for a captured prefill graph (the engage precondition), so it is
     // not in the key.
-    prefill_step_graph_key: Option<(usize, usize, usize, bool, bool)>,
+    prefill_step_graph_key: Option<(usize, usize, usize, bool, bool, u64)>,
     // 1-int device buffer holding the current decode position, read by the `*_dpos`
     // kernels inside the captured step graph so the captured nodes are STATIC (only
     // the buffer's contents change per token). Allocated ONCE with a stable pointer
@@ -6564,6 +6571,7 @@ impl CudaMatvecCache {
             attn_act: None,
             attn_norms: None,
             step_norms_resident: false,
+            attn_kv_ident: Vec::new(),
             step_kv_stage: None,
             step_kv_table: None,
             step_kv_host: Vec::new(),
@@ -6779,6 +6787,7 @@ impl CudaMatvecCache {
         // which are now evicted; the next model re-captures + re-instantiates from
         // scratch. Empties the Vec (Drop frees each cudaGraphExec_t).
         self.attn_graph_exec = Vec::new();
+        self.attn_kv_ident = Vec::new();
         // T2: drop the cached whole-step graph exec for the same reason.
         self.step_graph_exec = None;
         self.step_graph_key = None;
@@ -7827,6 +7836,50 @@ impl CudaMatvecCache {
                 }
             }
         }
+    }
+
+    /// Bind layer `layer_idx`'s device KV mirror to the HOST K slab it mirrors (`ident`
+    /// = that slab's base address). This cache - mirrors included - is one
+    /// process-global object, while every loaded model (and every `KvCache`) owns its
+    /// own host slabs. When a different slab shows up for a layer, the mirror rows
+    /// belong to another model's / cache's sequence, so the valid length drops to 0
+    /// and the block re-seeds from the host cache. Complements [`Self::sync_attn_kv`]
+    /// (same slab, content replaced): without it, two same-shape models resident in one
+    /// server attended over each other's K/V whenever one reused its live prefix.
+    pub fn bind_attn_kv(&mut self, layer_idx: usize, ident: usize) {
+        if self.attn_kv_ident.len() <= layer_idx {
+            self.attn_kv_ident.resize(layer_idx + 1, 0);
+        }
+        if self.attn_kv_ident[layer_idx] != ident {
+            self.attn_kv_ident[layer_idx] = ident;
+            if let Some(v) = self.attn_valid_len.get_mut(layer_idx) {
+                *v = 0;
+            }
+        }
+    }
+
+    /// Pre-warm every weight of `layers` onto the device and return an identity
+    /// (FNV-1a) of the DEVICE buffers they resolved to - what a captured step graph
+    /// bakes. `None` if a weight cannot be made resident. One map lookup per weight on
+    /// the steady-state path.
+    fn step_weights_id(&mut self, layers: &[StepLayer]) -> Option<u64> {
+        let mut id: u64 = 0xcbf2_9ce4_8422_2325;
+        for l in layers {
+            let (wg, wu, wd, _) = l.dense_ffn?;
+            for w in [l.wq, l.wk, l.wv, l.wo, wg, wu, wd] {
+                let ptr = match self.weights.get(&w.1) {
+                    Some(b) if b.cap_bytes == w.2.len() => b.ptr as usize,
+                    _ => {
+                        if !self.ensure_weight(w.1, w.2) {
+                            return None;
+                        }
+                        self.weights.get(&w.1)?.ptr as usize
+                    }
+                };
+                id = (id ^ ptr as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        Some(id)
     }
 
     pub fn set_kv_mirror_f16(&mut self, enabled: bool) {
@@ -9326,37 +9379,25 @@ impl CudaMatvecCache {
         let fb = |s: &[f32]| -> &[u8] {
             unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
         };
-        // Persistence key: the topology the captured graph bakes. kv_len_base is
-        // always 0 here (engage precondition), so it is not keyed.
+        // Weight pre-warm (BEFORE any capture): all 7 weights for every layer. A
+        // cached weight is a cheap no-op (so ~free on the fast path); never captured.
+        // Its result identifies the DEVICE weight buffers the graph bakes.
+        let Some(weights_id) = self.step_weights_id(layers) else {
+            return false;
+        };
+        // Persistence key: the topology the captured graph bakes + the device weight
+        // buffers it points at. kv_len_base is always 0 here (engage precondition), so
+        // it is not keyed.
         let key = (
             n_layers,
             n_new,
             d_ff,
             layers[0].q_norm.is_some(),
             layers[0].k_norm.is_some(),
+            weights_id,
         );
         let fast =
             self.prefill_step_graph_exec.is_some() && self.prefill_step_graph_key == Some(key);
-
-        // Weight pre-warm (BEFORE any capture): all 7 weights for every layer. A
-        // cached weight is a cheap no-op (so ~free on the fast path); never captured.
-        for l in layers {
-            if !self.ensure_weight(l.wq.1, l.wq.2)
-                || !self.ensure_weight(l.wk.1, l.wk.2)
-                || !self.ensure_weight(l.wv.1, l.wv.2)
-                || !self.ensure_weight(l.wo.1, l.wo.2)
-            {
-                return false;
-            }
-            if let Some((wg, wu, wd, _)) = l.dense_ffn {
-                if !self.ensure_weight(wg.1, wg.2)
-                    || !self.ensure_weight(wu.1, wu.2)
-                    || !self.ensure_weight(wd.1, wd.2)
-                {
-                    return false;
-                }
-            }
-        }
         // Norm-slab offsets (within each layer's `norm_floats` block).
         let (no_attn, no_post, no_qn, no_kn, no_if) = (
             0,
@@ -10343,7 +10384,15 @@ impl CudaMatvecCache {
         // (and an exec + d_pos already exist), the graph is REPLAYED without
         // re-capture — only d_pos changes. Per-layer window/softcap are model
         // constants; a model reload (`clear`) or mirror-ctx realloc — both of which
-        // also drop `step_graph_exec`/`step_graph_key` — invalidates a stale graph.
+        // also drop `step_graph_exec`/`step_graph_key` — invalidates a stale graph,
+        // and `weights_id` re-captures when ANOTHER resident model of the same shape
+        // (or a re-uploaded weight) shows up.
+        // Weight pre-warm (BEFORE any capture): all 7 weights for every layer. A
+        // cached weight is a cheap no-op (so ~free on the fast path); never captured.
+        // Its result identifies the DEVICE weight buffers the graph bakes.
+        let Some(weights_id) = self.step_weights_id(layers) else {
+            return false;
+        };
         let key = (
             n_layers,
             d_kv,
@@ -10351,30 +10400,11 @@ impl CudaMatvecCache {
             d_ff,
             layers[0].q_norm.is_some(),
             layers[0].k_norm.is_some(),
+            weights_id,
         );
         let fast = self.step_graph_exec.is_some()
             && self.step_graph_key == Some(key)
             && self.d_pos.is_some();
-
-        // Weight pre-warm (BEFORE any capture): all 7 weights for every layer. A
-        // cached weight is a cheap no-op (so ~free on the fast path); never captured.
-        for l in layers {
-            if !self.ensure_weight(l.wq.1, l.wq.2)
-                || !self.ensure_weight(l.wk.1, l.wk.2)
-                || !self.ensure_weight(l.wv.1, l.wv.2)
-                || !self.ensure_weight(l.wo.1, l.wo.2)
-            {
-                return false;
-            }
-            if let Some((wg, wu, wd, _)) = l.dense_ffn {
-                if !self.ensure_weight(wg.1, wg.2)
-                    || !self.ensure_weight(wu.1, wu.2)
-                    || !self.ensure_weight(wd.1, wd.2)
-                {
-                    return false;
-                }
-            }
-        }
         // Norm-slab offsets (within each layer's `norm_floats` block).
         let (no_attn, no_post, no_qn, no_kn, no_if) = (
             0,
