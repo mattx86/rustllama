@@ -3348,7 +3348,13 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
     int gt, int spr, int M, int N, int K, int rowBase, int tokBase, int tid, int nthreads,
     const unsigned char *__restrict__ w, const signed char *__restrict__ xq,
     const float *__restrict__ xs, const int *__restrict__ xsum, unsigned char *Nb_b,
-    signed char *Bs_b, float *dsc_b, float *dmn_b, float *xscl_b, int *xsm_b) {
+    signed char *Bs_b, float *dsc_b, float *dmn_b, float *xscl_b, int *xsm_b, int ntok = BN) {
+    // `ntok` = token columns of this tile that are staged at all (the full tile by
+    // default). The short-batch kernel passes the columns its fragments will read: a
+    // block is bound by the instructions it issues per K-tile, and staging + zeroing 64
+    // columns to use 8 was most of them. Columns >= ntok keep stale shared contents,
+    // which is fine: each (row, token) output is its own dot product, and those
+    // tokens' fragments are skipped and never stored.
     const int KW = KT * 32;
     const int bpr = K / 256;
     const int sbi = gt >> 3, boff = 16 + ((gt & 7) >> 1) * 32;
@@ -3364,7 +3370,7 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
             *reinterpret_cast<int4 *>(Nb_b + rl * 32 + kk16) = make_int4(0, 0, 0, 0);
     }
     // Activations: async int8 (identical to the repack path).
-    for (int e = tid; e < BN * (KW / 16); e += nthreads) {
+    for (int e = tid; e < ntok * (KW / 16); e += nthreads) {
         int tl = e / (KW / 16), kk = (e % (KW / 16)) * 16, sub = kk >> 5, ng = tokBase + tl;
         if (ng < N && sub < nsub)
             __pipeline_memcpy_async(Bs_b + tl * KW + kk, &xq[(size_t)ng * K + (size_t)gt * 32 + kk],
@@ -3374,7 +3380,7 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
     }
     // Per-token activation scale + Σ (sync).
     if (FAST) {
-        for (int tl = tid; tl < BN; tl += nthreads) {
+        for (int tl = tid; tl < ntok; tl += nthreads) {
             int ng = tokBase + tl;
             if (ng < N) {
                 __pipeline_memcpy_async(xscl_b + tl * KT, xs + (size_t)ng * spr + gt, 8);
@@ -3387,7 +3393,7 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
             }
         }
     } else
-    for (int e = tid; e < BN * KT; e += nthreads) {
+    for (int e = tid; e < ntok * KT; e += nthreads) {
         int tl = e / KT, sub = e % KT, ng = tokBase + tl;
         bool ok = (ng < N && sub < nsub);
         xscl_b[tl * KT + sub] = ok ? xs[(size_t)ng * spr + (gt + sub)] : 0.0f;
@@ -3537,9 +3543,11 @@ __global__ void __launch_bounds__(8 * 32, 2)
     const int tb = PART ? min(nTiles, (int)blockIdx.y * kchunk) : 0;
     const int te = PART ? min(nTiles, tb + kchunk) : nTiles;
     const int sd0 = FAST ? (((tb * KT) >> 3) & 1) : 0;
+    // Token columns to stage: PART only needs those its fragments read (see the stage fn).
+    const int ntok = PART ? min(BN, (N - tokBase + 7) & ~7) : BN;
     rsl_gemm_q4k_direct_stage<BM, BN, KT, FAST>(tb * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads, w, xq, xs,
                                           xsum, &Nb[0][0][0], &Bs[0][0][0], &dsc[sd0][0][0],
-                                          &dmn[sd0][0][0], &xscl[0][0][0], &xsm[0][0][0]);
+                                          &dmn[sd0][0][0], &xscl[0][0][0], &xsm[0][0][0], ntok);
     __pipeline_commit();
 
     for (int t = tb; t < te; ++t) {
@@ -3552,7 +3560,7 @@ __global__ void __launch_bounds__(8 * 32, 2)
             rsl_gemm_q4k_direct_stage<BM, BN, KT, FAST>((t + 1) * KT, spr, M, N, K, rowBase, tokBase, tid,
                                                   nthreads, w, xq, xs, xsum, &Nb[nxt][0][0],
                                                   &Bs[nxt][0][0], &dsc[sdn][0][0], &dmn[sdn][0][0],
-                                                  &xscl[nxt][0][0], &xsm[nxt][0][0]);
+                                                  &xscl[nxt][0][0], &xsm[nxt][0][0], ntok);
             __pipeline_commit();
         }
         __pipeline_wait_prior((t + 1 < te) ? 1 : 0);
