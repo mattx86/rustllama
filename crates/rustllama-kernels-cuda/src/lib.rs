@@ -2688,6 +2688,47 @@ fn prefill_nosync_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_NOSYNC").map_or(true, |v| v != "0"))
 }
 
+/// Identity of one layer's host norm slices (addresses + lengths, FNV-1a; never 0) —
+/// what a resident device copy of them is keyed on. The slices belong to a loaded
+/// model's weights, so they are stable until that model is dropped (and the device
+/// caches are reset on every model load); another loaded model has its own.
+fn norm_slices_ident(
+    attn: &[f32],
+    post: &[f32],
+    inv_freq: &[f32],
+    q: Option<&[f32]>,
+    k: Option<&[f32]>,
+) -> u64 {
+    let mut id: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |s: Option<&[f32]>| {
+        let (p, n) = s.map_or((0, 0), |s| (s.as_ptr() as usize, s.len()));
+        for v in [p as u64, n as u64] {
+            id = (id ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(Some(attn));
+    mix(Some(post));
+    mix(Some(inv_freq));
+    mix(q);
+    mix(k);
+    id | 1
+}
+
+/// Smallest K/V staging (bytes, K + V of one layer's chunk) whose host drain runs on
+/// the helper thread + side stream instead of in-line at layer end. 16 KB (~2 tokens
+/// of an 8-KV-head, 128-dim model): below that the in-line copy is as fast. On an RTX
+/// 3070 Ti the old 1 MB floor left a 64-token chunk's drain at 120 us per layer in-line
+/// (13% of that prefill). `RUSTLLAMA_PREFILL_KV_DRAIN_MIN_BYTES` overrides. Read once.
+fn prefill_kv_drain_min_bytes() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_MIN_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16 << 10)
+    })
+}
+
 fn graph_begin_capture(stream: &CudaStream) -> bool {
     // SAFETY: FFI; the stream handle is live for the call.
     unsafe { rsl_cuda_graph_begin_capture(stream.raw()) == 0 }
@@ -2735,21 +2776,110 @@ unsafe fn graph_launch(exec: &CudaGraphExecHandle, stream: &CudaStream) -> bool 
 }
 
 /// Block until all queued stream work (incl. a graph launch) completes.
-/// The prefill block's K/V host-cache drain helper thread (see
-/// `CudaMatvecCache::prefill_attn_block_f32`). The thread writes through raw
-/// pointers into the caller's host KV slabs and reads the device staging buffer, so
-/// it MUST be joined before either can be touched or released: `Drop` joins on every
-/// exit path, `finish` joins and reports whether both copies landed.
-struct KvDrainJoin(Option<std::thread::JoinHandle<bool>>);
+/// One K/V host-cache drain for the prefill block's helper thread (see
+/// `CudaMatvecCache::prefill_attn_block_f32`): raw addresses (not `Send` as pointers)
+/// of the stream, the device staging (K then V) and the host KV slab columns.
+struct KvDrainJob {
+    raw: usize,
+    sk: usize,
+    sv: usize,
+    kp: usize,
+    vp: usize,
+    pitch: u64,
+    row: u64,
+    heads: u64,
+}
+
+/// Completion slot shared by the drain worker and the block: `None` = a job is running.
+type KvDrainDone = std::sync::Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>;
+
+/// The drain helper: ONE parked thread per cache, fed through a channel. A thread per
+/// layer was fine for megabyte chunks, but waking a parked thread costs microseconds
+/// where creating one costs tens (more on Windows), which is what lets chunks down to
+/// tens of kilobytes drain off the block's critical path.
+struct KvDrainWorker {
+    tx: std::sync::mpsc::Sender<KvDrainJob>,
+    done: KvDrainDone,
+}
+
+impl KvDrainWorker {
+    fn spawn() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<KvDrainJob>();
+        let done: KvDrainDone =
+            std::sync::Arc::new((std::sync::Mutex::new(Some(true)), std::sync::Condvar::new()));
+        let slot = done.clone();
+        std::thread::Builder::new()
+            .name("rsl-kv-drain".into())
+            .spawn(move || {
+                // Exits when the cache (the only sender) is dropped.
+                while let Ok(j) = rx.recv() {
+                    // SAFETY: the block keeps the staging and the host slabs alive and
+                    // untouched until it has waited on this job (`KvDrainJoin`).
+                    let ok = unsafe {
+                        let raw = j.raw as *mut RslCudaStreamRaw;
+                        rsl_cuda_side_d2h_2d(
+                            raw,
+                            j.kp as *mut c_void,
+                            j.pitch,
+                            j.sk as *const c_void,
+                            j.row,
+                            j.row,
+                            j.heads,
+                        ) == 0
+                            && rsl_cuda_side_d2h_2d(
+                                raw,
+                                j.vp as *mut c_void,
+                                j.pitch,
+                                j.sv as *const c_void,
+                                j.row,
+                                j.row,
+                                j.heads,
+                            ) == 0
+                    };
+                    let (m, cv) = &*slot;
+                    *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+                    cv.notify_all();
+                }
+            })
+            .ok()?;
+        Some(Self { tx, done })
+    }
+
+    /// Queue `job`; the returned join MUST be waited on (its `Drop` does) before the
+    /// staging or the host slabs are touched or released. `None` if it was not queued.
+    fn submit(&self, job: KvDrainJob) -> Option<KvDrainJoin> {
+        let (m, _) = &*self.done;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if self.tx.send(job).is_err() {
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
+            return None;
+        }
+        Some(KvDrainJoin(Some(self.done.clone())))
+    }
+}
+
+/// A queued K/V drain. The worker writes through raw pointers into the caller's host KV
+/// slabs and reads the device staging buffer, so the job MUST complete before either can
+/// be touched or released: `Drop` waits on every exit path, `finish` waits and reports
+/// whether both copies landed.
+struct KvDrainJoin(Option<KvDrainDone>);
 impl KvDrainJoin {
+    fn wait(done: &KvDrainDone) -> bool {
+        let (m, cv) = &**done;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        while g.is_none() {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.unwrap_or(false)
+    }
     fn finish(&mut self) -> bool {
-        self.0.take().is_some_and(|h| h.join().unwrap_or(false))
+        self.0.take().is_some_and(|d| Self::wait(&d))
     }
 }
 impl Drop for KvDrainJoin {
     fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            let _ = h.join();
+        if let Some(d) = self.0.take() {
+            let _ = Self::wait(&d);
         }
     }
 }
@@ -6486,6 +6616,17 @@ pub struct CudaMatvecCache {
     /// (`[n_kv_heads, n_new, head_dim]` each) - the device-side transpose that lets
     /// the host KV cache be filled by ONE strided D2H per K/V with no host re-scatter.
     prefill_kv_stage: Option<RawDevBuf>,
+    /// The eager prefill block's OWN N-layer norm slab (layer i's norms at
+    /// `i * norm_floats`) and what each slot holds (`norm_slices_ident` of the host
+    /// slices; 0 = nothing). Layer norms never change for a loaded model, so they are
+    /// uploaded once per layer instead of on every block call (3-5 synchronous H2D
+    /// copies, ~30 us per layer per prefill). Being separate from `attn_norms`, the
+    /// block also no longer disturbs the step graphs' resident layout — which used to
+    /// cost a full N-layer norm re-upload on the first decode step of every request.
+    prefill_norms: Option<RawDevBuf>,
+    prefill_norm_ident: Vec<u64>,
+    /// The prefill block's K/V drain helper (parked thread; started on first use).
+    prefill_drain_worker: Option<KvDrainWorker>,
     // AirLLM-style layer streaming: a bounded VRAM window that cycles whole
     // layers' weights through the cache (admit-by-evicting the COLDEST layer)
     // instead of declining once full. `stream_window_layers == 0` (the default)
@@ -6628,6 +6769,9 @@ impl CudaMatvecCache {
             kv_mirror_f16: false,
             prefill_act: None,
             prefill_kv_stage: None,
+            prefill_norms: None,
+            prefill_norm_ident: Vec::new(),
+            prefill_drain_worker: None,
             stream_window_layers: 0,
             current_layer_tag: 0,
             tick: 0,
@@ -6822,6 +6966,8 @@ impl CudaMatvecCache {
         // scratch. Empties the Vec (Drop frees each cudaGraphExec_t).
         self.attn_graph_exec = Vec::new();
         self.attn_kv_ident = Vec::new();
+        // The next model's norm slices may reuse these host addresses.
+        self.prefill_norm_ident = Vec::new();
         // T2: drop the cached whole-step graph exec for the same reason.
         self.step_graph_exec = None;
         self.step_graph_key = None;
@@ -8775,16 +8921,25 @@ impl CudaMatvecCache {
         // Prefill activation slab (×n_new): hidden|h_norm|q|k|v|attn_out|o|h_norm2
         // [|gate|up|act]. +3·n·d_ff when a dense FFN follows.
         let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * n_new * 4;
-        let norm_bytes = (2 * d_model + 2 * head_dim + head_dim / 2) * 4;
+        // N-layer resident norm slab (this block's own; see `prefill_norms`).
+        let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2;
+        let norm_bytes = norm_floats * n_layers * 4;
+        let norms_before = self.prefill_norms.as_ref().map(|b| b.ptr as usize);
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
         let stage_bytes = 2 * n_new * d_kv * 4; // head-major K then V
         if !Self::ensure_scratch(&mut self.prefill_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.prefill_kv_stage, &self.stream, stage_bytes)
-            || !Self::ensure_scratch(&mut self.attn_norms, &self.stream, norm_bytes)
+            || !Self::ensure_scratch(&mut self.prefill_norms, &self.stream, norm_bytes)
             || !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
             || !Self::ensure_scratch(&mut self.attn_v_mirror[layer_idx], &self.stream, mir_bytes)
         {
             return false;
+        }
+        // A fresh slab (first use / more layers) holds nothing yet.
+        if self.prefill_norms.as_ref().map(|b| b.ptr as usize) != norms_before
+            || self.prefill_norm_ident.len() != n_layers
+        {
+            self.prefill_norm_ident = vec![0; n_layers];
         }
         // Activation-slab f32 offsets (each region is n_new rows wide).
         let (o_hidden, o_hnorm, o_q, o_k, o_v, o_attn, o_o, o_hn2) = (
@@ -8803,13 +8958,14 @@ impl CudaMatvecCache {
             ffn_base + n_new * d_ff,
             ffn_base + 2 * n_new * d_ff,
         );
-        // Norm-slab offsets (per-element, shared with decode).
+        // Norm-slab offsets: this layer's block of the N-layer slab.
+        let nb = layer_idx * norm_floats;
         let (no_attn, no_post, no_qn, no_kn, no_if) = (
-            0,
-            d_model,
-            2 * d_model,
-            2 * d_model + head_dim,
-            2 * d_model + 2 * head_dim,
+            nb,
+            nb + d_model,
+            nb + 2 * d_model,
+            nb + 2 * d_model + head_dim,
+            nb + 2 * d_model + 2 * head_dim,
         );
         let fb = |s: &[f32]| -> &[u8] {
             unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
@@ -8842,10 +8998,11 @@ impl CudaMatvecCache {
         {
             return false;
         }
-        {
-            // Slot 0 of the shared norm slab: invalidates the step graphs' resident layout.
-            self.step_norms_resident = false;
-            let nrm = self.attn_norms.as_mut().unwrap();
+        // This layer's norms: uploaded once, then resident (see `prefill_norms`).
+        let nid = norm_slices_ident(attn_norm, post_norm, inv_freq, q_norm, k_norm);
+        if self.prefill_norm_ident[layer_idx] != nid {
+            self.prefill_norm_ident[layer_idx] = 0;
+            let nrm = self.prefill_norms.as_mut().unwrap();
             if !nrm.upload_at(no_attn * 4, fb(attn_norm))
                 || !nrm.upload_at(no_post * 4, fb(post_norm))
                 || !nrm.upload_at(no_if * 4, fb(inv_freq))
@@ -8862,6 +9019,7 @@ impl CudaMatvecCache {
                     return false;
                 }
             }
+            self.prefill_norm_ident[layer_idx] = nid;
         }
         if prof {
             unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
@@ -8885,7 +9043,7 @@ impl CudaMatvecCache {
             )
         };
         let (pan, ppn, pqn, pkn, pif) = {
-            let n = self.attn_norms.as_ref().unwrap();
+            let n = self.prefill_norms.as_ref().unwrap();
             (
                 n.f32_ptr_at(no_attn),
                 n.f32_ptr_at(no_post),
@@ -9048,49 +9206,39 @@ impl CudaMatvecCache {
         //     with the GPU idle) then overlaps the attention / o-proj / FFN kernels
         //     below. The staging is final (stream synced) and is not written again
         //     until the next call; `drain` is joined in step 9 and on every early
-        //     return. Small chunks keep the in-line copy (a thread costs more).
+        //     return. Tiny chunks keep the in-line copy (see prefill_kv_drain_min_bytes).
         let kv_row = n_new * head_dim * 4; // one head, all new columns (bytes)
         let kv_pitch = max_ctx * head_dim * 4; // host head stride (bytes)
         let kv_col0 = kv_len_base * head_dim * 4;
         let mut drain = KvDrainJoin(None);
-        const DRAIN_THREAD_MIN_BYTES: usize = 1 << 20;
-        if stage_bytes >= DRAIN_THREAD_MIN_BYTES
+        if stage_bytes >= prefill_kv_drain_min_bytes()
             && prefill_kv_drain_async()
             && stream_sync(&self.stream)
             && unsafe { rsl_cuda_side_stream_ensure(self.stream.raw()) } == 0
         {
-            // Raw addresses (not Send as pointers). In bounds: k/v_cache hold at least
-            // d_kv*max_ctx floats and kv_len_base + n_new <= max_ctx (checked above).
-            let raw = self.stream.raw() as usize;
+            // In bounds: k/v_cache hold at least d_kv*max_ctx floats and
+            // kv_len_base + n_new <= max_ctx (checked above).
+            if self.prefill_drain_worker.is_none() {
+                self.prefill_drain_worker = KvDrainWorker::spawn();
+            }
             let sk = self.prefill_kv_stage.as_ref().unwrap().ptr as usize;
-            let sv = sk + n_new * d_kv * 4;
-            let kp = k_cache.as_mut_ptr() as usize + kv_col0;
-            let vp = v_cache.as_mut_ptr() as usize + kv_col0;
-            let (row, pitch, nh) = (kv_row as u64, kv_pitch as u64, n_kv_heads as u64);
-            drain.0 = std::thread::Builder::new()
-                .name("rsl-kv-drain".into())
-                .spawn(move || unsafe {
-                    let raw = raw as *mut RslCudaStreamRaw;
-                    rsl_cuda_side_d2h_2d(
-                        raw,
-                        kp as *mut c_void,
-                        pitch,
-                        sk as *const c_void,
-                        row,
-                        row,
-                        nh,
-                    ) == 0
-                        && rsl_cuda_side_d2h_2d(
-                            raw,
-                            vp as *mut c_void,
-                            pitch,
-                            sv as *const c_void,
-                            row,
-                            row,
-                            nh,
-                        ) == 0
-                })
-                .ok();
+            let job = KvDrainJob {
+                raw: self.stream.raw() as usize,
+                sk,
+                sv: sk + n_new * d_kv * 4,
+                kp: k_cache.as_mut_ptr() as usize + kv_col0,
+                vp: v_cache.as_mut_ptr() as usize + kv_col0,
+                pitch: kv_pitch as u64,
+                row: kv_row as u64,
+                heads: n_kv_heads as u64,
+            };
+            if let Some(j) = self
+                .prefill_drain_worker
+                .as_ref()
+                .and_then(|w| w.submit(job))
+            {
+                drain = j;
+            }
         }
         if (self.attn_valid_len[layer_idx] as usize) < kv_len_base + n_new {
             self.attn_valid_len[layer_idx] = (kv_len_base + n_new) as u32;

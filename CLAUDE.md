@@ -413,7 +413,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_IQ_GPU=1` — run IQ1_S imatrix weighting on the GPU during quantize.
 - `RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC=0` — step the CUDA device-resident prefill
   block's K/V host-cache drain back to the in-line copy at layer end (default: a
-  helper thread + side stream drain it while the layer's remaining kernels run).
+  helper thread + side stream drain it while the layer's remaining kernels run;
+  chunks under 16 KB of staging stay in-line —
+  `RUSTLLAMA_PREFILL_KV_DRAIN_MIN_BYTES` moves that floor).
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
