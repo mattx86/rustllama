@@ -3503,9 +3503,10 @@ __global__ void __launch_bounds__(8 * 32, 2)
     // wavefront (see the stage fn). ncu, 512 tokens, the 9728x2560 FFN weight: 40M
     // shared wavefronts for 6.2M MMAs with `mio_throttle` a top stall — 6.4 per MMA where
     // the loads themselves are 2.5. The full-tile kernel is register-bound to 2 blocks per
-    // SM, so the wider tiles (38 KB) cost it no occupancy; PART keeps the tight ones (its
-    // 22 KB is what holds 4 blocks).
-    constexpr int NP = PART ? 32 : 48, BP = PART ? KW : KW + 16;
+    // SM, so the wider tiles (38 KB) cost it no occupancy. PART must stay under 25.6 KB to
+    // hold 4 blocks: it pads the activation rows only (the 4-way conflict; 24.6 KB) and
+    // keeps the 32-byte weight pitch.
+    constexpr int NP = PART ? 32 : 48, BP = KW + 16;
     __shared__ __align__(16) unsigned char Nb[2][BM][NP];     // nibble scratch (weights)
     __shared__ __align__(16) signed char Bs[2][BN][BP];       // activations
     // FAST: scales are per SUPER-BLOCK (8 subs), buffered by super-block parity, not per K-tile,
