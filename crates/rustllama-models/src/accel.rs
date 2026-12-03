@@ -12138,6 +12138,46 @@ pub fn kv_mirror_f16_active(head_dim: usize) -> bool {
     on
 }
 
+/// Bytes per element of the shared device KV mirror for a model with this `head_dim`
+/// (2 = f16, 4 = f32) — the same decision as [`kv_mirror_f16_active`] without its
+/// engagement counter, for sizing code (the auto-context fit).
+pub fn kv_mirror_elem_bytes(head_dim: usize) -> usize {
+    if kv_mirror_f16_enabled() && head_dim % 16 == 0 && prefill_flash_tc_enabled() {
+        2
+    } else {
+        4
+    }
+}
+
+/// Available physical RAM in bytes (`u64::MAX` when it cannot be queried) — the
+/// public face of `avail_phys_bytes` for sizing code outside this crate.
+pub fn available_ram_bytes() -> u64 {
+    avail_phys_bytes()
+}
+
+/// Bytes of `model_path`'s tensors whose content is already resident (shared with a
+/// loaded model, see `rustllama_tensor::dedup`): what loading it will NOT add. An
+/// estimate for pre-load sizing; 0 if the file cannot be opened.
+pub fn weights_shared_with_loaded(model_path: &std::path::Path) -> u64 {
+    rustllama_gguf::Gguf::open(model_path)
+        .map(|g| rustllama_tensor::dedup_shared_bytes_in_gguf(&g))
+        .unwrap_or(0)
+}
+
+/// Weight bytes of the models loaded right now, shared tensors counted once.
+pub fn loaded_weight_bytes() -> u64 {
+    rustllama_tensor::dedup_live_bytes()
+}
+
+/// Weight bytes this process currently holds in the primary CUDA weight cache (0
+/// off CUDA). Sizing code adds it back to the device's free memory: those bytes are
+/// ours, and a model load drops and re-uploads them.
+pub fn cuda_weight_cache_bytes() -> u64 {
+    cuda_cache()
+        .and_then(|c| c.lock().ok().map(|g| g.used_bytes() as u64))
+        .unwrap_or(0)
+}
+
 /// Whether the Feature-1b CUDA-graph attention block is enabled. **AUTOMATIC, no
 /// env var** — the graph twin of [`dev_attn_enabled`], perf-gated on verdict
 /// [`VERDICT_ATTN_DEV_RESIDENT_BLOCK_CUDA_GRAPH`] (persisted by `tune --dev-attn`

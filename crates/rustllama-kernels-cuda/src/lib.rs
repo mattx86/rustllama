@@ -6917,6 +6917,11 @@ impl CudaMatvecCache {
         }
     }
 
+    /// Bytes of weights currently resident in this cache's device buffers.
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
     /// Drop all cached weights (freeing their device buffers) and reset the
     /// byte counter; the reusable scratch buffers are kept (model-agnostic,
     /// resized on demand). Call on model reload: the weight-cache key is the

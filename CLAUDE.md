@@ -244,6 +244,12 @@ commands in the chat REPL/TUI mirror this verb set):
   (`resolve_config_ctx` → `peek_gguf_ctx_train`) so the KV-cost pricing + logs
   use the real window. There is no `serve --ctx-size` flag — set the config key
   (or a `--profile`).
+  On a single CUDA GPU an AUTO window is additionally fitted to memory
+  (`vram_capped_auto_ctx` / `AutoCtxFit` in the CLI): the device KV mirror at its real
+  element size (f16 where that verdict is on), the weights this model does not share
+  with a loaded one, ~1.5 GiB of fixed VRAM overhead, and a host K/V cache of at most
+  half the free RAM (zero-copy weights take none of it) — 23.8K tokens for a 4B model
+  on an 8 GB card. It only ever reduces; an explicit `ctx_size` is honored as-is.
 - **Auto prefill chunk (batch_size):** `[inference].batch_size` is the prefill
   chunk size in tokens and defaults to `0` = **AUTO**: on the device-resident
   CUDA prefill path the engine sizes the chunk up to the measured sweet spot
@@ -409,6 +415,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   offload leaves in RAM; on a CPU-only host they are copied (mapped pages measured ~7%
   slower to compute from) unless the copy would not fit in free RAM, in which case
   the file is mapped (`accel::zerocopy_spill_rule`).
+- `RUSTLLAMA_PREFIX_CACHE_MB=<n>` — byte budget of each engine's cross-request prefix
+  (KV snapshot) pool; `0` = uncapped. Default: an eighth of the RAM free at first
+  use, clamped to 256 MiB ..= 4 GiB (a snapshot is ~295 KB per prompt token on a 4B
+  model, so the entry count alone bounded nothing).
 - `RUSTLLAMA_TENSOR_DEDUP=0` — give every loaded tensor its own copy. Default: a
   tensor byte-identical (same dtype + shape) to one already resident shares its
   host storage — heap or mapped — and so its device buffer (`rustllama_tensor::dedup`) — the same

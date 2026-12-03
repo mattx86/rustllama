@@ -97,8 +97,11 @@ impl Live {
     }
 }
 
+/// (content signature, length). The dtype/shape tag is kept WITH each entry rather
+/// than hashed into the key, so [`dedup_probe`] can ask "is this content resident?"
+/// from the raw file bytes alone, before a loader has decided how to interpret them.
 type Key = (u64, usize);
-type Table = HashMap<Key, Vec<Live>>;
+type Table = HashMap<Key, Vec<(u64, Live)>>;
 
 static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -113,14 +116,13 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("RUSTLLAMA_TENSOR_DEDUP").map_or(true, |v| v != "0"))
 }
 
-/// Candidate-finding signature: `tag`, the length, and the content (all of it for a
-/// small tensor, evenly spaced windows + the tail for a large one). Never decides a
-/// match on its own — see [`find`].
-fn signature(tag: u64, bytes: &[u8]) -> u64 {
+/// Candidate-finding signature: the length and the content (all of it for a small
+/// tensor, evenly spaced windows + the tail for a large one). Never decides a match
+/// on its own — see [`find`].
+fn signature(bytes: &[u8]) -> u64 {
     // `DefaultHasher::new()` is SipHash with fixed keys: stable within a process,
     // which is all a process-local table needs.
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    tag.hash(&mut h);
     bytes.len().hash(&mut h);
     if bytes.len() <= FULL_HASH_MAX {
         h.write(bytes);
@@ -146,13 +148,18 @@ pub fn dedup_tag<T: Hash>(desc: &T) -> u64 {
 /// Live storage holding exactly `bytes` under `tag`, if any; else the key to
 /// register new storage under.
 fn find(tag: u64, bytes: &[u8]) -> Result<Storage, Key> {
-    let key = (signature(tag, bytes), bytes.len());
-    // Live candidates for this signature, collected under the lock; the full
+    let key = (signature(bytes), bytes.len());
+    // Live candidates for this signature and tag, collected under the lock; the full
     // comparison (hundreds of megabytes for a big tensor) runs outside it.
     let candidates: Vec<Storage> = {
         let t = table().lock().unwrap_or_else(|e| e.into_inner());
         t.get(&key)
-            .map(|v| v.iter().filter_map(Live::upgrade).collect())
+            .map(|v| {
+                v.iter()
+                    .filter(|(t2, _)| *t2 == tag)
+                    .filter_map(|(_, l)| l.upgrade())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     for c in candidates {
@@ -165,20 +172,34 @@ fn find(tag: u64, bytes: &[u8]) -> Result<Storage, Key> {
     Err(key)
 }
 
-fn register(key: Key, s: &Storage) {
+fn register(key: Key, tag: u64, s: &Storage) {
     let Some(live) = Live::of(s) else {
         return;
     };
     let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
     if t.len() >= SWEEP_AT {
         t.retain(|_, v| {
-            v.retain(Live::alive);
+            v.retain(|(_, l)| l.alive());
             !v.is_empty()
         });
     }
     let slot = t.entry(key).or_default();
-    slot.retain(Live::alive);
-    slot.push(live);
+    slot.retain(|(_, l)| l.alive());
+    slot.push((tag, live));
+}
+
+/// Whether content identical to `bytes` is (very probably) resident right now, under
+/// any tag: a live table entry with the same length and sampled-content signature.
+/// An ESTIMATE for sizing code that runs before a load — it does no full comparison
+/// and touches only the sampled windows of `bytes` — never a sharing decision.
+pub fn dedup_probe(bytes: &[u8]) -> bool {
+    if bytes.len() < MIN_BYTES || !enabled() {
+        return false;
+    }
+    let key = (signature(bytes), bytes.len());
+    let t = table().lock().unwrap_or_else(|e| e.into_inner());
+    t.get(&key)
+        .is_some_and(|v| v.iter().any(|(_, l)| l.alive()))
 }
 
 /// Storage for freshly loaded OWNED tensor bytes: a clone of live storage with the
@@ -193,7 +214,7 @@ pub fn intern_owned(tag: u64, bytes: Vec<u8>) -> Storage {
         Ok(shared) => shared,
         Err(key) => {
             let s = Storage::CpuOwned(bytes.into());
-            register(key, &s);
+            register(key, tag, &s);
             s
         }
     }
@@ -210,10 +231,20 @@ pub fn intern_storage(tag: u64, s: Storage) -> Storage {
     match find(tag, s.as_bytes()) {
         Ok(shared) => shared,
         Err(key) => {
-            register(key, &s);
+            register(key, tag, &s);
             s
         }
     }
+}
+
+/// Bytes of distinct tensor content resident right now (live table entries): what
+/// the loaded models' weights add up to with shared tensors counted once. For sizing
+/// code — e.g. how much device memory the already-loaded models will want.
+pub fn dedup_live_bytes() -> u64 {
+    let t = table().lock().unwrap_or_else(|e| e.into_inner());
+    t.iter()
+        .map(|((_, len), v)| v.iter().filter(|(_, l)| l.alive()).count() as u64 * *len as u64)
+        .sum()
 }
 
 /// `(tensors shared, bytes not loaded a second time)` since process start. A load
@@ -285,7 +316,7 @@ mod tests {
         let hole = WINDOW + (stride - WINDOW) / 2; // between window 0 and window 1
         assert!(stride > WINDOW && hole < stride);
         other[hole] ^= 0xFF;
-        assert_eq!(signature(7, &base), signature(7, &other));
+        assert_eq!(signature(&base), signature(&other));
         let a = intern_owned(7, base);
         let b = intern_owned(7, other);
         assert!(!same(&a, &b));
@@ -355,6 +386,31 @@ mod tests {
             "nothing live to share with"
         );
         assert_eq!(&b.as_bytes()[..16], &blob(12, 16)[..]);
+    }
+
+    #[test]
+    fn probe_sees_resident_content_under_any_tag_and_forgets_dropped() {
+        assert!(!dedup_probe(&blob(13, 1 << 20)), "nothing resident yet");
+        let a = intern_owned(13, blob(13, 1 << 20));
+        assert!(dedup_probe(&blob(13, 1 << 20)));
+        assert!(!dedup_probe(&blob(14, 1 << 20)));
+        assert!(
+            !dedup_probe(&blob(13, MIN_BYTES - 1)),
+            "small tensors never share"
+        );
+        drop(a);
+        assert!(
+            !dedup_probe(&blob(13, 1 << 20)),
+            "dropped content is not resident"
+        );
+    }
+
+    #[test]
+    fn live_bytes_counts_resident_content() {
+        // Other tests add and drop entries concurrently, so only a lower bound holds.
+        let _a = intern_owned(15, blob(15, 3 << 20));
+        let _b = intern_owned(15, blob(15, 3 << 20)); // shared: counted once
+        assert!(dedup_live_bytes() >= 3 << 20);
     }
 
     #[test]

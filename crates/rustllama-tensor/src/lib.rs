@@ -21,7 +21,22 @@ mod dedup;
 /// module because an MLX weight is three sibling tensors (packed codes +
 /// scales + biases), which doesn't fit the single-`Storage` [`Tensor`].
 pub mod mlx_affine;
-pub use dedup::{dedup_stats, dedup_tag, intern_owned, intern_storage};
+pub use dedup::{
+    dedup_live_bytes, dedup_probe, dedup_stats, dedup_tag, intern_owned, intern_storage,
+};
+
+/// Bytes of `gguf`'s tensors whose content is already resident in this process (see
+/// [`dedup_probe`]): what loading this file would share with loaded models instead
+/// of loading again. An estimate for pre-load sizing — tensors a loader dequantizes
+/// rather than keeps raw are stored transformed and are not counted.
+pub fn dedup_shared_bytes_in_gguf(gguf: &Gguf) -> u64 {
+    gguf.tensors()
+        .iter()
+        .filter_map(|info| gguf.tensor_bytes(&info.name))
+        .filter(|b| dedup_probe(b))
+        .map(|b| b.len() as u64)
+        .sum()
+}
 pub use mlx_affine::{
     MlxAffineBlobView, MlxAffineError, MlxAffineQuant, MLX_AFFINE_BLOB_HEADER_BYTES,
 };

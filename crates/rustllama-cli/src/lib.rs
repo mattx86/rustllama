@@ -4235,9 +4235,9 @@ async fn serve(
             (serving, model_id)
         } else {
             let max_ctx = resolve_config_ctx(cfg.inference.ctx_size, path) as usize;
-            // Phase A: cap an AUTO context to the single-GPU VRAM fit. The decode KV
-            // mirror is all-layers f32 and scales with ctx, so an uncapped 32K auto
-            // window OOMs an 8 GB GPU (the whole mirror lands on one device). Only
+            // Cap an AUTO context to what the single GPU (and host RAM) can hold. The
+            // decode KV mirror covers all layers and scales with ctx, so an uncapped 32K
+            // auto window OOMs an 8 GB GPU (the whole mirror lands on one device). Only
             // bites when ctx_size is the AUTO sentinel (0) — an explicit ctx is
             // honored as-is — and only on a single active CUDA GPU.
             let max_ctx = if cfg.inference.ctx_size == 0 {
@@ -13354,24 +13354,42 @@ fn resolve_config_ctx(config_ctx: u32, model_path: &std::path::Path) -> u32 {
     rustllama_engine::auto_ctx_from_train(ctx_train)
 }
 
-/// Phase A (multi-GPU OOM campaign): when ctx is AUTO (the zero-config default) on
-/// a SINGLE active CUDA GPU, cap the resolved context so the whole-model decode KV
-/// footprint fits device VRAM. The decode path mirrors EVERY layer's KV to the
-/// device as an f32 buffer sized by max_ctx (accel.rs `mirror_bytes = n_kv *
-/// max_ctx * head_dim * 4`), and the T2 whole-step graph runs all layers
-/// device-resident — so the GPU footprint is ~`n_layers * 2 * n_kv * head_dim *
-/// ctx * (4 mirror + kv_bytes)` and scales with CTX, *not* `n_gpu_layers` (shedding
-/// layers only trims the storage half; the all-layers f32 mirror is fixed). At a
-/// 32K auto context with F32 KV that is ~18 GiB for a 4B model — an instant OOM on
-/// an 8 GB GPU, with each per-layer device op then failing + retrying forever.
-/// Worst-case f32 (the mirror is always f32, and the coherence guardrail can force
-/// f32 storage) keeps the cap safe whatever kv_dtype the load resolves. Returns the
-/// (possibly reduced) ctx + a note when it bit. Bypassed off CUDA and when a
-/// distributing multi-GPU plan is active (Phase B splits the mirror across
-/// devices, lifting this) — and only ever reduces a value, never raises it.
+/// When ctx is AUTO (the zero-config default) on a SINGLE active CUDA GPU, cap the
+/// resolved context to what the device and the host can actually hold. An uncapped
+/// 32K window on an 8 GB card runs the device out of memory, and each per-layer
+/// device op then fails over to the CPU (a 2048-token prefill went from 0.6 s to
+/// minutes).
+///
+/// What scales with the context:
+///  * VRAM — every layer's K and V are mirrored on the device, sized by max_ctx:
+///    `n_layers * 2 * n_kv_heads * head_dim * ctx * elem`, where `elem` is 2 bytes
+///    when the f16 mirror is active (`accel::kv_mirror_elem_bytes`) and 4 otherwise.
+///    It does not shrink with `n_gpu_layers` (the whole-step graph mirrors all
+///    layers).
+///  * host RAM — the KV cache proper, f32: the same product at 4 bytes.
+/// What does not, and what each memory saving gives back to the context:
+///  * device weights — only the bytes this model does NOT share with one already
+///    loaded (`rustllama_tensor::dedup_shared_bytes_in_gguf`): a second copy of a
+///    resident model adds none. Models loaded earlier are charged too (their
+///    weights upload lazily, so free VRAM does not show them yet), and weight
+///    bytes this process already holds on the device count as capacity, not as
+///    someone else's usage.
+///  * host weights — nothing when they are mapped from the file (zero-copy): the
+///    RAM a private copy would have taken is left to the KV cache.
+///  * a fixed ~1.5 GiB of VRAM overhead (CUDA context, prefill activation slab at
+///    the 2048-token chunk, the Q6_K prefill pack, decode scratch — measured:
+///    1.03 GiB beyond weights + mirror on a 4B model with sub-1K prompts).
+///
+/// The cap is the largest ctx with `weights + overhead + mirror <= 95% of capacity`
+/// and a host KV of at most half the RAM left after the weights. This replaced a
+/// model that charged 8 bytes per element (an f32 mirror plus a device "storage"
+/// copy that does not exist) and no weights: on an 8 GB card with a 2.4 GB model it
+/// gave 9472 tokens where ~26K fit. Returns the (possibly reduced) ctx + a note when
+/// it bit. Bypassed off CUDA and when a distributing multi-GPU plan is active (that
+/// splits the mirror across devices) — and it only ever reduces a value.
 fn vram_capped_auto_ctx(resolved_ctx: u32, model_path: &std::path::Path) -> (u32, Option<String>) {
     // Bypass off CUDA, and whenever pipeline parallelism is requested or already
-    // installed: PP splits the all-layers f32 mirror across the stage GPUs, so the
+    // installed: PP splits the all-layers mirror across the stage GPUs, so the
     // full trained window fits — the single-GPU cap would wrongly shrink it. The
     // MODE check matters because this runs at engine-load, BEFORE placement installs
     // the plan (so `multi_gpu_plan_active()` is not yet true here on the pp path).
@@ -13391,33 +13409,98 @@ fn vram_capped_auto_ctx(resolved_ctx: u32, model_path: &std::path::Path) -> (u32
     let Some(free) = rustllama_runtime::gpu_detect::nvidia_free_vram_bytes(0) else {
         return (resolved_ctx, None);
     };
-    // f32 storage (4) + always-f32 device mirror (4) = 8 bytes/element, per K and V
-    // (the 2), per kv-head × head_dim, per layer, per ctx token.
-    let bytes_per_ctx =
-        (dims.n_layers.max(1) as u64) * 2 * (dims.n_kv_heads as u64) * (dims.head_dim as u64) * 8;
-    if bytes_per_ctx == 0 {
-        return (resolved_ctx, None);
-    }
-    const SCRATCH_RESERVE: u64 = 768 << 20; // ~0.75 GiB activations / scratch / CUDA context
-    let budget = (((free as f64) * 0.80) as u64).saturating_sub(SCRATCH_RESERVE);
-    // Largest ctx whose whole-model footprint fits; floor to a 256 multiple, keep a
-    // sane minimum so a very tight GPU still opens a usable window.
-    let ctx_cap = (((budget / bytes_per_ctx) as u32) / 256 * 256).max(2048);
+    // Weight bytes of the models already loaded, shared tensors counted once.
+    let earlier = rustllama_models::accel::loaded_weight_bytes();
+    let file_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let shared = rustllama_models::accel::weights_shared_with_loaded(model_path).min(file_bytes);
+    let new_weights = file_bytes - shared;
+    let fit = AutoCtxFit {
+        n_layers: dims.n_layers,
+        n_kv_heads: dims.n_kv_heads,
+        head_dim: dims.head_dim,
+        mirror_elem_bytes: rustllama_models::accel::kv_mirror_elem_bytes(dims.head_dim as usize)
+            as u64,
+        device_weights: earlier + new_weights,
+        device_capacity: free + rustllama_models::accel::cuda_weight_cache_bytes(),
+        host_weights: if rustllama_models::accel::zerocopy_weights() {
+            0
+        } else {
+            new_weights
+        },
+        host_avail: rustllama_models::accel::available_ram_bytes(),
+    };
+    let ctx_cap = fit.max_ctx();
     if resolved_ctx <= ctx_cap {
         return (resolved_ctx, None);
     }
     let note = format!(
-        "auto ctx {resolved_ctx} → {ctx_cap}: the whole-model decode KV footprint (f32 storage \
-         + the always-f32 device mirror, all {} layers) is ~{} per 1K ctx tokens, so {resolved_ctx} \
-         ctx would need ~{} on the one active GPU (~{} free). Capped so the model fits with all \
-         layers on GPU. Set [inference].ctx_size explicitly to override, choose a smaller kv_dtype, \
-         or use multi-GPU (Phase B) to serve the full trained window across both GPUs.",
+        "auto ctx {resolved_ctx} → {ctx_cap}: per 1K ctx tokens the device KV mirror ({} layers, \
+         {}-bit) takes ~{} of VRAM and the host KV cache ~{} of RAM; with ~{} of weights to hold \
+         ({} shared with loaded models) on a GPU with ~{} available, {resolved_ctx} ctx does not \
+         fit. Set [inference].ctx_size explicitly to override, or use multi-GPU to serve the \
+         full trained window across both GPUs.",
         dims.n_layers,
-        human_bytes(bytes_per_ctx * 1024),
-        human_bytes(bytes_per_ctx * resolved_ctx as u64),
-        human_bytes(free),
+        fit.mirror_elem_bytes * 8,
+        human_bytes(fit.vram_per_ctx() * 1024),
+        human_bytes(fit.host_per_ctx() * 1024),
+        human_bytes(fit.device_weights),
+        human_bytes(shared),
+        human_bytes(fit.device_capacity),
     );
     (ctx_cap, Some(note))
+}
+
+/// Inputs of the auto-context fit (see [`vram_capped_auto_ctx`]); pure, so the
+/// arithmetic is unit-tested without a GPU.
+struct AutoCtxFit {
+    n_layers: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    /// Device KV mirror element size: 2 (f16) or 4 (f32).
+    mirror_elem_bytes: u64,
+    /// Weight bytes the device must hold: this model's unshared bytes + earlier models'.
+    device_weights: u64,
+    /// Device memory available to this process: free + what it already holds in weights.
+    device_capacity: u64,
+    /// Private host RAM this model's weights will take (0 when mapped from the file).
+    host_weights: u64,
+    /// Free host RAM now (`u64::MAX` = unknown ⇒ no RAM bound).
+    host_avail: u64,
+}
+
+impl AutoCtxFit {
+    /// VRAM overhead that does not scale with the context.
+    const OVERHEAD: u64 = 1536 << 20;
+
+    /// K and V (the 2), per kv-head x head_dim, per layer, per ctx token.
+    fn elems_per_ctx(&self) -> u64 {
+        (self.n_layers.max(1) as u64) * 2 * (self.n_kv_heads as u64) * (self.head_dim as u64)
+    }
+    fn vram_per_ctx(&self) -> u64 {
+        self.elems_per_ctx() * self.mirror_elem_bytes
+    }
+    fn host_per_ctx(&self) -> u64 {
+        self.elems_per_ctx() * 4
+    }
+    /// Largest context that fits (floored to 256, at least 2048); `u32::MAX` when the
+    /// model has no KV footprint to bound.
+    fn max_ctx(&self) -> u32 {
+        let (vram, host) = (self.vram_per_ctx(), self.host_per_ctx());
+        if vram == 0 {
+            return u32::MAX;
+        }
+        let budget = (((self.device_capacity as f64) * 0.95) as u64)
+            .saturating_sub(self.device_weights)
+            .saturating_sub(Self::OVERHEAD);
+        let by_vram = budget / vram;
+        let by_ram = if self.host_avail == u64::MAX {
+            u64::MAX
+        } else {
+            (self.host_avail.saturating_sub(self.host_weights) / 2) / host
+        };
+        let ctx = by_vram.min(by_ram).min(u32::MAX as u64) as u32;
+        (ctx / 256 * 256).max(2048)
+    }
 }
 
 /// Phase C1 (capacity-aware multi-GPU auto-select): a conservative estimate of the
@@ -15280,5 +15363,69 @@ mod tests {
         // backend; whitening + kv-bias calibration). It used to be rejected.
         assert!(matches!(parse_kv_dtype("q4_0").unwrap(), KvDtype::Q4_0));
         assert!(parse_kv_dtype("nonsense").is_err());
+    }
+
+    /// The auto-context fit credits each memory saving: the f16 mirror, weights shared
+    /// with a loaded model, and weights mapped from the file instead of copied.
+    #[test]
+    fn auto_ctx_fit_credits_each_memory_saving() {
+        // Qwen3-4B (36 layers, 8 KV heads, head_dim 128) on an 8 GB card.
+        let base = AutoCtxFit {
+            n_layers: 36,
+            n_kv_heads: 8,
+            head_dim: 128,
+            mirror_elem_bytes: 2,
+            device_weights: 2500 << 20,
+            device_capacity: 7900 << 20,
+            host_weights: 0,
+            host_avail: u64::MAX,
+        };
+        assert_eq!(base.vram_per_ctx(), 147_456);
+        assert_eq!(base.host_per_ctx(), 294_912);
+        // (7900 * 0.95 - 2500 - 1536) MiB / 147456 B = 24668 -> 24576.
+        assert_eq!(base.max_ctx(), 24_576);
+        // An f32 mirror costs twice the VRAM per token.
+        let f32_mirror = AutoCtxFit {
+            mirror_elem_bytes: 4,
+            ..base
+        };
+        assert_eq!(f32_mirror.max_ctx(), 12_288);
+        // A second model that shares nothing doubles the weights to hold...
+        let unshared_second = AutoCtxFit {
+            device_weights: 5000 << 20,
+            ..base
+        };
+        assert_eq!(unshared_second.max_ctx(), 6_656);
+        // ...one that shares everything adds none: same window as the first.
+        let shared_second = AutoCtxFit {
+            device_weights: 2500 << 20,
+            ..base
+        };
+        assert_eq!(shared_second.max_ctx(), base.max_ctx());
+        // Host RAM bounds the f32 KV cache to half of what is left after the weights:
+        // copied weights take their 2500 MiB out of 8 GiB first, mapped ones do not.
+        let copied = AutoCtxFit {
+            host_avail: 8192 << 20,
+            host_weights: 2500 << 20,
+            ..base
+        };
+        assert_eq!(copied.max_ctx(), 9_984);
+        let mapped = AutoCtxFit {
+            host_avail: 8192 << 20,
+            host_weights: 0,
+            ..base
+        };
+        assert_eq!(mapped.max_ctx(), 14_336);
+        // Never below the usable floor; no KV footprint => unbounded.
+        let tiny = AutoCtxFit {
+            device_capacity: 3000 << 20,
+            ..base
+        };
+        assert_eq!(tiny.max_ctx(), 2_048);
+        let no_kv = AutoCtxFit {
+            n_kv_heads: 0,
+            ..base
+        };
+        assert_eq!(no_kv.max_ctx(), u32::MAX);
     }
 }
