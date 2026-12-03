@@ -7172,57 +7172,63 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // dispatched FIRST when enabled, so this gate decides lossy-vs-lossless.
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
-        const TC_N: usize = 8;
         let name = "gemm:q4_k_w8a8_tc";
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
         let cpu = cpu_matvec_for("q4_k");
-        let xb_host: Vec<f32> = gen_x(TC_N * MV_K, 4242);
-        let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
-            cu_emit(name, "SKIP", "no-finite-reference");
-            *counts.entry("SKIP").or_default() += 1;
-            continue;
-        };
-        let mut cpu_out = vec![0f32; TC_N * MV_M];
-        for r in 0..TC_N {
-            let xr = int8_act_roundtrip(&xb_host[r * MV_K..(r + 1) * MV_K]);
-            let mut row = vec![0f32; MV_M];
-            cpu(&w, &xr, &mut row, MV_M, MV_K);
-            cpu_out[r * MV_M..(r + 1) * MV_M].copy_from_slice(&row);
+        // Every batch size class the short-batch kernels split on: the 16-column
+        // instantiation with one and two token fragments (8, 13, 16), the 32-column
+        // one (27, 32), the 64-column one (48), and the full-tile kernel (100).
+        const TC_NS: [usize; 7] = [8, 13, 16, 27, 32, 48, 100];
+        let mut failed: Option<(&str, String)> = None;
+        for &tc_n in &TC_NS {
+            let xb_host: Vec<f32> = gen_x(tc_n * MV_K, 4242);
+            let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
+                failed = Some(("SKIP", "no-finite-reference".to_string()));
+                break;
+            };
+            let mut cpu_out = vec![0f32; tc_n * MV_M];
+            for r in 0..tc_n {
+                let xr = int8_act_roundtrip(&xb_host[r * MV_K..(r + 1) * MV_K]);
+                let mut row = vec![0f32; MV_M];
+                cpu(&w, &xr, &mut row, MV_M, MV_K);
+                cpu_out[r * MV_M..(r + 1) * MV_M].copy_from_slice(&row);
+            }
+            let (Some(wb), Some(xbd), Some(mut ob)) = (
+                ck::CudaDeviceBuffer::from_host(&stream, &w),
+                cu_upload_f32(&stream, &xb_host),
+                ck::CudaDeviceBuffer::alloc(&stream, tc_n * MV_M * 4),
+            ) else {
+                failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
+            let res = unsafe {
+                ck::gemm_q4_k_w8a8_tc(
+                    &stream,
+                    wb.as_ptr(),
+                    xbd.as_ptr() as *const f32,
+                    ob.as_mut_ptr() as *mut f32,
+                    MV_M,
+                    MV_K,
+                    tc_n,
+                )
+            };
+            if let Err(e) = res {
+                failed = Some(("KERNEL_ERR", format!("n={tc_n} {e}")));
+                break;
+            }
+            let (cos, max_rel) = compare(&cu_download_f32(&ob, tc_n * MV_M), &cpu_out);
+            if !(cos > 0.999 && max_rel < 0.05) {
+                failed = Some((
+                    "MISCOMPUTE",
+                    format!("n={tc_n} cos={cos:.6} max_rel={max_rel:.4}"),
+                ));
+                break;
+            }
         }
-        let (Some(wb), Some(xbd), Some(mut ob)) = (
-            ck::CudaDeviceBuffer::from_host(&stream, &w),
-            cu_upload_f32(&stream, &xb_host),
-            ck::CudaDeviceBuffer::alloc(&stream, TC_N * MV_M * 4),
-        ) else {
-            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
-            *counts.entry("KERNEL_ERR").or_default() += 1;
-            continue;
-        };
-        // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
-        let res = unsafe {
-            ck::gemm_q4_k_w8a8_tc(
-                &stream,
-                wb.as_ptr(),
-                xbd.as_ptr() as *const f32,
-                ob.as_mut_ptr() as *mut f32,
-                MV_M,
-                MV_K,
-                TC_N,
-            )
-        };
-        if let Err(e) = res {
-            cu_emit(name, "KERNEL_ERR", &format!("{e}"));
-            *counts.entry("KERNEL_ERR").or_default() += 1;
-            continue;
-        }
-        let (cos, max_rel) = compare(&cu_download_f32(&ob, TC_N * MV_M), &cpu_out);
-        if !(cos > 0.999 && max_rel < 0.05) {
-            cu_emit(
-                name,
-                "MISCOMPUTE",
-                &format!("cos={cos:.6} max_rel={max_rel:.4}"),
-            );
-            *counts.entry("MISCOMPUTE").or_default() += 1;
+        if let Some((status, detail)) = failed {
+            cu_emit(name, status, &detail);
+            *counts.entry(status).or_default() += 1;
             continue;
         }
         const PM: usize = 2048;

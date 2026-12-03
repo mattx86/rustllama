@@ -3685,6 +3685,251 @@ __global__ void __launch_bounds__(8 * 32, 2)
             }
 }
 
+// Small-batch (<= 16 tokens) direct-Q4_K GEMM with no block-wide staging: each warp owns 32
+// weight rows, pulls them through a warp-private slab and feeds mma.sync from registers.
+//
+// Why: at a handful of tokens the staged short-batch kernel above is bound by its staging
+// round trip, not by math. On an RTX 3070 Ti (ncu; the 9728x2560 FFN weight, 8 tokens) it
+// executes 8.0M warp-instructions at 36% issue activity, the lost time almost all `barrier`
+// + pipeline `wait` stalls: every 64-weight K-tile pays an async copy, a wait and two block
+// barriers, and at <= 32 tokens half the block's warps have no token to compute. That is
+// 70 us a call where one pass over the weight at memory bandwidth is ~30. What did NOT fix
+// it (each measured): prefetching weights further ahead; removing any one staging step
+// (<= 5 us; removing ALL of them still left 48); a 2-warp variant with 3x the blocks in
+// flight (same time, now `mio_throttle`).
+//
+// What did, in order: no barriers at all (independent warps); half the instructions (the
+// operands loaded straight into the MMA's register layout, scales decoded in registers);
+// and then — the kernel having become purely load-latency bound — fetching the weights in
+// whole memory lines with the next super-block already requested. 70 -> 47.6 us for that
+// weight, 15.7 -> 12.9 ms for an 8-token prefill of Qwen3-4B (llama.cpp: 7.9).
+//
+// CF = 8-token column fragments per warp: 1 / 2 for N <= 8 / 16. Beyond that the per-token
+// work (registers: CF=4 leaves 4-6 blocks per SM) loses to the staged kernel: 16 tokens
+// 16.4 -> 15.9 ms, 32 tokens 18.6 -> 21.4, so 17..64 stay staged. Same int8 dot and the
+// same per-sub-block fold expression as the staged kernels; graded by the same
+// gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
+template <int CF>
+__global__ void __launch_bounds__(64)
+    gemm_q4_k_w8a8_mma_reg_kernel(const unsigned char *__restrict__ w,
+                                  const signed char *__restrict__ xq,
+                                  const float *__restrict__ xs, const int *__restrict__ xsum,
+                                  float *__restrict__ out, int M, int K, int N, int kchunk) {
+    // Operand mapping. A K-tile is one sub-block PAIR: 32 nibble bytes per row (low nibbles
+    // = the even sub-block, high = the odd one). Lane (gid, t4) holds 8 contiguous bytes of
+    // it, [t4*8, +8), for each of its four rows and uses them as two 4-byte MMA operands. The
+    // MMA does not care which K a lane holds as long as A and B agree, so B is read at the
+    // same K: xq[token][sub*32 + t4*8 + j*4]. (4 bytes per lane, the "natural" operand, is
+    // twice the load instructions for the same bytes.)
+    //
+    // Registers decide how many warps an SM holds, and with no shared memory nothing else
+    // does — so rows / tokens are kept as 32-bit indices off one base pointer, not as
+    // per-row pointers (135 registers and 6 blocks per SM in the first form).
+    constexpr int NR = 4; // this lane's rows: row0 + q*8, q = rf*2 + g
+    // Weights reach the MMA through a WARP-PRIVATE shared slab: the warp's 32 rows x the
+    // 128 nibble bytes of one super-block. It is filled by 8 load instructions, each
+    // lane taking 16 contiguous bytes (4 rows x 128 bytes per instruction, every memory
+    // line requested once, whole), and read back in the MMA's layout. Only this warp
+    // touches its slab and a warp's lanes run in lockstep, so no barrier is needed. The
+    // NEXT super-block's loads are issued before the current one is computed and only
+    // consumed (stored) after it: their latency hides behind the compute.
+    __shared__ __align__(16) unsigned char Ws[2][32][128];
+    const int lane = threadIdx.x;
+    const int gid = lane >> 2, t4 = lane & 3;
+    const int wrow0 = ((int)blockIdx.x * (int)blockDim.y + (int)threadIdx.y) * 32;
+    const int row0 = wrow0 + gid;
+    unsigned char *ws = &Ws[threadIdx.y][0][0];
+    const int lr = lane >> 3, lc = lane & 7; // loader role: row lr of each 4, bytes lc*16
+    const int spr = K / 32, bpr = K / 256;
+    const int nTiles = spr / 2; // 64-weight tiles (K % 256 == 0)
+    const int tb = min(nTiles, (int)blockIdx.y * kchunk);
+    const int te = min(nTiles, tb + kchunk);
+    float *dst = out + (size_t)blockIdx.y * N * M;
+    // Row q's super-blocks start at wb + q * rstr (only dereferenced for rows < M).
+    const unsigned char *wb = w + (size_t)row0 * bpr * 144;
+    const size_t rstr = (size_t)bpr * 144 * 8;
+    // Loader: row wrow0 + i*4 + lr, nibble bytes [lc*16, +16) of a super-block.
+    const unsigned char *lb = w + (size_t)(wrow0 + lr) * bpr * 144 + 16 + lc * 16;
+    const size_t lstr = (size_t)bpr * 144 * 4;
+    const signed char *xqb = xq + (size_t)gid * K + t4 * 8; // B operand: token cf*8 + gid
+    const int fx = t4 * 2 * spr;                             // fold tokens: cf*8 + t4*2 + j
+
+    float cacc[2][CF][4];
+#pragma unroll
+    for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
+
+    // Super-block header of each row: d, dmin and the 12 packed scale bytes.
+    float hd[NR], hm[NR];
+    unsigned int hy[NR], hz[NR], hw[NR];
+#pragma unroll
+    for (int q = 0; q < NR; ++q) {
+        hd[q] = 0.0f;
+        hm[q] = 0.0f;
+        hy[q] = hz[q] = hw[q] = 0u;
+    }
+
+    // tb / te are multiples of 4 tiles: whole super-blocks.
+    const int sb0 = tb >> 2, sb1 = te >> 2;
+    uint4 nx[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        nx[i] = make_uint4(0u, 0u, 0u, 0u);
+        if (sb0 < sb1 && wrow0 + i * 4 + lr < M)
+            nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)sb0 * 144);
+    }
+    for (int sbi = sb0; sbi < sb1; ++sbi) {
+        const size_t sboff = (size_t)sbi * 144;
+        // This super-block's nibbles into the slab (waits for its loads here)...
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * 128 + lc * 16) = nx[i];
+        // ...and the next one's loads go out now.
+        if (sbi + 1 < sb1) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (wrow0 + i * 4 + lr < M)
+                    nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + sboff + 144);
+        }
+#pragma unroll
+        for (int q = 0; q < NR; ++q)
+            if (row0 + q * 8 < M) {
+                // 144-byte super-blocks on a 16-aligned base: an aligned 16-byte load.
+                const uint4 h = *reinterpret_cast<const uint4 *>(wb + q * rstr + sboff);
+                hd[q] = rsl_f16_bits_to_f32((unsigned short)(h.x & 0xFFFFu));
+                hm[q] = rsl_f16_bits_to_f32((unsigned short)(h.x >> 16));
+                hy[q] = h.y;
+                hz[q] = h.z;
+                hw[q] = h.w;
+            }
+      for (int pp = 0; pp < 4; ++pp) {
+        const int gt = sbi * 8 + pp * 2;
+        const int so = pp * 2; // 0, 2, 4, 6
+        unsigned int nbw[NR][2];
+#pragma unroll
+        for (int q = 0; q < NR; ++q) {
+            const uint2 v =
+                *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * 128 + pp * 32 + t4 * 8);
+            nbw[q][0] = v.x;
+            nbw[q][1] = v.y;
+        }
+        const int sh = (so & 3) * 8; // bit offset of this tile's first sub-block scale byte
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const size_t koff = (size_t)(gt + sub) * 32;
+            int d[2][CF][4];
+#pragma unroll
+            for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) d[rf][cf][e] = 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int a0[2], a1[2], b0[CF];
+#pragma unroll
+                for (int rf = 0; rf < 2; ++rf) {
+                    const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
+                    a0[rf] = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
+                    a1[rf] = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+                }
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+                    b0[cf] = (cf * 8 + gid < N)
+                                 ? *reinterpret_cast<const int *>(xqb + (size_t)(cf * 8) * K + koff +
+                                                                  j * 4)
+                                 : 0;
+#pragma unroll
+                for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                            : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
+                              "=r"(d[rf][cf][3])
+                            : "r"(a0[rf]), "r"(a1[rf]), "r"(b0[cf]), "r"(d[rf][cf][0]),
+                              "r"(d[rf][cf][1]), "r"(d[rf][cf][2]), "r"(d[rf][cf][3]));
+            }
+#endif
+            // Per-row scales of this sub-block: get_scale_min_k4 on the packed bytes
+            // (hy = bytes 0..3, hz = 4..7, hw = 8..11). Which half of it applies is the
+            // same for the whole tile (sub-blocks 0..3 vs 4..7), so the branch is uniform.
+            float dsc_g[NR], dmn_g[NR];
+            const int sb = sh + sub * 8;
+#pragma unroll
+            for (int q = 0; q < NR; ++q) {
+                unsigned int sc, mn;
+                if (so < 4) {
+                    sc = (hy[q] >> sb) & 0x3Fu;
+                    mn = (hz[q] >> sb) & 0x3Fu;
+                } else {
+                    sc = ((hw[q] >> sb) & 0x0Fu) | (((hy[q] >> (sb + 6)) & 3u) << 4);
+                    mn = ((hw[q] >> (sb + 4)) & 0x0Fu) | (((hz[q] >> (sb + 6)) & 3u) << 4);
+                }
+                dsc_g[q] = hd[q] * (float)sc;
+                dmn_g[q] = hm[q] * (float)mn;
+            }
+            float xscl_t[CF][2], xsm_f[CF][2];
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const bool ok = cf * 8 + t4 * 2 + j < N;
+                    const int xi = fx + (cf * 8 + j) * spr + gt + sub;
+                    xscl_t[cf][j] = ok ? xs[xi] : 0.0f;
+                    xsm_f[cf][j] = ok ? (float)xsum[xi] : 0.0f;
+                }
+#pragma unroll
+            for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int gsel = e >> 1, tsel = e & 1;
+                        cacc[rf][cf][e] += xscl_t[cf][tsel] *
+                                           (dsc_g[rf * 2 + gsel] * (float)d[rf][cf][e] -
+                                            dmn_g[rf * 2 + gsel] * xsm_f[cf][tsel]);
+                    }
+        }
+      }
+    }
+
+#pragma unroll
+    for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int mg = row0 + rf * 16 + (e >> 1) * 8;
+                const int ng = cf * 8 + t4 * 2 + (e & 1);
+                if (mg < M && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
+            }
+}
+
+// Compute-capability major and SM count of `dev` (cached). The register-direct kernel
+// is raw sm_80+ mma.sync with no scalar form, so older parts keep the staged kernels; its
+// K-split aims for a number of blocks per SM.
+static void rsl_dev_caps(int dev, int *cc_major, int *sms) {
+    static int cc[16] = {0}, nsm[16] = {0};
+    *cc_major = 0;
+    *sms = 0;
+    if (dev < 0 || dev >= 16) return;
+    if (!cc[dev]) {
+        cudaDeviceProp p;
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            cc[dev] = p.major;
+            nsm[dev] = p.multiProcessorCount;
+        }
+    }
+    *cc_major = cc[dev];
+    *sms = nsm[dev];
+}
+
 // Add the K-split partials of the short-batch direct GEMM in split order:
 // out[i] = part[0][i] + part[1][i] + ... (fixed order, so the result is deterministic).
 __global__ void q4k_ksplit_reduce_kernel(const float *__restrict__ part,
@@ -3863,7 +4108,46 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             q4k_part_max = pe ? std::atoi(pe) : 64;
             if (q4k_part_max > 64) q4k_part_max = 64; // PART stages 64 columns
         }
-        if (q4k_fast && N <= q4k_part_max) {
+        // Up to 16 tokens: the register-direct kernel (see it). It aims for
+        // RUSTLLAMA_GEMM_Q4K_REG_BLOCKS blocks in flight (default 20 per SM: 16 warps
+        // resident at its register count, the rest queued behind them);
+        // RUSTLLAMA_GEMM_Q4K_REG=0 keeps every short batch on the staged kernel.
+        static int q4k_reg = -1, q4k_reg_blocks = -1;
+        if (q4k_reg < 0) {
+            const char *re1 = std::getenv("RUSTLLAMA_GEMM_Q4K_REG");
+            q4k_reg = (re1 && re1[0] == '0') ? 0 : 1;
+            const char *re2 = std::getenv("RUSTLLAMA_GEMM_Q4K_REG_BLOCKS");
+            q4k_reg_blocks = re2 ? std::atoi(re2) : 0;
+            if (q4k_reg_blocks < 0) q4k_reg_blocks = 0;
+        }
+        int dev_cc = 0, dev_sms = 0;
+        if (q4k_fast && q4k_reg && N <= 16) rsl_dev_caps(s->device, &dev_cc, &dev_sms);
+        if (q4k_fast && q4k_reg && N <= 16 && dev_cc >= 8) {
+            const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : 20 * dev_sms;
+            const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
+            const int rb = (M + 63) / 64;
+            int kchunk = nT;
+            int ks = rsl_gemm_ksplit_plan(rb, nT, cap, &kchunk);
+            if (ks > 1 && !rsl_gemm_ensure_kpart(s, (size_t)ks * N * M)) {
+                ks = 1;
+                kchunk = nT;
+            }
+            float *dst = ks > 1 ? s->q4k_kpart : out;
+            dim3 greg((unsigned)rb, (unsigned)ks);
+            dim3 breg(32, 2);
+            const unsigned char *wu = (const unsigned char *)w;
+            if (N <= 8)
+                gemm_q4_k_w8a8_mma_reg_kernel<1><<<greg, breg, 0, s->stream>>>(
+                    wu, xq, xs, xsum, dst, M, K, N, kchunk);
+            else
+                gemm_q4_k_w8a8_mma_reg_kernel<2><<<greg, breg, 0, s->stream>>>(
+                    wu, xq, xs, xsum, dst, M, K, N, kchunk);
+            if (ks > 1) {
+                const int nm = N * M;
+                q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
+                    s->q4k_kpart, out, nm, ks);
+            }
+        } else if (q4k_fast && N <= q4k_part_max) {
             // K-split (see the kernel): aim for ~ks_blocks blocks in flight — about what
             // the SMs hold at this kernel's shared-memory footprint — so a few-row weight
             // stops being a handful of long serial walks. 0 disables (one split).

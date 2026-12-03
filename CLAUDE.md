@@ -463,6 +463,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
+- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 16 tokens or fewer on the staged
+  short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
+  32-row warps, weights fetched in whole memory lines through a warp-private slab, no
+  block barriers; 15.7 -> 12.9 ms for an 8-token prefill of Qwen3-4B on an RTX 3070 Ti).
+  `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n>` overrides its K-split target (default 20 blocks
+  per SM).
 - `RUSTLLAMA_PREFILL_NOSYNC=0` — keep the per-launch device sync in the CUDA eager
   prefill block (default: the layer's ~16 kernels queue back to back on the one
   stream and the block syncs once before the host reads; the phase profiler always
