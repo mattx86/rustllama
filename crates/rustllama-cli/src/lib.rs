@@ -4849,6 +4849,8 @@ async fn serve(
     // any remaining ones alongside it. The loaded cap is bumped so none of
     // the explicitly-requested startup models is immediately LRU-evicted
     // (0 keeps the "unlimited registry" semantics).
+    // Byte budget of the embedding / rerank result caches (0 disables them).
+    rustllama_server::set_result_cache_mb(cfg.server.result_cache_mb);
     let (state, model_id_for_record): (AppState, Option<String>) = if loaded_startup.is_empty() {
         (
             AppState::empty(

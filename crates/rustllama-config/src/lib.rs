@@ -1247,6 +1247,12 @@ pub struct ServerConfig {
     /// the current default, which is always pinned). `0` disables the
     /// cap — the registry grows unbounded.
     pub max_loaded_models: u32,
+    /// Byte budget (MiB) of EACH result cache — embeddings, reranker scores:
+    /// results that are a pure function of (model, input tokens) are
+    /// remembered so a repeated input skips the encoder forward. Least-
+    /// recently-used entries are evicted past the budget; `0` disables the
+    /// caches. Default `32`. `RUSTLLAMA_RESULT_CACHE_MB` (env) wins.
+    pub result_cache_mb: u32,
     /// Number of concurrent generations a single model serves in
     /// parallel. **Default `4`.** On the OPT-IN paged engine
     /// (`fused_decode = true` — see [`Self::fused_decode`]) this sizes
@@ -1390,6 +1396,7 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             max_pending_per_model: 4,
             max_loaded_models: 4,
+            result_cache_mb: 32,
             // Default 4. On the OPT-IN paged engine (`fused_decode = true`) this
             // is the PagedBatchEngine's max_slots — up to 4 requests share ONE
             // paged KV pool + one fused decode tick, so slots are cheap (no

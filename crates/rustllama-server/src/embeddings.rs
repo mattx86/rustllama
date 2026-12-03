@@ -279,6 +279,13 @@ pub(crate) fn get_embedding_bundle(
     }
 }
 
+/// The byte-budgeted cache of embedding vectors (see [`crate::result_cache`]).
+fn embedding_cache() -> &'static crate::result_cache::ResultCache<BertModel, Vec<f32>> {
+    static CACHE: std::sync::OnceLock<crate::result_cache::ResultCache<BertModel, Vec<f32>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| crate::result_cache::ResultCache::new(|v| 4 * v.len() as u64))
+}
+
 /// Run `forward_embed` per pre-tokenized input batch on a blocking
 /// worker. Maps `BertForwardError` to the appropriate 400/500
 /// response (with `input_index` so the client can fix the offending
@@ -291,7 +298,16 @@ pub(crate) async fn embed_batches(
     let join = tokio::task::spawn_blocking(move || {
         let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(n_inputs);
         for (i, tokens) in batches.iter().enumerate() {
-            let v = model.forward_embed(tokens).map_err(|e| (i, e))?;
+            // An embedding is a pure function of (model, tokens): a repeated input
+            // (an unchanged RAG corpus, the same query) skips the encoder forward.
+            let v = match embedding_cache().get(&model, tokens) {
+                Some(v) => v,
+                None => {
+                    let v = model.forward_embed(tokens).map_err(|e| (i, e))?;
+                    embedding_cache().put(&model, tokens, &v);
+                    v
+                }
+            };
             vectors.push(v);
         }
         Ok::<_, (usize, BertForwardError)>(vectors)

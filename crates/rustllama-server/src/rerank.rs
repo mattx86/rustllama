@@ -222,6 +222,13 @@ pub(crate) fn get_reranker_bundle(
     }
 }
 
+/// The byte-budgeted cache of reranker scores (see [`crate::result_cache`]).
+fn score_cache() -> &'static crate::result_cache::ResultCache<BertModel, f32> {
+    static CACHE: std::sync::OnceLock<crate::result_cache::ResultCache<BertModel, f32>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| crate::result_cache::ResultCache::new(|_| 4))
+}
+
 /// Run `forward_classify` per batch on a blocking worker. Returns
 /// a per-input scalar score (the first logit of the classifier
 /// output — BGE-reranker is single-label, so it's the relevance
@@ -234,12 +241,19 @@ async fn classify_batches(
     let join = tokio::task::spawn_blocking(move || {
         let mut scores: Vec<f32> = Vec::with_capacity(n_inputs);
         for (i, tokens) in batches.iter().enumerate() {
+            // A score is a pure function of (model, tokens): the same
+            // (query, document) pair skips the encoder forward.
+            if let Some(score) = score_cache().get(&model, tokens) {
+                scores.push(score);
+                continue;
+            }
             let v = model.forward_classify(tokens).map_err(|e| (i, e))?;
             // For multi-label heads we take the first logit. Real
             // BGE-reranker ships `n_labels = 1` so this is the only
             // logit; for multi-label heads the convention is that
             // position 0 is the "relevance" class.
             let score = v.first().copied().unwrap_or(0.0);
+            score_cache().put(&model, tokens, &score);
             scores.push(score);
         }
         Ok::<_, (usize, BertForwardError)>(scores)

@@ -43,6 +43,9 @@ mod image_url;
 mod ollama;
 mod rag;
 mod rerank;
+mod result_cache;
+// Byte budget of the embedding / rerank result caches (`[server].result_cache_mb`).
+pub use result_cache::set_budget_mb as set_result_cache_mb;
 
 /// OpenAI `usage` field — emitted on every non-streaming response and in
 /// the final streaming chunk (when `stream_options.include_usage = true`).

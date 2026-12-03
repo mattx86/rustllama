@@ -229,7 +229,7 @@ commands in the chat REPL/TUI mirror this verb set):
   batch_size, kv_dtype (k_dtype overrides it), flash_attention, speculative_ngram,
   moe_placement, lock_ram_mb, `[inference.placement]`), `[server]`
   (bind_addr, **port 11434** default, api_key, require_auth_loopback,
-  max_loaded_models, `concurrency`, `max_pending_per_model`), `[ui]`,
+  max_loaded_models, `concurrency`, `max_pending_per_model`, `result_cache_mb`), `[ui]`,
   `[tuning]` (auto_apply_* flags, opportunistic_refine),
   `[embeddings]`, `[reranker]`.
 - **Auto context size:** `[inference].ctx_size` defaults to `0` = **AUTO**
@@ -415,6 +415,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   offload leaves in RAM; on a CPU-only host they are copied (mapped pages measured ~7%
   slower to compute from) unless the copy would not fit in free RAM, in which case
   the file is mapped (`accel::zerocopy_spill_rule`).
+- `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
+  reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
+  `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.
 - `RUSTLLAMA_PREFIX_CACHE_MB=<n>` — byte budget of each engine's cross-request prefix
   (KV snapshot) pool; `0` = uncapped. Default: an eighth of the RAM free at first
   use, clamped to 256 MiB ..= 4 GiB (a snapshot is ~295 KB per prompt token on a 4B
