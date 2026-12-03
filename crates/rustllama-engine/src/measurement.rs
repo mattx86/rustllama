@@ -858,6 +858,10 @@ pub struct KvDtypeMeasurementReport {
     pub candidates: Vec<KvDtypeCandidateResult>,
 }
 
+/// How much slower than the fastest coherent KV dtype a SMALLER one may measure and
+/// still be picked (median decode tok/s; run-to-run noise on a warm GPU is ~1-2%).
+pub const KV_DTYPE_SPEED_TOLERANCE: f64 = 0.03;
+
 impl KvDtypeMeasurementReport {
     /// Coherence-first KV dtype selection.
     ///
@@ -925,15 +929,24 @@ impl KvDtypeMeasurementReport {
         Some(eligible[0].0)
     }
 
-    /// Speed-first-if-it-fits KV dtype selection.
+    /// KV dtype selection: the SMALLEST type that passes the check and is not slower.
     ///
     /// Among candidates that stay coherent (top-1 agreement ≥
     /// `agreement_threshold` with the highest-precision reference —
-    /// same reference + coherence gate as [`Self::pick_coherence_first`]),
-    /// pick the **fastest** (highest median tok/s) whose KV cache fits
-    /// the memory budget. `kv_bytes(dt)` returns the estimated total
-    /// K+V cache size at the deployment context for dtype `dt`; a
-    /// candidate is eligible only when `kv_bytes(dt) <= budget_bytes`.
+    /// same reference + coherence gate as [`Self::pick_coherence_first`])
+    /// and whose KV cache fits the memory budget, take those within
+    /// [`KV_DTYPE_SPEED_TOLERANCE`] of the fastest median tok/s and pick
+    /// the one with the fewest bits per element (ties: the faster).
+    /// `kv_bytes(dt)` returns the estimated total K+V cache size at the
+    /// deployment context for dtype `dt`; a candidate is eligible only
+    /// when `kv_bytes(dt) <= budget_bytes`.
+    ///
+    /// So a smaller type wins exactly when it costs no speed: a host KV
+    /// type that is only STORAGE (the GPU attends over its own mirror —
+    /// f16 on the CUDA device paths) ties the f32 cache and is picked; a
+    /// type that still runs attention on quantized values and measures
+    /// half the tok/s is not, however small. This used to pick the
+    /// fastest outright, which kept a 2x larger cache for a 1% edge.
     ///
     /// Under memory pressure — when no coherent candidate fits — fall
     /// back to the smallest coherent dtype (identical to
@@ -941,11 +954,10 @@ impl KvDtypeMeasurementReport {
     /// coherent, memory-frugal pick rather than one that would OOM.
     ///
     /// `budget_bytes == 0` disables the fit gate (everything is treated
-    /// as fitting): callers pass `0` when they cannot determine a budget
-    /// and would rather honor the speed-first intent than guess.
+    /// as fitting): callers pass `0` when they cannot determine a budget.
     ///
     /// Returns `None` only if no candidate produced tokens at all.
-    pub fn pick_speed_first_if_fits(
+    pub fn pick_smallest_not_slower_if_fits(
         &self,
         agreement_threshold: f32,
         budget_bytes: u64,
@@ -989,14 +1001,20 @@ impl KvDtypeMeasurementReport {
             return Some(ref_dt);
         }
 
-        // Fastest coherent that fits the budget (0 = no gate).
+        // Coherent candidates that fit the budget (0 = no gate): the smallest of
+        // those within the speed tolerance of the fastest.
         let fits = |dt: KvDtype| budget_bytes == 0 || kv_bytes(dt) <= budget_bytes;
-        if let Some((dt, _, _)) = coherent
-            .iter()
-            .filter(|(dt, _, _)| fits(*dt))
-            .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
-        {
-            return Some(*dt);
+        let fitting: Vec<&(KvDtype, f32, f64)> =
+            coherent.iter().filter(|(dt, _, _)| fits(*dt)).collect();
+        if let Some(best) = fitting.iter().map(|c| c.2).reduce(f64::max) {
+            let floor = best * (1.0 - KV_DTYPE_SPEED_TOLERANCE);
+            if let Some((dt, _, _)) = fitting.iter().filter(|c| c.2 >= floor).min_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            }) {
+                return Some(*dt);
+            }
         }
 
         // Memory pressure: nothing coherent fits. Fall back to the
@@ -5874,7 +5892,7 @@ mod kv_coherence_tests {
         let base = 1_000_000; // 1 MB f16 base → F32 ≈ 2 MB
         let budget = 1_000_000_000; // 1 GB: everything fits
         assert_eq!(
-            report.pick_speed_first_if_fits(0.90, budget, |dt| kv_bytes_est(dt, base)),
+            report.pick_smallest_not_slower_if_fits(0.90, budget, |dt| kv_bytes_est(dt, base)),
             Some(KvDtype::F32)
         );
     }
@@ -5899,7 +5917,7 @@ mod kv_coherence_tests {
         // admits only Q4_0.
         let budget = 400_000;
         assert_eq!(
-            report.pick_speed_first_if_fits(0.90, budget, |dt| kv_bytes_est(dt, base)),
+            report.pick_smallest_not_slower_if_fits(0.90, budget, |dt| kv_bytes_est(dt, base)),
             Some(KvDtype::Q4_0)
         );
     }
@@ -5921,7 +5939,7 @@ mod kv_coherence_tests {
         let base = 1_000_000;
         let budget = 1; // nothing fits
         assert_eq!(
-            report.pick_speed_first_if_fits(0.90, budget, |dt| kv_bytes_est(dt, base)),
+            report.pick_smallest_not_slower_if_fits(0.90, budget, |dt| kv_bytes_est(dt, base)),
             Some(KvDtype::Q4_0)
         );
     }
@@ -5940,8 +5958,64 @@ mod kv_coherence_tests {
             ],
         };
         assert_eq!(
-            report.pick_speed_first_if_fits(0.90, 0, |_dt| u64::MAX),
+            report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
             Some(KvDtype::F32)
+        );
+    }
+
+    #[test]
+    fn smaller_type_wins_when_it_is_not_slower() {
+        // f16 host KV is storage-only on the device paths: it ties f32 (here 1%
+        // slower, inside the tolerance) and is half the cache -> picked. q8_0 is
+        // coherent but still runs attention on quantized KV at a third of the
+        // speed -> not picked, however small.
+        let report = KvDtypeMeasurementReport {
+            total_load_ms: 0.0,
+            winner: Some(KvDtype::F32),
+            winner_tps: 154.0,
+            candidates: vec![
+                mk(KvDtype::F32, 154.0, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::F16, 152.5, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::Q8_0, 46.0, Some(vec![1, 2, 3, 4])),
+            ],
+        };
+        assert_eq!(
+            report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
+            Some(KvDtype::F16)
+        );
+    }
+
+    #[test]
+    fn four_bit_is_the_pick_when_it_passes_and_costs_no_speed() {
+        let report = KvDtypeMeasurementReport {
+            total_load_ms: 0.0,
+            winner: Some(KvDtype::F16),
+            winner_tps: 156.0,
+            candidates: vec![
+                mk(KvDtype::F32, 154.0, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::F16, 156.0, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::Q8_0, 155.0, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::Q4_0, 155.5, Some(vec![1, 2, 3, 4])),
+            ],
+        };
+        assert_eq!(
+            report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
+            Some(KvDtype::Q4_0)
+        );
+        // ...but not when it fails the check: the smallest PASSING type wins.
+        let report = KvDtypeMeasurementReport {
+            total_load_ms: 0.0,
+            winner: Some(KvDtype::F16),
+            winner_tps: 156.0,
+            candidates: vec![
+                mk(KvDtype::F32, 154.0, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::F16, 156.0, Some(vec![1, 2, 3, 4])),
+                mk(KvDtype::Q4_0, 155.5, Some(vec![9, 9, 9, 9])),
+            ],
+        };
+        assert_eq!(
+            report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
+            Some(KvDtype::F16)
         );
     }
 
@@ -5961,7 +6035,8 @@ mod kv_coherence_tests {
         };
         let base = 1_000_000;
         assert_eq!(
-            report.pick_speed_first_if_fits(0.90, 1_000_000_000, |dt| kv_bytes_est(dt, base)),
+            report
+                .pick_smallest_not_slower_if_fits(0.90, 1_000_000_000, |dt| kv_bytes_est(dt, base)),
             Some(KvDtype::F32)
         );
     }

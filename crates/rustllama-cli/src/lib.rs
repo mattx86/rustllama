@@ -8062,11 +8062,11 @@ fn cmd_tune_kv_dtype(
         ((f16_base_for_fit as f64) * (dt.approx_bits_per_element() as f64) / 16.0) as u64
     };
 
-    // Speed-first-if-it-fits: fastest coherent dtype that fits the
-    // budget, falling back to the smallest coherent under memory
-    // pressure (see `pick_speed_first_if_fits`).
+    // The smallest coherent dtype that fits the budget and is not slower than
+    // the fastest one (within the tolerance), falling back to the smallest
+    // coherent under memory pressure (see `pick_smallest_not_slower_if_fits`).
     let chosen_pick =
-        report.pick_speed_first_if_fits(COHERENCE_THRESHOLD, kv_budget_bytes, kv_bytes_for);
+        report.pick_smallest_not_slower_if_fits(COHERENCE_THRESHOLD, kv_budget_bytes, kv_bytes_for);
     for c in &report.candidates {
         let name = kv_dtype_to_str(&c.kv_dtype);
         let bpe = c.kv_dtype.approx_bits_per_element();
@@ -8099,10 +8099,10 @@ fn cmd_tune_kv_dtype(
     }
     println!();
     // Selection ladder:
-    //   1. Speed-first-if-it-fits pick: the FASTEST coherent dtype
-    //      (≥COHERENCE_THRESHOLD agreement vs the reference) whose KV
-    //      cache fits the memory budget; smallest coherent under
-    //      memory pressure.
+    //   1. The SMALLEST coherent dtype (≥COHERENCE_THRESHOLD agreement vs
+    //      the reference) whose KV cache fits the memory budget and that
+    //      is not slower than the fastest one beyond the tolerance;
+    //      smallest coherent under memory pressure.
     //   2. Fall back to the pure tok/s winner if no candidate
     //      cleared the coherence bar.
     //   3. Else nothing ran — leave the config value as-is.
@@ -8115,8 +8115,9 @@ fn cmd_tune_kv_dtype(
                 let fits = kv_budget_bytes == 0 || kv_bytes_for(dt) <= kv_budget_bytes;
                 if fits {
                     format!(
-                        "speed-first: fastest dtype with ≥{:.0}% top-1 agreement vs {ref_s} that fits the memory budget",
-                        COHERENCE_THRESHOLD * 100.0
+                        "smallest dtype with ≥{:.0}% top-1 agreement vs {ref_s} that fits the memory budget and is within {:.0}% of the fastest",
+                        COHERENCE_THRESHOLD * 100.0,
+                        rustllama_engine::measurement::KV_DTYPE_SPEED_TOLERANCE * 100.0
                     )
                 } else {
                     format!(
