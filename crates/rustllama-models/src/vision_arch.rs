@@ -1880,7 +1880,12 @@ fn tensor_from_info(
     let bytes = gguf
         .tensor_bytes(name)
         .expect("tensor_bytes for known-present info");
-    let storage = Storage::CpuOwned(bytes.to_vec().into());
+    // Shared with any live tensor of the same dtype + shape + bytes (see
+    // `rustllama_tensor::dedup`) instead of a second copy.
+    let storage = Storage::CpuOwned(rustllama_tensor::intern_bytes(
+        rustllama_tensor::dedup_tag(&(info.dtype.as_str(), &info.dims)),
+        bytes.to_vec(),
+    ));
     let dtype =
         ggml_type_to_dtype(info.dtype).ok_or_else(|| VisionLoadError::UnsupportedTensorDtype {
             name: name.to_string(),

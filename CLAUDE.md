@@ -402,6 +402,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (`rustllama_server::TUNE_CHILD_ENV`); `maybe_first_load_autotune` is a no-op under
   it, so a stage's `model bench` measurement subprocess never starts a nested sweep.
 - `RUSTLLAMA_DISABLED_GPUS` — exclude specific GPUs from selection.
+- `RUSTLLAMA_TENSOR_DEDUP=0` — give every loaded tensor its own copy. Default: a
+  tensor byte-identical (same dtype + shape) to one already resident shares its
+  host allocation, and so its device buffer (`rustllama_tensor::dedup`) — the same
+  model under two names costs one model's RAM/VRAM. Whole tensors only: inside a
+  quantized tensor there is nothing to share (measured ≤0.2%).
 - `RUSTLLAMA_DISABLED_NPUS` — exclude specific NPUs by index (the NPU analog of
   `RUSTLLAMA_DISABLED_GPUS`); `RUSTLLAMA_NPU_ENABLED=0` sidelines all NPUs. NPUs
   are enumerated (Intel via OpenVINO, AMD via XRT; both dlopen'd, default-on) and

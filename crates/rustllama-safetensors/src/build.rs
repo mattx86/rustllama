@@ -679,12 +679,18 @@ fn converted_to_tensor(ct: ConvertedTensor) -> Tensor {
         ConvertedDtype::Q8_0Raw => Dtype::Q8_0Raw,
     };
     let strides = contiguous_strides(&ct.shape);
+    // Shared with any live tensor of the same dtype + shape + bytes (see
+    // `rustllama_tensor::dedup`) instead of a second copy.
+    let storage = Storage::CpuOwned(rustllama_tensor::intern_bytes(
+        rustllama_tensor::dedup_tag(&(std::mem::discriminant(&dtype), &ct.shape)),
+        ct.bytes,
+    ));
     Tensor {
         device: Device::Cpu,
         dtype,
         shape: ct.shape,
         strides,
-        storage: Storage::CpuOwned(Arc::<[u8]>::from(ct.bytes)),
+        storage,
         name: ct.gguf_name,
         // The safetensors / MLX converters emit the logical `[out, in]`
         // shape in `ct.shape` (see `convert.rs` transpose / `mlx.rs`).

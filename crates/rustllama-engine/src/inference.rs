@@ -1868,6 +1868,25 @@ impl ContiguousEngine {
             moe = moe_desc.as_deref().unwrap_or("none"),
             "model loaded — engine ready"
         );
+        // What this load did NOT load a second time: tensors byte-identical to ones
+        // already resident (another loaded model, a tied weight stored twice) share
+        // that allocation — and with it the device buffer the GPU caches key on it.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEEN_HITS: AtomicU64 = AtomicU64::new(0);
+            static SEEN_BYTES: AtomicU64 = AtomicU64::new(0);
+            let (hits, bytes) = rustllama_tensor::dedup_stats();
+            let h0 = SEEN_HITS.swap(hits, Ordering::Relaxed);
+            let b0 = SEEN_BYTES.swap(bytes, Ordering::Relaxed);
+            if hits > h0 {
+                tracing::info!(
+                    model_id = %model_id,
+                    tensors = hits - h0,
+                    shared_mb = bytes.saturating_sub(b0) >> 20,
+                    "tensor dedup: tensors identical to already-loaded ones share their \n                     memory (host and device) instead of being loaded again"
+                );
+            }
+        }
 
         // Drop the GGUF mmap now that `model` and `tokenizer` have
         // taken their owned copies of every byte they need. Holding

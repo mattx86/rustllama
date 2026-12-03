@@ -16,10 +16,12 @@ use half::f16;
 use rustllama_gguf::dequant;
 use rustllama_gguf::{GgmlType, Gguf, GgufError, TensorInfo};
 
+mod dedup;
 /// Apple MLX affine quantized-weight representation. Kept in its own
 /// module because an MLX weight is three sibling tensors (packed codes +
 /// scales + biases), which doesn't fit the single-`Storage` [`Tensor`].
 pub mod mlx_affine;
+pub use dedup::{dedup_stats, dedup_tag, intern_bytes};
 pub use mlx_affine::{
     MlxAffineBlobView, MlxAffineError, MlxAffineQuant, MLX_AFFINE_BLOB_HEADER_BYTES,
 };
@@ -1815,7 +1817,12 @@ fn load_tensor_bytes(
         dtype: target,
         strides: contiguous_strides(&shape),
         shape: shape.clone(),
-        storage: Storage::CpuOwned(bytes.into()),
+        // Shared with any live tensor of the same dtype + shape + bytes (another
+        // loaded model, a tied weight stored twice): see `dedup`.
+        storage: Storage::CpuOwned(intern_bytes(
+            dedup_tag(&(std::mem::discriminant(&target), &shape)),
+            bytes,
+        )),
         name: name.to_string(),
         // GGUF `ne` dims copied verbatim → shape is [in, out].
         dim_order: DimOrder::GgmlNe,
