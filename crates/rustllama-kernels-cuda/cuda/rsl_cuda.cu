@@ -51,9 +51,19 @@ static thread_local int g_rsl_cuda_capturing = 0;
 // the graph's real execution errors surface at cudaGraphLaunch + the single
 // stream sync after it (Feature 1b). When not capturing this is identical to
 // the original: cudaGetLastError then cudaDeviceSynchronize.
+//
+// Deferred-sync scope (this thread): while set, only the launch status is collected
+// and the per-launch device sync is skipped. The owner issues a whole chain of
+// launches on ONE stream (so they still execute in order) and syncs once itself;
+// execution faults surface at that sync. Unlike a capture nothing is baked, and a
+// lazy scratch that must be REPLACED mid-chain syncs first (rsl_q4k_ensure_scratch).
+static thread_local int g_rsl_cuda_nosync = 0;
+extern "C" void rsl_cuda_set_nosync(int v) { g_rsl_cuda_nosync = v; }
+
 static int rsl_cuda_check(const char *fn) {
     cudaError_t e = cudaGetLastError();
-    if (!g_rsl_cuda_capturing && e == cudaSuccess) e = cudaDeviceSynchronize();
+    if (!g_rsl_cuda_capturing && !g_rsl_cuda_nosync && e == cudaSuccess)
+        e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "[rsl-cuda] %s failed: %s\n", fn, cudaGetErrorString(e));
         ++g_rsl_cuda_errors;
@@ -2105,6 +2115,11 @@ __global__ void q4k_quant_act_kernel(const float *x, signed char *xq, float *xs,
 // keep the retained buffer out of any pool-trim path.
 static int rsl_q4k_ensure_scratch(rsl_cuda_stream *s, size_t need_xq, size_t need_xs,
                                   size_t need_xsum) {
+    // Deferred-sync scope: a GEMM queued earlier in this chain may still be reading the
+    // buffers about to be replaced — let the stream drain before freeing them.
+    if (g_rsl_cuda_nosync && (need_xq > s->q4k_act_xq_cap || need_xs > s->q4k_act_xs_cap ||
+                              need_xsum > s->q4k_xsum_cap))
+        cudaStreamSynchronize(s->stream);
     if (need_xq > s->q4k_act_xq_cap) {
         if (s->q4k_act_xq) cudaFree(s->q4k_act_xq);
         s->q4k_act_xq = nullptr;

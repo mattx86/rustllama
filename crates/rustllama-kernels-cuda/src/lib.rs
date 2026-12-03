@@ -253,6 +253,8 @@ extern "C" {
     fn rsl_cuda_graph_launch(exec: *mut c_void, s: *mut RslCudaStreamRaw) -> c_int;
     fn rsl_cuda_graph_destroy(graph: *mut c_void);
     fn rsl_cuda_graph_exec_destroy(exec: *mut c_void);
+    // Deferred-sync scope: suppress rsl_cuda_check's per-launch device sync (this thread).
+    fn rsl_cuda_set_nosync(v: c_int);
     fn rsl_cuda_matvec_ptq1_0_packed_f32(
         s: *mut RslCudaStreamRaw,
         w_bytes_dev: *const c_void,
@@ -2658,6 +2660,34 @@ pub fn clear_last_error() {
 // on success; the caller treats any failure as "fall back to the eager block".
 
 /// Begin capturing `stream` into a graph. `true` on success.
+/// RAII deferred-sync scope: while alive, kernel launches on this thread skip the
+/// per-launch `cudaDeviceSynchronize` in `rsl_cuda_check`; the owner syncs the stream
+/// itself before anything reads the results. Not a capture: nothing is baked and lazy
+/// device allocation stays legal.
+struct NoSyncGuard;
+
+impl NoSyncGuard {
+    fn new() -> Self {
+        // SAFETY: FFI; sets a thread-local flag.
+        unsafe { rsl_cuda_set_nosync(1) };
+        NoSyncGuard
+    }
+}
+
+impl Drop for NoSyncGuard {
+    fn drop(&mut self) {
+        // SAFETY: FFI; clears the thread-local flag.
+        unsafe { rsl_cuda_set_nosync(0) };
+    }
+}
+
+/// `RUSTLLAMA_PREFILL_NOSYNC=0` keeps the eager prefill block's per-launch device sync
+/// (default: one sync per layer). Read once.
+fn prefill_nosync_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_NOSYNC").map_or(true, |v| v != "0"))
+}
+
 fn graph_begin_capture(stream: &CudaStream) -> bool {
     // SAFETY: FFI; the stream handle is live for the call.
     unsafe { rsl_cuda_graph_begin_capture(stream.raw()) == 0 }
@@ -8796,6 +8826,13 @@ impl CudaMatvecCache {
         let mut gemm_ns = 0u64;
         let mut ffn_ns = 0u64;
         let mut tmark = std::time::Instant::now();
+        // The block queues ~16 kernels per layer; each launch used to end in a device
+        // sync (a host round trip of tens of microseconds — a third of a short prompt's
+        // prefill once the GEMMs are cheap). They all run on this one stream, in order,
+        // so the syncs are only needed where the HOST reads a result: before the drain
+        // helper starts (5b, already explicit) and before step 9's downloads. The
+        // profiler keeps the per-launch syncs (its buckets are host timers).
+        let nosync = (!prof && prefill_nosync_enabled()).then(NoSyncGuard::new);
         if upload_hidden
             && !self
                 .prefill_act
@@ -9182,6 +9219,11 @@ impl CudaMatvecCache {
         //    updated hidden (unless it stays resident for the next layer); h_norm2
         //    is downloaded only when the FFN runs on the HOST.
         {
+            // Deferred-sync scope: everything queued above must have run (and any
+            // execution fault surfaced) before the host reads below.
+            if nosync.is_some() && !stream_sync(&self.stream) {
+                return false;
+            }
             if drain.0.is_some() {
                 if !drain.finish() {
                     return false;

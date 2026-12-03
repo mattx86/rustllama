@@ -417,6 +417,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
+- `RUSTLLAMA_PREFILL_NOSYNC=0` — keep the per-launch device sync in the CUDA eager
+  prefill block (default: the layer's ~16 kernels queue back to back on the one
+  stream and the block syncs once before the host reads; the phase profiler always
+  keeps the per-launch syncs).
 - `RUSTLLAMA_NORM_V4=0` — step the CUDA RMSNorm / add+RMSNorm kernels back to the
   scalar 256-thread form (default: one float4 load per thread + warp-shuffle
   reduction — the per-token norms were latency-bound, not work-bound).
