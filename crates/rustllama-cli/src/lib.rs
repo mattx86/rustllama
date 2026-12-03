@@ -13413,7 +13413,7 @@ fn vram_capped_auto_ctx(
     if !rustllama_models::accel::cuda_active()
         || rustllama_models::accel::multi_gpu_mode_is_pipeline()
         || rustllama_models::accel::multi_gpu_mode_is_context()
-        || rustllama_models::accel::multi_gpu_plan_active()
+        || rustllama_models::accel::multi_gpu_plan_spans_devices()
     {
         // CP keeps the KV on HOST and streams per-step position blocks to the GPUs,
         // so its context is bounded by RAM, not VRAM — the single-GPU VRAM cap would

@@ -503,6 +503,11 @@ fn pp2_pipeline_gate_tracks_multi_device_stage_plan() {
         !pipeline_active(),
         "a 1-GPU stage plan must not trip the pipeline gate"
     );
+    assert!(multi_gpu_plan_active());
+    assert!(
+        !multi_gpu_plan_spans_devices(),
+        "a plan that names one device must keep the single-device fast paths"
+    );
 
     // A genuine 2-GPU stage split: the per-layer routing resolves correctly AND
     // the pipeline gate trips.
@@ -518,6 +523,7 @@ fn pp2_pipeline_gate_tracks_multi_device_stage_plan() {
         pipeline_active(),
         "a ≥2-GPU stage split must trip the pipeline gate"
     );
+    assert!(multi_gpu_plan_spans_devices());
 
     // Clearing the plan (model unload / reload) resets both gates.
     set_multi_gpu_plan(None);

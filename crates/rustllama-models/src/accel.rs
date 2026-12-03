@@ -2132,11 +2132,31 @@ pub fn set_multi_gpu_plan(plan: Option<std::sync::Arc<MultiGpuPlan>>) {
         .as_ref()
         .map(|p| p.is_pipeline() && p.distinct_gpu_count() >= 2)
         .unwrap_or(false);
+    let spans = plan
+        .as_ref()
+        .map(|p| p.distinct_gpu_count() >= 2)
+        .unwrap_or(false);
     if let Ok(mut slot) = MULTI_GPU_PLAN.write() {
         *slot = plan;
     }
     MULTI_GPU_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
     PIPELINE_ACTIVE.store(pipeline, std::sync::atomic::Ordering::Release);
+    MULTI_GPU_SPANS.store(spans, std::sync::atomic::Ordering::Release);
+}
+
+static MULTI_GPU_SPANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Does the installed plan put tensors on MORE THAN ONE device? `false` with no plan
+/// and for a plan whose every entry names the same device — which is what the
+/// automatic heat planner installs on a single-GPU box. Whole-model single-device
+/// fast paths (the whole-decode-step graph) must ask THIS, not
+/// [`multi_gpu_plan_active`]: gating them on "a plan exists" silently dropped a
+/// one-GPU model to the per-layer decode path whenever placement was left on AUTO
+/// with no cached winner (154 -> 113 tok/s on an RTX 3070 Ti) — including inside
+/// every tuner stage that measures decode before the placement stage has run.
+#[inline]
+pub fn multi_gpu_plan_spans_devices() -> bool {
+    MULTI_GPU_SPANS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Is a multi-GPU plan installed? Hot-path gate — one atomic load. `false`

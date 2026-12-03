@@ -12446,7 +12446,7 @@ impl LlamaModel {
             // all-layers f32 KV mirror there — the OOM we are splitting). Disable it so
             // the eager per-layer loop runs each layer on its stage device. CP likewise
             // needs the host attention path (position-split KV), so disable it there too.
-            && !crate::accel::multi_gpu_plan_active()
+            && !crate::accel::multi_gpu_plan_spans_devices()
             && !crate::accel::multi_gpu_mode_is_context()
             && crate::accel::dev_step_cuda_graph_enabled()
             // f32 or f16 host K/V, one type for the whole cache (the step drains every
