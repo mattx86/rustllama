@@ -12269,6 +12269,9 @@ impl LlamaModel {
         let d_q = n_heads * head_dim;
         let d_kv = n_kv_heads * head_dim;
         let d_ff = cfg.d_ff;
+        // RUSTLLAMA_PHASE_PROFILE host buckets for the decode token (10..=13).
+        let mut hmark = rustllama_kernels_cuda::phase_prof::host_mark();
+        let mut hwall = hmark;
 
         // Take ownership of each scratch buffer for the duration
         // of this call so the body's `&mut buf` / `&buf` patterns
@@ -12375,6 +12378,7 @@ impl LlamaModel {
         // kernels are the SAME as the per-layer graph, so it's fail-soft +
         // parity-probed on-device. On success `hidden` (post-stack) + the F32 host
         // KV caches are synced, and the per-layer loop is skipped (bound → 0).
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 10);
         let step_graph_ran = moe_cfg.is_none()
             && moe_blocks.is_none()
             && !self.weights.is_hybrid()
@@ -12454,6 +12458,7 @@ impl LlamaModel {
                 }
             };
 
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 11);
         for layer_idx in 0..(if step_graph_ran { 0 } else { n_layers_used }) {
             let block: &dyn AttnBlock = if let Some(mbs) = moe_blocks {
                 &mbs[layer_idx]
@@ -14045,6 +14050,7 @@ impl LlamaModel {
         }
 
         // ---- output norm + LM head ----
+        hmark = rustllama_kernels_cuda::phase_prof::host_mark();
         // `final_norm` is already pre-sized + zeroed from the
         // ForwardScratch take at the top of this function; we
         // overwrite it fully in the rmsnorm call below.
@@ -14097,6 +14103,8 @@ impl LlamaModel {
             matvec_tensor_dispatch(lm_head, &final_norm, logits_out, cfg.vocab_size, d);
         }
         self.finalize_logits(logits_out);
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 12);
+        rustllama_kernels_cuda::phase_prof::host_lap(&mut hwall, 13);
 
         kv.seq_len = kv.seq_len.max(cur_pos + 1);
 

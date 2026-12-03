@@ -2223,7 +2223,7 @@ pub mod phase_prof {
     // device phase above (scratch alloc + embed, the host KV-cache scatter, the final
     // hidden drain, the tail norm + LM head) plus the two enclosing walls (whole layer
     // loop, whole device-block call) so the remainder is attributable. Totals in ms.
-    pub const HOST_NAMES: [&str; 10] = [
+    pub const HOST_NAMES: [&str; 14] = [
         "embed + scratch alloc",
         "layer loop (wall)",
         "device block call (wall, incl. setup)",
@@ -2234,9 +2234,13 @@ pub mod phase_prof {
         "decode step: graph launch + sync",
         "decode step: K/V + hidden drain",
         "decode step call (wall, incl. lock)",
+        "decode token: embed + pre-graph setup",
+        "decode token: layer gather + step call",
+        "decode token: final norm + lm head",
+        "decode token: forward (wall)",
     ];
-    static HOST_NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-    static HOST_CALLS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static HOST_NS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+    static HOST_CALLS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
     /// Record `ns` against host bucket `idx` (see [`HOST_NAMES`]). No-op when disabled.
     pub fn add_host(idx: usize, ns: u64) {
         if enabled() && idx < HOST_NS.len() {

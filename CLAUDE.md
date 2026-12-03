@@ -417,6 +417,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
+- `RUSTLLAMA_NORM_V4=0` — step the CUDA RMSNorm / add+RMSNorm kernels back to the
+  scalar 256-thread form (default: one float4 load per thread + warp-shuffle
+  reduction — the per-token norms were latency-bound, not work-bound).
 - `RUSTLLAMA_PHASE_PROFILE=1` — `model bench` prints a per-phase prefill/decode
   split (device phases + host-side buckets, last run only).
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model

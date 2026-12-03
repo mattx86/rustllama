@@ -142,6 +142,74 @@ __global__ void rmsnorm_kernel(const float *x, const float *w, float *y,
     for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
 }
 
+// ---- Latency-shaped norms (float4 loads + warp-shuffle reduction) -----
+// A decode token runs 2 norms per layer over ONE row of d_model floats. The scalar
+// kernels above spend ~7 us on that (nsys, sm_86, d=2560) against a ~1-2 us floor for
+// a kernel this small: each of 256 threads walks d/256 elements one dependent load
+// at a time, twice, around an 8-barrier shared-memory tree. Here every thread issues
+// ONE float4 load (d/4 threads, so the whole row is in flight at once), the sum of
+// squares reduces by warp shuffles with two barriers, and the scale pass is one
+// float4 load pair + store. Same math; the reduction ORDER differs, so results match
+// the scalar kernels to rounding, not bit-for-bit (both are graded against the CPU
+// reference by tolerance). Needs d % 4 == 0 and 16-byte-aligned rows — the launchers
+// check and fall back to the scalar kernels. RUSTLLAMA_NORM_V4=0 steps back.
+static bool rsl_norm_v4_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_NORM_V4");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+static inline bool rsl_norm_v4_ok(const void *a, const void *b, const void *c,
+                                  const void *e, int d) {
+    const size_t bits = (size_t)a | (size_t)b | (size_t)c | (size_t)e;
+    return d >= 4 && (d & 3) == 0 && (bits & 15) == 0 && rsl_norm_v4_on();
+}
+// One thread per float4 where the row allows it; whole warps, 32..=1024.
+static inline int rsl_norm_v4_threads(int d) {
+    int t = ((d >> 2) + 31) & ~31;
+    return t < 32 ? 32 : (t > 1024 ? 1024 : t);
+}
+// Block total of one float per thread, returned to every thread. blockDim.x is a
+// multiple of 32 (<= 1024, so <= 32 warps); `sh` holds 32 floats.
+__device__ __forceinline__ float rsl_block_sum(float v, float *sh) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    if (lane == 0) sh[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < nwarps ? sh[lane] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+        if (lane == 0) sh[0] = t;
+    }
+    __syncthreads();
+    return sh[0];
+}
+
+__global__ void rmsnorm_v4_kernel(const float *x, const float *w, float *y,
+                                  int d, float eps) {
+    const int row = blockIdx.x;
+    const float4 *xr = reinterpret_cast<const float4 *>(x + (size_t)row * d);
+    const float4 *wr = reinterpret_cast<const float4 *>(w);
+    float4 *yr = reinterpret_cast<float4 *>(y + (size_t)row * d);
+    const int d4 = d >> 2;
+    __shared__ float sh[32];
+    float local = 0.f;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 v = xr[i];
+        local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 v = xr[i];
+        const float4 g = wr[i];
+        yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                            v.w * inv * g.w);
+    }
+}
+
 extern "C" int rsl_cuda_rmsnorm_f32(const float *x, const float *w, float *y,
                                     int n_rows, int d, float eps) {
     if (d <= 0 || n_rows <= 0) return -1;
@@ -7028,6 +7096,34 @@ __global__ void add_rmsnorm_f32_kernel(float *hidden, const float *branch,
     for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = hr[i] * inv * w[i];
 }
 
+// float4 / warp-shuffle form of the kernel above (see rmsnorm_v4_kernel).
+__global__ void add_rmsnorm_v4_kernel(float *hidden, const float *branch,
+                                      const float *w, float *y_norm, int d,
+                                      float eps) {
+    const int row = blockIdx.x;
+    float4 *hr = reinterpret_cast<float4 *>(hidden + (size_t)row * d);
+    const float4 *br = reinterpret_cast<const float4 *>(branch + (size_t)row * d);
+    const float4 *wr = reinterpret_cast<const float4 *>(w);
+    float4 *yr = reinterpret_cast<float4 *>(y_norm + (size_t)row * d);
+    const int d4 = d >> 2;
+    __shared__ float sh[32];
+    float local = 0.f;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 a = hr[i];
+        const float4 b = br[i];
+        const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        hr[i] = v;
+        local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 v = hr[i];
+        const float4 g = wr[i];
+        yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                            v.w * inv * g.w);
+    }
+}
+
 extern "C" int rsl_cuda_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden,
                                         const float *branch, const float *w,
                                         float *y_norm, int n_rows, int d,
@@ -7035,6 +7131,11 @@ extern "C" int rsl_cuda_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden,
     if (!s || !hidden || !branch || !w || !y_norm || n_rows <= 0 || d <= 0)
         return -1;
     cudaSetDevice(s->device);
+    if (rsl_norm_v4_ok(hidden, branch, w, y_norm, d)) {
+        add_rmsnorm_v4_kernel<<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+            hidden, branch, w, y_norm, d, eps);
+        return rsl_cuda_check("rsl_cuda_add_rmsnorm_f32");
+    }
     int threads = d < 256 ? d : 256;
     // round threads up to a power of two <= 256 for the reduction tree
     int t = 1;
@@ -7481,7 +7582,11 @@ extern "C" int rsl_cuda_rmsnorm_dev_f32(rsl_cuda_stream *s, const float *x,
                                         int d, float eps) {
     if (!s || !x || !w || !y || n_rows <= 0 || d <= 0) return -1;
     cudaSetDevice(s->device);
-    rmsnorm_kernel<<<n_rows, 256, 0, s->stream>>>(x, w, y, d, eps);
+    if (rsl_norm_v4_ok(x, w, y, y, d))
+        rmsnorm_v4_kernel<<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(x, w, y,
+                                                                            d, eps);
+    else
+        rmsnorm_kernel<<<n_rows, 256, 0, s->stream>>>(x, w, y, d, eps);
     return rsl_cuda_check("rsl_cuda_rmsnorm_dev_f32");
 }
 
