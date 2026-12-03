@@ -3416,7 +3416,10 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
 // gemm_q4_k_w8a8_mma_kernel, but staged from the compact weight (no repack) and with the
 // nibble->int8 expansion done INLINE in the MMA weight-load — no `As` buffer, no expand
 // pass. Block = BM(64) x BN(128), 8 warps.
-template <bool FAST>
+// PART (template) = the short-batch variant: see `ncf` below. A separate instantiation
+// because the per-fragment branches cost the full-tile kernel ~6% (pp512 157 -> 167 ms
+// on sm_86) when they are compiled into it.
+template <bool FAST, bool PART = false>
 __global__ void __launch_bounds__(8 * 32, 2)
     gemm_q4_k_w8a8_mma_direct_kernel(const unsigned char *__restrict__ w,
                                      const signed char *__restrict__ xq,
@@ -3447,6 +3450,12 @@ __global__ void __launch_bounds__(8 * 32, 2)
     const int wtok0 = (warpId % WCOLS) * WN;
     const int gid = lane >> 2;
     const int t4 = lane & 3;
+    // Column fragments (8 tokens each) of this warp's 32-token tile that hold real
+    // tokens. A short batch (a chat turn appended to a cached prefix) leaves most of
+    // the 128-column tile empty; those fragments' activations are staged as zeros and
+    // their outputs are never stored, so their MMA + fold are skipped — bit-identical
+    // for the stored columns. Only the PART instantiation carries the branches.
+    const int ncf = PART ? min(CF, max(0, (N - tokBase - wtok0 + 7) / 8)) : CF;
 
     float cacc[RF][CF][4];
 #pragma unroll
@@ -3481,6 +3490,7 @@ __global__ void __launch_bounds__(8 * 32, 2)
         const int sdc = FAST ? ((gt >> 3) & 1) : cur; // scale buffer + sub offset of this tile
         const int so = FAST ? (gt & 7) : 0;
         for (int sub = 0; sub < nsub; ++sub) {
+            if (PART && ncf == 0) break; // no real token in this warp's tile (still joins the barrier)
             const int kb = sub * 32;
             int d[RF][CF][4];
 #pragma unroll
@@ -3507,12 +3517,15 @@ __global__ void __launch_bounds__(8 * 32, 2)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf) {
                     const int n = wtok0 + cf * 8 + gid;
-                    b0[cf] = *reinterpret_cast<const int *>(&Bs[cur][n][kb + kk + t4 * 4]);
+                    b0[cf] = (!PART || cf < ncf)
+                                 ? *reinterpret_cast<const int *>(&Bs[cur][n][kb + kk + t4 * 4])
+                                 : 0;
                 }
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf) {
+                        if (PART && cf >= ncf) continue;
                         asm volatile(
                             "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
                             "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
@@ -3557,6 +3570,7 @@ __global__ void __launch_bounds__(8 * 32, 2)
             float xscl_t[CF][2], xsm_f[CF][2];
 #pragma unroll
             for (int cf = 0; cf < CF; ++cf) {
+                if (PART && cf >= ncf) continue;
                 const int t0 = wtok0 + cf * 8 + t4 * 2;
                 xscl_t[cf][0] = xscl[cur][t0][sub];
                 xsm_f[cf][0] = (float)xsm[cur][t0][sub];
@@ -3569,6 +3583,7 @@ __global__ void __launch_bounds__(8 * 32, 2)
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
+                        if (PART && cf >= ncf) continue;
                         const int gsel = e >> 1, tsel = e & 1;
                         cacc[rf][cf][e] += xscl_t[cf][tsel] *
                                            (dsc_g[rf][gsel] * (float)d[rf][cf][e] -
@@ -3639,7 +3654,20 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
     q4k_quant_act_kernel<<<qg, qb, 0, s->stream>>>(x, xq, xs, xsum, (int)ne);
     // Fused direct-Q4_K MMQ (opt-in): read the compact weight straight in the GEMM and
     // SKIP the int8 repack entirely (no 104ms cold pass, no ~3.3GB persistent duplicate).
-    const bool q4k_direct = rsl_q4k_direct_on() && N >= 128;
+    // The direct kernel serves EVERY batch size. It used to be gated to N >= 128, which
+    // sent a short batch (a chat turn appended to a cached prefix) through the repack
+    // path below: a ~3.3 GB int8 duplicate of the weights (which does not fit beside a
+    // 4B model + KV mirrors on an 8 GB card: 182 out-of-memory fallbacks in one short
+    // serve session) feeding a 64x64 tile at ~220 us per call. Direct is 1.5-1.8x
+    // faster there and allocates nothing. RUSTLLAMA_GEMM_Q4K_DIRECT_MIN_N=<n> restores
+    // a gate (A/B).
+    static int q4k_direct_min_n = -1;
+    if (q4k_direct_min_n < 0) {
+        const char *me = std::getenv("RUSTLLAMA_GEMM_Q4K_DIRECT_MIN_N");
+        const int mv = me ? std::atoi(me) : 1;
+        q4k_direct_min_n = mv < 1 ? 1 : mv;
+    }
+    const bool q4k_direct = rsl_q4k_direct_on() && N >= q4k_direct_min_n;
     // Look up / build the cached int8 weight repack for the cp.async path, keyed by
     // the weight device ptr (stable across a model's lifetime; reset on reload via
     // rsl_cuda_q8_0_repack_reset). A malloc/launch failure leaves wq null → fail-
@@ -3737,7 +3765,17 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             const char *fe = std::getenv("RUSTLLAMA_GEMM_Q4K_FAST");
             q4k_fast = (fe && fe[0] == '0') ? 0 : 1;
         }
-        if (q4k_fast)
+        // Short batch (one tile, at most half of it real tokens): the variant that skips
+        // the empty column fragments. Above that the plain kernel is faster.
+        static int q4k_part_max = -1;
+        if (q4k_part_max < 0) {
+            const char *pe = std::getenv("RUSTLLAMA_GEMM_Q4K_PART_MAX_N");
+            q4k_part_max = pe ? std::atoi(pe) : 64;
+        }
+        if (q4k_fast && N <= q4k_part_max)
+            gemm_q4_k_w8a8_mma_direct_kernel<true, true><<<gmma, bmma, 0, s->stream>>>(
+                (const unsigned char *)w, xq, xs, xsum, out, M, K, N);
+        else if (q4k_fast)
             gemm_q4_k_w8a8_mma_direct_kernel<true><<<gmma, bmma, 0, s->stream>>>(
                 (const unsigned char *)w, xq, xs, xsum, out, M, K, N);
         else
