@@ -12509,39 +12509,52 @@ pub fn try_decode_attn_block_cuda_f32(
     g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
-    let ok = unsafe {
+    // (These per-layer blocks write their K/V rows into an f32 host cache themselves;
+    // only the seed goes through the dtype-generic slab view.)
+    let seeded = unsafe {
         g.seed_attn_mirror_f32(
-            layer_idx, k_cache, v_cache, pos, n_kv_heads, head_dim, max_ctx, n_layers,
-        ) && g.decode_attn_block_f32(
-            (kq, qb.as_ptr() as usize, qb),
-            (kk, kb.as_ptr() as usize, kb),
-            (kv, vb.as_ptr() as usize, vb),
-            (ko, ob.as_ptr() as usize, ob),
-            attn_norm,
-            post_norm,
-            q_norm,
-            k_norm,
-            inv_freq,
-            hidden,
-            h_norm2,
-            k_buf,
-            v_buf,
-            n_heads,
+            layer_idx,
+            ck::HostKvRef::F32(&k_cache[..]),
+            ck::HostKvRef::F32(&v_cache[..]),
+            pos,
             n_kv_heads,
             head_dim,
-            d_model,
-            pos,
             max_ctx,
             n_layers,
-            layer_idx,
-            rms_eps,
-            window as i32,
-            softcap,
-            ffn_dev,
-            upload_hidden,
-            download_hidden,
-            q4k_w4a8_enabled(),
         )
+    };
+    let ok = unsafe {
+        seeded
+            && g.decode_attn_block_f32(
+                (kq, qb.as_ptr() as usize, qb),
+                (kk, kb.as_ptr() as usize, kb),
+                (kv, vb.as_ptr() as usize, vb),
+                (ko, ob.as_ptr() as usize, ob),
+                attn_norm,
+                post_norm,
+                q_norm,
+                k_norm,
+                inv_freq,
+                hidden,
+                h_norm2,
+                k_buf,
+                v_buf,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                d_model,
+                pos,
+                max_ctx,
+                n_layers,
+                layer_idx,
+                rms_eps,
+                window as i32,
+                softcap,
+                ffn_dev,
+                upload_hidden,
+                download_hidden,
+                q4k_w4a8_enabled(),
+            )
     };
     if ok {
         // Append this token's post-RoPE K/V into the host KV cache at `pos`
@@ -12605,8 +12618,9 @@ pub fn try_prefill_attn_block_cuda_f32(
     inv_freq: &[f32],
     hidden: &mut [f32],  // [n_new * d_model]
     h_norm2: &mut [f32], // [n_new * d_model] scratch
-    k_cache: &mut [f32], // layer's host head-major F32 K cache (new columns written)
-    v_cache: &mut [f32],
+    // The layer's host head-major K / V cache (new columns written), f32 or f16.
+    k_cache: ck::HostKv<'_>,
+    v_cache: ck::HostKv<'_>,
     dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
     n_heads: usize,
     n_kv_heads: usize,
@@ -12693,7 +12707,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     // prefill-TC and decode read it). Gated to 16-aligned head_dim + TC prefill.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
-    g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
+    g.bind_attn_kv(layer_idx, k_cache.addr());
     let mut hmark = ck::phase_prof::host_mark();
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
@@ -12864,38 +12878,51 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror. The graph
     // method seeds the mirror's prefill history then captures + replays the block.
-    let ok = unsafe {
+    // (These per-layer blocks write their K/V rows into an f32 host cache themselves;
+    // only the seed goes through the dtype-generic slab view.)
+    let seeded = unsafe {
         g.seed_attn_mirror_f32(
-            layer_idx, k_cache, v_cache, pos, n_kv_heads, head_dim, max_ctx, n_layers,
-        ) && g.decode_attn_block_f32_graph(
-            (kq, qb.as_ptr() as usize, qb),
-            (kk, kb.as_ptr() as usize, kb),
-            (kv, vb.as_ptr() as usize, vb),
-            (ko, ob.as_ptr() as usize, ob),
-            attn_norm,
-            post_norm,
-            q_norm,
-            k_norm,
-            inv_freq,
-            hidden,
-            h_norm2,
-            k_buf,
-            v_buf,
-            n_heads,
+            layer_idx,
+            ck::HostKvRef::F32(&k_cache[..]),
+            ck::HostKvRef::F32(&v_cache[..]),
+            pos,
             n_kv_heads,
             head_dim,
-            d_model,
-            pos,
             max_ctx,
             n_layers,
-            layer_idx,
-            rms_eps,
-            window as i32,
-            softcap,
-            ffn_dev,
-            upload_hidden,
-            download_hidden,
         )
+    };
+    let ok = unsafe {
+        seeded
+            && g.decode_attn_block_f32_graph(
+                (kq, qb.as_ptr() as usize, qb),
+                (kk, kb.as_ptr() as usize, kb),
+                (kv, vb.as_ptr() as usize, vb),
+                (ko, ob.as_ptr() as usize, ob),
+                attn_norm,
+                post_norm,
+                q_norm,
+                k_norm,
+                inv_freq,
+                hidden,
+                h_norm2,
+                k_buf,
+                v_buf,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                d_model,
+                pos,
+                max_ctx,
+                n_layers,
+                layer_idx,
+                rms_eps,
+                window as i32,
+                softcap,
+                ffn_dev,
+                upload_hidden,
+                download_hidden,
+            )
     };
     if ok {
         // Append this token's post-RoPE K/V into the host KV cache at `pos`
@@ -12991,8 +13018,8 @@ pub fn make_step_layer<'a>(
 pub fn try_decode_step_cuda_graph_f32(
     layers: &[ck::StepLayer],
     hidden: &mut [f32],
-    k_caches: &mut [&mut [f32]],
-    v_caches: &mut [&mut [f32]],
+    k_caches: &mut [ck::HostKv<'_>],
+    v_caches: &mut [ck::HostKv<'_>],
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -13023,7 +13050,7 @@ pub fn try_decode_step_cuda_graph_f32(
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
     for (i, kc) in k_caches.iter().enumerate() {
-        g.bind_attn_kv(i, kc.as_ptr() as usize);
+        g.bind_attn_kv(i, kc.addr());
     }
     // Select the software-pipelined decode-flash kernel per the on-device verdict,
     // BEFORE the first capture so the graph records the chosen kernel (the pipe win
@@ -13084,8 +13111,8 @@ pub fn try_decode_step_cuda_graph_f32(
 pub fn try_prefill_step_cuda_graph_f32(
     layers: &[ck::StepLayer],
     hidden: &mut [f32],
-    k_caches: &mut [&mut [f32]],
-    v_caches: &mut [&mut [f32]],
+    k_caches: &mut [ck::HostKv<'_>],
+    v_caches: &mut [ck::HostKv<'_>],
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -13111,7 +13138,7 @@ pub fn try_prefill_step_cuda_graph_f32(
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
     for (i, kc) in k_caches.iter().enumerate() {
-        g.bind_attn_kv(i, kc.as_ptr() as usize);
+        g.bind_attn_kv(i, kc.addr());
     }
     // Same batched device-I/O GEMM selection the eager prefill block makes, so the
     // captured GEMMs take the per-model-verdict-selected path (W8A8-TC / f32), incl.

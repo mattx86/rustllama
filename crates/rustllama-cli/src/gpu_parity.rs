@@ -10738,7 +10738,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     // POS-write + flash re-run independently. window/softcap = this case.
                     let ok = unsafe {
                         cache.seed_attn_mirror_f32(
-                            0, &kcache, &vcache, POS, N_KV, HEAD_DIM, MAX_CTX, 1,
+                            0,
+                            ck::HostKvRef::F32(&kcache),
+                            ck::HostKvRef::F32(&vcache),
+                            POS,
+                            N_KV,
+                            HEAD_DIM,
+                            MAX_CTX,
+                            1,
                         ) && cache.decode_attn_block_f32_graph(
                             (ck::CudaPackedKind::Q4_K, wq.as_ptr() as usize, &wq),
                             (ck::CudaPackedKind::Q4_K, wk.as_ptr() as usize, &wk),
@@ -10966,53 +10973,61 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 // call; cache owns the stream + mirror. n_layers=1, layer 0,
                 // passthrough window/softcap, dense FFN captured in the graph.
                 let ok = unsafe {
-                    cache.seed_attn_mirror_f32(0, &kcache, &vcache, POS, N_KV, HEAD_DIM, MAX_CTX, 1)
-                        && cache.decode_attn_block_f32_graph(
-                            (ck::CudaPackedKind::Q4_K, wq.as_ptr() as usize, &wq),
-                            (ck::CudaPackedKind::Q4_K, wk.as_ptr() as usize, &wk),
-                            (ck::CudaPackedKind::Q4_K, wv.as_ptr() as usize, &wv),
-                            (ck::CudaPackedKind::Q4_K, wo.as_ptr() as usize, &wo),
-                            &attn_norm,
-                            &ffn_norm,
-                            None,
-                            None,
-                            &inv_freq,
-                            &mut hidden_dev,
-                            &mut hnorm2_dev,
-                            &mut k_row,
-                            &mut v_row,
-                            N_HEADS,
-                            N_KV,
-                            HEAD_DIM,
-                            D_MODEL,
-                            POS,
-                            MAX_CTX,
-                            1,
-                            0,
-                            EPS,
-                            0,
-                            0.0,
-                            Some((
-                                (
-                                    ck::CudaPackedKind::Q4_K,
-                                    wg.as_ptr() as usize,
-                                    wg.as_slice(),
-                                ),
-                                (
-                                    ck::CudaPackedKind::Q4_K,
-                                    wu.as_ptr() as usize,
-                                    wu.as_slice(),
-                                ),
-                                (
-                                    ck::CudaPackedKind::Q4_K,
-                                    wd.as_ptr() as usize,
-                                    wd.as_slice(),
-                                ),
-                                D_FF,
-                            )),
-                            true,
-                            true,
-                        )
+                    cache.seed_attn_mirror_f32(
+                        0,
+                        ck::HostKvRef::F32(&kcache),
+                        ck::HostKvRef::F32(&vcache),
+                        POS,
+                        N_KV,
+                        HEAD_DIM,
+                        MAX_CTX,
+                        1,
+                    ) && cache.decode_attn_block_f32_graph(
+                        (ck::CudaPackedKind::Q4_K, wq.as_ptr() as usize, &wq),
+                        (ck::CudaPackedKind::Q4_K, wk.as_ptr() as usize, &wk),
+                        (ck::CudaPackedKind::Q4_K, wv.as_ptr() as usize, &wv),
+                        (ck::CudaPackedKind::Q4_K, wo.as_ptr() as usize, &wo),
+                        &attn_norm,
+                        &ffn_norm,
+                        None,
+                        None,
+                        &inv_freq,
+                        &mut hidden_dev,
+                        &mut hnorm2_dev,
+                        &mut k_row,
+                        &mut v_row,
+                        N_HEADS,
+                        N_KV,
+                        HEAD_DIM,
+                        D_MODEL,
+                        POS,
+                        MAX_CTX,
+                        1,
+                        0,
+                        EPS,
+                        0,
+                        0.0,
+                        Some((
+                            (
+                                ck::CudaPackedKind::Q4_K,
+                                wg.as_ptr() as usize,
+                                wg.as_slice(),
+                            ),
+                            (
+                                ck::CudaPackedKind::Q4_K,
+                                wu.as_ptr() as usize,
+                                wu.as_slice(),
+                            ),
+                            (
+                                ck::CudaPackedKind::Q4_K,
+                                wd.as_ptr() as usize,
+                                wd.as_slice(),
+                            ),
+                            D_FF,
+                        )),
+                        true,
+                        true,
+                    )
                 };
                 if !ok {
                     cu_emit(name, "SKIP", "whole-layer-graph-declined");
@@ -11293,10 +11308,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     })
                     .collect();
                 let mut hidden_dev = hidden0.clone();
-                let mut kc_refs: Vec<&mut [f32]> =
-                    kcaches.iter_mut().map(|c| c.as_mut_slice()).collect();
-                let mut vc_refs: Vec<&mut [f32]> =
-                    vcaches.iter_mut().map(|c| c.as_mut_slice()).collect();
+                let mut kc_refs: Vec<ck::HostKv<'_>> = kcaches
+                    .iter_mut()
+                    .map(|c| ck::HostKv::F32(c.as_mut_slice()))
+                    .collect();
+                let mut vc_refs: Vec<ck::HostKv<'_>> = vcaches
+                    .iter_mut()
+                    .map(|c| ck::HostKv::F32(c.as_mut_slice()))
+                    .collect();
                 // SAFETY: weight + norm slices in `lws` outlive the call; host KV
                 // caches sized d_kv*max_ctx; pos < max_ctx.
                 let ok = unsafe {
@@ -11579,10 +11598,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 let mut vcaches: Vec<Vec<f32>> = (0..N_LAYERS)
                     .map(|_| vec![0f32; N_KV * MAX_CTX * HEAD_DIM])
                     .collect();
-                let mut kc_refs: Vec<&mut [f32]> =
-                    kcaches.iter_mut().map(|c| c.as_mut_slice()).collect();
-                let mut vc_refs: Vec<&mut [f32]> =
-                    vcaches.iter_mut().map(|c| c.as_mut_slice()).collect();
+                let mut kc_refs: Vec<ck::HostKv<'_>> = kcaches
+                    .iter_mut()
+                    .map(|c| ck::HostKv::F32(c.as_mut_slice()))
+                    .collect();
+                let mut vc_refs: Vec<ck::HostKv<'_>> = vcaches
+                    .iter_mut()
+                    .map(|c| ck::HostKv::F32(c.as_mut_slice()))
+                    .collect();
                 // SAFETY: weight + norm slices in `lws` outlive the call; host KV
                 // caches sized N_KV*MAX_CTX*HEAD_DIM; kv_len_base 0 + N_NEW <= MAX_CTX.
                 let ok = unsafe {

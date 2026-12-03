@@ -261,6 +261,13 @@ commands in the chat REPL/TUI mirror this verb set):
   `tune --batch-size` sweep can bank a per-(system,model) winner — the sweep now
   engages the batched device-resident path (`set_prefill_batched`) so it measures
   where chunk size actually matters.
+- **Host K/V type on CUDA:** the device-resident blocks attend over their own device
+  mirror; the host K/V cache is only where a token's K/V is written back and what the
+  mirror is re-seeded from. So `kv_dtype = "f32"` or `"f16"` is a STORAGE choice there
+  (`rustllama_kernels_cuda::HostKv`): f16 halves the host cache and the pooled prefix
+  snapshots, halves the bytes drained per layer, and gives byte-identical output (it
+  is exactly what an f16 mirror holds). Other KV dtypes still take the host attention
+  path; the per-layer (non-step-graph) decode blocks are f32-host only.
 - **VLM / vision:** set `[model].mmproj` to a paired vision-tower (mmproj) GGUF
   to enable image inputs on `/v1/chat/completions` (OpenAI `image_url` content
   blocks) and `chat --image`; the loader verifies projector/decoder dims and

@@ -2776,6 +2776,184 @@ unsafe fn graph_launch(exec: &CudaGraphExecHandle, stream: &CudaStream) -> bool 
 }
 
 /// Block until all queued stream work (incl. a graph launch) completes.
+/// One layer's HOST K (or V) slab as the device blocks see it: head-major
+/// `[n_kv_heads, max_ctx, head_dim]`, f32 or f16.
+///
+/// The device blocks never compute on the host cache. They attend over their own
+/// device mirror; the host slab is where a token's K/V is written back to, and what
+/// the mirror is re-seeded from (a restored prefix, another model's turn, a fallback).
+/// So the host element type is a STORAGE choice: an f16 slab is half the RAM, half
+/// the bytes drained back per token, and — the mirror being f16 on the fast path —
+/// exactly what the device already holds, so a re-seed reproduces it bit for bit.
+pub enum HostKv<'a> {
+    F32(&'a mut [f32]),
+    F16(&'a mut [u16]),
+}
+
+impl HostKv<'_> {
+    /// Elements in the slab.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F16(s) => s.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Bytes per element (4 or 2).
+    pub fn elem_bytes(&self) -> usize {
+        match self {
+            Self::F32(_) => 4,
+            Self::F16(_) => 2,
+        }
+    }
+    pub fn is_f16(&self) -> bool {
+        matches!(self, Self::F16(_))
+    }
+    /// Base address — the slab's identity (see `CudaMatvecCache::bind_attn_kv`).
+    pub fn addr(&self) -> usize {
+        match self {
+            Self::F32(s) => s.as_ptr() as usize,
+            Self::F16(s) => s.as_ptr() as usize,
+        }
+    }
+    /// The slab as raw bytes.
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `bytes`; any bit pattern is a valid f32 / u16.
+        unsafe {
+            match self {
+                Self::F32(s) => {
+                    std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, s.len() * 4)
+                }
+                Self::F16(s) => {
+                    std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, s.len() * 2)
+                }
+            }
+        }
+    }
+    /// A shorter-lived view of the same slab.
+    pub fn reborrow(&mut self) -> HostKv<'_> {
+        match self {
+            Self::F32(s) => HostKv::F32(s),
+            Self::F16(s) => HostKv::F16(s),
+        }
+    }
+    /// A read-only view of the same slab.
+    pub fn as_ref(&self) -> HostKvRef<'_> {
+        match self {
+            Self::F32(s) => HostKvRef::F32(s),
+            Self::F16(s) => HostKvRef::F16(s),
+        }
+    }
+    /// Store `src` — device rows of `src_f16` elements, as raw bytes — at element
+    /// `at`, converting when the element types differ.
+    fn store_from_device(&mut self, at: usize, src: &[u8], src_f16: bool) {
+        use half::slice::HalfFloatSliceExt;
+        match (self, src_f16) {
+            (Self::F32(s), false) => {
+                let n = src.len() / 4;
+                // SAFETY: plain bytes into f32s.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        s[at..at + n].as_mut_ptr() as *mut u8,
+                        n * 4,
+                    )
+                }
+            }
+            (Self::F16(s), true) => {
+                let n = src.len() / 2;
+                // SAFETY: plain bytes into u16s.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        s[at..at + n].as_mut_ptr() as *mut u8,
+                        n * 2,
+                    )
+                }
+            }
+            (Self::F32(s), true) => {
+                let n = src.len() / 2;
+                // SAFETY: `src` holds n f16 values (device buffers are aligned for u16).
+                let h = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const half::f16, n) };
+                h.convert_to_f32_slice(&mut s[at..at + n]);
+            }
+            (Self::F16(s), false) => {
+                let n = src.len() / 4;
+                // SAFETY: `src` holds n f32 values; the destination is n f16 (u16) values.
+                let (f, h) = unsafe {
+                    (
+                        std::slice::from_raw_parts(src.as_ptr() as *const f32, n),
+                        std::slice::from_raw_parts_mut(
+                            s[at..at + n].as_mut_ptr() as *mut half::f16,
+                            n,
+                        ),
+                    )
+                };
+                h.convert_from_f32_slice(f);
+            }
+        }
+    }
+}
+
+/// Read-only [`HostKv`]: what seeding the device mirror from the host cache takes.
+#[derive(Clone, Copy)]
+pub enum HostKvRef<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+}
+
+fn bytes_of_f32(s: &[f32]) -> &[u8] {
+    // SAFETY: f32s are plain bytes.
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+}
+fn bytes_of_u16(s: &[u16]) -> &[u8] {
+    // SAFETY: u16s are plain bytes.
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
+}
+
+impl<'a> HostKvRef<'a> {
+    /// Elements in the slab.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::F16(s) => s.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Elements `[at, at + n)` as the bytes a device buffer of `dst_f16` elements
+    /// takes: borrowed when the element types match, converted otherwise.
+    fn rows_for_device(&self, at: usize, n: usize, dst_f16: bool) -> std::borrow::Cow<'a, [u8]> {
+        use half::slice::HalfFloatSliceExt;
+        use std::borrow::Cow;
+        match (self, dst_f16) {
+            (Self::F32(s), false) => Cow::Borrowed(&bytes_of_f32(s)[at * 4..(at + n) * 4]),
+            (Self::F16(s), true) => Cow::Borrowed(&bytes_of_u16(s)[at * 2..(at + n) * 2]),
+            (Self::F32(s), true) => {
+                let mut h = vec![half::f16::ZERO; n];
+                h.convert_from_f32_slice(&s[at..at + n]);
+                // SAFETY: f16 is a transparent u16; plain bytes.
+                let b = unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, n * 2) };
+                Cow::Owned(b.to_vec())
+            }
+            (Self::F16(s), false) => {
+                // SAFETY: f16 is a transparent u16.
+                let h = unsafe {
+                    std::slice::from_raw_parts(s[at..at + n].as_ptr() as *const half::f16, n)
+                };
+                let mut f = vec![0f32; n];
+                h.convert_to_f32_slice(&mut f);
+                // SAFETY: plain bytes.
+                let b = unsafe { std::slice::from_raw_parts(f.as_ptr() as *const u8, n * 4) };
+                Cow::Owned(b.to_vec())
+            }
+        }
+    }
+}
+
 /// One K/V host-cache drain for the prefill block's helper thread (see
 /// `CudaMatvecCache::prefill_attn_block_f32`): raw addresses (not `Send` as pointers)
 /// of the stream, the device staging (K then V) and the host KV slab columns.
@@ -8845,8 +9023,11 @@ impl CudaMatvecCache {
         inv_freq: &[f32],
         hidden: &mut [f32],  // [n_new * d_model]
         h_norm2: &mut [f32], // [n_new * d_model] (FFN input when host FFN)
-        k_cache: &mut [f32], // host head-major KV cache: prefix seed in, new columns out
-        v_cache: &mut [f32],
+        // Host head-major KV cache (prefix seed in, new columns out), f32 or f16 — the
+        // new K/V is transposed on the device in the SLAB's element type and copied
+        // straight into it.
+        mut k_cache: HostKv<'_>,
+        mut v_cache: HostKv<'_>,
         dense_ffn: Option<(
             (CudaPackedKind, usize, &[u8]),
             (CudaPackedKind, usize, &[u8]),
@@ -8877,6 +9058,7 @@ impl CudaMatvecCache {
             || (dense_ffn.is_none() && h_norm2.len() != n_new * d_model)
             || k_cache.len() < d_kv * max_ctx
             || v_cache.len() < d_kv * max_ctx
+            || k_cache.is_f16() != v_cache.is_f16()
             || attn_norm.len() != d_model
             || post_norm.len() != d_model
             || inv_freq.len() != head_dim / 2
@@ -8908,8 +9090,8 @@ impl CudaMatvecCache {
             && !unsafe {
                 self.seed_attn_mirror_f32(
                     layer_idx,
-                    k_cache,
-                    v_cache,
+                    k_cache.as_ref(),
+                    v_cache.as_ref(),
                     kv_len_base,
                     n_kv_heads,
                     head_dim,
@@ -8931,7 +9113,10 @@ impl CudaMatvecCache {
         let norm_bytes = norm_floats * n_layers * 4;
         let norms_before = self.prefill_norms.as_ref().map(|b| b.ptr as usize);
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
-        let stage_bytes = 2 * n_new * d_kv * 4; // head-major K then V
+        // Host slab element type: the drain staging and every host offset use it.
+        let host_f16 = k_cache.is_f16();
+        let helem = k_cache.elem_bytes();
+        let stage_bytes = 2 * n_new * d_kv * helem; // head-major K then V
         if !Self::ensure_scratch(&mut self.prefill_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.prefill_kv_stage, &self.stream, stage_bytes)
             || !Self::ensure_scratch(&mut self.prefill_norms, &self.stream, norm_bytes)
@@ -9181,18 +9366,19 @@ impl CudaMatvecCache {
             if !scatter_ok {
                 return false;
             }
-            // Same transpose into the chunk-sized f32 staging (pitch n_new, column 0)
-            // for the host-cache drain in step 9: f32 regardless of the mirror dtype,
-            // so the host cache keeps full-precision K/V.
+            // Same transpose into the chunk-sized staging (pitch n_new, column 0) for
+            // the host-cache drain in step 9, in the HOST slab's element type whatever
+            // the mirror's is: an f32 host cache keeps full-precision K/V, an f16 one
+            // gets the conversion done here on the device and half the bytes to copy.
             let st = self.prefill_kv_stage.as_ref().unwrap();
-            let (sk, sv) = (st.f32_ptr_at(0), st.f32_ptr_at(n_new * d_kv));
+            let sk = st.ptr as usize;
+            let sv = sk + n_new * d_kv * helem;
             let stage_ok = unsafe {
-                kv_scatter_rows_f32(&self.stream, sk, pk, n_new, n_kv_heads, head_dim, n_new, 0)
-                    .is_ok()
-                    && kv_scatter_rows_f32(
+                if host_f16 {
+                    kv_scatter_rows_f16(
                         &self.stream,
-                        sv,
-                        pv,
+                        sk as *mut u16,
+                        pk,
                         n_new,
                         n_kv_heads,
                         head_dim,
@@ -9200,6 +9386,41 @@ impl CudaMatvecCache {
                         0,
                     )
                     .is_ok()
+                        && kv_scatter_rows_f16(
+                            &self.stream,
+                            sv as *mut u16,
+                            pv,
+                            n_new,
+                            n_kv_heads,
+                            head_dim,
+                            n_new,
+                            0,
+                        )
+                        .is_ok()
+                } else {
+                    kv_scatter_rows_f32(
+                        &self.stream,
+                        sk as *mut f32,
+                        pk,
+                        n_new,
+                        n_kv_heads,
+                        head_dim,
+                        n_new,
+                        0,
+                    )
+                    .is_ok()
+                        && kv_scatter_rows_f32(
+                            &self.stream,
+                            sv as *mut f32,
+                            pv,
+                            n_new,
+                            n_kv_heads,
+                            head_dim,
+                            n_new,
+                            0,
+                        )
+                        .is_ok()
+                }
             };
             if !stage_ok {
                 return false;
@@ -9212,9 +9433,9 @@ impl CudaMatvecCache {
         //     below. The staging is final (stream synced) and is not written again
         //     until the next call; `drain` is joined in step 9 and on every early
         //     return. Tiny chunks keep the in-line copy (see prefill_kv_drain_min_bytes).
-        let kv_row = n_new * head_dim * 4; // one head, all new columns (bytes)
-        let kv_pitch = max_ctx * head_dim * 4; // host head stride (bytes)
-        let kv_col0 = kv_len_base * head_dim * 4;
+        let kv_row = n_new * head_dim * helem; // one head, all new columns (bytes)
+        let kv_pitch = max_ctx * head_dim * helem; // host head stride (bytes)
+        let kv_col0 = kv_len_base * head_dim * helem;
         let mut drain = KvDrainJoin(None);
         if stage_bytes >= prefill_kv_drain_min_bytes()
             && prefill_kv_drain_async()
@@ -9230,9 +9451,9 @@ impl CudaMatvecCache {
             let job = KvDrainJob {
                 raw: self.stream.raw() as usize,
                 sk,
-                sv: sk + n_new * d_kv * 4,
-                kp: k_cache.as_mut_ptr() as usize + kv_col0,
-                vp: v_cache.as_mut_ptr() as usize + kv_col0,
+                sv: sk + n_new * d_kv * helem,
+                kp: k_cache.addr() + kv_col0,
+                vp: v_cache.addr() + kv_col0,
                 pitch: kv_pitch as u64,
                 row: kv_row as u64,
                 heads: n_kv_heads as u64,
@@ -9383,21 +9604,11 @@ impl CudaMatvecCache {
                 }
             } else {
                 let st = self.prefill_kv_stage.as_ref().unwrap();
-                let kb: &mut [u8] = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        k_cache.as_mut_ptr() as *mut u8,
-                        k_cache.len() * 4,
-                    )
-                };
-                let vb: &mut [u8] = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        v_cache.as_mut_ptr() as *mut u8,
-                        v_cache.len() * 4,
-                    )
-                };
+                let kb = k_cache.bytes_mut();
+                let vb = v_cache.bytes_mut();
                 if !st.download_2d_at_async(0, kv_row, kb, kv_col0, kv_pitch, kv_row, n_kv_heads)
                     || !st.download_2d_at_async(
-                        n_new * d_kv * 4,
+                        n_new * d_kv * helem,
                         kv_row,
                         vb,
                         kv_col0,
@@ -9477,8 +9688,8 @@ impl CudaMatvecCache {
         &mut self,
         layers: &[StepLayer],
         hidden: &mut [f32],
-        k_caches: &mut [&mut [f32]],
-        v_caches: &mut [&mut [f32]],
+        k_caches: &mut [HostKv<'_>],
+        v_caches: &mut [HostKv<'_>],
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
@@ -9514,6 +9725,8 @@ impl CudaMatvecCache {
             || kv_len_base + n_new > max_ctx
             || k_caches.len() != n_layers
             || v_caches.len() != n_layers
+            // This graph copies its K/V straight into f32 host slabs.
+            || k_caches.iter().chain(v_caches.iter()).any(|c| c.is_f16())
         {
             return false;
         }
@@ -9886,18 +10099,9 @@ impl CudaMatvecCache {
         let row_bytes = n_new * head_dim * 4; // columns [0,n_new) for one head
         let head_pitch = max_ctx * head_dim * 4; // byte stride between heads
         for i in 0..n_layers {
-            let kb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    k_caches[i].as_mut_ptr() as *mut u8,
-                    k_caches[i].len() * 4,
-                )
-            };
-            let vb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    v_caches[i].as_mut_ptr() as *mut u8,
-                    v_caches[i].len() * 4,
-                )
-            };
+            // (f32 host slabs here: f16 hosts were declined at entry.)
+            let kb = k_caches[i].bytes_mut();
+            let vb = v_caches[i].bytes_mut();
             let km_ok = self.attn_k_mirror[i]
                 .as_ref()
                 .unwrap()
@@ -10446,8 +10650,8 @@ impl CudaMatvecCache {
         &mut self,
         layers: &[StepLayer],
         hidden: &mut [f32],
-        k_caches: &mut [&mut [f32]],
-        v_caches: &mut [&mut [f32]],
+        k_caches: &mut [HostKv<'_>],
+        v_caches: &mut [HostKv<'_>],
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
@@ -10479,6 +10683,10 @@ impl CudaMatvecCache {
             || pos >= max_ctx
             || k_caches.len() != n_layers
             || v_caches.len() != n_layers
+            || k_caches
+                .iter()
+                .chain(v_caches.iter())
+                .any(|c| c.is_f16() != k_caches[0].is_f16())
         {
             return false;
         }
@@ -10560,8 +10768,8 @@ impl CudaMatvecCache {
             if (pos as u32) > self.attn_valid_len[i]
                 && !self.seed_attn_mirror_f32(
                     i,
-                    &k_caches[i][..],
-                    &v_caches[i][..],
+                    k_caches[i].as_ref(),
+                    v_caches[i].as_ref(),
                     pos,
                     n_kv_heads,
                     head_dim,
@@ -10916,35 +11124,21 @@ impl CudaMatvecCache {
                 }
             }
             let base = self.step_kv_host.as_ptr();
-            // Staging row b = 2*i (K) / 2*i+1 (V), head-major [h, e]; the host cache row
-            // is [(h*max_ctx + pos)*head_dim ..][..head_dim].
-            if self.kv_mirror_f16 {
-                use half::slice::HalfFloatSliceExt;
-                let st: &[half::f16] = unsafe {
-                    std::slice::from_raw_parts(base as *const half::f16, 2 * n_layers * d_kv)
-                };
-                for i in 0..n_layers {
-                    for h in 0..n_kv_heads {
-                        let dst = (h * max_ctx + pos) * head_dim;
-                        let ks = 2 * i * d_kv + h * head_dim;
-                        let vs = ks + d_kv;
-                        st[ks..ks + head_dim]
-                            .convert_to_f32_slice(&mut k_caches[i][dst..dst + head_dim]);
-                        st[vs..vs + head_dim]
-                            .convert_to_f32_slice(&mut v_caches[i][dst..dst + head_dim]);
-                    }
-                }
-            } else {
-                let st: &[f32] =
-                    unsafe { std::slice::from_raw_parts(base as *const f32, 2 * n_layers * d_kv) };
-                for i in 0..n_layers {
-                    for h in 0..n_kv_heads {
-                        let dst = (h * max_ctx + pos) * head_dim;
-                        let ks = 2 * i * d_kv + h * head_dim;
-                        let vs = ks + d_kv;
-                        k_caches[i][dst..dst + head_dim].copy_from_slice(&st[ks..ks + head_dim]);
-                        v_caches[i][dst..dst + head_dim].copy_from_slice(&st[vs..vs + head_dim]);
-                    }
+            // Staging row b = 2*i (K) / 2*i+1 (V), head-major [h, e], in the MIRROR's
+            // element type; the host cache row is [(h*max_ctx + pos)*head_dim ..]
+            // [..head_dim] in the HOST slab's — a plain copy when they match (f16 mirror
+            // into an f16 host cache), a vectorized conversion otherwise.
+            let mirror_f16 = self.kv_mirror_f16;
+            let me = if mirror_f16 { 2 } else { 4 };
+            let st: &[u8] =
+                unsafe { std::slice::from_raw_parts(base as *const u8, 2 * n_layers * d_kv * me) };
+            for i in 0..n_layers {
+                for h in 0..n_kv_heads {
+                    let dst = (h * max_ctx + pos) * head_dim;
+                    let ks = (2 * i * d_kv + h * head_dim) * me;
+                    let vs = ks + d_kv * me;
+                    k_caches[i].store_from_device(dst, &st[ks..ks + head_dim * me], mirror_f16);
+                    v_caches[i].store_from_device(dst, &st[vs..vs + head_dim * me], mirror_f16);
                 }
             }
             let hid: &[f32] = unsafe {
@@ -10976,24 +11170,29 @@ impl CudaMatvecCache {
         // then convert f16->f32 into the caches. The launch-collapse win lives in the
         // captured graph; this single post-token sync + the tiny host convert
         // (n_layers*n_kv_heads*head_dim) are negligible.
-        if self.kv_mirror_f16 {
-            let per = n_kv_heads * head_dim; // f16 elems per layer per K/V
-            let fw = head_dim * 2; // one head's [pos] f16 row (bytes)
-            let fpitch = max_ctx * head_dim * 2; // f16 head stride (bytes)
-            let frow0 = pos * head_dim * 2; // f16 [pos] offset (bytes)
-            let mut kstage: Vec<u16> = vec![0u16; n_layers * per];
-            let mut vstage: Vec<u16> = vec![0u16; n_layers * per];
+        // (Also the path for an f16 HOST cache under an f32 mirror: the rows are staged
+        // in the mirror's element type and converted into the slab.)
+        let mirror_f16 = self.kv_mirror_f16;
+        if mirror_f16 || k_caches[0].is_f16() {
+            let me = if mirror_f16 { 2 } else { 4 };
+            let per = n_kv_heads * head_dim * me; // bytes per layer per K/V
+            let fw = head_dim * me; // one head's [pos] row (bytes)
+            let fpitch = max_ctx * head_dim * me; // head stride (bytes)
+            let frow0 = pos * head_dim * me; // [pos] offset (bytes)
+                                             // u32-backed so the staged rows are aligned for f32 / f16 views.
+            let mut kstage: Vec<u32> = vec![0u32; n_layers * per / 4];
+            let mut vstage: Vec<u32> = vec![0u32; n_layers * per / 4];
             for i in 0..n_layers {
                 let kb: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(
-                        kstage[i * per..].as_mut_ptr() as *mut u8,
-                        per * 2,
+                        (kstage.as_mut_ptr() as *mut u8).add(i * per),
+                        per,
                     )
                 };
                 let vb: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(
-                        vstage[i * per..].as_mut_ptr() as *mut u8,
-                        per * 2,
+                        (vstage.as_mut_ptr() as *mut u8).add(i * per),
+                        per,
                     )
                 };
                 let km_ok = self.attn_k_mirror[i]
@@ -11020,14 +11219,18 @@ impl CudaMatvecCache {
             if !stream_sync(&self.stream) {
                 return false;
             }
+            let (kst, vst): (&[u8], &[u8]) = unsafe {
+                (
+                    std::slice::from_raw_parts(kstage.as_ptr() as *const u8, n_layers * per),
+                    std::slice::from_raw_parts(vstage.as_ptr() as *const u8, n_layers * per),
+                )
+            };
             for i in 0..n_layers {
                 for h in 0..n_kv_heads {
                     let dst = (h * max_ctx + pos) * head_dim;
-                    let src = i * per + h * head_dim;
-                    for e in 0..head_dim {
-                        k_caches[i][dst + e] = half::f16::from_bits(kstage[src + e]).to_f32();
-                        v_caches[i][dst + e] = half::f16::from_bits(vstage[src + e]).to_f32();
-                    }
+                    let src = i * per + h * fw;
+                    k_caches[i].store_from_device(dst, &kst[src..src + fw], mirror_f16);
+                    v_caches[i].store_from_device(dst, &vst[src..src + fw], mirror_f16);
                 }
             }
             phase_prof::host_lap(&mut dmark, 8);
@@ -11039,18 +11242,9 @@ impl CudaMatvecCache {
         let head_pitch = max_ctx * head_dim * 4; // byte stride between heads
         let row0_off = pos * head_dim * 4; // head 0's [pos] row
         for i in 0..n_layers {
-            let kb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    k_caches[i].as_mut_ptr() as *mut u8,
-                    k_caches[i].len() * 4,
-                )
-            };
-            let vb: &mut [u8] = unsafe {
-                std::slice::from_raw_parts_mut(
-                    v_caches[i].as_mut_ptr() as *mut u8,
-                    v_caches[i].len() * 4,
-                )
-            };
+            // (f32 host slabs here: the f16-host case took the staged drain above.)
+            let kb = k_caches[i].bytes_mut();
+            let vb = v_caches[i].bytes_mut();
             let km_ok = self.attn_k_mirror[i]
                 .as_ref()
                 .unwrap()
@@ -11893,19 +12087,21 @@ impl CudaMatvecCache {
         a.download_at(0, hb) && consume_error_count() == 0
     }
 
-    /// Seed the on-device F32 KV mirror for `layer_idx` with the host cache's
-    /// prefill history `[valid, pos)`, so `decode_attn_block_f32`'s `pos > valid`
-    /// gate passes once decode starts at `pos = prompt_len` (the mirror begins
-    /// empty). `k_cache`/`v_cache` are the layer's host KV slabs, head-major
-    /// `[n_kv_heads, max_ctx, head_dim]` (same layout as the mirror), so each
-    /// head's missing rows upload as ONE contiguous copy. No-op once current.
-    /// Call once per layer at the prefill→decode boundary, before the block.
+    /// Seed the on-device KV mirror for `layer_idx` with the host cache's prefill
+    /// history `[valid, pos)`, so `decode_attn_block_f32`'s `pos > valid` gate passes
+    /// once decode starts at `pos = prompt_len` (the mirror begins empty).
+    /// `k_cache`/`v_cache` are the layer's host KV slabs, head-major
+    /// `[n_kv_heads, max_ctx, head_dim]` (same layout as the mirror), so each head's
+    /// missing rows upload as ONE contiguous copy — straight from the slab when its
+    /// element type is the mirror's (f16 host + f16 mirror: no conversion at all),
+    /// through a vectorized f32<->f16 conversion otherwise. No-op once current. Call
+    /// once per layer at the prefill→decode boundary, before the block.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn seed_attn_mirror_f32(
         &mut self,
         layer_idx: usize,
-        k_cache: &[f32],
-        v_cache: &[f32],
+        k_cache: HostKvRef<'_>,
+        v_cache: HostKvRef<'_>,
         pos: usize,
         n_kv_heads: usize,
         head_dim: usize,
@@ -11932,7 +12128,9 @@ impl CudaMatvecCache {
             self.attn_valid_len = vec![0; n_layers];
             self.attn_mirror_ctx = mctx;
         }
-        let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
+        let mirror_f16 = self.kv_mirror_f16;
+        let elem = if mirror_f16 { 2 } else { 4 };
+        let mir_bytes = d_kv * max_ctx * elem;
         if !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
             || !Self::ensure_scratch(&mut self.attn_v_mirror[layer_idx], &self.stream, mir_bytes)
         {
@@ -11943,82 +12141,17 @@ impl CudaMatvecCache {
             return true; // already current
         }
         let n = pos - valid; // rows to upload per head
-        if self.kv_mirror_f16 {
-            // Whole-mirror f16 KV: host KV is f32, the mirror is f16 — convert each
-            // per-head row block f32→f16 on the host and upload the halves at the
-            // f16 byte offsets (×2). (The seed runs pre-capture, so a host convert
-            // + H2D is fine; it is amortized across the whole decode that follows.)
-            let elems = n * head_dim;
-            let conv = |cache: &[f32], h: usize| -> Vec<u16> {
-                let base = (h * max_ctx + valid) * head_dim;
-                cache[base..base + elems]
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_bits())
-                    .collect()
+        for (cache, is_k) in [(k_cache, true), (v_cache, false)] {
+            let mirror = if is_k {
+                self.attn_k_mirror[layer_idx].as_mut().unwrap()
+            } else {
+                self.attn_v_mirror[layer_idx].as_mut().unwrap()
             };
-            {
-                let km = self.attn_k_mirror[layer_idx].as_mut().unwrap();
-                for h in 0..n_kv_heads {
-                    let half_rows = conv(k_cache, h);
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            half_rows.as_ptr() as *const u8,
-                            half_rows.len() * 2,
-                        )
-                    };
-                    let dst = (h * max_ctx + valid) * head_dim * 2;
-                    if !km.upload_at(dst, bytes) {
-                        return false;
-                    }
-                }
-            }
-            {
-                let vm = self.attn_v_mirror[layer_idx].as_mut().unwrap();
-                for h in 0..n_kv_heads {
-                    let half_rows = conv(v_cache, h);
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            half_rows.as_ptr() as *const u8,
-                            half_rows.len() * 2,
-                        )
-                    };
-                    let dst = (h * max_ctx + valid) * head_dim * 2;
-                    if !vm.upload_at(dst, bytes) {
-                        return false;
-                    }
-                }
-            }
-        } else {
-            let kcb: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    k_cache.as_ptr() as *const u8,
-                    std::mem::size_of_val(k_cache),
-                )
-            };
-            let vcb: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    v_cache.as_ptr() as *const u8,
-                    std::mem::size_of_val(v_cache),
-                )
-            };
-            {
-                let km = self.attn_k_mirror[layer_idx].as_mut().unwrap();
-                for h in 0..n_kv_heads {
-                    let src = (h * max_ctx + valid) * head_dim * 4;
-                    let dst = (h * max_ctx + valid) * head_dim * 4;
-                    if !km.upload_at(dst, &kcb[src..src + n * head_dim * 4]) {
-                        return false;
-                    }
-                }
-            }
-            {
-                let vm = self.attn_v_mirror[layer_idx].as_mut().unwrap();
-                for h in 0..n_kv_heads {
-                    let src = (h * max_ctx + valid) * head_dim * 4;
-                    let dst = (h * max_ctx + valid) * head_dim * 4;
-                    if !vm.upload_at(dst, &vcb[src..src + n * head_dim * 4]) {
-                        return false;
-                    }
+            for h in 0..n_kv_heads {
+                let at = (h * max_ctx + valid) * head_dim;
+                let rows = cache.rows_for_device(at, n * head_dim, mirror_f16);
+                if !mirror.upload_at(at * elem, &rows) {
+                    return false;
                 }
             }
         }

@@ -4087,6 +4087,36 @@ fn swa_ring_cap(cfg: &LlamaConfig, dtype: KvDtype, li: usize, max_ctx: usize) ->
     max_ctx
 }
 
+impl KvLayer {
+    /// Whether the CUDA device-resident blocks can use this layer's host slabs: f32,
+    /// or IEEE f16 (`Half` with `bf16 == false`). They attend over their own device
+    /// mirror, so the host element type is only what a token's K/V is stored as.
+    pub fn is_device_host_kv(&self) -> bool {
+        matches!(
+            self,
+            KvLayer::F32 { .. } | KvLayer::Half { bf16: false, .. }
+        )
+    }
+
+    /// The layer's K and V slabs as the device blocks take them (see
+    /// [`Self::is_device_host_kv`]); `None` for any other layout.
+    pub fn host_kv(
+        &mut self,
+    ) -> Option<(
+        rustllama_kernels_cuda::HostKv<'_>,
+        rustllama_kernels_cuda::HostKv<'_>,
+    )> {
+        use rustllama_kernels_cuda::HostKv;
+        match self {
+            KvLayer::F32 { k, v } => Some((HostKv::F32(&mut k[..]), HostKv::F32(&mut v[..]))),
+            KvLayer::Half { bf16: false, k, v } => {
+                Some((HostKv::F16(&mut k[..]), HostKv::F16(&mut v[..])))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl KvCache {
     pub fn new(cfg: &LlamaConfig, max_ctx: usize) -> Self {
         Self::new_with_dtype(cfg, max_ctx, KvDtype::F32)
@@ -4639,7 +4669,7 @@ impl KvCache {
         // attention mirror must stop trusting its rows (see
         // `accel::usm_attn_kv_epoch_bump`).
         crate::accel::usm_attn_kv_epoch_bump();
-        // F32 layers clear only the rows this sequence wrote — `[0, seq_len)` of each
+        // F32 and f16/bf16 layers clear only the rows this sequence wrote — `[0, seq_len)` of each
         // head — not the whole `max_ctx` slab. Every reader is bounded by `seq_len`
         // (and every position is written before it is read), so rows past it never
         // matter; clearing them anyway cost a full pass over the cache on each request
@@ -4732,11 +4762,18 @@ impl KvCache {
                     }
                 }
                 KvLayer::Half { k, v, .. } => {
-                    for x in k.iter_mut() {
-                        *x = 0;
-                    }
-                    for x in v.iter_mut() {
-                        *x = 0;
+                    // Same head-major slab as F32 (u16 elements): clear the used rows.
+                    let cap = caps.get(li).copied().unwrap_or(max_ctx);
+                    let used = used_len.min(cap);
+                    if used < cap && k.len() == nh * cap * hd && v.len() == k.len() {
+                        for h in 0..nh {
+                            let a = h * cap * hd;
+                            k[a..a + used * hd].fill(0);
+                            v[a..a + used * hd].fill(0);
+                        }
+                    } else {
+                        k.fill(0);
+                        v.fill(0);
                     }
                 }
             }
@@ -12412,8 +12449,13 @@ impl LlamaModel {
             && !crate::accel::multi_gpu_plan_active()
             && !crate::accel::multi_gpu_mode_is_context()
             && crate::accel::dev_step_cuda_graph_enabled()
+            // f32 or f16 host K/V, one type for the whole cache (the step drains every
+            // layer's row through one staging buffer).
             && (0..n_layers_used).all(|i| {
-                kv.layer_cap(i) == kv.max_ctx && matches!(kv.layers[i], KvLayer::F32 { .. })
+                kv.layer_cap(i) == kv.max_ctx
+                    && kv.layers[i].is_device_host_kv()
+                    && std::mem::discriminant(&kv.layers[i])
+                        == std::mem::discriminant(&kv.layers[0])
             })
             && {
                 let dev_softcap = self.cfg.attn_logit_softcapping.unwrap_or(0.0);
@@ -12451,12 +12493,12 @@ impl LlamaModel {
                     false
                 } else {
                     let mctx = kv.max_ctx;
-                    let mut kc: Vec<&mut [f32]> = Vec::with_capacity(n_layers_used);
-                    let mut vc: Vec<&mut [f32]> = Vec::with_capacity(n_layers_used);
+                    let mut kc = Vec::with_capacity(n_layers_used);
+                    let mut vc = Vec::with_capacity(n_layers_used);
                     for l in kv.layers.iter_mut().take(n_layers_used) {
-                        if let KvLayer::F32 { k, v } = l {
-                            kc.push(&mut k[..]);
-                            vc.push(&mut v[..]);
+                        if let Some((k, v)) = l.host_kv() {
+                            kc.push(k);
+                            vc.push(v);
                         }
                     }
                     crate::accel::try_decode_step_cuda_graph_f32(
@@ -17241,12 +17283,12 @@ impl LlamaModel {
                 if !gathered {
                     false
                 } else {
-                    let mut kc: Vec<&mut [f32]> = Vec::with_capacity(n_layers_used);
-                    let mut vc: Vec<&mut [f32]> = Vec::with_capacity(n_layers_used);
+                    let mut kc = Vec::with_capacity(n_layers_used);
+                    let mut vc = Vec::with_capacity(n_layers_used);
                     for l in kv.layers.iter_mut().take(n_layers_used) {
                         if let KvLayer::F32 { k, v } = l {
-                            kc.push(&mut k[..]);
-                            vc.push(&mut v[..]);
+                            kc.push(rustllama_kernels_cuda::HostKv::F32(&mut k[..]));
+                            vc.push(rustllama_kernels_cuda::HostKv::F32(&mut v[..]));
                         }
                     }
                     crate::accel::try_prefill_step_cuda_graph_f32(
@@ -17307,7 +17349,7 @@ impl LlamaModel {
                     // decode step graph's gate. Everything else runs the host path.
                     break 'dev false;
                 }
-                if !matches!(kv.layers[layer_idx], KvLayer::F32 { .. }) {
+                if !kv.layers[layer_idx].is_device_host_kv() {
                     break 'dev false;
                 }
                 let has_bias =
@@ -17324,9 +17366,8 @@ impl LlamaModel {
                 ));
                 let window = cfg.swa_window(layer_idx) as u32;
                 let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
-                let (kc, vc) = match &mut kv.layers[layer_idx] {
-                    KvLayer::F32 { k, v } => (&mut k[..], &mut v[..]),
-                    _ => break 'dev false,
+                let Some((kc, vc)) = kv.layers[layer_idx].host_kv() else {
+                    break 'dev false;
                 };
                 let (ran, _ffn_dev) = crate::accel::try_prefill_attn_block_cuda_f32(
                     block.w_q(),
