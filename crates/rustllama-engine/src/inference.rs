@@ -2309,6 +2309,14 @@ impl ContiguousEngine {
                 rustllama_models::lora::LoraRegistry::new(),
             )),
         };
+        // The worst case above (N snapshots x a full-context anchor) is an upper
+        // bound, not a budget: at a 23.8K context it is 28 GB for a 4B model. The
+        // pool's default byte cap (`prefix_cache::default_max_bytes`, 0 = uncapped
+        // by explicit override) is the budget; take the smaller.
+        let pool_byte_cap = match crate::prefix_cache::default_max_bytes() {
+            0 => pool_byte_cap,
+            cap => pool_byte_cap.min(cap),
+        };
         if let Ok(mut st) = engine.state.lock() {
             st.pool.set_max_bytes(pool_byte_cap);
         }

@@ -92,16 +92,51 @@ pub struct PrefixCachePool {
     misses: u64,
 }
 
+/// Byte cap of a pool nobody sized explicitly: an eighth of the RAM free when first
+/// asked, clamped to 256 MiB ..= 4 GiB. The entry count alone bounds nothing — a
+/// snapshot is ~295 KB per prompt token on a 4B model (f32 K/V, 36 layers), so four
+/// entries of long prompts were tens of gigabytes (15 GB of private memory after one
+/// 9K-token and one 21K-token prompt). `RUSTLLAMA_PREFIX_CACHE_MB` overrides
+/// (`0` = uncapped). Read once.
+pub fn default_max_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Some(mb) = std::env::var("RUSTLLAMA_PREFIX_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb << 20;
+        }
+        match rustllama_models::accel::available_ram_bytes() {
+            u64::MAX => 4 << 30,
+            avail => (avail / 8).clamp(256 << 20, 4 << 30),
+        }
+    })
+}
+
 impl PrefixCachePool {
+    /// A pool of at most `max_entries` snapshots within [`default_max_bytes`] (the
+    /// memory planner or [`Self::set_max_bytes`] can re-size it).
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: Vec::with_capacity(max_entries.min(64)),
             max_entries,
-            max_bytes: 0,
+            max_bytes: default_max_bytes(),
             counter: 0,
             hits: 0,
             misses: 0,
         }
+    }
+
+    /// Whether a snapshot of the first `kv_len` positions of `live_kv` would be
+    /// refused by the byte cap (estimated from the live cache's bytes per position —
+    /// an upper bound for a selective snapshot).
+    fn exceeds_cap(&self, live_kv: &KvCache, kv_len: usize) -> bool {
+        if self.max_bytes == 0 || live_kv.max_ctx == 0 {
+            return false;
+        }
+        let per_pos = live_kv.approx_bytes() as u64 / live_kv.max_ctx as u64;
+        per_pos.saturating_mul(kv_len as u64) > self.max_bytes
     }
 
     /// Total bytes held across every entry.
@@ -444,6 +479,12 @@ impl PrefixCachePool {
             None if kv_len < ids.len() => ids[..kv_len].to_vec(),
             _ => ids,
         };
+        // An entry over the byte cap is refused at insert; refuse it HERE, before the
+        // copy — snapshotting a 21K-token sequence (6 GB) just to drop it cost ~6 s on
+        // the next request.
+        if self.exceeds_cap(live_kv, kv_len) {
+            return;
+        }
         let kv = live_kv.snapshot_prefix(kv_len);
         self.insert_with_image_hash(ids_clipped, kv, image_hash);
     }
@@ -477,6 +518,9 @@ impl PrefixCachePool {
         // is the empty sentinel.
         let keep: Vec<bool> = dn.layers.iter().map(|l| l.is_empty()).collect();
         if keep.len() != live_kv.layers.len() {
+            return;
+        }
+        if self.exceeds_cap(live_kv, ids.len()) {
             return;
         }
         let kv = live_kv.snapshot_prefix_selective(ids.len(), &keep);
