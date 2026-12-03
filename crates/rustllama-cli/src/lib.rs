@@ -4241,16 +4241,14 @@ async fn serve(
             // bites when ctx_size is the AUTO sentinel (0) — an explicit ctx is
             // honored as-is — and only on a single active CUDA GPU.
             let max_ctx = if cfg.inference.ctx_size == 0 {
-                // Host K/V element size for the RAM side of the fit: an f16/bf16 host
-                // cache is half of f32. Any other type is sized as f32 (conservative).
+                // Host K/V size for the RAM side of the fit, in bytes per 32 elements:
+                // f32 128, f16/bf16 64, Q8_0 33 (a byte per value + a 4-byte scale per
+                // 128-wide row), Q4_0 18 (one ggml block). Any other type is sized as
+                // f32 (conservative).
                 let host_kv_elem = {
                     let dt = kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype)
                         .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string());
-                    if dt.eq_ignore_ascii_case("f16") || dt.eq_ignore_ascii_case("bf16") {
-                        2
-                    } else {
-                        4
-                    }
+                    host_kv_bytes_per_32(&dt)
                 };
                 let (capped, note) = vram_capped_auto_ctx(max_ctx as u32, path, host_kv_elem);
                 if let Some(note) = note {
@@ -11270,7 +11268,7 @@ fn cmd_tune_multi_gpu(
     // picks the mode that actually fits. (Phase B will lift the cap for a
     // distributing arm so PP/TP's larger-ctx advantage is measured.)
     let resolved_ctx = resolve_config_ctx(cfg.inference.ctx_size, &model_path);
-    let (serve_ctx, _) = vram_capped_auto_ctx(resolved_ctx, &model_path, 4);
+    let (serve_ctx, _) = vram_capped_auto_ctx(resolved_ctx, &model_path, 128);
     let ctx_size = (serve_ctx as usize).max(prompt_tokens as usize + decode_tokens as usize + 8);
 
     // Phase C1 — CAPACITY-first auto-select. If a pipeline split serves a materially
@@ -13404,7 +13402,7 @@ fn resolve_config_ctx(config_ctx: u32, model_path: &std::path::Path) -> u32 {
 fn vram_capped_auto_ctx(
     resolved_ctx: u32,
     model_path: &std::path::Path,
-    host_kv_elem_bytes: u64,
+    host_kv_bytes_per_32: u64,
 ) -> (u32, Option<String>) {
     // Bypass off CUDA, and whenever pipeline parallelism is requested or already
     // installed: PP splits the all-layers mirror across the stage GPUs, so the
@@ -13446,7 +13444,7 @@ fn vram_capped_auto_ctx(
             new_weights
         },
         host_avail: rustllama_models::accel::available_ram_bytes(),
-        host_elem_bytes: host_kv_elem_bytes,
+        host_bytes_per_32: host_kv_bytes_per_32,
     };
     let ctx_cap = fit.max_ctx();
     if resolved_ctx <= ctx_cap {
@@ -13469,6 +13467,17 @@ fn vram_capped_auto_ctx(
     (ctx_cap, Some(note))
 }
 
+/// Host K/V cache size of a `kv_dtype` name, in bytes per 32 elements (see
+/// [`AutoCtxFit::host_bytes_per_32`]).
+fn host_kv_bytes_per_32(kv_dtype: &str) -> u64 {
+    match kv_dtype.to_ascii_lowercase().as_str() {
+        "f16" | "bf16" => 64,
+        "q8_0" => 33,
+        "q4_0" => 18,
+        _ => 128,
+    }
+}
+
 /// Inputs of the auto-context fit (see [`vram_capped_auto_ctx`]); pure, so the
 /// arithmetic is unit-tested without a GPU.
 struct AutoCtxFit {
@@ -13485,8 +13494,9 @@ struct AutoCtxFit {
     host_weights: u64,
     /// Free host RAM now (`u64::MAX` = unknown ⇒ no RAM bound).
     host_avail: u64,
-    /// Host K/V cache element size: 4 (f32) or 2 (f16).
-    host_elem_bytes: u64,
+    /// Host K/V cache size in bytes per 32 elements: 128 (f32), 64 (f16), 33 (Q8_0),
+    /// 18 (Q4_0).
+    host_bytes_per_32: u64,
 }
 
 impl AutoCtxFit {
@@ -13501,7 +13511,7 @@ impl AutoCtxFit {
         self.elems_per_ctx() * self.mirror_elem_bytes
     }
     fn host_per_ctx(&self) -> u64 {
-        self.elems_per_ctx() * self.host_elem_bytes
+        self.elems_per_ctx() * self.host_bytes_per_32 / 32
     }
     /// Largest context that fits (floored to 256, at least 2048); `u32::MAX` when the
     /// model has no KV footprint to bound.
@@ -15400,7 +15410,7 @@ mod tests {
             device_capacity: 7900 << 20,
             host_weights: 0,
             host_avail: u64::MAX,
-            host_elem_bytes: 4,
+            host_bytes_per_32: 128,
         };
         assert_eq!(base.vram_per_ctx(), 147_456);
         assert_eq!(base.host_per_ctx(), 294_912);
@@ -15440,11 +15450,22 @@ mod tests {
         assert_eq!(mapped.max_ctx(), 14_336);
         // ...and an f16 host cache holds twice the tokens in the same RAM.
         let f16_host = AutoCtxFit {
-            host_elem_bytes: 2,
+            host_bytes_per_32: 64,
             ..mapped
         };
         assert_eq!(f16_host.host_per_ctx(), 147_456);
         assert_eq!(f16_host.max_ctx(), 24_576);
+        // Packed host rows: 4-bit blocks are 18 bytes per 32 values, so a quarter of
+        // that RAM already holds the whole VRAM-bounded window.
+        let q4_host = AutoCtxFit {
+            host_bytes_per_32: host_kv_bytes_per_32("q4_0"),
+            host_avail: 2048 << 20,
+            ..mapped
+        };
+        assert_eq!(q4_host.host_per_ctx(), 41_472);
+        assert_eq!(q4_host.max_ctx(), 24_576);
+        assert_eq!(host_kv_bytes_per_32("Q8_0"), 33);
+        assert_eq!(host_kv_bytes_per_32("f32"), 128);
         // Never below the usable floor; no KV footprint => unbounded.
         let tiny = AutoCtxFit {
             device_capacity: 3000 << 20,

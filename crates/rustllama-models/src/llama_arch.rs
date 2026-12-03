@@ -4087,30 +4087,104 @@ fn swa_ring_cap(cfg: &LlamaConfig, dtype: KvDtype, li: usize, max_ctx: usize) ->
     max_ctx
 }
 
+/// Whether a K/V cache of `dtype` can sit behind the CUDA device-resident paths —
+/// the dtype-level form of [`KvLayer::is_device_host_kv`], for callers that size
+/// things before a layer exists.
+pub fn kv_dtype_is_device_host(dtype: KvDtype) -> bool {
+    match dtype {
+        KvDtype::F32 | KvDtype::F16 => true,
+        KvDtype::Q8_0 | KvDtype::Q4_0 => crate::kv_host_codec::packed_host_kv_enabled(),
+        _ => false,
+    }
+}
+
+/// What [`KvLayer::host_kv`] needs beyond the slabs to address a packed layer.
+#[derive(Clone, Copy)]
+pub struct HostKvGeom<'a> {
+    pub head_dim: usize,
+    /// Rows per head of the layer's slab.
+    pub max_ctx: usize,
+    /// This layer's calibrated K mean-centering bias (`[n_kv_heads * head_dim]`), if
+    /// the cache carries one — a Q4_0 layer stores K with it subtracted.
+    pub k_bias: Option<&'a [f32]>,
+}
+
 impl KvLayer {
-    /// Whether the CUDA device-resident blocks can use this layer's host slabs: f32,
-    /// or IEEE f16 (`Half` with `bf16 == false`). They attend over their own device
-    /// mirror, so the host element type is only what a token's K/V is stored as.
+    /// Whether the CUDA device-resident blocks can use this layer's host slabs. They
+    /// attend over their own device mirror, so the host element type is only what a
+    /// token's K/V is STORED as: f32, IEEE f16 (`Half` with `bf16 == false`), or —
+    /// packed, through [`crate::kv_host_codec`] — Q8_0 / Q4_0 rows. (A Q4_0 layer
+    /// stays on the host path while a K-bias calibration is observing its rows.)
     pub fn is_device_host_kv(&self) -> bool {
-        matches!(
-            self,
-            KvLayer::F32 { .. } | KvLayer::Half { bf16: false, .. }
-        )
+        match self {
+            KvLayer::F32 { .. } | KvLayer::Half { bf16: false, .. } => true,
+            KvLayer::Q8_0 { .. } => crate::kv_host_codec::packed_host_kv_enabled(),
+            KvLayer::Q4_0 { .. } => {
+                crate::kv_host_codec::packed_host_kv_enabled() && !crate::kv_bias::calib_active()
+            }
+            _ => false,
+        }
     }
 
     /// The layer's K and V slabs as the device blocks take them (see
     /// [`Self::is_device_host_kv`]); `None` for any other layout.
-    pub fn host_kv(
-        &mut self,
+    pub fn host_kv<'a>(
+        &'a mut self,
+        g: HostKvGeom<'a>,
     ) -> Option<(
-        rustllama_kernels_cuda::HostKv<'_>,
-        rustllama_kernels_cuda::HostKv<'_>,
+        rustllama_kernels_cuda::HostKv<'a>,
+        rustllama_kernels_cuda::HostKv<'a>,
     )> {
+        use crate::kv_host_codec::{Q4HostCodec, Q8HostCodec};
         use rustllama_kernels_cuda::HostKv;
+        if !self.is_device_host_kv() {
+            return None;
+        }
         match self {
             KvLayer::F32 { k, v } => Some((HostKv::F32(&mut k[..]), HostKv::F32(&mut v[..]))),
             KvLayer::Half { bf16: false, k, v } => {
                 Some((HostKv::F16(&mut k[..]), HostKv::F16(&mut v[..])))
+            }
+            KvLayer::Q8_0 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+            } => Some((
+                HostKv::Coded(Box::new(Q8HostCodec {
+                    q: &mut k_q[..],
+                    scales: &mut k_scales[..],
+                    head_dim: g.head_dim,
+                })),
+                HostKv::Coded(Box::new(Q8HostCodec {
+                    q: &mut v_q[..],
+                    scales: &mut v_scales[..],
+                    head_dim: g.head_dim,
+                })),
+            )),
+            KvLayer::Q4_0 { k_q, v_q } => {
+                if g.head_dim == 0
+                    || g.head_dim % rustllama_kernels_cpu::q4_0_kv::Q4_0_BLOCK_ELEMS != 0
+                {
+                    return None;
+                }
+                let whiten = q4_0_whiten_active(g.head_dim);
+                Some((
+                    HostKv::Coded(Box::new(Q4HostCodec {
+                        q: &mut k_q[..],
+                        head_dim: g.head_dim,
+                        max_ctx: g.max_ctx,
+                        whiten,
+                        k_bias: g.k_bias,
+                    })),
+                    HostKv::Coded(Box::new(Q4HostCodec {
+                        q: &mut v_q[..],
+                        head_dim: g.head_dim,
+                        max_ctx: g.max_ctx,
+                        whiten,
+                        k_bias: None,
+                    })),
+                ))
             }
             _ => None,
         }
@@ -4702,17 +4776,28 @@ impl KvCache {
                     v_q,
                     v_scales,
                 } => {
-                    for x in k_q.iter_mut() {
-                        *x = 0;
-                    }
-                    for x in k_scales.iter_mut() {
-                        *x = 0.0;
-                    }
-                    for x in v_q.iter_mut() {
-                        *x = 0;
-                    }
-                    for x in v_scales.iter_mut() {
-                        *x = 0.0;
+                    // Head-major rows like F32 (one i8 per value, one scale per
+                    // row): clear the rows this sequence wrote.
+                    let cap = caps.get(li).copied().unwrap_or(max_ctx);
+                    let used = used_len.min(cap);
+                    if used < cap
+                        && k_q.len() == nh * cap * hd
+                        && v_q.len() == k_q.len()
+                        && k_scales.len() == nh * cap
+                        && v_scales.len() == nh * cap
+                    {
+                        for h in 0..nh {
+                            let (a, r) = (h * cap * hd, h * cap);
+                            k_q[a..a + used * hd].fill(0);
+                            v_q[a..a + used * hd].fill(0);
+                            k_scales[r..r + used].fill(0.0);
+                            v_scales[r..r + used].fill(0.0);
+                        }
+                    } else {
+                        k_q.fill(0);
+                        v_q.fill(0);
+                        k_scales.fill(0.0);
+                        v_scales.fill(0.0);
                     }
                 }
                 KvLayer::TurboQuant {
@@ -4744,11 +4829,20 @@ impl KvCache {
                     }
                 }
                 KvLayer::Q4_0 { k_q, v_q } => {
-                    for x in k_q.iter_mut() {
-                        *x = 0;
-                    }
-                    for x in v_q.iter_mut() {
-                        *x = 0;
+                    // Head-major rows of 18-byte blocks: clear the rows written.
+                    let cap = caps.get(li).copied().unwrap_or(max_ctx);
+                    let used = used_len.min(cap);
+                    let bpr = hd / rustllama_kernels_cpu::q4_0_kv::Q4_0_BLOCK_ELEMS
+                        * rustllama_kernels_cpu::q4_0_kv::Q4_0_BLOCK_BYTES;
+                    if used < cap && k_q.len() == nh * cap * bpr && v_q.len() == k_q.len() {
+                        for h in 0..nh {
+                            let a = h * cap * bpr;
+                            k_q[a..a + used * bpr].fill(0);
+                            v_q[a..a + used * bpr].fill(0);
+                        }
+                    } else {
+                        k_q.fill(0);
+                        v_q.fill(0);
                     }
                 }
                 KvLayer::Mxfp4 { k_packed, v_packed }
@@ -5710,26 +5804,8 @@ impl Clone for KvLayer {
 /// every other value.
 pub(crate) fn quantize_row_q8_0(row: &[f32], out_q: &mut [i8]) -> f32 {
     debug_assert_eq!(row.len(), out_q.len());
-    let mut max_abs = 0f32;
-    for &x in row {
-        let a = x.abs();
-        if a > max_abs {
-            max_abs = a;
-        }
-    }
-    if max_abs == 0.0 {
-        for q in out_q.iter_mut() {
-            *q = 0;
-        }
-        return 1.0;
-    }
-    let scale = max_abs / 127.0;
-    let inv = 1.0 / scale;
-    for (q, &x) in out_q.iter_mut().zip(row.iter()) {
-        let r = (x * inv).round();
-        *q = r.clamp(-128.0, 127.0) as i8;
-    }
-    scale
+    // Vectorized where the CPU allows, same bytes (see the kernel's tests).
+    rustllama_kernels_cpu::kv_pack::quantize_row_q8_0(row, out_q)
 }
 
 /// Compiled Llama-family model: weights + config.
@@ -12495,8 +12571,14 @@ impl LlamaModel {
                     let mctx = kv.max_ctx;
                     let mut kc = Vec::with_capacity(n_layers_used);
                     let mut vc = Vec::with_capacity(n_layers_used);
-                    for l in kv.layers.iter_mut().take(n_layers_used) {
-                        if let Some((k, v)) = l.host_kv() {
+                    let k_bias = kv.kv_bias.as_deref();
+                    for (i, l) in kv.layers.iter_mut().take(n_layers_used).enumerate() {
+                        let geom = HostKvGeom {
+                            head_dim,
+                            max_ctx: mctx,
+                            k_bias: k_bias.and_then(|b| b.layer(i)),
+                        };
+                        if let Some((k, v)) = l.host_kv(geom) {
                             kc.push(k);
                             vc.push(v);
                         }
@@ -17366,7 +17448,12 @@ impl LlamaModel {
                 ));
                 let window = cfg.swa_window(layer_idx) as u32;
                 let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
-                let Some((kc, vc)) = kv.layers[layer_idx].host_kv() else {
+                let geom = HostKvGeom {
+                    head_dim,
+                    max_ctx,
+                    k_bias: kv.kv_bias.as_deref().and_then(|b| b.layer(layer_idx)),
+                };
+                let Some((kc, vc)) = kv.layers[layer_idx].host_kv(geom) else {
                     break 'dev false;
                 };
                 let (ran, _ffn_dev) = crate::accel::try_prefill_attn_block_cuda_f32(

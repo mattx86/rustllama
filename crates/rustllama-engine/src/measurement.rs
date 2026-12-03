@@ -1160,9 +1160,19 @@ pub fn measure_kv_dtype_candidates(
         };
 
         cpu.clear_prefix_cache();
+        // The graded run: its tokens are what the agreement check compares. On the
+        // device paths the GPU attends over its own K/V mirror and never reads the
+        // host cache, so a host type that stores less than the mirror holds would
+        // pass untested. Rebuild the mirror from the host cache before every decode
+        // token: all the K/V the GPU attends over — the prompt's and each generated
+        // token's — has then been through the candidate's storage, as it has after
+        // a server restores a prefix or switches models at that point. (The timed
+        // runs below are not rebuilt — they measure steady-state decode.)
+        rustllama_models::accel::set_kv_mirror_rebuild_probe(true);
         let warmup_t = std::time::Instant::now();
         let warmup_result = cpu.generate_token_ids(&prompt_ids, decode_tokens, &sampling);
         let warmup_ms = warmup_t.elapsed().as_secs_f64() * 1000.0;
+        rustllama_models::accel::set_kv_mirror_rebuild_probe(false);
         let decode_tokens_seq: Option<Vec<u32>> = match warmup_result {
             Ok(toks) => Some(toks),
             Err(e) => {

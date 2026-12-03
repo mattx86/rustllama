@@ -13,6 +13,7 @@ pub mod imatrix_collect;
 pub mod kv_bias;
 pub mod kv_cold_tier;
 pub mod kv_disk_tier;
+pub mod kv_host_codec;
 pub mod llama_arch;
 pub mod llama_config;
 pub mod lora;

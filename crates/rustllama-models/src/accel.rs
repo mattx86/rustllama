@@ -9864,6 +9864,23 @@ pub fn usm_attn_kv_epoch_bump() {
     USM_KV_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Rebuild the device K/V mirrors from the host cache before every whole-step
+/// decode token (see [`set_kv_mirror_rebuild_probe`]).
+static KV_MIRROR_REBUILD_PROBE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// While on, every whole-step decode token first rebuilds the device K/V mirrors
+/// from the HOST cache. The device paths never read the host cache in an
+/// uninterrupted sequence, so a host K/V type that stores less than the mirror
+/// holds (packed 8-/4-bit rows) looks lossless there; what it costs shows only when
+/// the mirror is rebuilt from it — a restored prefix, another model's turn — and
+/// that can happen after any token. The tuner turns this on for the run it grades
+/// a K/V type on, so every row the GPU attends over (prompt and generated) has been
+/// through the candidate's storage: the worst case a server can reach.
+pub fn set_kv_mirror_rebuild_probe(on: bool) {
+    KV_MIRROR_REBUILD_PROBE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Pending truncation of the CUDA device KV mirrors' valid length (`usize::MAX` = none).
 static CUDA_KV_TRUNC: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
@@ -13068,6 +13085,11 @@ pub fn try_decode_step_cuda_graph_f32(
     // Whole-mirror f16 KV: same shared-mirror dtype as the other block paths (the
     // step graph seeds + writes + reads the mirror through `issue_layer_chain`).
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    if KV_MIRROR_REBUILD_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
+        // Tuner probe: treat the host cache as replaced, so every layer's mirror is
+        // re-seeded from it below.
+        usm_attn_kv_epoch_bump();
+    }
     cuda_sync_attn_kv(&mut g);
     for (i, kc) in k_caches.iter().enumerate() {
         g.bind_attn_kv(i, kc.addr());

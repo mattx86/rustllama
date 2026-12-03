@@ -2785,10 +2785,42 @@ unsafe fn graph_launch(exec: &CudaGraphExecHandle, stream: &CudaStream) -> bool 
 /// So the host element type is a STORAGE choice: an f16 slab is half the RAM, half
 /// the bytes drained back per token, and — the mirror being f16 on the fast path —
 /// exactly what the device already holds, so a re-seed reproduces it bit for bit.
+///
+/// `Coded` goes below what the device holds: the slab is kept in a packed format
+/// (8- or 4-bit) behind a [`HostKvCodec`]. The device still computes on its own
+/// mirror, so decode speed and the output of an uninterrupted sequence are those of
+/// the mirror's type; the packing only shows when the mirror is rebuilt from the
+/// host copy, which then hands back the rows as the codec decodes them (lossy).
 pub enum HostKv<'a> {
     F32(&'a mut [f32]),
     F16(&'a mut [u16]),
+    Coded(Box<dyn HostKvCodec + 'a>),
 }
+
+/// A host K (or V) slab in a packed format, addressed like the plain slabs: logical
+/// element `(h * max_ctx + pos) * head_dim + e`. Always whole rows of `head_dim`.
+pub trait HostKvCodec: Send {
+    /// Logical elements the slab holds (`n_kv_heads * max_ctx * head_dim`).
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Base address of the packed storage — the slab's identity.
+    fn addr(&self) -> usize;
+    /// Encode device rows into logical elements `[at, at + n)`: `src` holds `n`
+    /// values as raw bytes, f16 when `src_f16`, f32 otherwise (aligned for either).
+    fn store(&mut self, at: usize, src: &[u8], src_f16: bool);
+    /// Decode logical elements `[at, at + n)` into the bytes a device buffer of
+    /// `dst_f16` elements takes.
+    fn load(&self, at: usize, n: usize, dst_f16: bool) -> Vec<u8>;
+}
+
+/// A [`HostKvCodec`] pointer handed to the drain helper thread. The block keeps the
+/// codec alive and untouched until it has joined the job (`KvDrainJoin`).
+#[derive(Clone, Copy)]
+struct CodecPtr(*mut (dyn HostKvCodec + 'static));
+// SAFETY: `HostKvCodec: Send`, and the job has exclusive use until it is joined.
+unsafe impl Send for CodecPtr {}
 
 impl HostKv<'_> {
     /// Elements in the slab.
@@ -2796,29 +2828,46 @@ impl HostKv<'_> {
         match self {
             Self::F32(s) => s.len(),
             Self::F16(s) => s.len(),
+            Self::Coded(c) => c.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Bytes per element (4 or 2).
-    pub fn elem_bytes(&self) -> usize {
+    /// Bytes per element of the rows the DEVICE stages for this slab's drain: f32
+    /// for an f32 slab, f16 for an f16 one and for a packed one (the codec encodes
+    /// from f16 rows — half the bytes to bring back, nothing it can use lost).
+    pub fn stage_elem_bytes(&self) -> usize {
         match self {
             Self::F32(_) => 4,
-            Self::F16(_) => 2,
+            Self::F16(_) | Self::Coded(_) => 2,
         }
     }
-    pub fn is_f16(&self) -> bool {
-        matches!(self, Self::F16(_))
+    pub fn is_f32(&self) -> bool {
+        matches!(self, Self::F32(_))
+    }
+    pub fn is_coded(&self) -> bool {
+        matches!(self, Self::Coded(_))
+    }
+    /// Which storage form this is — two slabs drained through one staging buffer
+    /// must agree on it.
+    fn kind(&self) -> u8 {
+        match self {
+            Self::F32(_) => 0,
+            Self::F16(_) => 1,
+            Self::Coded(_) => 2,
+        }
     }
     /// Base address — the slab's identity (see `CudaMatvecCache::bind_attn_kv`).
     pub fn addr(&self) -> usize {
         match self {
             Self::F32(s) => s.as_ptr() as usize,
             Self::F16(s) => s.as_ptr() as usize,
+            Self::Coded(c) => c.addr(),
         }
     }
-    /// The slab as raw bytes.
+    /// The slab as raw bytes — plain slabs only: a packed slab has no element
+    /// bytes to copy into (empty, so a direct copy into it fails its bounds check).
     fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as `bytes`; any bit pattern is a valid f32 / u16.
         unsafe {
@@ -2829,14 +2878,8 @@ impl HostKv<'_> {
                 Self::F16(s) => {
                     std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, s.len() * 2)
                 }
+                Self::Coded(_) => &mut [],
             }
-        }
-    }
-    /// A shorter-lived view of the same slab.
-    pub fn reborrow(&mut self) -> HostKv<'_> {
-        match self {
-            Self::F32(s) => HostKv::F32(s),
-            Self::F16(s) => HostKv::F16(s),
         }
     }
     /// A read-only view of the same slab.
@@ -2844,12 +2887,33 @@ impl HostKv<'_> {
         match self {
             Self::F32(s) => HostKvRef::F32(s),
             Self::F16(s) => HostKvRef::F16(s),
+            Self::Coded(c) => HostKvRef::Coded(&**c),
+        }
+    }
+    /// The codec as the drain helper thread takes it; `None` for a plain slab.
+    fn codec_ptr(&mut self) -> Option<CodecPtr> {
+        match self {
+            Self::Coded(c) => {
+                let p: *mut (dyn HostKvCodec + '_) = &mut **c;
+                // SAFETY: only the trait object's lifetime bound is erased; the
+                // job that holds the pointer is joined before the borrow ends.
+                Some(CodecPtr(unsafe {
+                    std::mem::transmute::<
+                        *mut (dyn HostKvCodec + '_),
+                        *mut (dyn HostKvCodec + 'static),
+                    >(p)
+                }))
+            }
+            _ => None,
         }
     }
     /// Store `src` — device rows of `src_f16` elements, as raw bytes — at element
     /// `at`, converting when the element types differ.
     fn store_from_device(&mut self, at: usize, src: &[u8], src_f16: bool) {
         use half::slice::HalfFloatSliceExt;
+        if let Self::Coded(c) = self {
+            return c.store(at, src, src_f16);
+        }
         match (self, src_f16) {
             (Self::F32(s), false) => {
                 let n = src.len() / 4;
@@ -2893,6 +2957,7 @@ impl HostKv<'_> {
                 };
                 h.convert_from_f32_slice(f);
             }
+            (Self::Coded(_), _) => unreachable!("handled above"),
         }
     }
 }
@@ -2902,6 +2967,7 @@ impl HostKv<'_> {
 pub enum HostKvRef<'a> {
     F32(&'a [f32]),
     F16(&'a [u16]),
+    Coded(&'a (dyn HostKvCodec + 'a)),
 }
 
 fn bytes_of_f32(s: &[f32]) -> &[u8] {
@@ -2919,16 +2985,21 @@ impl<'a> HostKvRef<'a> {
         match self {
             Self::F32(s) => s.len(),
             Self::F16(s) => s.len(),
+            Self::Coded(c) => c.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     /// Elements `[at, at + n)` as the bytes a device buffer of `dst_f16` elements
-    /// takes: borrowed when the element types match, converted otherwise.
+    /// takes: borrowed when the element types match, converted (a packed slab:
+    /// decoded) otherwise.
     fn rows_for_device(&self, at: usize, n: usize, dst_f16: bool) -> std::borrow::Cow<'a, [u8]> {
         use half::slice::HalfFloatSliceExt;
         use std::borrow::Cow;
+        if let Self::Coded(c) = self {
+            return Cow::Owned(c.load(at, n, dst_f16));
+        }
         match (self, dst_f16) {
             (Self::F32(s), false) => Cow::Borrowed(&bytes_of_f32(s)[at * 4..(at + n) * 4]),
             (Self::F16(s), true) => Cow::Borrowed(&bytes_of_u16(s)[at * 2..(at + n) * 2]),
@@ -2950,6 +3021,7 @@ impl<'a> HostKvRef<'a> {
                 let b = unsafe { std::slice::from_raw_parts(f.as_ptr() as *const u8, n * 4) };
                 Cow::Owned(b.to_vec())
             }
+            (Self::Coded(_), _) => unreachable!("handled above"),
         }
     }
 }
@@ -2966,6 +3038,12 @@ struct KvDrainJob {
     pitch: u64,
     row: u64,
     heads: u64,
+    /// Packed host slabs (K, V): the staging — f16, K then V, head-major — comes
+    /// back whole into the worker's buffer and each head's rows are encoded into
+    /// logical elements `[at0 + h * at_pitch ..]`. `kp`/`vp`/`pitch` are unused.
+    codec: Option<(CodecPtr, CodecPtr)>,
+    at0: usize,
+    at_pitch: usize,
 }
 
 /// Completion slot shared by the drain worker and the block: `None` = a job is running.
@@ -2990,7 +3068,47 @@ impl KvDrainWorker {
             .name("rsl-kv-drain".into())
             .spawn(move || {
                 // Exits when the cache (the only sender) is dropped.
+                let mut packed_stage: Vec<u16> = Vec::new();
                 while let Ok(j) = rx.recv() {
+                    if let Some((ck, cv)) = j.codec {
+                        // Packed host slabs: one contiguous D2H of the f16 staging,
+                        // then the encode — both off the block's critical path.
+                        let (row, heads) = (j.row as usize, j.heads as usize);
+                        let total = 2 * heads * row; // bytes, K then V
+                        if packed_stage.len() < total / 2 {
+                            packed_stage.resize(total / 2, 0);
+                        }
+                        // SAFETY: as below; the codecs are exclusively this job's
+                        // until the block joins it.
+                        let ok = unsafe {
+                            let got = rsl_cuda_side_d2h_2d(
+                                j.raw as *mut RslCudaStreamRaw,
+                                packed_stage.as_mut_ptr() as *mut c_void,
+                                total as u64,
+                                j.sk as *const c_void,
+                                total as u64,
+                                total as u64,
+                                1,
+                            ) == 0;
+                            if got {
+                                let st = std::slice::from_raw_parts(
+                                    packed_stage.as_ptr() as *const u8,
+                                    total,
+                                );
+                                let (ks, vs) = st.split_at(heads * row);
+                                for h in 0..heads {
+                                    let at = j.at0 + h * j.at_pitch;
+                                    (*ck.0).store(at, &ks[h * row..(h + 1) * row], true);
+                                    (*cv.0).store(at, &vs[h * row..(h + 1) * row], true);
+                                }
+                            }
+                            got
+                        };
+                        let (m, cv) = &*slot;
+                        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+                        cv.notify_all();
+                        continue;
+                    }
                     // SAFETY: the block keeps the staging and the host slabs alive and
                     // untouched until it has waited on this job (`KvDrainJoin`).
                     let ok = unsafe {
@@ -9058,7 +9176,7 @@ impl CudaMatvecCache {
             || (dense_ffn.is_none() && h_norm2.len() != n_new * d_model)
             || k_cache.len() < d_kv * max_ctx
             || v_cache.len() < d_kv * max_ctx
-            || k_cache.is_f16() != v_cache.is_f16()
+            || k_cache.kind() != v_cache.kind()
             || attn_norm.len() != d_model
             || post_norm.len() != d_model
             || inv_freq.len() != head_dim / 2
@@ -9114,8 +9232,10 @@ impl CudaMatvecCache {
         let norms_before = self.prefill_norms.as_ref().map(|b| b.ptr as usize);
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
         // Host slab element type: the drain staging and every host offset use it.
-        let host_f16 = k_cache.is_f16();
-        let helem = k_cache.elem_bytes();
+        // (A packed slab stages f16 rows; its codec encodes them on the drain.)
+        let helem = k_cache.stage_elem_bytes();
+        let host_f16 = helem == 2;
+        let host_coded = k_cache.is_coded();
         let stage_bytes = 2 * n_new * d_kv * helem; // head-major K then V
         if !Self::ensure_scratch(&mut self.prefill_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.prefill_kv_stage, &self.stream, stage_bytes)
@@ -9457,6 +9577,9 @@ impl CudaMatvecCache {
                 pitch: kv_pitch as u64,
                 row: kv_row as u64,
                 heads: n_kv_heads as u64,
+                codec: k_cache.codec_ptr().zip(v_cache.codec_ptr()),
+                at0: kv_len_base * head_dim,
+                at_pitch: max_ctx * head_dim,
             };
             if let Some(j) = self
                 .prefill_drain_worker
@@ -9602,6 +9725,22 @@ impl CudaMatvecCache {
                 if !drain.finish() {
                     return false;
                 }
+            } else if host_coded {
+                // Packed slabs, in-line: bring the f16 staging back whole, encode.
+                let st = self.prefill_kv_stage.as_ref().unwrap();
+                let mut stage = vec![0u16; 2 * n_new * d_kv];
+                let sb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(stage.as_mut_ptr() as *mut u8, stage.len() * 2)
+                };
+                if !st.download_at(0, sb) {
+                    return false;
+                }
+                let (ks, vs) = sb.split_at(n_new * d_kv * 2);
+                for h in 0..n_kv_heads {
+                    let at = (h * max_ctx + kv_len_base) * head_dim;
+                    k_cache.store_from_device(at, &ks[h * kv_row..(h + 1) * kv_row], true);
+                    v_cache.store_from_device(at, &vs[h * kv_row..(h + 1) * kv_row], true);
+                }
             } else {
                 let st = self.prefill_kv_stage.as_ref().unwrap();
                 let kb = k_cache.bytes_mut();
@@ -9726,7 +9865,7 @@ impl CudaMatvecCache {
             || k_caches.len() != n_layers
             || v_caches.len() != n_layers
             // This graph copies its K/V straight into f32 host slabs.
-            || k_caches.iter().chain(v_caches.iter()).any(|c| c.is_f16())
+            || k_caches.iter().chain(v_caches.iter()).any(|c| !c.is_f32())
         {
             return false;
         }
@@ -10686,7 +10825,7 @@ impl CudaMatvecCache {
             || k_caches
                 .iter()
                 .chain(v_caches.iter())
-                .any(|c| c.is_f16() != k_caches[0].is_f16())
+                .any(|c| c.kind() != k_caches[0].kind())
         {
             return false;
         }
@@ -11170,10 +11309,10 @@ impl CudaMatvecCache {
         // then convert f16->f32 into the caches. The launch-collapse win lives in the
         // captured graph; this single post-token sync + the tiny host convert
         // (n_layers*n_kv_heads*head_dim) are negligible.
-        // (Also the path for an f16 HOST cache under an f32 mirror: the rows are staged
-        // in the mirror's element type and converted into the slab.)
+        // (Also the path for an f16 or packed HOST cache under an f32 mirror: the rows
+        // are staged in the mirror's element type and converted into the slab.)
         let mirror_f16 = self.kv_mirror_f16;
-        if mirror_f16 || k_caches[0].is_f16() {
+        if mirror_f16 || !k_caches[0].is_f32() {
             let me = if mirror_f16 { 2 } else { 4 };
             let per = n_kv_heads * head_dim * me; // bytes per layer per K/V
             let fw = head_dim * me; // one head's [pos] row (bytes)

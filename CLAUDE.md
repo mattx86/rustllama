@@ -266,8 +266,20 @@ commands in the chat REPL/TUI mirror this verb set):
   mirror is re-seeded from. So `kv_dtype = "f32"` or `"f16"` is a STORAGE choice there
   (`rustllama_kernels_cuda::HostKv`): f16 halves the host cache and the pooled prefix
   snapshots, halves the bytes drained per layer, and gives byte-identical output (it
-  is exactly what an f16 mirror holds). Other KV dtypes still take the host attention
-  path; the per-layer (non-step-graph) decode blocks are f32-host only.
+  is exactly what an f16 mirror holds). `q8_0` and `q4_0` are PACKED storage behind
+  the same paths (`HostKv::Coded` + `rustllama-models/src/kv_host_codec.rs`; the
+  bytes are the ones those dtypes' host attention arms write, so a sequence can move
+  between the two): decode speed and the output of an uninterrupted sequence are the
+  mirror's, at 1/2 (q8_0) or ~1/3.5 (q4_0) of the f16 host RAM — but a mirror REBUILT
+  from the host copy (restored prefix, another model's turn) holds 8-/4-bit rows, so
+  the same prompt can continue differently cold vs. restored. That is LOSSY and why
+  the tuner's K/V stage grades every candidate with the mirror rebuilt before each
+  token (`accel::set_kv_mirror_rebuild_probe`) and picks the smallest type that
+  still matches f32 exactly and is within 3% of the fastest. Row packing is on the
+  CPU (AVX2, `rustllama-kernels-cpu/src/kv_pack.rs`): ~1.5% (q8_0) / ~2.6% (q4_0) of
+  decode on a 1.8 GHz Xeon. `RUSTLLAMA_HOST_KV_PACKED=0` puts those two dtypes back
+  on the host attention path. Other KV dtypes take the host attention path; the
+  per-layer (non-step-graph) decode blocks are f32-host only.
 - **VLM / vision:** set `[model].mmproj` to a paired vision-tower (mmproj) GGUF
   to enable image inputs on `/v1/chat/completions` (OpenAI `image_url` content
   blocks) and `chat --image`; the loader verifies projector/decoder dims and

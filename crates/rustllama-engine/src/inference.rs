@@ -6897,7 +6897,9 @@ fn resolve_prefill_chunk(model: &LlamaModel, state: &EngineState, configured: us
     const SWEET: usize = 2048;
     let device_resident = !model.weights.is_hybrid()
         && matches!(state.kv_backend, KvBackend::Contiguous(_))
-        && state.kv_backend.kv_dtype() == KvDtype::F32
+        // Any host K/V type the device prefill block runs behind (f32, f16, packed
+        // 8-/4-bit): the chunk feeds the device GEMMs, whatever the rows are stored as.
+        && rustllama_models::llama_arch::kv_dtype_is_device_host(state.kv_backend.kv_dtype())
         && rustllama_models::accel::dev_prefill_enabled()
         && rustllama_models::accel::cuda_active();
     if !device_resident {
