@@ -683,21 +683,17 @@ mod k_softmax {
 }
 
 fn tensor_from_info(gguf: &Gguf, info: &rustllama_gguf::TensorInfo, name: &str) -> Tensor {
-    // Copy GGUF mmap bytes into an `Arc<[u8]>` for `Storage::CpuOwned`
-    // (the only storage variant rustllama-tensor exposes today).
-    // Llama loader does the same — the mmap → owned copy doubles
-    // the working set on load but keeps the Tensor self-contained
-    // so the GGUF mmap can drop afterward.
-    use rustllama_tensor::Storage;
+    // Copy the GGUF mmap bytes into owned storage, so the Tensor is
+    // self-contained and the GGUF mmap can drop afterward.
     let bytes = gguf
         .tensor_bytes(name)
         .expect("tensor_bytes for known-present info");
     // Shared with any live tensor of the same dtype + shape + bytes (see
     // `rustllama_tensor::dedup`) instead of a second copy.
-    let storage = Storage::CpuOwned(rustllama_tensor::intern_bytes(
+    let storage = rustllama_tensor::intern_owned(
         rustllama_tensor::dedup_tag(&(info.dtype.as_str(), &info.dims)),
         bytes.to_vec(),
-    ));
+    );
     let dtype = ggml_type_to_dtype(info.dtype);
     let shape: Vec<u64> = info.dims.clone();
     let strides = contiguous_strides_for(&shape);

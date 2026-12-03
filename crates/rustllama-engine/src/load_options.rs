@@ -37,7 +37,8 @@ use rustllama_models::accel;
 /// the caller fills it from its own `InferenceConfig`.
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptionsInput {
-    pub zerocopy_weights: bool,
+    /// `None` = AUTO (see `accel::zerocopy_weights_default`).
+    pub zerocopy_weights: Option<bool>,
     /// Raw `lock_ram_mb` directive (`"auto"` | MB | `""`/`"0"` = off).
     pub lock_ram_mb: String,
     pub prefill_batched: bool,
@@ -87,6 +88,8 @@ pub struct LoadOptionsInput {
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub zerocopy_weights: bool,
+    /// The env var or the config key decided `zerocopy_weights` (vs the AUTO default).
+    pub zerocopy_explicit: bool,
     /// `None` = unset (fall through to the legacy env / off).
     pub lock_ram_mb: Option<String>,
     pub prefill_batched: bool,
@@ -133,9 +136,15 @@ impl LoadOptions {
     /// caller) applies.
     pub fn from_input(input: &LoadOptionsInput) -> Self {
         // `ZEROCOPY_WEIGHTS` truthiness historically = `"1"` / `"true"`.
+        let zerocopy_explicit = std::env::var_os("RUSTLLAMA_ZEROCOPY_WEIGHTS").is_some()
+            || input.zerocopy_weights.is_some();
         let zerocopy_weights = match std::env::var("RUSTLLAMA_ZEROCOPY_WEIGHTS") {
             Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-            Err(_) => input.zerocopy_weights,
+            // Unset in config too ⇒ AUTO: map the file when a GPU will hold the
+            // weights, copy on CPU-only hosts.
+            Err(_) => input
+                .zerocopy_weights
+                .unwrap_or_else(accel::zerocopy_weights_default),
         };
         let lock_ram_mb = match std::env::var("RUSTLLAMA_LOCK_RAM_MB") {
             Ok(v) => Some(v),
@@ -247,6 +256,7 @@ impl LoadOptions {
 
         LoadOptions {
             zerocopy_weights,
+            zerocopy_explicit,
             lock_ram_mb,
             prefill_batched,
             prefill_batched_hybrid,
@@ -280,6 +290,7 @@ impl LoadOptions {
     /// old env-then-auto-enable ordering.
     pub fn apply(&self) {
         accel::set_zerocopy_weights(self.zerocopy_weights);
+        accel::set_zerocopy_weights_explicit(self.zerocopy_explicit);
         accel::set_prefill_batched(self.prefill_batched);
         accel::set_prefill_batched_hybrid(self.prefill_batched_hybrid);
         accel::set_ssm_prefill_chunked(self.ssm_prefill_chunked);
@@ -331,9 +342,12 @@ impl LoadOptions {
     /// sweep itself and so are intentionally omitted.
     pub fn tune_child_env(&self) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
-        if self.zerocopy_weights {
-            out.push(("RUSTLLAMA_ZEROCOPY_WEIGHTS", "1".to_string()));
-        }
+        // Always explicit: an unset env means AUTO in the child, which must not
+        // override a config that forces zero-copy off.
+        out.push((
+            "RUSTLLAMA_ZEROCOPY_WEIGHTS",
+            if self.zerocopy_weights { "1" } else { "0" }.to_string(),
+        ));
         if let Some(v) = &self.lock_ram_mb {
             out.push(("RUSTLLAMA_LOCK_RAM_MB", v.clone()));
         }

@@ -3772,15 +3772,30 @@ pub fn set_moe_expert_cache_max_bytes(bytes: u64) {
 // config-mirroring feature/sizing knobs.
 // ===========================================================================
 
+/// What zero-copy weights default to when neither the env var nor the config key
+/// says: ON when a CUDA GPU is active, OFF otherwise. With the weights resident on
+/// the device the host copy is only an upload source, so mapping the file instead
+/// of copying it is free at inference time and large at load — RTX 3070 Ti,
+/// Qwen3-4B Q4_K_M: ready in 1.6 s instead of 18.6 s, 2.5 GB less private host
+/// memory (the weights become reclaimable file pages), decode + prefill unchanged.
+/// A CPU computes straight from those pages, and there the mapped form measured
+/// ~7.5% slower decode than heap (Qwen3-0.6B Q8_0, 20 threads), so CPU-only hosts
+/// keep copying. (Layers a partial offload leaves on the CPU pay that on their
+/// share; force `zerocopy_weights = false` if that matters more than the load.)
+pub fn zerocopy_weights_default() -> bool {
+    cuda_active()
+}
+
 /// `RUSTLLAMA_ZEROCOPY_WEIGHTS` — borrow raw quant tensors from the GGUF
-/// mmap rather than copying to owned heap (pairs with keep-quant-raw).
+/// mmap rather than copying to owned heap (pairs with keep-quant-raw). Unset ⇒
+/// [`zerocopy_weights_default`].
 fn zerocopy_weights_cell() -> &'static std::sync::atomic::AtomicBool {
     static C: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         std::sync::atomic::AtomicBool::new(
             std::env::var("RUSTLLAMA_ZEROCOPY_WEIGHTS")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+                .unwrap_or_else(|_| zerocopy_weights_default()),
         )
     })
 }
@@ -3791,6 +3806,42 @@ pub fn zerocopy_weights() -> bool {
 
 pub fn set_zerocopy_weights(enabled: bool) {
     zerocopy_weights_cell().store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the env var or the config key DECIDED zero-copy (either way), as opposed
+/// to the automatic default. An explicit `false` must survive the spill rule below.
+fn zerocopy_explicit_cell() -> &'static std::sync::atomic::AtomicBool {
+    static C: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var_os("RUSTLLAMA_ZEROCOPY_WEIGHTS").is_some())
+    })
+}
+
+pub fn set_zerocopy_weights_explicit(explicit: bool) {
+    zerocopy_explicit_cell().store(explicit, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The spill rule, pure: a private copy of a `file_bytes` model needs about that
+/// much free RAM plus slack for the KV cache and scratch. If `avail_bytes` cannot
+/// cover it, the copy would push the host into swap — and anonymous memory spills
+/// by being WRITTEN to the pagefile, where a mapped model file spills by being
+/// dropped and re-read. `u64::MAX` = free RAM unknown ⇒ no opinion.
+pub fn zerocopy_spill_rule(file_bytes: u64, avail_bytes: u64) -> bool {
+    let need = file_bytes
+        .saturating_add(file_bytes / 4)
+        .saturating_add(1 << 30);
+    avail_bytes != u64::MAX && need > avail_bytes
+}
+
+/// Per-model half of the automatic zero-copy default, for hosts where the weights
+/// stay in RAM (zero-copy otherwise off): map the file anyway when a private copy
+/// would not fit in free RAM ([`zerocopy_spill_rule`]). The ~7% slower compute from
+/// mapped pages is the smaller cost once the alternative is swapping. Never
+/// overrides an explicit `zerocopy_weights = false` / `RUSTLLAMA_ZEROCOPY_WEIGHTS=0`.
+pub fn zerocopy_wanted_for_spill(file_bytes: u64) -> bool {
+    !zerocopy_weights()
+        && !zerocopy_explicit_cell().load(std::sync::atomic::Ordering::Relaxed)
+        && zerocopy_spill_rule(file_bytes, avail_phys_bytes())
 }
 
 /// `RUSTLLAMA_PREFILL_BATCHED` — route non-hybrid contiguous prefill through

@@ -17,7 +17,6 @@
 //! existing `LlamaModel` forward path consumes it unchanged.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use bytemuck::cast_slice;
 use half::f16;
@@ -25,7 +24,7 @@ use rustllama_models::llama_arch::{
     LlamaBlockWeights, LlamaModel, LlamaMoeBlockWeights, LlamaWeights,
 };
 use rustllama_models::llama_config::{LlamaConfig, MoeConfig};
-use rustllama_tensor::{contiguous_strides, Device, DimOrder, Dtype, Storage, Tensor};
+use rustllama_tensor::{contiguous_strides, Device, DimOrder, Dtype, Tensor};
 
 use crate::convert::{ConvertedDtype, ConvertedTensor};
 
@@ -681,10 +680,10 @@ fn converted_to_tensor(ct: ConvertedTensor) -> Tensor {
     let strides = contiguous_strides(&ct.shape);
     // Shared with any live tensor of the same dtype + shape + bytes (see
     // `rustllama_tensor::dedup`) instead of a second copy.
-    let storage = Storage::CpuOwned(rustllama_tensor::intern_bytes(
+    let storage = rustllama_tensor::intern_owned(
         rustllama_tensor::dedup_tag(&(std::mem::discriminant(&dtype), &ct.shape)),
         ct.bytes,
-    ));
+    );
     Tensor {
         device: Device::Cpu,
         dtype,
@@ -737,6 +736,7 @@ fn converted_to_f32_vec(ct: &ConvertedTensor) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustllama_tensor::Storage;
     use std::collections::BTreeMap;
 
     use safetensors::tensor::TensorView;

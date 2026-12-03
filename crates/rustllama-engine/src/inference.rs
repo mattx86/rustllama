@@ -1545,6 +1545,21 @@ impl ContiguousEngine {
         // access, or accumulation → OOM), and the flash-attention KV mirrors
         // hold the old shape's device buffers. No-op on a first/only load.
         rustllama_models::accel::reset_device_caches_for_new_model();
+        // Zero-copy AUTO, per-model half: where the weights will stay in RAM (zero-copy
+        // otherwise off), map the file anyway if a private copy would not fit in free
+        // RAM — a mapped file spills by being dropped and re-read, a heap copy by being
+        // written to swap. Sticky for later loads in this process, like the MoE
+        // auto-enable below.
+        {
+            let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if rustllama_models::accel::zerocopy_wanted_for_spill(file_bytes) {
+                rustllama_models::accel::set_zerocopy_weights(true);
+                tracing::info!(
+                    model_mb = file_bytes >> 20,
+                    "zero-copy weights auto-enabled: a private copy of this model would not \n                     fit in free RAM, so its weights are mapped from the file (set \n                     [inference].zerocopy_weights = false to force the copy)"
+                );
+            }
+        }
         if (rustllama_models::accel::moe_expert_cache_max_bytes() > 0
             || crate::memory_budget::auto_memory_budget_enabled())
             && !rustllama_models::accel::zerocopy_weights()

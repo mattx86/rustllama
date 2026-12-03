@@ -1882,10 +1882,10 @@ fn tensor_from_info(
         .expect("tensor_bytes for known-present info");
     // Shared with any live tensor of the same dtype + shape + bytes (see
     // `rustllama_tensor::dedup`) instead of a second copy.
-    let storage = Storage::CpuOwned(rustllama_tensor::intern_bytes(
+    let storage = rustllama_tensor::intern_owned(
         rustllama_tensor::dedup_tag(&(info.dtype.as_str(), &info.dims)),
         bytes.to_vec(),
-    ));
+    );
     let dtype =
         ggml_type_to_dtype(info.dtype).ok_or_else(|| VisionLoadError::UnsupportedTensorDtype {
             name: name.to_string(),

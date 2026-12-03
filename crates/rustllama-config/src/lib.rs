@@ -701,11 +701,16 @@ pub struct InferenceConfig {
     pub moe_expert_cache_mb: u64,
     /// Borrow raw quantized weights directly from the GGUF mmap
     /// instead of copying to owned heap (clean file-backed pages —
-    /// never hit the pagefile). Required by the expert-pin cache
-    /// (auto-enabled when `moe_expert_cache_mb > 0`). Promoted to
-    /// `RUSTLLAMA_ZEROCOPY_WEIGHTS` at startup. Default `false`.
+    /// never hit the pagefile; the model is ready in a fraction of
+    /// the time and its weights are not a second, private copy of
+    /// the file). Required by the expert-pin cache (auto-enabled
+    /// when `moe_expert_cache_mb > 0`). Unset = AUTO: on when a CUDA
+    /// GPU will hold the weights (the host copy is then only an
+    /// upload source), off on CPU-only hosts, where mapped pages
+    /// measured ~7% slower to compute from than heap. `true` /
+    /// `false` force it; `RUSTLLAMA_ZEROCOPY_WEIGHTS` (env) wins.
     #[serde(default)]
-    pub zerocopy_weights: bool,
+    pub zerocopy_weights: Option<bool>,
     /// VirtualLock hot weight tiers into RAM: `"0"`/empty = off
     /// (default), `"auto"` = lock the Tier-0 always-hot set within
     /// available RAM, or a number = MB budget. Promoted to
@@ -1165,7 +1170,7 @@ impl Default for InferenceConfig {
             lookahead_ngram: 3,
             lookahead_window: 5,
             moe_expert_cache_mb: 0,
-            zerocopy_weights: false,
+            zerocopy_weights: None,
             lock_ram_mb: default_lock_ram_mb(),
             prefill_batched: true,
             // Batched/hoisted hybrid-chunk prefill: identity-verified
