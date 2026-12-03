@@ -4639,14 +4639,31 @@ impl KvCache {
         // attention mirror must stop trusting its rows (see
         // `accel::usm_attn_kv_epoch_bump`).
         crate::accel::usm_attn_kv_epoch_bump();
-        for layer in &mut self.layers {
+        // F32 layers clear only the rows this sequence wrote — `[0, seq_len)` of each
+        // head — not the whole `max_ctx` slab. Every reader is bounded by `seq_len`
+        // (and every position is written before it is read), so rows past it never
+        // matter; clearing them anyway cost a full pass over the cache on each request
+        // that starts fresh: ~7 GB written (~6 s, and every page of the cache made
+        // resident) at a 23.8K context for a 700-token prompt. Head-major layout
+        // `[n_kv_heads, cap, head_dim]`; a ring layer that wrapped, or any slab whose
+        // size is not that product, is cleared whole as before.
+        let (used_len, nh, hd) = (self.seq_len, self.n_kv_heads, self.head_dim);
+        let caps = self.layer_caps.clone();
+        let max_ctx = self.max_ctx;
+        for (li, layer) in self.layers.iter_mut().enumerate() {
             match layer {
                 KvLayer::F32 { k, v } => {
-                    for x in k.iter_mut() {
-                        *x = 0.0;
-                    }
-                    for x in v.iter_mut() {
-                        *x = 0.0;
+                    let cap = caps.get(li).copied().unwrap_or(max_ctx);
+                    let used = used_len.min(cap);
+                    if used < cap && k.len() == nh * cap * hd && v.len() == k.len() {
+                        for h in 0..nh {
+                            let a = h * cap * hd;
+                            k[a..a + used * hd].fill(0.0);
+                            v[a..a + used * hd].fill(0.0);
+                        }
+                    } else {
+                        k.fill(0.0);
+                        v.fill(0.0);
                     }
                 }
                 KvLayer::Q8_0 {
