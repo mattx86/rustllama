@@ -3343,7 +3343,13 @@ __global__ void __launch_bounds__(8 * 32, 2)
 //      thread per K-tile.
 // An in-binary ablation (RTX 3070 Ti, pp2048) priced the in-loop decode at ~51 ms and the sync
 // xs/xsum loads at ~35 ms of a ~390 ms kernel; the MMA itself was free.
-template <int BM, int BN, int KT, bool FAST = false>
+// NP / BP (template) = byte pitch of a weight row in Nb_b / a token row in Bs_b. The natural
+// 32 / 64 are multiples of 32 bytes = 8 shared-memory banks, so the 8 rows (tokens) one MMA
+// operand load touches fall into 4 (2) distinct bank groups: every A load took 2 wavefronts,
+// every B load 4. Pitches of 48 / 80 bytes (12 / 20 words) put the 8 rows in 8 distinct
+// 4-bank groups — one wavefront. For the same reason FAST stores the decoded scales
+// [sub][row] (a load reads 8 rows of ONE sub-block: consecutive words), not [row][sub].
+template <int BM, int BN, int KT, bool FAST = false, int NP = 32, int BP = KT * 32>
 __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
     int gt, int spr, int M, int N, int K, int rowBase, int tokBase, int tid, int nthreads,
     const unsigned char *__restrict__ w, const signed char *__restrict__ xq,
@@ -3364,19 +3370,19 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
     for (int e = tid; e < BM * 2; e += nthreads) {
         int rl = e >> 1, half = e & 1, kk16 = half * 16, mg = rowBase + rl;
         if (mg < M)
-            __pipeline_memcpy_async(Nb_b + rl * 32 + kk16,
+            __pipeline_memcpy_async(Nb_b + rl * NP + kk16,
                                     w + ((size_t)mg * bpr + sbi) * 144 + boff + kk16, 16);
         else
-            *reinterpret_cast<int4 *>(Nb_b + rl * 32 + kk16) = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4 *>(Nb_b + rl * NP + kk16) = make_int4(0, 0, 0, 0);
     }
     // Activations: async int8 (identical to the repack path).
     for (int e = tid; e < ntok * (KW / 16); e += nthreads) {
         int tl = e / (KW / 16), kk = (e % (KW / 16)) * 16, sub = kk >> 5, ng = tokBase + tl;
         if (ng < N && sub < nsub)
-            __pipeline_memcpy_async(Bs_b + tl * KW + kk, &xq[(size_t)ng * K + (size_t)gt * 32 + kk],
+            __pipeline_memcpy_async(Bs_b + tl * BP + kk, &xq[(size_t)ng * K + (size_t)gt * 32 + kk],
                                     16);
         else
-            *reinterpret_cast<int4 *>(Bs_b + tl * KW + kk) = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4 *>(Bs_b + tl * BP + kk) = make_int4(0, 0, 0, 0);
     }
     // Per-token activation scale + Σ (sync).
     if (FAST) {
@@ -3421,14 +3427,14 @@ __device__ __forceinline__ void rsl_gemm_q4k_direct_stage(
                             sc = (sb[s + 4] & 0x0F) | ((sb[s - 4] >> 6) << 4);
                             mn = (sb[s + 4] >> 4) | ((sb[s] >> 6) << 4);
                         }
-                        dsc_b[rl * 8 + s] = d * (float)sc;
-                        dmn_b[rl * 8 + s] = dmin * (float)mn;
+                        dsc_b[s * BM + rl] = d * (float)sc;
+                        dmn_b[s * BM + rl] = dmin * (float)mn;
                     }
                 } else {
 #pragma unroll
                     for (int s = 0; s < 8; ++s) {
-                        dsc_b[rl * 8 + s] = 0.0f;
-                        dmn_b[rl * 8 + s] = 0.0f;
+                        dsc_b[s * BM + rl] = 0.0f;
+                        dmn_b[s * BM + rl] = 0.0f;
                     }
                 }
             }
@@ -3493,12 +3499,20 @@ __global__ void __launch_bounds__(8 * 32, 2)
     constexpr int RF = WM / 16;
     constexpr int CF = WN / 8;
     constexpr int WCOLS = BN / WN;
-    __shared__ __align__(16) unsigned char Nb[2][BM][32];     // 4 KB nibble scratch (weights)
-    __shared__ __align__(16) signed char Bs[2][BN][KW];       // 16 KB activations
-    // FAST: scales are per SUPER-BLOCK (8 subs), buffered by super-block parity, not per K-tile.
+    // Row pitches of the staged tiles, padded so an MMA operand load is one shared-memory
+    // wavefront (see the stage fn). ncu, 512 tokens, the 9728x2560 FFN weight: 40M
+    // shared wavefronts for 6.2M MMAs with `mio_throttle` a top stall — 6.4 per MMA where
+    // the loads themselves are 2.5. The full-tile kernel is register-bound to 2 blocks per
+    // SM, so the wider tiles (38 KB) cost it no occupancy; PART keeps the tight ones (its
+    // 22 KB is what holds 4 blocks).
+    constexpr int NP = PART ? 32 : 48, BP = PART ? KW : KW + 16;
+    __shared__ __align__(16) unsigned char Nb[2][BM][NP];     // nibble scratch (weights)
+    __shared__ __align__(16) signed char Bs[2][BN][BP];       // activations
+    // FAST: scales are per SUPER-BLOCK (8 subs), buffered by super-block parity, not per K-tile,
+    // and stored [sub][row]; otherwise [row][sub].
     constexpr int SD = FAST ? 8 : KT;
-    __shared__ float dsc[2][BM][SD];
-    __shared__ float dmn[2][BM][SD];
+    __shared__ float dsc[2][BM * SD];
+    __shared__ float dmn[2][BM * SD];
     __shared__ __align__(16) float xscl[2][BN][KT]; // 8-byte cp.async targets (FAST)
     __shared__ __align__(16) int xsm[2][BN][KT];
 
@@ -3545,9 +3559,9 @@ __global__ void __launch_bounds__(8 * 32, 2)
     const int sd0 = FAST ? (((tb * KT) >> 3) & 1) : 0;
     // Token columns to stage: PART only needs those its fragments read (see the stage fn).
     const int ntok = PART ? min(BN, (N - tokBase + 7) & ~7) : BN;
-    rsl_gemm_q4k_direct_stage<BM, BN, KT, FAST>(tb * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads, w, xq, xs,
-                                          xsum, &Nb[0][0][0], &Bs[0][0][0], &dsc[sd0][0][0],
-                                          &dmn[sd0][0][0], &xscl[0][0][0], &xsm[0][0][0], ntok);
+    rsl_gemm_q4k_direct_stage<BM, BN, KT, FAST, NP, BP>(tb * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads, w, xq, xs,
+                                          xsum, &Nb[0][0][0], &Bs[0][0][0], &dsc[sd0][0],
+                                          &dmn[sd0][0], &xscl[0][0][0], &xsm[0][0][0], ntok);
     __pipeline_commit();
 
     for (int t = tb; t < te; ++t) {
@@ -3557,9 +3571,9 @@ __global__ void __launch_bounds__(8 * 32, 2)
         if (t + 1 < te) {
             const int nxt = cur ^ 1;
             const int sdn = FAST ? ((((t + 1) * KT) >> 3) & 1) : nxt;
-            rsl_gemm_q4k_direct_stage<BM, BN, KT, FAST>((t + 1) * KT, spr, M, N, K, rowBase, tokBase, tid,
+            rsl_gemm_q4k_direct_stage<BM, BN, KT, FAST, NP, BP>((t + 1) * KT, spr, M, N, K, rowBase, tokBase, tid,
                                                   nthreads, w, xq, xs, xsum, &Nb[nxt][0][0],
-                                                  &Bs[nxt][0][0], &dsc[sdn][0][0], &dmn[sdn][0][0],
+                                                  &Bs[nxt][0][0], &dsc[sdn][0], &dmn[sdn][0],
                                                   &xscl[nxt][0][0], &xsm[nxt][0][0], ntok);
             __pipeline_commit();
         }
@@ -3641,10 +3655,12 @@ __global__ void __launch_bounds__(8 * 32, 2)
 #pragma unroll
             for (int rf = 0; rf < RF; ++rf) {
                 const int r0 = wrow0 + rf * 16 + gid;
-                dsc_g[rf][0] = dsc[sdc][r0][so + sub];
-                dmn_g[rf][0] = dmn[sdc][r0][so + sub];
-                dsc_g[rf][1] = dsc[sdc][r0 + 8][so + sub];
-                dmn_g[rf][1] = dmn[sdc][r0 + 8][so + sub];
+                const int i0 = FAST ? (so + sub) * BM + r0 : r0 * SD + so + sub;
+                const int i1 = FAST ? i0 + 8 : i0 + 8 * SD;
+                dsc_g[rf][0] = dsc[sdc][i0];
+                dmn_g[rf][0] = dmn[sdc][i0];
+                dsc_g[rf][1] = dsc[sdc][i1];
+                dmn_g[rf][1] = dmn[sdc][i1];
             }
             float xscl_t[CF][2], xsm_f[CF][2];
 #pragma unroll
@@ -4227,7 +4243,7 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
 // g+1 into the OFF buffer while the MMA consumes tile g from the ON buffer — this
 // body is byte-for-byte the staging the single-buffer loop did, so the result
 // (and parity) is unchanged; only WHEN the loads are issued changes.
-template <bool REPACK, int BM, int BN, int KT>
+template <bool REPACK, int BM, int BN, int KT, int LP = KT * 32>
 __device__ __forceinline__ void rsl_gemm_q8_0_stage_tile(
     int gt, int spr, int M, int N, int K, int rowBase, int tokBase, int tid,
     int nthreads, const unsigned char *__restrict__ w,
@@ -4268,7 +4284,7 @@ __device__ __forceinline__ void rsl_gemm_q8_0_stage_tile(
             } else {
                 v = make_int4(0, 0, 0, 0);
             }
-            *reinterpret_cast<int4 *>(As_b + rl * KW + kk) = v;
+            *reinterpret_cast<int4 *>(As_b + rl * LP + kk) = v;
         }
     } else {
         // Packed Q8_0: the 34-byte blocks (2-byte f16 scale + 32 int8) aren't
@@ -4281,7 +4297,7 @@ __device__ __forceinline__ void rsl_gemm_q8_0_stage_tile(
                 const unsigned char *blk = w + ((size_t)mg * spr + (gt + sub)) * 34;
                 ww = (signed char)blk[2 + kloc];
             }
-            As_b[rl * KW + kk] = ww;
+            As_b[rl * LP + kk] = ww;
         }
     }
     // Stage int8 activations -> Bs_b[n][k-tile] via 16-byte (int4) aligned vector
@@ -4294,7 +4310,7 @@ __device__ __forceinline__ void rsl_gemm_q8_0_stage_tile(
         } else {
             v = make_int4(0, 0, 0, 0);
         }
-        *reinterpret_cast<int4 *>(Bs_b + tl * KW + kk) = v;
+        *reinterpret_cast<int4 *>(Bs_b + tl * LP + kk) = v;
     }
     // Per-token activation scale for each staged sub-block.
     for (int e = tid; e < BN * KT; e += nthreads) {
@@ -5019,8 +5035,15 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
     const unsigned short *__restrict__ wd, const signed char *__restrict__ xq,
     const float *__restrict__ xs, float *__restrict__ out, int M, int K, int N, int kchunk) {
     constexpr int BM = 64, BN = 128, KT = 2, WARPS = 16, KW = KT * 32;
-    __shared__ __align__(16) signed char As[2][BM][KW]; // 8 KB
-    __shared__ __align__(16) signed char Bs[2][BN][KW]; // 16 KB
+    // Tile rows are LP = 80 bytes apart, not KW = 64: a fragment load reads 4 bytes from
+    // each of 8 rows per lane group, and a 64-byte pitch (16 shared-memory banks) puts
+    // those 8 rows in 2 distinct bank groups — 4 wavefronts per load. 20 words apart they
+    // land in 8 distinct groups: one wavefront. (ncu, 512 tokens: this kernel made 8
+    // shared wavefronts per MMA with `mio_throttle` its top stall.) 33 KB instead of 27;
+    // still 2 blocks per SM.
+    constexpr int LP = KW + 16;
+    __shared__ __align__(16) signed char As[2][BM][LP]; // 10 KB
+    __shared__ __align__(16) signed char Bs[2][BN][LP]; // 20 KB
     __shared__ float dw[2][BM][KT];                     // per-row weight scale
     __shared__ float xscl[2][BN][KT];                   // per-token act scale
 
@@ -5049,7 +5072,7 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
     const int te = KS ? min(nTiles, tb + kchunk) : nTiles;
     float *dst = KS ? out + (size_t)blockIdx.y * N * M : out;
     const int As_bs = BM * KW, Bs_bs = BN * KW, dw_bs = BM * KT, xscl_bs = BN * KT;
-    rsl_gemm_q8_0_stage_tile<REPACK, BM, BN, KT>(tb * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads,
+    rsl_gemm_q8_0_stage_tile<REPACK, BM, BN, KT, LP>(tb * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads,
                                                  w, wq, wd, xq, xs, &As[0][0][0], &Bs[0][0][0],
                                                  &dw[0][0][0], &xscl[0][0][0]);
     __syncthreads();
@@ -5060,7 +5083,7 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
         const int nsub = (spr - gt < KT) ? (spr - gt) : KT;
         if (t + 1 < te) {
             const int nxt = cur ^ 1;
-            rsl_gemm_q8_0_stage_tile<REPACK, BM, BN, KT>(
+            rsl_gemm_q8_0_stage_tile<REPACK, BM, BN, KT, LP>(
                 (t + 1) * KT, spr, M, N, K, rowBase, tokBase, tid, nthreads, w, wq, wd, xq, xs,
                 &As[nxt][0][0], &Bs[nxt][0][0], &dw[nxt][0][0], &xscl[nxt][0][0]);
         }
@@ -5084,8 +5107,8 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
                 nvcuda::wmma::fill_fragment(acc_frag, 0);
 #pragma unroll
                 for (int kk = 0; kk < 32; kk += 16) {
-                    nvcuda::wmma::load_matrix_sync(a_frag, &As_c[fm * 16 * KW + kbase + kk], KW);
-                    nvcuda::wmma::load_matrix_sync(b_frag, &Bs_c[fn * 16 * KW + kbase + kk], KW);
+                    nvcuda::wmma::load_matrix_sync(a_frag, &As_c[fm * 16 * LP + kbase + kk], LP);
+                    nvcuda::wmma::load_matrix_sync(b_frag, &Bs_c[fn * 16 * LP + kbase + kk], LP);
                     nvcuda::wmma::mma_sync(acc_frag, a_frag, b_frag, acc_frag);
                 }
                 // FRAGMENT-DIRECT fold: no Cs. Each thread's acc_frag.x[i] maps to a
@@ -5108,7 +5131,7 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
                     int col_local = (i >> 2) * 8 + (lane & 3) * 2 + (i & 1);
                     int row = fm * 16 + row_local, tok = fn * 16 + col_local, acc_i = 0;
                     for (int kk = 0; kk < 32; ++kk)
-                        acc_i += (int)As_c[row * KW + kbase + kk] * (int)Bs_c[tok * KW + kbase + kk];
+                        acc_i += (int)As_c[row * LP + kbase + kk] * (int)Bs_c[tok * LP + kbase + kk];
                     cacc[fi][i] += xscl_c[tok * KT + sub] * dw_c[row * KT + sub] * (float)acc_i;
                 }
 #endif
