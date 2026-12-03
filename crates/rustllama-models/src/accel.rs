@@ -3303,14 +3303,17 @@ impl ForwardScratch {
     }
 }
 
+/// Make `v` exactly `n` zeros (capacity is kept, so no realloc once warm).
+///
+/// EXACTLY `n`: this used to only grow, zeroing the first `n` of a longer buffer.
+/// The scratch is per THREAD, not per model, so after a larger model had run on a
+/// thread a smaller one inherited buffers with the larger model's lengths — and
+/// kernels that size their work from the output slice (the row-parallel CPU matvec
+/// chunks `out`) then indexed past the end of the smaller model's weight: a panic
+/// (HTTP 500) on the first request to the smaller model after the larger one.
 fn resize_zero(v: &mut Vec<f32>, n: usize) {
-    if v.len() < n {
-        v.resize(n, 0.0);
-    } else {
-        for x in &mut v[..n] {
-            *x = 0.0;
-        }
-    }
+    v.clear();
+    v.resize(n, 0.0);
 }
 
 thread_local! {
