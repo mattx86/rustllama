@@ -1331,6 +1331,8 @@ extern "C" {
     // Override for the fused direct-Q4_K MMQ vs the int8-repack MMQ prefill GEMM
     // (1 direct / 0 repack / -1 env-default-on). accel pushes the verdict decision.
     fn rsl_cuda_set_q4k_direct(v: c_int);
+    // Force for the register-direct small-batch GEMMs (1 on / 0 staged / -1 env default).
+    fn rsl_cuda_set_gemm_small_reg(v: c_int);
     // Override for the Q4_K MMVQ decode rows-per-block body (1/2/4; else clears to the
     // env/default 2). accel pushes the per-system `matvec:q4_k_rows4` verdict decision.
     fn rsl_cuda_set_q4k_rows(v: c_int);
@@ -4690,6 +4692,19 @@ pub fn set_q4k_direct(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_q4k_direct(v) }
+}
+
+/// Force the register-direct small-batch (<= 16 token) GEMM kernels on or off for the
+/// Q4_K and Q6_K prefill GEMMs (`None` = the env defaults, on). Process-global; the
+/// parity harness uses it to grade the two kernels against each other.
+pub fn set_gemm_small_reg(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_gemm_small_reg(v) }
 }
 
 /// Override the Q4_K MMVQ decode rows-per-block body. `Some(4)` forces the 4-row

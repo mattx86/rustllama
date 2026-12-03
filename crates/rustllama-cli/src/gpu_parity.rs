@@ -7284,6 +7284,97 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Q6_K prefill GEMM via the Q8_0 int8 repack (gemm:q6_k_via_q8_0) ----
+    // The path Q6_K tensors take on prefill (ffn_down / attn_v of a Q4_K_M model). It
+    // re-quantizes the weight to int8 + a per-32 scale once, which is NOT what the Q6_K
+    // CPU matvec computes: element-wise the two differ by that re-quant (large relative
+    // error on near-zero outputs), so against the CPU this only checks direction
+    // (cosine). What it grades exactly is the register-direct small-batch kernel against
+    // the staged one on the same inputs — same repack, same int8 dot, only the float sum
+    // grouping differs. Batch sizes: one and two token fragments of the register-direct
+    // kernel (8, 13, 16), the staged short-batch kernel (48), the full-tile kernel (200).
+    #[allow(clippy::never_loop)]
+    for _tc in 0..1usize {
+        let name = "gemm:q6_k_via_q8_0";
+        let layout = LAYOUTS.iter().find(|l| l.name == "q6_k").expect("layout");
+        let cpu = cpu_matvec_for("q6_k");
+        const Q6_NS: [usize; 5] = [8, 13, 16, 48, 200];
+        let mut failed: Option<(&str, String)> = None;
+        let mut worst = (1.0f64, 0.0f64, 1.0f64); // cos vs staged, max_rel vs staged, cos vs CPU
+        for &tc_n in &Q6_NS {
+            let xb_host: Vec<f32> = gen_x(tc_n * MV_K, 4242);
+            let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
+                failed = Some(("SKIP", "no-finite-reference".to_string()));
+                break;
+            };
+            let mut cpu_out = vec![0f32; tc_n * MV_M];
+            for r in 0..tc_n {
+                let xr = int8_act_roundtrip(&xb_host[r * MV_K..(r + 1) * MV_K]);
+                let mut row = vec![0f32; MV_M];
+                cpu(&w, &xr, &mut row, MV_M, MV_K);
+                cpu_out[r * MV_M..(r + 1) * MV_M].copy_from_slice(&row);
+            }
+            let (Some(wb), Some(xbd), Some(mut ob)) = (
+                ck::CudaDeviceBuffer::from_host(&stream, &w),
+                cu_upload_f32(&stream, &xb_host),
+                ck::CudaDeviceBuffer::alloc(&stream, tc_n * MV_M * 4),
+            ) else {
+                failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            // [staged kernels, default kernels] on the same device buffers.
+            let mut outs: Vec<Vec<f32>> = Vec::new();
+            for force in [Some(false), None] {
+                ck::set_gemm_small_reg(force);
+                // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
+                let res = unsafe {
+                    ck::gemm_q6_k_via_q8_0(
+                        &stream,
+                        wb.as_ptr(),
+                        xbd.as_ptr() as *const f32,
+                        ob.as_mut_ptr() as *mut f32,
+                        MV_M,
+                        MV_K,
+                        tc_n,
+                    )
+                };
+                ck::set_gemm_small_reg(None);
+                if let Err(e) = res {
+                    failed = Some(("KERNEL_ERR", format!("n={tc_n} {e}")));
+                    break;
+                }
+                outs.push(cu_download_f32(&ob, tc_n * MV_M));
+            }
+            if failed.is_some() {
+                break;
+            }
+            let (cos_k, rel_k) = compare(&outs[1], &outs[0]);
+            let (cos_c, _) = compare(&outs[1], &cpu_out);
+            worst = (worst.0.min(cos_k), worst.1.max(rel_k), worst.2.min(cos_c));
+            if !(cos_k > 0.99999 && rel_k < 0.01 && cos_c > 0.999) {
+                failed = Some((
+                    "MISCOMPUTE",
+                    format!(
+                        "n={tc_n} vs-staged cos={cos_k:.7} max_rel={rel_k:.5} vs-cpu cos={cos_c:.6}"
+                    ),
+                ));
+                break;
+            }
+        }
+        let (status, detail) = match failed {
+            Some((st, d)) => (st, d),
+            None => (
+                "OK",
+                format!(
+                    "vs staged: cos>={:.7} max_rel<={:.2e}; vs cpu: cos>={:.6} (n={Q6_NS:?})",
+                    worst.0, worst.1, worst.2
+                ),
+            ),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
     // ---- Q8_0 int8 tensor-core GEMM (verdict: gemm:q8_0_w8a8_tc, W8A8 LOSSY; T3c) ----
     // The Q8_0 twin of the Q4_K W8A8 TC probe. Same two-part gate: (1) correctness
     // vs the FAIR W8A8 reference (per-32 int8 activation round-trip then the f32
