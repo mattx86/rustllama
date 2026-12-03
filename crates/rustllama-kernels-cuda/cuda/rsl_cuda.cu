@@ -3749,7 +3749,12 @@ __global__ void __launch_bounds__(64)
     // touches its slab and a warp's lanes run in lockstep, so no barrier is needed. The
     // NEXT super-block's loads are issued before the current one is computed and only
     // consumed (stored) after it: their latency hides behind the compute.
-    __shared__ __align__(16) unsigned char Ws[2][32][128];
+    // Slab rows are SP = 144 bytes apart, not 128: an operand load reads 8 bytes from
+    // each of 8 rows per lane group, and at a 32-word pitch all 8 rows hit the same
+    // shared-memory banks (8 wavefronts per load); 36 words apart it is the 2 that 64
+    // words into 32 banks must take.
+    constexpr int SP = 144;
+    __shared__ __align__(16) unsigned char Ws[2][32][SP];
     const int lane = threadIdx.x;
     const int gid = lane >> 2, t4 = lane & 3;
     const int wrow0 = ((int)blockIdx.x * (int)blockDim.y + (int)threadIdx.y) * 32;
@@ -3802,7 +3807,7 @@ __global__ void __launch_bounds__(64)
         // This super-block's nibbles into the slab (waits for its loads here)...
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-            *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * 128 + lc * 16) = nx[i];
+            *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * SP + lc * 16) = nx[i];
         // ...and the next one's loads go out now.
         if (sbi + 1 < sb1) {
 #pragma unroll
@@ -3828,7 +3833,7 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
         for (int q = 0; q < NR; ++q) {
             const uint2 v =
-                *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * 128 + pp * 32 + t4 * 8);
+                *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * SP + pp * 32 + t4 * 8);
             nbw[q][0] = v.x;
             nbw[q][1] = v.y;
         }
@@ -5172,7 +5177,8 @@ __global__ void __launch_bounds__(64)
                                   const float *__restrict__ xs, float *__restrict__ out, int M,
                                   int K, int N, int kchunk) {
     constexpr int NR = 4; // this lane's rows: row0 + q*8, q = rf*2 + g
-    __shared__ __align__(16) signed char Ws[2][32][128];
+    constexpr int SP = 144; // slab row pitch: see the Q4_K kernel (bank conflicts)
+    __shared__ __align__(16) signed char Ws[2][32][SP];
     const int lane = threadIdx.x;
     const int gid = lane >> 2, t4 = lane & 3;
     const int wrow0 = ((int)blockIdx.x * (int)blockDim.y + (int)threadIdx.y) * 32;
@@ -5210,7 +5216,7 @@ __global__ void __launch_bounds__(64)
         // This chunk's weights into the slab (waits for its loads here)...
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-            *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * 128 + lc * 16) = nx[i];
+            *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * SP + lc * 16) = nx[i];
         // ...and the next one's loads go out now.
         if (ch + 1 < c1) {
 #pragma unroll
@@ -5242,7 +5248,7 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
             for (int q = 0; q < NR; ++q) {
                 const uint2 v =
-                    *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * 128 + sub * 32 + t4 * 8);
+                    *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * SP + sub * 32 + t4 * 8);
                 aw[q][0] = (int)v.x;
                 aw[q][1] = (int)v.y;
             }
