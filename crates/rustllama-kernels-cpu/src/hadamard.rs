@@ -115,6 +115,24 @@ pub fn hadamard_inverse_inplace(y: &mut [f32], signs: &[f32], block: usize) {
 pub fn whiten_chunks_inplace(x: &mut [f32], chunk: usize) {
     debug_assert_eq!(x.len() % chunk, 0);
     let inv_sqrt = 1.0f32 / (chunk as f32).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The KV chunk width: eight 8-wide vectors, the butterfly's stages in the
+        // scalar order with the same add/subtract pairs, so the result is the scalar
+        // form's bit for bit (a packed K/V cache whitens every new row of a token).
+        if chunk == 64 && x.len() % 64 == 0 && is_x86_feature_detected!("avx") {
+            for c in x.chunks_exact_mut(chunk) {
+                // SAFETY: AVX detected; `c` is exactly 64 values.
+                unsafe { whiten64_avx(c, inv_sqrt) };
+            }
+            return;
+        }
+    }
+    whiten_chunks_scalar(x, chunk, inv_sqrt)
+}
+
+/// The reference form of [`whiten_chunks_inplace`].
+fn whiten_chunks_scalar(x: &mut [f32], chunk: usize, inv_sqrt: f32) {
     for b in 0..x.len() / chunk {
         let o = b * chunk;
         let xb = &mut x[o..o + chunk];
@@ -125,9 +143,77 @@ pub fn whiten_chunks_inplace(x: &mut [f32], chunk: usize) {
     }
 }
 
+/// One 64-value chunk of [`whiten_chunks_inplace`]: unnormalized WHT then `* scale`.
+///
+/// # Safety
+/// AVX must be available; `c.len() == 64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn whiten64_avx(c: &mut [f32], scale: f32) {
+    use std::arch::x86_64::*;
+    let p = c.as_mut_ptr();
+    let mut v = [_mm256_setzero_ps(); 8];
+    for (i, r) in v.iter_mut().enumerate() {
+        let x = _mm256_loadu_ps(p.add(i * 8));
+        // h = 1: (x0+x1, x0-x1, x2+x3, x2-x3, ...)
+        let (a, b) = (_mm256_moveldup_ps(x), _mm256_movehdup_ps(x));
+        let x = _mm256_blend_ps(_mm256_add_ps(a, b), _mm256_sub_ps(a, b), 0b1010_1010);
+        // h = 2: (x0+x2, x1+x3, x0-x2, x1-x3) in each 128-bit half
+        let (a, b) = (
+            _mm256_permute_ps(x, 0b01_00_01_00),
+            _mm256_permute_ps(x, 0b11_10_11_10),
+        );
+        let x = _mm256_blend_ps(_mm256_add_ps(a, b), _mm256_sub_ps(a, b), 0b1100_1100);
+        // h = 4: (lo + hi, lo - hi)
+        let (a, b) = (
+            _mm256_permute2f128_ps(x, x, 0x00),
+            _mm256_permute2f128_ps(x, x, 0x11),
+        );
+        *r = _mm256_blend_ps(_mm256_add_ps(a, b), _mm256_sub_ps(a, b), 0b1111_0000);
+    }
+    // h = 8, 16, 32: whole vectors.
+    let mut h = 1;
+    while h < 8 {
+        let mut i = 0;
+        while i < 8 {
+            for j in i..i + h {
+                let (a, b) = (v[j], v[j + h]);
+                v[j] = _mm256_add_ps(a, b);
+                v[j + h] = _mm256_sub_ps(a, b);
+            }
+            i += h * 2;
+        }
+        h *= 2;
+    }
+    let s = _mm256_set1_ps(scale);
+    for (i, r) in v.iter().enumerate() {
+        _mm256_storeu_ps(p.add(i * 8), _mm256_mul_ps(*r, s));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 64-wide vector whitening is the scalar butterfly bit for bit, and (like
+    /// it) its own inverse to rounding.
+    #[test]
+    fn whiten_64_matches_the_scalar_reference() {
+        let x: Vec<f32> = (0..64 * 5)
+            .map(|i| ((i * 2654435761usize) % 1009) as f32 * 0.013 - 6.5)
+            .collect();
+        let (mut got, mut want) = (x.clone(), x.clone());
+        whiten_chunks_inplace(&mut got, 64);
+        whiten_chunks_scalar(&mut want, 64, 1.0 / 64f32.sqrt());
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        whiten_chunks_inplace(&mut got, 64);
+        for (a, b) in got.iter().zip(&x) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
 
     fn signs_pattern(n: usize) -> Vec<f32> {
         (0..n)

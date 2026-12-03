@@ -39,10 +39,30 @@ pub const Q4_0_BLOCK_BYTES: usize = 18;
 /// Quantize exactly 32 f32 elements into one 18-byte Q4_0 block.
 /// Mirrors ggml's `quantize_row_q4_0_ref` bit-for-bit (same divisor
 /// choice, same `+8.5` truncating round, same clamp).
+///
+/// On x86-64 with AVX2 the block is packed 8 values at a time; the bytes are the
+/// scalar form's exactly (same max-magnitude element, same multiply-then-add, same
+/// truncation), which the unit tests pin. A K/V cache writes one of these per 32
+/// values of every new token, so the scalar form's serial max scan showed up as
+/// ~7% of a decode token once the cache sat behind the GPU decode path.
 pub fn quantize_block(elems: &[f32], out: &mut [u8]) {
     assert_eq!(elems.len(), Q4_0_BLOCK_ELEMS);
     assert_eq!(out.len(), Q4_0_BLOCK_BYTES);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: AVX2 + F16C detected; both lengths asserted above.
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("f16c")
+            && unsafe { quantize_block_avx2(elems, out) }
+        {
+            return;
+        }
+    }
+    quantize_block_scalar(elems, out)
+}
 
+/// The reference form of [`quantize_block`].
+fn quantize_block_scalar(elems: &[f32], out: &mut [u8]) {
     let mut amax = 0.0f32;
     let mut max = 0.0f32;
     for &v in elems {
@@ -64,6 +84,82 @@ pub fn quantize_block(elems: &[f32], out: &mut [u8]) {
         let xi1 = ((x1 + 8.5) as i32).min(15) as u8;
         out[2 + j] = xi0 | (xi1 << 4);
     }
+}
+
+/// AVX2 [`quantize_block`]. Returns `false` (nothing written) when the block holds
+/// a NaN, which the scalar form's comparisons skip — the caller then runs that.
+///
+/// # Safety
+/// AVX2 and F16C must be available; `elems.len() == 32`, `out.len() == 18`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,f16c")]
+unsafe fn quantize_block_avx2(elems: &[f32], out: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let p = elems.as_ptr();
+    let v = [
+        _mm256_loadu_ps(p),
+        _mm256_loadu_ps(p.add(8)),
+        _mm256_loadu_ps(p.add(16)),
+        _mm256_loadu_ps(p.add(24)),
+    ];
+    let sign = _mm256_set1_ps(-0.0);
+    let a = [
+        _mm256_andnot_ps(sign, v[0]),
+        _mm256_andnot_ps(sign, v[1]),
+        _mm256_andnot_ps(sign, v[2]),
+        _mm256_andnot_ps(sign, v[3]),
+    ];
+    let m = _mm256_max_ps(_mm256_max_ps(a[0], a[1]), _mm256_max_ps(a[2], a[3]));
+    let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps(m, m, 1)));
+    // The signed value of the FIRST element whose magnitude is the maximum — the
+    // one the scalar scan (strict `>`) keeps. An all-zero block keeps +0.0.
+    let max = if amax == 0.0 {
+        0.0
+    } else {
+        let mv = _mm256_set1_ps(amax);
+        let hit = |x: __m256| _mm256_movemask_ps(_mm256_cmp_ps(x, mv, _CMP_EQ_OQ)) as u32;
+        let mask = hit(a[0]) | hit(a[1]) << 8 | hit(a[2]) << 16 | hit(a[3]) << 24;
+        if mask == 0 {
+            return false; // NaN in the block
+        }
+        *p.add(mask.trailing_zeros() as usize)
+    };
+    if amax.is_nan() {
+        return false;
+    }
+    let d = max / -8.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    // The f16 scale, round-to-nearest-even like `f16::from_f32`.
+    let dh = _mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT);
+    out[..2].copy_from_slice(&(_mm_cvtsi128_si32(dh) as u16).to_le_bytes());
+    let (idv, bias, top) = (
+        _mm256_set1_ps(id),
+        _mm256_set1_ps(8.5),
+        _mm256_set1_epi32(15),
+    );
+    // (int)(x*id + 8.5), clamped to 15: multiply THEN add, as the scalar form does
+    // (no fused multiply-add — that would round once instead of twice).
+    let code = |x: __m256| {
+        _mm256_min_epi32(
+            _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(x, idv), bias)),
+            top,
+        )
+    };
+    // 8 x i32 pairs -> 16 x i16 in element order (the pack interleaves 128-bit
+    // lanes; the permute puts them back).
+    let pack16 =
+        |x: __m256i, y: __m256i| _mm256_permute4x64_epi64(_mm256_packs_epi32(x, y), 0b11_01_10_00);
+    let lo = pack16(code(v[0]), code(v[1])); // elements 0..16
+    let hi = pack16(code(v[2]), code(v[3])); // elements 16..32
+    let b = _mm256_permute4x64_epi64(_mm256_packus_epi16(lo, hi), 0b11_01_10_00);
+    let (lo8, hi8) = (_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+    // qs[j] = code[j] | code[j + 16] << 4. Codes are <= 15, so shifting the 16-bit
+    // lanes moves each byte's nibble up without spilling into its neighbour.
+    let qs = _mm_or_si128(lo8, _mm_slli_epi16(hi8, 4));
+    _mm_storeu_si128(out.as_mut_ptr().add(2) as *mut __m128i, qs);
+    true
 }
 
 /// Dequantize one 18-byte Q4_0 block into 32 f32 elements.
@@ -401,6 +497,52 @@ pub fn gqa_attention_flash_prefill_q4_0_capped_windowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vector packer writes the reference packer's bytes: random blocks, exact
+    /// ties on the rounding boundary, a negative extreme, repeated extremes (the
+    /// FIRST one's sign sets the scale), all zeros, negative zeros.
+    #[test]
+    fn quantize_block_matches_the_scalar_reference() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let mut blocks: Vec<[f32; 32]> = Vec::new();
+        for scale in [1.0f32, 1e-3, 37.5, 1e4] {
+            for _ in 0..200 {
+                let mut b = [0f32; 32];
+                for x in b.iter_mut() {
+                    *x = rnd() * scale;
+                }
+                blocks.push(b);
+            }
+        }
+        // Every value an exact multiple of max/16: lands on the .5 boundaries.
+        let mut ties = [0f32; 32];
+        for (i, x) in ties.iter_mut().enumerate() {
+            *x = (i as f32 - 16.0) * 0.25;
+        }
+        blocks.push(ties);
+        let mut neg = [0.5f32; 32];
+        neg[7] = -4.0;
+        blocks.push(neg);
+        let mut twice = [0.25f32; 32];
+        twice[3] = 2.0;
+        twice[20] = -2.0;
+        blocks.push(twice);
+        twice[3] = -2.0;
+        twice[20] = 2.0;
+        blocks.push(twice);
+        blocks.push([0.0; 32]);
+        blocks.push([-0.0; 32]);
+        for b in &blocks {
+            let (mut got, mut want) = ([0xAAu8; 18], [0x55u8; 18]);
+            quantize_block(b, &mut got);
+            quantize_block_scalar(b, &mut want);
+            assert_eq!(got, want, "block {b:?}");
+        }
+    }
 
     fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() < eps

@@ -31,6 +31,7 @@
 pub mod cascade;
 pub mod delta_net;
 pub mod hadamard;
+pub mod kv_pack;
 pub mod mlx_affine;
 pub mod mxfp;
 pub mod mxfp_kv;
