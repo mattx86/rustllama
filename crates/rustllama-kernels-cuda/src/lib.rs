@@ -8603,6 +8603,10 @@ impl CudaMatvecCache {
         true
     }
 
+    /// The caller holds a [`QuantHold`] across this AND the down projection: gate and up
+    /// share one quantization of `x`, and the grouped SwiGLU kernel leaves `act` already
+    /// quantized for the down projection under it.
+    ///
     /// The prefill block's SwiGLU head: `act = silu(W_gate x) * (W_up x)` for `n` rows of
     /// `x` (device, `[n, d_model]`), into `act` (`[n, d_ff]`); `gate_out` is scratch for
     /// the gate projection. gate and up read the same input, so they share one activation
@@ -8638,7 +8642,6 @@ impl CudaMatvecCache {
         }
         let raw = self.stream.raw();
         let fused = {
-            let _hold = QuantHold::arm(&self.stream);
             if !self.matvec_packed_batched_dev_io(wg.0, wg.1, wg.2, x, gate_out, d_ff, d_model, n) {
                 return false;
             }
@@ -9975,13 +9978,17 @@ impl CudaMatvecCache {
                 None
             };
             unsafe {
-                // gate and up read the same `phn2` (one quantization under the hold).
-                if !self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new) {
-                    return false;
-                }
-                if !self
-                    .matvec_packed_batched_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff, n_new)
-                {
+                // One hold over gate/up AND down: gate and up share the quantization of
+                // `phn2`, and the down projection finds `p_act` already quantized where
+                // the grouped SwiGLU kernel did it.
+                let ffn_ok = {
+                    let _hold = QuantHold::arm(&self.stream);
+                    self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new)
+                        && self.matvec_packed_batched_dev_io(
+                            wd.0, wd.1, wd.2, p_act, po, d_model, d_ff, n_new,
+                        )
+                };
+                if !ffn_ok {
                     return false;
                 }
                 if add_f32(&self.stream, ph, po, n_new * d_model).is_err() {
@@ -12174,6 +12181,8 @@ impl CudaMatvecCache {
             };
         // 8b. Optional dense SwiGLU FFN, device-resident (ffn_out reuses `po`).
         if let Some((wg, wu, wd, _)) = dense_ffn {
+            // One hold over gate/up and down, as in the eager block.
+            let _hold = QuantHold::arm(&self.stream);
             chain_ok = chain_ok
                 && unsafe {
                     self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new)
@@ -12184,6 +12193,7 @@ impl CudaMatvecCache {
                         wd.0, wd.1, wd.2, p_act, po, d_model, d_ff, n_new,
                     )
                 };
+            drop(_hold);
             chain_ok =
                 chain_ok && unsafe { add_f32(&self.stream, ph, po, n_new * d_model).is_ok() };
         }

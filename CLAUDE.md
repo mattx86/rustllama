@@ -491,6 +491,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   directly — fuller waves with one block per SM, and the gate projection is never
   written; bit-identical, graded by `gemm:q4_k_group`; 512 tokens 97.4 -> 90.1 ms, 128
   tokens 36.0 -> 31.1).
+  `RUSTLLAMA_GEMM_SWIGLU_QUANT=0` — leave the down projection's input quantization to its
+  own pass (default: the grouped SwiGLU kernel also int8-quantizes its product, with
+  q4k_quant_act_kernel's arithmetic, into a second scratch that is swapped in under the
+  FFN's QuantHold; 512 tokens 90.9 -> 89.6 ms).
 - `RUSTLLAMA_GEMM_SILU_FUSED=0` — keep SwiGLU's `silu(gate) * up` as its own pass
   (default: the super-block Q4_K kernel computing `up` applies it as it stores its
   result; same values; 512 tokens 106.3 -> 105.0 ms).

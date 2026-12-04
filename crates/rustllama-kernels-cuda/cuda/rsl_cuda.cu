@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib> // getenv — opt-in kernel diagnostics
 #include <cmath>
+#include <utility> // std::swap
 #include <new>
 #include <vector> // Q8_0 prefill-GEMM weight-repack cache
 
@@ -534,6 +535,13 @@ struct rsl_cuda_stream {
     const float *q4k_hold_x = nullptr;
     size_t q4k_hold_ne = 0;
     bool q4k_hold_armed = false;
+    // Second activation scratch: the SwiGLU GEMM quantizes its own output into it (the
+    // down projection's input) while it still reads the first; the launcher then swaps
+    // the two and registers the hold on that output. Same capacities' meaning as above.
+    signed char *q4k_act2_xq = nullptr;
+    float *q4k_act2_xs = nullptr;
+    int *q4k_xsum2 = nullptr;
+    size_t q4k_act2_xq_cap = 0, q4k_act2_xs_cap = 0, q4k_xsum2_cap = 0;
     // SwiGLU epilogue for the NEXT batched GEMM (rsl_cuda_gemm_arm_silu_gate): the gate
     // activations it should fold into its output, and whether a kernel did.
     const float *gemm_silu_gate = nullptr;
@@ -630,6 +638,9 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     if (s->q4k_act_xq) cudaFree(s->q4k_act_xq);
     if (s->q4k_act_xs) cudaFree(s->q4k_act_xs);
     if (s->q4k_xsum) cudaFree(s->q4k_xsum);
+    if (s->q4k_act2_xq) cudaFree(s->q4k_act2_xq);
+    if (s->q4k_act2_xs) cudaFree(s->q4k_act2_xs);
+    if (s->q4k_xsum2) cudaFree(s->q4k_xsum2);
     if (s->q4k_kpart) cudaFree(s->q4k_kpart);
     for (auto &e : s->q80_repack) {
         if (e.wq) cudaFree(e.wq);
@@ -2153,6 +2164,10 @@ static int rsl_q4k_ensure_scratch(rsl_cuda_stream *s, size_t need_xq, size_t nee
     if (g_rsl_cuda_nosync && (need_xq > s->q4k_act_xq_cap || need_xs > s->q4k_act_xs_cap ||
                               need_xsum > s->q4k_xsum_cap))
         cudaStreamSynchronize(s->stream);
+    // A buffer about to be replaced may hold a quantization a hold refers to: drop it.
+    if (need_xq > s->q4k_act_xq_cap || need_xs > s->q4k_act_xs_cap ||
+        need_xsum > s->q4k_xsum_cap)
+        s->q4k_hold_x = nullptr;
     if (need_xq > s->q4k_act_xq_cap) {
         if (s->q4k_act_xq) cudaFree(s->q4k_act_xq);
         s->q4k_act_xq = nullptr;
@@ -3857,7 +3872,9 @@ template <int MODE>
 __global__ void __launch_bounds__(16 * 32, 1)
     gemm_q4_k_w8a8_mma_sb_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                  const float *__restrict__ xs, const int *__restrict__ xsum,
-                                 int K, int N, const float *__restrict__ gate) {
+                                 int K, int N, const float *__restrict__ gate,
+                                 signed char *__restrict__ qo, float *__restrict__ qs,
+                                 int *__restrict__ qsum) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 128, BN = 128, RF = 2, CF = 4;
     constexpr int NP = RSL_Q4K_SB_NP, BP = RSL_Q4K_SB_BP, SP = RSL_Q4K_SB_SP;
@@ -4075,7 +4092,13 @@ __global__ void __launch_bounds__(16 * 32, 1)
     }
 
     if (MODE == 2) {
-        // rf 0 = gate, rf 1 = up, same rows and tokens.
+        // rf 0 = gate, rf 1 = up, same rows and tokens. The product goes to out[0] and,
+        // when `qo` is set, is also quantized for the down projection exactly as
+        // q4k_quant_act_kernel would (int8 per 32 rows of a token: scale amax / 127,
+        // codes round(v * 127 / amax) clamped to +-127, sum of codes). A block's 64 rows
+        // are two such groups; each is split over two warps (row groups k, k ^ 1), which
+        // combine their partial amax / sum through shared memory.
+        float pv[CF][4];
 #pragma unroll
         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -4083,12 +4106,83 @@ __global__ void __launch_bounds__(16 * 32, 1)
                 const int rl = (e >> 1) ? gid + 8 : gid;
                 const int mg = rowBase + (warpId >> 2) * 16 + rl;
                 const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
-                if (mg < M && ng < N) {
-                    const float xv = cacc[0][cf][e];
-                    const float silu = xv / (1.0f + expf(-xv));
-                    g.out[0][(size_t)ng * M + mg] = silu * cacc[1][cf][e];
-                }
+                const float xv = cacc[0][cf][e];
+                const float silu = xv / (1.0f + expf(-xv));
+                pv[cf][e] = silu * cacc[1][cf][e];
+                if (mg < M && ng < N) g.out[0][(size_t)ng * M + mg] = pv[cf][e];
             }
+        if (qo) { // uniform per launch; the K-loop's last barrier freed shared memory
+            const int kg = warpId >> 2;                             // row group (16 rows)
+            float *red = reinterpret_cast<float *>(sb_smem);        // [4][BN] amax
+            int *isum = reinterpret_cast<int *>(sb_smem) + 4 * BN;  // [4][BN] code sums
+            // Per token (cf, ts): this thread's 2 rows, then the warp's 8 row lanes.
+            float am[CF][2];
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int ts = 0; ts < 2; ++ts) {
+                    float a = fmaxf(fabsf(pv[cf][ts]), fabsf(pv[cf][2 + ts]));
+                    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+                    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
+                    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 16));
+                    am[cf][ts] = a;
+                    if (gid == 0) red[kg * BN + wtok0 + cf * 8 + t4 * 2 + ts] = a;
+                }
+            __syncthreads();
+            int qv[CF][4];
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int ts = 0; ts < 2; ++ts) {
+                    const int tl = wtok0 + cf * 8 + t4 * 2 + ts;
+                    const float a = fmaxf(am[cf][ts], red[(kg ^ 1) * BN + tl]);
+                    am[cf][ts] = a;
+                    const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;
+                    int q0 = __float2int_rn(pv[cf][ts] * inv);
+                    int q1 = __float2int_rn(pv[cf][2 + ts] * inv);
+                    q0 = max(-127, min(127, q0));
+                    q1 = max(-127, min(127, q1));
+                    qv[cf][ts] = q0;
+                    qv[cf][2 + ts] = q1;
+                    int sm = q0 + q1;
+                    sm += __shfl_xor_sync(0xffffffffu, sm, 4);
+                    sm += __shfl_xor_sync(0xffffffffu, sm, 8);
+                    sm += __shfl_xor_sync(0xffffffffu, sm, 16);
+                    if (gid == 0) isum[kg * BN + tl] = sm;
+                }
+            // Codes go through shared memory as [token][64 rows], so each token's 64 bytes
+            // leave as four 16-byte stores instead of 64 scattered byte stores.
+            signed char *codes = reinterpret_cast<signed char *>(sb_smem) + 8 * BN * 4;
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int rl = (e >> 1) ? gid + 8 : gid;
+                    codes[(wtok0 + cf * 8 + t4 * 2 + (e & 1)) * 64 + kg * 16 + rl] =
+                        (signed char)qv[cf][e];
+                }
+            __syncthreads();
+            const int qgrp = M / 32;
+            {
+                const int tl = tid >> 2, ch = tid & 3, ng = tokBase + tl;
+                if (ng < N)
+                    *reinterpret_cast<int4 *>(qo + (size_t)ng * M + rowBase + ch * 16) =
+                        *reinterpret_cast<const int4 *>(codes + tl * 64 + ch * 16);
+            }
+            if ((kg & 1) == 0 && gid == 0) {
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int ts = 0; ts < 2; ++ts) {
+                        const int tl = wtok0 + cf * 8 + t4 * 2 + ts;
+                        const int ng = tokBase + tl;
+                        if (ng >= N) continue;
+                        const size_t gi = (size_t)ng * qgrp + (rowBase + kg * 16) / 32;
+                        qs[gi] = am[cf][ts] * (1.0f / 127.0f);
+                        qsum[gi] = isum[kg * BN + tl] + isum[(kg ^ 1) * BN + tl];
+                    }
+            }
+        }
     } else {
         float *out = g.out[mi];
 #pragma unroll
@@ -4410,7 +4504,8 @@ static bool rsl_q4k_fast_on() {
 template <int MODE>
 static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_tiles,
                               const signed char *xq, const float *xs, const int *xsum, int K,
-                              int N, const float *gate) {
+                              int N, const float *gate, signed char *qo = nullptr,
+                              float *qs = nullptr, int *qsum = nullptr) {
     // 76 KB of shared memory per block: more than the static limit, so the kernel takes
     // it dynamically (opted in once per device and instantiation).
     static bool attr[16] = {false};
@@ -4427,7 +4522,7 @@ static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_t
     }
     dim3 grid((unsigned)((N + 127) / 128), (unsigned)row_tiles);
     gemm_q4_k_w8a8_mma_sb_kernel<MODE><<<grid, dim3(32, 16), RSL_Q4K_SB_SMEM, s->stream>>>(
-        g, xq, xs, xsum, K, N, gate);
+        g, xq, xs, xsum, K, N, gate, qo, qs, qsum);
     return true;
 }
 
@@ -4749,12 +4844,60 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
     }
     if (swiglu) tiles = g.tiles[0];
     rsl_q4k_quant(s, x, ne, true);
-    const bool ok =
-        swiglu ? rsl_q4k_sb_launch<2>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K,
-                                      N, nullptr)
-               : rsl_q4k_sb_launch<1>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K,
-                                      N, nullptr);
-    if (!ok) return 1;
+    if (!swiglu) {
+        if (!rsl_q4k_sb_launch<1>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N,
+                                  nullptr))
+            return 1;
+        return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
+    }
+    // SwiGLU: while a quantization hold is armed (the caller runs the down projection
+    // inside it), also quantize the product for it -- into the SECOND scratch, since this
+    // kernel reads the first -- then swap the two and register the hold on out[0], so the
+    // down projection's quant pass finds its input already done. Whole 64-row tiles only.
+    // RUSTLLAMA_GEMM_SWIGLU_QUANT=0 leaves the quant to the down projection.
+    static int preq_env = -1;
+    if (preq_env < 0) {
+        const char *pe = std::getenv("RUSTLLAMA_GEMM_SWIGLU_QUANT");
+        preq_env = (pe && pe[0] == '0') ? 0 : 1;
+    }
+    const size_t ne2 = (size_t)N * m[0], ng2 = ne2 / 32;
+    bool preq = preq_env && s->q4k_hold_armed && (m[0] % 64) == 0;
+    if (preq && (ne2 > s->q4k_act2_xq_cap || ng2 > s->q4k_act2_xs_cap ||
+                 ng2 > s->q4k_xsum2_cap)) {
+        // Deferred-sync scope: work queued earlier may still read the buffers replaced.
+        if (g_rsl_cuda_nosync) cudaStreamSynchronize(s->stream);
+        if (s->q4k_act2_xq) cudaFree(s->q4k_act2_xq);
+        if (s->q4k_act2_xs) cudaFree(s->q4k_act2_xs);
+        if (s->q4k_xsum2) cudaFree(s->q4k_xsum2);
+        s->q4k_act2_xq = nullptr;
+        s->q4k_act2_xs = nullptr;
+        s->q4k_xsum2 = nullptr;
+        s->q4k_act2_xq_cap = s->q4k_act2_xs_cap = s->q4k_xsum2_cap = 0;
+        if (cudaMalloc((void **)&s->q4k_act2_xq, ne2) == cudaSuccess &&
+            cudaMalloc((void **)&s->q4k_act2_xs, ng2 * sizeof(float)) == cudaSuccess &&
+            cudaMalloc((void **)&s->q4k_xsum2, ng2 * sizeof(int)) == cudaSuccess) {
+            s->q4k_act2_xq_cap = ne2;
+            s->q4k_act2_xs_cap = ng2;
+            s->q4k_xsum2_cap = ng2;
+        } else {
+            cudaGetLastError(); // fail-soft: the down projection quantizes as before
+            preq = false;
+        }
+    }
+    if (!rsl_q4k_sb_launch<2>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N,
+                              nullptr, preq ? s->q4k_act2_xq : nullptr,
+                              preq ? s->q4k_act2_xs : nullptr, preq ? s->q4k_xsum2 : nullptr))
+        return 1;
+    if (preq) {
+        std::swap(s->q4k_act_xq, s->q4k_act2_xq);
+        std::swap(s->q4k_act_xs, s->q4k_act2_xs);
+        std::swap(s->q4k_xsum, s->q4k_xsum2);
+        std::swap(s->q4k_act_xq_cap, s->q4k_act2_xq_cap);
+        std::swap(s->q4k_act_xs_cap, s->q4k_act2_xs_cap);
+        std::swap(s->q4k_xsum_cap, s->q4k_xsum2_cap);
+        s->q4k_hold_x = out[0];
+        s->q4k_hold_ne = ne2;
+    }
     return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
 }
 
