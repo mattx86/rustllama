@@ -7167,13 +7167,13 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in
     // registers) must give exactly the bits of one launch per matrix (+ silu_mul). Row
     // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.
-    // At a short batch (13 tokens: the register-direct kernel) the stacked q/k/v launch
+    // At a short batch (13 / 27 tokens: the register-direct kernel) the stacked q/k/v launch
     // splits K differently from three separate ones, so it is graded to a tight relative
     // tolerance instead of bits, and SwiGLU (not grouped there) is not part of it.
     let mut grp_detail: Vec<String> = Vec::new();
     let mut grp_fail: Option<(&str, String)> = None;
-    for &gn in &[200usize, 13] {
-        let short = gn <= 16;
+    for &gn in &[200usize, 13, 27] {
+        let short = gn <= 32;
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
         let gk = 2560usize;
         let ms = [512usize, 136, 120];
@@ -7757,14 +7757,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // error on near-zero outputs), so against the CPU this only checks direction
     // (cosine). What it grades exactly is the register-direct small-batch kernel against
     // the staged one on the same inputs — same repack, same int8 dot, only the float sum
-    // grouping differs. Batch sizes: one and two token fragments of the register-direct
-    // kernel (8, 13, 16), the staged short-batch kernel (48), the full-tile kernel (200).
+    // grouping differs. Batch sizes: one to four token fragments of the register-direct
+    // kernel (8, 13, 16, 21, 32), the staged short-batch kernel (48), the full-tile kernel (200).
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
         let name = "gemm:q6_k_via_q8_0";
         let layout = LAYOUTS.iter().find(|l| l.name == "q6_k").expect("layout");
         let cpu = cpu_matvec_for("q6_k");
-        const Q6_NS: [usize; 5] = [8, 13, 16, 48, 200];
+        const Q6_NS: [usize; 7] = [8, 13, 16, 21, 32, 48, 200];
         let mut failed: Option<(&str, String)> = None;
         let mut worst = (1.0f64, 0.0f64, 1.0f64); // cos vs staged, max_rel vs staged, cos vs CPU
         for &tc_n in &Q6_NS {

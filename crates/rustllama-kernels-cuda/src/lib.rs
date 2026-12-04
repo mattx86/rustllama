@@ -5135,7 +5135,7 @@ impl Drop for QuantHold {
     }
 }
 
-/// Force the register-direct small-batch (<= 16 token) GEMM kernels on or off for the
+/// Force the register-direct small-batch (<= 32 token) GEMM kernels on or off for the
 /// Q4_K and Q6_K prefill GEMMs (`None` = the env defaults, on). Process-global; the
 /// parity harness uses it to grade the two kernels against each other.
 pub fn set_gemm_small_reg(sel: Option<bool>) {

@@ -480,7 +480,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
-- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 16 tokens or fewer on the staged
+- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 32 tokens or fewer on the staged
   short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
   block barriers, each row's next super-block header prefetched with its nibbles, one warp
@@ -490,6 +490,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   to about six per SM — measured per shape; the occupancy-filling split lost on the
   reduce and uneven chunks). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
   (the int8 repack path; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
+  17..32 tokens run as 16-token chunks, the chunks of one row tile side by side so the
+  second finds the weights in L2 (vs the 64-token-tile kernels: 20 tokens 14.6 -> 11.6 ms,
+  32: 15.1 -> 12.3); `RUSTLLAMA_GEMM_REG_MAX_N=<n>` lowers the 32-token limit.
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
 - `RUSTLLAMA_GEMM_Q4K_SB=0` — keep long prefill batches on the 64-row Q4_K GEMM (default
@@ -512,7 +515,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
   directly — fuller waves with one block per SM, and the gate projection is never
   written; bit-identical, graded by `gemm:q4_k_group`; 512 tokens 97.4 -> 90.1 ms, 128
-  tokens 36.0 -> 31.1). Up to 16 tokens the register-direct kernel takes the Q4_K q/k/v
+  tokens 36.0 -> 31.1). Up to 32 tokens the register-direct kernel takes the Q4_K q/k/v
   as one launch the same way (one K-split reduce for the group; its split can differ from
   the per-matrix launches', so the probe grades it within 1e-5 of their largest output;
   8 tokens 8.42 -> 8.05 ms, 16: 9.57 -> 9.19).
@@ -523,7 +526,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_GEMM_SILU_FUSED=0` — keep SwiGLU's `silu(gate) * up` as its own pass
   (default: the super-block Q4_K kernel computing `up` applies it as it stores its
   result; same values; 512 tokens 106.3 -> 105.0 ms).
-- `RUSTLLAMA_GEMM_DEFER_REDUCE=0` — let the short-batch (<= 16 tokens) o and FFN-down
+- `RUSTLLAMA_GEMM_DEFER_REDUCE=0` — let the short-batch (<= 32 tokens) o and FFN-down
   GEMMs reduce their own K-split again (default: the prefill block arms a stream hand-off
   — `gemm_arm_defer_reduce` — and the residual add, or add + RMSNorm after o, sums the
   partials as it reads them: one launch less per projection, the same bits, graded by
