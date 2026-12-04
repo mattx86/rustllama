@@ -7315,6 +7315,135 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         *counts.entry(status).or_default() += 1;
     }
 
+    // fused:defer_reduce — a short-batch GEMM armed with the K-split hand-off
+    // (gemm_arm_defer_reduce) leaves its partials for the residual add to sum: the
+    // result must be the bits of the GEMM's own reduce followed by the plain add. The
+    // Q4_K o-projection shape into add + RMSNorm, the Q6_K FFN-down shape into the plain
+    // add (both split K at 8 tokens). The deferred run's GEMM output starts as NaN, so
+    // the detail can say whether the hand-off really took the output's place.
+    {
+        let name = "fused:defer_reduce";
+        const DN: usize = 8;
+        const DD: usize = 2560;
+        let mut detail: Vec<String> = Vec::new();
+        let mut fail: Option<(&str, String)> = None;
+        for (lname, dk) in [("q4_k", 4096usize), ("q6_k", 9728usize)] {
+            let layout = LAYOUTS.iter().find(|l| l.name == lname).expect("layout");
+            let w = gen_quant_bytes(layout, DD, dk, 0x7D00 + dk as u32);
+            let x: Vec<f32> = gen_x(DN * dk, 311);
+            let h0: Vec<f32> = gen_x(DN * DD, 523);
+            let nw: Vec<f32> = gen_x(DD, 97);
+            let nan = vec![f32::NAN; DN * DD];
+            let (
+                Some(wb),
+                Some(xb),
+                Some(mut hr),
+                Some(mut hd),
+                Some(nb),
+                Some(mut orf),
+                Some(mut odf),
+                Some(mut yr),
+                Some(mut yd),
+            ) = (
+                ck::CudaDeviceBuffer::from_host(&stream, &w),
+                cu_upload_f32(&stream, &x),
+                cu_upload_f32(&stream, &h0),
+                cu_upload_f32(&stream, &h0),
+                cu_upload_f32(&stream, &nw),
+                ck::CudaDeviceBuffer::alloc(&stream, DN * DD * 4),
+                cu_upload_f32(&stream, &nan),
+                ck::CudaDeviceBuffer::alloc(&stream, DN * DD * 4),
+                ck::CudaDeviceBuffer::alloc(&stream, DN * DD * 4),
+            )
+            else {
+                fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            let q6 = lname == "q6_k";
+            let (xp, np) = (xb.as_ptr() as *const f32, nb.as_ptr() as *const f32);
+            let (hrp, hdp) = (hr.as_mut_ptr() as *mut f32, hd.as_mut_ptr() as *mut f32);
+            let (orp, odp) = (orf.as_mut_ptr() as *mut f32, odf.as_mut_ptr() as *mut f32);
+            let (yrp, ydp) = (yr.as_mut_ptr() as *mut f32, yd.as_mut_ptr() as *mut f32);
+            let gemm = |out: *mut f32| -> Result<(), ck::CudaError> {
+                // SAFETY: device buffers sized above on `stream`.
+                unsafe {
+                    if q6 {
+                        ck::gemm_q6_k_via_q8_0(&stream, wb.as_ptr(), xp, out, DD, dk, DN)
+                    } else {
+                        ck::gemm_q4_k_w8a8_tc(&stream, wb.as_ptr(), xp, out, DD, dk, DN)
+                    }
+                }
+            };
+            // SAFETY: device buffers sized above on `stream`.
+            let res = (|| -> Result<bool, ck::CudaError> {
+                gemm(orp)?;
+                unsafe {
+                    if q6 {
+                        ck::add_f32(&stream, hrp, orp, DN * DD)?;
+                    } else {
+                        ck::add_rmsnorm_f32(&stream, hrp, orp, np, yrp, DN, DD, 1e-6)?;
+                    }
+                    ck::gemm_arm_defer_reduce(&stream);
+                }
+                if let Err(e) = gemm(odp) {
+                    unsafe { ck::gemm_disarm_defer_reduce(&stream) };
+                    return Err(e);
+                }
+                let deferred = cu_download_f32(&odf, DN * DD).iter().all(|v| v.is_nan());
+                unsafe {
+                    if q6 {
+                        ck::add_f32_after_gemm(&stream, hdp, odp, DN * DD)?;
+                    } else {
+                        ck::add_rmsnorm_f32_after_gemm(&stream, hdp, odp, np, ydp, DN, DD, 1e-6)?;
+                    }
+                }
+                Ok(deferred)
+            })();
+            let deferred = match res {
+                Ok(d) => d,
+                Err(e) => {
+                    fail = Some(("KERNEL_ERR", format!("{lname} {e}")));
+                    break;
+                }
+            };
+            let bits = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count()
+            };
+            let dh = bits(
+                &cu_download_f32(&hr, DN * DD),
+                &cu_download_f32(&hd, DN * DD),
+            );
+            let dy = if q6 {
+                0
+            } else {
+                bits(
+                    &cu_download_f32(&yr, DN * DD),
+                    &cu_download_f32(&yd, DN * DD),
+                )
+            };
+            if dh != 0 || dy != 0 {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!("{lname}: {dh} residual / {dy} norm values differ from reduce + add"),
+                ));
+                break;
+            }
+            detail.push(format!(
+                "{lname} {DD}x{dk} n={DN}: bit-identical ({})",
+                if deferred { "deferred" } else { "not deferred" }
+            ));
+        }
+        let (status, detail) = match fail {
+            None => ("OK", detail.join("; ")),
+            Some((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
     // ---- Q4_K int8 tensor-core GEMM (verdict: gemm:q4_k_w8a8_tc, W8A8 LOSSY) ----
     // Two-part gate: (1) correctness vs the FAIR W8A8 reference (the SAME per-32
     // int8 activation round-trip, then the f32 Q4_K matvec — int8 TC math is

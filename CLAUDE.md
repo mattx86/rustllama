@@ -523,6 +523,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_GEMM_SILU_FUSED=0` — keep SwiGLU's `silu(gate) * up` as its own pass
   (default: the super-block Q4_K kernel computing `up` applies it as it stores its
   result; same values; 512 tokens 106.3 -> 105.0 ms).
+- `RUSTLLAMA_GEMM_DEFER_REDUCE=0` — let the short-batch (<= 16 tokens) o and FFN-down
+  GEMMs reduce their own K-split again (default: the prefill block arms a stream hand-off
+  — `gemm_arm_defer_reduce` — and the residual add, or add + RMSNorm after o, sums the
+  partials as it reads them: one launch less per projection, the same bits, graded by
+  `fused:defer_reduce`; 8 tokens 8.05 -> 7.96 ms, 16: 9.22 -> 9.06).
 - `RUSTLLAMA_FLASH_PREFILL_GQA=0` — step CUDA prefill attention over the f16 K/V mirror
   back to the per-head FA2 kernel (default on sm_80+ for head_dim 128: one block per
   64 (position, head) rows of ONE kv head's GQA group, so the group shares each K/V tile;

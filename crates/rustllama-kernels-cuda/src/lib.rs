@@ -1369,6 +1369,29 @@ extern "C" {
     ) -> c_int;
     fn rsl_cuda_gemm_arm_silu_gate(s: *mut RslCudaStreamRaw, gate: *const f32);
     fn rsl_cuda_gemm_take_silu_done(s: *mut RslCudaStreamRaw) -> c_int;
+    // K-split reduce hand-off (see rsl_cuda_gemm_arm_defer_reduce in the .cu): the next
+    // one-matrix short-batch GEMM may leave its partials for the residual add to sum.
+    fn rsl_cuda_gemm_arm_defer_reduce(s: *mut RslCudaStreamRaw);
+    fn rsl_cuda_gemm_take_deferred(s: *mut RslCudaStreamRaw, part: *mut *const f32) -> c_int;
+    fn rsl_cuda_add_ks_f32(
+        s: *mut RslCudaStreamRaw,
+        hidden: *mut f32,
+        part: *const f32,
+        ks: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_add_rmsnorm_ks_f32(
+        s: *mut RslCudaStreamRaw,
+        hidden: *mut f32,
+        part: *const f32,
+        ks: c_int,
+        branch: *mut f32,
+        w: *const f32,
+        y_norm: *mut f32,
+        n_rows: c_int,
+        d: c_int,
+        eps: f32,
+    ) -> c_int;
     // Override for the Q4_K MMVQ decode rows-per-block body (1/2/4; else clears to the
     // env/default 2). accel pushes the per-system `matvec:q4_k_rows4` verdict decision.
     fn rsl_cuda_set_q4k_rows(v: c_int);
@@ -4746,6 +4769,93 @@ pub unsafe fn add_f32(
     n: usize,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_add_f32(stream.raw(), hidden, branch, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Offer the next one-matrix short-batch GEMM on `stream` the K-split hand-off: if it
+/// splits K it leaves its partials for [`add_f32_after_gemm`] /
+/// [`add_rmsnorm_f32_after_gemm`] to sum (one launch where reduce + add were two) and does
+/// NOT write its output. Follow every arm with one of those, or [`gemm_disarm_defer_reduce`]
+/// when the GEMM failed.
+///
+/// SAFETY: `stream` is a live stream; FFI flag set only.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_arm_defer_reduce(stream: &CudaStream) {
+    rsl_cuda_gemm_arm_defer_reduce(stream.raw());
+}
+
+/// Drop an armed / taken-but-unused K-split hand-off (error paths).
+///
+/// SAFETY: `stream` is a live stream; FFI flag clear only.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_disarm_defer_reduce(stream: &CudaStream) {
+    rsl_cuda_gemm_take_deferred(stream.raw(), std::ptr::null_mut());
+}
+
+/// [`add_f32`] after a GEMM armed with [`gemm_arm_defer_reduce`]: the residual add of
+/// its output `branch`, or — where it left K-split partials — of their sum, in the reduce
+/// kernel's order (the same values). Always disarms.
+///
+/// SAFETY: as [`add_f32`]; `branch` is the armed GEMM's output.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn add_f32_after_gemm(
+    stream: &CudaStream,
+    hidden: *mut f32,
+    branch: *const f32,
+    n: usize,
+) -> Result<(), CudaError> {
+    let mut part: *const f32 = std::ptr::null();
+    let ks = rsl_cuda_gemm_take_deferred(stream.raw(), &mut part);
+    let rc = if ks > 1 && !part.is_null() {
+        rsl_cuda_add_ks_f32(stream.raw(), hidden, part, ks, n as c_int)
+    } else {
+        rsl_cuda_add_f32(stream.raw(), hidden, branch, n as c_int)
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// [`add_rmsnorm_f32`] after a GEMM armed with [`gemm_arm_defer_reduce`] (see
+/// [`add_f32_after_gemm`]). `branch` is that GEMM's output buffer — written here only
+/// where the fused kernel does not apply. Always disarms.
+///
+/// SAFETY: as [`add_rmsnorm_f32`]; `branch` is the armed GEMM's output.
+#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn add_rmsnorm_f32_after_gemm(
+    stream: &CudaStream,
+    hidden: *mut f32,
+    branch: *mut f32,
+    w: *const f32,
+    y_norm: *mut f32,
+    n_rows: usize,
+    d: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    let mut part: *const f32 = std::ptr::null();
+    let ks = rsl_cuda_gemm_take_deferred(stream.raw(), &mut part);
+    if ks <= 1 || part.is_null() {
+        return add_rmsnorm_f32(stream, hidden, branch, w, y_norm, n_rows, d, eps);
+    }
+    let rc = rsl_cuda_add_rmsnorm_ks_f32(
+        stream.raw(),
+        hidden,
+        part,
+        ks,
+        branch,
+        w,
+        y_norm,
+        n_rows as c_int,
+        d as c_int,
+        eps,
+    );
     if rc == 0 {
         Ok(())
     } else {
@@ -10079,9 +10189,12 @@ impl CudaMatvecCache {
         } else {
             None
         };
+        // A K-split o projection leaves its partials to the add + RMSNorm below.
+        unsafe { gemm_arm_defer_reduce(&self.stream) };
         if !unsafe {
             self.matvec_packed_batched_dev_io(wo.0, wo.1, wo.2, pat, po, d_model, d_q, n_new)
         } {
+            unsafe { gemm_disarm_defer_reduce(&self.stream) };
             return false;
         }
         if let Some(t) = g_o {
@@ -10089,7 +10202,9 @@ impl CudaMatvecCache {
             gemm_ns += t.elapsed().as_nanos() as u64;
         }
         unsafe {
-            if add_rmsnorm_f32(&self.stream, ph, po, ppn, phn2, n_new, d_model, rms_eps).is_err() {
+            if add_rmsnorm_f32_after_gemm(&self.stream, ph, po, ppn, phn2, n_new, d_model, rms_eps)
+                .is_err()
+            {
                 return false;
             }
         }
@@ -10107,15 +10222,19 @@ impl CudaMatvecCache {
                 // the grouped SwiGLU kernel did it.
                 let ffn_ok = {
                     let _hold = QuantHold::arm(&self.stream);
-                    self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new)
-                        && self.matvec_packed_batched_dev_io(
+                    self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new) && {
+                        // A K-split down projection leaves its partials to the residual add.
+                        gemm_arm_defer_reduce(&self.stream);
+                        self.matvec_packed_batched_dev_io(
                             wd.0, wd.1, wd.2, p_act, po, d_model, d_ff, n_new,
                         )
+                    }
                 };
                 if !ffn_ok {
+                    gemm_disarm_defer_reduce(&self.stream);
                     return false;
                 }
-                if add_f32(&self.stream, ph, po, n_new * d_model).is_err() {
+                if add_f32_after_gemm(&self.stream, ph, po, n_new * d_model).is_err() {
                     return false;
                 }
             }

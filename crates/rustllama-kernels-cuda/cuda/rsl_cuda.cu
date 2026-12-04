@@ -551,6 +551,11 @@ struct rsl_cuda_stream {
     // K-split partial sums of the short-batch direct Q4_K GEMM ([ks][n][m] floats).
     float *q4k_kpart = nullptr;
     size_t q4k_kpart_cap = 0; // floats
+    // K-split hand-off for the NEXT one-matrix short-batch GEMM
+    // (rsl_cuda_gemm_arm_defer_reduce): leave the partials for the caller's consumer, and
+    // the split count it left there.
+    bool gemm_defer_armed = false;
+    int gemm_deferred_ks = 0;
     // Cached int4-vectorizable repack of Q8_0 prefill-GEMM weights. The packed
     // 34-byte Q8_0 blocks (2-byte f16 scale + 32 int8) aren't 16-aligned, so the
     // W8A8 TC GEMM has to byte-stage the weights (the dominant cost once the
@@ -2310,6 +2315,44 @@ extern "C" int rsl_cuda_gemm_take_silu_done(rsl_cuda_stream *s) {
     s->gemm_silu_gate = nullptr;
     s->gemm_silu_done = false;
     return done;
+}
+
+// K-split reduce hand-off. A short-batch GEMM that splits K writes [ks][N][M] partials
+// and sums them into its output in a second launch; when that output only feeds a
+// residual add (+ RMSNorm), the add can sum the partials itself as it reads them — one
+// launch less per projection.
+//   arm()  — offer it to the next one-matrix short-batch GEMM on this stream;
+//   take() — the split count that GEMM left in the stream's partial buffer (*part)
+//            WITHOUT writing its output, or 0 (its output is in `out` as usual — no
+//            split, or a kernel that does not defer). Always disarms.
+// The consumers (rsl_cuda_add_ks_f32, rsl_cuda_add_rmsnorm_ks_f32) add the partials in
+// the reduce kernel's order and then the residual: the same bits as reduce-then-add.
+// RUSTLLAMA_GEMM_DEFER_REDUCE=0 never arms.
+extern "C" void rsl_cuda_gemm_arm_defer_reduce(rsl_cuda_stream *s) {
+    if (!s) return;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_DEFER_REDUCE");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    s->gemm_defer_armed = enabled != 0;
+    s->gemm_deferred_ks = 0;
+}
+extern "C" int rsl_cuda_gemm_take_deferred(rsl_cuda_stream *s, const float **part) {
+    if (!s) return 0;
+    const int ks = s->gemm_deferred_ks > 1 ? s->gemm_deferred_ks : 0;
+    if (part) *part = ks ? s->q4k_kpart : nullptr;
+    s->gemm_defer_armed = false;
+    s->gemm_deferred_ks = 0;
+    return ks;
+}
+// Called where a one-matrix short-batch GEMM would launch its K-split reduce: true (and
+// the hand-off recorded, the arm spent) when the caller takes the partials instead.
+static bool rsl_gemm_defer_reduce(rsl_cuda_stream *s, int ks) {
+    if (!s->gemm_defer_armed || ks <= 1) return false;
+    s->gemm_defer_armed = false;
+    s->gemm_deferred_ks = ks;
+    return true;
 }
 
 // K-split plan for a SHORT-batch GEMM (one token tile, so grid.y is free to carry a
@@ -5082,6 +5125,7 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
                                                                       kchunk);
     if (ks > 1) {
         if (n == 1) {
+            if (rsl_gemm_defer_reduce(s, ks)) return; // the caller's add sums the partials
             const int nm = N * g.m[0];
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 part, g.out[0], nm, ks);
@@ -8112,7 +8156,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         else
             gemm_q8_0_w8a8_mma_reg_kernel<2><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
                                                                           K, N, kchunk);
-        if (ks > 1) {
+        if (ks > 1 && !rsl_gemm_defer_reduce(s, ks)) {
             const int nm = N * M;
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 s->q4k_kpart, out, nm, ks);
@@ -9563,6 +9607,62 @@ extern "C" int rsl_cuda_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden,
     return rsl_cuda_check("rsl_cuda_add_rmsnorm_f32");
 }
 
+// add_rmsnorm_v4_kernel whose branch is a GEMM's deferred K-split (see
+// rsl_cuda_gemm_arm_defer_reduce): branch[i] = part[0][i] + part[1][i] + ... in
+// q4k_ksplit_reduce_kernel's order, the splits `split` floats apart. Same values.
+__global__ void add_rmsnorm_ks_v4_kernel(float *hidden, const float *part, int ks, size_t split,
+                                         const float *w, float *y_norm, int d, float eps) {
+    const int row = blockIdx.x;
+    float4 *hr = reinterpret_cast<float4 *>(hidden + (size_t)row * d);
+    const float *pr = part + (size_t)row * d;
+    const float4 *wr = reinterpret_cast<const float4 *>(w);
+    float4 *yr = reinterpret_cast<float4 *>(y_norm + (size_t)row * d);
+    const int d4 = d >> 2;
+    __shared__ float sh[32];
+    float local = 0.f;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        float4 b = reinterpret_cast<const float4 *>(pr)[i];
+        for (int k = 1; k < ks; ++k) {
+            const float4 p = reinterpret_cast<const float4 *>(pr + (size_t)k * split)[i];
+            b.x += p.x;
+            b.y += p.y;
+            b.z += p.z;
+            b.w += p.w;
+        }
+        const float4 a = hr[i];
+        const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        hr[i] = v;
+        local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 v = hr[i];
+        const float4 g = wr[i];
+        yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                            v.w * inv * g.w);
+    }
+}
+
+// rsl_cuda_add_rmsnorm_f32 with the branch left as `ks` K-split partials ([ks][n_rows][d]
+// at `part`). Where the float4 kernel does not apply, the partials are reduced into
+// `branch` (the GEMM's own output buffer) and the plain launcher runs — same values.
+extern "C" int rsl_cuda_add_rmsnorm_ks_f32(rsl_cuda_stream *s, float *hidden, const float *part,
+                                           int ks, float *branch, const float *w, float *y_norm,
+                                           int n_rows, int d, float eps) {
+    if (!s || !hidden || !part || ks < 1 || !branch || !w || !y_norm || n_rows <= 0 || d <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    const size_t split = (size_t)n_rows * d;
+    if (rsl_norm_v4_ok(hidden, part, w, y_norm, d)) {
+        add_rmsnorm_ks_v4_kernel<<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+            hidden, part, ks, split, w, y_norm, d, eps);
+        return rsl_cuda_check("rsl_cuda_add_rmsnorm_ks_f32");
+    }
+    q4k_ksplit_reduce_kernel<<<(unsigned)((split + 255) / 256), 256, 0, s->stream>>>(
+        part, branch, (int)split, ks);
+    return rsl_cuda_add_rmsnorm_f32(s, hidden, branch, w, y_norm, n_rows, d, eps);
+}
+
 // RoPE (mirrors rsl_rope_usm): rotate the (j, j+half) pair of each head
 // by angle = pos * inv_freq[j]. qk is [n_heads, head_dim]; inv_freq is
 // [head_dim/2] precomputed inverse frequencies. One thread per (head, j).
@@ -10220,6 +10320,24 @@ extern "C" int rsl_cuda_add_f32(rsl_cuda_stream *s, float *hidden,
     int t = 256, b = (n + t - 1) / t;
     add_f32_kernel<<<b, t, 0, s->stream>>>(hidden, branch, n);
     return rsl_cuda_check("rsl_cuda_add_f32");
+}
+
+// add_f32_kernel whose branch is a GEMM's deferred K-split ([ks][n] partials, see
+// rsl_cuda_gemm_arm_defer_reduce): the reduce kernel's sum, then the residual add.
+__global__ void add_ks_f32_kernel(float *hidden, const float *part, int ks, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float acc = part[i];
+    for (int k2 = 1; k2 < ks; ++k2) acc += part[(size_t)k2 * n + i];
+    hidden[i] += acc;
+}
+extern "C" int rsl_cuda_add_ks_f32(rsl_cuda_stream *s, float *hidden, const float *part, int ks,
+                                   int n) {
+    if (!s || !hidden || !part || ks < 1 || n <= 0) return -1;
+    cudaSetDevice(s->device);
+    int t = 256, b = (n + t - 1) / t;
+    add_ks_f32_kernel<<<b, t, 0, s->stream>>>(hidden, part, ks, n);
+    return rsl_cuda_check("rsl_cuda_add_ks_f32");
 }
 
 // Embedding lookup (mirrors rsl_embedding_lookup_usm): out[i] = table[ids[i]]
