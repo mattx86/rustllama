@@ -7167,10 +7167,15 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in
     // registers) must give exactly the bits of one launch per matrix (+ silu_mul). Row
     // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.
-    {
-        let name = "gemm:q4_k_group";
+    // At a short batch (13 tokens: the register-direct kernel) the stacked q/k/v launch
+    // splits K differently from three separate ones, so it is graded to a tight relative
+    // tolerance instead of bits, and SwiGLU (not grouped there) is not part of it.
+    let mut grp_detail: Vec<String> = Vec::new();
+    let mut grp_fail: Option<(&str, String)> = None;
+    for &gn in &[200usize, 13] {
+        let short = gn <= 16;
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
-        let (gk, gn) = (2560usize, 200usize);
+        let gk = 2560usize;
         let ms = [512usize, 136, 120];
         let mf = 700usize;
         let x: Vec<f32> = gen_x(gn * gk, 977);
@@ -7225,16 +7230,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             gn,
                             false,
                         )?;
-                        let b = ck::gemm_q4_k_group(
-                            &stream,
-                            &[wd[3].as_ptr(), wd[4].as_ptr()],
-                            &[op[9], op[9]],
-                            &[mf, mf],
-                            xp,
-                            gk,
-                            gn,
-                            true,
-                        )?;
+                        let b = short
+                            || ck::gemm_q4_k_group(
+                                &stream,
+                                &[wd[3].as_ptr(), wd[4].as_ptr()],
+                                &[op[9], op[9]],
+                                &[mf, mf],
+                                xp,
+                                gk,
+                                gn,
+                                true,
+                            )?;
                         Ok(a && b)
                     })()
                 };
@@ -7247,25 +7253,42 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         ))
                     }
                     Ok(true) => {
+                        let pairs: &[(usize, usize, usize)] = if short {
+                            &[(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2])]
+                        } else {
+                            &[(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2]), (5, 9, mf)]
+                        };
+                        // Bits (long batch), or the worst difference relative to the
+                        // matrix's largest output (short batch: float addition order).
                         let mut worst = 0f64;
-                        for (r, g, m) in [(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2]), (5, 9, mf)] {
+                        for &(r, g, m) in pairs {
                             let a = cu_download_f32(&ob[r], gn * m);
                             let b = cu_download_f32(&ob[g], gn * m);
+                            let scale = a.iter().fold(0f32, |s, v| s.max(v.abs())).max(1e-6);
                             for (p, q) in a.iter().zip(&b) {
                                 if p.to_bits() != q.to_bits() {
-                                    worst = worst.max(((p - q).abs() / p.abs().max(1e-6)) as f64);
-                                    if worst == 0.0 {
-                                        worst = f64::MIN_POSITIVE;
-                                    }
+                                    let rel = if short {
+                                        ((p - q).abs() / scale) as f64
+                                    } else {
+                                        ((p - q).abs() / p.abs().max(1e-6)) as f64
+                                    };
+                                    worst = worst.max(rel.max(f64::MIN_POSITIVE));
                                 }
                             }
                         }
-                        verdict = if worst == 0.0 {
-                            Ok("bit-identical to per-matrix launches (qkv 512/136/120, swiglu 700; n=200)".into())
+                        let ok = if short { worst <= 1e-5 } else { worst == 0.0 };
+                        verdict = if ok {
+                            Ok(if short {
+                                format!("n={gn}: within {worst:.1e} of per-matrix launches")
+                            } else {
+                                format!("n={gn}: bit-identical to per-matrix launches (qkv 512/136/120, swiglu 700)")
+                            })
                         } else {
                             Err((
                                 "MISCOMPUTE",
-                                format!("differs from per-matrix launches: max_rel={worst:.3e}"),
+                                format!(
+                                    "n={gn}: differs from per-matrix launches: max_rel={worst:.3e}"
+                                ),
                             ))
                         };
                     }
@@ -7273,9 +7296,20 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             }
             _ => verdict = Err(("KERNEL_ERR", "device-alloc-failed".into())),
         }
-        let (status, detail) = match verdict {
-            Ok(d) => ("OK", d),
-            Err((st, d)) => (st, d),
+        match verdict {
+            Ok(d) => grp_detail.push(d),
+            Err(e) => {
+                if grp_fail.is_none() {
+                    grp_fail = Some(e);
+                }
+            }
+        }
+    }
+    {
+        let name = "gemm:q4_k_group";
+        let (status, detail) = match grp_fail {
+            None => ("OK", grp_detail.join("; ")),
+            Some((st, d)) => (st, d),
         };
         cu_emit(name, status, &detail);
         *counts.entry(status).or_default() += 1;

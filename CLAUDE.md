@@ -484,10 +484,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
   block barriers, each row's next super-block header prefetched with its nibbles, one warp
-  per block; 15.7 -> 8.6 ms for an 8-token prefill of Qwen3-4B on an RTX 3070 Ti).
-  `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n>` overrides its K-split target (default: the blocks
-  the SMs hold at its register count — a weight with enough 32-row tiles walks whole rows,
-  no K-split). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
+  per block; 15.7 -> 8.0 ms for an 8-token prefill of Qwen3-4B on an RTX 3070 Ti).
+  `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n>` aims its K-split at n blocks in flight (default: no
+  split where the 32-row tiles already give every SM four one-warp blocks, else split K
+  to about six per SM — measured per shape; the occupancy-filling split lost on the
+  reduce and uneven chunks). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
   (the int8 repack path; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
@@ -511,7 +512,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
   directly — fuller waves with one block per SM, and the gate projection is never
   written; bit-identical, graded by `gemm:q4_k_group`; 512 tokens 97.4 -> 90.1 ms, 128
-  tokens 36.0 -> 31.1).
+  tokens 36.0 -> 31.1). Up to 16 tokens the register-direct kernel takes the Q4_K q/k/v
+  as one launch the same way (one K-split reduce for the group; its split can differ from
+  the per-matrix launches', so the probe grades it within 1e-5 of their largest output;
+  8 tokens 8.42 -> 8.05 ms, 16: 9.57 -> 9.19).
   `RUSTLLAMA_GEMM_SWIGLU_QUANT=0` — leave the down projection's input quantization to its
   own pass (default: the grouped SwiGLU kernel also int8-quantizes its product, with
   q4k_quant_act_kernel's arithmetic, into a second scratch that is swapped in under the

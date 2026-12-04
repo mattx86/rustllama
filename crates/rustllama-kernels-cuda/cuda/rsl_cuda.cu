@@ -2326,6 +2326,27 @@ static inline int rsl_gemm_ksplit_plan(int rb, int nT, int cap, int *kchunk) {
     *kchunk = kc;
     return (nT + kc - 1) / kc;
 }
+// The register-direct kernel's plan, in SMs rather than resident blocks: its blocks are
+// one warp each, and a launch with at least four per SM (one per warp scheduler) runs
+// unsplit; below that K is split until there are about six per SM (never past what the
+// SMs hold, `cap`). The occupancy-filling plan above split far more and lost on the
+// reduce and on uneven last chunks. Measured per shape (RTX 3070 Ti, 48 SMs, Qwen3-4B,
+// kernel + reduce, 8 / 16 tokens): q/k/v grouped (192 row blocks) unsplit 24.5 / 29.4 us,
+// 2 splits 25.0 / 30.1; q/k (160) 2 splits 21.4 / 25.7, 3: 22.4 / 28.1; down 2560x9728
+// (80) 4 splits 35.1 / 42.0, 3: 38.8 / 48.0, 6: 38.3 / 49.1, 10: 38.6 / 45.7; o 2560x4096
+// (80) 4 splits 19.0 / 22.0.
+static inline int rsl_gemm_ksplit_plan_reg(int rb, int nT, int sms, int cap, int *kchunk) {
+    *kchunk = nT;
+    if (sms <= 0 || rb >= 4 * sms) return 1;
+    int want = (6 * sms + rb - 1) / rb;
+    if (cap > 0 && want * rb > cap) want = cap / rb;
+    if (want > 16) want = 16;
+    if (want <= 1) return 1;
+    int kc = (((nT + want - 1) / want) + 3) & ~3;
+    if (kc < 4) kc = 4;
+    *kchunk = kc;
+    return (nT + kc - 1) / kc;
+}
 // Ensure the stream's K-split partial buffer holds `need` floats. False (and no
 // buffer change) when it cannot be grown — the caller then runs one split.
 static bool rsl_gemm_ensure_kpart(rsl_cuda_stream *s, size_t need) {
@@ -4618,6 +4639,14 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #endif
 }
 
+// A pointer's value through an opaque register move: the compiler can no longer trace it to
+// its source, which changes only how it schedules the uses (see the reg kernel below).
+__device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned char *p) {
+    unsigned long long v;
+    asm("mov.b64 %0, %1;" : "=l"(v) : "l"((unsigned long long)p));
+    return reinterpret_cast<const unsigned char *>(v);
+}
+
 // Small-batch (<= 16 tokens) direct-Q4_K GEMM with no block-wide staging: each warp owns 32
 // weight rows, pulls them through a warp-private slab and feeds mma.sync from registers.
 //
@@ -4644,10 +4673,13 @@ __global__ void __launch_bounds__(12 * 32, 1)
 // gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
 template <int CF>
 __global__ void __launch_bounds__(64)
-    gemm_q4_k_w8a8_mma_reg_kernel(const unsigned char *__restrict__ w,
-                                  const signed char *__restrict__ xq,
+    gemm_q4_k_w8a8_mma_reg_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                   const float *__restrict__ xs, const int *__restrict__ xsum,
-                                  float *__restrict__ out, int M, int K, int N, int kchunk) {
+                                  float *__restrict__ part, int K, int N, int kchunk) {
+    // `part`: the K-split partial buffer (grid.y > 1), else nullptr and each matrix's
+    // result goes straight to g.out[i]. (No SwiGLU epilogue here: loading the gate and the
+    // expf at the end of every warp of a one-wave launch measured slower than the separate
+    // pass — 8 tokens 8.76 -> 8.79 ms, 16: 9.49 -> 9.55.)
     // Operand mapping. A K-tile is one sub-block PAIR: 32 nibble bytes per row (low nibbles
     // = the even sub-block, high = the odd one). Lane (gid, t4) holds 8 contiguous bytes of
     // it, [t4*8, +8), for each of its four rows and uses them as two 4-byte MMA operands. The
@@ -4671,19 +4703,55 @@ __global__ void __launch_bounds__(64)
     // shared-memory banks (8 wavefronts per load); 36 words apart it is the 2 that 64
     // words into 32 banks must take.
     constexpr int SP = 144;
+    // Two slabs though the launch runs one warp per block (the second is unused): one or two
+    // measured the same, and the size only caps the launcher's K-split through occupancy.
     __shared__ __align__(16) unsigned char Ws[2][32][SP];
+    // The block's matrix of the group (q/k/v stacked: blockIdx.x walks the row tiles of
+    // g.m[0], then g.m[1], then g.m[2]) — selects, not a dynamic index into the parameter.
+    int bx = (int)blockIdx.x, mi = 0;
+    if (bx >= g.tiles[0]) {
+        bx -= g.tiles[0];
+        mi = 1;
+        if (bx >= g.tiles[1]) {
+            bx -= g.tiles[1];
+            mi = 2;
+        }
+    }
+    const unsigned char *w = mi == 0 ? g.w[0] : mi == 1 ? g.w[1] : g.w[2];
+    const int M = mi == 0 ? g.m[0] : mi == 1 ? g.m[1] : g.m[2];
+    // Row numbering. With VROW the rows are the group's STACKED ("virtual") rows — a
+    // warp's first row is blockIdx.x * 32 whichever matrix it is in — and the matrix's own
+    // row r is virtual row r + rs: the weight and output bases move back rs rows and the
+    // row bound forward (Mb). Same addresses and values; only the code differs, and
+    // measurably: a row base taken from the tile subtraction above schedules the loop
+    // worse (gate 9728x2560, 8 tokens: 43.5 us, 37.9 us from blockIdx.x * 32). At CF = 2
+    // it is the other way round (16 tokens: 1-6% on the K-split o / down shapes).
+    constexpr bool VROW = CF == 1;
+    const int rs = VROW ? ((int)blockIdx.x - bx) * 32 : 0;
+    const int wrow0 = VROW ? (int)blockIdx.x * 32 : bx * 32;
+    const int Mb = M + rs;
     const int lane = threadIdx.x;
     const int gid = lane >> 2, t4 = lane & 3;
-    const int wrow0 = ((int)blockIdx.x * (int)blockDim.y + (int)threadIdx.y) * 32;
     const int row0 = wrow0 + gid;
-    unsigned char *ws = &Ws[threadIdx.y][0][0];
+    // The moved weight base goes through an opaque copy at CF = 1: the scheduler then
+    // treats it as an unknown pointer, 37.9 -> 36.4 us for that gate (at CF = 2: 42 -> 51).
+    if (VROW) w = rsl_opaque_ptr(w - (size_t)rs * (K / 256) * 144);
+    unsigned char *ws = &Ws[0][0][0];
     const int lr = lane >> 3, lc = lane & 7; // loader role: row lr of each 4, bytes lc*16
     const int spr = K / 32, bpr = K / 256;
     const int nTiles = spr / 2; // 64-weight tiles (K % 256 == 0)
     const int tb = min(nTiles, (int)blockIdx.y * kchunk);
     const int te = min(nTiles, tb + kchunk);
-    float *dst = out + (size_t)blockIdx.y * N * M;
-    // Row q's super-blocks start at wb + q * rstr (only dereferenced for rows < M).
+    // K-split partials: matrix mi's [ks][N][M] block of `part`, after the earlier matrices'.
+    // (Less rs: dst[ng * M + mg] is indexed by the row numbering above.)
+    float *dst;
+    if (part) {
+        const size_t poff = mi == 0 ? 0 : mi == 1 ? (size_t)g.m[0] : (size_t)g.m[0] + g.m[1];
+        dst = part + (size_t)gridDim.y * N * poff + (size_t)blockIdx.y * N * M - rs;
+    } else {
+        dst = (mi == 0 ? g.out[0] : mi == 1 ? g.out[1] : g.out[2]) - rs;
+    }
+    // Row q's super-blocks start at wb + q * rstr (only dereferenced for rows < Mb).
     const unsigned char *wb = w + (size_t)row0 * bpr * 144;
     const size_t rstr = (size_t)bpr * 144 * 8;
     // Loader: row wrow0 + i*4 + lr, nibble bytes [lc*16, +16) of a super-block.
@@ -4716,7 +4784,7 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         nx[i] = make_uint4(0u, 0u, 0u, 0u);
-        if (sb0 < sb1 && wrow0 + i * 4 + lr < M)
+        if (sb0 < sb1 && wrow0 + i * 4 + lr < Mb)
             nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)sb0 * 144);
     }
     // The rows' headers ride one super-block ahead as well. Loaded where they are used,
@@ -4726,7 +4794,7 @@ __global__ void __launch_bounds__(64)
     uint4 hn[NR];
 #pragma unroll
     for (int q = 0; q < NR; ++q)
-        hn[q] = (sb0 < sb1 && row0 + q * 8 < M)
+        hn[q] = (sb0 < sb1 && row0 + q * 8 < Mb)
                     ? *reinterpret_cast<const uint4 *>(wb + q * rstr + (size_t)sb0 * 144)
                     : make_uint4(0u, 0u, 0u, 0u);
     for (int sbi = sb0; sbi < sb1; ++sbi) {
@@ -4739,18 +4807,18 @@ __global__ void __launch_bounds__(64)
         if (sbi + 1 < sb1) {
 #pragma unroll
             for (int i = 0; i < 8; ++i)
-                if (wrow0 + i * 4 + lr < M)
+                if (wrow0 + i * 4 + lr < Mb)
                     nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + sboff + 144);
         }
 #pragma unroll
         for (int q = 0; q < NR; ++q) {
-            const uint4 h = hn[q]; // rows past M: zeros (d = dmin = 0)
+            const uint4 h = hn[q]; // rows past Mb: zeros (d = dmin = 0)
             hd[q] = rsl_f16_bits_to_f32((unsigned short)(h.x & 0xFFFFu));
             hm[q] = rsl_f16_bits_to_f32((unsigned short)(h.x >> 16));
             hy[q] = h.y;
             hz[q] = h.z;
             hw[q] = h.w;
-            if (sbi + 1 < sb1 && row0 + q * 8 < M)
+            if (sbi + 1 < sb1 && row0 + q * 8 < Mb)
                 hn[q] = *reinterpret_cast<const uint4 *>(wb + q * rstr + sboff + 144);
         }
 #pragma unroll
@@ -4893,7 +4961,7 @@ __global__ void __launch_bounds__(64)
             for (int e = 0; e < 4; ++e) {
                 const int mg = row0 + rf * 16 + (e >> 1) * 8;
                 const int ng = cf * 8 + t4 * 2 + (e & 1);
-                if (mg < M && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
+                if (mg < Mb && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
             }
 }
 
@@ -4931,6 +4999,97 @@ __global__ void q4k_ksplit_reduce_kernel(const float *__restrict__ part,
     float acc = part[i];
     for (int k2 = 1; k2 < ks; ++k2) acc += part[(size_t)k2 * n + i];
     out[i] = acc;
+}
+// The grouped twin (one launch for a q/k/v group): matrix blockIdx.y, whose [ks][N][m]
+// partials follow the earlier matrices' in `part` (gemm_q4_k_w8a8_mma_reg_kernel's
+// layout). The same additions in the same order as one reduce per matrix.
+__global__ void q4k_ksplit_reduce_group_kernel(const float *__restrict__ part, const RslSbGroup g,
+                                               int N, int ks) {
+    const int mi = (int)blockIdx.y;
+    const int M = mi == 0 ? g.m[0] : mi == 1 ? g.m[1] : g.m[2];
+    float *out = mi == 0 ? g.out[0] : mi == 1 ? g.out[1] : g.out[2];
+    const size_t poff = mi == 0 ? 0 : mi == 1 ? (size_t)g.m[0] : (size_t)g.m[0] + g.m[1];
+    const int n = N * M;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float *p = part + (size_t)ks * N * poff;
+    float acc = p[i];
+    for (int k2 = 1; k2 < ks; ++k2) acc += p[(size_t)k2 * n + i];
+    out[i] = acc;
+}
+
+// Whether a batch of N tokens takes the register-direct Q4_K kernel: up to 16 tokens,
+// RUSTLLAMA_GEMM_Q4K_REG=0 (or the parity harness's force) keeps the staged kernel.
+static bool rsl_q4k_reg_on(int N) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q4K_REG");
+        env = (e && e[0] == '0') ? 0 : 1;
+    }
+    return N <= 16 && (g_gemm_small_reg >= 0 ? g_gemm_small_reg != 0 : env != 0);
+}
+
+// Launch the register-direct Q4_K kernel over `n` stacked matrices (g, row tiles of 32) of
+// one quantized input, one warp per block. The K-split aims for the blocks the SMs hold at
+// once — the kernel's register count decides that, asked of the runtime once per
+// instantiation; RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n> overrides — so a weight (or group) with
+// enough row tiles walks whole rows, no partials, no reduce.
+static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
+                               const signed char *xq, const float *xs, const int *xsum, int K,
+                               int N) {
+    static int reg_blocks = -1;
+    if (reg_blocks < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q4K_REG_BLOCKS");
+        reg_blocks = e ? std::atoi(e) : 0;
+        if (reg_blocks < 0) reg_blocks = 0;
+    }
+    static int reg_occ[2] = {0, 0};
+    const int ci = N <= 8 ? 0 : 1;
+    if (reg_occ[ci] == 0) {
+        int nb = 0;
+        if (ci == 0)
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, gemm_q4_k_w8a8_mma_reg_kernel<1>,
+                                                          32, 0);
+        else
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, gemm_q4_k_w8a8_mma_reg_kernel<2>,
+                                                          32, 0);
+        reg_occ[ci] = nb > 0 ? nb : 8;
+    }
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
+    int tiles = 0, msum = 0, mmax = 0;
+    for (int i = 0; i < n; ++i) {
+        tiles += g.tiles[i];
+        msum += g.m[i];
+        mmax = g.m[i] > mmax ? g.m[i] : mmax;
+    }
+    int kchunk = nT;
+    // RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n>: aim the split at n blocks in flight instead.
+    int ks = reg_blocks > 0 ? rsl_gemm_ksplit_plan(tiles, nT, reg_blocks, &kchunk)
+                            : rsl_gemm_ksplit_plan_reg(tiles, nT, sms, reg_occ[ci] * sms, &kchunk);
+    if (ks > 1 && !rsl_gemm_ensure_kpart(s, (size_t)ks * N * msum)) {
+        ks = 1;
+        kchunk = nT;
+    }
+    float *part = ks > 1 ? s->q4k_kpart : nullptr;
+    dim3 grid((unsigned)tiles, (unsigned)ks);
+    if (N <= 8)
+        gemm_q4_k_w8a8_mma_reg_kernel<1><<<grid, 32, 0, s->stream>>>(g, xq, xs, xsum, part, K, N,
+                                                                      kchunk);
+    else
+        gemm_q4_k_w8a8_mma_reg_kernel<2><<<grid, 32, 0, s->stream>>>(g, xq, xs, xsum, part, K, N,
+                                                                      kchunk);
+    if (ks > 1) {
+        if (n == 1) {
+            const int nm = N * g.m[0];
+            q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
+                part, g.out[0], nm, ks);
+        } else {
+            dim3 gr((unsigned)((N * mmax + 255) / 256), (unsigned)n);
+            q4k_ksplit_reduce_group_kernel<<<gr, 256, 0, s->stream>>>(part, g, N, ks);
+        }
+    }
 }
 
 // The super-block-round kernel's switches (read once): RUSTLLAMA_GEMM_Q4K_SB=0 off,
@@ -5176,21 +5335,9 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             q4k_part_max = pe ? std::atoi(pe) : 64;
             if (q4k_part_max > 64) q4k_part_max = 64; // PART stages 64 columns
         }
-        // Up to 16 tokens: the register-direct kernel (see it), one warp per block. Its
-        // K-split aims for RUSTLLAMA_GEMM_Q4K_REG_BLOCKS blocks in flight (default: what the
-        // SMs hold at its register count); RUSTLLAMA_GEMM_Q4K_REG=0 keeps every short batch
-        // on the staged kernel.
-        static int q4k_reg = -1, q4k_reg_blocks = -1;
-        if (q4k_reg < 0) {
-            const char *re1 = std::getenv("RUSTLLAMA_GEMM_Q4K_REG");
-            q4k_reg = (re1 && re1[0] == '0') ? 0 : 1;
-            const char *re2 = std::getenv("RUSTLLAMA_GEMM_Q4K_REG_BLOCKS");
-            q4k_reg_blocks = re2 ? std::atoi(re2) : 0;
-            if (q4k_reg_blocks < 0) q4k_reg_blocks = 0;
-        }
+        // Up to 16 tokens: the register-direct kernel (see it and rsl_q4k_reg_launch).
         int dev_cc = 0, dev_sms = 0;
-        const bool want_reg =
-            q4k_fast && N <= 16 && (g_gemm_small_reg >= 0 ? g_gemm_small_reg != 0 : q4k_reg != 0);
+        const bool want_reg = q4k_fast && rsl_q4k_reg_on(N);
         rsl_dev_caps(s->device, &dev_cc, &dev_sms);
         // Batches past the short-batch kernel's 64 columns (sm_80+): the super-block-round
         // kernel (see it and rsl_q4k_sb_cfg). RUSTLLAMA_GEMM_Q4K_SB=0 keeps them on the
@@ -5198,46 +5345,12 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         int q4k_sb = 0, q4k_sb_min_n = 96;
         rsl_q4k_sb_cfg(&q4k_sb, &q4k_sb_min_n);
         if (want_reg && dev_cc >= 8) {
-            // One warp per block, the K-split aimed at the warps the SMs hold at once (the
-            // kernel's register count decides that; asked of the runtime once per
-            // instantiation). A weight with enough 32-row tiles to fill them walks whole rows
-            // — no partial sums, no reduce launch.
-            static int reg_occ[2] = {0, 0};
-            const int ci = N <= 8 ? 0 : 1;
-            if (reg_occ[ci] == 0) {
-                int nb = 0;
-                if (ci == 0)
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                        &nb, gemm_q4_k_w8a8_mma_reg_kernel<1>, 32, 0);
-                else
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                        &nb, gemm_q4_k_w8a8_mma_reg_kernel<2>, 32, 0);
-                reg_occ[ci] = nb > 0 ? nb : 8;
-            }
-            const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : reg_occ[ci] * dev_sms;
-            const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
-            const int rb = (M + 31) / 32;
-            int kchunk = nT;
-            int ks = rsl_gemm_ksplit_plan(rb, nT, cap, &kchunk);
-            if (ks > 1 && !rsl_gemm_ensure_kpart(s, (size_t)ks * N * M)) {
-                ks = 1;
-                kchunk = nT;
-            }
-            float *dst = ks > 1 ? s->q4k_kpart : out;
-            dim3 greg((unsigned)rb, (unsigned)ks);
-            dim3 breg(32, 1);
-            const unsigned char *wu = (const unsigned char *)w;
-            if (N <= 8)
-                gemm_q4_k_w8a8_mma_reg_kernel<1><<<greg, breg, 0, s->stream>>>(
-                    wu, xq, xs, xsum, dst, M, K, N, kchunk);
-            else
-                gemm_q4_k_w8a8_mma_reg_kernel<2><<<greg, breg, 0, s->stream>>>(
-                    wu, xq, xs, xsum, dst, M, K, N, kchunk);
-            if (ks > 1) {
-                const int nm = N * M;
-                q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
-                    s->q4k_kpart, out, nm, ks);
-            }
+            RslSbGroup g = {};
+            g.w[0] = (const unsigned char *)w;
+            g.out[0] = out;
+            g.m[0] = M;
+            g.tiles[0] = (M + 31) / 32;
+            rsl_q4k_reg_launch(s, g, 1, xq, xs, xsum, K, N);
         } else if (q4k_fast && N <= q4k_part_max) {
             // K-split (see the kernel): aim for ~ks_blocks blocks in flight — about what
             // the SMs hold at this kernel's shared-memory footprint — so a few-row weight
@@ -5331,6 +5444,26 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
     int sb_on = 0, sb_min_n = 96, cc = 0, sms = 0;
     rsl_q4k_sb_cfg(&sb_on, &sb_min_n);
     rsl_dev_caps(s->device, &cc, &sms);
+    // Up to 16 tokens, q/k/v: one register-direct launch over the stacked row tiles (and one
+    // reduce if it splits) instead of three of each — at 8 tokens each launch costs its
+    // kernel's tail plus ~0.7 us of idle GPU, and the stack fills the SMs with fewer splits.
+    // The same per-matrix dots and folds. (SwiGLU at these sizes stays two launches and the
+    // separate silu_mul pass: see the kernel on why it has no epilogue.)
+    if (!swiglu && cc >= 8 && rsl_q4k_direct_on() && rsl_q4k_fast_on() && rsl_q4k_reg_on(N)) {
+        cudaSetDevice(s->device);
+        const size_t ne = (size_t)N * K, nsub = (size_t)N * (K / 32);
+        if (rsl_q4k_ensure_scratch(s, ne, nsub, nsub) != 0) return -2;
+        RslSbGroup g = {};
+        for (int i = 0; i < n; ++i) {
+            g.w[i] = (const unsigned char *)w[i];
+            g.out[i] = out[i];
+            g.m[i] = m[i];
+            g.tiles[i] = (m[i] + 31) / 32;
+        }
+        rsl_q4k_quant(s, x, ne, true);
+        rsl_q4k_reg_launch(s, g, n, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N);
+        return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
+    }
     if (!rsl_q4k_direct_on() || !rsl_q4k_fast_on() || !sb_on || cc < 8 || N < sb_min_n) return 1;
     cudaSetDevice(s->device);
     const size_t ne = (size_t)N * K, nsub = (size_t)N * (K / 32);
