@@ -7175,10 +7175,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         let name = "gemm:q4_k_w8a8_tc";
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
         let cpu = cpu_matvec_for("q4_k");
-        // Every batch size class the short-batch kernels split on: the 16-column
-        // instantiation with one and two token fragments (8, 13, 16), the 32-column
-        // one (27, 32), the 64-column one (48), and the full-tile kernel (100).
-        const TC_NS: [usize; 7] = [8, 13, 16, 27, 32, 48, 100];
+        // Every batch size class the kernels split on: the 16-column instantiation
+        // with one and two token fragments (8, 13, 16), the 32-column one (27, 32),
+        // the 64-column one (48), the full-tile 64-row kernel (80), and the
+        // super-block-round kernel with one partly filled token tile (100) and with a
+        // full tile plus a partial one (200).
+        const TC_NS: [usize; 9] = [8, 13, 16, 27, 32, 48, 80, 100, 200];
         let mut failed: Option<(&str, String)> = None;
         for &tc_n in &TC_NS {
             let xb_host: Vec<f32> = gen_x(tc_n * MV_K, 4242);

@@ -1045,6 +1045,17 @@ extern "C" {
         n_rows: c_int,
         inv_freq: *const f32,
     ) -> c_int;
+    fn rsl_cuda_qk_norm_rope_rows_f32(
+        s: *mut RslCudaStreamRaw,
+        qk: *mut f32,
+        w: *const f32,
+        n_heads: c_int,
+        head_dim: c_int,
+        base_pos: c_int,
+        n_rows: c_int,
+        inv_freq: *const f32,
+        eps: f32,
+    ) -> c_int;
     fn rsl_cuda_kv_scatter_rows_f32(
         s: *mut RslCudaStreamRaw,
         mirror: *mut f32,
@@ -1333,6 +1344,7 @@ extern "C" {
     fn rsl_cuda_set_q4k_direct(v: c_int);
     // Force for the register-direct small-batch GEMMs (1 on / 0 staged / -1 env default).
     fn rsl_cuda_set_gemm_small_reg(v: c_int);
+    fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
     // Override for the Q4_K MMVQ decode rows-per-block body (1/2/4; else clears to the
     // env/default 2). accel pushes the per-system `matvec:q4_k_rows4` verdict decision.
     fn rsl_cuda_set_q4k_rows(v: c_int);
@@ -4224,6 +4236,44 @@ pub unsafe fn rope_rows_f32(
     }
 }
 
+/// The prefill block's q or k: per-head RMSNorm with the shared weight `norm_w` (skipped
+/// when `None`), then batched RoPE with row `r` at position `base_pos + r` — one pass over
+/// the buffer where the kernel has a fused form (head_dim 128), else the two kernels
+/// ([`qk_head_norm_f32`], [`rope_rows_f32`]) in that order. Same values either way.
+///
+/// # Safety
+/// `qk` is a device buffer of `n_rows * n_heads * head_dim` floats; `norm_w` (`head_dim`)
+/// and `inv_freq` (`head_dim / 2`) are device pointers.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qk_norm_rope_rows_f32(
+    stream: &CudaStream,
+    qk: *mut f32,
+    norm_w: Option<*const f32>,
+    n_rows: usize,
+    n_heads: usize,
+    head_dim: usize,
+    base_pos: usize,
+    inv_freq: *const f32,
+    eps: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_qk_norm_rope_rows_f32(
+        stream.raw(),
+        qk,
+        norm_w.unwrap_or(std::ptr::null()),
+        n_heads as c_int,
+        head_dim as c_int,
+        base_pos as c_int,
+        n_rows as c_int,
+        inv_freq,
+        eps,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 /// Scatter `n_new` post-RoPE K/V rows (token-major `[n_new, n_kv_heads,
 /// head_dim]`) into the head-major KV mirror `[n_kv_heads, max_ctx, head_dim]`
 /// at column `col_base` (`mirror[h, col_base+i, :] = src[i, h, :]`). The
@@ -4692,6 +4742,26 @@ pub fn set_q4k_direct(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_q4k_direct(v) }
+}
+
+/// Scope of an activation-quant hold on a stream: while it lives, consecutive int8 GEMMs
+/// over the SAME input pointer and size quantize that input once (the C launchers skip the
+/// repeat). The caller must not rewrite the input inside the scope. Dropping it clears the
+/// hold, so nothing outside the scope can match a stale buffer.
+struct QuantHold(*mut RslCudaStreamRaw);
+
+impl QuantHold {
+    fn arm(stream: &CudaStream) -> Self {
+        let raw = stream.raw();
+        unsafe { rsl_cuda_q4k_quant_hold(raw, 1) };
+        Self(raw)
+    }
+}
+
+impl Drop for QuantHold {
+    fn drop(&mut self) {
+        unsafe { rsl_cuda_q4k_quant_hold(self.0, 0) };
+    }
 }
 
 /// Force the register-direct small-batch (<= 16 token) GEMM kernels on or off for the
@@ -9389,13 +9459,20 @@ impl CudaMatvecCache {
         } else {
             None
         };
-        if !unsafe {
-            self.matvec_packed_batched_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model, n_new)
-        } || !unsafe {
-            self.matvec_packed_batched_dev_io(wk.0, wk.1, wk.2, phn, pk, d_kv, d_model, n_new)
-        } || !unsafe {
-            self.matvec_packed_batched_dev_io(wv.0, wv.1, wv.2, phn, pv, d_kv, d_model, n_new)
-        } {
+        // q, k and v read the same `phn`: under the hold the int8 GEMMs quantize it once.
+        let qkv_ok = {
+            let _hold = QuantHold::arm(&self.stream);
+            unsafe {
+                self.matvec_packed_batched_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model, n_new)
+                    && self.matvec_packed_batched_dev_io(
+                        wk.0, wk.1, wk.2, phn, pk, d_kv, d_model, n_new,
+                    )
+                    && self.matvec_packed_batched_dev_io(
+                        wv.0, wv.1, wv.2, phn, pv, d_kv, d_model, n_new,
+                    )
+            }
+        };
+        if !qkv_ok {
             return false;
         }
         if let Some(t) = g_qkv {
@@ -9405,27 +9482,28 @@ impl CudaMatvecCache {
         // 3. Qwen3 per-head q/k RMSNorm over all n_new*heads rows (shared weight);
         // 4. batched RoPE (each row at kv_len_base+row).
         unsafe {
-            if q_norm.is_some()
-                && qk_head_norm_f32(&self.stream, pq, pqn, n_new * n_heads, head_dim, rms_eps)
-                    .is_err()
-            {
-                return false;
-            }
-            if k_norm.is_some()
-                && qk_head_norm_f32(&self.stream, pk, pkn, n_new * n_kv_heads, head_dim, rms_eps)
-                    .is_err()
-            {
-                return false;
-            }
-            if rope_rows_f32(&self.stream, pq, n_new, n_heads, head_dim, kv_len_base, pif).is_err()
-                || rope_rows_f32(
+            if qk_norm_rope_rows_f32(
+                &self.stream,
+                pq,
+                q_norm.map(|_| pqn as *const f32),
+                n_new,
+                n_heads,
+                head_dim,
+                kv_len_base,
+                pif,
+                rms_eps,
+            )
+            .is_err()
+                || qk_norm_rope_rows_f32(
                     &self.stream,
                     pk,
+                    k_norm.map(|_| pkn as *const f32),
                     n_new,
                     n_kv_heads,
                     head_dim,
                     kv_len_base,
                     pif,
+                    rms_eps,
                 )
                 .is_err()
             {
@@ -9691,11 +9769,16 @@ impl CudaMatvecCache {
                 None
             };
             unsafe {
-                if !self.matvec_packed_batched_dev_io(
-                    wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model, n_new,
-                ) || !self.matvec_packed_batched_dev_io(
-                    wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model, n_new,
-                ) {
+                // gate and up read the same `phn2` (one quantization under the hold).
+                let gu_ok = {
+                    let _hold = QuantHold::arm(&self.stream);
+                    self.matvec_packed_batched_dev_io(
+                        wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model, n_new,
+                    ) && self.matvec_packed_batched_dev_io(
+                        wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model, n_new,
+                    )
+                };
+                if !gu_ok {
                     return false;
                 }
                 if silu_mul_f32(&self.stream, p_gate, p_up, p_act, n_new * d_ff).is_err() {
@@ -11759,48 +11842,58 @@ impl CudaMatvecCache {
                 rmsnorm_dev_f32(&self.stream, ph, pan, phn, n_new, d_model, rms_eps).is_ok()
             };
         // 2. q/k/v batched projections (device-I/O; weights pre-warmed so no upload).
-        chain_ok = chain_ok
-            && unsafe {
-                self.matvec_packed_batched_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model, n_new)
-            };
-        chain_ok = chain_ok
-            && unsafe {
-                self.matvec_packed_batched_dev_io(wk.0, wk.1, wk.2, phn, pk, d_kv, d_model, n_new)
-            };
-        chain_ok = chain_ok
-            && unsafe {
-                self.matvec_packed_batched_dev_io(wv.0, wv.1, wv.2, phn, pv, d_kv, d_model, n_new)
-            };
+        {
+            // One activation quantization for the three (same `phn`), as in the eager block.
+            let _hold = QuantHold::arm(&self.stream);
+            chain_ok = chain_ok
+                && unsafe {
+                    self.matvec_packed_batched_dev_io(
+                        wq.0, wq.1, wq.2, phn, pq, d_q, d_model, n_new,
+                    )
+                };
+            chain_ok = chain_ok
+                && unsafe {
+                    self.matvec_packed_batched_dev_io(
+                        wk.0, wk.1, wk.2, phn, pk, d_kv, d_model, n_new,
+                    )
+                };
+            chain_ok = chain_ok
+                && unsafe {
+                    self.matvec_packed_batched_dev_io(
+                        wv.0, wv.1, wv.2, phn, pv, d_kv, d_model, n_new,
+                    )
+                };
+        }
         // 3. Qwen3 qk-head-norm over all n_new*heads rows (shared weight), in place.
-        if has_q_norm {
-            chain_ok = chain_ok
-                && unsafe {
-                    qk_head_norm_f32(&self.stream, pq, pqn, n_new * n_heads, head_dim, rms_eps)
-                        .is_ok()
-                };
-        }
-        if has_k_norm {
-            chain_ok = chain_ok
-                && unsafe {
-                    qk_head_norm_f32(&self.stream, pk, pkn, n_new * n_kv_heads, head_dim, rms_eps)
-                        .is_ok()
-                };
-        }
-        // 4. batched RoPE (each of the n_new rows at absolute kv_len_base+row).
+        // 4. batched RoPE (each of the n_new rows at absolute kv_len_base+row) — one
+        //    pass with the norm where the kernel has the fused form.
         chain_ok = chain_ok
             && unsafe {
-                rope_rows_f32(&self.stream, pq, n_new, n_heads, head_dim, kv_len_base, pif).is_ok()
+                qk_norm_rope_rows_f32(
+                    &self.stream,
+                    pq,
+                    has_q_norm.then_some(pqn as *const f32),
+                    n_new,
+                    n_heads,
+                    head_dim,
+                    kv_len_base,
+                    pif,
+                    rms_eps,
+                )
+                .is_ok()
             };
         chain_ok = chain_ok
             && unsafe {
-                rope_rows_f32(
+                qk_norm_rope_rows_f32(
                     &self.stream,
                     pk,
+                    has_k_norm.then_some(pkn as *const f32),
                     n_new,
                     n_kv_heads,
                     head_dim,
                     kv_len_base,
                     pif,
+                    rms_eps,
                 )
                 .is_ok()
             };
@@ -11896,18 +11989,21 @@ impl CudaMatvecCache {
             };
         // 8b. Optional dense SwiGLU FFN, device-resident (ffn_out reuses `po`).
         if let Some((wg, wu, wd, _)) = dense_ffn {
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_batched_dev_io(
-                        wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model, n_new,
-                    )
-                };
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_batched_dev_io(
-                        wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model, n_new,
-                    )
-                };
+            {
+                let _hold = QuantHold::arm(&self.stream);
+                chain_ok = chain_ok
+                    && unsafe {
+                        self.matvec_packed_batched_dev_io(
+                            wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model, n_new,
+                        )
+                    };
+                chain_ok = chain_ok
+                    && unsafe {
+                        self.matvec_packed_batched_dev_io(
+                            wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model, n_new,
+                        )
+                    };
+            }
             chain_ok = chain_ok
                 && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, n_new * d_ff).is_ok() };
             chain_ok = chain_ok

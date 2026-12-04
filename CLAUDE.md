@@ -472,6 +472,17 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (the int8 repack path; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
+- `RUSTLLAMA_GEMM_Q4K_SB=0` — keep long prefill batches on the 64-row Q4_K GEMM (default
+  on sm_80+ from 96 tokens: the super-block-round kernel — one block per SM, one staging
+  round per 256-weight super-block with batched vector loads, next-round weight prefetch,
+  token tiles on grid x so the blocks sharing a weight tile read it from DRAM once;
+  bit-identical; Qwen3-4B on an RTX 3070 Ti: 512 tokens 133.9 -> 111.6 ms, 2048 564 -> 480).
+  `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 96-token threshold.
+- `RUSTLLAMA_QUANT_HOLD=0` — let every int8 prefill GEMM quantize its own input again
+  (default: q/k/v share one activation quantization, gate/up another — 5 launches per
+  layer down to 2; same values).
+- `RUSTLLAMA_QK_NORM_ROPE_FUSED=0` — step the prefill block's per-head q/k RMSNorm + RoPE
+  back to two kernels (default for head_dim 128: one pass, one warp per row; same values).
 - `RUSTLLAMA_PREFILL_NOSYNC=0` — keep the per-launch device sync in the CUDA eager
   prefill block (default: the layer's ~16 kernels queue back to back on the one
   stream and the block syncs once before the host reads; the phase profiler always
