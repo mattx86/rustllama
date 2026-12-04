@@ -497,6 +497,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 65-token threshold.
   `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
   GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms).
+- `RUSTLLAMA_GEMM_Q4K_WS=0` — run those long-batch Q4_K launches on the super-block-round
+  kernel instead of its WARP-SPECIALIZED successor (default on sm_80+: 4 producer warps only
+  stage — cp.async + scale decode — and 8 consumer warps only compute, handing 3 stage
+  buffers over through named barriers; 128x64 tiles; same group modes / epilogues; bit-
+  identical; the FFN call 561 -> 442 us; prefill 128 tokens 30.5 -> 24.4 ms, 2048: 362 -> 343).
 - `RUSTLLAMA_GEMM_Q4K_GROUP=0` — one prefill GEMM launch per Q4_K matrix again (default:
   where the super-block kernel runs, q/k/v that are Q4_K go in one launch and gate + up
   in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
