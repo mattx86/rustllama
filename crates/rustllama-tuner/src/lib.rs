@@ -772,6 +772,38 @@ pub fn set_spec_strategy(result: &mut TuningResult, model_stem: &str, s: SpecStr
     result.spec_strategy.insert(model_stem.to_string(), s);
 }
 
+/// The key a model's own winners live under: its file stem, the same key
+/// `placement` / `spec_strategy` / the first-load "is this model tuned" check use.
+pub fn model_key(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown-model")
+        .to_string()
+}
+
+/// The model a `tune` run is tuning (its [`model_key`]). Every `tune` process —
+/// the `--all` driver and each stage subprocess it spawns — tunes exactly one
+/// model, named once at startup, so the winner persisters record each winner
+/// under that model ([`TuningResult::set_winner`]) without every stage
+/// threading the key through.
+static TUNE_MODEL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Name the model this process is tuning (see [`TUNE_MODEL`]).
+pub fn set_tune_model(key: &str) {
+    *TUNE_MODEL.write().unwrap_or_else(|e| e.into_inner()) = Some(key.to_string());
+}
+
+/// The model this process is tuning, if a `tune` run named one.
+pub fn tune_model() -> Option<String> {
+    TUNE_MODEL.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// [`load_cache`] as model `model` sees it: its own winners over the
+/// system-wide ones ([`TuningResult::for_model`]).
+pub fn load_cache_for(dir: &Path, key: &str, model: &str) -> Result<Option<TuningResult>> {
+    Ok(load_cache(dir, key)?.map(|t| t.for_model(model)))
+}
+
 // Compatibility shim: keep the original Q4_K-specific names that
 // existing tests + engine code reference. Both delegate to the new
 // kernel-agnostic helpers above.
@@ -842,6 +874,85 @@ pub struct TensorOverride {
 pub struct ThreadPlan {
     pub prefill_threads: u32,
     pub gen_threads: u32,
+}
+
+/// The winners a sweep measures ON ONE MODEL, kept per model in
+/// [`TuningResult::model_winners`]. The same-named fields on [`TuningResult`]
+/// hold the value the most recent tune of ANY model banked — a fallback for a
+/// model never tuned on this system (and what caches from before this map hold).
+/// Per model because they depend on it: the K/V dtype is the smallest type whose
+/// decode matched f32 on THIS model, the multi-GPU mode and engine the fastest on
+/// its shapes. Before this map a second model's tune overwrote the first's, so a
+/// coherence verdict from one model could set another's K/V type.
+///
+/// The fields that are properties of the machine — kernel verdicts, per-device
+/// perf, the host CPU crossovers — stay system-wide only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelWinners {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<ThreadPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_dtype_groups: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_attention: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batching_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_kv_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_max_snapshots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_page_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_v3_kv_tile: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_v3_kv_tile_by_bucket: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_gpu_split_permille: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_gpu_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_mtp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_tree_widths: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssm_prefill_chunked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssm_chunk: Option<u32>,
+}
+
+/// Invokes `$m!` with the [`ModelWinners`] field list (plus any leading args),
+/// so the overlay below and its test cannot miss a field added to the struct.
+macro_rules! model_winner_fields {
+    ($m:ident!($($pre:tt)*)) => {
+        $m!($($pre)* threads, batch_size, kv_dtype, kv_dtype_groups, flash_attention,
+            kv_cache_layout, batching_engine, flash_kv_min, prefix_cache_max_snapshots,
+            kv_page_size, flash_v3_kv_tile, flash_v3_kv_tile_by_bucket, moe_placement,
+            moe_gpu_split_permille, multi_gpu_mode, speculative_mtp, winner_tree_widths,
+            ssm_prefill_chunked, ssm_chunk)
+    };
+}
+
+impl ModelWinners {
+    /// `field=value` for each winner this model banked (`tune --show`).
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        macro_rules! push {
+            ($w:ident, $p:ident; $($f:ident),*) => {
+                $( if let Some(v) = &$w.$f { $p.push(format!("{}={:?}", stringify!($f), v)); } )*
+            };
+        }
+        model_winner_fields!(push!(self, parts;));
+        parts.join(" ")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1072,6 +1183,11 @@ pub struct TuningResult {
     /// `#[serde(default)]` → old caches still load, no schema bump.
     #[serde(default)]
     pub cacheblend_recompute_ratio: HashMap<String, f32>,
+    /// Each tuned model's own winners, keyed by [`model_key`] (see
+    /// [`ModelWinners`]); read through [`TuningResult::for_model`].
+    /// `#[serde(default)]` → old caches still load, no schema bump.
+    #[serde(default)]
+    pub model_winners: HashMap<String, ModelWinners>,
     /// ISO-8601 timestamp of the last successful tune.
     pub last_tuned: Option<String>,
     pub rustllama_version: String,
@@ -1143,9 +1259,53 @@ impl TuningResult {
             kernel_verdicts: HashMap::new(),
             cacheblend_recompute_ratio: HashMap::new(),
             spec_strategy: HashMap::new(),
+            model_winners: HashMap::new(),
             last_tuned: None,
             rustllama_version: env!("CARGO_PKG_VERSION").to_string(),
             kernel_build_id: kernel_build_id(),
+        }
+    }
+
+    /// This cache as model `model` ([`model_key`]) sees it: each winner the
+    /// model's own tune banked replaces the system-wide value; a field it never
+    /// banked (or a model never tuned here) keeps the system-wide one.
+    pub fn for_model(mut self, model: &str) -> Self {
+        if let Some(w) = self.model_winners.get(model).cloned() {
+            macro_rules! overlay {
+                ($t:ident, $w:ident; $($f:ident),*) => {
+                    $( if $w.$f.is_some() { $t.$f = $w.$f; } )*
+                };
+            }
+            model_winner_fields!(overlay!(self, w;));
+        }
+        self
+    }
+
+    /// Bank a per-model winner: `f` sets it on the system-wide fields (the
+    /// fallback for models never tuned here) AND, inside a `tune` run, on the
+    /// tuned model's own entry — so that model keeps its value when another
+    /// model is tuned later. The winner persisters write through this.
+    pub fn set_winner(&mut self, f: impl Fn(&mut ModelWinners)) {
+        let model = tune_model();
+        self.set_winner_for(model.as_deref(), f);
+    }
+
+    /// [`Self::set_winner`] for an explicitly named model (`None` = system-wide
+    /// only) — for a sweep run outside a `tune` process (the server's
+    /// `/v1/tune/*` endpoints).
+    pub fn set_winner_for(&mut self, model: Option<&str>, f: impl Fn(&mut ModelWinners)) {
+        let mut g = ModelWinners::default();
+        macro_rules! take {
+            ($t:ident, $g:ident; $($f:ident),*) => { $( $g.$f = $t.$f.take(); )* };
+        }
+        model_winner_fields!(take!(self, g;));
+        f(&mut g);
+        macro_rules! give {
+            ($t:ident, $g:ident; $($f:ident),*) => { $( $t.$f = $g.$f; )* };
+        }
+        model_winner_fields!(give!(self, g;));
+        if let Some(m) = model {
+            f(self.model_winners.entry(m.to_string()).or_default());
         }
     }
 }
@@ -2335,6 +2495,63 @@ mod tests {
         let s = toml::to_string(&r).expect("toml encode");
         let back: TuningResult = toml::from_str(&s).expect("toml decode");
         assert_eq!(back.winner_tree_widths, Some(vec![4, 2]));
+    }
+
+    /// Per-model winners: a model sees its own banked values over the system-wide
+    /// ones, an untuned model (or a field its tune never banked) the system-wide
+    /// value; the map survives the TOML round-trip; and a persister inside a
+    /// `tune` run records into the tuned model's entry. (The only test that sets
+    /// the process-wide tune model.)
+    #[test]
+    fn model_winners_overlay_roundtrip_and_tune_scope() {
+        let mut t = TuningResult::empty("fp".into(), DeviceFingerprint::default());
+        t.kv_dtype = Some("q4_0".into());
+        t.flash_attention = Some(true);
+        t.batch_size = Some(512);
+        t.multi_gpu_mode = Some("tp".into());
+        let a = t.model_winners.entry("A".into()).or_default();
+        a.kv_dtype = Some("f16".into());
+        a.multi_gpu_mode = Some("pp".into());
+        a.threads = Some(ThreadPlan {
+            prefill_threads: 8,
+            gen_threads: 4,
+        });
+
+        let s = toml::to_string_pretty(&t).expect("toml encode");
+        let back: TuningResult = toml::from_str(&s).expect("toml decode");
+
+        let va = back.clone().for_model("A");
+        assert_eq!(va.kv_dtype.as_deref(), Some("f16"));
+        assert_eq!(va.multi_gpu_mode.as_deref(), Some("pp"));
+        assert_eq!(va.threads.as_ref().map(|p| p.gen_threads), Some(4));
+        // Never banked by A → the system-wide value.
+        assert_eq!(va.flash_attention, Some(true));
+        assert_eq!(va.batch_size, Some(512));
+
+        let vb = back.for_model("B");
+        assert_eq!(vb.kv_dtype.as_deref(), Some("q4_0"));
+        assert_eq!(vb.multi_gpu_mode.as_deref(), Some("tp"));
+        assert!(vb.threads.is_none());
+
+        // A persister outside a tune run banks the system-wide value only; inside
+        // one, the tuned model's own entry too — which a later tune of another
+        // model (system-wide write) leaves alone.
+        let mut c = TuningResult::empty("fp".into(), DeviceFingerprint::default());
+        assert!(tune_model().is_none());
+        c.set_winner(|w| w.batching_engine = Some("contiguous".into()));
+        assert!(c.model_winners.is_empty());
+        set_tune_model("C");
+        c.set_winner(|w| w.batching_engine = Some("paged".into()));
+        c.set_winner_for(Some("D"), |w| w.batching_engine = Some("contiguous".into()));
+        assert_eq!(c.batching_engine.as_deref(), Some("contiguous"));
+        assert_eq!(
+            c.clone().for_model("C").batching_engine.as_deref(),
+            Some("paged")
+        );
+        assert_eq!(
+            c.for_model("D").batching_engine.as_deref(),
+            Some("contiguous")
+        );
     }
 
     #[test]

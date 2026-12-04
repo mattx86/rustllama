@@ -2627,7 +2627,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     // both keep the env transport for a behavior-preserving T3.
     if cfg_for_tuning.tuning.auto_apply_ssm_prefill_chunked
         && std::env::var_os("RUSTLLAMA_SSM_PREFILL_CHUNKED").is_none()
-        && tuner_cached_ssm_prefill_chunked() == Some(true)
+        && tuner_cached_ssm_prefill_chunked(&model_key) == Some(true)
     {
         rustllama_engine::set_ssm_prefill_chunked(true);
         tracing::info!(model = %model_key, "load_model: applied ssm_prefill_chunked winner");
@@ -2635,7 +2635,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     if cfg_for_tuning.tuning.auto_apply_flash_v3_kv_tile
         && std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none()
     {
-        if let Some(t) = tuner_cached_flash_v3_kv_tile() {
+        if let Some(t) = tuner_cached_flash_v3_kv_tile(&model_key) {
             std::env::set_var("RUSTLLAMA_FLASH_V3_KV_TILE", t.to_string());
             tracing::info!(model = %model_key, applied = t, "load_model: applied flash_v3_kv_tile winner (env)");
         }
@@ -2643,7 +2643,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
         // param (accel globals), NOT the env var — applied alongside the
         // single-value env above (mirrors the `serve` startup path). A user-set
         // env still wins (this whole block is env-gated). None ⇒ kernel heuristic.
-        if let Some(b) = tuner_cached_flash_v3_kv_tile_by_bucket() {
+        if let Some(b) = tuner_cached_flash_v3_kv_tile_by_bucket(&model_key) {
             rustllama_engine::set_flash_v3_kv_tiles(b[0], b[1], b[2]);
             tracing::info!(model = %model_key, short = b[0], mid = b[1], long = b[2], "load_model: applied flash_v3_kv_tile_by_bucket winners");
         }
@@ -2651,7 +2651,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     if cfg_for_tuning.tuning.auto_apply_flash_kv_min
         && std::env::var_os("RUSTLLAMA_FLASH_KV_LEN_MIN").is_none()
     {
-        if let Some(v) = tuner_cached_flash_kv_min() {
+        if let Some(v) = tuner_cached_flash_kv_min(&model_key) {
             std::env::set_var("RUSTLLAMA_FLASH_KV_LEN_MIN", v.to_string());
             tracing::info!(model = %model_key, applied = v, "load_model: applied flash_attention_kv_min winner (env)");
         }
@@ -2673,7 +2673,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
             Some(s) if !s.is_empty() => (Some(s.to_string()), false),
             _ => {
                 let cached = if cfg_for_tuning.tuning.auto_apply_kv_dtype {
-                    tuner_cached_kv_dtype()
+                    tuner_cached_kv_dtype(&model_key)
                 } else {
                     None
                 };
@@ -2730,7 +2730,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     let applied_layout = cfg_for_tuning
         .tuning
         .auto_apply_kv_cache_layout
-        .then(tuner_cached_kv_cache_layout)
+        .then(|| tuner_cached_kv_cache_layout(&model_key))
         .flatten()
         .unwrap_or_else(|| "contiguous".to_string());
     if applied_layout != "contiguous" {
@@ -2739,7 +2739,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     let applied_page_size = cfg_for_tuning
         .tuning
         .auto_apply_kv_page_size
-        .then(tuner_cached_kv_page_size)
+        .then(|| tuner_cached_kv_page_size(&model_key))
         .flatten()
         .unwrap_or(0u32);
     if applied_page_size != 0 {
@@ -2817,7 +2817,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
         Some(size) => Some(size),
         None => {
             if cfg_for_tuning.tuning.auto_apply_batch_size {
-                tuner_cached_batch_size().map(|n| {
+                tuner_cached_batch_size(&model_key).map(|n| {
                     tracing::info!(
                         model = %model_key,
                         applied = n,
@@ -2837,7 +2837,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     // cache winner exists, so a model with no tuned value keeps the engine's
     // load-time default. Mirrors the CLI serve path's `set_flash_attention`.
     if cfg_for_tuning.tuning.auto_apply_flash_attention {
-        if let Some(fa) = tuner_cached_flash_attention() {
+        if let Some(fa) = tuner_cached_flash_attention(&model_key) {
             tracing::info!(
                 model = %model_key,
                 applied = fa,
@@ -2849,7 +2849,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     // prefix_cache_max_snapshots winner (post-load applicable). Same
     // apply-only-when-present rule as flash_attention above.
     if cfg_for_tuning.tuning.auto_apply_prefix_cache_max_snapshots {
-        if let Some(n) = tuner_cached_prefix_cache_max_snapshots() {
+        if let Some(n) = tuner_cached_prefix_cache_max_snapshots(&model_key) {
             tracing::info!(
                 model = %model_key,
                 applied = n,
@@ -2932,7 +2932,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     // ssm_prefill_chunked / flash_v3_kv_tile / flash_attention_kv_min knobs —
     // see the blocks above — bringing it to parity with the CLI serve load.)
     let applied_mtp = if cfg_for_tuning.tuning.auto_apply_speculative_mtp {
-        tuner_cached_speculative_mtp().unwrap_or(cfg_for_tuning.inference.speculative_mtp)
+        tuner_cached_speculative_mtp(&model_key).unwrap_or(cfg_for_tuning.inference.speculative_mtp)
     } else {
         cfg_for_tuning.inference.speculative_mtp
     };
@@ -2951,7 +2951,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     // ignores anyway (no draft head ⇒ classic decode).
     let tree_widths = if cfg_for_tuning.inference.speculative_tree {
         let applied_widths = if cfg_for_tuning.tuning.auto_apply_tree_widths {
-            tuner_cached_tree_widths()
+            tuner_cached_tree_widths(&model_key)
                 .unwrap_or_else(|| cfg_for_tuning.inference.speculative_tree_widths.clone())
         } else {
             cfg_for_tuning.inference.speculative_tree_widths.clone()
@@ -3874,7 +3874,8 @@ fn run_batch_size_sweep_blocking(
     let cache_path = report.winner.and_then(|b| {
         let cache_dir = rustllama_tuner::default_cache_dir()?;
         let (key, device) = rustllama_tuner::cache_context();
-        persist_batch_size_winner_inline(&cache_dir, &key, &device, b as u32).ok()
+        let model = rustllama_tuner::model_key(model_path);
+        persist_batch_size_winner_inline(&cache_dir, &key, &device, &model, b as u32).ok()
     });
 
     Ok(TuneBatchSizeResponse {
@@ -3995,6 +3996,7 @@ fn persist_batch_size_winner_inline(
     cache_dir: &std::path::Path,
     key: &str,
     device: &rustllama_tuner::DeviceFingerprint,
+    model_key: &str,
     batch_size: u32,
 ) -> std::io::Result<std::path::PathBuf> {
     use rustllama_tuner::{cache_path_for, load_cache, save_cache, TuningResult};
@@ -4002,7 +4004,7 @@ fn persist_batch_size_winner_inline(
     let mut tuning = load_cache(cache_dir, key)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.batch_size = Some(batch_size);
+    tuning.set_winner_for(Some(model_key), |w| w.batch_size = Some(batch_size));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -4123,14 +4125,13 @@ fn tuner_cached_placement(model_key: &str) -> Option<u32> {
     tuning.placement.get(model_key).map(|p| p.n_gpu_layers)
 }
 
-/// Look up the cached `batch_size` winner for the active SYCL
-/// device. Per-device (not per-model) because the optimal prefill
-/// chunk size is a function of the device's compute / memory ratio,
-/// not the specific model's shape.
-fn tuner_cached_batch_size() -> Option<u32> {
+/// Look up the cached `batch_size` winner: `model_key`'s own, else the
+/// system-wide one. Per model because the prefill GEMM shapes the chunk
+/// amortizes are the model's.
+fn tuner_cached_batch_size(model_key: &str) -> Option<u32> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.batch_size
 }
 
@@ -4139,10 +4140,10 @@ fn tuner_cached_batch_size() -> Option<u32> {
 /// never tuned) or an unresolvable cache dir — the caller then falls back to
 /// the config default unchanged. Mirrors the CLI serve load path's
 /// `speculative_mtp_from_cache_or_default`.
-fn tuner_cached_speculative_mtp() -> Option<bool> {
+fn tuner_cached_speculative_mtp(model_key: &str) -> Option<bool> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.speculative_mtp
 }
 
@@ -4151,10 +4152,10 @@ fn tuner_cached_speculative_mtp() -> Option<bool> {
 /// empty/absent winner (non-capable model whose `tune --tree-widths` SKIPped) —
 /// the caller then falls back to the config value. Mirrors
 /// `tuner_cached_speculative_mtp`.
-fn tuner_cached_tree_widths() -> Option<Vec<u32>> {
+fn tuner_cached_tree_widths(model_key: &str) -> Option<Vec<u32>> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.winner_tree_widths.filter(|w| !w.is_empty())
 }
 
@@ -4186,72 +4187,73 @@ fn tuner_cached_spec_strategy(model_stem: &str) -> Option<rustllama_tuner::SpecS
 // `*_from_cache_or_default` helpers (the cli crate depends on the server
 // crate, not vice-versa), so these read the same per-system tuner cache
 // directly. Each returns `None` on cache miss / unresolvable dir so the
-// caller falls back to its existing default unchanged.
+// caller falls back to its existing default unchanged. Each reads the
+// model's own winner over the system-wide one (`load_cache_for`).
 
 /// Cached `kv_dtype` winner (config-string). Mirrors the CLI's
 /// `kv_dtype_from_cache_or_default`.
-fn tuner_cached_kv_dtype() -> Option<String> {
+fn tuner_cached_kv_dtype(model_key: &str) -> Option<String> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.kv_dtype
 }
 
 /// Cached `kv_cache_layout` winner (`"contiguous"` | `"paged"`).
-fn tuner_cached_kv_cache_layout() -> Option<String> {
+fn tuner_cached_kv_cache_layout(model_key: &str) -> Option<String> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.kv_cache_layout
 }
 
 /// Cached `kv_page_size` winner (paged layout only).
-fn tuner_cached_kv_page_size() -> Option<u32> {
+fn tuner_cached_kv_page_size(model_key: &str) -> Option<u32> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.kv_page_size
 }
 
 /// Cached `flash_attention` winner.
-fn tuner_cached_flash_attention() -> Option<bool> {
+fn tuner_cached_flash_attention(model_key: &str) -> Option<bool> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.flash_attention
 }
 
 /// Cached `prefix_cache_max_snapshots` winner.
-fn tuner_cached_prefix_cache_max_snapshots() -> Option<u32> {
+fn tuner_cached_prefix_cache_max_snapshots(model_key: &str) -> Option<u32> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.prefix_cache_max_snapshots
 }
 
 /// Cached chunked-SSM-prefill winner (env-transported to the kernel).
-fn tuner_cached_ssm_prefill_chunked() -> Option<bool> {
+fn tuner_cached_ssm_prefill_chunked(model_key: &str) -> Option<bool> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.ssm_prefill_chunked
 }
 
 /// Cached flash-attn-v3 KV tile winner (env-transported to the kernel).
-fn tuner_cached_flash_v3_kv_tile() -> Option<u32> {
+fn tuner_cached_flash_v3_kv_tile(model_key: &str) -> Option<u32> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.flash_v3_kv_tile
 }
 
 /// P19: cached ADAPTIVE per-kv_len-bucket flash-v3 KV_TILE winners `[short, mid,
 /// long]`. Applied via the `tile_size` kernel param (not the env var), so the
 /// single-value env apply above and this per-bucket apply coexist.
-fn tuner_cached_flash_v3_kv_tile_by_bucket() -> Option<[u32; 3]> {
+fn tuner_cached_flash_v3_kv_tile_by_bucket(model_key: &str) -> Option<[u32; 3]> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     let v = tuning.flash_v3_kv_tile_by_bucket?;
     if v.len() == 3 {
         Some([v[0], v[1], v[2]])
@@ -4261,10 +4263,10 @@ fn tuner_cached_flash_v3_kv_tile_by_bucket() -> Option<[u32; 3]> {
 }
 
 /// Cached flash-attention `KV_LEN_MIN` winner (env-transported to the kernel).
-fn tuner_cached_flash_kv_min() -> Option<u32> {
+fn tuner_cached_flash_kv_min(model_key: &str) -> Option<u32> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let tuning = rustllama_tuner::load_cache(&cache_dir, &key).ok()??;
+    let tuning = rustllama_tuner::load_cache_for(&cache_dir, &key, model_key).ok()??;
     tuning.flash_kv_min
 }
 

@@ -2428,7 +2428,7 @@ pub async fn delete_model(
 }
 
 /// Remove a model's per-model entries from the per-device tuner cache
-/// (currently just the `placement` winner keyed by file stem). Best-effort:
+/// (its `placement` winner and its own tuned winners, keyed by file stem). Best-effort:
 /// silently no-ops when no SYCL device / cache is present, or the stem isn't
 /// in the cache. Runs when the model's GGUF is deleted from disk.
 fn purge_tuner_data_for_model(stem: &str) {
@@ -2437,11 +2437,13 @@ fn purge_tuner_data_for_model(stem: &str) {
     };
     let key = rustllama_tuner::system_fingerprint();
     if let Ok(Some(mut t)) = rustllama_tuner::load_cache(&dir, &key) {
-        if t.placement.remove(stem).is_some() {
+        let had_placement = t.placement.remove(stem).is_some();
+        let had_winners = t.model_winners.remove(stem).is_some();
+        if had_placement || had_winners {
             if let Err(e) = rustllama_tuner::save_cache(&dir, &t) {
                 tracing::warn!(stem, error = %e, "failed to persist tuner cache after purging deleted model");
             } else {
-                tracing::info!(stem, "purged tuner placement entry for deleted model");
+                tracing::info!(stem, "purged tuner entries for deleted model");
             }
         }
     }

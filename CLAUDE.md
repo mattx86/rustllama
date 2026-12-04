@@ -319,7 +319,15 @@ on a model's first load, if untuned, spawn `tune --all` as a subprocess (GUI
 shows a progress modal; CLI echoes to console). A coherence guardrail can force
 KV→f32. Winners persist to the tuner cache keyed by `system_fingerprint()` (so
 they work on SYCL/CUDA/CPU hosts alike) and auto-apply on next load per the
-`[tuning].auto_apply_*` flags.
+`[tuning].auto_apply_*` flags. Everything a sweep measures ON A MODEL — kv_dtype,
+flash_attention, kv layout/page size, batch_size, multi-GPU mode, batching engine,
+threads, MoE placement, the flash/SSM/spec knobs — is also kept per model
+(`TuningResult.model_winners`, keyed by file stem; `tune` names its model via
+`rustllama_tuner::set_tune_model`, persisters write through `set_winner`), and
+every reader takes the model key (`load_cache_for` / `for_model`): a model reads
+its own winner, else the system-wide value (the last tune of any model). Only
+machine properties — kernel verdicts, per-device perf, the host matvec
+crossovers — are system-wide alone.
 
 The sweep's `--validate-kernels` stage runs the GPU kernel parity probes and
 caches a pass/fail **verdict** per kernel (`TuningResult.kernel_verdicts`); the

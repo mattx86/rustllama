@@ -1547,6 +1547,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             if show {
                 return cmd_tuning_show(&config_path);
             }
+            // Name the model this run tunes, so each winner it banks is kept under
+            // that model as well as system-wide — a later tune of another model then
+            // leaves this one's settings alone. (An unresolvable model is left
+            // unnamed; the stage that needs it reports the error.)
+            {
+                let cfg = rustllama_config::load(&config_path).unwrap_or_default();
+                if let Ok(p) = effective_model_path(model.clone(), &cfg, &config_path) {
+                    rustllama_tuner::set_tune_model(&rustllama_tuner::model_key(&p));
+                }
+            }
             // The batch-size sweep measures prefill throughput, so it uses a long
             // synthetic prompt rather than the shared `--prompt-tokens` (sized for
             // decode). Prefill chunk size is size-DEPENDENT on the device-resident
@@ -2560,6 +2570,7 @@ fn promote_cpu_tier_env_from_config(inference: &rustllama_config::InferenceConfi
 fn promote_memory_env_from_config(
     inference: &rustllama_config::InferenceConfig,
     tuning: &rustllama_config::TuningConfig,
+    model: &str,
 ) {
     // --- Device-tier disable-lists: KEPT as env (justified) ---------------
     // These are read by multiple crates (`rustllama-runtime`,
@@ -2606,7 +2617,7 @@ fn promote_memory_env_from_config(
     } else if tuning.auto_apply_multi_gpu && std::env::var_os("RUSTLLAMA_MULTI_GPU").is_none() {
         // Measured autotune: config left it unset, so apply the `tune --multi-gpu`
         // winner from the tuner cache (if any). Only ever present on a >= 2-GPU host.
-        if let Some(m) = multi_gpu_mode_from_cache() {
+        if let Some(m) = multi_gpu_mode_from_cache(model) {
             std::env::set_var("RUSTLLAMA_MULTI_GPU", &m);
             tracing::info!(multi_gpu = %m, "multi-GPU mode applied from tuner cache (measured autotune)");
         }
@@ -2619,7 +2630,7 @@ fn promote_memory_env_from_config(
     // (gated by `[tuning].auto_apply_moe_placement`) decides it — no cache
     // entry (or auto-apply off) ⇒ uniform (a no-op).
     let (experts_cpu, gpu_split) =
-        match moe_placement_from_cache_or_default(tuning.auto_apply_moe_placement) {
+        match moe_placement_from_cache_or_default(tuning.auto_apply_moe_placement, model) {
             Some((mode, split)) => {
                 tracing::info!(
                     placement = %mode,
@@ -2634,7 +2645,7 @@ fn promote_memory_env_from_config(
     // tuner winner (the config→env promotion + the serve-side cache override
     // used to be two separate `set_var`s; folded here into the one knob).
     let ssm_prefill_chunked = inference.ssm_prefill_chunked
-        || ssm_prefill_chunked_from_cache_or_default(tuning.auto_apply_ssm_prefill_chunked)
+        || ssm_prefill_chunked_from_cache_or_default(tuning.auto_apply_ssm_prefill_chunked, model)
             == Some(true);
 
     // P16: the three numeric perf-knob winners (host-wide) from the tuner cache,
@@ -2642,7 +2653,7 @@ fn promote_memory_env_from_config(
     // kernel's historical default (byte-identical). The evictor + USM-lock come
     // straight from the `[inference]` config keys (env still wins in `from_input`).
     let (pmc_winner, mmf_winner, ssm_chunk_winner) =
-        perf_knob_winners_from_cache(tuning.auto_apply_perf_knobs);
+        perf_knob_winners_from_cache(tuning.auto_apply_perf_knobs, model);
 
     // Build ONCE, resolve env-overrides-win inside `from_input`, apply to the
     // process-local accel cells (no `set_var`). `hybrid_kv_any` is set
@@ -4119,6 +4130,8 @@ async fn serve(
     // FIRST (default) startup model only. Cloned out of `cfg` like the LoRA path.
     let startup_eagle_path = cfg.model.eagle_head.clone();
     for (model_idx, path) in startup_models.iter().enumerate() {
+        // This model's own tuner winners (over the system-wide ones).
+        let tuned_key = rustllama_tuner::model_key(path);
         let startup_lora: Option<&std::path::Path> = if model_idx == 0 {
             startup_lora_path.as_deref()
         } else {
@@ -4183,7 +4196,7 @@ async fn serve(
                      (packed USM pre-upload + packed GPU matvec; skips F16 dequant)"
                 );
             }
-            promote_memory_env_from_config(&cfg.inference, &cfg.tuning);
+            promote_memory_env_from_config(&cfg.inference, &cfg.tuning, &tuned_key);
         }
         let loaded_one: (ServingModel, String) = if use_fused_decode {
             let max_ctx = resolve_config_ctx(cfg.inference.ctx_size, path) as usize;
@@ -4246,8 +4259,9 @@ async fn serve(
                 // 128-wide row), Q4_0 18 (one ggml block). Any other type is sized as
                 // f32 (conservative).
                 let host_kv_elem = {
-                    let dt = kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype)
-                        .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string());
+                    let dt =
+                        kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key)
+                            .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string());
                     host_kv_bytes_per_32(&dt)
                 };
                 let (capped, note) = vram_capped_auto_ctx(max_ctx as u32, path, host_kv_elem);
@@ -4270,9 +4284,10 @@ async fn serve(
             // AND the user hasn't already set it (user override wins). Missing
             // cache → leave unset → kernel defaults to 32.
             if std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none() {
-                if let Some(t) =
-                    flash_v3_kv_tile_from_cache_or_default(cfg.tuning.auto_apply_flash_v3_kv_tile)
-                {
+                if let Some(t) = flash_v3_kv_tile_from_cache_or_default(
+                    cfg.tuning.auto_apply_flash_v3_kv_tile,
+                    &tuned_key,
+                ) {
                     tracing::info!(applied = t, "tuner cache: applied flash_v3_kv_tile winner");
                     std::env::set_var("RUSTLLAMA_FLASH_V3_KV_TILE", t.to_string());
                 }
@@ -4284,9 +4299,10 @@ async fn serve(
             // dispatch; `[0,0,0]` / no cache ⇒ the kernel's built-in heuristic,
             // byte-identical. A user-set env var still wins (tile_size 0 ⇒ env).
             if std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none() {
-                if let Some(b) =
-                    flash_v3_kv_tile_by_bucket_from_cache(cfg.tuning.auto_apply_flash_v3_kv_tile)
-                {
+                if let Some(b) = flash_v3_kv_tile_by_bucket_from_cache(
+                    cfg.tuning.auto_apply_flash_v3_kv_tile,
+                    &tuned_key,
+                ) {
                     tracing::info!(
                         short = b[0],
                         mid = b[1],
@@ -4312,6 +4328,7 @@ async fn serve(
                 let applied = flash_kv_min_from_cache_or_default(
                     cfg.inference.flash_attention_kv_min,
                     cfg.tuning.auto_apply_flash_kv_min,
+                    &tuned_key,
                 );
                 if applied != cfg.inference.flash_attention_kv_min {
                     tracing::info!(
@@ -4336,7 +4353,8 @@ async fn serve(
             // config string on cache miss / no-SYCL builds, so
             // fresh installs behave identically to the legacy path.
             let configured_kv_dtype = k_str.to_string();
-            let cache_kv = kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype);
+            let cache_kv =
+                kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key);
             let from_cache = cache_kv.is_some();
             let applied_kv_dtype_str = cache_kv.unwrap_or_else(|| configured_kv_dtype.clone());
             if applied_kv_dtype_str != configured_kv_dtype {
@@ -4378,9 +4396,11 @@ async fn serve(
             let kv_dtype = parse_kv_dtype(&safe_kv_dtype_str)?;
 
             let configured_layout = cfg.inference.kv_cache_layout.clone();
-            let applied_layout =
-                kv_cache_layout_from_cache_or_default(cfg.tuning.auto_apply_kv_cache_layout)
-                    .unwrap_or_else(|| configured_layout.clone());
+            let applied_layout = kv_cache_layout_from_cache_or_default(
+                cfg.tuning.auto_apply_kv_cache_layout,
+                &tuned_key,
+            )
+            .unwrap_or_else(|| configured_layout.clone());
             if applied_layout != configured_layout {
                 tracing::info!(
                     configured = %configured_layout,
@@ -4392,6 +4412,7 @@ async fn serve(
             let applied_page_size = kv_page_size_from_cache_or_default(
                 cfg.inference.kv_page_size,
                 cfg.tuning.auto_apply_kv_page_size,
+                &tuned_key,
             );
             if applied_page_size != cfg.inference.kv_page_size {
                 tracing::info!(
@@ -4453,6 +4474,7 @@ async fn serve(
             let applied_snapshots = prefix_snapshots_from_cache_or_default(
                 cfg.inference.prefix_cache_max_snapshots,
                 cfg.tuning.auto_apply_prefix_cache_max_snapshots,
+                &tuned_key,
             );
             if applied_snapshots != cfg.inference.prefix_cache_max_snapshots {
                 tracing::info!(
@@ -4477,6 +4499,7 @@ async fn serve(
             let applied_batch_size = batch_size_from_cache_or_default(
                 cfg.inference.batch_size,
                 cfg.tuning.auto_apply_batch_size,
+                &tuned_key,
             );
             if applied_batch_size != cfg.inference.batch_size {
                 tracing::info!(
@@ -4565,9 +4588,11 @@ async fn serve(
             // n-gram at dispatch time when both are enabled. Tuner-cache
             // winner (gated by auto_apply_speculative_mtp) overrides the
             // config default; falls back to config on cache miss.
-            let applied_mtp =
-                speculative_mtp_from_cache_or_default(cfg.tuning.auto_apply_speculative_mtp)
-                    .unwrap_or(cfg.inference.speculative_mtp);
+            let applied_mtp = speculative_mtp_from_cache_or_default(
+                cfg.tuning.auto_apply_speculative_mtp,
+                &tuned_key,
+            )
+            .unwrap_or(cfg.inference.speculative_mtp);
             if applied_mtp != cfg.inference.speculative_mtp {
                 tracing::info!(
                     configured = cfg.inference.speculative_mtp,
@@ -4582,9 +4607,11 @@ async fn serve(
                          grammar requests fall back to the classic sampler)"
                 );
             }
-            let applied_flash =
-                flash_attention_from_cache_or_default(cfg.tuning.auto_apply_flash_attention)
-                    .unwrap_or(cfg.inference.flash_attention);
+            let applied_flash = flash_attention_from_cache_or_default(
+                cfg.tuning.auto_apply_flash_attention,
+                &tuned_key,
+            )
+            .unwrap_or(cfg.inference.flash_attention);
             if applied_flash != cfg.inference.flash_attention {
                 tracing::info!(
                     configured = cfg.inference.flash_attention,
@@ -4613,8 +4640,11 @@ async fn serve(
             // config default. A model with no MTP head ignores it at dispatch.
             let spec_tree_winner = if cfg.inference.speculative_tree {
                 Some(
-                    tree_widths_from_cache_or_default(cfg.tuning.auto_apply_tree_widths)
-                        .unwrap_or_else(|| cfg.inference.speculative_tree_widths.clone()),
+                    tree_widths_from_cache_or_default(
+                        cfg.tuning.auto_apply_tree_widths,
+                        &tuned_key,
+                    )
+                    .unwrap_or_else(|| cfg.inference.speculative_tree_widths.clone()),
                 )
             } else {
                 None
@@ -7756,11 +7786,13 @@ fn cmd_tune_cacheblend(
 /// auto-apply uses at load), falling back to `default` (the config value) when
 /// none is cached / the cache can't be read. The MoE-margin sweep measures at
 /// this so the persisted margin matches the KV mirror size serve will run with.
-fn tuned_kv_dtype_or(default: &str) -> String {
+fn tuned_kv_dtype_or(default: &str, model: &str) -> String {
     rustllama_tuner::default_cache_dir()
         .and_then(|dir| {
             let (key, _device) = rustllama_tuner::cache_context();
-            rustllama_tuner::load_cache(&dir, &key).ok().flatten()
+            rustllama_tuner::load_cache_for(&dir, &key, model)
+                .ok()
+                .flatten()
         })
         .and_then(|t| t.kv_dtype)
         .unwrap_or_else(|| default.to_string())
@@ -7794,7 +7826,10 @@ fn cmd_tune_moe_vram_margin(
     // Measure at the kv_dtype SERVE will use (the tuned winner if cached, else
     // the config value) — the KV mirror's VRAM footprint scales with it, so
     // sweeping at the wrong dtype can persist a mismatched margin.
-    let kv_dtype_str = tuned_kv_dtype_or(&cfg.inference.kv_dtype);
+    let kv_dtype_str = tuned_kv_dtype_or(
+        &cfg.inference.kv_dtype,
+        &rustllama_tuner::model_key(&model_path),
+    );
     let kv_dtype = parse_kv_dtype(&kv_dtype_str).unwrap_or(rustllama_engine::KvDtype::F32);
     let m_cfg = MeasurementConfig {
         kv_dtype,
@@ -8441,7 +8476,11 @@ fn cmd_tune_spec_strategy(
     // (the measurement picks `[2,2,2,2]` when this is `None`).
     let tree_widths: Option<Vec<u32>> = rustllama_tuner::default_cache_dir()
         .and_then(|dir| {
-            tree_widths_from_cache_or_default_to(&dir, &rustllama_tuner::system_fingerprint())
+            tree_widths_from_cache_or_default_to(
+                &dir,
+                &rustllama_tuner::system_fingerprint(),
+                &model_key,
+            )
         })
         .or_else(|| {
             let w = cfg.inference.speculative_tree_widths.clone();
@@ -9793,23 +9832,6 @@ fn cmd_tune_all(
         None
     };
 
-    let has_kernels = cached
-        .as_ref()
-        .map(|t| !t.kernels.is_empty())
-        .unwrap_or(false);
-    let has_kv_dtype = cached.as_ref().and_then(|t| t.kv_dtype.clone()).is_some();
-    let has_flash = cached.as_ref().and_then(|t| t.flash_attention).is_some();
-    let has_kv_layout = cached
-        .as_ref()
-        .and_then(|t| t.kv_cache_layout.clone())
-        .is_some();
-    // P9: single-stream batching A/B winner (`"paged"` / `"contiguous"`).
-    // Host-wide (keyed by the system fingerprint like kv_layout), so
-    // `is_some()` is the "already tuned" probe.
-    let has_batching = cached
-        .as_ref()
-        .and_then(|t| t.batching_engine.clone())
-        .is_some();
     // Placement is PER-MODEL (keyed by the model's file stem), so it must
     // only be treated as "already cached" when the cache holds an entry for
     // THIS model — not merely for some other model. The previous
@@ -9829,6 +9851,23 @@ fn cmd_tune_all(
             .ok()
             .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
     };
+    // The winners THIS model banked itself: the "already tuned" probe for the
+    // per-model stages. A value another model's tune left system-wide is not
+    // this model's, so it must not skip the stage.
+    let own: Option<&rustllama_tuner::ModelWinners> =
+        match (cached.as_ref(), tune_model_key.as_ref()) {
+            (Some(t), Some(k)) => t.model_winners.get(k),
+            _ => None,
+        };
+    let has_kernels = cached
+        .as_ref()
+        .map(|t| !t.kernels.is_empty())
+        .unwrap_or(false);
+    let has_kv_dtype = own.is_some_and(|w| w.kv_dtype.is_some());
+    let has_flash = own.is_some_and(|w| w.flash_attention.is_some());
+    let has_kv_layout = own.is_some_and(|w| w.kv_cache_layout.is_some());
+    // P9: single-stream batching A/B winner (`"paged"` / `"contiguous"`).
+    let has_batching = own.is_some_and(|w| w.batching_engine.is_some());
     // Cheap GGUF capability peek (metadata only, no weights) so the sweep can
     // skip the stages a model CANNOT use — otherwise each such stage spawns a
     // subprocess that loads the WHOLE model just to self-skip (a full 27B load
@@ -9859,8 +9898,8 @@ fn cmd_tune_all(
         (Some(t), Some(k)) => t.cacheblend_recompute_ratio.contains_key(k),
         _ => false,
     };
-    let has_batch_size = cached.as_ref().and_then(|t| t.batch_size).is_some();
-    let has_threads = cached.as_ref().and_then(|t| t.threads.clone()).is_some();
+    let has_batch_size = own.is_some_and(|w| w.batch_size.is_some());
+    let has_threads = own.is_some_and(|w| w.threads.is_some());
     let has_decision_calibration = cached
         .as_ref()
         .map(|t| !t.decision_calibration.is_empty())
@@ -9871,10 +9910,7 @@ fn cmd_tune_all(
         .as_ref()
         .map(|t| !t.per_device_perf.is_empty())
         .unwrap_or(false);
-    let has_multi_gpu = cached
-        .as_ref()
-        .and_then(|t| t.multi_gpu_mode.clone())
-        .is_some();
+    let has_multi_gpu = own.is_some_and(|w| w.multi_gpu_mode.is_some());
     // Kernel verdicts are cached ONLY if present AND stamped by the
     // CURRENT build — a different build may have changed the kernels (e.g.
     // a Blackwell GEMM fix), so re-validate on a build change. This is
@@ -9990,10 +10026,7 @@ fn cmd_tune_all(
     // `is_some()` is the "already tuned" probe. A SKIPped (write-blind) model
     // therefore re-runs the stage each `tune --all`: a fast capability probe +
     // clean SKIP, never an error.
-    let has_tree_widths = cached
-        .as_ref()
-        .map(|t| t.winner_tree_widths.is_some())
-        .unwrap_or(false);
+    let has_tree_widths = own.is_some_and(|w| w.winner_tree_widths.is_some());
     // Best-drafter winner (the Stage 9b `--spec-strategy` sweep, which subsumes the
     // old MTP A/B). PER-MODEL — keyed by stem like placement/cacheblend, the fix
     // for the old system-global MTP/tree winners — so `contains_key(stem)` is the
@@ -10002,13 +10035,11 @@ fn cmd_tune_all(
         (Some(t), Some(k)) => t.spec_strategy.contains_key(k),
         _ => false,
     };
-    let has_ssm_prefill_chunked = cached
-        .as_ref()
-        .map(|t| t.ssm_prefill_chunked.is_some())
-        .unwrap_or(false);
-    // P16 numeric perf-knob axes (host-wide, like batch_size/threads). `is_some()`
-    // is the "already tuned" probe; ssm_chunk SKIPs (writes nothing) on a
-    // non-hybrid model, so it re-probes cheaply each run — same as tree-widths.
+    let has_ssm_prefill_chunked = own.is_some_and(|w| w.ssm_prefill_chunked.is_some());
+    // P16 numeric perf-knob axes: the two matvec crossovers are host-wide, ssm_chunk
+    // is this model's. `is_some()` is the "already tuned" probe; ssm_chunk SKIPs
+    // (writes nothing) on a non-hybrid model, so it re-probes cheaply each run —
+    // same as tree-widths.
     let has_parallel_matvec_crossover = cached
         .as_ref()
         .map(|t| t.parallel_matvec_crossover.is_some())
@@ -10017,10 +10048,7 @@ fn cmd_tune_all(
         .as_ref()
         .map(|t| t.matvec_min_flops.is_some())
         .unwrap_or(false);
-    let has_ssm_chunk = cached
-        .as_ref()
-        .map(|t| t.ssm_chunk.is_some())
-        .unwrap_or(false);
+    let has_ssm_chunk = own.is_some_and(|w| w.ssm_chunk.is_some());
 
     let skip = |populated: bool| skip_cached && !force && populated;
 
@@ -10778,7 +10806,7 @@ pub fn persist_kv_dtype_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.kv_dtype = Some(kv_dtype.to_string());
+    tuning.set_winner(|w| w.kv_dtype = Some(kv_dtype.to_string()));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -10808,7 +10836,7 @@ pub fn persist_flash_attention_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.flash_attention = Some(flash);
+    tuning.set_winner(|w| w.flash_attention = Some(flash));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -10838,7 +10866,7 @@ pub fn persist_speculative_mtp_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.speculative_mtp = Some(v);
+    tuning.set_winner(|w| w.speculative_mtp = Some(v));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -10871,7 +10899,7 @@ pub fn persist_tree_widths_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.winner_tree_widths = Some(widths.to_vec());
+    tuning.set_winner(|w| w.winner_tree_widths = Some(widths.to_vec()));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -10901,7 +10929,7 @@ pub fn persist_ssm_prefill_chunked_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.ssm_prefill_chunked = Some(v);
+    tuning.set_winner(|w| w.ssm_prefill_chunked = Some(v));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -10971,7 +10999,7 @@ pub fn persist_ssm_chunk_winner(v: u32) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cache_dir)?;
     let mut tuning = load_cache(&cache_dir, &key)?
         .unwrap_or_else(|| TuningResult::empty(key.clone(), device.clone()));
-    tuning.ssm_chunk = Some(v);
+    tuning.set_winner(|w| w.ssm_chunk = Some(v));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -10987,7 +11015,10 @@ pub fn persist_ssm_chunk_winner(v: u32) -> anyhow::Result<()> {
 /// P16 read-back: the three numeric perf-knob winners from the tuner cache,
 /// gated by `[tuning].auto_apply_perf_knobs`. `None` when off / no cache / no
 /// winner → the engine keeps the kernel's historical default (byte-identical).
-pub fn perf_knob_winners_from_cache(auto_apply: bool) -> (Option<u32>, Option<u64>, Option<u32>) {
+pub fn perf_knob_winners_from_cache(
+    auto_apply: bool,
+    model: &str,
+) -> (Option<u32>, Option<u64>, Option<u32>) {
     if !auto_apply {
         return (None, None, None);
     }
@@ -10995,7 +11026,7 @@ pub fn perf_knob_winners_from_cache(auto_apply: bool) -> (Option<u32>, Option<u6
         return (None, None, None);
     };
     let key = rustllama_tuner::system_fingerprint();
-    match rustllama_tuner::load_cache(&cache_dir, &key) {
+    match rustllama_tuner::load_cache_for(&cache_dir, &key, model) {
         Ok(Some(t)) => (t.parallel_matvec_crossover, t.matvec_min_flops, t.ssm_chunk),
         _ => (None, None, None),
     }
@@ -11022,7 +11053,7 @@ pub fn persist_kv_cache_layout_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.kv_cache_layout = Some(layout.to_string());
+    tuning.set_winner(|w| w.kv_cache_layout = Some(layout.to_string()));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11055,7 +11086,7 @@ pub fn persist_batching_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.batching_engine = Some(engine.to_string());
+    tuning.set_winner(|w| w.batching_engine = Some(engine.to_string()));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11089,7 +11120,7 @@ pub fn persist_flash_kv_min_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.flash_kv_min = Some(kv_min);
+    tuning.set_winner(|w| w.flash_kv_min = Some(kv_min));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11124,7 +11155,7 @@ pub fn persist_prefix_snapshots_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.prefix_cache_max_snapshots = Some(depth);
+    tuning.set_winner(|w| w.prefix_cache_max_snapshots = Some(depth));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11136,7 +11167,11 @@ pub fn persist_prefix_snapshots_winner_to(
 /// Consumer-side hook for flash_attention_kv_min. Returns the
 /// `config_default` when auto-apply is off OR the cache lacks an
 /// entry; otherwise returns the cached winner.
-pub fn flash_kv_min_from_cache_or_default(config_default: u32, auto_apply: bool) -> u32 {
+pub fn flash_kv_min_from_cache_or_default(
+    config_default: u32,
+    auto_apply: bool,
+    model: &str,
+) -> u32 {
     if !auto_apply {
         return config_default;
     }
@@ -11144,15 +11179,16 @@ pub fn flash_kv_min_from_cache_or_default(config_default: u32, auto_apply: bool)
         return config_default;
     };
     let key = rustllama_tuner::system_fingerprint();
-    flash_kv_min_from_cache_or_default_to(&cache_dir, &key, config_default)
+    flash_kv_min_from_cache_or_default_to(&cache_dir, &key, model, config_default)
 }
 
 pub fn flash_kv_min_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
     config_default: u32,
 ) -> u32 {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.flash_kv_min)
@@ -11160,7 +11196,11 @@ pub fn flash_kv_min_from_cache_or_default_to(
 }
 
 /// Consumer-side hook for prefix_cache_max_snapshots.
-pub fn prefix_snapshots_from_cache_or_default(config_default: u32, auto_apply: bool) -> u32 {
+pub fn prefix_snapshots_from_cache_or_default(
+    config_default: u32,
+    auto_apply: bool,
+    model: &str,
+) -> u32 {
     if !auto_apply {
         return config_default;
     }
@@ -11168,15 +11208,16 @@ pub fn prefix_snapshots_from_cache_or_default(config_default: u32, auto_apply: b
         return config_default;
     };
     let key = rustllama_tuner::system_fingerprint();
-    prefix_snapshots_from_cache_or_default_to(&cache_dir, &key, config_default)
+    prefix_snapshots_from_cache_or_default_to(&cache_dir, &key, model, config_default)
 }
 
 pub fn prefix_snapshots_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
     config_default: u32,
 ) -> u32 {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.prefix_cache_max_snapshots)
@@ -11204,7 +11245,7 @@ pub fn persist_kv_page_size_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.kv_page_size = Some(page_size);
+    tuning.set_winner(|w| w.kv_page_size = Some(page_size));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11217,20 +11258,23 @@ pub fn persist_kv_page_size_winner_to(
 /// `(placement, gpu_split_permille)` winner when `auto_apply` is on AND a
 /// sweep has run; `None` otherwise (caller falls back to `"uniform"` +
 /// split 0). MoE placement is always auto — there is no config key.
-pub fn moe_placement_from_cache_or_default(auto_apply: bool) -> Option<(String, u32)> {
+pub fn moe_placement_from_cache_or_default(auto_apply: bool, model: &str) -> Option<(String, u32)> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    moe_placement_from_cache_or_default_to(&cache_dir, &key)
+    moe_placement_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn moe_placement_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<(String, u32)> {
-    let t = rustllama_tuner::load_cache(cache_dir, key).ok().flatten()?;
+    let t = rustllama_tuner::load_cache_for(cache_dir, key, model)
+        .ok()
+        .flatten()?;
     let placement = t.moe_placement?;
     Some((placement, t.moe_gpu_split_permille.unwrap_or(0)))
 }
@@ -11363,7 +11407,7 @@ pub fn persist_multi_gpu_winner(mode: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cache_dir)?;
     let mut tuning = load_cache(&cache_dir, &key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.multi_gpu_mode = Some(mode.to_string());
+    tuning.set_winner(|w| w.multi_gpu_mode = Some(mode.to_string()));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11399,8 +11443,10 @@ pub fn persist_moe_placement_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.moe_placement = Some(placement.to_string());
-    tuning.moe_gpu_split_permille = Some(split_permille);
+    tuning.set_winner(|w| {
+        w.moe_placement = Some(placement.to_string());
+        w.moe_gpu_split_permille = Some(split_permille);
+    });
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11413,10 +11459,10 @@ pub fn persist_moe_placement_winner_to(
 /// for this (system, model), or `None` when unmeasured / no cache dir. Consumed by
 /// `promote_memory_env_from_config` when `[inference].multi_gpu` is unset AND
 /// `[tuning].auto_apply_multi_gpu`.
-fn multi_gpu_mode_from_cache() -> Option<String> {
+fn multi_gpu_mode_from_cache(model: &str) -> Option<String> {
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let (key, _device) = rustllama_tuner::cache_context();
-    rustllama_tuner::load_cache(&cache_dir, &key)
+    rustllama_tuner::load_cache_for(&cache_dir, &key, model)
         .ok()
         .flatten()?
         .multi_gpu_mode
@@ -11425,7 +11471,11 @@ fn multi_gpu_mode_from_cache() -> Option<String> {
 /// Consumer-side hook for kv_page_size — read the cached winner
 /// when `auto_apply` is on AND a cache entry exists; otherwise
 /// return the config default.
-pub fn kv_page_size_from_cache_or_default(config_default: u32, auto_apply: bool) -> u32 {
+pub fn kv_page_size_from_cache_or_default(
+    config_default: u32,
+    auto_apply: bool,
+    model: &str,
+) -> u32 {
     if !auto_apply {
         return config_default;
     }
@@ -11433,15 +11483,16 @@ pub fn kv_page_size_from_cache_or_default(config_default: u32, auto_apply: bool)
         return config_default;
     };
     let key = rustllama_tuner::system_fingerprint();
-    kv_page_size_from_cache_or_default_to(&cache_dir, &key, config_default)
+    kv_page_size_from_cache_or_default_to(&cache_dir, &key, model, config_default)
 }
 
 pub fn kv_page_size_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
     config_default: u32,
 ) -> u32 {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.kv_page_size)
@@ -11469,7 +11520,7 @@ pub fn persist_flash_v3_kv_tile_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.flash_v3_kv_tile = Some(kv_tile);
+    tuning.set_winner(|w| w.flash_v3_kv_tile = Some(kv_tile));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11481,20 +11532,21 @@ pub fn persist_flash_v3_kv_tile_winner_to(
 /// Consumer-side hook for the flash-attn-v3 KV_TILE. Returns the
 /// cached winner if auto-apply is on AND a cache entry exists;
 /// otherwise `None` so the kernel uses its built-in default (32).
-pub fn flash_v3_kv_tile_from_cache_or_default(auto_apply: bool) -> Option<u32> {
+pub fn flash_v3_kv_tile_from_cache_or_default(auto_apply: bool, model: &str) -> Option<u32> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    flash_v3_kv_tile_from_cache_or_default_to(&cache_dir, &key)
+    flash_v3_kv_tile_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn flash_v3_kv_tile_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<u32> {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.flash_v3_kv_tile)
@@ -11515,8 +11567,10 @@ pub fn persist_flash_v3_kv_tile_by_bucket(buckets: [u32; 3]) -> anyhow::Result<(
     std::fs::create_dir_all(&cache_dir)?;
     let mut tuning = load_cache(&cache_dir, &key)?
         .unwrap_or_else(|| TuningResult::empty(key.clone(), device.clone()));
-    tuning.flash_v3_kv_tile = Some(buckets[1]);
-    tuning.flash_v3_kv_tile_by_bucket = Some(buckets.to_vec());
+    tuning.set_winner(|w| {
+        w.flash_v3_kv_tile = Some(buckets[1]);
+        w.flash_v3_kv_tile_by_bucket = Some(buckets.to_vec());
+    });
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11535,13 +11589,13 @@ pub fn persist_flash_v3_kv_tile_by_bucket(buckets: [u32; 3]) -> anyhow::Result<(
 /// P19: consumer-side hook for the adaptive per-bucket KV_TILE winners. Returns
 /// `[short, mid, long]` when auto-apply is on AND a cache entry exists; else
 /// `None` so the kernel keeps its built-in heuristic (byte-identical).
-pub fn flash_v3_kv_tile_by_bucket_from_cache(auto_apply: bool) -> Option<[u32; 3]> {
+pub fn flash_v3_kv_tile_by_bucket_from_cache(auto_apply: bool, model: &str) -> Option<[u32; 3]> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    let v = rustllama_tuner::load_cache(&cache_dir, &key)
+    let v = rustllama_tuner::load_cache_for(&cache_dir, &key, model)
         .ok()
         .flatten()
         .and_then(|t| t.flash_v3_kv_tile_by_bucket)?;
@@ -11556,55 +11610,61 @@ pub fn flash_v3_kv_tile_by_bucket_from_cache(auto_apply: bool) -> Option<[u32; 3
 /// return it as a config-string when auto-apply is on AND a cache
 /// entry exists. Otherwise returns `None` so the caller falls back
 /// to the config value.
-pub fn kv_dtype_from_cache_or_default(auto_apply: bool) -> Option<String> {
+pub fn kv_dtype_from_cache_or_default(auto_apply: bool, model: &str) -> Option<String> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    kv_dtype_from_cache_or_default_to(&cache_dir, &key)
+    kv_dtype_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
-pub fn kv_dtype_from_cache_or_default_to(cache_dir: &std::path::Path, key: &str) -> Option<String> {
-    rustllama_tuner::load_cache(cache_dir, key)
+pub fn kv_dtype_from_cache_or_default_to(
+    cache_dir: &std::path::Path,
+    key: &str,
+    model: &str,
+) -> Option<String> {
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.kv_dtype)
 }
 
-pub fn flash_attention_from_cache_or_default(auto_apply: bool) -> Option<bool> {
+pub fn flash_attention_from_cache_or_default(auto_apply: bool, model: &str) -> Option<bool> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    flash_attention_from_cache_or_default_to(&cache_dir, &key)
+    flash_attention_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn flash_attention_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<bool> {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.flash_attention)
 }
 
-pub fn speculative_mtp_from_cache_or_default(auto_apply: bool) -> Option<bool> {
+pub fn speculative_mtp_from_cache_or_default(auto_apply: bool, model: &str) -> Option<bool> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    speculative_mtp_from_cache_or_default_to(&cache_dir, &key)
+    speculative_mtp_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn speculative_mtp_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<bool> {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.speculative_mtp)
@@ -11615,20 +11675,21 @@ pub fn speculative_mtp_from_cache_or_default_to(
 /// (sweep SKIPped) / auto-apply off — the caller then keeps the config
 /// `[inference].speculative_tree_widths` unchanged. Mirrors
 /// `speculative_mtp_from_cache_or_default`.
-pub fn tree_widths_from_cache_or_default(auto_apply: bool) -> Option<Vec<u32>> {
+pub fn tree_widths_from_cache_or_default(auto_apply: bool, model: &str) -> Option<Vec<u32>> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    tree_widths_from_cache_or_default_to(&cache_dir, &key)
+    tree_widths_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn tree_widths_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<Vec<u32>> {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.winner_tree_widths)
@@ -11671,39 +11732,41 @@ pub fn spec_strategy_from_cache_or_default(
         .and_then(|t| rustllama_tuner::spec_strategy_for(&t, model_stem))
 }
 
-pub fn ssm_prefill_chunked_from_cache_or_default(auto_apply: bool) -> Option<bool> {
+pub fn ssm_prefill_chunked_from_cache_or_default(auto_apply: bool, model: &str) -> Option<bool> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    ssm_prefill_chunked_from_cache_or_default_to(&cache_dir, &key)
+    ssm_prefill_chunked_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn ssm_prefill_chunked_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<bool> {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.ssm_prefill_chunked)
 }
 
-pub fn kv_cache_layout_from_cache_or_default(auto_apply: bool) -> Option<String> {
+pub fn kv_cache_layout_from_cache_or_default(auto_apply: bool, model: &str) -> Option<String> {
     if !auto_apply {
         return None;
     }
     let cache_dir = rustllama_tuner::default_cache_dir()?;
     let key = rustllama_tuner::system_fingerprint();
-    kv_cache_layout_from_cache_or_default_to(&cache_dir, &key)
+    kv_cache_layout_from_cache_or_default_to(&cache_dir, &key, model)
 }
 
 pub fn kv_cache_layout_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
 ) -> Option<String> {
-    rustllama_tuner::load_cache(cache_dir, key)
+    rustllama_tuner::load_cache_for(cache_dir, key, model)
         .ok()
         .flatten()
         .and_then(|t| t.kv_cache_layout)
@@ -11789,7 +11852,7 @@ pub fn persist_batch_size_winner_to(
     std::fs::create_dir_all(cache_dir)?;
     let mut tuning = load_cache(cache_dir, key)?
         .unwrap_or_else(|| TuningResult::empty(key.to_string(), device.clone()));
-    tuning.batch_size = Some(batch_size);
+    tuning.set_winner(|w| w.batch_size = Some(batch_size));
     tuning.last_tuned = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -11862,11 +11925,11 @@ pub fn placement_cache_lookup(model_key: &str) -> Option<u32> {
     }
 }
 
-/// Consumer-side hook for the batch-size axis. Same shape as
-/// [`placement_from_cache_or_default`] but for the per-device
-/// `batch_size` slot — not keyed by model, since the optimal
-/// prefill chunk is a device characteristic, not a model one.
-pub fn batch_size_from_cache_or_default(config_default: u32, auto_apply: bool) -> u32 {
+/// Consumer-side hook for the batch-size axis: `model`'s own `batch_size`
+/// winner, else the system-wide one (the last tune of any model), else
+/// `config_default`. Per model because the prefill GEMM shapes the chunk
+/// amortizes are the model's.
+pub fn batch_size_from_cache_or_default(config_default: u32, auto_apply: bool, model: &str) -> u32 {
     if !auto_apply {
         return config_default;
     }
@@ -11874,7 +11937,7 @@ pub fn batch_size_from_cache_or_default(config_default: u32, auto_apply: bool) -
         return config_default;
     };
     let key = rustllama_tuner::system_fingerprint();
-    batch_size_from_cache_or_default_to(&cache_dir, &key, config_default)
+    batch_size_from_cache_or_default_to(&cache_dir, &key, model, config_default)
 }
 
 /// Lower-level batch-size consumer; see
@@ -11882,9 +11945,10 @@ pub fn batch_size_from_cache_or_default(config_default: u32, auto_apply: bool) -
 pub fn batch_size_from_cache_or_default_to(
     cache_dir: &std::path::Path,
     key: &str,
+    model: &str,
     config_default: u32,
 ) -> u32 {
-    match rustllama_tuner::load_cache(cache_dir, key) {
+    match rustllama_tuner::load_cache_for(cache_dir, key, model) {
         Ok(Some(tuning)) => tuning.batch_size.unwrap_or(config_default),
         _ => config_default,
     }
@@ -11987,6 +12051,22 @@ pub fn cmd_tuning_show(config_path: &std::path::Path) -> anyhow::Result<()> {
             println!("  {model_key:<40}  n_gpu_layers = {}", plan.n_gpu_layers);
         }
     }
+    println!();
+    println!(
+        "per-model winners ({}; each model's own, over the system-wide values below):",
+        tuning.model_winners.len()
+    );
+    if tuning.model_winners.is_empty() {
+        println!("  (none — no model tuned since per-model winners were introduced)");
+    } else {
+        let mut models: Vec<_> = tuning.model_winners.iter().collect();
+        models.sort_by(|a, b| a.0.cmp(b.0));
+        for (model_key, w) in models {
+            println!("  {model_key:<40}  {}", w.summary());
+        }
+    }
+    println!();
+    println!("system-wide winners (the most recent tune of any model; used for a model with no value of its own):");
     println!();
     println!("batch_size winner:");
     match tuning.batch_size {
@@ -12375,21 +12455,25 @@ fn bench(
     if !model_path.is_dir() {
         rustllama_server::maybe_first_load_autotune(&model_path, true);
     }
+    // This model's own tuner winners (over the system-wide ones).
+    let tuned_key = rustllama_tuner::model_key(&model_path);
 
     // KV dtype precedence: explicit `--kv-dtype` override → tuner-cache winner
     // (auto_apply_kv_dtype) → config default. The cache tier is the T0a addition so
     // bench honors the tuned winner exactly as serve does.
     let kv_dtype_str = match kv_dtype_override {
         Some(s) => s.to_string(),
-        None => kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype)
+        None => kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key)
             .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string()),
     };
     let kv_dtype = parse_kv_dtype(&kv_dtype_str)?;
     // Flash precedence mirrors kv_dtype: `--flash` override → tuner winner → config.
     let flash_enabled = match flash_override {
         Some(b) => b,
-        None => flash_attention_from_cache_or_default(cfg.tuning.auto_apply_flash_attention)
-            .unwrap_or(cfg.inference.flash_attention),
+        None => {
+            flash_attention_from_cache_or_default(cfg.tuning.auto_apply_flash_attention, &tuned_key)
+                .unwrap_or(cfg.inference.flash_attention)
+        }
     };
 
     println!("rustllama bench");
@@ -12426,7 +12510,7 @@ fn bench(
     // Same memory-knob promotion as `serve` — bench is the A/B tool
     // for the expert cache / pagelock / zero-copy settings, so it
     // must load the model under the same env the server would.
-    promote_memory_env_from_config(&cfg.inference, &cfg.tuning);
+    promote_memory_env_from_config(&cfg.inference, &cfg.tuning, &tuned_key);
     let load_start = std::time::Instant::now();
     let mut cpu = ContiguousEngine::load_with_options_and_layout(
         &model_path,
@@ -12507,12 +12591,13 @@ fn bench(
         }
     });
     let applied_mtp = if cfg.tuning.auto_apply_speculative_mtp {
-        speculative_mtp_from_cache_or_default(true).unwrap_or(cfg.inference.speculative_mtp)
+        speculative_mtp_from_cache_or_default(true, &tuned_key)
+            .unwrap_or(cfg.inference.speculative_mtp)
     } else {
         cfg.inference.speculative_mtp
     };
     let spec_tree = cfg.inference.speculative_tree.then(|| {
-        tree_widths_from_cache_or_default(cfg.tuning.auto_apply_tree_widths)
+        tree_widths_from_cache_or_default(cfg.tuning.auto_apply_tree_widths, &tuned_key)
             .unwrap_or_else(|| cfg.inference.speculative_tree_widths.clone())
     });
     let spec_strategy_winner =
@@ -12551,6 +12636,7 @@ fn bench(
     let applied_batch_size = batch_size_from_cache_or_default(
         cfg.inference.batch_size,
         cfg.tuning.auto_apply_batch_size,
+        &tuned_key,
     );
     cpu.set_prefill_chunk_size(applied_batch_size as usize);
     // pp-chunk perf A/B knob (temporary experiment — env-gated, default off).

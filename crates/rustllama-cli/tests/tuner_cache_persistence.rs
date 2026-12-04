@@ -12,7 +12,7 @@ use rustllama_cli::{
     batch_size_from_cache_or_default_to, persist_batch_size_winner_to, persist_placement_winner_to,
     placement_from_cache_or_default_to,
 };
-use rustllama_tuner::{load_cache, DeviceFingerprint};
+use rustllama_tuner::{load_cache, save_cache, DeviceFingerprint};
 
 /// The cache FILE key — a whole-system fingerprint string. Each test uses a
 /// distinct temp dir, so a shared constant never collides across tests.
@@ -183,7 +183,7 @@ fn batch_size_consumer_reads_back_persisted_winner() {
     let device = synth_device();
 
     persist_batch_size_winner_to(&dir, KEY, &device, 1024).expect("persist");
-    let applied = batch_size_from_cache_or_default_to(&dir, KEY, 512);
+    let applied = batch_size_from_cache_or_default_to(&dir, KEY, "any-model", 512);
     assert_eq!(applied, 1024);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -200,7 +200,7 @@ fn batch_size_consumer_falls_back_when_field_unset() {
 
     // Write a placement entry only — batch_size stays None on disk.
     persist_placement_winner_to(&dir, KEY, &device, "some-model", 8).expect("persist");
-    let applied = batch_size_from_cache_or_default_to(&dir, KEY, 512);
+    let applied = batch_size_from_cache_or_default_to(&dir, KEY, "some-model", 512);
     assert_eq!(
         applied, 512,
         "placement-only cache leaves batch_size None → default wins"
@@ -227,6 +227,39 @@ fn placement_persist_overwrites_same_model_key() {
         loaded.placement.get("model-x").map(|p| p.n_gpu_layers),
         Some(28),
         "the more recent write should win"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model reads its OWN winner over the system-wide one; a model with no entry
+/// of its own reads the system-wide value (the last tune of any model). Before
+/// per-model winners, the second model's tune overwrote the first's.
+#[test]
+fn batch_size_consumer_reads_the_models_own_winner() {
+    let dir = std::env::temp_dir().join("rustllama-cli-tune-consume-batch-per-model");
+    let _ = std::fs::remove_dir_all(&dir);
+    let device = synth_device();
+
+    // System-wide value (no tune model named in this process).
+    persist_batch_size_winner_to(&dir, KEY, &device, 256).expect("persist");
+    let mut t = load_cache(&dir, KEY).unwrap().unwrap();
+    t.set_winner_for(Some("model-a"), |w| w.batch_size = Some(2048));
+    t.set_winner_for(Some("model-b"), |w| w.batch_size = Some(512));
+    save_cache(&dir, &t).expect("save");
+
+    assert_eq!(
+        batch_size_from_cache_or_default_to(&dir, KEY, "model-a", 1),
+        2048
+    );
+    assert_eq!(
+        batch_size_from_cache_or_default_to(&dir, KEY, "model-b", 1),
+        512
+    );
+    // The last set_winner_for also set the system-wide value.
+    assert_eq!(
+        batch_size_from_cache_or_default_to(&dir, KEY, "model-c", 1),
+        512
     );
 
     let _ = std::fs::remove_dir_all(&dir);
