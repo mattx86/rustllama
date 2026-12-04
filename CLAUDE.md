@@ -483,11 +483,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
 - `RUSTLLAMA_GEMM_Q4K_SB=0` — keep long prefill batches on the 64-row Q4_K GEMM (default
-  on sm_80+ from 96 tokens: the super-block-round kernel — one block per SM, one staging
+  on sm_80+ from 65 tokens: the super-block-round kernel — one block per SM, one staging
   round per 256-weight super-block with batched vector loads, next-round weight prefetch,
   token tiles on grid x so the blocks sharing a weight tile read it from DRAM once;
   bit-identical; Qwen3-4B on an RTX 3070 Ti: 512 tokens 133.9 -> 111.6 ms, 2048 564 -> 480).
-  `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 96-token threshold.
+  `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 65-token threshold.
   `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
   GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms).
 - `RUSTLLAMA_GEMM_Q4K_GROUP=0` — one prefill GEMM launch per Q4_K matrix again (default:

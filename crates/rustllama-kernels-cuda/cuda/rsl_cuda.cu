@@ -4533,9 +4533,12 @@ __global__ void q4k_ksplit_reduce_kernel(const float *__restrict__ part,
 }
 
 // The super-block-round kernel's switches (read once): RUSTLLAMA_GEMM_Q4K_SB=0 off,
-// RUSTLLAMA_GEMM_Q4K_SB_MIN_N the smallest batch that takes it.
+// RUSTLLAMA_GEMM_Q4K_SB_MIN_N the smallest batch that takes it. Default 65: right above
+// the short-batch kernel's 64 columns. Between the two only the full-tile direct kernel
+// was left, and it is the slowest of the three there (72 tokens: 35.4 ms prefill vs 28.3
+// with this kernel on an RTX 3070 Ti, Qwen3-4B; 96: 37.8 vs 28.9).
 static void rsl_q4k_sb_cfg(int *on, int *min_n) {
-    static int sb = -1, mn = 96;
+    static int sb = -1, mn = 65;
     if (sb < 0) {
         const char *se = std::getenv("RUSTLLAMA_GEMM_Q4K_SB");
         sb = (se && se[0] == '0') ? 0 : 1;
@@ -4759,10 +4762,9 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         const bool want_reg =
             q4k_fast && N <= 16 && (g_gemm_small_reg >= 0 ? g_gemm_small_reg != 0 : q4k_reg != 0);
         rsl_dev_caps(s->device, &dev_cc, &dev_sms);
-        // Long batches (sm_80+): the super-block-round kernel (see it). It needs a mostly
-        // full 128-token tile to win — below ~96 tokens the 64-row direct kernel is
-        // faster. RUSTLLAMA_GEMM_Q4K_SB=0 keeps every long batch on the direct kernel;
-        // RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n> moves the threshold.
+        // Batches past the short-batch kernel's 64 columns (sm_80+): the super-block-round
+        // kernel (see it and rsl_q4k_sb_cfg). RUSTLLAMA_GEMM_Q4K_SB=0 keeps them on the
+        // direct kernel; RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n> moves the threshold.
         int q4k_sb = 0, q4k_sb_min_n = 96;
         rsl_q4k_sb_cfg(&q4k_sb, &q4k_sb_min_n);
         if (want_reg && dev_cc >= 8) {
