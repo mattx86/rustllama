@@ -4755,6 +4755,28 @@ __global__ void __launch_bounds__(64)
             nbw[q][1] = v.y;
         }
         const int sh = (so & 3) * 8; // bit offset of this tile's first sub-block scale byte
+        // WIDE (the 2-fragment, 9-16 token instantiation): this tile's per-token scales /
+        // sums for both sub-blocks in one 8-byte load each (gt is even and a token row is
+        // spr floats, spr even: 8-byte aligned), and each sub-block's B operands in one
+        // 8-byte load per fragment — fewer than half the load instructions. It was bound by
+        // its L1 request rate (a deeper K-split, i.e. more warps, did not help): gate/up at
+        // 16 tokens 65.4 -> 61.0 us. The 1-fragment instantiation keeps the narrow loads: the
+        // extra registers cost it blocks per SM, which it needs more (8 tokens: 47 -> 57 us).
+        constexpr bool WIDE = CF >= 2;
+        float2 xsp[CF][2];
+        int2 xmp[CF][2];
+        if (WIDE) {
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const bool ok = cf * 8 + t4 * 2 + j < N;
+                    const int xi = fx + (cf * 8 + j) * spr + gt;
+                    xsp[cf][j] =
+                        ok ? *reinterpret_cast<const float2 *>(xs + xi) : make_float2(0.f, 0.f);
+                    xmp[cf][j] = ok ? *reinterpret_cast<const int2 *>(xsum + xi) : make_int2(0, 0);
+                }
+        }
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const size_t koff = (size_t)(gt + sub) * 32;
@@ -4766,6 +4788,16 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) d[rf][cf][e] = 0;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            // WIDE: B operands of both k16 halves of this sub-block, one 8-byte load per
+            // column fragment (j = 0 / 1 are its two words).
+            uint2 bw[CF];
+            if (WIDE) {
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+                    bw[cf] = (cf * 8 + gid < N)
+                                 ? *reinterpret_cast<const uint2 *>(xqb + (size_t)(cf * 8) * K + koff)
+                                 : make_uint2(0u, 0u);
+            }
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 int a0[2], a1[2], b0[CF];
@@ -4777,10 +4809,10 @@ __global__ void __launch_bounds__(64)
                 }
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
-                    b0[cf] = (cf * 8 + gid < N)
-                                 ? *reinterpret_cast<const int *>(xqb + (size_t)(cf * 8) * K + koff +
-                                                                  j * 4)
-                                 : 0;
+                    b0[cf] = WIDE ? (int)(j ? bw[cf].y : bw[cf].x)
+                                  : ((cf * 8 + gid < N) ? *reinterpret_cast<const int *>(
+                                                              xqb + (size_t)(cf * 8) * K + koff + j * 4)
+                                                        : 0);
 #pragma unroll
                 for (int rf = 0; rf < 2; ++rf)
 #pragma unroll
@@ -4817,10 +4849,15 @@ __global__ void __launch_bounds__(64)
             for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    const bool ok = cf * 8 + t4 * 2 + j < N;
-                    const int xi = fx + (cf * 8 + j) * spr + gt + sub;
-                    xscl_t[cf][j] = ok ? xs[xi] : 0.0f;
-                    xsm_f[cf][j] = ok ? (float)xsum[xi] : 0.0f;
+                    if (WIDE) {
+                        xscl_t[cf][j] = sub ? xsp[cf][j].y : xsp[cf][j].x;
+                        xsm_f[cf][j] = (float)(sub ? xmp[cf][j].y : xmp[cf][j].x);
+                    } else {
+                        const bool ok = cf * 8 + t4 * 2 + j < N;
+                        const int xi = fx + (cf * 8 + j) * spr + gt + sub;
+                        xscl_t[cf][j] = ok ? xs[xi] : 0.0f;
+                        xsm_f[cf][j] = ok ? (float)xsum[xi] : 0.0f;
+                    }
                 }
 #pragma unroll
             for (int rf = 0; rf < 2; ++rf)
