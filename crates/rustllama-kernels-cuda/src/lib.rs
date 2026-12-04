@@ -200,6 +200,7 @@ extern "C" {
     // Side-stream strided D2H: overlaps a host-bound drain with compute on the main
     // stream (`ensure` on the owning thread, the copy from a helper thread).
     fn rsl_cuda_side_stream_ensure(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_side_after_main(s: *mut RslCudaStreamRaw) -> c_int;
     fn rsl_cuda_side_d2h_2d(
         s: *mut RslCudaStreamRaw,
         dst_host: *mut c_void,
@@ -3211,6 +3212,17 @@ fn decode_kv_gather_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("RUSTLLAMA_DECODE_KV_GATHER")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `RUSTLLAMA_PREFILL_KV_DRAIN_EVENT=0` steps the prefill block's K/V drain hand-off back
+/// to two host syncs of the main stream per layer (default: none — see the block's 5b).
+fn prefill_kv_drain_event() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_EVENT")
             .map(|v| v != "0")
             .unwrap_or(true)
     })
@@ -9649,11 +9661,24 @@ impl CudaMatvecCache {
         let kv_row = n_new * head_dim * helem; // one head, all new columns (bytes)
         let kv_pitch = max_ctx * head_dim * helem; // host head stride (bytes)
         let kv_col0 = kv_len_base * head_dim * helem;
+        //     The staging must be final before the side-stream copy reads it. That
+        //     used to be a host sync of the main stream here, and a second one at layer
+        //     end: two round trips per layer during which the GPU had nothing queued
+        //     (~3 ms of an 11 ms 8-token prefill of a 36-layer model was GPU idle).
+        //     Now the side stream waits on an EVENT recorded on the main stream after
+        //     the staging kernels, and the host goes straight on to queue the rest of
+        //     the layer; step 9 then only joins the helper.
         let mut drain = KvDrainJoin(None);
+        let mut drain_evented = false;
         if stage_bytes >= prefill_kv_drain_min_bytes()
             && prefill_kv_drain_async()
-            && stream_sync(&self.stream)
             && unsafe { rsl_cuda_side_stream_ensure(self.stream.raw()) } == 0
+            && {
+                drain_evented = !prof
+                    && prefill_kv_drain_event()
+                    && unsafe { rsl_cuda_side_after_main(self.stream.raw()) } == 0;
+                drain_evented || stream_sync(&self.stream)
+            }
         {
             // In bounds: k/v_cache hold at least d_kv*max_ctx floats and
             // kv_len_base + n_new <= max_ctx (checked above).
@@ -9815,8 +9840,17 @@ impl CudaMatvecCache {
         //    is downloaded only when the FFN runs on the HOST.
         {
             // Deferred-sync scope: everything queued above must have run (and any
-            // execution fault surfaced) before the host reads below.
-            if nosync.is_some() && !stream_sync(&self.stream) {
+            // execution fault surfaced) before the host reads below. An evented drain
+            // with the hidden state staying on the device reads nothing of the main
+            // stream here — the join below waits for the side-stream copy, which the
+            // event ordered behind the staging kernels — so the rest of the layer
+            // stays queued while the host starts on the next one (a fault surfaces at
+            // the next sync: the following layer's, or the hidden download's).
+            let host_reads_main = download_hidden || dense_ffn.is_none();
+            if nosync.is_some()
+                && !(drain_evented && drain.0.is_some() && !host_reads_main)
+                && !stream_sync(&self.stream)
+            {
                 return false;
             }
             if drain.0.is_some() {

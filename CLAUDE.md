@@ -460,6 +460,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   helper thread + side stream drain it while the layer's remaining kernels run;
   chunks under 16 KB of staging stay in-line —
   `RUSTLLAMA_PREFILL_KV_DRAIN_MIN_BYTES` moves that floor).
+- `RUSTLLAMA_PREFILL_KV_DRAIN_EVENT=0` — step that drain's hand-off back to two host
+  syncs of the main stream per layer (default: the side stream waits on an event
+  recorded after the staging kernels and the block only joins the helper at layer end,
+  so the host never waits on the main stream inside the layer loop — GPU idle in an
+  8-token prefill 3 ms -> 0.8 ms, 10.98 -> 10.40 ms).
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).

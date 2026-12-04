@@ -515,6 +515,8 @@ struct rsl_cuda_stream {
     // A copy queued on `stream` itself runs in FIFO order and stalls every kernel
     // behind it. Created on demand (rsl_cuda_side_stream_ensure), freed on destroy.
     cudaStream_t side = nullptr;
+    // Event that orders `side` behind work queued on `stream` (rsl_cuda_side_after_main).
+    cudaEvent_t side_ev = nullptr;
     // Persistent Q4_K int8-activation scratch (int8 codes + per-sub-block scales)
     // for the int8-TC GEMM, grown on demand and REUSED across calls. Allocating
     // this per call in the decode hot loop was what made the int8-activation path
@@ -640,6 +642,7 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     }
     if (s->fd_partials) cudaFree(s->fd_partials);
     if (s->fd_counter) cudaFree(s->fd_counter);
+    if (s->side_ev) cudaEventDestroy(s->side_ev);
     if (s->side) cudaStreamDestroy(s->side);
     cudaStreamDestroy(s->stream);
     delete s;
@@ -835,6 +838,23 @@ extern "C" int rsl_cuda_side_stream_ensure(rsl_cuda_stream *s) {
     if (s->side) return 0;
     cudaSetDevice(s->device);
     return cudaStreamCreateWithFlags(&s->side, cudaStreamNonBlocking) == cudaSuccess ? 0 : -1;
+}
+// Order the side stream behind everything queued on `stream` SO FAR, without the owner
+// waiting for any of it: record an event on `stream` and make `side` wait on it. A copy
+// queued on `side` afterwards (from any thread) then reads bytes those kernels have
+// written — what the owner's stream sync used to guarantee, minus the host round trip
+// that left the GPU idle until the owner queued its next kernel. Owner thread only, and
+// only while no other thread is using `side`. Return 0 on success.
+extern "C" int rsl_cuda_side_after_main(rsl_cuda_stream *s) {
+    if (!s || !s->side) return -1;
+    cudaSetDevice(s->device);
+    if (!s->side_ev &&
+        cudaEventCreateWithFlags(&s->side_ev, cudaEventDisableTiming) != cudaSuccess) {
+        s->side_ev = nullptr;
+        return -1;
+    }
+    if (cudaEventRecord(s->side_ev, s->stream) != cudaSuccess) return -1;
+    return cudaStreamWaitEvent(s->side, s->side_ev, 0) == cudaSuccess ? 0 : -1;
 }
 extern "C" int rsl_cuda_side_d2h_2d(rsl_cuda_stream *s, void *dst_host,
                                     unsigned long long dpitch, const void *src_dev,
