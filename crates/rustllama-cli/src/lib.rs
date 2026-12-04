@@ -12552,7 +12552,25 @@ fn bench(
         .then(|| placement_cache_lookup(&model_key))
         .flatten();
     let force_gpu_fit = !cfg.inference.cpu_enabled || cfg.inference.vram_only;
-    let applied_n_gpu_layers = if force_gpu_fit {
+    // Pipeline parallelism takes precedence over an explicit / cached layer count, as
+    // on the serve path: the heat planner's pp branch splits the layers into per-GPU
+    // stages and installs the plan (without it the bench ran everything on GPU 0).
+    let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline() {
+        let decision = cpu.auto_place_heat(&placement_opts);
+        if let Some(err) = &decision.placement_error {
+            anyhow::bail!(
+                "pipeline placement failed for {}: {err}",
+                model_path.display()
+            );
+        }
+        tracing::info!(
+            n_gpu_layers = decision.n_gpu_layers,
+            pipeline = rustllama_models::accel::multi_gpu_plan_spans_devices(),
+            reason = %decision.reason,
+            "bench placement: multi-GPU pipeline"
+        );
+        decision.n_gpu_layers
+    } else if force_gpu_fit {
         cpu.auto_place_heat(&placement_opts).n_gpu_layers
     } else if let Some(n) = override_n {
         n

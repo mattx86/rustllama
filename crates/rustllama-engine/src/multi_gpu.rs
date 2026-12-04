@@ -376,6 +376,64 @@ fn fill_stages(
     (stage_of, overflow)
 }
 
+/// Budget-proportional contiguous stage split: each GPU stage takes a contiguous run of
+/// layers whose cost (weights + per-layer KV reserve) is its budget's share of the
+/// whole, so every GPU keeps the same fraction of its budget free. The greedy
+/// [`fill_stages`] instead packs stage 0 to its budget first — it leaves the first GPU
+/// no room for what the plan does not count (per-device scratch, the int8 prefill
+/// repacks, the decode graph's slabs) while the next one sits half empty, and that
+/// first GPU OOMs. The stage cut falls where a layer's MIDPOINT crosses the boundary.
+/// `first_extra` / `last_extra` are bytes pinned to the first / last stage (the token
+/// embedding; the LM head and final norm) so they count against those GPUs' shares.
+/// Falls back to the greedy fill (and its overflow flag) when the model does not fit
+/// the combined budgets or a stage's layer-granular share overshoots its budget.
+fn balance_stages(
+    layer_bytes: &[u64],
+    gpu_budgets: &[u64],
+    per_layer_kv_bytes: u64,
+    first_extra: u64,
+    last_extra: u64,
+) -> (Vec<usize>, bool) {
+    let n = gpu_budgets.len();
+    if n < 2 || layer_bytes.is_empty() {
+        return fill_stages(layer_bytes, gpu_budgets, per_layer_kv_bytes);
+    }
+    let costs: Vec<u128> = layer_bytes
+        .iter()
+        .map(|&b| b as u128 + per_layer_kv_bytes as u128)
+        .collect();
+    let total: u128 = costs.iter().sum::<u128>() + first_extra as u128 + last_extra as u128;
+    let budget_sum: u128 = gpu_budgets.iter().map(|&b| b as u128).sum();
+    if budget_sum == 0 || total > budget_sum {
+        return fill_stages(layer_bytes, gpu_budgets, per_layer_kv_bytes);
+    }
+    // Cumulative cost at which stage s ends: total * (b_0 + ... + b_s) / sum(b).
+    let mut ends: Vec<u128> = Vec::with_capacity(n);
+    let mut acc: u128 = 0;
+    for &b in gpu_budgets {
+        acc += b as u128;
+        ends.push(total * acc / budget_sum);
+    }
+    let mut stage_of: Vec<usize> = Vec::with_capacity(costs.len());
+    let mut used: Vec<u128> = vec![0; n];
+    used[0] += first_extra as u128;
+    used[n - 1] += last_extra as u128;
+    let mut cum: u128 = first_extra as u128;
+    let mut s = 0usize;
+    for &c in &costs {
+        while s + 1 < n && cum + c / 2 >= ends[s] {
+            s += 1;
+        }
+        stage_of.push(s);
+        used[s] += c;
+        cum += c;
+    }
+    if used.iter().zip(gpu_budgets).any(|(&u, &b)| u > b as u128) {
+        return fill_stages(layer_bytes, gpu_budgets, per_layer_kv_bytes);
+    }
+    (stage_of, false)
+}
+
 /// PP-1/PP-3 — stage-based pipeline placement: split the transformer layers into
 /// CONTIGUOUS ranges, one range ("stage") per GPU, by per-device VRAM budget, so a
 /// model that doesn't fit one GPU runs across N. Fills both `by_layer` (per-layer
@@ -431,14 +489,28 @@ pub fn plan_pipeline_stages(
         return None;
     }
 
-    // Greedy contiguous fill (PP-3: weights + per-stage KV reserve). Dense
-    // per-layer weight bytes (a missing layer ⇒ 0) + the per-device budgets feed
-    // the pure `fill_stages` helper; map its stage indices back to devices.
+    // Budget-proportional contiguous split (PP-3: weights + per-stage KV reserve).
+    // Dense per-layer weight bytes (a missing layer ⇒ 0), the per-device budgets and
+    // the non-layer tensors each end stage holds feed the pure `balance_stages`
+    // helper; map its stage indices back to devices.
     let layer_bytes_vec: Vec<u64> = (0..n_layers)
         .map(|l| *layer_bytes.get(&l).unwrap_or(&0))
         .collect();
     let gpu_budgets: Vec<u64> = gpu_tiers.iter().map(|(_, b)| *b).collect();
-    let (stage_of, overflow) = fill_stages(&layer_bytes_vec, &gpu_budgets, per_layer_kv_bytes);
+    let (first_extra, last_extra) = non_layer.iter().fold((0u64, 0u64), |(f, l), t| {
+        if t.heat == Heat::Embedding {
+            (f + t.bytes, l)
+        } else {
+            (f, l + t.bytes)
+        }
+    });
+    let (stage_of, overflow) = balance_stages(
+        &layer_bytes_vec,
+        &gpu_budgets,
+        per_layer_kv_bytes,
+        first_extra,
+        last_extra,
+    );
     let by_layer: Vec<DeviceTarget> = stage_of.iter().map(|&s| gpu_tiers[s].0).collect();
 
     let mut assignments: HashMap<String, TierKind> = HashMap::new();
@@ -1150,5 +1222,42 @@ mod tests {
         let (stage_of, overflow) = fill_stages(&[100, 100, 100], &[250, 200], 60);
         assert_eq!(stage_of, vec![0, 1, 1]);
         assert!(overflow, "GPU1 over budget ⇒ overflow flagged");
+    }
+
+    #[test]
+    fn balance_splits_equal_gpus_evenly() {
+        // 24 equal layers on two equal GPUs with room to spare: 12 + 12, where the
+        // greedy fill would pack GPU0 to its budget (20 layers) first.
+        let layers = vec![100u64; 24];
+        let (greedy, _) = fill_stages(&layers, &[2000, 2000], 0);
+        assert_eq!(greedy.iter().filter(|&&s| s == 0).count(), 20);
+        let (stage_of, overflow) = balance_stages(&layers, &[2000, 2000], 0, 0, 0);
+        assert!(!overflow);
+        assert_eq!(stage_of.iter().filter(|&&s| s == 0).count(), 12);
+        assert!(
+            stage_of.windows(2).all(|w| w[0] <= w[1]),
+            "contiguous stages"
+        );
+    }
+
+    #[test]
+    fn balance_is_budget_proportional_and_counts_end_tensors() {
+        // GPU1 has twice GPU0's budget ⇒ about a third of the layers on GPU0.
+        let layers = vec![100u64; 30];
+        let (stage_of, overflow) = balance_stages(&layers, &[1500, 3000], 0, 0, 0);
+        assert!(!overflow);
+        assert_eq!(stage_of.iter().filter(|&&s| s == 0).count(), 10);
+        // A 400 B LM head pinned to the last stage moves the cut later (GPU0 takes
+        // more layers to even out the shares): total 3400 ⇒ GPU0's share 1700 ⇒ 17.
+        let (with_head, _) = balance_stages(&vec![100u64; 30], &[2000, 2000], 0, 0, 400);
+        assert_eq!(with_head.iter().filter(|&&s| s == 0).count(), 17);
+    }
+
+    #[test]
+    fn balance_falls_back_to_greedy_when_it_does_not_fit() {
+        // Over the combined budgets ⇒ the greedy fill's overflow verdict.
+        let (stage_of, overflow) = balance_stages(&[100, 100, 100], &[250, 200], 60, 0, 0);
+        assert_eq!(stage_of, vec![0, 1, 1]);
+        assert!(overflow);
     }
 }

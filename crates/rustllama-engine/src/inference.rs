@@ -2116,7 +2116,14 @@ impl ContiguousEngine {
         } else {
             rustllama_models::accel::sycl_dedicated_vram_bytes()
         };
-        if let Some(avail) = tier_avail {
+        // A pipeline split over >= 2 CUDA GPUs puts EVERY layer — experts included — on
+        // a GPU (each stage's weights in its own device's cache, the decode step graph
+        // reading whole expert tensors there), so the tier has nothing to add; its
+        // managed copies would only take the VRAM the stages need.
+        let pipeline_holds_all = rustllama_models::accel::cuda_active()
+            && rustllama_models::accel::multi_gpu_mode_is_pipeline()
+            && rustllama_models::accel::usable_cuda_device_count() >= 2;
+        if let Some(avail) = tier_avail.filter(|_| !pipeline_holds_all) {
             if model.weights.is_moe() {
                 let vram_expert_bytes: u64 = {
                     // Projected budget: free VRAM at load (weights upload lazily, so

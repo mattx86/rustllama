@@ -1160,6 +1160,48 @@ extern "C" {
         branch: *const f32,
         n: c_int,
     ) -> c_int;
+    fn rsl_cuda_moe_route_topk(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        router: *const f32,
+        sel_bias: *const f32,
+        shared_gate: *const f32,
+        n_exp: c_int,
+        d: c_int,
+        top_k: c_int,
+        gating_sigmoid: c_int,
+        norm_topk: c_int,
+        wscale: f32,
+        ids: *mut c_int,
+        wts: *mut f32,
+        shared_scale: *mut f32,
+    ) -> c_int;
+    fn rsl_cuda_moe_step_gate_up(
+        s: *mut RslCudaStreamRaw,
+        kind: c_int,
+        gate_tab: *const c_void,
+        up_tab: *const c_void,
+        ids: *const c_int,
+        x: *const f32,
+        ff: *mut f32,
+        top_k: c_int,
+        d_ff: c_int,
+        d_model: c_int,
+    ) -> c_int;
+    fn rsl_cuda_moe_step_down(
+        s: *mut RslCudaStreamRaw,
+        kind: c_int,
+        down_tab: *const c_void,
+        ids: *const c_int,
+        wts: *const f32,
+        ff: *const f32,
+        shared_out: *const f32,
+        shared_scale: *const f32,
+        hidden: *mut f32,
+        top_k: c_int,
+        d_model: c_int,
+        d_ff: c_int,
+    ) -> c_int;
     fn rsl_cuda_embedding_lookup_f32(
         s: *mut RslCudaStreamRaw,
         table: *const f32,
@@ -4866,6 +4908,161 @@ pub unsafe fn add_f32(
     }
 }
 
+/// Kind code of the MoE decode-step expert kernels (`rsl_moe_kind<>` in the .cu), or
+/// `None` for a kind they do not take.
+pub fn moe_step_kind_code(kind: CudaPackedKind) -> Option<c_int> {
+    match kind {
+        CudaPackedKind::Q4_K => Some(0),
+        CudaPackedKind::Q8_0 => Some(1),
+        CudaPackedKind::Q6_K => Some(2),
+        CudaPackedKind::Q5_0 => Some(3),
+        CudaPackedKind::Q4_0 => Some(4),
+        _ => None,
+    }
+}
+
+/// Routing policy of a MoE layer (the CPU `RouterSpec` minus group-limited routing,
+/// which the device step does not take).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoeRouting {
+    pub n_exp: usize,
+    pub top_k: usize,
+    /// Per-expert sigmoid scores (DeepSeek-V3) instead of a softmax over all experts.
+    pub sigmoid: bool,
+    /// Renormalize the picked weights to sum to 1.
+    pub norm_topk: bool,
+    pub weights_scale: f32,
+}
+
+/// Router + top-k on the device: `ids[0..top_k]` / `wts[0..top_k]` receive the picks
+/// (descending score, ties to the lower index) and their routing weights — the CPU
+/// `route_topk_into_spec` for the policies [`MoeRouting`] covers. With `shared_gate`
+/// (a `[d]` row) `shared_scale[0]` receives `sigmoid(shared_gate · x)`. Graph-capturable.
+///
+/// SAFETY: device pointers: `x` `[d]`, `router` `[n_exp, d]`, `sel_bias` `[n_exp]` or
+/// null, `shared_gate` `[d]` or null, `ids`/`wts` `[top_k]`, `shared_scale` `[1]`.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+pub unsafe fn moe_route_topk(
+    stream: &CudaStream,
+    x: *const f32,
+    router: *const f32,
+    sel_bias: *const f32,
+    shared_gate: *const f32,
+    d: usize,
+    r: MoeRouting,
+    ids: *mut c_int,
+    wts: *mut f32,
+    shared_scale: *mut f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_moe_route_topk(
+        stream.raw(),
+        x,
+        router,
+        sel_bias,
+        shared_gate,
+        r.n_exp as c_int,
+        d as c_int,
+        r.top_k as c_int,
+        r.sigmoid as c_int,
+        r.norm_topk as c_int,
+        r.weights_scale,
+        ids,
+        wts,
+        shared_scale,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// The picked experts' `ff[j*d_ff + r] = silu(gate_j·x) * (up_j·x)`; expert `e`'s
+/// `[d_ff, d_model]` matrices are at `gate_tab[e]` / `up_tab[e]` (device tables of one
+/// device pointer per expert), `e = ids[j]` read on the device. Graph-capturable.
+///
+/// SAFETY: device pointers sized for the dims; the tables hold a live matrix pointer
+/// for every expert index `ids` can hold.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+pub unsafe fn moe_step_gate_up(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    gate_tab: *const c_void,
+    up_tab: *const c_void,
+    ids: *const c_int,
+    x: *const f32,
+    ff: *mut f32,
+    top_k: usize,
+    d_ff: usize,
+    d_model: usize,
+) -> Result<(), CudaError> {
+    let Some(k) = moe_step_kind_code(kind) else {
+        return Err(CudaError::Kernel(-1));
+    };
+    let rc = rsl_cuda_moe_step_gate_up(
+        stream.raw(),
+        k,
+        gate_tab,
+        up_tab,
+        ids,
+        x,
+        ff,
+        top_k as c_int,
+        d_ff as c_int,
+        d_model as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// `hidden[c] += Σ_j wts[j]·(down_{ids[j]}[c] · ff_j) + scale·shared_out[c]`, the sum
+/// in pick order (scale = `shared_scale[0]`, or 1 when null; the shared term is
+/// skipped when `shared_out` is null). Graph-capturable.
+///
+/// SAFETY: as [`moe_step_gate_up`]; `ff` holds `top_k * d_ff` floats, `hidden` and
+/// `shared_out` `d_model`.
+#[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
+pub unsafe fn moe_step_down(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    down_tab: *const c_void,
+    ids: *const c_int,
+    wts: *const f32,
+    ff: *const f32,
+    shared_out: *const f32,
+    shared_scale: *const f32,
+    hidden: *mut f32,
+    top_k: usize,
+    d_model: usize,
+    d_ff: usize,
+) -> Result<(), CudaError> {
+    let Some(k) = moe_step_kind_code(kind) else {
+        return Err(CudaError::Kernel(-1));
+    };
+    let rc = rsl_cuda_moe_step_down(
+        stream.raw(),
+        k,
+        down_tab,
+        ids,
+        wts,
+        ff,
+        shared_out,
+        shared_scale,
+        hidden,
+        top_k as c_int,
+        d_model as c_int,
+        d_ff as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 /// Offer the next one-matrix short-batch GEMM on `stream` the K-split hand-off: if it
 /// splits K it leaves its partials for [`add_f32_after_gemm`] /
 /// [`add_rmsnorm_f32_after_gemm`] to sum (one launch where reduce + add were two) and does
@@ -7273,6 +7470,17 @@ pub struct CudaMatvecCache {
     /// (staging bytes then the hidden row), and whether the CURRENT exec has the node.
     step_kv_stage: Option<RawDevBuf>,
     step_kv_table: Option<RawDevBuf>,
+    /// Decode step graph, MoE layers: the device tables of every expert's gate | up |
+    /// down matrix address (`3 * n_exp` pointers per MoE layer) the indexed expert
+    /// kernels read through the device-side picks. Rebuilt on each capture.
+    step_moe_table: Option<RawDevBuf>,
+    /// Bumped on every insert into / removal from `weights`: while it holds, every key
+    /// still resolves to the same device buffer.
+    weights_epoch: u64,
+    /// `step_weights_id` memo: (fingerprint of the layers' host keys + sizes, the
+    /// `weights_epoch` it was computed at, the id). A MoE step names `3 * n_exp`
+    /// expert matrices per layer; this keeps the per-token check to the whole tensors.
+    step_wid_memo: Option<(u64, u64, u64)>,
     step_kv_host: Vec<u32>,
     step_kv_gather_live: bool,
     /// Host-KV identity epoch the device KV mirrors were last validated under (see
@@ -7457,10 +7665,102 @@ pub struct StepLayer<'a> {
     pub post_norm: &'a [f32],
     pub q_norm: Option<&'a [f32]>,
     pub k_norm: Option<&'a [f32]>,
+    /// The q/k/v projection biases (Qwen2 / Qwen2.5 / Qwen1.5-MoE), added right after
+    /// the projections. All three or none: the decode step adds them in the graph; the
+    /// prefill step graph declines a layer that carries them.
+    pub qkv_bias: Option<(&'a [f32], &'a [f32], &'a [f32])>,
+    /// A MoE layer's FFN, in place of `dense_ffn` (decode step only; exactly one of
+    /// the two is set).
+    pub moe: Option<StepMoe<'a>>,
     pub inv_freq: &'a [f32],
     /// Per-layer SWA window (0 = full) + Gemma2 attention-logit soft-cap (0 = off).
     pub window: i32,
     pub softcap: f32,
+}
+
+/// A MoE layer's FFN for the whole-decode-step graph: router + top-k on the device,
+/// the picked experts read through per-layer device tables of every expert's matrices
+/// (each expert resident on the device like any weight, so this needs room for every
+/// expert of every layer in the step), and an optional always-on shared expert. Weights are `(key, bytes)` /
+/// `(kind, key, bytes)` like the dense ones; the router, the selection bias and the
+/// shared-expert gate row are f32.
+#[derive(Clone, Copy)]
+pub struct StepMoe<'a> {
+    pub routing: MoeRouting,
+    /// `[n_exp, d_model]` f32.
+    pub router: (usize, &'a [u8]),
+    /// Selection-only score bias `[n_exp]` f32 (DeepSeek-V3 `exp_probs_b`).
+    pub sel_bias: Option<(usize, &'a [u8])>,
+    /// `[n_exp, d_ff, d_model]` each (one kind for both).
+    pub gate_exps: (CudaPackedKind, usize, &'a [u8]),
+    pub up_exps: (CudaPackedKind, usize, &'a [u8]),
+    /// `[n_exp, d_model, d_ff]`.
+    pub down_exps: (CudaPackedKind, usize, &'a [u8]),
+    /// One expert's width.
+    pub d_ff: usize,
+    /// Shared expert `(gate, up, down, width)`.
+    pub shared: Option<(
+        (CudaPackedKind, usize, &'a [u8]),
+        (CudaPackedKind, usize, &'a [u8]),
+        (CudaPackedKind, usize, &'a [u8]),
+        usize,
+    )>,
+    /// `[d_model]` f32: the shared expert is scaled by `sigmoid(shared_gate · x)`
+    /// (Qwen2-MoE); `None` = unscaled.
+    pub shared_gate: Option<(usize, &'a [u8])>,
+}
+
+impl<'a> StepMoe<'a> {
+    /// Expert `e`'s gate / up / down matrices as `(key, bytes)`: the slices of the whole
+    /// tensors at its offset, keyed by their host address. That is the key the
+    /// per-expert matvec path uploads an expert under (`expert_view` slices the same
+    /// storage), so the step and that path share ONE device copy of every expert — a
+    /// whole-tensor upload would hold the experts twice and collide with expert 0's key
+    /// (same address, other size), each path evicting the other's copy.
+    fn expert_slices(&self, e: usize) -> [(usize, &'a [u8]); 3] {
+        let n = self.routing.n_exp;
+        let one = |b: &'a [u8]| {
+            let w = b.len() / n;
+            let x = &b[e * w..(e + 1) * w];
+            (x.as_ptr() as usize, x)
+        };
+        [
+            one(self.gate_exps.2),
+            one(self.up_exps.2),
+            one(self.down_exps.2),
+        ]
+    }
+
+    /// Whether the device step takes this layer: supported expert kinds, gate/up of
+    /// one kind, block-aligned widths, whole expert tensors of the stated shape.
+    fn fits(&self, d_model: usize) -> bool {
+        let r = self.routing;
+        let (kg, ku, kd) = (self.gate_exps.0, self.up_exps.0, self.down_exps.0);
+        let ok_kind = |k: CudaPackedKind| moe_step_kind_code(k).is_some();
+        r.n_exp > 0
+            && r.top_k > 0
+            && r.top_k <= 16
+            && r.top_k <= r.n_exp
+            && r.n_exp <= 1024
+            && ok_kind(kg)
+            && kg == ku
+            && ok_kind(kd)
+            && d_model % kg.k_alignment() == 0
+            && self.d_ff % kd.k_alignment() == 0
+            && self.router.1.len() == r.n_exp * d_model * 4
+            && self.sel_bias.map_or(true, |b| b.1.len() == r.n_exp * 4)
+            && self.shared_gate.map_or(true, |g| g.1.len() == d_model * 4)
+            && self.gate_exps.2.len() == r.n_exp * self.d_ff * kg.row_bytes(d_model)
+            && self.up_exps.2.len() == self.gate_exps.2.len()
+            && self.down_exps.2.len() == r.n_exp * d_model * kd.row_bytes(self.d_ff)
+    }
+
+    /// The activation-slab width this layer's FFN needs (the dense `d_ff` slot): the
+    /// shared expert's gate/up/act and the picks' `top_k * d_ff` product.
+    fn slab_width(&self) -> usize {
+        let routed = self.routing.top_k * self.d_ff;
+        routed.max(self.shared.map_or(0, |s| s.3))
+    }
 }
 
 impl CudaMatvecCache {
@@ -7504,6 +7804,9 @@ impl CudaMatvecCache {
             attn_kv_ident: Vec::new(),
             step_kv_stage: None,
             step_kv_table: None,
+            step_moe_table: None,
+            weights_epoch: 0,
+            step_wid_memo: None,
             step_kv_host: Vec::new(),
             step_kv_gather_live: false,
             attn_kv_epoch: 0,
@@ -7605,6 +7908,7 @@ impl CudaMatvecCache {
                 for k in keys {
                     if let Some(buf) = self.weights.remove(&k) {
                         self.used_bytes = self.used_bytes.saturating_sub(buf.cap_bytes);
+                        self.weights_epoch += 1;
                     }
                 }
             }
@@ -7638,6 +7942,7 @@ impl CudaMatvecCache {
             if let Some(b) = self.weights.remove(&key) {
                 self.used_bytes = self.used_bytes.saturating_sub(b.cap_bytes);
                 self.untrack_key(key);
+                self.weights_epoch += 1;
             }
             if self.used_bytes + bytes.len() > self.budget_bytes
                 && !self.evict_until_fits(bytes.len(), current, prefetch_tag)
@@ -7659,6 +7964,7 @@ impl CudaMatvecCache {
             }
             self.used_bytes += bytes.len();
             self.weights.insert(key, buf);
+            self.weights_epoch += 1;
             self.layer_keys.entry(prefetch_tag).or_default().push(key);
         }
     }
@@ -7687,6 +7993,7 @@ impl CudaMatvecCache {
     /// entries accumulate until VRAM OOMs.
     pub fn clear(&mut self) {
         self.weights.clear();
+        self.weights_epoch += 1;
         self.used_bytes = 0;
         // Free the per-stream Q8_0 prefill-GEMM weight repacks: like `weights`,
         // they are keyed on a device address the allocator reuses across model
@@ -7799,6 +8106,7 @@ impl CudaMatvecCache {
             // this is the per-entry safety net.)
             self.used_bytes = self.used_bytes.saturating_sub(existing.cap_bytes);
             self.weights.remove(&weight_key);
+            self.weights_epoch += 1;
             if self.stream_window_layers > 0 {
                 self.untrack_key(weight_key);
             }
@@ -7820,6 +8128,7 @@ impl CudaMatvecCache {
         }
         self.used_bytes += w_bytes.len();
         self.weights.insert(weight_key, buf);
+        self.weights_epoch += 1;
         if self.stream_window_layers > 0 {
             self.layer_keys.entry(tag).or_default().push(weight_key);
         }
@@ -8817,26 +9126,103 @@ impl CudaMatvecCache {
 
     /// Pre-warm every weight of `layers` onto the device and return an identity
     /// (FNV-1a) of the DEVICE buffers they resolved to - what a captured step graph
-    /// bakes. `None` if a weight cannot be made resident. One map lookup per weight on
-    /// the steady-state path.
+    /// bakes. `None` if a weight cannot be made resident. A MoE layer's experts are
+    /// warmed one matrix each ([`StepMoe::expert_slices`]). Steady state: the layers
+    /// name the same host weights and `weights` has not changed since (`weights_epoch`),
+    /// so the memoized id stands without a lookup per expert.
     fn step_weights_id(&mut self, layers: &[StepLayer]) -> Option<u64> {
-        let mut id: u64 = 0xcbf2_9ce4_8422_2325;
-        for l in layers {
-            let (wg, wu, wd, _) = l.dense_ffn?;
-            for w in [l.wq, l.wk, l.wv, l.wo, wg, wu, wd] {
-                let ptr = match self.weights.get(&w.1) {
-                    Some(b) if b.cap_bytes == w.2.len() => b.ptr as usize,
-                    _ => {
-                        if !self.ensure_weight(w.1, w.2) {
-                            return None;
-                        }
-                        self.weights.get(&w.1)?.ptr as usize
+        const FNV: u64 = 0x0000_0100_0000_01b3;
+        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(FNV);
+        // (key, bytes) of every weight a layer's chain names, experts as whole tensors.
+        let named = |l: &StepLayer<'_>| -> Option<Vec<(usize, usize)>> {
+            let mut ws = vec![
+                (l.wq.1, l.wq.2.len()),
+                (l.wk.1, l.wk.2.len()),
+                (l.wv.1, l.wv.2.len()),
+                (l.wo.1, l.wo.2.len()),
+            ];
+            match (l.dense_ffn, l.moe) {
+                (Some((wg, wu, wd, _)), None) => {
+                    ws.extend([(wg.1, wg.2.len()), (wu.1, wu.2.len()), (wd.1, wd.2.len())]);
+                }
+                (None, Some(m)) => {
+                    ws.extend([
+                        (m.router.0, m.router.1.len()),
+                        (m.gate_exps.1, m.gate_exps.2.len()),
+                        (m.up_exps.1, m.up_exps.2.len()),
+                        (m.down_exps.1, m.down_exps.2.len()),
+                    ]);
+                    ws.extend(m.sel_bias.map(|(k, b)| (k, b.len())));
+                    ws.extend(m.shared_gate.map(|(k, b)| (k, b.len())));
+                    if let Some((sg, su, sd, _)) = m.shared {
+                        ws.extend([(sg.1, sg.2.len()), (su.1, su.2.len()), (sd.1, sd.2.len())]);
                     }
-                };
-                id = (id ^ ptr as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                _ => return None,
+            }
+            Some(ws)
+        };
+        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        for l in layers {
+            for (k, n) in named(l)? {
+                fp = mix(mix(fp, k as u64), n as u64);
             }
         }
+        if let Some((f, e, id)) = self.step_wid_memo {
+            if f == fp && e == self.weights_epoch {
+                return Some(id);
+            }
+        }
+        let mut id: u64 = 0xcbf2_9ce4_8422_2325;
+        for l in layers {
+            // (key, bytes) of every device buffer the layer's chain reads.
+            let mut ws: Vec<(usize, &[u8])> = vec![
+                (l.wq.1, l.wq.2),
+                (l.wk.1, l.wk.2),
+                (l.wv.1, l.wv.2),
+                (l.wo.1, l.wo.2),
+            ];
+            match (l.dense_ffn, l.moe) {
+                (Some((wg, wu, wd, _)), None) => {
+                    ws.extend([(wg.1, wg.2), (wu.1, wu.2), (wd.1, wd.2)]);
+                }
+                (None, Some(m)) => {
+                    ws.push(m.router);
+                    for e in 0..m.routing.n_exp {
+                        ws.extend(m.expert_slices(e));
+                    }
+                    ws.extend(m.sel_bias);
+                    ws.extend(m.shared_gate);
+                    if let Some((sg, su, sd, _)) = m.shared {
+                        ws.extend([(sg.1, sg.2), (su.1, su.2), (sd.1, sd.2)]);
+                    }
+                }
+                _ => return None,
+            }
+            for (key, bytes) in ws {
+                let ptr = match self.weights.get(&key) {
+                    Some(b) if b.cap_bytes == bytes.len() => b.ptr as usize,
+                    _ => {
+                        if !self.ensure_weight(key, bytes) {
+                            return None;
+                        }
+                        self.weights.get(&key)?.ptr as usize
+                    }
+                };
+                id = mix(id, ptr as u64);
+            }
+        }
+        self.step_wid_memo = Some((fp, self.weights_epoch, id));
         Some(id)
+    }
+
+    /// Device address of a weight already in the cache (`step_weights_id` put every
+    /// weight of the step there before the capture), checked against its size.
+    fn cached_weight_ptr(&self, key: usize, bytes: &[u8]) -> Option<*const c_void> {
+        match self.weights.get(&key) {
+            Some(b) if b.cap_bytes == bytes.len() => Some(b.ptr as *const c_void),
+            _ => None,
+        }
     }
 
     pub fn set_kv_mirror_f16(&mut self, enabled: bool) {
@@ -10558,6 +10944,8 @@ impl CudaMatvecCache {
                 || l.attn_norm.len() != d_model
                 || l.post_norm.len() != d_model
                 || l.inv_freq.len() != head_dim / 2
+                // The batched prefill chain has no bias add.
+                || l.qkv_bias.is_some()
             {
                 return false;
             }
@@ -11509,15 +11897,26 @@ impl CudaMatvecCache {
         {
             return false;
         }
-        // Every layer must be dense with a uniform d_ff + matching norm shapes.
-        let Some((_, _, _, d_ff)) = layers[0].dense_ffn else {
-            return false;
-        };
+        // Every layer carries ONE FFN — dense SwiGLU or MoE — and matching norm shapes;
+        // the q/k/v biases are on every layer or none (one norm-slab layout). `d_ff` is
+        // the widest FFN slot any layer needs (a dense layer's d_ff, or a MoE layer's
+        // shared expert / picked-experts product), which sizes the activation slab.
+        let has_bias = layers[0].qkv_bias.is_some();
+        let mut d_ff = 0usize;
         for l in layers {
-            if l.dense_ffn.map(|f| f.3) != Some(d_ff)
-                || l.attn_norm.len() != d_model
+            let width = match (l.dense_ffn, l.moe) {
+                (Some(f), None) => f.3,
+                (None, Some(m)) if m.fits(d_model) => m.slab_width(),
+                _ => return false,
+            };
+            d_ff = d_ff.max(width);
+            if l.attn_norm.len() != d_model
                 || l.post_norm.len() != d_model
                 || l.inv_freq.len() != head_dim / 2
+                || l.qkv_bias.is_some() != has_bias
+                || l.qkv_bias.is_some_and(|(bq, bk, bv)| {
+                    bq.len() != d_q || bk.len() != d_kv || bv.len() != d_kv
+                })
             {
                 return false;
             }
@@ -11563,9 +11962,13 @@ impl CudaMatvecCache {
         // Slab sizing: ONE activation slab (shared across layers — offset-0 hidden
         // carries the residual stream from layer to layer) + an N-LAYER norm slab
         // (each layer's norms must be resident before capture; token-invariant but
-        // re-uploaded here — tiny vs the removed per-layer syncs).
-        let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * 4;
-        let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2;
+        // re-uploaded here — tiny vs the removed per-layer syncs). The act slab ends in
+        // MOE_SMALL floats for a MoE layer's picks (ids | weights | shared scale); a
+        // layer's norm block ends in its q|k|v biases when the model has them.
+        const MOE_SMALL: usize = 64;
+        let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff + MOE_SMALL) * 4;
+        let bias_floats = if has_bias { d_q + 2 * d_kv } else { 0 };
+        let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2 + bias_floats;
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
         if !Self::ensure_scratch(&mut self.attn_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(
@@ -11619,6 +12022,8 @@ impl CudaMatvecCache {
         let Some(weights_id) = self.step_weights_id(layers) else {
             return false;
         };
+        // (The bias presence changes the norm-slab layout the graph bakes.)
+        let weights_id = (weights_id ^ has_bias as u64).wrapping_mul(0x0000_0100_0000_01b3);
         let key = (
             n_layers,
             d_kv,
@@ -11631,7 +12036,9 @@ impl CudaMatvecCache {
         let fast = self.step_graph_exec.is_some()
             && self.step_graph_key == Some(key)
             && self.d_pos.is_some();
-        // Norm-slab offsets (within each layer's `norm_floats` block).
+        // Norm-slab offsets (within each layer's `norm_floats` block); the biases
+        // (when present) follow inv_freq as one q|k|v run, matching q|k|v in the act slab.
+        let no_bias = 2 * d_model + 2 * head_dim + head_dim / 2;
         let (no_attn, no_post, no_qn, no_kn, no_if) = (
             0,
             d_model,
@@ -11669,6 +12076,15 @@ impl CudaMatvecCache {
                 }
                 if let Some(w) = l.k_norm {
                     if !nrm.upload_at_async((base + no_kn) * 4, fb(w)) {
+                        return false;
+                    }
+                }
+                if let Some((bq, bk, bv)) = l.qkv_bias {
+                    let b0 = base + no_bias;
+                    if !nrm.upload_at_async(b0 * 4, fb(bq))
+                        || !nrm.upload_at_async((b0 + d_q) * 4, fb(bk))
+                        || !nrm.upload_at_async((b0 + d_q + d_kv) * 4, fb(bv))
+                    {
                         return false;
                     }
                 }
@@ -11790,6 +12206,7 @@ impl CudaMatvecCache {
                 *mut f32,
                 *mut f32,
                 *mut f32,
+                *mut f32,
             );
             let layer_ptrs: Vec<LayerPtrs> = (0..n_layers)
                 .map(|i| {
@@ -11803,10 +12220,66 @@ impl CudaMatvecCache {
                         n.f32_ptr_at(base + no_if),
                         self.attn_k_mirror[i].as_ref().unwrap().ptr as *mut f32,
                         self.attn_v_mirror[i].as_ref().unwrap().ptr as *mut f32,
+                        if has_bias {
+                            n.f32_ptr_at(base + no_bias)
+                        } else {
+                            std::ptr::null_mut()
+                        },
                     )
                 })
                 .collect();
             let d_pos_ptr = self.d_pos_ptr();
+            // MoE picks: ids [16] (as i32) | weights [16] | shared scale [1].
+            let p_moe = self
+                .attn_act
+                .as_ref()
+                .unwrap()
+                .f32_ptr_at(ffn_base + 3 * d_ff);
+            let (p_ids, p_wts, p_sscale) =
+                (p_moe as *mut c_int, unsafe { p_moe.add(16) }, unsafe {
+                    p_moe.add(32)
+                });
+            // MoE expert tables (pre-capture, non-capturing): per MoE layer the device
+            // address of every expert's gate | up | down matrix, `n_exp` each, which the
+            // indexed expert kernels read through the device-side picks. They name the
+            // buffers `weights_id` identified, so they stay valid for the exec's life.
+            type MoeTabs = (*const c_void, *const c_void, *const c_void);
+            let mut moe_tabs: Vec<Option<MoeTabs>> = vec![None; n_layers];
+            if layers.iter().any(|l| l.moe.is_some()) {
+                let mut tbl: Vec<u8> = Vec::new();
+                let mut offs: Vec<Option<(usize, usize)>> = vec![None; n_layers];
+                for (i, l) in layers.iter().enumerate() {
+                    let Some(m) = l.moe else {
+                        continue;
+                    };
+                    let n = m.routing.n_exp;
+                    let mut cols: [Vec<u64>; 3] = Default::default();
+                    for e in 0..n {
+                        for (c, (k, b)) in m.expert_slices(e).into_iter().enumerate() {
+                            let Some(p) = self.cached_weight_ptr(k, b) else {
+                                return false;
+                            };
+                            cols[c].push(p as u64);
+                        }
+                    }
+                    offs[i] = Some((tbl.len(), n));
+                    for p in cols.iter().flatten() {
+                        tbl.extend_from_slice(&p.to_ne_bytes());
+                    }
+                }
+                if !Self::ensure_scratch(&mut self.step_moe_table, &self.stream, tbl.len())
+                    || !self.step_moe_table.as_mut().unwrap().upload_at(0, &tbl)
+                {
+                    return false;
+                }
+                let base = self.step_moe_table.as_ref().unwrap().ptr as usize;
+                for (i, o) in offs.into_iter().enumerate() {
+                    if let Some((o, n)) = o {
+                        let t = |c: usize| (base + o + c * n * 8) as *const c_void;
+                        moe_tabs[i] = Some((t(0), t(1), t(2)));
+                    }
+                }
+            }
 
             // ================= BEGIN CAPTURE (one for the whole step) =============
             if !graph_begin_capture(&self.stream) {
@@ -11814,7 +12287,7 @@ impl CudaMatvecCache {
             }
             let mut chain_ok = true;
             for (i, l) in layers.iter().enumerate() {
-                let (pan, ppn, pqn, pkn, pif, km_base, vm_base) = layer_ptrs[i];
+                let (pan, ppn, pqn, pkn, pif, km_base, vm_base, pbias) = layer_ptrs[i];
                 chain_ok = chain_ok
                     && unsafe {
                         self.issue_layer_chain_dpos(
@@ -11850,13 +12323,23 @@ impl CudaMatvecCache {
                             d_model,
                             d_q,
                             d_kv,
-                            d_ff,
+                            l.dense_ffn.map_or(d_ff, |f| f.3),
                             max_ctx,
                             l.window,
                             l.softcap,
                             rms_eps,
+                            pbias,
                         )
                     };
+                if let (Some(m), Some(tabs)) = (l.moe, moe_tabs[i]) {
+                    chain_ok = chain_ok
+                        && unsafe {
+                            self.issue_moe_ffn_dpos(
+                                &m, tabs, ph, phn2, po, p_gate, p_up, p_act, p_ids, p_wts,
+                                p_sscale, d_model,
+                            )
+                        };
+                }
             }
             if use_gather {
                 // LAST node: every layer's mirror row [pos] -> the contiguous staging.
@@ -12629,6 +13112,9 @@ impl CudaMatvecCache {
         window: i32,
         softcap: f32,
         rms_eps: f32,
+        // The layer's q|k|v biases on the device (one run matching q|k|v in the act
+        // slab), or null.
+        qkv_bias: *mut f32,
     ) -> bool {
         let mut chain_ok = true;
         // 1. attn RMSNorm.
@@ -12642,6 +13128,12 @@ impl CudaMatvecCache {
             (wv.0, wv.1, wv.2, pv, d_kv),
         ];
         chain_ok = chain_ok && unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) };
+        // 2b. q/k/v biases: q, k and v sit back to back in the act slab and so do the
+        //     biases, so one add covers all three (before the norms / RoPE, as on the CPU).
+        if !qkv_bias.is_null() {
+            chain_ok =
+                chain_ok && unsafe { add_f32(&self.stream, pq, qkv_bias, d_q + 2 * d_kv).is_ok() };
+        }
         // 3+4. qk-head-norm then RoPE at the device position d_pos[0]. Fuse into ONE
         //       kernel per tensor when both q/k are normed (the device-pos twin of the
         //       host-pos path's fusion; bit-exact). Else separate norm(s) + dpos rope.
@@ -12847,6 +13339,123 @@ impl CudaMatvecCache {
             }
         }
         chain_ok
+    }
+
+    /// A MoE layer's FFN inside the decode step, after [`Self::issue_layer_chain_dpos`]
+    /// left the post-attention norm in `phn2`: router + top-k → the shared expert (if
+    /// any) into `po` → the picked experts' gate/up/silu into `p_gate` (the shared
+    /// expert's slot, free by then) → their weighted down rows plus the (gated) shared
+    /// output added into `ph`. `tabs` are the layer's device tables of expert gate /
+    /// up / down matrix addresses. Every weight is in the cache already
+    /// (`step_weights_id`), so nothing here allocates; capture-safe.
+    ///
+    /// SAFETY: the slab pointers are live and sized for the step (`p_gate`/`p_up`/
+    /// `p_act` hold `m.slab_width()` floats, `p_ids`/`p_wts` 16, `p_sscale` 1).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn issue_moe_ffn_dpos(
+        &mut self,
+        m: &StepMoe,
+        tabs: (*const c_void, *const c_void, *const c_void),
+        ph: *mut f32,
+        phn2: *mut f32,
+        po: *mut f32,
+        p_gate: *mut f32,
+        p_up: *mut f32,
+        p_act: *mut f32,
+        p_ids: *mut c_int,
+        p_wts: *mut f32,
+        p_sscale: *mut f32,
+        d_model: usize,
+    ) -> bool {
+        let ptr = |k: usize, b: &[u8]| self.cached_weight_ptr(k, b);
+        let Some(router) = ptr(m.router.0, m.router.1) else {
+            return false;
+        };
+        let (gate, up, down) = tabs;
+        let sel_bias = match m.sel_bias {
+            Some((k, b)) => match ptr(k, b) {
+                Some(p) => p as *const f32,
+                None => return false,
+            },
+            None => std::ptr::null(),
+        };
+        let shared_gate = match m.shared_gate {
+            Some((k, b)) => match ptr(k, b) {
+                Some(p) => p as *const f32,
+                None => return false,
+            },
+            None => std::ptr::null(),
+        };
+        let mut ok = unsafe {
+            moe_route_topk(
+                &self.stream,
+                phn2,
+                router as *const f32,
+                sel_bias,
+                shared_gate,
+                d_model,
+                m.routing,
+                p_ids,
+                p_wts,
+                p_sscale,
+            )
+            .is_ok()
+        };
+        if let Some((sg, su, sd, sw)) = m.shared {
+            ok = ok
+                && unsafe {
+                    self.matvec_packed_dev_io_multi(
+                        &[(sg.0, sg.1, sg.2, p_gate, sw), (su.0, su.1, su.2, p_up, sw)],
+                        phn2,
+                        d_model,
+                    )
+                }
+                && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, sw).is_ok() }
+                && unsafe { self.matvec_packed_dev_io(sd.0, sd.1, sd.2, p_act, po, d_model, sw) };
+        }
+        let (kg, kd) = (m.gate_exps.0, m.down_exps.0);
+        let top_k = m.routing.top_k;
+        ok =
+            ok && unsafe {
+                moe_step_gate_up(
+                    &self.stream,
+                    kg,
+                    gate,
+                    up,
+                    p_ids,
+                    phn2,
+                    p_gate,
+                    top_k,
+                    m.d_ff,
+                    d_model,
+                )
+                .is_ok()
+            } && unsafe {
+                moe_step_down(
+                    &self.stream,
+                    kd,
+                    down,
+                    p_ids,
+                    p_wts,
+                    p_gate,
+                    if m.shared.is_some() {
+                        po
+                    } else {
+                        std::ptr::null()
+                    },
+                    if m.shared_gate.is_some() {
+                        p_sscale
+                    } else {
+                        std::ptr::null()
+                    },
+                    ph,
+                    top_k,
+                    d_model,
+                    m.d_ff,
+                )
+                .is_ok()
+            };
+        ok
     }
 
     /// Drain the cross-layer-resident `hidden` (activation-slab offset 0) to the

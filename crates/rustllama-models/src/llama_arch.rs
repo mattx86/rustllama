@@ -12499,32 +12499,54 @@ impl LlamaModel {
         // and once after the loop (before the final norm / LM head).
         let mut hidden_dev_resident = false;
 
-        // T2 (B1) — whole-decode-step CUDA graph: for a PURE-DENSE model with all
-        // preconditions met and the step verdict (or `RUSTLLAMA_DEV_STEP_GRAPH`)
-        // on, capture EVERY layer's attention+FFN chain into ONE cudaGraph and
-        // replay it with ONE launch + ONE sync for the whole token — vs the
-        // per-layer loop below (one launch + one sync PER layer). Declines (runs
-        // the per-layer loop unchanged) on ANY unmet precondition; the captured
-        // kernels are the SAME as the per-layer graph, so it's fail-soft +
-        // parity-probed on-device. On success `hidden` (post-stack) + the F32 host
-        // KV caches are synced, and the per-layer loop is skipped (bound → 0).
+        // T2 (B1) — whole-decode-step CUDA graph: with all preconditions met and the
+        // step verdict (or `RUSTLLAMA_DEV_STEP_GRAPH`) on, capture EVERY layer's
+        // attention+FFN chain into ONE cudaGraph and replay it with ONE launch + ONE
+        // sync for the whole token — vs the per-layer loop below (one launch + one
+        // sync PER layer). Dense SwiGLU and MoE layers alike (a MoE layer's router,
+        // top-k and picked experts run on the device, `ck::StepMoe`), with or without
+        // q/k/v biases. Under a multi-device pipeline split it runs once PER STAGE on
+        // that stage's GPU, `hidden` crossing stages through the host as on the
+        // per-layer path. Declines on ANY unmet precondition; the captured kernels are
+        // parity-probed on-device. `step_layers_done` counts the leading layers it ran
+        // (`hidden` + their host K/V synced); the per-layer loop takes the rest — all
+        // of them when it declined.
         rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 10);
-        let step_graph_ran = moe_cfg.is_none()
-            && moe_blocks.is_none()
-            && !self.weights.is_hybrid()
+        let mut step_layers_done = 0usize;
+        let staged = crate::accel::multi_gpu_plan_spans_devices();
+        // (device, layers) runs: the whole model on the default device off a split,
+        // else one run per pipeline stage (every layer must sit on a CUDA stage).
+        let step_stages: Option<Vec<(u32, std::ops::Range<usize>)>> = if !staged {
+            Some(vec![(0, 0..n_layers_used)])
+        } else {
+            let mut v: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+            let mut all_cuda = true;
+            for i in 0..n_layers_used {
+                match crate::accel::pipeline_layer_cuda_device(i) {
+                    Some(dev) => match v.last_mut() {
+                        Some((d0, r)) if *d0 == dev => r.end = i + 1,
+                        _ => v.push((dev, i..i + 1)),
+                    },
+                    None => {
+                        all_cuda = false;
+                        break;
+                    }
+                }
+            }
+            all_cuda.then_some(v)
+        };
+        let step_eligible = !self.weights.is_hybrid()
             && !self.weights.is_mla()
             && self.yarn_mscale == 1.0
             && n_layers_used == n_blocks_total
             && crate::accel::stream_window() == 0
-            // Phase B: the whole-decode-step CUDA graph captures EVERY layer on ONE
-            // device. Under a pipeline split the layers live on different GPUs, so the
-            // single-device graph would run them all on stage 0 (and alloc the
-            // all-layers f32 KV mirror there — the OOM we are splitting). Disable it so
-            // the eager per-layer loop runs each layer on its stage device. CP likewise
-            // needs the host attention path (position-split KV), so disable it there too.
-            && !crate::accel::multi_gpu_plan_spans_devices()
+            // CP needs the host attention path (position-split KV).
             && !crate::accel::multi_gpu_mode_is_context()
-            && crate::accel::dev_step_cuda_graph_enabled()
+            // A MoE model's step holds every expert on the device; it runs only when
+            // placement put every layer on a GPU (a pipeline split places them all).
+            && (moe_blocks.is_none()
+                || staged
+                || crate::accel::n_gpu_layers() as usize >= n_layers_used)
             // f32 or f16 host K/V, one type for the whole cache (the step drains every
             // layer's row through one staging buffer).
             && (0..n_layers_used).all(|i| {
@@ -12532,75 +12554,137 @@ impl LlamaModel {
                     && kv.layers[i].is_device_host_kv()
                     && std::mem::discriminant(&kv.layers[i])
                         == std::mem::discriminant(&kv.layers[0])
-            })
-            && {
-                let dev_softcap = self.cfg.attn_logit_softcapping.unwrap_or(0.0);
-                let mut sls: Vec<rustllama_kernels_cuda::StepLayer> =
-                    Vec::with_capacity(n_layers_used);
-                let mut gathered = true;
-                for i in 0..n_layers_used {
-                    let b = &self.weights.blocks[i];
-                    if b.b_q().is_some() || b.b_k().is_some() || b.b_v().is_some() {
-                        gathered = false;
-                        break;
+            });
+        if let Some(stages) = step_stages.filter(|_| step_eligible) {
+            let dev_softcap = self.cfg.attn_logit_softcapping.unwrap_or(0.0);
+            // All three biases or none (the step adds them as one q|k|v run).
+            fn bias3<'b>(
+                q: Option<&'b Vec<f32>>,
+                k: Option<&'b Vec<f32>>,
+                v: Option<&'b Vec<f32>>,
+            ) -> Option<Option<(&'b [f32], &'b [f32], &'b [f32])>> {
+                match (q, k, v) {
+                    (None, None, None) => Some(None),
+                    (Some(q), Some(k), Some(v)) => Some(Some((&q[..], &k[..], &v[..]))),
+                    _ => None,
+                }
+            }
+            let mut sls: Vec<rustllama_kernels_cuda::StepLayer> = Vec::with_capacity(n_layers_used);
+            for i in 0..n_layers_used {
+                let window = self.cfg.swa_window(i) as u32;
+                let sl = if let Some(mbs) = moe_blocks {
+                    let b = &mbs[i];
+                    let moe = moe_cfg.as_ref().and_then(|mc| {
+                        let shared = match (&b.w_gate_shared, &b.w_up_shared, &b.w_down_shared) {
+                            (Some(g), Some(u), Some(dn)) => Some((g, u, dn)),
+                            _ => None,
+                        };
+                        crate::accel::make_step_moe(
+                            &b.router,
+                            &b.router_spec,
+                            b.exp_probs_b.as_deref(),
+                            &b.w_gate_exps,
+                            &b.w_up_exps,
+                            &b.w_down_exps,
+                            mc.n_experts as usize,
+                            mc.n_experts_used as usize,
+                            d_ff,
+                            shared,
+                            b.shared_router.as_ref(),
+                            d,
+                        )
+                    });
+                    match (moe, bias3(b.b_q(), b.b_k(), b.b_v())) {
+                        (Some(m), Some(bias)) => crate::accel::make_step_layer_with(
+                            &b.w_q,
+                            &b.w_k,
+                            &b.w_v,
+                            &b.w_o,
+                            bias,
+                            None,
+                            Some(m),
+                            &b.attn_norm,
+                            &b.ffn_norm,
+                            b.q_norm.as_deref(),
+                            b.k_norm.as_deref(),
+                            &self.rope_inv_freq,
+                            window,
+                            dev_softcap,
+                        ),
+                        _ => None,
                     }
-                    match crate::accel::make_step_layer(
-                        b.w_q(),
-                        b.w_k(),
-                        b.w_v(),
-                        b.w_o(),
-                        Some((&b.w_gate, &b.w_up, &b.w_down, d_ff)),
-                        b.attn_norm(),
-                        b.ffn_norm(),
-                        b.q_norm(),
-                        b.k_norm(),
-                        &self.rope_inv_freq,
-                        self.cfg.swa_window(i) as u32,
-                        dev_softcap,
-                    ) {
-                        Some(sl) => sls.push(sl),
-                        None => {
-                            gathered = false;
+                } else {
+                    let b = &self.weights.blocks[i];
+                    match bias3(b.b_q(), b.b_k(), b.b_v()) {
+                        Some(bias) => crate::accel::make_step_layer(
+                            b.w_q(),
+                            b.w_k(),
+                            b.w_v(),
+                            b.w_o(),
+                            Some((&b.w_gate, &b.w_up, &b.w_down, d_ff)),
+                            b.attn_norm(),
+                            b.ffn_norm(),
+                            b.q_norm(),
+                            b.k_norm(),
+                            &self.rope_inv_freq,
+                            window,
+                            dev_softcap,
+                        )
+                        .map(|mut sl| {
+                            sl.qkv_bias = bias;
+                            sl
+                        }),
+                        None => None,
+                    }
+                };
+                match sl {
+                    Some(sl) => sls.push(sl),
+                    None => break,
+                }
+            }
+            if sls.len() == n_layers_used {
+                let mctx = kv.max_ctx;
+                let mut kc = Vec::with_capacity(n_layers_used);
+                let mut vc = Vec::with_capacity(n_layers_used);
+                let k_bias = kv.kv_bias.as_deref();
+                for (i, l) in kv.layers.iter_mut().take(n_layers_used).enumerate() {
+                    let geom = HostKvGeom {
+                        head_dim,
+                        max_ctx: mctx,
+                        k_bias: k_bias.and_then(|b| b.layer(i)),
+                    };
+                    if let Some((k, v)) = l.host_kv(geom) {
+                        kc.push(k);
+                        vc.push(v);
+                    }
+                }
+                if kc.len() == n_layers_used {
+                    for (dev, r) in &stages {
+                        if !crate::accel::try_decode_step_cuda_graph_f32(
+                            &sls[r.clone()],
+                            &mut hidden,
+                            &mut kc[r.clone()],
+                            &mut vc[r.clone()],
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            d,
+                            cur_pos,
+                            mctx,
+                            cfg.rms_eps,
+                            *dev,
+                            staged,
+                        ) {
                             break;
                         }
+                        step_layers_done = r.end;
                     }
                 }
-                if !gathered {
-                    false
-                } else {
-                    let mctx = kv.max_ctx;
-                    let mut kc = Vec::with_capacity(n_layers_used);
-                    let mut vc = Vec::with_capacity(n_layers_used);
-                    let k_bias = kv.kv_bias.as_deref();
-                    for (i, l) in kv.layers.iter_mut().take(n_layers_used).enumerate() {
-                        let geom = HostKvGeom {
-                            head_dim,
-                            max_ctx: mctx,
-                            k_bias: k_bias.and_then(|b| b.layer(i)),
-                        };
-                        if let Some((k, v)) = l.host_kv(geom) {
-                            kc.push(k);
-                            vc.push(v);
-                        }
-                    }
-                    crate::accel::try_decode_step_cuda_graph_f32(
-                        &sls,
-                        &mut hidden,
-                        &mut kc,
-                        &mut vc,
-                        n_heads,
-                        n_kv_heads,
-                        head_dim,
-                        d,
-                        cur_pos,
-                        mctx,
-                        cfg.rms_eps,
-                    )
-                }
-            };
+            }
+        }
 
         rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 11);
-        for layer_idx in 0..(if step_graph_ran { 0 } else { n_layers_used }) {
+        for layer_idx in step_layers_done..n_layers_used {
             let block: &dyn AttnBlock = if let Some(mbs) = moe_blocks {
                 &mbs[layer_idx]
             } else {

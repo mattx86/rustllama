@@ -389,6 +389,12 @@ pub const VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH: &str = "step:dev_resident_cuda_g
 /// the correctness verdict, so an unmeasured / slower step graph is OFF (the
 /// per-layer path runs), and it re-enables only per (system,model) where it wins.
 pub const VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH_FASTER: &str = "step:dev_resident_cuda_graph_faster";
+/// The decode step graph's MoE FFN: the device router + top-k and the picked experts'
+/// indexed gate/up and down matvecs (read through per-expert device pointer tables),
+/// graded by `doctor --cuda-parity` against the CPU routing semantics and matvecs for
+/// every expert-kind mix the step takes. `accel::make_step_moe` declines without it
+/// (fail-closed): a MoE layer then keeps the whole model off the step graph.
+pub const VERDICT_STEP_MOE: &str = "step:moe";
 /// T-prefill-graph: WHOLE-PREFILL-STEP CUDA graph — EVERY dense layer's batched
 /// attention+FFN prefill chain (n_new>1 tokens) captured into ONE `cudaGraph` and
 /// replayed with ONE launch + ONE `stream_sync` for the whole chunk, vs the eager

@@ -495,6 +495,7 @@ unsafe fn try_matvec_q4k_w4a8_dev_resident(
 /// kernel, which the cache method rejects internally.
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_gate_up_fused_cuda(
+    device_index: u32,
     kind: ck::CudaPackedKind,
     g_key: usize,
     g_bytes: &[u8],
@@ -506,7 +507,7 @@ fn try_matvec_gate_up_fused_cuda(
     m: usize,
     k: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device_index) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -2189,6 +2190,26 @@ pub fn pipeline_layer_cuda_device(layer_idx: usize) -> Option<u32> {
         Some(t) if t.backend == GpuBackend::Cuda => Some(t.device_index),
         _ => None,
     }
+}
+
+/// Under a multi-GPU plan, the CUDA device `tensor_name` (in the current layer) is
+/// assigned to: `Some(Some(d))` a CUDA device, `Some(None)` a non-CUDA GPU (SYCL),
+/// `None` no plan or no GPU assignment (the CPU tier is `tensor_forced_to_cpu`'s).
+fn plan_cuda_device(tensor_name: &str) -> Option<Option<u32>> {
+    if !multi_gpu_plan_active() {
+        return None;
+    }
+    let t = multi_gpu_plan()?.device_for(tensor_name, current_layer_idx())?;
+    Some((t.backend == GpuBackend::Cuda).then_some(t.device_index))
+}
+
+/// Whether a multi-GPU plan puts `tensor_name` on a device other than the default
+/// CUDA device. Such a weight must never fall through to the default device's cache:
+/// that uploads it to the wrong GPU — under a pipeline, the first stage's GPU
+/// collected every later-stage weight whose own-device attempt missed and ran out of
+/// memory. A miss on its own device falls back to the SYCL/CPU ladder instead.
+fn plan_routes_off_default(tensor_name: &str) -> bool {
+    matches!(plan_cuda_device(tensor_name), Some(d) if d != Some(CUDA_DEFAULT_DEVICE))
 }
 
 /// Snapshot the installed plan (cheap `Arc` clone) for the dispatch branch.
@@ -12393,10 +12414,16 @@ pub(crate) fn note_dev_step_hit() {
 }
 
 pub fn dev_step_cuda_graph_enabled() -> bool {
+    dev_step_cuda_graph_allowed() && !pipeline_active()
+}
+
+/// [`dev_step_cuda_graph_enabled`] without the pipeline exclusion: for the STAGED
+/// driver, which runs one step graph per pipeline stage on that stage's own GPU.
+pub fn dev_step_cuda_graph_allowed() -> bool {
     // Perf A/B force (set_dev_step_force) wins over env/verdict.
     match DEV_STEP_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => return false,
-        1 => return !spec_active() && !pipeline_active(),
+        1 => return !spec_active(),
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -12421,10 +12448,11 @@ pub fn dev_step_cuda_graph_enabled() -> bool {
             },
         );
     // Disable the whole-step graph while speculating — the captured graph assumes a
-    // monotonic position and wedges/re-captures under draft/verify rollback — and
-    // under a multi-device pipeline split (PP-2), where the single-device-0 step
-    // graph would run every stage's layers on device 0 instead of their own GPUs.
-    base && !spec_active() && !pipeline_active()
+    // monotonic position and wedges/re-captures under draft/verify rollback. (Under a
+    // multi-device pipeline split the single-device-0 step graph would run every
+    // stage's layers on device 0 — `dev_step_cuda_graph_enabled` excludes that; the
+    // staged driver runs one graph per stage on its own GPU instead.)
+    base && !spec_active()
 }
 
 /// Run the WHOLE attention block for one decode token on the GPU, keeping the
@@ -13001,47 +13029,155 @@ pub fn make_step_layer<'a>(
     window: u32,
     softcap: f32,
 ) -> Option<ck::StepLayer<'a>> {
-    let (kq, kk, kv, ko) = (
-        dtype_to_cuda_kind(w_q.dtype)?,
-        dtype_to_cuda_kind(w_k.dtype)?,
-        dtype_to_cuda_kind(w_v.dtype)?,
-        dtype_to_cuda_kind(w_o.dtype)?,
-    );
-    let (qb, kb, vb, ob) = (
-        w_q.storage.as_bytes(),
-        w_k.storage.as_bytes(),
-        w_v.storage.as_bytes(),
-        w_o.storage.as_bytes(),
-    );
     let (wg, wu, wd, d_ff) = dense_ffn?;
-    let (kg, ku, kd) = (
-        dtype_to_cuda_kind(wg.dtype)?,
-        dtype_to_cuda_kind(wu.dtype)?,
-        dtype_to_cuda_kind(wd.dtype)?,
-    );
-    let (gb, ub, db) = (
-        wg.storage.as_bytes(),
-        wu.storage.as_bytes(),
-        wd.storage.as_bytes(),
-    );
+    let dense = Some((
+        packed_weight(wg)?,
+        packed_weight(wu)?,
+        packed_weight(wd)?,
+        d_ff,
+    ));
+    make_step_layer_with(
+        w_q, w_k, w_v, w_o, None, dense, None, attn_norm, post_norm, q_norm, k_norm, inv_freq,
+        window, softcap,
+    )
+}
+
+/// `(kind, key, bytes)` of a packed CUDA weight — the form the step graph takes —
+/// or `None` for a dtype the CUDA matvecs don't take.
+fn packed_weight(t: &Tensor) -> Option<(ck::CudaPackedKind, usize, &[u8])> {
+    let b = t.storage.as_bytes();
+    Some((dtype_to_cuda_kind(t.dtype)?, b.as_ptr() as usize, b))
+}
+
+/// `(key, bytes)` of an f32 tensor (router rows, gate rows) for the step graph.
+fn f32_weight(t: &Tensor) -> Option<(usize, &[u8])> {
+    if t.dtype != Dtype::F32 {
+        return None;
+    }
+    let b = t.storage.as_bytes();
+    Some((b.as_ptr() as usize, b))
+}
+
+/// [`make_step_layer`] for any layer: the q/k/v biases (all three or none), and the FFN
+/// as dense SwiGLU or MoE (exactly one). `None` for a weight the step graph can't take.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn make_step_layer_with<'a>(
+    w_q: &'a Tensor,
+    w_k: &'a Tensor,
+    w_v: &'a Tensor,
+    w_o: &'a Tensor,
+    qkv_bias: Option<(&'a [f32], &'a [f32], &'a [f32])>,
+    dense_ffn: Option<(
+        (ck::CudaPackedKind, usize, &'a [u8]),
+        (ck::CudaPackedKind, usize, &'a [u8]),
+        (ck::CudaPackedKind, usize, &'a [u8]),
+        usize,
+    )>,
+    moe: Option<ck::StepMoe<'a>>,
+    attn_norm: &'a [f32],
+    post_norm: &'a [f32],
+    q_norm: Option<&'a [f32]>,
+    k_norm: Option<&'a [f32]>,
+    inv_freq: &'a [f32],
+    window: u32,
+    softcap: f32,
+) -> Option<ck::StepLayer<'a>> {
+    if dense_ffn.is_some() == moe.is_some() {
+        return None;
+    }
     Some(ck::StepLayer {
-        wq: (kq, qb.as_ptr() as usize, qb),
-        wk: (kk, kb.as_ptr() as usize, kb),
-        wv: (kv, vb.as_ptr() as usize, vb),
-        wo: (ko, ob.as_ptr() as usize, ob),
-        dense_ffn: Some((
-            (kg, gb.as_ptr() as usize, gb),
-            (ku, ub.as_ptr() as usize, ub),
-            (kd, db.as_ptr() as usize, db),
-            d_ff,
-        )),
+        wq: packed_weight(w_q)?,
+        wk: packed_weight(w_k)?,
+        wv: packed_weight(w_v)?,
+        wo: packed_weight(w_o)?,
+        dense_ffn,
         attn_norm,
         post_norm,
         q_norm,
         k_norm,
+        qkv_bias,
+        moe,
         inv_freq,
         window: window as i32,
         softcap,
+    })
+}
+
+/// Whether the decode step graph takes MoE layers: the `step:moe` parity verdict
+/// (fail-closed); `RUSTLLAMA_DEV_STEP_MOE=0|1` overrides it for A/B.
+fn step_moe_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(
+        || match std::env::var("RUSTLLAMA_DEV_STEP_MOE").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => kernel_verdict(rustllama_tuner::VERDICT_STEP_MOE),
+        },
+    )
+}
+
+/// A MoE layer's FFN for the decode step graph ([`ck::StepMoe`]): the router (f32),
+/// the whole `[n_exp, ..]` expert tensors (each expert goes to the device as its own
+/// matrix — the copy the per-expert matvec path uses — so the step needs room for all
+/// of them), the routing policy, and the shared expert with its optional sigmoid gate
+/// row. `None` when something is outside what the device step takes — the `step:moe`
+/// verdict off, group-limited routing, a non-f32 router or gate row, an expert kind
+/// without a step kernel, ... — and the caller keeps the host path.
+#[allow(clippy::too_many_arguments)]
+pub fn make_step_moe<'a>(
+    router: &'a Tensor,
+    spec: &crate::moe::RouterSpec,
+    sel_bias: Option<&'a [f32]>,
+    gate_exps: &'a Tensor,
+    up_exps: &'a Tensor,
+    down_exps: &'a Tensor,
+    n_exp: usize,
+    top_k: usize,
+    d_ff: usize,
+    shared: Option<(&'a Tensor, &'a Tensor, &'a Tensor)>,
+    shared_gate: Option<&'a Tensor>,
+    d_model: usize,
+) -> Option<ck::StepMoe<'a>> {
+    if !step_moe_enabled() {
+        return None;
+    }
+    if spec.n_group > 1 && spec.topk_group >= 1 && spec.topk_group < spec.n_group {
+        return None; // group-limited routing (DeepSeek-V3): host path
+    }
+    let shared = match shared {
+        Some((g, u, d)) => {
+            // The shared expert's width is its gate's row count (Qwen2-MoE: wider
+            // than a routed expert).
+            let w = crate::moe::shared_expert_width(g, d_model);
+            Some((packed_weight(g)?, packed_weight(u)?, packed_weight(d)?, w))
+        }
+        None => None,
+    };
+    let sel_bias = sel_bias.map(|b| {
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(b.as_ptr() as *const u8, std::mem::size_of_val(b))
+        };
+        (bytes.as_ptr() as usize, bytes)
+    });
+    Some(ck::StepMoe {
+        routing: ck::MoeRouting {
+            n_exp,
+            top_k,
+            sigmoid: matches!(spec.gating, crate::moe::GatingFunc::Sigmoid),
+            norm_topk: spec.norm_topk,
+            weights_scale: spec.weights_scale,
+        },
+        router: f32_weight(router)?,
+        sel_bias,
+        gate_exps: packed_weight(gate_exps)?,
+        up_exps: packed_weight(up_exps)?,
+        down_exps: packed_weight(down_exps)?,
+        d_ff,
+        shared,
+        shared_gate: match shared_gate {
+            Some(t) => Some(f32_weight(t)?),
+            None => None,
+        },
     })
 }
 
@@ -13064,6 +13200,12 @@ pub fn try_decode_step_cuda_graph_f32(
     pos: usize,
     max_ctx: usize,
     rms_eps: f32,
+    // The CUDA device that runs these layers, and whether this call is one stage of a
+    // pipeline split (the staged driver: `layers` is the stage's run of layers, its
+    // caches are that run's, and `device` is the stage's GPU). `(0, false)` = the
+    // whole model on the default device.
+    device: u32,
+    staged: bool,
 ) -> bool {
     // Gate on the STEP verdict alone (+ cuda_active + not-streaming). The step
     // graph is SELF-CONTAINED — it captures the full attn+FFN chain itself
@@ -13072,11 +13214,16 @@ pub fn try_decode_step_cuda_graph_f32(
     // verdicts are redundant here. Requiring them also BLOCKED the on-pod A/B:
     // `dev_layer_cuda_graph_enabled()` has no force and its FFN-in-graph verdict is
     // fail-closed, so `RUSTLLAMA_DEV_STEP_GRAPH=1` could never actually engage.
-    if !dev_step_cuda_graph_enabled() || !cuda_active() || stream_window() != 0 {
+    let gate = if staged {
+        dev_step_cuda_graph_allowed()
+    } else {
+        dev_step_cuda_graph_enabled()
+    };
+    if !gate || !cuda_active() || stream_window() != 0 {
         return false;
     }
     let mut hmark = ck::phase_prof::host_mark();
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut g) = cache.lock() else {
@@ -18819,6 +18966,7 @@ pub fn try_matvec_tensor_usm_f32(
         && x.len() == k
         && out.len() == m
         && matvec_above_min_flops(2u64 * m as u64 * k as u64)
+        && !plan_routes_off_default(&w.name)
     {
         if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
             let wb = as_bytes(w);
@@ -19445,9 +19593,17 @@ pub fn try_matvec_tensor_gate_up_fused_cuda_f32(
     let Some(kind) = dtype_to_cuda_kind(w_gate.dtype) else {
         return false;
     };
+    // The GPU the plan puts this layer's weights on (the default device without a
+    // plan); a non-CUDA assignment declines to the two-matvec dispatch.
+    let device = match plan_cuda_device(&w_gate.name) {
+        None => CUDA_DEFAULT_DEVICE,
+        Some(Some(d)) => d,
+        Some(None) => return false,
+    };
     let g_bytes = as_bytes(w_gate);
     let u_bytes = as_bytes(w_up);
     try_matvec_gate_up_fused_cuda(
+        device,
         kind,
         g_bytes.as_ptr() as usize,
         g_bytes,
@@ -21325,6 +21481,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
         && x.len() == n * k
         && out.len() == n * m
         && matvec_above_min_flops(2u64 * n as u64 * m as u64 * k as u64)
+        && !plan_routes_off_default(&w.name)
     {
         if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
             let wb = as_bytes(w);

@@ -7628,6 +7628,303 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         *counts.entry(status).or_default() += 1;
     }
 
+    // step:moe — the decode step graph's MoE FFN: the device router + top-k
+    // (moe_route_topk) and the picked experts' gate/up and down matvecs read through
+    // per-expert device pointer tables (moe_step_gate_up / moe_step_down), against the
+    // CPU path's semantics (`moe::route_topk_into_spec`: softmax or sigmoid scores, the
+    // selection bias steering only which experts win, descending with ties to the lower
+    // index, renormalize, scale; then the picked experts' matvecs summed in pick order
+    // and the (sigmoid-gated) shared output, added into the residual). The picks must be
+    // the same experts in the same order; the routing weights and the residual within
+    // f32 accumulation-order error. Every expert-kind mix real MoE GGUFs ship, both
+    // gatings, renormalized or not, with a selection bias and a gated shared expert in
+    // some. `accel` gates the MoE step on this verdict (fail-closed).
+    {
+        let name = "step:moe";
+        const D: usize = 2048;
+        const NE: usize = 16;
+        const TK: usize = 4;
+        // (gate/up, down, d_ff, sigmoid, norm_topk, weights_scale, sel_bias, shared)
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, &str, usize, bool, bool, f32, bool, bool); 5] = [
+            ("q4_k", "q5_0", 1408, false, false, 1.0, false, true), // Qwen1.5-MoE
+            ("q4_k", "q8_0", 1408, false, true, 1.0, false, false),
+            ("q8_0", "q4_0", 1408, true, true, 2.5, true, false), // DeepSeek-style
+            ("q6_k", "q6_k", 1536, false, true, 1.0, false, true),
+            ("q4_0", "q4_k", 1536, true, false, 1.0, true, true),
+        ];
+        let kind_of = |n: &str| match n {
+            "q4_k" => ck::CudaPackedKind::Q4_K,
+            "q8_0" => ck::CudaPackedKind::Q8_0,
+            "q6_k" => ck::CudaPackedKind::Q6_K,
+            "q5_0" => ck::CudaPackedKind::Q5_0,
+            _ => ck::CudaPackedKind::Q4_0,
+        };
+        let mut detail: Vec<String> = Vec::new();
+        let mut fail: Option<(&str, String)> = None;
+        for (ci, &(gk, dk, ff, sigmoid, norm_topk, wscale, has_bias, has_shared)) in
+            cases.iter().enumerate()
+        {
+            let tag = format!("{gk}/{dk}");
+            let lg = LAYOUTS.iter().find(|l| l.name == gk).expect("layout");
+            let ld = LAYOUTS.iter().find(|l| l.name == dk).expect("layout");
+            let seed = 0x5E00 + 16 * ci as u32;
+            let gate = gen_quant_bytes(lg, NE * ff, D, seed);
+            let up = gen_quant_bytes(lg, NE * ff, D, seed + 1);
+            let down = gen_quant_bytes(ld, NE * D, ff, seed + 2);
+            let x = gen_x(D, seed + 3);
+            // Router rows scaled so the logits are O(1): decisive picks, weights that
+            // are neither one-hot nor flat.
+            let router: Vec<f32> = gen_x(NE * D, seed + 4)
+                .iter()
+                .map(|v| v * 4.0 / (D as f32).sqrt())
+                .collect();
+            let bias: Vec<f32> = gen_x(NE, seed + 5).iter().map(|v| v * 0.1).collect();
+            let sgate: Vec<f32> = gen_x(D, seed + 6)
+                .iter()
+                .map(|v| v * 4.0 / (D as f32).sqrt())
+                .collect();
+            let shared_out = gen_x(D, seed + 7);
+            let h0 = gen_x(D, seed + 8);
+
+            // ---- CPU reference ----
+            let mut score: Vec<f32> = (0..NE)
+                .map(|e| {
+                    let row = &router[e * D..(e + 1) * D];
+                    row.iter()
+                        .zip(&x)
+                        .map(|(a, b)| *a as f64 * *b as f64)
+                        .sum::<f64>() as f32
+                })
+                .collect();
+            if sigmoid {
+                for v in score.iter_mut() {
+                    *v = 1.0 / (1.0 + (-*v).exp());
+                }
+            } else {
+                let mx = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for v in score.iter_mut() {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                for v in score.iter_mut() {
+                    *v /= sum;
+                }
+            }
+            let mut order: Vec<usize> = (0..NE).collect();
+            let sel = |e: usize| score[e] + if has_bias { bias[e] } else { 0.0 };
+            order.sort_by(|&a, &b| {
+                sel(b)
+                    .partial_cmp(&sel(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let picks: Vec<usize> = order[..TK].to_vec();
+            let mut wts: Vec<f32> = picks.iter().map(|&e| score[e]).collect();
+            if norm_topk {
+                let s: f32 = wts.iter().sum();
+                for w in wts.iter_mut() {
+                    *w /= s;
+                }
+            }
+            for w in wts.iter_mut() {
+                *w *= wscale;
+            }
+            let sscale = if has_shared {
+                let a: f64 = sgate
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| *a as f64 * *b as f64)
+                    .sum();
+                (1.0 / (1.0 + (-a).exp())) as f32
+            } else {
+                0.0
+            };
+            let (cg, cd) = (cpu_matvec_for(gk), cpu_matvec_for(dk));
+            let (gbe, dbe) = (gate.len() / NE, down.len() / NE);
+            let mut acc = vec![0f32; D];
+            for (j, &e) in picks.iter().enumerate() {
+                let (mut g, mut u) = (vec![0f32; ff], vec![0f32; ff]);
+                cg(&gate[e * gbe..(e + 1) * gbe], &x, &mut g, ff, D);
+                cg(&up[e * gbe..(e + 1) * gbe], &x, &mut u, ff, D);
+                let act: Vec<f32> = g.iter().zip(&u).map(|(g, u)| silu(*g) * u).collect();
+                let mut dn = vec![0f32; D];
+                cd(&down[e * dbe..(e + 1) * dbe], &act, &mut dn, D, ff);
+                for (a, v) in acc.iter_mut().zip(&dn) {
+                    *a += wts[j] * v;
+                }
+            }
+            let want: Vec<f32> = (0..D)
+                .map(|c| {
+                    h0[c]
+                        + acc[c]
+                        + if has_shared {
+                            sscale * shared_out[c]
+                        } else {
+                            0.0
+                        }
+                })
+                .collect();
+
+            // ---- device ----
+            let (
+                Some(gb),
+                Some(ub),
+                Some(db),
+                Some(xb),
+                Some(rb),
+                Some(bb),
+                Some(sgb),
+                Some(sob),
+                Some(mut hb),
+                Some(mut ffb),
+                Some(mut picks_b),
+            ) = (
+                ck::CudaDeviceBuffer::from_host(&stream, &gate),
+                ck::CudaDeviceBuffer::from_host(&stream, &up),
+                ck::CudaDeviceBuffer::from_host(&stream, &down),
+                cu_upload_f32(&stream, &x),
+                cu_upload_f32(&stream, &router),
+                cu_upload_f32(&stream, &bias),
+                cu_upload_f32(&stream, &sgate),
+                cu_upload_f32(&stream, &shared_out),
+                cu_upload_f32(&stream, &h0),
+                ck::CudaDeviceBuffer::alloc(&stream, TK * ff * 4),
+                ck::CudaDeviceBuffer::alloc(&stream, 48 * 4),
+            )
+            else {
+                fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            // The per-expert pointer tables (gate | up | down), as the step builds them.
+            let mut tbl: Vec<u8> = Vec::with_capacity(3 * NE * 8);
+            for (base, per) in [(gb.as_ptr(), gbe), (ub.as_ptr(), gbe), (db.as_ptr(), dbe)] {
+                for e in 0..NE {
+                    tbl.extend_from_slice(&(base as u64 + (e * per) as u64).to_ne_bytes());
+                }
+            }
+            let Some(tb) = ck::CudaDeviceBuffer::from_host(&stream, &tbl) else {
+                fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            let tab = |c: usize| (tb.as_ptr() as usize + c * NE * 8) as *const std::ffi::c_void;
+            let pp = picks_b.as_mut_ptr() as *mut f32;
+            // SAFETY: device pointers p_ids [16 i32] | p_wts [16] | p_sscale [1], the
+            // pointer tables cover every expert index the router can pick.
+            let (p_ids, p_wts, p_ss) =
+                unsafe { (pp as *mut std::ffi::c_int, pp.add(16), pp.add(32)) };
+            let routing = ck::MoeRouting {
+                n_exp: NE,
+                top_k: TK,
+                sigmoid,
+                norm_topk,
+                weights_scale: wscale,
+            };
+            // SAFETY: buffers sized above on `stream`.
+            let res = unsafe {
+                ck::moe_route_topk(
+                    &stream,
+                    xb.as_ptr() as *const f32,
+                    rb.as_ptr() as *const f32,
+                    if has_bias {
+                        bb.as_ptr() as *const f32
+                    } else {
+                        std::ptr::null()
+                    },
+                    if has_shared {
+                        sgb.as_ptr() as *const f32
+                    } else {
+                        std::ptr::null()
+                    },
+                    D,
+                    routing,
+                    p_ids,
+                    p_wts,
+                    p_ss,
+                )
+                .and_then(|_| {
+                    ck::moe_step_gate_up(
+                        &stream,
+                        kind_of(gk),
+                        tab(0),
+                        tab(1),
+                        p_ids,
+                        xb.as_ptr() as *const f32,
+                        ffb.as_mut_ptr() as *mut f32,
+                        TK,
+                        ff,
+                        D,
+                    )
+                })
+                .and_then(|_| {
+                    ck::moe_step_down(
+                        &stream,
+                        kind_of(dk),
+                        tab(2),
+                        p_ids,
+                        p_wts,
+                        ffb.as_ptr() as *const f32,
+                        if has_shared {
+                            sob.as_ptr() as *const f32
+                        } else {
+                            std::ptr::null()
+                        },
+                        if has_shared { p_ss } else { std::ptr::null() },
+                        hb.as_mut_ptr() as *mut f32,
+                        TK,
+                        D,
+                        ff,
+                    )
+                })
+            };
+            if let Err(e) = res {
+                fail = Some(("KERNEL_ERR", format!("{tag} {e}")));
+                break;
+            }
+            let small = cu_download_f32(&picks_b, 48);
+            let got_ids: Vec<usize> = small[..TK].iter().map(|v| v.to_bits() as usize).collect();
+            let got_w = &small[16..16 + TK];
+            if got_ids != picks {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!("{tag}: picked {got_ids:?}, CPU picks {picks:?}"),
+                ));
+                break;
+            }
+            let w_err = got_w
+                .iter()
+                .zip(&wts)
+                .map(|(g, c)| ((g - c).abs() / c.abs().max(1e-6)) as f64)
+                .fold(0f64, f64::max);
+            let ss_err = if has_shared {
+                ((small[32] - sscale).abs() / sscale.abs().max(1e-6)) as f64
+            } else {
+                0.0
+            };
+            let got = cu_download_f32(&hb, D);
+            let (cos, within, worst_abs, _) =
+                allclose_grade(&got, &want, GRAPH_ALLCLOSE_ABS_TOL, 1e-3);
+            if w_err > 1e-4 || ss_err > 1e-4 || cos < 0.99999 || !within {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!(
+                        "{tag}: weight rel {w_err:.2e}, shared scale rel {ss_err:.2e}, \
+                         cos {cos:.6}, worst |d| {worst_abs:.2e}"
+                    ),
+                ));
+                break;
+            }
+            detail.push(format!("{tag} cos={cos:.7} |d|<={worst_abs:.1e}"));
+        }
+        let (status, detail) = match fail {
+            None => ("OK", detail.join("; ")),
+            Some((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
     // ---- Q4_K int8 tensor-core GEMM (verdict: gemm:q4_k_w8a8_tc, W8A8 LOSSY) ----
     // Two-part gate: (1) correctness vs the FAIR W8A8 reference (the SAME per-32
     // int8 activation round-trip, then the f32 Q4_K matvec — int8 TC math is
@@ -11973,6 +12270,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             ),
                             D_FF,
                         )),
+                        qkv_bias: None,
+                        moe: None,
                         attn_norm: &lw.attn_norm,
                         post_norm: &lw.ffn_norm,
                         q_norm: None,
@@ -12256,6 +12555,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             ),
                             D_FF,
                         )),
+                        qkv_bias: None,
+                        moe: None,
                         attn_norm: &lw.attn_norm,
                         post_norm: &lw.ffn_norm,
                         q_norm: None,

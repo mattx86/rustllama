@@ -585,7 +585,28 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   KV-dtype sweep, multi-model serve) don't reuse a stale host-addr-keyed buffer.
   Validated on-device (RTX 2000 Ada, Qwen3-30B-A3B: 5.25→~12.86 tok/s coherent,
   with the autotuner's 100%-coherence-gated q4_0 KV). (Removed env var:
-  `RUSTLLAMA_MOE_VRAM_EXPERT_MB` — the tier is unconditional now.)
+  `RUSTLLAMA_MOE_VRAM_EXPERT_MB` — the tier is unconditional now.) Skipped under
+  a ≥2-GPU pipeline split: the stages hold every expert of their layers already,
+  and the tier's promotion would land on GPU 0 alone.
+- `RUSTLLAMA_DEV_STEP_MOE=0|1` — keep MoE layers off / force them onto the CUDA
+  whole-decode-step graph (default: the `step:moe` verdict, fail-closed). A MoE
+  layer runs in the step graph as router + top-k ON THE DEVICE (CPU semantics:
+  descending score, ties to the lower index; softmax or sigmoid, renormalize,
+  scale, optional selection bias), the shared expert (sigmoid-gated for
+  Qwen2-MoE), and the picked experts' gate/up and down matvecs indexed through
+  per-layer device tables of every expert's matrix — the SAME per-expert device
+  copies the per-expert matvec path uploads (a whole-tensor upload held every
+  expert twice and collided with expert 0's key). The step needs every expert of
+  its layers resident, so it takes a MoE model fully on GPU(s); under a pipeline
+  split each GPU runs its own stage's step graph (`step_stages` in
+  `llama_arch.rs`), hidden handed over through the host. q/k/v biases ride the
+  step graph too. Qwen1.5-MoE-A2.7B on 2× RTX 3070 Ti (`multi_gpu = "pp"`):
+  decode 3.9 → 143 tok/s, greedy output identical to the per-layer path.
+  Pipeline stages are now split BUDGET-PROPORTIONALLY (`balance_stages` in
+  `multi_gpu.rs`; the greedy fill packed GPU 0 to its budget and OOM'd it), and a
+  weight the plan puts on another GPU never falls through to GPU 0's cache
+  (`plan_routes_off_default`; the fused expert gate/up matvec runs on its layer's
+  GPU).
 - (Removed) `RUSTLLAMA_FP4_TC` / `_FP8_WGMMA` / `_FP8_WGMMA_TMA` / `_SYCL_XMX`:
   the Blackwell/Hopper tensor-core + Intel XMX/DPAS GEMM paths now **auto-enable
   per device** via an on-device self-check (`tune --validate-kernels` →
