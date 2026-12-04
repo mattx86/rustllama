@@ -4886,12 +4886,12 @@ __global__ void q4k_ksplit_reduce_kernel(const float *__restrict__ part,
 }
 
 // The super-block-round kernel's switches (read once): RUSTLLAMA_GEMM_Q4K_SB=0 off,
-// RUSTLLAMA_GEMM_Q4K_SB_MIN_N the smallest batch that takes it. Default 65: right above
-// the short-batch kernel's 64 columns. Between the two only the full-tile direct kernel
-// was left, and it is the slowest of the three there (72 tokens: 35.4 ms prefill vs 28.3
-// with this kernel on an RTX 3070 Ti, Qwen3-4B; 96: 37.8 vs 28.9).
+// RUSTLLAMA_GEMM_Q4K_SB_MIN_N the smallest batch that takes it. Default 30: with the
+// warp-specialized kernel's 64-token tiles it beats the short-batch kernel from about 30
+// tokens (RTX 3070 Ti, Qwen3-4B prefill: 32 tokens 17.3 -> 16.8 ms, 48: 20.4 -> 16.8, 64:
+// 22.5 -> 17.1) and loses below (24: 16.3 vs 17.2).
 static void rsl_q4k_sb_cfg(int *on, int *min_n) {
-    static int sb = -1, mn = 65;
+    static int sb = -1, mn = 30;
     if (sb < 0) {
         const char *se = std::getenv("RUSTLLAMA_GEMM_Q4K_SB");
         sb = (se && se[0] == '0') ? 0 : 1;
