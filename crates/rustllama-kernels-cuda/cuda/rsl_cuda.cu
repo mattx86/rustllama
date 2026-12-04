@@ -4712,7 +4712,11 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         int q4k_sb = 0, q4k_sb_min_n = 96;
         rsl_q4k_sb_cfg(&q4k_sb, &q4k_sb_min_n);
         if (want_reg && dev_cc >= 8) {
-            const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : 20 * dev_sms;
+            // Blocks to aim for in flight (the K-split target). The 2-fragment (9-16 token)
+            // instantiation wants far fewer — longer K walks per warp, fewer partials to
+            // write and reduce: 16 tokens 13.25 -> 12.46 ms on an RTX 3070 Ti at 5 per SM,
+            // flat to 6, worse past 7; the 1-fragment one is best at 20.
+            const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : (N <= 8 ? 20 : 5) * dev_sms;
             const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
             const int rb = (M + 63) / 64;
             int kchunk = nT;
@@ -7264,7 +7268,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         }
     }
     if (want_reg && dev_cc >= 8) {
-        const int cap = q6_reg_blocks > 0 ? q6_reg_blocks : 20 * dev_sms;
+        const int cap = q6_reg_blocks > 0 ? q6_reg_blocks : (N <= 8 ? 20 : 5) * dev_sms; // as Q4_K
         const int nT = (K / 32) / 2;
         const int rb = (M + 63) / 64;
         int kchunk = nT;
