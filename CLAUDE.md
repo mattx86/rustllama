@@ -496,7 +496,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   bit-identical; Qwen3-4B on an RTX 3070 Ti: 512 tokens 133.9 -> 111.6 ms, 2048 564 -> 480).
   `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 30-token threshold.
   `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
-  GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms).
+  GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms) —
+  now behind `RUSTLLAMA_GEMM_Q6K_WS=0` / `_WS_MIN_N`: the warp-specialized int8 kernel
+  takes every Q6_K batch past 16 tokens (32 tokens 16.8 -> 15.5 ms, 128: 24.6 -> 22.8).
 - `RUSTLLAMA_GEMM_Q4K_WS=0` — run those long-batch Q4_K launches on the super-block-round
   kernel instead of its WARP-SPECIALIZED successor (default on sm_80+: 4 producer warps only
   stage — cp.async + scale decode — and 8 consumer warps only compute, handing 3 stage
