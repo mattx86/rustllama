@@ -1346,6 +1346,17 @@ extern "C" {
     // Force for the register-direct small-batch GEMMs (1 on / 0 staged / -1 env default).
     fn rsl_cuda_set_gemm_small_reg(v: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
+    fn rsl_cuda_gemm_q4_k_group(
+        s: *mut RslCudaStreamRaw,
+        n: c_int,
+        w: *const *const c_void,
+        out: *const *mut f32,
+        m: *const c_int,
+        x: *const f32,
+        k: c_int,
+        n_tok: c_int,
+        swiglu: c_int,
+    ) -> c_int;
     fn rsl_cuda_gemm_arm_silu_gate(s: *mut RslCudaStreamRaw, gate: *const f32);
     fn rsl_cuda_gemm_take_silu_done(s: *mut RslCudaStreamRaw) -> c_int;
     // Override for the Q4_K MMVQ decode rows-per-block body (1/2/4; else clears to the
@@ -3703,6 +3714,48 @@ pub unsafe fn gemm_q4_k_w8a8_tc(
         Ok(())
     } else {
         Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Several Q4_K matrices over one input `x` (`[n, k]`) in one launch (see
+/// `rsl_cuda_gemm_q4_k_group`): `swiglu == false` writes each `x · W_i^T` to `outs[i]`
+/// (`[n, ms[i]]`); `swiglu == true` takes (gate, up) and writes `silu(x·Wg^T) * (x·Wu^T)`
+/// to `outs[0]`. Bit-identical to separate [`gemm_q4_k_w8a8_tc`] calls (+ `silu_mul_f32`).
+/// `Ok(false)` = declined (this batch would not take the grouped kernel; nothing was
+/// done — run the matrices one by one).
+///
+/// SAFETY: every pointer is a live device buffer on `stream` sized as above; 1..=3
+/// matrices (exactly 2 of equal rows for `swiglu`).
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn gemm_q4_k_group(
+    stream: &CudaStream,
+    ws: &[*const c_void],
+    outs: &[*mut f32],
+    ms: &[usize],
+    x: *const f32,
+    k: usize,
+    n: usize,
+    swiglu: bool,
+) -> Result<bool, CudaError> {
+    let m32: Vec<c_int> = ms.iter().map(|&m| m as c_int).collect();
+    if ws.len() != outs.len() || ws.len() != ms.len() {
+        return Err(CudaError::Kernel(-1));
+    }
+    let rc = rsl_cuda_gemm_q4_k_group(
+        stream.raw(),
+        ws.len() as c_int,
+        ws.as_ptr(),
+        outs.as_ptr(),
+        m32.as_ptr(),
+        x,
+        k as c_int,
+        n as c_int,
+        swiglu as c_int,
+    );
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
     }
 }
 
@@ -8466,6 +8519,90 @@ impl CudaMatvecCache {
         self.kv_mirror_f16 = enabled;
     }
 
+    /// One grouped launch over the Q4_K matrices `mats` (kind, key, bytes, out, rows) that
+    /// share the input `x` — see [`gemm_q4_k_group`]. `None` when it does not apply here
+    /// (a matrix not Q4_K, the int8 prefill GEMM not verdict-enabled, a short batch, ...):
+    /// the caller then runs the matrices one by one. `Some(ok)` otherwise.
+    unsafe fn q4k_group_try(
+        &mut self,
+        mats: &[(CudaPackedKind, usize, &[u8], *mut f32, usize)],
+        x: *const f32,
+        k: usize,
+        n: usize,
+        swiglu: bool,
+    ) -> Option<bool> {
+        if !self.prefill_q4_k_w8a8_tc || k % 256 != 0 || n == 0 || x.is_null() {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(mats.len());
+        for &(kind, key, bytes, out, m) in mats {
+            if kind != CudaPackedKind::Q4_K
+                || out.is_null()
+                || m == 0
+                || bytes.len() < m * kind.row_bytes(k)
+                || !self.ensure_weight(key, bytes)
+            {
+                return None;
+            }
+            ws.push(self.weights[&key].ptr as *const c_void);
+        }
+        let outs: Vec<*mut f32> = mats.iter().map(|m| m.3).collect();
+        let ms: Vec<usize> = mats.iter().map(|m| m.4).collect();
+        match gemm_q4_k_group(&self.stream, &ws, &outs, &ms, x, k, n, swiglu) {
+            Ok(true) => Some(true),
+            Ok(false) => None,
+            Err(_) => Some(false),
+        }
+    }
+
+    /// The prefill block's q / k / v projections of `x` (`[n, d_model]`). They share the
+    /// input, so the Q4_K ones run as ONE grouped launch where that applies (fuller waves
+    /// on the GPU than three small grids) and the rest one by one — all under one
+    /// activation quantization ([`QuantHold`]).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn qkv_proj(
+        &mut self,
+        wq: (CudaPackedKind, usize, &[u8]),
+        wk: (CudaPackedKind, usize, &[u8]),
+        wv: (CudaPackedKind, usize, &[u8]),
+        x: *const f32,
+        pq: *mut f32,
+        pk: *mut f32,
+        pv: *mut f32,
+        d_q: usize,
+        d_kv: usize,
+        d_model: usize,
+        n: usize,
+    ) -> bool {
+        let _hold = QuantHold::arm(&self.stream);
+        let all = [(wq, pq, d_q), (wk, pk, d_kv), (wv, pv, d_kv)];
+        let grp: Vec<(CudaPackedKind, usize, &[u8], *mut f32, usize)> = all
+            .iter()
+            .filter(|(w, _, _)| w.0 == CudaPackedKind::Q4_K)
+            .map(|&(w, o, m)| (w.0, w.1, w.2, o, m))
+            .collect();
+        let grouped = grp.len() >= 2 && {
+            match self.q4k_group_try(&grp, x, d_model, n, false) {
+                Some(ok) => {
+                    if !ok {
+                        return false;
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        for &(w, o, m) in &all {
+            if grouped && w.0 == CudaPackedKind::Q4_K {
+                continue;
+            }
+            if !self.matvec_packed_batched_dev_io(w.0, w.1, w.2, x, o, m, d_model, n) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The prefill block's SwiGLU head: `act = silu(W_gate x) * (W_up x)` for `n` rows of
     /// `x` (device, `[n, d_model]`), into `act` (`[n, d_ff]`); `gate_out` is scratch for
     /// the gate projection. gate and up read the same input, so they share one activation
@@ -8489,6 +8626,16 @@ impl CudaMatvecCache {
         d_model: usize,
         n: usize,
     ) -> bool {
+        // Both Q4_K: one launch computing gate and up side by side and storing the product.
+        if let Some(ok) = self.q4k_group_try(
+            &[(wg.0, wg.1, wg.2, act, d_ff), (wu.0, wu.1, wu.2, act, d_ff)],
+            x,
+            d_model,
+            n,
+            true,
+        ) {
+            return ok;
+        }
         let raw = self.stream.raw();
         let fused = {
             let _hold = QuantHold::arm(&self.stream);
@@ -9515,19 +9662,9 @@ impl CudaMatvecCache {
         } else {
             None
         };
-        // q, k and v read the same `phn`: under the hold the int8 GEMMs quantize it once.
-        let qkv_ok = {
-            let _hold = QuantHold::arm(&self.stream);
-            unsafe {
-                self.matvec_packed_batched_dev_io(wq.0, wq.1, wq.2, phn, pq, d_q, d_model, n_new)
-                    && self.matvec_packed_batched_dev_io(
-                        wk.0, wk.1, wk.2, phn, pk, d_kv, d_model, n_new,
-                    )
-                    && self.matvec_packed_batched_dev_io(
-                        wv.0, wv.1, wv.2, phn, pv, d_kv, d_model, n_new,
-                    )
-            }
-        };
+        // q, k and v read the same `phn` (one quantization; the Q4_K ones in one launch).
+        let qkv_ok =
+            unsafe { self.qkv_proj(wq, wk, wv, phn, pq, pk, pv, d_q, d_kv, d_model, n_new) };
         if !qkv_ok {
             return false;
         }
@@ -11909,28 +12046,9 @@ impl CudaMatvecCache {
                 rmsnorm_dev_f32(&self.stream, ph, pan, phn, n_new, d_model, rms_eps).is_ok()
             };
         // 2. q/k/v batched projections (device-I/O; weights pre-warmed so no upload).
-        {
-            // One activation quantization for the three (same `phn`), as in the eager block.
-            let _hold = QuantHold::arm(&self.stream);
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_batched_dev_io(
-                        wq.0, wq.1, wq.2, phn, pq, d_q, d_model, n_new,
-                    )
-                };
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_batched_dev_io(
-                        wk.0, wk.1, wk.2, phn, pk, d_kv, d_model, n_new,
-                    )
-                };
-            chain_ok = chain_ok
-                && unsafe {
-                    self.matvec_packed_batched_dev_io(
-                        wv.0, wv.1, wv.2, phn, pv, d_kv, d_model, n_new,
-                    )
-                };
-        }
+        //    One activation quantization for the three (same `phn`), as in the eager block.
+        chain_ok = chain_ok
+            && unsafe { self.qkv_proj(wq, wk, wv, phn, pq, pk, pv, d_q, d_kv, d_model, n_new) };
         // 3. Qwen3 qk-head-norm over all n_new*heads rows (shared weight), in place.
         // 4. batched RoPE (each of the n_new rows at absolute kv_len_base+row) — one
         //    pass with the norm where the kernel has the fused form.

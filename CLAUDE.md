@@ -485,6 +485,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 96-token threshold.
   `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
   GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms).
+- `RUSTLLAMA_GEMM_Q4K_GROUP=0` — one prefill GEMM launch per Q4_K matrix again (default:
+  where the super-block kernel runs, q/k/v that are Q4_K go in one launch and gate + up
+  in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
+  directly — fuller waves with one block per SM, and the gate projection is never
+  written; bit-identical, graded by `gemm:q4_k_group`; 512 tokens 97.4 -> 90.1 ms, 128
+  tokens 36.0 -> 31.1).
 - `RUSTLLAMA_GEMM_SILU_FUSED=0` — keep SwiGLU's `silu(gate) * up` as its own pass
   (default: the super-block Q4_K kernel computing `up` applies it as it stores its
   result; same values; 512 tokens 106.3 -> 105.0 ms).

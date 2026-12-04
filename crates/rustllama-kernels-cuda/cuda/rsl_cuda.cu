@@ -3839,12 +3839,25 @@ constexpr int RSL_Q4K_SB_BP = 288; // activation row pitch, bytes (256 used; 72 
 constexpr int RSL_Q4K_SB_SP = 20;  // scale record pitch, floats (16 used)
 constexpr int RSL_Q4K_SB_SMEM = 128 * RSL_Q4K_SB_NP + 128 * RSL_Q4K_SB_BP +
                                 128 * RSL_Q4K_SB_SP * 4 + 2 * 4 * 128 * 2 * 4;
+// Matrices one launch covers (all with the same K and input): MODE 0 one matrix (w[0],
+// out[0], m[0]); MODE 1 up to 3 stacked by 128-row tile (q/k/v: tiles[i] row tiles of
+// matrix i, each written to its own out[i]); MODE 2 SwiGLU — w[0] = gate, w[1] = up, both
+// m[0] rows: a block holds 64 gate rows and the SAME 64 up rows, laid out so each thread
+// accumulates gate and up for the same (row, token), and stores silu(gate) * up to
+// out[0] (silu_mul_f32_kernel's expression). Stacking fills the GPU in fewer, fuller
+// waves (one block per SM: 80 blocks on 48 SMs is 2 waves at 83%), and SwiGLU never
+// writes or re-reads the gate projection.
+struct RslSbGroup {
+    const unsigned char *w[3];
+    float *out[3];
+    int m[3];
+    int tiles[3];
+};
+template <int MODE>
 __global__ void __launch_bounds__(16 * 32, 1)
-    gemm_q4_k_w8a8_mma_sb_kernel(const unsigned char *__restrict__ w,
-                                 const signed char *__restrict__ xq,
+    gemm_q4_k_w8a8_mma_sb_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                  const float *__restrict__ xs, const int *__restrict__ xsum,
-                                 float *__restrict__ out, int M, int K, int N,
-                                 const float *__restrict__ gate) {
+                                 int K, int N, const float *__restrict__ gate) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 128, BN = 128, RF = 2, CF = 4;
     constexpr int NP = RSL_Q4K_SB_NP, BP = RSL_Q4K_SB_BP, SP = RSL_Q4K_SB_SP;
@@ -3855,13 +3868,33 @@ __global__ void __launch_bounds__(16 * 32, 1)
     // [kind][K-tile][token][sub]: kind 0 = activation scales (float), 1 = code sums (int).
     unsigned *xsx = reinterpret_cast<unsigned *>(sb_smem + BM * NP + BN * BP + BM * SP * 4);
 
-    const int rowBase = blockIdx.y * BM; // grid = (token tiles, row tiles), see above
+    // grid = (token tiles, row tiles), see above. Which matrix / row tile this block is:
+    int mi = 0, ry = blockIdx.y;
+    if (MODE == 1 && ry >= g.tiles[0]) {
+        ry -= g.tiles[0];
+        mi = 1;
+        if (ry >= g.tiles[1]) {
+            ry -= g.tiles[1];
+            mi = 2;
+        }
+    }
+    const int M = g.m[mi];
+    const int rowBase = ry * (MODE == 2 ? BM / 2 : BM);
     const int tokBase = blockIdx.x * BN;
+    // Shared-memory row -> (matrix, global row). MODE 2: rows 0..63 gate, 64..127 up.
+    auto wrow_src = [&](int sr) -> const unsigned char * {
+        const unsigned char *wm = MODE == 2 ? ((sr >> 6) ? g.w[1] : g.w[0]) : g.w[mi];
+        const int gr = MODE == 2 ? rowBase + (sr & 63) : rowBase + sr;
+        return wm + (size_t)min(gr, M - 1) * (K / 256) * 144;
+    };
     const int warpId = threadIdx.y;
     const int lane = threadIdx.x;
     const int tid = warpId * 32 + lane;
     const int spr = K / 32, bpr = K / 256;
     const int wrow0 = (warpId >> 2) * 32;
+    // Shared row of fragment rf's first row for this warp: MODE 2 pairs gate row-fragment
+    // (rf 0) with the up row-fragment of the same rows (rf 1).
+    auto frow = [&](int rf) { return MODE == 2 ? rf * 64 + (warpId >> 2) * 16 : wrow0 + rf * 16; };
     const int wtok0 = (warpId & 3) * 32;
     const int gid = lane >> 2;
     const int t4 = lane & 3;
@@ -3905,8 +3938,8 @@ __global__ void __launch_bounds__(16 * 32, 1)
             const int q = min(tid + 512 * j, 1151);
             wrw[j] = q / 9;
             wpc[j] = q - wrw[j] * 9;
-            wv[j] = *reinterpret_cast<const uint4 *>(
-                w + ((size_t)min(rowBase + wrw[j], M - 1) * bpr + sb) * 144 + wpc[j] * 16);
+            wv[j] = *reinterpret_cast<const uint4 *>(wrow_src(wrw[j]) + (size_t)sb * 144 +
+                                                     wpc[j] * 16);
         }
         const uint4 xv = *reinterpret_cast<const uint4 *>(xsp);
 
@@ -3961,8 +3994,7 @@ __global__ void __launch_bounds__(16 * 32, 1)
             // Pull the NEXT round's weight super-blocks (2 lines per row, from DRAM)
             // toward the SM while this round computes.
             const unsigned char *nb =
-                w + ((size_t)min(rowBase + (tid & 127), M - 1) * bpr + sb + 1) * 144 +
-                (tid >> 7) * 48;
+                wrow_src(tid & 127) + (size_t)(sb + 1) * 144 + (tid >> 7) * 48;
             asm volatile("prefetch.global.L1 [%0];\n" : : "l"(nb));
         }
         __syncthreads();
@@ -3975,7 +4007,7 @@ __global__ void __launch_bounds__(16 * 32, 1)
             float4 sg[RF][2];
 #pragma unroll
             for (int rf = 0; rf < RF; ++rf) {
-                const int r = wrow0 + rf * 16 + gid;
+                const int r = frow(rf) + gid;
                 na[rf][0] = *reinterpret_cast<const uint2 *>(Nb + r * NP + tq * 32 + t4 * 8);
                 na[rf][1] = *reinterpret_cast<const uint2 *>(Nb + (r + 8) * NP + tq * 32 + t4 * 8);
                 sg[rf][0] = *reinterpret_cast<const float4 *>(sds + r * SP + tq * 4);
@@ -4042,28 +4074,46 @@ __global__ void __launch_bounds__(16 * 32, 1)
         __syncthreads();
     }
 
-#pragma unroll
-    for (int rf = 0; rf < RF; ++rf)
+    if (MODE == 2) {
+        // rf 0 = gate, rf 1 = up, same rows and tokens.
 #pragma unroll
         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int rl = (e >> 1) ? gid + 8 : gid;
-                const int mg = rowBase + wrow0 + rf * 16 + rl;
+                const int mg = rowBase + (warpId >> 2) * 16 + rl;
                 const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
                 if (mg < M && ng < N) {
-                    const size_t oi = (size_t)ng * M + mg;
-                    float v = cacc[rf][cf][e];
-                    if (gate) {
-                        // SwiGLU epilogue (see rsl_cuda_gemm_arm_silu_gate): this GEMM
-                        // is `up`; store silu(gate) * up, silu_mul_f32_kernel's expression.
-                        const float xv = gate[oi];
-                        const float silu = xv / (1.0f + expf(-xv));
-                        v = silu * v;
-                    }
-                    out[oi] = v;
+                    const float xv = cacc[0][cf][e];
+                    const float silu = xv / (1.0f + expf(-xv));
+                    g.out[0][(size_t)ng * M + mg] = silu * cacc[1][cf][e];
                 }
             }
+    } else {
+        float *out = g.out[mi];
+#pragma unroll
+        for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int rl = (e >> 1) ? gid + 8 : gid;
+                    const int mg = rowBase + wrow0 + rf * 16 + rl;
+                    const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
+                    if (mg < M && ng < N) {
+                        const size_t oi = (size_t)ng * M + mg;
+                        float v = cacc[rf][cf][e];
+                        if (MODE == 0 && gate) {
+                            // SwiGLU epilogue (see rsl_cuda_gemm_arm_silu_gate): this GEMM
+                            // is `up`; store silu(gate) * up.
+                            const float xv = gate[oi];
+                            const float silu = xv / (1.0f + expf(-xv));
+                            v = silu * v;
+                        }
+                        out[oi] = v;
+                    }
+                }
+    }
 #endif
 }
 
@@ -4334,6 +4384,53 @@ __global__ void q4k_ksplit_reduce_kernel(const float *__restrict__ part,
     out[i] = acc;
 }
 
+// The super-block-round kernel's switches (read once): RUSTLLAMA_GEMM_Q4K_SB=0 off,
+// RUSTLLAMA_GEMM_Q4K_SB_MIN_N the smallest batch that takes it.
+static void rsl_q4k_sb_cfg(int *on, int *min_n) {
+    static int sb = -1, mn = 96;
+    if (sb < 0) {
+        const char *se = std::getenv("RUSTLLAMA_GEMM_Q4K_SB");
+        sb = (se && se[0] == '0') ? 0 : 1;
+        const char *sn = std::getenv("RUSTLLAMA_GEMM_Q4K_SB_MIN_N");
+        if (sn && std::atoi(sn) > 0) mn = std::atoi(sn);
+    }
+    *on = sb;
+    *min_n = mn;
+}
+static bool rsl_q4k_fast_on() {
+    static int f = -1;
+    if (f < 0) {
+        const char *fe = std::getenv("RUSTLLAMA_GEMM_Q4K_FAST");
+        f = (fe && fe[0] == '0') ? 0 : 1;
+    }
+    return f != 0;
+}
+// Launch the super-block-round kernel in `mode` over `g` (grid y = total row tiles).
+// False when it cannot run here (no dynamic shared memory opt-in) — nothing launched.
+template <int MODE>
+static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_tiles,
+                              const signed char *xq, const float *xs, const int *xsum, int K,
+                              int N, const float *gate) {
+    // 76 KB of shared memory per block: more than the static limit, so the kernel takes
+    // it dynamically (opted in once per device and instantiation).
+    static bool attr[16] = {false};
+    const int dv = s->device;
+    if (dv < 0 || dv >= 16) return false;
+    if (!attr[dv]) {
+        if (cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_sb_kernel<MODE>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 RSL_Q4K_SB_SMEM) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        attr[dv] = true;
+    }
+    dim3 grid((unsigned)((N + 127) / 128), (unsigned)row_tiles);
+    gemm_q4_k_w8a8_mma_sb_kernel<MODE><<<grid, dim3(32, 16), RSL_Q4K_SB_SMEM, s->stream>>>(
+        g, xq, xs, xsum, K, N, gate);
+    return true;
+}
+
 // Gate for the fused direct-Q4_K MMQ (no repack). DEFAULT ON: on an RTX 3070 Ti (sm_86,
 // Qwen3-4B Q4_K_M, ctx2048 pp512) it is 399->239 ms prefill (1.68x) + 40->61 tok/s decode
 // (1.52x, the freed 2.43 GB lets the f16 decode step-graph fit) vs the repack MMQ, and
@@ -4488,11 +4585,7 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         // output (cuda-parity OK, serve text identical at temp 0) and, interleaved on an RTX 3070 Ti
         // (sm_86, Qwen3-4B Q4_K_M): pp2048 872.7 -> 840.5 ms, pp512 233.4 -> 223.2 ms.
         // RUSTLLAMA_GEMM_Q4K_FAST=0 falls back to the per-K-tile decode + sync loads (A/B).
-        static int q4k_fast = -1;
-        if (q4k_fast < 0) {
-            const char *fe = std::getenv("RUSTLLAMA_GEMM_Q4K_FAST");
-            q4k_fast = (fe && fe[0] == '0') ? 0 : 1;
-        }
+        const int q4k_fast = rsl_q4k_fast_on() ? 1 : 0;
         // Short batch (one tile, at most half of it real tokens): the variant that skips
         // the empty column fragments. Above that the plain kernel is faster.
         static int q4k_part_max = -1;
@@ -4521,13 +4614,8 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         // full 128-token tile to win — below ~96 tokens the 64-row direct kernel is
         // faster. RUSTLLAMA_GEMM_Q4K_SB=0 keeps every long batch on the direct kernel;
         // RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n> moves the threshold.
-        static int q4k_sb = -1, q4k_sb_min_n = 96;
-        if (q4k_sb < 0) {
-            const char *se = std::getenv("RUSTLLAMA_GEMM_Q4K_SB");
-            q4k_sb = (se && se[0] == '0') ? 0 : 1;
-            const char *sn = std::getenv("RUSTLLAMA_GEMM_Q4K_SB_MIN_N");
-            if (sn && std::atoi(sn) > 0) q4k_sb_min_n = std::atoi(sn);
-        }
+        int q4k_sb = 0, q4k_sb_min_n = 96;
+        rsl_q4k_sb_cfg(&q4k_sb, &q4k_sb_min_n);
         if (want_reg && dev_cc >= 8) {
             const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : 20 * dev_sms;
             const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
@@ -4582,25 +4670,14 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
                     s->q4k_kpart, out, nm, ks);
             }
         } else if (q4k_fast && q4k_sb && dev_cc >= 8 && N >= q4k_sb_min_n) {
-            // 76 KB of shared memory per block: more than the static limit, so the
-            // kernel takes it dynamically (opted in once per device).
-            static bool sb_attr[16] = {false};
-            const int dv = s->device;
-            bool sb_ok = dv >= 0 && dv < 16;
-            if (sb_ok && !sb_attr[dv]) {
-                sb_ok = cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_sb_kernel,
-                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             RSL_Q4K_SB_SMEM) == cudaSuccess;
-                if (sb_ok) sb_attr[dv] = true;
-                else cudaGetLastError();
-            }
-            if (sb_ok) {
-                dim3 gsb((unsigned)((N + 127) / 128), (unsigned)((M + 127) / 128));
-                // An armed SwiGLU epilogue is applied by this kernel (and only this one).
-                const float *gate = s->gemm_silu_gate;
+            RslSbGroup g = {};
+            g.w[0] = (const unsigned char *)w;
+            g.out[0] = out;
+            g.m[0] = M;
+            // An armed SwiGLU epilogue is applied by this kernel (and only this one).
+            const float *gate = s->gemm_silu_gate;
+            if (rsl_q4k_sb_launch<0>(s, g, (M + 127) / 128, xq, xs, xsum, K, N, gate)) {
                 if (gate) s->gemm_silu_done = true;
-                gemm_q4_k_w8a8_mma_sb_kernel<<<gsb, dim3(32, 16), RSL_Q4K_SB_SMEM, s->stream>>>(
-                    (const unsigned char *)w, xq, xs, xsum, out, M, K, N, gate);
             } else {
                 gemm_q4_k_w8a8_mma_direct_kernel<true><<<gmma, bmma, 0, s->stream>>>(
                     (const unsigned char *)w, xq, xs, xsum, out, M, K, N, 0);
@@ -4631,6 +4708,54 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             (const unsigned char *)w, xq, xs, xsum, out, M, K, N);
     }
     return rsl_cuda_check("rsl_cuda_gemm_q4_k_w8a8_tc");
+}
+
+// Several Q4_K matrices over ONE input in one launch of the super-block-round kernel:
+// swiglu = 0 stacks n (1..3) matrices (q/k/v), each written to its out[i]; swiglu = 1
+// takes n = 2 (gate, up; m[0] == m[1]) and writes silu(gate) * up to out[0]. The same
+// dots and fold as one launch per matrix, so the same bits. Returns 1 — nothing done —
+// where that kernel would not be the one a single call picks (short batch, pre-sm_80,
+// its switches off), for the caller to run the matrices one by one; 0 on success.
+extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *const *w,
+                                        float *const *out, const int *m, const float *x, int K,
+                                        int N, int swiglu) {
+    if (!s || !w || !out || !m || !x || n < 1 || n > 3 || K <= 0 || N <= 0 || (K % 256) != 0)
+        return -1;
+    if (swiglu && (n != 2 || m[0] != m[1])) return -1;
+    for (int i = 0; i < n; ++i)
+        if (!w[i] || !out[i] || m[i] <= 0) return -1;
+    // RUSTLLAMA_GEMM_Q4K_GROUP=0 declines every group (one launch per matrix again).
+    static int grp_on = -1;
+    if (grp_on < 0) {
+        const char *ge = std::getenv("RUSTLLAMA_GEMM_Q4K_GROUP");
+        grp_on = (ge && ge[0] == '0') ? 0 : 1;
+    }
+    if (!grp_on) return 1;
+    int sb_on = 0, sb_min_n = 96, cc = 0, sms = 0;
+    rsl_q4k_sb_cfg(&sb_on, &sb_min_n);
+    rsl_dev_caps(s->device, &cc, &sms);
+    if (!rsl_q4k_direct_on() || !rsl_q4k_fast_on() || !sb_on || cc < 8 || N < sb_min_n) return 1;
+    cudaSetDevice(s->device);
+    const size_t ne = (size_t)N * K, nsub = (size_t)N * (K / 32);
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, nsub) != 0) return -2;
+    RslSbGroup g = {};
+    int tiles = 0;
+    for (int i = 0; i < n; ++i) {
+        g.w[i] = (const unsigned char *)w[i];
+        g.out[i] = out[i];
+        g.m[i] = m[i];
+        g.tiles[i] = swiglu ? (m[i] + 63) / 64 : (m[i] + 127) / 128;
+        if (!swiglu) tiles += g.tiles[i];
+    }
+    if (swiglu) tiles = g.tiles[0];
+    rsl_q4k_quant(s, x, ne, true);
+    const bool ok =
+        swiglu ? rsl_q4k_sb_launch<2>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K,
+                                      N, nullptr)
+               : rsl_q4k_sb_launch<1>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K,
+                                      N, nullptr);
+    if (!ok) return 1;
+    return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
 }
 
 // ============================================================

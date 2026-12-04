@@ -7164,6 +7164,123 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in
+    // registers) must give exactly the bits of one launch per matrix (+ silu_mul). Row
+    // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.
+    {
+        let name = "gemm:q4_k_group";
+        let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
+        let (gk, gn) = (2560usize, 200usize);
+        let ms = [512usize, 136, 120];
+        let mf = 700usize;
+        let x: Vec<f32> = gen_x(gn * gk, 977);
+        let wsrc: Vec<Vec<u8>> = ms
+            .iter()
+            .chain(std::iter::once(&mf))
+            .chain(std::iter::once(&mf))
+            .enumerate()
+            .map(|(i, &m)| gen_quant_bytes(layout, m, gk, 0x6100 + i as u32))
+            .collect();
+        let verdict: Result<String, (&str, String)>;
+        let dev: Option<Vec<ck::CudaDeviceBuffer>> = wsrc
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
+            .collect();
+        let xb = cu_upload_f32(&stream, &x);
+        let outs: Option<Vec<ck::CudaDeviceBuffer>> =
+            [ms[0], ms[1], ms[2], mf, mf, mf, ms[0], ms[1], ms[2], mf]
+                .iter()
+                .map(|&m| ck::CudaDeviceBuffer::alloc(&stream, gn * m * 4))
+                .collect();
+        match (dev, xb, outs) {
+            (Some(wd), Some(xb), Some(mut ob)) => {
+                let xp = xb.as_ptr() as *const f32;
+                let op: Vec<*mut f32> = ob.iter_mut().map(|b| b.as_mut_ptr() as *mut f32).collect();
+                // SAFETY: device buffers sized above on `stream`.
+                let res = unsafe {
+                    (|| -> Result<bool, ck::CudaError> {
+                        // Reference: one call per matrix, then silu(gate) * up.
+                        for i in 0..3 {
+                            ck::gemm_q4_k_w8a8_tc(
+                                &stream,
+                                wd[i].as_ptr(),
+                                xp,
+                                op[i],
+                                ms[i],
+                                gk,
+                                gn,
+                            )?;
+                        }
+                        ck::gemm_q4_k_w8a8_tc(&stream, wd[3].as_ptr(), xp, op[3], mf, gk, gn)?;
+                        ck::gemm_q4_k_w8a8_tc(&stream, wd[4].as_ptr(), xp, op[4], mf, gk, gn)?;
+                        ck::silu_mul_f32(&stream, op[3], op[4], op[5], gn * mf)?;
+                        // Grouped.
+                        let a = ck::gemm_q4_k_group(
+                            &stream,
+                            &[wd[0].as_ptr(), wd[1].as_ptr(), wd[2].as_ptr()],
+                            &[op[6], op[7], op[8]],
+                            &ms,
+                            xp,
+                            gk,
+                            gn,
+                            false,
+                        )?;
+                        let b = ck::gemm_q4_k_group(
+                            &stream,
+                            &[wd[3].as_ptr(), wd[4].as_ptr()],
+                            &[op[9], op[9]],
+                            &[mf, mf],
+                            xp,
+                            gk,
+                            gn,
+                            true,
+                        )?;
+                        Ok(a && b)
+                    })()
+                };
+                match res {
+                    Err(e) => verdict = Err(("KERNEL_ERR", format!("{e}"))),
+                    Ok(false) => {
+                        verdict = Err((
+                            "SKIP",
+                            "grouped kernel not used here (pre-sm_80 or switched off)".into(),
+                        ))
+                    }
+                    Ok(true) => {
+                        let mut worst = 0f64;
+                        for (r, g, m) in [(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2]), (5, 9, mf)] {
+                            let a = cu_download_f32(&ob[r], gn * m);
+                            let b = cu_download_f32(&ob[g], gn * m);
+                            for (p, q) in a.iter().zip(&b) {
+                                if p.to_bits() != q.to_bits() {
+                                    worst = worst.max(((p - q).abs() / p.abs().max(1e-6)) as f64);
+                                    if worst == 0.0 {
+                                        worst = f64::MIN_POSITIVE;
+                                    }
+                                }
+                            }
+                        }
+                        verdict = if worst == 0.0 {
+                            Ok("bit-identical to per-matrix launches (qkv 512/136/120, swiglu 700; n=200)".into())
+                        } else {
+                            Err((
+                                "MISCOMPUTE",
+                                format!("differs from per-matrix launches: max_rel={worst:.3e}"),
+                            ))
+                        };
+                    }
+                }
+            }
+            _ => verdict = Err(("KERNEL_ERR", "device-alloc-failed".into())),
+        }
+        let (status, detail) = match verdict {
+            Ok(d) => ("OK", d),
+            Err((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
     // ---- Q4_K int8 tensor-core GEMM (verdict: gemm:q4_k_w8a8_tc, W8A8 LOSSY) ----
     // Two-part gate: (1) correctness vs the FAIR W8A8 reference (the SAME per-32
     // int8 activation round-trip, then the f32 Q4_K matvec — int8 TC math is
