@@ -4719,6 +4719,16 @@ __global__ void __launch_bounds__(64)
         if (sb0 < sb1 && wrow0 + i * 4 + lr < M)
             nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)sb0 * 144);
     }
+    // The rows' headers ride one super-block ahead as well. Loaded where they are used,
+    // they put a cache round trip at the head of every super-block's dependency chain:
+    // 37.6 -> 33.4 us for the 9728x2560 FFN weight at 8 tokens (microbenchmark, RTX 3070 Ti).
+    // 144-byte super-blocks on a 16-aligned base: aligned 16-byte loads.
+    uint4 hn[NR];
+#pragma unroll
+    for (int q = 0; q < NR; ++q)
+        hn[q] = (sb0 < sb1 && row0 + q * 8 < M)
+                    ? *reinterpret_cast<const uint4 *>(wb + q * rstr + (size_t)sb0 * 144)
+                    : make_uint4(0u, 0u, 0u, 0u);
     for (int sbi = sb0; sbi < sb1; ++sbi) {
         const size_t sboff = (size_t)sbi * 144;
         // This super-block's nibbles into the slab (waits for its loads here)...
@@ -4733,16 +4743,17 @@ __global__ void __launch_bounds__(64)
                     nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + sboff + 144);
         }
 #pragma unroll
-        for (int q = 0; q < NR; ++q)
-            if (row0 + q * 8 < M) {
-                // 144-byte super-blocks on a 16-aligned base: an aligned 16-byte load.
-                const uint4 h = *reinterpret_cast<const uint4 *>(wb + q * rstr + sboff);
-                hd[q] = rsl_f16_bits_to_f32((unsigned short)(h.x & 0xFFFFu));
-                hm[q] = rsl_f16_bits_to_f32((unsigned short)(h.x >> 16));
-                hy[q] = h.y;
-                hz[q] = h.z;
-                hw[q] = h.w;
-            }
+        for (int q = 0; q < NR; ++q) {
+            const uint4 h = hn[q]; // rows past M: zeros (d = dmin = 0)
+            hd[q] = rsl_f16_bits_to_f32((unsigned short)(h.x & 0xFFFFu));
+            hm[q] = rsl_f16_bits_to_f32((unsigned short)(h.x >> 16));
+            hy[q] = h.y;
+            hz[q] = h.z;
+            hw[q] = h.w;
+            if (sbi + 1 < sb1 && row0 + q * 8 < M)
+                hn[q] = *reinterpret_cast<const uint4 *>(wb + q * rstr + sboff + 144);
+        }
+#pragma unroll
       for (int pp = 0; pp < 4; ++pp) {
         const int gt = sbi * 8 + pp * 2;
         const int so = pp * 2; // 0, 2, 4, 6
@@ -4755,14 +4766,14 @@ __global__ void __launch_bounds__(64)
             nbw[q][1] = v.y;
         }
         const int sh = (so & 3) * 8; // bit offset of this tile's first sub-block scale byte
-        // WIDE (the 2-fragment, 9-16 token instantiation): this tile's per-token scales /
-        // sums for both sub-blocks in one 8-byte load each (gt is even and a token row is
-        // spr floats, spr even: 8-byte aligned), and each sub-block's B operands in one
-        // 8-byte load per fragment — fewer than half the load instructions. It was bound by
-        // its L1 request rate (a deeper K-split, i.e. more warps, did not help): gate/up at
-        // 16 tokens 65.4 -> 61.0 us. The 1-fragment instantiation keeps the narrow loads: the
-        // extra registers cost it blocks per SM, which it needs more (8 tokens: 47 -> 57 us).
-        constexpr bool WIDE = CF >= 2;
+        // WIDE: this tile's per-token scales / sums for both sub-blocks in one 8-byte load
+        // each (gt is even and a token row is spr floats, spr even: 8-byte aligned), and each
+        // sub-block's B operands in one 8-byte load per fragment — fewer than half the load
+        // instructions. Bound by its L1 request rate (a deeper K-split, i.e. more warps, did
+        // not help): gate/up at 16 tokens 65.4 -> 61.0 us. The 1-fragment instantiation used
+        // to keep the narrow loads, when it needed every block per SM it could hold (8 tokens:
+        // 47 -> 57 us); with the headers prefetched and one warp per block it is wide too.
+        constexpr bool WIDE = true;
         float2 xsp[CF][2];
         int2 xmp[CF][2];
         if (WIDE) {
@@ -5165,10 +5176,10 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             q4k_part_max = pe ? std::atoi(pe) : 64;
             if (q4k_part_max > 64) q4k_part_max = 64; // PART stages 64 columns
         }
-        // Up to 16 tokens: the register-direct kernel (see it). It aims for
-        // RUSTLLAMA_GEMM_Q4K_REG_BLOCKS blocks in flight (default 20 per SM: 16 warps
-        // resident at its register count, the rest queued behind them);
-        // RUSTLLAMA_GEMM_Q4K_REG=0 keeps every short batch on the staged kernel.
+        // Up to 16 tokens: the register-direct kernel (see it), one warp per block. Its
+        // K-split aims for RUSTLLAMA_GEMM_Q4K_REG_BLOCKS blocks in flight (default: what the
+        // SMs hold at its register count); RUSTLLAMA_GEMM_Q4K_REG=0 keeps every short batch
+        // on the staged kernel.
         static int q4k_reg = -1, q4k_reg_blocks = -1;
         if (q4k_reg < 0) {
             const char *re1 = std::getenv("RUSTLLAMA_GEMM_Q4K_REG");
@@ -5187,13 +5198,25 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         int q4k_sb = 0, q4k_sb_min_n = 96;
         rsl_q4k_sb_cfg(&q4k_sb, &q4k_sb_min_n);
         if (want_reg && dev_cc >= 8) {
-            // Blocks to aim for in flight (the K-split target). The 2-fragment (9-16 token)
-            // instantiation wants far fewer — longer K walks per warp, fewer partials to
-            // write and reduce: 16 tokens 13.25 -> 12.46 ms on an RTX 3070 Ti at 5 per SM,
-            // flat to 6, worse past 7; the 1-fragment one is best at 20.
-            const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : (N <= 8 ? 20 : 5) * dev_sms;
+            // One warp per block, the K-split aimed at the warps the SMs hold at once (the
+            // kernel's register count decides that; asked of the runtime once per
+            // instantiation). A weight with enough 32-row tiles to fill them walks whole rows
+            // — no partial sums, no reduce launch.
+            static int reg_occ[2] = {0, 0};
+            const int ci = N <= 8 ? 0 : 1;
+            if (reg_occ[ci] == 0) {
+                int nb = 0;
+                if (ci == 0)
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &nb, gemm_q4_k_w8a8_mma_reg_kernel<1>, 32, 0);
+                else
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &nb, gemm_q4_k_w8a8_mma_reg_kernel<2>, 32, 0);
+                reg_occ[ci] = nb > 0 ? nb : 8;
+            }
+            const int cap = q4k_reg_blocks > 0 ? q4k_reg_blocks : reg_occ[ci] * dev_sms;
             const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
-            const int rb = (M + 63) / 64;
+            const int rb = (M + 31) / 32;
             int kchunk = nT;
             int ks = rsl_gemm_ksplit_plan(rb, nT, cap, &kchunk);
             if (ks > 1 && !rsl_gemm_ensure_kpart(s, (size_t)ks * N * M)) {
@@ -5202,7 +5225,7 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             }
             float *dst = ks > 1 ? s->q4k_kpart : out;
             dim3 greg((unsigned)rb, (unsigned)ks);
-            dim3 breg(32, 2);
+            dim3 breg(32, 1);
             const unsigned char *wu = (const unsigned char *)w;
             if (N <= 8)
                 gemm_q4_k_w8a8_mma_reg_kernel<1><<<greg, breg, 0, s->stream>>>(

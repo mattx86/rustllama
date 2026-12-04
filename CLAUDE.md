@@ -483,9 +483,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 16 tokens or fewer on the staged
   short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
-  block barriers; 15.7 -> 12.9 ms for an 8-token prefill of Qwen3-4B on an RTX 3070 Ti).
-  `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n>` overrides its K-split target (default 20 blocks
-  per SM). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
+  block barriers, each row's next super-block header prefetched with its nibbles, one warp
+  per block; 15.7 -> 8.6 ms for an 8-token prefill of Qwen3-4B on an RTX 3070 Ti).
+  `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n>` overrides its K-split target (default: the blocks
+  the SMs hold at its register count — a weight with enough 32-row tiles walks whole rows,
+  no K-split). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
   (the int8 repack path; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
