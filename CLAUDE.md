@@ -488,6 +488,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_GEMM_SILU_FUSED=0` — keep SwiGLU's `silu(gate) * up` as its own pass
   (default: the super-block Q4_K kernel computing `up` applies it as it stores its
   result; same values; 512 tokens 106.3 -> 105.0 ms).
+- `RUSTLLAMA_FLASH_PREFILL_GQA=0` — step CUDA prefill attention over the f16 K/V mirror
+  back to the per-head FA2 kernel (default on sm_80+ for head_dim 128: one block per
+  64 (position, head) rows of ONE kv head's GQA group, so the group shares each K/V tile;
+  32-key cp.async double-buffered tiles, ldmatrix operands; 304 -> 96 us per layer at 512
+  tokens, 2048-token prefill 461 -> 384 ms; lossy like FA2 — fp16 Q/P, graded by
+  `attn:prefill_tc_f16kv`, same error vs the CPU reference as FA2).
 - `RUSTLLAMA_QUANT_HOLD=0` — let every int8 prefill GEMM quantize its own input again
   (default: q/k/v share one activation quantization, gate/up another — 5 launches per
   layer down to 2; same values).

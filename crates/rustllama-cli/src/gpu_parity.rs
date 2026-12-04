@@ -9679,6 +9679,118 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             }
         }
 
+        // attn:prefill_tc_f16kv — the TC prefill launcher over an f16 K/V mirror, which is
+        // what the device-resident prefill block runs (the probe below uses an f32
+        // history). Covers the shapes the GQA-grouped kernel splits on: group sizes 4, 8
+        // and 1, a partly filled last position block, a cached prefix (kv_len_base > 0),
+        // and window + softcap. K/V are rounded to f16 on the host so the CPU reference
+        // sees the same values; Q is sharpened (x3) so the softmax is not near-uniform.
+        {
+            // (n_heads, n_kv_heads, kv_base, n_new, window, softcap)
+            let cases: [(usize, usize, usize, usize, i32, f32); 5] = [
+                (32, 8, 0, 200, 0, 0.0),
+                (32, 8, 61, 77, 40, 0.0),
+                (32, 8, 5, 45, 0, 50.0),
+                (32, 4, 3, 50, 0, 0.0),
+                (16, 16, 0, 33, 0, 0.0),
+            ];
+            let (hd, max_ctx) = (128usize, 320usize);
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let mut err: Option<String> = None;
+            for (ci, &(nh, nkv, base, nn, win, cap)) in cases.iter().enumerate() {
+                let qv: Vec<f32> = gen_x(nn * nh * hd, 101 + ci as u32)
+                    .iter()
+                    .map(|x| x * 3.0)
+                    .collect();
+                let kf: Vec<f32> = gen_x(nkv * max_ctx * hd, 103 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let vf: Vec<f32> = gen_x(nkv * max_ctx * hd, 107 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let to_f16 = |x: &[f32]| -> Vec<u8> {
+                    x.iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect()
+                };
+                let mut cpu = vec![0f32; nn * nh * hd];
+                k::gqa_attention_flash_prefill_capped_windowed(
+                    &qv,
+                    &kf,
+                    &vf,
+                    &mut cpu,
+                    nh,
+                    nkv,
+                    hd,
+                    max_ctx,
+                    base,
+                    nn,
+                    win as usize,
+                    cap,
+                );
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    cu_upload_f32(&stream, &qv),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&kf)),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&vf)),
+                    ck::CudaDeviceBuffer::alloc(&stream, nn * nh * hd * 4),
+                ) else {
+                    err = Some("alloc".to_string());
+                    break;
+                };
+                // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device;
+                // base + nn <= max_ctx.
+                let res = unsafe {
+                    ck::flash_attn_prefill_f16_tc(
+                        &stream,
+                        qb.as_ptr() as *const f32,
+                        kb.as_ptr() as *const f32,
+                        vb.as_ptr() as *const f32,
+                        ob.as_mut_ptr() as *mut f32,
+                        nh,
+                        nkv,
+                        hd,
+                        max_ctx,
+                        base,
+                        nn,
+                        win,
+                        cap,
+                        true,
+                    )
+                };
+                if let Err(e) = res {
+                    err = Some(format!("case {ci}: {e}"));
+                    break;
+                }
+                let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(max_rel);
+            }
+            match err {
+                Some(e) => {
+                    cu_emit("attn:prefill_tc_f16kv", "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    // fp16 Q and P: graded like attn:prefill_tc, on the worst case.
+                    let key: &'static str = if worst_cos > 0.999 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        "attn:prefill_tc_f16kv",
+                        key,
+                        &format!(
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1, prefix, swa40, cap50)"
+                        ),
+                    );
+                }
+            }
+        }
+
         // Timing: the warp-cooperative FA-2 prefill kernel at a REALISTIC prefill
         // shape (the parity tile above is 6 tokens — too small to time past launch
         // overhead). Reports the kernel's on-device cost + its speedup over the

@@ -12722,6 +12722,235 @@ __global__ void __launch_bounds__(NW * 32, MINBLK) flash_attn_prefill_fa2_kernel
 #endif
 }
 
+// GQA-GROUPED prefill attention (head_dim 128, f16 K/V mirror, sm_80+). The FA2 kernel
+// above gives each query head its own blocks, so the 4 heads of a GQA group each stream
+// the same K/V; it stages a 16-key tile per barrier pair with one 2-byte load per thread
+// per element, and its shared tiles have a 256-byte row pitch, which puts the 8 rows of
+// every fragment load in one bank group (8-way conflicts; V's operand is gathered from 4
+// separate 2-byte loads). 309 us per layer at 512 tokens of Qwen3-4B on an RTX 3070 Ti.
+// Here:
+//  * a block's 64 rows are (query position, head) pairs of ONE kv head's group: row r =
+//    position q0 + r / G, head kv_h * G + r % G (G = n_gqa, dividing 64), so the group
+//    shares every K/V tile and a block covers 64 / G positions (finer causal tiles);
+//  * K/V tiles of 32 keys, double-buffered and staged by 16-byte cp.async, rows 272
+//    bytes apart, operands fetched with ldmatrix (.trans for V) — conflict-free;
+//  * Q fragments are read once from global into registers; O accumulates in registers
+//    across the tiles, rescaled per row by the online softmax;
+//  * the blocks with the most keys (the last positions) start first.
+// Same masks as the FA2 kernel (causal, window, softcap, rows past n_new), same f16
+// P / f32 accumulate precision; summation order differs, so it is graded against the
+// CPU reference (`attn:prefill_tc_f16kv`) rather than bit-compared.
+constexpr int RSL_FA3_KT = 32;   // keys per tile
+constexpr int RSL_FA3_P = 136;   // row pitch, halves (128 used)
+constexpr size_t RSL_FA3_SMEM = (size_t)2 * 2 * RSL_FA3_KT * RSL_FA3_P * sizeof(half); // 34.8 KB
+__device__ __forceinline__ void rsl_ldsm_x4(unsigned &r0, unsigned &r1, unsigned &r2,
+                                            unsigned &r3, const void *p) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(a));
+}
+__device__ __forceinline__ void rsl_ldsm_x4_t(unsigned &r0, unsigned &r1, unsigned &r2,
+                                              unsigned &r3, const void *p) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(a));
+}
+__device__ __forceinline__ void rsl_mma_f16(float (&c)[4], unsigned a0, unsigned a1,
+                                            unsigned a2, unsigned a3, unsigned b0,
+                                            unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
+    const float *__restrict__ q, const half *__restrict__ k, const half *__restrict__ v,
+    float *__restrict__ out, int n_heads, int G, int max_ctx, int kv_len_base, int n_new,
+    float scale, int window, float softcap) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int D = 128, KT = RSL_FA3_KT, P = RSL_FA3_P;
+    extern __shared__ __align__(16) unsigned char fa3_smem[];
+    half *Ks = reinterpret_cast<half *>(fa3_smem);      // [2][KT][P]
+    half *Vs = Ks + 2 * KT * P;                         // [2][KT][P]
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, t4 = lane & 3;
+    const int ppb = 64 / G;                                  // positions per block
+    const int q0 = (gridDim.x - 1 - blockIdx.x) * ppb;       // longest blocks first
+    const int kv_h = blockIdx.y;
+
+    // This lane's two rows (gid, gid + 8 of the warp's 16).
+    int pos[2], head[2], p_self[2], t_start[2];
+    bool valid[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = warp * 16 + gid + 8 * r;
+        pos[r] = q0 + row / G;
+        head[r] = kv_h * G + row % G;
+        valid[r] = pos[r] < n_new;
+        p_self[r] = kv_len_base + pos[r];
+        t_start[r] = (window > 0 && p_self[r] - window + 1 > 0) ? p_self[r] - window + 1 : 0;
+    }
+    // Q fragments for all 8 d-chunks, f32 -> f16 once.
+    unsigned qa[8][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float *qr = q + ((size_t)min(pos[r], n_new - 1) * n_heads + head[r]) * D;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            float2 lo = *reinterpret_cast<const float2 *>(qr + c * 16 + 2 * t4);
+            float2 hi = *reinterpret_cast<const float2 *>(qr + c * 16 + 8 + 2 * t4);
+            if (!valid[r]) lo = hi = make_float2(0.f, 0.f);
+            qa[c][r] = rsl_pack2h(__float2half(lo.x), __float2half(lo.y));
+            qa[c][2 + r] = rsl_pack2h(__float2half(hi.x), __float2half(hi.y));
+        }
+    }
+
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m2[2] = {-INFINITY, -INFINITY}, l2[2] = {0.f, 0.f};
+
+    // Key range of the block: up to its last real position; from the earliest key any of
+    // its rows can see under a window.
+    const int last_pos = min(q0 + ppb - 1, n_new - 1);
+    const int t_hi = kv_len_base + last_pos;
+    int t_lo = 0;
+    if (window > 0) {
+        const int lo = kv_len_base + q0 - window + 1;
+        t_lo = lo > 0 ? (lo / KT) * KT : 0;
+    }
+    const size_t kvbase = (size_t)kv_h * max_ctx * D;
+    // Stage the tile of keys [t0, t0 + KT) into buffer b: 512 16-byte pieces per array,
+    // 4 + 4 per thread. Keys past t_hi are zero (never attended; keeps NaN out of P·V).
+    auto stage = [&](int t0, int b) {
+        half *kd = Ks + b * KT * P, *vd = Vs + b * KT * P;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int e = tid + 128 * j, row = e >> 4, col = (e & 15) * 8;
+            const int t = t0 + row;
+            if (t <= t_hi) {
+                const size_t off = kvbase + (size_t)t * D + col;
+                __pipeline_memcpy_async(kd + row * P + col, k + off, 16);
+                __pipeline_memcpy_async(vd + row * P + col, v + off, 16);
+            } else {
+                *reinterpret_cast<int4 *>(kd + row * P + col) = make_int4(0, 0, 0, 0);
+                *reinterpret_cast<int4 *>(vd + row * P + col) = make_int4(0, 0, 0, 0);
+            }
+        }
+    };
+    const int n_tiles = t_hi >= t_lo ? (t_hi - t_lo) / KT + 1 : 0;
+    if (n_tiles > 0) stage(t_lo, 0);
+    __pipeline_commit();
+    for (int it = 0; it < n_tiles; ++it) {
+        const int b = it & 1, t0 = t_lo + it * KT;
+        if (it + 1 < n_tiles) {
+            stage(t0 + KT, b ^ 1);
+            __pipeline_commit();
+            __pipeline_wait_prior(1);
+        } else {
+            __pipeline_wait_prior(0);
+        }
+        __syncthreads();
+        const half *kb = Ks + b * KT * P, *vb = Vs + b * KT * P;
+
+        // S = Q K^T for 32 keys: 4 n-tiles of 8 keys.
+        float sacc[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sacc[j][0] = sacc[j][1] = sacc[j][2] = sacc[j][3] = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+#pragma unroll
+            for (int kp = 0; kp < 2; ++kp) {
+                unsigned b0, b1, b2, b3;
+                rsl_ldsm_x4(b0, b1, b2, b3,
+                            kb + (kp * 16 + (lane & 7) + (lane >> 4) * 8) * P + c * 16 +
+                                ((lane >> 3) & 1) * 8);
+                rsl_mma_f16(sacc[2 * kp], qa[c][0], qa[c][1], qa[c][2], qa[c][3], b0, b1);
+                rsl_mma_f16(sacc[2 * kp + 1], qa[c][0], qa[c][1], qa[c][2], qa[c][3], b2, b3);
+            }
+        }
+        // Online softmax per row (FA2 kernel's expressions).
+        unsigned pa[2][4];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float sv[8];
+            float lm = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int kpos = t0 + j * 8 + 2 * t4 + e;
+                    float x = sacc[j][2 * r + e] * scale;
+                    if (softcap > 0.f) x = softcap * tanhf(x / softcap);
+                    const bool ok = valid[r] && kpos <= p_self[r] && kpos >= t_start[r];
+                    sv[j * 2 + e] = ok ? x : -INFINITY;
+                    lm = fmaxf(lm, sv[j * 2 + e]);
+                }
+            lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 1));
+            lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 2));
+            const float m_old = m2[r];
+            const float m_new = fmaxf(m_old, lm);
+            const float rescale = isfinite(m_old) ? __expf(m_old - m_new) : 0.f;
+            float ls = 0.f;
+            float e8[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                e8[i] = isfinite(sv[i]) ? __expf(sv[i] - m_new) : 0.f;
+                ls += e8[i];
+            }
+            ls += __shfl_xor_sync(0xffffffffu, ls, 1);
+            ls += __shfl_xor_sync(0xffffffffu, ls, 2);
+            l2[r] = l2[r] * rescale + ls;
+            m2[r] = m_new;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                o[i][2 * r] *= rescale;
+                o[i][2 * r + 1] *= rescale;
+            }
+            // P as the A operand: k-step ks covers keys 16ks..16ks+15 = n-tiles 2ks, 2ks+1.
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                pa[ks][r] = rsl_pack2h(__float2half(e8[4 * ks]), __float2half(e8[4 * ks + 1]));
+                pa[ks][2 + r] =
+                    rsl_pack2h(__float2half(e8[4 * ks + 2]), __float2half(e8[4 * ks + 3]));
+            }
+        }
+        // O += P V: 2 k-steps of 16 keys x 16 n-tiles of 8 d.
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+            for (int dp = 0; dp < 8; ++dp) {
+                unsigned b0, b1, b2, b3;
+                rsl_ldsm_x4_t(b0, b1, b2, b3,
+                              vb + (ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * P + dp * 16 +
+                                  (lane >> 4) * 8);
+                rsl_mma_f16(o[2 * dp], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
+                rsl_mma_f16(o[2 * dp + 1], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b2, b3);
+            }
+        }
+        __syncthreads(); // buffer b is restaged two tiles later
+    }
+
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if (!valid[r]) continue;
+        const float inv = l2[r] > 0.f ? 1.f / l2[r] : 0.f;
+        float *orow = out + ((size_t)pos[r] * n_heads + head[r]) * D;
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            *reinterpret_cast<float2 *>(orow + i * 8 + 2 * t4) =
+                make_float2(o[i][2 * r] * inv, o[i][2 * r + 1] * inv);
+    }
+#else
+    (void)q; (void)k; (void)v; (void)out; (void)n_heads; (void)G; (void)max_ctx;
+    (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
+#endif
+}
+
 // Launcher for the TC flash-attn prefill. Same signature as the scalar
 // `rsl_cuda_flash_attn_prefill_f32`; returns -1 (→ Rust falls back to the scalar
 // kernel) when head_dim is not 16-aligned or the shape is otherwise unsupported.
@@ -12758,6 +12987,24 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
         if (fa2_env == -2) {
             const char *e = std::getenv("RUSTLLAMA_FLASH_PREFILL_FA2");
             fa2_env = (e && e[0] == '0') ? 0 : 1; // DEFAULT ON for HD==128
+        }
+        // GQA-grouped kernel (see it): f16 K/V mirror, a group size dividing 64, sm_80+.
+        // RUSTLLAMA_FLASH_PREFILL_GQA=0 keeps the FA2 kernel.
+        static int gqa_env = -1;
+        if (gqa_env < 0) {
+            const char *e = std::getenv("RUSTLLAMA_FLASH_PREFILL_GQA");
+            gqa_env = (e && e[0] == '0') ? 0 : 1;
+        }
+        int dev_cc = 0, dev_sms = 0;
+        rsl_dev_caps(s->device, &dev_cc, &dev_sms);
+        if (gqa_env && D == 128 && kv_f16 && dev_cc >= 8 && n_gqa <= 64 && (64 % n_gqa) == 0 &&
+            (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) == 0) {
+            const int ppb = 64 / n_gqa;
+            dim3 g3((unsigned)((n_new + ppb - 1) / ppb), (unsigned)n_kv_heads);
+            flash_attn_prefill_gqa_kernel<<<g3, 128, RSL_FA3_SMEM, s->stream>>>(
+                q, (const half *)k, (const half *)v, out, n_heads, n_gqa, max_ctx, kv_len_base,
+                n_new, scale, window, softcap);
+            return rsl_cuda_check("rsl_cuda_flash_attn_prefill_gqa");
         }
         if (fa2_env && D == 128) {
             constexpr int NWF = 4;
