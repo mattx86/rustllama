@@ -534,6 +534,10 @@ struct rsl_cuda_stream {
     const float *q4k_hold_x = nullptr;
     size_t q4k_hold_ne = 0;
     bool q4k_hold_armed = false;
+    // SwiGLU epilogue for the NEXT batched GEMM (rsl_cuda_gemm_arm_silu_gate): the gate
+    // activations it should fold into its output, and whether a kernel did.
+    const float *gemm_silu_gate = nullptr;
+    bool gemm_silu_done = false;
     // K-split partial sums of the short-batch direct Q4_K GEMM ([ks][n][m] floats).
     float *q4k_kpart = nullptr;
     size_t q4k_kpart_cap = 0; // floats
@@ -2210,6 +2214,35 @@ extern "C" void rsl_cuda_q4k_quant_hold(rsl_cuda_stream *s, int on) {
     s->q4k_hold_ne = 0;
 }
 
+// SwiGLU epilogue. The FFN computes silu(gate) * up from two GEMM outputs, which used to
+// be a third kernel reading both (2 x n*d_ff floats) and writing the product: 108 us per
+// layer at 512 tokens of a d_ff = 9728 model, bound by memory, not arithmetic. A GEMM
+// kernel that supports it can instead apply `silu(gate[i]) * acc` (the same expression
+// as silu_mul_f32_kernel, so the same bits) as it stores its result: one read of `gate`
+// and one write where there were two reads and two writes.
+//   arm(gate)  — offer the epilogue to the next batched GEMM on this stream;
+//   take()     — 1 if that GEMM applied it (its output IS silu(gate) * up), 0 if it took
+//                a kernel without the epilogue (its output is plain `up`; the caller
+//                runs silu_mul). Always disarms.
+// RUSTLLAMA_GEMM_SILU_FUSED=0 never arms.
+extern "C" void rsl_cuda_gemm_arm_silu_gate(rsl_cuda_stream *s, const float *gate) {
+    if (!s) return;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_SILU_FUSED");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    s->gemm_silu_gate = enabled ? gate : nullptr;
+    s->gemm_silu_done = false;
+}
+extern "C" int rsl_cuda_gemm_take_silu_done(rsl_cuda_stream *s) {
+    if (!s) return 0;
+    const int done = s->gemm_silu_done ? 1 : 0;
+    s->gemm_silu_gate = nullptr;
+    s->gemm_silu_done = false;
+    return done;
+}
+
 // K-split plan for a SHORT-batch GEMM (one token tile, so grid.y is free to carry a
 // split of K): `rb` row blocks, `nT` K-tiles (a multiple of 4), `cap` = blocks the SMs
 // hold at once for that kernel. Returns the split count and sets *kchunk (tiles per
@@ -3810,7 +3843,8 @@ __global__ void __launch_bounds__(16 * 32, 1)
     gemm_q4_k_w8a8_mma_sb_kernel(const unsigned char *__restrict__ w,
                                  const signed char *__restrict__ xq,
                                  const float *__restrict__ xs, const int *__restrict__ xsum,
-                                 float *__restrict__ out, int M, int K, int N) {
+                                 float *__restrict__ out, int M, int K, int N,
+                                 const float *__restrict__ gate) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 128, BN = 128, RF = 2, CF = 4;
     constexpr int NP = RSL_Q4K_SB_NP, BP = RSL_Q4K_SB_BP, SP = RSL_Q4K_SB_SP;
@@ -4017,7 +4051,18 @@ __global__ void __launch_bounds__(16 * 32, 1)
                 const int rl = (e >> 1) ? gid + 8 : gid;
                 const int mg = rowBase + wrow0 + rf * 16 + rl;
                 const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
-                if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[rf][cf][e];
+                if (mg < M && ng < N) {
+                    const size_t oi = (size_t)ng * M + mg;
+                    float v = cacc[rf][cf][e];
+                    if (gate) {
+                        // SwiGLU epilogue (see rsl_cuda_gemm_arm_silu_gate): this GEMM
+                        // is `up`; store silu(gate) * up, silu_mul_f32_kernel's expression.
+                        const float xv = gate[oi];
+                        const float silu = xv / (1.0f + expf(-xv));
+                        v = silu * v;
+                    }
+                    out[oi] = v;
+                }
             }
 #endif
 }
@@ -4551,8 +4596,11 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             }
             if (sb_ok) {
                 dim3 gsb((unsigned)((N + 127) / 128), (unsigned)((M + 127) / 128));
+                // An armed SwiGLU epilogue is applied by this kernel (and only this one).
+                const float *gate = s->gemm_silu_gate;
+                if (gate) s->gemm_silu_done = true;
                 gemm_q4_k_w8a8_mma_sb_kernel<<<gsb, dim3(32, 16), RSL_Q4K_SB_SMEM, s->stream>>>(
-                    (const unsigned char *)w, xq, xs, xsum, out, M, K, N);
+                    (const unsigned char *)w, xq, xs, xsum, out, M, K, N, gate);
             } else {
                 gemm_q4_k_w8a8_mma_direct_kernel<true><<<gmma, bmma, 0, s->stream>>>(
                     (const unsigned char *)w, xq, xs, xsum, out, M, K, N, 0);

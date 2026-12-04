@@ -1346,6 +1346,8 @@ extern "C" {
     // Force for the register-direct small-batch GEMMs (1 on / 0 staged / -1 env default).
     fn rsl_cuda_set_gemm_small_reg(v: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
+    fn rsl_cuda_gemm_arm_silu_gate(s: *mut RslCudaStreamRaw, gate: *const f32);
+    fn rsl_cuda_gemm_take_silu_done(s: *mut RslCudaStreamRaw) -> c_int;
     // Override for the Q4_K MMVQ decode rows-per-block body (1/2/4; else clears to the
     // env/default 2). accel pushes the per-system `matvec:q4_k_rows4` verdict decision.
     fn rsl_cuda_set_q4k_rows(v: c_int);
@@ -8464,6 +8466,48 @@ impl CudaMatvecCache {
         self.kv_mirror_f16 = enabled;
     }
 
+    /// The prefill block's SwiGLU head: `act = silu(W_gate x) * (W_up x)` for `n` rows of
+    /// `x` (device, `[n, d_model]`), into `act` (`[n, d_ff]`); `gate_out` is scratch for
+    /// the gate projection. gate and up read the same input, so they share one activation
+    /// quantization ([`QuantHold`]); and the `up` GEMM is offered the SwiGLU epilogue — a
+    /// kernel that takes it stores `silu(gate) * up` directly, otherwise `up` lands in
+    /// `act` and the separate `silu_mul` pass runs over it in place. Same values either
+    /// way.
+    ///
+    /// # Safety
+    /// Device pointers sized as above; weights as for
+    /// [`Self::matvec_packed_batched_dev_io`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn ffn_gate_up_act(
+        &mut self,
+        wg: (CudaPackedKind, usize, &[u8]),
+        wu: (CudaPackedKind, usize, &[u8]),
+        x: *const f32,
+        gate_out: *mut f32,
+        act: *mut f32,
+        d_ff: usize,
+        d_model: usize,
+        n: usize,
+    ) -> bool {
+        let raw = self.stream.raw();
+        let fused = {
+            let _hold = QuantHold::arm(&self.stream);
+            if !self.matvec_packed_batched_dev_io(wg.0, wg.1, wg.2, x, gate_out, d_ff, d_model, n) {
+                return false;
+            }
+            rsl_cuda_gemm_arm_silu_gate(raw, gate_out);
+            let up_ok =
+                self.matvec_packed_batched_dev_io(wu.0, wu.1, wu.2, x, act, d_ff, d_model, n);
+            // Always disarm, whichever kernel ran.
+            let fused = rsl_cuda_gemm_take_silu_done(raw) != 0;
+            if !up_ok {
+                return false;
+            }
+            fused
+        };
+        fused || silu_mul_f32(&self.stream, gate_out, act, act, n * d_ff).is_ok()
+    }
+
     /// Batched device-I/O GEMM — the N-row analogue of
     /// [`Self::matvec_packed_dev_io`] for the device-resident PREFILL block.
     /// `x_dev` = `[n, k]`, `out_dev` = `[n, m]` are activation-slab device
@@ -9433,7 +9477,7 @@ impl CudaMatvecCache {
             pb[0] += tmark.elapsed().as_nanos() as u64;
             tmark = std::time::Instant::now();
         }
-        let (ph, phn, pq, pk, pv, pat, po, phn2, p_gate, p_up, p_act) = {
+        let (ph, phn, pq, pk, pv, pat, po, phn2, p_gate, _p_up, p_act) = {
             let a = self.prefill_act.as_ref().unwrap();
             (
                 a.f32_ptr_at(o_hidden),
@@ -9795,18 +9839,7 @@ impl CudaMatvecCache {
             };
             unsafe {
                 // gate and up read the same `phn2` (one quantization under the hold).
-                let gu_ok = {
-                    let _hold = QuantHold::arm(&self.stream);
-                    self.matvec_packed_batched_dev_io(
-                        wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model, n_new,
-                    ) && self.matvec_packed_batched_dev_io(
-                        wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model, n_new,
-                    )
-                };
-                if !gu_ok {
-                    return false;
-                }
-                if silu_mul_f32(&self.stream, p_gate, p_up, p_act, n_new * d_ff).is_err() {
+                if !self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new) {
                     return false;
                 }
                 if !self
@@ -11834,7 +11867,7 @@ impl CudaMatvecCache {
         po: *mut f32,
         phn2: *mut f32,
         p_gate: *mut f32,
-        p_up: *mut f32,
+        _p_up: *mut f32, // (the `up` projection now lands in `p_act`)
         p_act: *mut f32,
         pan: *mut f32,
         ppn: *mut f32,
@@ -12023,23 +12056,10 @@ impl CudaMatvecCache {
             };
         // 8b. Optional dense SwiGLU FFN, device-resident (ffn_out reuses `po`).
         if let Some((wg, wu, wd, _)) = dense_ffn {
-            {
-                let _hold = QuantHold::arm(&self.stream);
-                chain_ok = chain_ok
-                    && unsafe {
-                        self.matvec_packed_batched_dev_io(
-                            wg.0, wg.1, wg.2, phn2, p_gate, d_ff, d_model, n_new,
-                        )
-                    };
-                chain_ok = chain_ok
-                    && unsafe {
-                        self.matvec_packed_batched_dev_io(
-                            wu.0, wu.1, wu.2, phn2, p_up, d_ff, d_model, n_new,
-                        )
-                    };
-            }
             chain_ok = chain_ok
-                && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, n_new * d_ff).is_ok() };
+                && unsafe {
+                    self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new)
+                };
             chain_ok = chain_ok
                 && unsafe {
                     self.matvec_packed_batched_dev_io(
