@@ -518,6 +518,8 @@ struct rsl_cuda_stream {
     cudaStream_t side = nullptr;
     // Event that orders `side` behind work queued on `stream` (rsl_cuda_side_after_main).
     cudaEvent_t side_ev = nullptr;
+    // Completion events of chunked side-stream downloads (rsl_cuda_side_d2h_slot).
+    cudaEvent_t side_slot_ev[8] = {};
     // Persistent Q4_K int8-activation scratch (int8 codes + per-sub-block scales)
     // for the int8-TC GEMM, grown on demand and REUSED across calls. Allocating
     // this per call in the decode hot loop was what made the int8-activation path
@@ -658,6 +660,8 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     if (s->fd_partials) cudaFree(s->fd_partials);
     if (s->fd_counter) cudaFree(s->fd_counter);
     if (s->side_ev) cudaEventDestroy(s->side_ev);
+    for (int i = 0; i < 8; ++i)
+        if (s->side_slot_ev[i]) cudaEventDestroy(s->side_slot_ev[i]);
     if (s->side) cudaStreamDestroy(s->side);
     cudaStreamDestroy(s->stream);
     delete s;
@@ -870,6 +874,44 @@ extern "C" int rsl_cuda_side_after_main(rsl_cuda_stream *s) {
     }
     if (cudaEventRecord(s->side_ev, s->stream) != cudaSuccess) return -1;
     return cudaStreamWaitEvent(s->side, s->side_ev, 0) == cudaSuccess ? 0 : -1;
+}
+// Chunked download of a large result (the LM head's logits) overlapped with the kernels
+// still producing the rest: the owner launches a chunk's kernel on `stream`, orders the
+// side stream behind it (rsl_cuda_side_after_main), then queues that chunk's D2H here —
+// asynchronous, on the side stream, completion recorded in event `slot` (0..7) — and
+// later waits for each slot (rsl_cuda_side_wait_slot) before reading its bytes. `dst`
+// should be pinned (rsl_cuda_host_alloc) or the copy is not asynchronous. Owner thread.
+extern "C" int rsl_cuda_side_d2h_slot(rsl_cuda_stream *s, void *dst_host, const void *src_dev,
+                                      unsigned long long bytes, int slot) {
+    if (!s || !s->side || slot < 0 || slot >= 8) return -1;
+    cudaSetDevice(s->device);
+    if (!s->side_slot_ev[slot] &&
+        cudaEventCreateWithFlags(&s->side_slot_ev[slot], cudaEventDisableTiming) != cudaSuccess) {
+        s->side_slot_ev[slot] = nullptr;
+        return -1;
+    }
+    if (cudaMemcpyAsync(dst_host, src_dev, (size_t)bytes, cudaMemcpyDeviceToHost, s->side) !=
+        cudaSuccess)
+        return -1;
+    return cudaEventRecord(s->side_slot_ev[slot], s->side) == cudaSuccess ? 0 : -1;
+}
+extern "C" int rsl_cuda_side_wait_slot(rsl_cuda_stream *s, int slot) {
+    if (!s || slot < 0 || slot >= 8 || !s->side_slot_ev[slot]) return -1;
+    return cudaEventSynchronize(s->side_slot_ev[slot]) == cudaSuccess ? 0 : -1;
+}
+// Page-locked host memory (for asynchronous, full-speed copies). 0 on success.
+extern "C" int rsl_cuda_host_alloc(void **p, unsigned long long bytes) {
+    if (!p) return -1;
+    *p = nullptr;
+    if (cudaMallocHost(p, (size_t)bytes) != cudaSuccess) {
+        cudaGetLastError();
+        *p = nullptr;
+        return -1;
+    }
+    return 0;
+}
+extern "C" void rsl_cuda_host_free(void *p) {
+    if (p) cudaFreeHost(p);
 }
 extern "C" int rsl_cuda_side_d2h_2d(rsl_cuda_stream *s, void *dst_host,
                                     unsigned long long dpitch, const void *src_dev,
@@ -1873,15 +1915,27 @@ __device__ __forceinline__ float q6k_mmvq_partial(const unsigned char *wrow, con
         const float v2[4] = {x2.x, x2.y, x2.z, x2.w};
         const float v3[4] = {x3.x, x3.y, x3.z, x3.w};
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        // The 6-bit codes of 4 weights at a time: low nibbles from ql, the 2 high bits from
+        // qh, assembled per byte with word-wide masks (no bit crosses a byte boundary).
+        const unsigned int c0 = (qa & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+        const unsigned int c1 = (qb & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+        const unsigned int c2 = ((qa >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+        const unsigned int c3 = ((qb >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+        // Code byte k -> (float)(code - 32): one byte permute places it as the low mantissa
+        // byte of 2^23 (0x4B0000vv == 8388608 + v exactly) and one exact subtraction removes
+        // 2^23 + 32 — where extract / subtract / int->float were 3+ integer instructions per
+        // weight (the LM head was issue-bound on them). Same value, so the multiply-adds
+        // below and the result are unchanged.
+        auto cv = [](unsigned int c, int k) {
+            return __int_as_float((int)__byte_perm(c, 0x4B000000u, 0x7650u + (unsigned)k)) -
+                   8388640.0f;
+        };
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int a = (int)((qa >> (8 * k)) & 0xFFu);
-            const int bb = (int)((qb >> (8 * k)) & 0xFFu);
-            const int h = (int)((qh >> (8 * k)) & 0xFFu);
-            d0 += (float)(((a & 0x0F) | (((h >> 0) & 3) << 4)) - 32) * v0[k];
-            d1 += (float)(((bb & 0x0F) | (((h >> 2) & 3) << 4)) - 32) * v1[k];
-            d2 += (float)(((a >> 4) | (((h >> 4) & 3) << 4)) - 32) * v2[k];
-            d3 += (float)(((bb >> 4) | (((h >> 6) & 3) << 4)) - 32) * v3[k];
+            d0 += cv(c0, k) * v0[k];
+            d1 += cv(c1, k) * v1[k];
+            d2 += cv(c2, k) * v2[k];
+            d3 += cv(c3, k) * v3[k];
         }
         acc += d * ((float)sc[is] * d0 + (float)sc[is + 2] * d1 + (float)sc[is + 4] * d2 +
                     (float)sc[is + 6] * d3);

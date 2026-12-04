@@ -465,6 +465,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   recorded after the staging kernels and the block only joins the helper at layer end,
   so the host never waits on the main stream inside the layer loop — GPU idle in an
   8-token prefill 3 ms -> 0.8 ms, 10.98 -> 10.40 ms).
+- `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` — run the large single-row CUDA matvec (the decode LM
+  head, ~152K rows) as one kernel + one pageable download again (default: 4 row-chunk
+  kernels, each chunk's 150 KB copied on the side stream into page-locked memory while
+  the next computes, and into the logits while the GPU is still busy — the 600 KB
+  download was ~140 us of a ~6.4 ms token; decode 156.6 -> 158.7 tok/s on Qwen3-4B).
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).

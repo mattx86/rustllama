@@ -201,6 +201,16 @@ extern "C" {
     // stream (`ensure` on the owning thread, the copy from a helper thread).
     fn rsl_cuda_side_stream_ensure(s: *mut RslCudaStreamRaw) -> c_int;
     fn rsl_cuda_side_after_main(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_side_d2h_slot(
+        s: *mut RslCudaStreamRaw,
+        dst_host: *mut c_void,
+        src_dev: *const c_void,
+        bytes: u64,
+        slot: c_int,
+    ) -> c_int;
+    fn rsl_cuda_side_wait_slot(s: *mut RslCudaStreamRaw, slot: c_int) -> c_int;
+    fn rsl_cuda_host_alloc(p: *mut *mut c_void, bytes: u64) -> c_int;
+    fn rsl_cuda_host_free(p: *mut c_void);
     fn rsl_cuda_side_d2h_2d(
         s: *mut RslCudaStreamRaw,
         dst_host: *mut c_void,
@@ -3236,6 +3246,100 @@ fn prefill_kv_drain_event() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_EVENT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Launch the single-row packed matvec kernel of `kind`: `out[M] = W(M,K) · x[K]`, all
+/// device pointers on `stream`.
+///
+/// # Safety
+/// `w_ptr` holds `m` rows of `kind` at `k` columns; `x_ptr` / `out_ptr` hold `k` / `m`
+/// floats.
+unsafe fn launch_packed_matvec(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    w_ptr: *const c_void,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    m: usize,
+    k: usize,
+) -> Result<(), CudaError> {
+    unsafe {
+        match kind {
+            CudaPackedKind::Ptq1_0 => matvec_ptq1_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q8_0 => matvec_q8_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q4_K => matvec_q4_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q6_K => matvec_q6_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q5_K => matvec_q5_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q2_K => matvec_q2_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q8_K => matvec_q8_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q4_0 => matvec_q4_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q5_0 => matvec_q5_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q4_1 => matvec_q4_1_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q5_1 => matvec_q5_1_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq4_Nl => matvec_iq4_nl_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq4_Xs => matvec_iq4_xs_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq2_Xxs => {
+                matvec_iq2_xxs_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k)
+            }
+            CudaPackedKind::Iq2_Xs => matvec_iq2_xs_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq2_S => matvec_iq2_s_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq3_Xxs => {
+                matvec_iq3_xxs_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k)
+            }
+            CudaPackedKind::Iq3_S => matvec_iq3_s_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq1_S => matvec_iq1_s_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Iq1_M => matvec_iq1_m_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Nvfp4 => matvec_nvfp4_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Mxfp4 => matvec_mxfp4_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Mxfp6 => matvec_mxfp6_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Mxfp8 => matvec_mxfp8_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Q3_K => matvec_q3_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Pq2_0 => matvec_pq2_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+        }
+    }
+}
+
+/// Page-locked host buffer (`cudaMallocHost`), grown on demand, freed on drop.
+struct PinnedBuf {
+    ptr: *mut c_void,
+    cap: usize,
+}
+// SAFETY: plain host memory owned by this value; no thread affinity.
+unsafe impl Send for PinnedBuf {}
+impl PinnedBuf {
+    /// A buffer of at least `bytes`, or `None` when page-locked memory is unavailable.
+    fn ensure(slot: &mut Option<PinnedBuf>, bytes: usize) -> Option<*mut c_void> {
+        if slot.as_ref().is_some_and(|b| b.cap >= bytes) {
+            return slot.as_ref().map(|b| b.ptr);
+        }
+        *slot = None;
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // SAFETY: FFI; writes the allocation to `p`.
+        if unsafe { rsl_cuda_host_alloc(&mut p, bytes as u64) } != 0 || p.is_null() {
+            return None;
+        }
+        *slot = Some(PinnedBuf { ptr: p, cap: bytes });
+        Some(p)
+    }
+}
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated by rsl_cuda_host_alloc, freed once.
+        unsafe { rsl_cuda_host_free(self.ptr) };
+    }
+}
+
+/// Rows from which a single-row matvec takes the chunked, overlapped download.
+const MATVEC_CHUNKED_MIN_ROWS: usize = 32768;
+/// `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` keeps the large single-row matvec (the LM head) as
+/// one kernel + one pageable download.
+fn matvec_chunked_d2h_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_MATVEC_CHUNKED_D2H")
             .map(|v| v != "0")
             .unwrap_or(true)
     })
@@ -6935,6 +7039,8 @@ pub struct CudaMatvecCache {
     weights: HashMap<usize, RawDevBuf>,
     x_scratch: Option<RawDevBuf>,
     out_scratch: Option<RawDevBuf>,
+    /// Page-locked landing buffer of the chunked large-matvec download.
+    pinned_out: Option<PinnedBuf>,
     // Grouped Q4_K expert-FFN scratch (decode fast path): intermediate
     // ff [n_pick*d_ff], the three expert device-ptr arrays packed back-to-back
     // [3*n_pick ptrs], and the routing weights [n_pick].
@@ -7167,6 +7273,7 @@ impl CudaMatvecCache {
         Some(Self {
             weights: HashMap::new(),
             x_scratch: None,
+            pinned_out: None,
             out_scratch: None,
             rmsfold_hidden: None,
             rmsfold_hnorm: None,
@@ -7519,6 +7626,89 @@ impl CudaMatvecCache {
         true
     }
 
+    /// The large single-row matvec (the LM head: ~152K rows, a 600 KB result) with its
+    /// download overlapped: the rows run as 4 kernels; after each, the side stream copies
+    /// that chunk into page-locked memory while the next one computes, and the host
+    /// copies each landed chunk into `out` while the GPU is still busy. Only the last
+    /// chunk's copies stay exposed, where one pageable 600 KB download after the whole
+    /// kernel was ~140 us of a ~6.4 ms decode token. Same kernel on row ranges, so the
+    /// same values. `None` = not available here (no side stream / pinned memory): the
+    /// caller runs the plain path.
+    ///
+    /// # Safety
+    /// Device pointers as for [`launch_packed_matvec`]; `out` holds `m` floats.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn matvec_chunked_d2h(
+        &mut self,
+        kind: CudaPackedKind,
+        w_ptr: *const c_void,
+        x_ptr: *const f32,
+        out_dev: *mut f32,
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+    ) -> Option<bool> {
+        const NCH: usize = 4;
+        let raw = self.stream.raw();
+        if unsafe { rsl_cuda_side_stream_ensure(raw) } != 0 {
+            return None;
+        }
+        let pin = PinnedBuf::ensure(&mut self.pinned_out, m * 4)? as *mut f32;
+        let rb = kind.row_bytes(k);
+        // Chunk boundaries on 64-row multiples keep every chunk's weight base as aligned
+        // as row 0's.
+        let step = (m.div_ceil(NCH) + 63) & !63;
+        let mut issued = 0usize;
+        let mut ok = true;
+        {
+            let _ns = NoSyncGuard::new();
+            let mut r0 = 0usize;
+            while r0 < m && ok {
+                let r1 = (r0 + step).min(m);
+                ok = unsafe {
+                    launch_packed_matvec(
+                        &self.stream,
+                        kind,
+                        (w_ptr as *const u8).add(r0 * rb) as *const c_void,
+                        x_ptr,
+                        out_dev.add(r0),
+                        r1 - r0,
+                        k,
+                    )
+                    .is_ok()
+                        && rsl_cuda_side_after_main(raw) == 0
+                        && rsl_cuda_side_d2h_slot(
+                            raw,
+                            pin.add(r0) as *mut c_void,
+                            out_dev.add(r0) as *const c_void,
+                            ((r1 - r0) * 4) as u64,
+                            issued as c_int,
+                        ) == 0
+                };
+                if ok {
+                    issued += 1;
+                }
+                r0 = r1;
+            }
+        }
+        // Collect every issued chunk (also on failure: the copies write `pin`).
+        let mut r0 = 0usize;
+        for c in 0..issued {
+            let r1 = (r0 + step).min(m);
+            if unsafe { rsl_cuda_side_wait_slot(raw, c as c_int) } != 0 {
+                ok = false;
+            } else if ok {
+                // SAFETY: chunk [r0, r1) of `pin` has landed (its event completed).
+                let src = unsafe { std::slice::from_raw_parts(pin.add(r0), r1 - r0) };
+                out[r0..r1].copy_from_slice(src);
+            }
+            r0 = r1;
+        }
+        // Surface any execution fault of the chunk kernels.
+        let synced = stream_sync(&self.stream);
+        Some(ok && synced && consume_error_count() == 0)
+    }
+
     /// Single-row packed matvec `out[M] = W(M,K) @ x[K]` on the device.
     /// Uploads the weight once (keyed by `weight_key`), copies `x` H2D,
     /// launches the kernel, copies `out` D2H. Returns false (caller
@@ -7559,90 +7749,24 @@ impl CudaMatvecCache {
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
         let t_ker = prof.then(std::time::Instant::now);
+        if m >= MATVEC_CHUNKED_MIN_ROWS && matvec_chunked_d2h_enabled() {
+            // SAFETY: device pointers as for the single launch below.
+            if let Some(ok) =
+                unsafe { self.matvec_chunked_d2h(kind, w_ptr, x_ptr, out_ptr, out, m, k) }
+            {
+                if prof {
+                    phase_prof::add_single(
+                        h2d_ns,
+                        t_ker.map_or(0, |t| t.elapsed().as_nanos() as u64),
+                        0,
+                    );
+                }
+                return ok;
+            }
+        }
         // SAFETY: w/x/out are live device buffers on `self.stream` sized
         // for (M,K); the wrapper synchronizes before returning.
-        let res = unsafe {
-            match kind {
-                CudaPackedKind::Ptq1_0 => {
-                    matvec_ptq1_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q8_0 => {
-                    matvec_q8_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q4_K => {
-                    matvec_q4_k_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q6_K => {
-                    matvec_q6_k_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q5_K => {
-                    matvec_q5_k_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q2_K => {
-                    matvec_q2_k_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q8_K => {
-                    matvec_q8_k_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q4_0 => {
-                    matvec_q4_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q5_0 => {
-                    matvec_q5_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q4_1 => {
-                    matvec_q4_1_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q5_1 => {
-                    matvec_q5_1_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq4_Nl => {
-                    matvec_iq4_nl_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq4_Xs => {
-                    matvec_iq4_xs_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq2_Xxs => {
-                    matvec_iq2_xxs_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq2_Xs => {
-                    matvec_iq2_xs_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq2_S => {
-                    matvec_iq2_s_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq3_Xxs => {
-                    matvec_iq3_xxs_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq3_S => {
-                    matvec_iq3_s_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq1_S => {
-                    matvec_iq1_s_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Iq1_M => {
-                    matvec_iq1_m_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Nvfp4 => {
-                    matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Mxfp4 => {
-                    matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Mxfp6 => {
-                    matvec_mxfp6_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Mxfp8 => {
-                    matvec_mxfp8_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Q3_K => {
-                    matvec_q3_k_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-                CudaPackedKind::Pq2_0 => {
-                    matvec_pq2_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
-                }
-            }
-        };
+        let res = unsafe { launch_packed_matvec(&self.stream, kind, w_ptr, x_ptr, out_ptr, m, k) };
         if res.is_err() || consume_error_count() != 0 {
             return false;
         }
