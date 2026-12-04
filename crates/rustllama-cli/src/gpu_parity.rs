@@ -7444,6 +7444,190 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         *counts.entry(status).or_default() += 1;
     }
 
+    // fused:qkv_post — the prefill block's q/k norm + RoPE and K/V mirror + staging writes
+    // in one launch (qkv_post_f32) against the six launches it replaces
+    // (qk_norm_rope_rows_f32 for q and k, then a kv_scatter_rows per K/V for the mirror and
+    // for the staging): every byte of q, both mirrors and both stagings must match. f16 and
+    // f32 mirrors and stagings, with and without the q/k norms, an 8-token chunk at column 0
+    // and a 13-token one at column 37.
+    {
+        let name = "fused:qkv_post";
+        const NH: usize = 32;
+        const NKV: usize = 8;
+        const HD: usize = 128;
+        const MC: usize = 64;
+        let mut detail: Vec<String> = Vec::new();
+        let mut fail: Option<(&str, String)> = None;
+        let cases: [(usize, usize, bool, bool, bool); 4] = [
+            (8, 0, true, true, true),
+            (13, 37, true, false, true),
+            (8, 5, false, false, true),
+            (13, 0, true, true, false),
+        ];
+        'case: for &(n, base, mf16, sf16, norms) in &cases {
+            let q0 = gen_x(n * NH * HD, 7001 + n as u32);
+            let k0 = gen_x(n * NKV * HD, 7003 + n as u32);
+            let v0 = gen_x(n * NKV * HD, 7005 + n as u32);
+            let qw = gen_x(HD, 7007);
+            let kw = gen_x(HD, 7009);
+            let invf: Vec<f32> = (0..HD / 2)
+                .map(|i| 1.0 / 1_000_000f32.powf(2.0 * i as f32 / HD as f32))
+                .collect();
+            let (me, se) = (if mf16 { 2 } else { 4 }, if sf16 { 2 } else { 4 });
+            let mzero = vec![0u8; NKV * MC * HD * me];
+            let szero = vec![0u8; n * NKV * HD * se];
+            let mut runs = Vec::new();
+            for fused in [false, true] {
+                let (
+                    Some(mut qb),
+                    Some(mut kb),
+                    Some(vb),
+                    Some(qwb),
+                    Some(kwb),
+                    Some(ifb),
+                    Some(mut kmb),
+                    Some(mut vmb),
+                    Some(mut ksb),
+                    Some(mut vsb),
+                ) = (
+                    cu_upload_f32(&stream, &q0),
+                    cu_upload_f32(&stream, &k0),
+                    cu_upload_f32(&stream, &v0),
+                    cu_upload_f32(&stream, &qw),
+                    cu_upload_f32(&stream, &kw),
+                    cu_upload_f32(&stream, &invf),
+                    ck::CudaDeviceBuffer::from_host(&stream, &mzero),
+                    ck::CudaDeviceBuffer::from_host(&stream, &mzero),
+                    ck::CudaDeviceBuffer::from_host(&stream, &szero),
+                    ck::CudaDeviceBuffer::from_host(&stream, &szero),
+                )
+                else {
+                    fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                    break 'case;
+                };
+                let (qp, kp, vp) = (
+                    qb.as_mut_ptr() as *mut f32,
+                    kb.as_mut_ptr() as *mut f32,
+                    vb.as_ptr() as *const f32,
+                );
+                let (qn, kn) = if norms {
+                    (
+                        Some(qwb.as_ptr() as *const f32),
+                        Some(kwb.as_ptr() as *const f32),
+                    )
+                } else {
+                    (None, None)
+                };
+                let ifp = ifb.as_ptr() as *const f32;
+                let (kmp, vmp, ksp, vsp) = (
+                    kmb.as_mut_ptr(),
+                    vmb.as_mut_ptr(),
+                    ksb.as_mut_ptr(),
+                    vsb.as_mut_ptr(),
+                );
+                // SAFETY: device buffers sized above on `stream`; base + n <= MC.
+                let res = unsafe {
+                    if fused {
+                        ck::qkv_post_f32(
+                            &stream, qp, kp, vp, qn, kn, ifp, kmp, vmp, mf16, ksp, vsp, sf16, n,
+                            NH, NKV, HD, MC, base, 1e-6,
+                        )
+                    } else {
+                        (|| -> Result<bool, ck::CudaError> {
+                            ck::qk_norm_rope_rows_f32(&stream, qp, qn, n, NH, HD, base, ifp, 1e-6)?;
+                            ck::qk_norm_rope_rows_f32(
+                                &stream, kp, kn, n, NKV, HD, base, ifp, 1e-6,
+                            )?;
+                            for (dst, src, pitch, col, f16) in [
+                                (kmp, kp as *const f32, MC, base, mf16),
+                                (vmp, vp, MC, base, mf16),
+                                (ksp, kp as *const f32, n, 0, sf16),
+                                (vsp, vp, n, 0, sf16),
+                            ] {
+                                if f16 {
+                                    ck::kv_scatter_rows_f16(
+                                        &stream,
+                                        dst as *mut u16,
+                                        src,
+                                        n,
+                                        NKV,
+                                        HD,
+                                        pitch,
+                                        col,
+                                    )?;
+                                } else {
+                                    ck::kv_scatter_rows_f32(
+                                        &stream,
+                                        dst as *mut f32,
+                                        src,
+                                        n,
+                                        NKV,
+                                        HD,
+                                        pitch,
+                                        col,
+                                    )?;
+                                }
+                            }
+                            Ok(true)
+                        })()
+                    }
+                };
+                match res {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        fail = Some((
+                            "SKIP",
+                            "no fused form (RUSTLLAMA_PREFILL_QKV_POST=0?)".into(),
+                        ));
+                        break 'case;
+                    }
+                    Err(e) => {
+                        fail = Some(("KERNEL_ERR", format!("n={n} fused={fused} {e}")));
+                        break 'case;
+                    }
+                }
+                runs.push([
+                    cu_download_f32(&qb, n * NH * HD),
+                    cu_download_f32(&kmb, mzero.len() / 4),
+                    cu_download_f32(&vmb, mzero.len() / 4),
+                    cu_download_f32(&ksb, szero.len() / 4),
+                    cu_download_f32(&vsb, szero.len() / 4),
+                ]);
+            }
+            let diff: Vec<usize> = (0..5)
+                .map(|i| {
+                    runs[0][i]
+                        .iter()
+                        .zip(&runs[1][i])
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count()
+                })
+                .collect();
+            if diff.iter().any(|&d| d != 0) {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!(
+                        "n={n} base={base} mirror_f16={mf16} stage_f16={sf16} norms={norms}: \
+                         words differing q/kmirror/vmirror/kstage/vstage = {diff:?}"
+                    ),
+                ));
+                break;
+            }
+            detail.push(format!(
+                "n={n}@{base} m{} s{}{}",
+                if mf16 { "16" } else { "32" },
+                if sf16 { "16" } else { "32" },
+                if norms { "" } else { " no-norm" }
+            ));
+        }
+        let (status, detail) = match fail {
+            None => ("OK", format!("bit-identical: {}", detail.join(", "))),
+            Some((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
     // ---- Q4_K int8 tensor-core GEMM (verdict: gemm:q4_k_w8a8_tc, W8A8 LOSSY) ----
     // Two-part gate: (1) correctness vs the FAIR W8A8 reference (the SAME per-32
     // int8 activation round-trip, then the f32 Q4_K matvec — int8 TC math is

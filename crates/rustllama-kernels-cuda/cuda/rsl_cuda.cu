@@ -10186,6 +10186,129 @@ extern "C" int rsl_cuda_kv_scatter_rows_f16(rsl_cuda_stream *s, __half *mirror,
     return rsl_cuda_check("rsl_cuda_kv_scatter_rows_f16");
 }
 
+// Four K/V values of one lane into `dst` (f16: converted with __float2half, as
+// kv_scatter_rows_f16_kernel; f32: as they are), element offset `off`.
+__device__ __forceinline__ void rsl_store4_kv(void *dst, int f16, size_t off, float4 v) {
+    if (f16) {
+        __half2 a = __halves2half2(__float2half(v.x), __float2half(v.y));
+        __half2 b = __halves2half2(__float2half(v.z), __float2half(v.w));
+        uint2 u;
+        u.x = *reinterpret_cast<unsigned int *>(&a);
+        u.y = *reinterpret_cast<unsigned int *>(&b);
+        *reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(dst) + off) = u;
+    } else {
+        *reinterpret_cast<float4 *>(reinterpret_cast<float *>(dst) + off) = v;
+    }
+}
+
+// The prefill block's whole step between the q/k/v projections and attention, for
+// head_dim 128, in ONE launch: q and k per-head RMSNorm + RoPE (qk_norm_rope_rows_w128_kernel's
+// arithmetic, line for line), then k and v written straight into the head-major KV mirror at
+// column base_pos + token and into the host drain's staging (pitch n_new) — what two
+// norm+RoPE launches and four kv_scatter_rows launches did. At a handful of tokens each of
+// those was a 1-2 us kernel plus a launch gap; one warp per (token, head) row of q, then
+// k, then v. Same values in every buffer the block reads afterwards (`k` itself is not
+// written back: nothing reads it after the scatter).
+__global__ void qkv_post_w128_kernel(float *__restrict__ q, const float *__restrict__ k,
+                                     const float *__restrict__ v, const float *__restrict__ qw,
+                                     const float *__restrict__ kw,
+                                     const float *__restrict__ inv_freq, void *__restrict__ km,
+                                     void *__restrict__ vm, int mf16, void *__restrict__ ks,
+                                     void *__restrict__ vs, int sf16, int n_new, int n_heads,
+                                     int n_kv_heads, int max_ctx, int base_pos, float eps) {
+    const int wr = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int nq = n_new * n_heads, nkv = n_new * n_kv_heads;
+    if (wr >= nq + 2 * nkv) return;
+    // Warp-uniform role: 0 = a q row, 1 = k, 2 = v.
+    const int kind = wr < nq ? 0 : wr < nq + nkv ? 1 : 2;
+    const int r = kind == 0 ? wr : kind == 1 ? wr - nq : wr - nq - nkv;
+    const int heads = kind == 0 ? n_heads : n_kv_heads;
+    const int row = r / heads, h = r - row * heads;
+    const float *src = kind == 0 ? q : kind == 1 ? k : v;
+    float4 val = reinterpret_cast<const float4 *>(src + (size_t)r * 128)[lane];
+    if (kind != 2) {
+        const float *w = kind == 0 ? qw : kw;
+        if (w) {
+            float p0 = val.x * val.x, p1 = val.y * val.y, p2 = val.z * val.z,
+                  p3 = val.w * val.w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                p0 += __shfl_xor_sync(0xffffffffu, p0, off);
+                p1 += __shfl_xor_sync(0xffffffffu, p1, off);
+                p2 += __shfl_xor_sync(0xffffffffu, p2, off);
+                p3 += __shfl_xor_sync(0xffffffffu, p3, off);
+            }
+            p0 += p2;
+            p1 += p3;
+            const float inv = rsqrtf((p0 + p1) / 128.0f + eps);
+            const float4 wv = reinterpret_cast<const float4 *>(w)[lane];
+            val.x = val.x * inv * wv.x;
+            val.y = val.y * inv * wv.y;
+            val.z = val.z * inv * wv.z;
+            val.w = val.w * inv * wv.w;
+        }
+        float4 o;
+        o.x = __shfl_xor_sync(0xffffffffu, val.x, 16);
+        o.y = __shfl_xor_sync(0xffffffffu, val.y, 16);
+        o.z = __shfl_xor_sync(0xffffffffu, val.z, 16);
+        o.w = __shfl_xor_sync(0xffffffffu, val.w, 16);
+        const bool lo = lane < 16; // holds x0 (j < 64); its partner holds x1
+        const float4 f = reinterpret_cast<const float4 *>(inv_freq)[lane & 15];
+        const float pos = (float)(base_pos + row);
+        float own[4] = {val.x, val.y, val.z, val.w}, oth[4] = {o.x, o.y, o.z, o.w};
+        const float fr[4] = {f.x, f.y, f.z, f.w};
+        float res[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float angle = pos * fr[i];
+            const float c = cosf(angle), si = sinf(angle);
+            const float x0 = lo ? own[i] : oth[i];
+            const float x1 = lo ? oth[i] : own[i];
+            const float r0 = x0 * c - x1 * si;
+            const float r1 = x0 * si + x1 * c;
+            res[i] = lo ? r0 : r1;
+        }
+        val = make_float4(res[0], res[1], res[2], res[3]);
+    }
+    if (kind == 0) {
+        reinterpret_cast<float4 *>(q + (size_t)r * 128)[lane] = val;
+        return;
+    }
+    const size_t mo = ((size_t)h * max_ctx + base_pos + row) * 128 + lane * 4;
+    rsl_store4_kv(kind == 1 ? km : vm, mf16, mo, val);
+    void *st = kind == 1 ? ks : vs;
+    if (st) rsl_store4_kv(st, sf16, ((size_t)h * n_new + row) * 128 + lane * 4, val);
+}
+
+// The fused post-q/k/v step above. 1 (nothing launched) where it does not apply — head_dim
+// other than 128, a buffer not 16-byte aligned, or RUSTLLAMA_PREFILL_QKV_POST=0 — and the
+// caller runs the separate kernels. `ks`/`vs` may be null (no host staging).
+extern "C" int rsl_cuda_qkv_post_f32(rsl_cuda_stream *s, float *q, const float *k,
+                                     const float *v, const float *qw, const float *kw,
+                                     const float *inv_freq, void *km, void *vm, int mf16,
+                                     void *ks, void *vs, int sf16, int n_new, int n_heads,
+                                     int n_kv_heads, int head_dim, int max_ctx, int base_pos,
+                                     float eps) {
+    if (!s || !q || !k || !v || !inv_freq || !km || !vm || n_new <= 0 || n_heads <= 0 ||
+        n_kv_heads <= 0 || max_ctx <= 0 || base_pos < 0 || base_pos + n_new > max_ctx)
+        return -1;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_PREFILL_QKV_POST");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    const size_t al = (size_t)q | (size_t)k | (size_t)v | (size_t)qw | (size_t)kw |
+                      (size_t)inv_freq | (size_t)km | (size_t)vm | (size_t)ks | (size_t)vs;
+    if (!on || head_dim != 128 || (al & 15) != 0) return 1;
+    cudaSetDevice(s->device);
+    const long rows = (long)n_new * (n_heads + 2 * n_kv_heads);
+    qkv_post_w128_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(
+        q, k, v, qw, kw, inv_freq, km, vm, mf16, ks, vs, sf16, n_new, n_heads, n_kv_heads,
+        max_ctx, base_pos, eps);
+    return rsl_cuda_check("rsl_cuda_qkv_post_f32");
+}
+
 // Stream-based DEVICE-RESIDENT RMSNorm (no internal malloc/copy, unlike
 // rsl_cuda_rmsnorm_f32 which round-trips host arrays) — for the on-device
 // activation-residency decode path (#2). x/w/y are DEVICE pointers on the

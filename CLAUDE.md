@@ -539,6 +539,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   layer down to 2; same values).
 - `RUSTLLAMA_QK_NORM_ROPE_FUSED=0` — step the prefill block's per-head q/k RMSNorm + RoPE
   back to two kernels (default for head_dim 128: one pass, one warp per row; same values).
+- `RUSTLLAMA_PREFILL_QKV_POST=0` — run the prefill block's step between the q/k/v
+  projections and attention as six launches again (default for head_dim 128: one kernel
+  does q and k norm + RoPE and writes K/V into the device mirror and the host-drain
+  staging; bit-identical, graded by `fused:qkv_post`; 8 tokens 7.96 -> 7.67 ms, 16:
+  9.09 -> 8.76, 512: 84.5 -> 83.6).
 - `RUSTLLAMA_PREFILL_NOSYNC=0` — keep the per-launch device sync in the CUDA eager
   prefill block (default: the layer's ~16 kernels queue back to back on the one
   stream and the block syncs once before the host reads; the phase profiler always

@@ -1492,6 +1492,30 @@ extern "C" {
         max_ctx: c_int,
         col_base: c_int,
     ) -> c_int;
+    // The prefill block's q/k norm + RoPE and K/V mirror + staging writes in one launch
+    // (head_dim 128); 1 = not applicable, nothing launched.
+    fn rsl_cuda_qkv_post_f32(
+        s: *mut RslCudaStreamRaw,
+        q: *mut f32,
+        k: *const f32,
+        v: *const f32,
+        qw: *const f32,
+        kw: *const f32,
+        inv_freq: *const f32,
+        km: *mut c_void,
+        vm: *mut c_void,
+        mf16: c_int,
+        ks: *mut c_void,
+        vs: *mut c_void,
+        sf16: c_int,
+        n_new: c_int,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        base_pos: c_int,
+        eps: f32,
+    ) -> c_int;
 
     // Quantized-KV flash attention (F32 Q/out, packed K/V dequantized
     // on the fly). K/V are packed-byte device pointers.
@@ -4534,6 +4558,72 @@ pub unsafe fn kv_scatter_rows_f16(
         Ok(())
     } else {
         Err(CudaError::Kernel(rc))
+    }
+}
+
+/// The prefill block's whole step from the q/k/v projections to attention in one launch:
+/// q and k per-head RMSNorm (each skipped when its weight is `None`) + RoPE at position
+/// `base_pos + row`, q left in place, and k / v written into the head-major KV mirror
+/// (`km` / `vm`, f16 when `mirror_f16`) at column `base_pos + row` and — when `ks` / `vs`
+/// are non-null — into the chunk staging (pitch `n_new`, column 0; f16 when `stage_f16`).
+/// The same values as [`qk_norm_rope_rows_f32`] twice then [`kv_scatter_rows_f16`] /
+/// [`kv_scatter_rows_f32`] four times. `Ok(false)`: no fused form here (head_dim other than
+/// 128, an unaligned buffer, `RUSTLLAMA_PREFILL_QKV_POST=0`), nothing launched — run those.
+///
+/// # Safety
+/// Device pointers on `stream`: `q` (`n_new * n_heads * head_dim` f32), `k` / `v`
+/// (`n_new * n_kv_heads * head_dim`), the norms (`head_dim`), `inv_freq` (`head_dim / 2`),
+/// the mirrors sized for `max_ctx` columns, the staging for `n_new`;
+/// `base_pos + n_new <= max_ctx`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qkv_post_f32(
+    stream: &CudaStream,
+    q: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    q_norm: Option<*const f32>,
+    k_norm: Option<*const f32>,
+    inv_freq: *const f32,
+    km: *mut c_void,
+    vm: *mut c_void,
+    mirror_f16: bool,
+    ks: *mut c_void,
+    vs: *mut c_void,
+    stage_f16: bool,
+    n_new: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    base_pos: usize,
+    eps: f32,
+) -> Result<bool, CudaError> {
+    let rc = rsl_cuda_qkv_post_f32(
+        stream.raw(),
+        q,
+        k,
+        v,
+        q_norm.unwrap_or(std::ptr::null()),
+        k_norm.unwrap_or(std::ptr::null()),
+        inv_freq,
+        km,
+        vm,
+        mirror_f16 as c_int,
+        ks,
+        vs,
+        stage_f16 as c_int,
+        n_new as c_int,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        base_pos as c_int,
+        eps,
+    );
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(CudaError::Kernel(rc)),
     }
 }
 
@@ -9909,33 +9999,71 @@ impl CudaMatvecCache {
             unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
             gemm_ns += t.elapsed().as_nanos() as u64;
         }
+        // 3-5 below in ONE launch where the fused kernel has a form (head_dim 128): q/k
+        // norm + RoPE, and K/V into the mirror and the drain staging — six launches (each
+        // a 1-2 us kernel plus a launch gap at a handful of tokens) down to one, the same
+        // values in every buffer.
+        let fused_post = {
+            let km = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
+            let vm = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
+            let sk = self.prefill_kv_stage.as_ref().unwrap().ptr as usize;
+            let sv = sk + n_new * d_kv * helem;
+            match unsafe {
+                qkv_post_f32(
+                    &self.stream,
+                    pq,
+                    pk,
+                    pv,
+                    q_norm.map(|_| pqn as *const f32),
+                    k_norm.map(|_| pkn as *const f32),
+                    pif,
+                    km as *mut c_void,
+                    vm as *mut c_void,
+                    self.kv_mirror_f16,
+                    sk as *mut c_void,
+                    sv as *mut c_void,
+                    host_f16,
+                    n_new,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    max_ctx,
+                    kv_len_base,
+                    rms_eps,
+                )
+            } {
+                Ok(f) => f,
+                Err(_) => return false,
+            }
+        };
         // 3. Qwen3 per-head q/k RMSNorm over all n_new*heads rows (shared weight);
         // 4. batched RoPE (each row at kv_len_base+row).
         unsafe {
-            if qk_norm_rope_rows_f32(
-                &self.stream,
-                pq,
-                q_norm.map(|_| pqn as *const f32),
-                n_new,
-                n_heads,
-                head_dim,
-                kv_len_base,
-                pif,
-                rms_eps,
-            )
-            .is_err()
-                || qk_norm_rope_rows_f32(
+            if !fused_post
+                && (qk_norm_rope_rows_f32(
                     &self.stream,
-                    pk,
-                    k_norm.map(|_| pkn as *const f32),
+                    pq,
+                    q_norm.map(|_| pqn as *const f32),
                     n_new,
-                    n_kv_heads,
+                    n_heads,
                     head_dim,
                     kv_len_base,
                     pif,
                     rms_eps,
                 )
                 .is_err()
+                    || qk_norm_rope_rows_f32(
+                        &self.stream,
+                        pk,
+                        k_norm.map(|_| pkn as *const f32),
+                        n_new,
+                        n_kv_heads,
+                        head_dim,
+                        kv_len_base,
+                        pif,
+                        rms_eps,
+                    )
+                    .is_err())
             {
                 return false;
             }
@@ -9950,7 +10078,7 @@ impl CudaMatvecCache {
         //    the host-cache K/V download is DEFERRED to step 9 (after the FFN) so
         //    the whole attention+FFN chain runs as one async stream segment with no
         //    mid-layer D2H sync; it reads the head-major staging filled here.
-        {
+        if !fused_post {
             let km = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
             let vm = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
             // Whole-mirror f16 KV: scatter the post-RoPE f32 K/V into the f16 mirror
