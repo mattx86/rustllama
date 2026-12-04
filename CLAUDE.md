@@ -483,6 +483,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   token tiles on grid x so the blocks sharing a weight tile read it from DRAM once;
   bit-identical; Qwen3-4B on an RTX 3070 Ti: 512 tokens 133.9 -> 111.6 ms, 2048 564 -> 480).
   `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 96-token threshold.
+  `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
+  GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms).
 - `RUSTLLAMA_QUANT_HOLD=0` — let every int8 prefill GEMM quantize its own input again
   (default: q/k/v share one activation quantization, gate/up another — 5 launches per
   layer down to 2; same values).
