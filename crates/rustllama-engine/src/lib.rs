@@ -618,24 +618,40 @@ pub struct RequestStats {
     pub decode_ms: f64,
     /// Number of prompt-position forwards that actually ran during
     /// prefill (after subtracting any positions skipped via the prefix
-    /// cache). Plus [`Self::cache_hit_tokens`], this is the prompt
-    /// length minus one (the last prompt token drives the first decode
-    /// forward, not a prefill forward).
+    /// cache). Plus [`Self::cache_hit_tokens`], this is the prompt length
+    /// when the prefill took the last prompt token too
+    /// ([`Self::first_token_from_prefill`]), else the prompt length minus one
+    /// (the last prompt token then drives the first decode forward).
     pub tokens_prefilled: u32,
     /// Number of prompt positions whose K/V state was reused from the
     /// prefix cache (live `last_ids` LCP + multi-snapshot pool restore
     /// + extended-LCP after restore). Higher is better — it's the part
     /// of the prefill the engine got to skip.
     pub cache_hit_tokens: u32,
-    /// Number of decode forwards (== completion tokens emitted, before
-    /// any stop-string truncation).
+    /// Number of completion tokens emitted (before any stop-string truncation).
     pub tokens_generated: u32,
+    /// `true` when the first completion token was sampled from the PREFILL's logits
+    /// (the batched prefill ran the whole prompt, last token included) rather than
+    /// from a decode forward of the last prompt token. Then there was one decode
+    /// forward fewer than tokens emitted — see [`Self::decode_forwards`].
+    #[serde(default)]
+    pub first_token_from_prefill: bool,
     /// `true` if the tool-call streaming grammar's `max_tool_iterations`
     /// cap was hit mid-generation (i.e., the model tried to open
     /// another `<tool_call>` after reaching the cap, and the grammar
     /// rejected the opener byte). When `true`, the server surfaces
     /// `finish_reason: "tool_call_iteration_limit"` on the response.
     pub tool_call_limit_hit: bool,
+}
+
+impl RequestStats {
+    /// Decode forwards that ran (what `decode_ms` timed): one per emitted token, less
+    /// the first when it came from the prefill's logits. The denominator of a decode
+    /// rate.
+    pub fn decode_forwards(&self) -> u32 {
+        self.tokens_generated
+            .saturating_sub(self.first_token_from_prefill as u32)
+    }
 }
 
 /// Cumulative request stats across the engine's lifetime. Read via
@@ -1323,6 +1339,7 @@ mod cumulative_stats_tests {
             tokens_prefilled: prefilled,
             cache_hit_tokens: hits,
             tokens_generated: generated,
+            first_token_from_prefill: false,
             tool_call_limit_hit: false,
         }
     }

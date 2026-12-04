@@ -465,6 +465,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   recorded after the staging kernels and the block only joins the helper at layer end,
   so the host never waits on the main stream inside the layer loop — GPU idle in an
   8-token prefill 3 ms -> 0.8 ms, 10.98 -> 10.40 ms).
+- `RUSTLLAMA_PREFILL_LAST=0` — prefill the prompt minus its last token and run that token
+  through a decode forward to get the first completion token (default: where the batched
+  contiguous prefill applies it takes the whole prompt and the first token is sampled from
+  its logits — one full weight pass less per request, ~6 ms off time-to-first-token for a
+  4B model; `RequestStats.first_token_from_prefill` / `decode_forwards()` keep decode
+  rates honest). `model bench`'s prefill figure then covers all N prompt tokens, as
+  llama-bench's ppN does.
 - `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` — run the large single-row CUDA matvec (the decode LM
   head, ~152K rows) as one kernel + one pageable download again (default: 4 row-chunk
   kernels, each chunk's 150 KB copied on the side stream into page-locked memory while

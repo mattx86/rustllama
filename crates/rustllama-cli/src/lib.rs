@@ -12639,7 +12639,7 @@ fn bench(
         let pf_ms = stats.prefill_ms;
         let dc_ms = stats.decode_ms;
         let tok_s = if dc_ms > 0.0 {
-            (stats.tokens_generated as f64) / (dc_ms / 1000.0)
+            (stats.decode_forwards() as f64) / (dc_ms / 1000.0)
         } else {
             0.0
         };

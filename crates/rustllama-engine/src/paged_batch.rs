@@ -2694,6 +2694,7 @@ fn driver_loop(
                     tokens_prefilled: slot.state.tokens_prefilled,
                     cache_hit_tokens: slot.state.cache_hit_tokens,
                     tokens_generated: slot.state.n_emitted,
+                    first_token_from_prefill: false,
                     tool_call_limit_hit: false,
                 };
                 if let Ok(mut g) = ctx.last_stats.lock() {

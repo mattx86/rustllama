@@ -71,8 +71,8 @@ fn collect_decode_tok_s(
         match cpu.generate_token_ids(prompt_ids, decode_tokens, sampling) {
             Ok(_) => {
                 let stats = cpu.last_request_stats();
-                if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                    runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                    runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                 }
             }
             Err(e) => last_err = Some(e.to_string()),
@@ -250,8 +250,8 @@ pub fn measure_placement_candidates(
             match cpu.generate_token_ids(&prompt_ids, decode_tokens, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                         total_generated += stats.tokens_generated as u64;
                     }
                 }
@@ -2112,8 +2112,8 @@ pub fn measure_prefix_snapshots_candidates(
             match cpu.generate_token_ids(&prompt_ids, decode_tokens, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -2799,8 +2799,8 @@ pub fn measure_speculative_mtp(
             match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -3232,8 +3232,8 @@ pub fn measure_spec_strategy(
                 match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                     Ok(_) => {
                         let st = cpu.last_request_stats();
-                        if st.decode_ms > 0.0 && st.tokens_generated > 0 {
-                            runs.push((st.tokens_generated as f64) / (st.decode_ms / 1000.0));
+                        if st.decode_ms > 0.0 && st.decode_forwards() > 0 {
+                            runs.push((st.decode_forwards() as f64) / (st.decode_ms / 1000.0));
                         }
                     }
                     Err(e) => last_err = Some(e.to_string()),
@@ -3925,8 +3925,10 @@ fn measure_one_knob_candidate(
                 let stats = cpu.last_request_stats();
                 match metric {
                     KnobMetric::Decode => {
-                        if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                            runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                        if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                            runs.push(
+                                (stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0),
+                            );
                             total_generated += stats.tokens_generated as u64;
                         }
                     }
@@ -4289,8 +4291,8 @@ pub fn measure_dev_attn(
             match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -4889,8 +4891,8 @@ pub fn measure_kv_mirror_f16(
             match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -5046,8 +5048,8 @@ pub fn measure_decode_pipeline(
             match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -5204,8 +5206,8 @@ pub fn measure_decode_split_fused(
             match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -5370,8 +5372,8 @@ pub fn measure_decode_flash_pipe4(
             match cpu.generate_token_ids(&prompt_ids, DECODE_TOKENS, &sampling) {
                 Ok(_) => {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -5547,8 +5549,8 @@ pub fn measure_moe_vram_margin_candidates(
                     .is_ok()
                 {
                     let stats = cpu.last_request_stats();
-                    if stats.decode_ms > 0.0 && stats.tokens_generated > 0 {
-                        runs.push((stats.tokens_generated as f64) / (stats.decode_ms / 1000.0));
+                    if stats.decode_ms > 0.0 && stats.decode_forwards() > 0 {
+                        runs.push((stats.decode_forwards() as f64) / (stats.decode_ms / 1000.0));
                     }
                 }
             }

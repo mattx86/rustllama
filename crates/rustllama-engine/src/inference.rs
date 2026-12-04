@@ -402,10 +402,10 @@ const TOK_S_EMA_ALPHA: f64 = 0.2;
 /// stats updates per engine).
 fn update_ema_tok_s(slot: &std::sync::atomic::AtomicU64, stats: &RequestStats) {
     use std::sync::atomic::Ordering;
-    if stats.decode_ms <= 0.0 || stats.tokens_generated == 0 {
+    if stats.decode_ms <= 0.0 || stats.decode_forwards() == 0 {
         return;
     }
-    let sample = stats.tokens_generated as f64 / (stats.decode_ms / 1000.0);
+    let sample = stats.decode_forwards() as f64 / (stats.decode_ms / 1000.0);
     let prev = f64::from_bits(slot.load(Ordering::Relaxed));
     let next = if prev.is_nan() {
         // First sample seeds the EMA — no smoothing yet.
@@ -5529,12 +5529,11 @@ impl ContiguousEngine {
 
         let mut chrome = ChromeTracer::from_env();
         let prefill_start = std::time::Instant::now();
-        let (prefill, last) = prompt_ids.split_at(prompt_ids.len() - 1);
-        let _ = run_chunked_prefill(
+        let pp = prefill_prompt(
             &self.model,
             &mut state,
             &prompt_u32,
-            prefill,
+            prompt_ids,
             effective,
             self.prefill_chunk_size,
             &mut logits,
@@ -5547,14 +5546,17 @@ impl ContiguousEngine {
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
         let stop_ids = self.stop_token_ids();
-        let mut next_input = last[0];
-        let mut next_pos = prefill.len() as u32;
+        let mut next_input = prompt_ids[prompt_ids.len() - 1];
+        let mut next_pos = (prompt_ids.len() - 1) as u32;
         let mut out = Vec::with_capacity(n_new as usize);
         let mut decode_ms = 0.0f64;
+        // The prefill's logits already are the first token's distribution (see
+        // `prefill_prompt`): the first step only samples.
+        let mut skip_fwd = pp.primed;
 
         for step in 0..n_new {
             let t_fwd = std::time::Instant::now();
-            {
+            if !std::mem::take(&mut skip_fwd) {
                 let EngineState {
                     kv_backend,
                     delta_net_cache,
@@ -5612,9 +5614,10 @@ impl ContiguousEngine {
         self.commit_request_stats(RequestStats {
             prefill_ms,
             decode_ms,
-            tokens_prefilled: (prefill.len().saturating_sub(effective)) as u32,
+            tokens_prefilled: (pp.target.saturating_sub(effective)) as u32,
             cache_hit_tokens: effective as u32,
             tokens_generated: out.len() as u32,
+            first_token_from_prefill: pp.primed && !out.is_empty(),
             tool_call_limit_hit,
         });
 
@@ -6074,6 +6077,7 @@ impl ContiguousEngine {
             tokens_prefilled: (prompt_ids.len().saturating_sub(reused)) as u32,
             cache_hit_tokens: reused as u32,
             tokens_generated: out.len() as u32,
+            first_token_from_prefill: false,
             tool_call_limit_hit,
         });
         // No `commit_snapshot`: the blended KV isn't a clean token prefix, so it
@@ -6140,12 +6144,11 @@ impl ContiguousEngine {
 
         let mut chrome = ChromeTracer::from_env();
         let prefill_start = std::time::Instant::now();
-        let (prefill, last) = prompt_ids.split_at(prompt_ids.len() - 1);
-        let _ = run_chunked_prefill(
+        let pp = prefill_prompt(
             &self.model,
             &mut state,
             &prompt_u32,
-            prefill,
+            prompt_ids,
             effective,
             self.prefill_chunk_size,
             &mut logits,
@@ -6157,15 +6160,16 @@ impl ContiguousEngine {
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
         let stop_ids = self.stop_token_ids();
-        let mut next_input = last[0];
-        let mut next_pos = prefill.len() as u32;
+        let mut next_input = prompt_ids[prompt_ids.len() - 1];
+        let mut next_pos = (prompt_ids.len() - 1) as u32;
         let mut out: Vec<(u32, crate::TokenLogprobs)> = Vec::with_capacity(n_new as usize);
         let mut new_ids: Vec<u32> = Vec::with_capacity(n_new as usize);
         let mut decode_ms = 0.0f64;
+        let mut skip_fwd = pp.primed; // first step only samples (see `prefill_prompt`)
 
         for _ in 0..n_new {
             let t_fwd = std::time::Instant::now();
-            {
+            if !std::mem::take(&mut skip_fwd) {
                 let EngineState {
                     kv_backend,
                     delta_net_cache,
@@ -6214,9 +6218,10 @@ impl ContiguousEngine {
         self.commit_request_stats(RequestStats {
             prefill_ms,
             decode_ms,
-            tokens_prefilled: (prefill.len().saturating_sub(effective)) as u32,
+            tokens_prefilled: (pp.target.saturating_sub(effective)) as u32,
             cache_hit_tokens: effective as u32,
             tokens_generated: new_ids.len() as u32,
+            first_token_from_prefill: pp.primed && !new_ids.is_empty(),
             tool_call_limit_hit,
         });
 
@@ -6616,12 +6621,11 @@ impl ContiguousEngine {
 
         let mut chrome = ChromeTracer::from_env();
         let prefill_start = std::time::Instant::now();
-        let (prefill, last) = prompt_ids.split_at(prompt_ids.len() - 1);
-        let prefilled = run_chunked_prefill(
+        let pp = prefill_prompt(
             &self.model,
             &mut state,
             &prompt_u32,
-            prefill,
+            prompt_ids,
             effective,
             self.prefill_chunk_size,
             &mut logits,
@@ -6629,7 +6633,7 @@ impl ContiguousEngine {
             || tx.is_closed(),
         );
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        if prefilled < prefill.len() {
+        if pp.done < pp.target {
             // Cancelled mid-prefill. `state.last_ids` already reflects
             // exactly the work that completed, ready for the next request
             // to pick up via LCP. Don't proceed to decode.
@@ -6642,17 +6646,18 @@ impl ContiguousEngine {
         // UTF-8-safe incremental detok (buffers a multi-byte char that
         // byte-level BPE split across token boundaries + skips special tokens).
         let mut utf8 = Utf8Stream::default();
-        let mut next_input = last[0];
-        let mut next_pos = prefill.len() as u32;
+        let mut next_input = prompt_ids[prompt_ids.len() - 1];
+        let mut next_pos = (prompt_ids.len() - 1) as u32;
         let mut generated: Vec<u32> = Vec::with_capacity(sampling.max_tokens as usize);
         let mut decode_ms = 0.0f64;
+        let mut skip_fwd = pp.primed; // first step only samples (see `prefill_prompt`)
 
         for _ in 0..sampling.max_tokens {
             if tx.is_closed() {
                 break;
             }
             let t_fwd = std::time::Instant::now();
-            {
+            if !std::mem::take(&mut skip_fwd) {
                 let EngineState {
                     kv_backend,
                     delta_net_cache,
@@ -6737,9 +6742,10 @@ impl ContiguousEngine {
         self.commit_request_stats(RequestStats {
             prefill_ms,
             decode_ms,
-            tokens_prefilled: (prefill.len().saturating_sub(effective)) as u32,
+            tokens_prefilled: (pp.target.saturating_sub(effective)) as u32,
             cache_hit_tokens: effective as u32,
             tokens_generated: generated.len() as u32,
+            first_token_from_prefill: pp.primed && !generated.is_empty(),
             tool_call_limit_hit,
         });
 
@@ -6930,6 +6936,74 @@ fn resolve_prefill_chunk(model: &LlamaModel, state: &EngineState, configured: us
 /// to `prefill.len()` if the loop completed; less if `should_stop` fired
 /// midway. Callers should bail without proceeding to decode in that case
 /// — `state.last_ids` already reflects the partial work.
+/// The prompt's prefill as the generate paths run it. Where the batched contiguous
+/// prefill applies, the LAST prompt token goes through it too: its logits — the
+/// first completion token's distribution — come out of the batch, and the caller
+/// skips the decode forward it would otherwise run for that token. That forward was a
+/// whole pass over the weights (~6 ms for a 4B model on an RTX 3070 Ti) added to every
+/// request's time to first token, on top of a batch whose own final-row logits were
+/// thrown away; a batched prefill of N tokens costs about what N - 1 do. Elsewhere
+/// (hybrid / paged backends, the serial fallback) the prompt minus its last token is
+/// prefilled as before. `RUSTLLAMA_PREFILL_LAST=0` keeps the split everywhere.
+struct PromptPrefill {
+    /// Prompt positions whose K/V is now in the cache (`< target` = cancelled).
+    done: usize,
+    /// Positions this prefill was to cover: the prompt, or the prompt minus one.
+    target: usize,
+    /// `logits` hold the next-token distribution after the whole prompt.
+    primed: bool,
+}
+
+fn prefill_last_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_PREFILL_LAST")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_prompt(
+    model: &LlamaModel,
+    state: &mut EngineState,
+    prompt_u32: &[u32],
+    prompt_ids: &[i32],
+    effective: usize,
+    chunk_size: usize,
+    logits: &mut [f32],
+    chrome: &mut ChromeTracer,
+    should_stop: impl FnMut() -> bool,
+) -> PromptPrefill {
+    let n = prompt_ids.len();
+    // Same gate as run_chunked_prefill's batched branch (the only one whose output
+    // logits are the last row's) — and `effective <= n - 1` (the prefix-reuse cap)
+    // leaves at least the last token to run.
+    let fold = prefill_last_enabled()
+        && n > 0
+        && effective < n
+        && !model.weights.is_hybrid()
+        && matches!(state.kv_backend, KvBackend::Contiguous(_))
+        && rustllama_models::accel::prefill_batched();
+    let target = if fold { n } else { n.saturating_sub(1) };
+    let done = run_chunked_prefill(
+        model,
+        state,
+        prompt_u32,
+        &prompt_ids[..target],
+        effective,
+        chunk_size,
+        logits,
+        chrome,
+        should_stop,
+    );
+    PromptPrefill {
+        done,
+        target,
+        primed: fold && done == n,
+    }
+}
+
 fn run_chunked_prefill(
     model: &LlamaModel,
     state: &mut EngineState,
@@ -9230,6 +9304,7 @@ impl ContiguousEngine {
                             tokens_prefilled: 0,
                             cache_hit_tokens: 0,
                             tokens_generated: total_emitted as u32,
+                            first_token_from_prefill: false,
                             tool_call_limit_hit: false,
                         };
                         update_ema_tok_s(&ema_tok_s_bits, &s);
@@ -9610,6 +9685,7 @@ impl ContiguousEngine {
                             tokens_prefilled: 0,
                             cache_hit_tokens: 0,
                             tokens_generated: total_emitted as u32,
+                            first_token_from_prefill: false,
                             tool_call_limit_hit: false,
                         };
                         update_ema_tok_s(&ema_tok_s_bits, &s);
@@ -9833,6 +9909,7 @@ impl ContiguousEngine {
                             tokens_prefilled: 0,
                             cache_hit_tokens: 0,
                             tokens_generated: total_emitted as u32,
+                            first_token_from_prefill: false,
                             tool_call_limit_hit: false,
                         };
                         update_ema_tok_s(&ema_tok_s_bits, &s);
@@ -10075,6 +10152,7 @@ impl ContiguousEngine {
                             tokens_prefilled: 0,
                             cache_hit_tokens: 0,
                             tokens_generated: total_emitted as u32,
+                            first_token_from_prefill: false,
                             tool_call_limit_hit: false,
                         };
                         update_ema_tok_s(&ema_tok_s_bits, &s);
@@ -10471,6 +10549,7 @@ impl ContiguousEngine {
                             tokens_prefilled: 0,
                             cache_hit_tokens: 0,
                             tokens_generated: total_emitted as u32,
+                            first_token_from_prefill: false,
                             tool_call_limit_hit: false,
                         };
                         update_ema_tok_s(&ema_tok_s_bits, &s);
@@ -11282,6 +11361,7 @@ fn drive_generation(
         tokens_prefilled: prefill_forwards,
         cache_hit_tokens,
         tokens_generated: n_decoded,
+        first_token_from_prefill: false,
         tool_call_limit_hit,
     };
     update_ema_tok_s(&ema_tok_s_bits, &stats);
@@ -12285,6 +12365,7 @@ mod tests {
             tokens_prefilled: 0,
             cache_hit_tokens: 0,
             tokens_generated: n,
+            first_token_from_prefill: false,
             tool_call_limit_hit: false,
         }
     }
