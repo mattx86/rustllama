@@ -597,8 +597,18 @@ extern "C" {
     ) -> c_int;
     // Pre-size the int8-activation scratch for K ≤ max_k (call OUTSIDE capture).
     fn rsl_cuda_ensure_q4k_act_scratch(s: *mut RslCudaStreamRaw, max_k: c_int) -> c_int;
-    // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x).
-    // Returns 0 = launched, 1 = not handled (caller runs separate matvecs).
+    // Q8_0 MMVQ decode matvec: out += W·x (-1 = not applicable); whether it is on.
+    fn rsl_cuda_matvec_q8_0_accum_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q8_0_mmvq_on() -> c_int;
+    // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x, or ≤3
+    // Q8_0 ones). Returns 0 = launched, 1 = not handled (caller runs separate matvecs).
     fn rsl_cuda_matvec_mmvq_multi_f32(
         s: *mut RslCudaStreamRaw,
         n: c_int,
@@ -3936,6 +3946,79 @@ pub unsafe fn matvec_mmvq_multi_f32(
     k: usize,
 ) -> Result<bool, CudaError> {
     unsafe { matvec_mmvq_multi(stream, mats, x, k, false) }
+}
+
+/// Fused multi-matrix MMVQ decode matvec of an all-Q8_0 group: 1..=3 matrices
+/// `(w, out, m)` sharing `x` (length `k`, `k % 32 == 0`), one launch, bit-identical to
+/// the separate Q8_0 MMVQ matvecs ([`matvec_q8_0_packed_f32`]). `Ok(false)` = not
+/// handled (`RUSTLLAMA_MMVQ_FUSE=0`, `RUSTLLAMA_Q80_MMVQ=0`, an unaligned buffer) —
+/// nothing was launched; run the separate matvecs.
+///
+/// # Safety
+/// Each `w` is a live device Q8_0 matrix of `m` rows by `k`, each `out` holds `m` f32,
+/// `x` holds `k`, all on `stream`'s device.
+pub unsafe fn matvec_q80_multi_f32(
+    stream: &CudaStream,
+    mats: &[(*const c_void, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+) -> Result<bool, CudaError> {
+    if mats.is_empty() || mats.len() > 3 {
+        return Ok(false);
+    }
+    let mut w = [std::ptr::null::<c_void>(); 3];
+    let kinds = [2 as c_int; 3];
+    let mut outs = [std::ptr::null_mut::<f32>(); 3];
+    let mut ms = [0 as c_int; 3];
+    for (i, &(wp, op, m)) in mats.iter().enumerate() {
+        w[i] = wp;
+        outs[i] = op;
+        ms[i] = m as c_int;
+    }
+    let rc = unsafe {
+        rsl_cuda_matvec_mmvq_multi_f32(
+            stream.raw(),
+            mats.len() as c_int,
+            w.as_ptr(),
+            kinds.as_ptr(),
+            outs.as_ptr(),
+            ms.as_ptr(),
+            x,
+            k as c_int,
+        )
+    };
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
+/// `out += W·x` for a Q8_0 matrix through the MMVQ kernel (the FFN down's residual
+/// fold). `Ok(false)` = not applicable (MMVQ off, an unaligned buffer); nothing launched.
+///
+/// # Safety
+/// `w` is a live device Q8_0 matrix of `m` rows by `k`, `out` holds `m` f32, `x` `k`,
+/// all on `stream`'s device.
+pub unsafe fn matvec_q8_0_accum_f32(
+    stream: &CudaStream,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+) -> Result<bool, CudaError> {
+    match unsafe { rsl_cuda_matvec_q8_0_accum_f32(stream.raw(), w, x, out, m as c_int, k as c_int) }
+    {
+        0 => Ok(true),
+        -1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
+/// Whether Q8_0 decode matvecs run the MMVQ kernel (`RUSTLLAMA_Q80_MMVQ`, default on).
+pub fn q8_0_mmvq_on() -> bool {
+    unsafe { rsl_cuda_q8_0_mmvq_on() != 0 }
 }
 
 /// [`matvec_mmvq_multi_f32`] with an int8 choice: `int8 = true` quantizes `x` once
@@ -9723,6 +9806,34 @@ impl CudaMatvecCache {
         x_dev: *const f32,
         k: usize,
     ) -> bool {
+        // An all-Q8_0 group (Q8_0 models' q/k/v, gate/up): the Q8_0 MMVQ multi launch.
+        let q80 = (1..=3).contains(&mats.len())
+            && k > 0
+            && k % 32 == 0
+            && !x_dev.is_null()
+            && mats.iter().all(|&(kind, _, bytes, out, m)| {
+                kind == CudaPackedKind::Q8_0
+                    && m > 0
+                    && !out.is_null()
+                    && bytes.len() >= m * kind.row_bytes(k)
+            });
+        if q80
+            && mats
+                .iter()
+                .all(|&(_, key, bytes, _, _)| self.ensure_weight(key, bytes))
+        {
+            let mut fm = [(std::ptr::null::<c_void>(), std::ptr::null_mut::<f32>(), 0); 3];
+            for (i, &(_, key, _, out, m)) in mats.iter().enumerate() {
+                fm[i] = (self.weights[&key].ptr as *const c_void, out, m);
+            }
+            // SAFETY: cached device weights sized (m,k); x/outs live device pointers on
+            // this stream (the caller's contract).
+            if let Ok(true) =
+                unsafe { matvec_q80_multi_f32(&self.stream, &fm[..mats.len()], x_dev, k) }
+            {
+                return true;
+            }
+        }
         let fusable = (1..=3).contains(&mats.len())
             && k > 0
             && k % 256 == 0
@@ -9782,10 +9893,18 @@ impl CudaMatvecCache {
         m: usize,
         k: usize,
     ) -> bool {
-        if m == 0 || k == 0 || k % 256 != 0 || x_dev.is_null() || ph_dev.is_null() {
+        let kmod = if kind == CudaPackedKind::Q8_0 {
+            32
+        } else {
+            256
+        };
+        if m == 0 || k == 0 || k % kmod != 0 || x_dev.is_null() || ph_dev.is_null() {
             return false;
         }
-        if !matches!(kind, CudaPackedKind::Q4_K | CudaPackedKind::Q6_K) {
+        if !matches!(
+            kind,
+            CudaPackedKind::Q4_K | CudaPackedKind::Q6_K | CudaPackedKind::Q8_0
+        ) {
             return false;
         }
         if w_bytes.len() < m * kind.row_bytes(k) || !self.ensure_weight(weight_key, w_bytes) {
@@ -9798,6 +9917,14 @@ impl CudaMatvecCache {
         let rc = unsafe {
             match kind {
                 CudaPackedKind::Q4_K => rsl_cuda_matvec_q4_k_accum_f32(
+                    self.stream.raw(),
+                    w_ptr,
+                    x_dev,
+                    ph_dev,
+                    m as c_int,
+                    k as c_int,
+                ),
+                CudaPackedKind::Q8_0 => rsl_cuda_matvec_q8_0_accum_f32(
                     self.stream.raw(),
                     w_ptr,
                     x_dev,
@@ -9847,10 +9974,14 @@ impl CudaMatvecCache {
                     matvec_ptq1_0_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
                 }
                 CudaPackedKind::Q8_0 => {
-                    // Aligned repacked decode matvec (A/B via RUSTLLAMA_Q8_REPACK_DECODE):
-                    // reuses the prefill-built repack for 32-aligned weight reads. Falls
-                    // back to the byte-packed matvec when the repack isn't cached.
-                    if q8_repack_decode_enabled() {
+                    // The MMVQ kernel straight off the packed blocks (no repack needed;
+                    // matvec_q8_0_packed_f32 dispatches to it). With it off
+                    // (RUSTLLAMA_Q80_MMVQ=0): the aligned repacked decode matvec (A/B via
+                    // RUSTLLAMA_Q8_REPACK_DECODE), reusing the prefill-built repack, else
+                    // the byte-packed matvec when the repack isn't cached.
+                    if q8_0_mmvq_on() {
+                        matvec_q8_0_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
+                    } else if q8_repack_decode_enabled() {
                         match matvec_q8_0_repacked(&self.stream, w_ptr, x_dev, out_dev, m, k) {
                             Ok(()) => Ok(()),
                             Err(_) => {
@@ -10963,6 +11094,7 @@ impl CudaMatvecCache {
                 // once (bit-exact to the two matvecs). A/B lever; falls back to the
                 // two separate matvecs on an unsupported kind / failure.
                 let fused = decode_fused_gate_up_enabled()
+                    && !(wg.0 == CudaPackedKind::Q8_0 && q8_0_mmvq_on())
                     && self.matvec_gate_up_fused_dev_io(
                         wg.0, wg.1, wg.2, wu.1, wu.2, phn2, p_gate, p_up, d_ff, d_model,
                     );
@@ -10982,13 +11114,14 @@ impl CudaMatvecCache {
                     return false;
                 }
                 // Fold the final residual (hidden += W_down·act) INTO the down matvec
-                // when enabled: Q8_0 repack accum, else the Q4_K/Q6_K MMVQ accum (one
-                // kernel instead of matvec + add_f32; bit-exact). Else matvec + add.
+                // when enabled: the Q4_K/Q6_K/Q8_0 MMVQ accum, else the Q8_0 repack
+                // accum (one kernel instead of matvec + add_f32; bit-exact). Else
+                // matvec + add.
                 let folded = decode_fuse_final_add_enabled()
-                    && (self.matvec_q8_0_repacked_accum_dev_io(
-                        wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff,
-                    ) || self
-                        .matvec_down_accum_dev_io(wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff));
+                    && (self.matvec_down_accum_dev_io(wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff)
+                        || self.matvec_q8_0_repacked_accum_dev_io(
+                            wd.0, wd.1, wd.2, p_act, ph, d_model, d_ff,
+                        ));
                 if !folded {
                     if !self.matvec_packed_dev_io(wd.0, wd.1, wd.2, p_act, po, d_model, d_ff) {
                         return false;

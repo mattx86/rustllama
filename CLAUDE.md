@@ -518,6 +518,23 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   returns; the decode forward joins it as it returns, `DecodeKvDrainGuard`; packed q8_0 /
   q4_0 slabs stay in line). The drain went 76 -> 4.5 us a stage call; Qwen1.5-MoE 2-GPU
   decode 211.6 -> 213.8 tok/s, dense Qwen3-4B 156.0 -> 156.7.
+- `RUSTLLAMA_Q80_MMVQ=0` — Q8_0 decode matvecs on the warp-per-row kernel (or the
+  repacked decode kernel, `RUSTLLAMA_Q8_REPACK_DECODE`) again (default: the MMVQ layout
+  straight off the 34-byte blocks — 4-warp blocks, `RUSTLLAMA_Q80_MMVQ_ROWS=1|2|4` rows
+  a block, default 2, every count the same bits; each lane's 8 weights come as aligned
+  words funnel-shifted past the blocks' 2-byte misalignment; q/k/v and gate/up each ONE
+  multi-matrix launch, the FFN down folding the residual add — graded by
+  `matvec:q8_0_mmvq_multi`: fused bit-identical to separate, `out += W·x` equal to
+  matvec + add). Qwen3-0.6B Q8_0 decode 389 -> 553 tok/s (llama.cpp 440), at depth 512
+  370 -> 515 (420).
+- `RUSTLLAMA_GEMM_Q80_INT8_PATH=0` — every Q8_0 prefill GEMM on the 64x128 int8 kernel
+  again (default on sm_80+ where the int8 repack exists and K % 256 == 0: the ladder the
+  Q6_K tensors' int8 repack path runs — register-direct to 48 tokens, K-split staged to
+  128, warp-specialized + stream-K past that; `gemm:q8_0_w8a8_tc` grades it per batch
+  size, 8..200, against the staged kernel and the fair W8A8 reference). Qwen3-0.6B Q8_0:
+  pp8 11.3 -> 3.2 ms, pp32 12.1 -> 3.8, pp128 11.1 -> 7.9, pp2048 ~87 -> 71.2 (llama.cpp
+  3.5 / 4.5 / 8.4 / 77.5). Q8_0 prefill still keeps the repacked second copy of the
+  weights.
 - `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 48 tokens or fewer on the staged
   short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no

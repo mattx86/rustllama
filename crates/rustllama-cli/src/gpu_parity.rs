@@ -6755,6 +6755,124 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Q8_0 MMVQ: fused multi launch + the residual-accumulating form ----
+    // Q8_0 models' q/k/v run as ONE launch of the Q8_0 MMVQ body (matvec_q80_multi_f32):
+    // it must be BIT-IDENTICAL to the separate Q8_0 matvecs (same per-row body and rows a
+    // block) and graded vs the CPU reference; the FFN down's `out += W·x` form must equal
+    // the plain matvec's output added to the old values (one f32 add, so exactly). K =
+    // 1056 (33 blocks a row: every other row starts 2 bytes off a word, so both load
+    // alignments run) and 193 rows (a tail block of one row).
+    'q80_multi: {
+        let name = "matvec:q8_0_mmvq_multi";
+        const FK: usize = 1056;
+        let shapes: [usize; 3] = [193, 64, 96];
+        let layout = LAYOUTS.iter().find(|l| l.name == "q8_0").expect("layout");
+        let x = gen_x(FK, 4343);
+        let mut ws = Vec::new();
+        let mut cpu_all = Vec::new();
+        for (si, &m) in shapes.iter().enumerate() {
+            let w = gen_quant_bytes(layout, m, FK, 0xBEEF ^ (si as u32 * 7919));
+            let mut r = vec![0f32; m];
+            cpu_matvec_for("q8_0")(&w, &x, &mut r, m, FK);
+            cpu_all.extend_from_slice(&r);
+            ws.push(w);
+        }
+        let total: usize = shapes.iter().sum();
+        let base = gen_x(shapes[0], 4344);
+        let bufs: Vec<_> = ws
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
+            .collect();
+        let (Some(xb), Some(mut fo), Some(mut so), Some(mut ab)) = (
+            cu_upload_f32(&stream, &x),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+            cu_upload_f32(&stream, &base),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            break 'q80_multi;
+        };
+        if bufs.iter().any(|b| b.is_none()) || !cpu_all.iter().all(|v| v.is_finite()) {
+            cu_emit(name, "SKIP", "alloc-or-nonfinite-ref");
+            *counts.entry("SKIP").or_default() += 1;
+            break 'q80_multi;
+        }
+        let xp = xb.as_ptr() as *const f32;
+        let fp = fo.as_mut_ptr() as *mut f32;
+        let sp = so.as_mut_ptr() as *mut f32;
+        let mut mats = Vec::new();
+        let mut off = 0usize;
+        // SAFETY: every weight buffer is (m, FK) Q8_0; fo/so hold `total` f32s, ab
+        // shapes[0]; all live on `stream`. Separate + fused write disjoint row ranges.
+        let res = unsafe {
+            let mut sep: Result<(), ck::CudaError> = Ok(());
+            for (si, &m) in shapes.iter().enumerate() {
+                let wp = bufs[si].as_ref().unwrap().as_ptr();
+                mats.push((wp, fp.add(off), m));
+                if sep.is_ok() {
+                    sep = ck::matvec_q8_0_packed_f32(&stream, wp, xp, sp.add(off), m, FK);
+                }
+                off += m;
+            }
+            sep.and_then(|()| {
+                let f = ck::matvec_q80_multi_f32(&stream, &mats, xp, FK)?;
+                let a = ck::matvec_q8_0_accum_f32(
+                    &stream,
+                    bufs[0].as_ref().unwrap().as_ptr(),
+                    xp,
+                    ab.as_mut_ptr() as *mut f32,
+                    shapes[0],
+                    FK,
+                )?;
+                Ok((f, a))
+            })
+        };
+        match res {
+            Err(e) => {
+                cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+            }
+            Ok((false, _)) | Ok((_, false)) => {
+                cu_emit(
+                    name,
+                    "SKIP",
+                    "Q8_0 MMVQ / fusion off (RUSTLLAMA_Q80_MMVQ=0 / RUSTLLAMA_MMVQ_FUSE=0)",
+                );
+                *counts.entry("SKIP").or_default() += 1;
+            }
+            Ok((true, true)) => {
+                let fused = cu_download_f32(&fo, total);
+                let sep = cu_download_f32(&so, total);
+                let acc = cu_download_f32(&ab, shapes[0]);
+                let ndiff = fused
+                    .iter()
+                    .zip(&sep)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                let adiff = acc
+                    .iter()
+                    .zip(base.iter().zip(&sep))
+                    .filter(|(a, (b, s))| a.to_bits() != (*b + *s).to_bits())
+                    .count();
+                if ndiff != 0 || adiff != 0 {
+                    cu_emit(
+                        name,
+                        "MISCOMPUTE",
+                        &format!(
+                            "{ndiff}/{total} fused differ from separate, {adiff}/{} accum \
+                             differ from matvec + add",
+                            shapes[0]
+                        ),
+                    );
+                    *counts.entry("MISCOMPUTE").or_default() += 1;
+                } else {
+                    cu_grade(name, &sep, &cpu_all, 0.999, 0.02, &mut counts);
+                }
+            }
+        }
+    }
+
     // ---- Fused multi-matrix MMVQ, W4A8 flavor (int8 activations on the Q4_K rows) ----
     // The graph decode runs q/k/v + gate/up through this when the `matvec:q4_k_w4a8`
     // verdict is on: one int8 quant pass of the shared input, Q4_K rows via the DP4A
@@ -9044,59 +9162,87 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // Q8_0 matvec — int8 TC math is exact, only quant rounding differs); (2) it must
     // beat the Q8_0 prefill fallback on-device. Q8_0 has NO weight-reuse f32 GEMM,
     // so the perf baseline is the f32 BATCHED matvec (what the TC path replaces).
+    // Batch sizes as the Q6_K probe's: the default kernels (the int8 repack's —
+    // register-direct, warp-specialized, K-split) are also graded against the staged
+    // kernels (the forced-off `small_reg` run) on the same repack and inputs.
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
-        const TC_N: usize = 8;
         let name = "gemm:q8_0_w8a8_tc";
         let layout = LAYOUTS.iter().find(|l| l.name == "q8_0").expect("layout");
         let cpu = cpu_matvec_for("q8_0");
-        let xb_host: Vec<f32> = gen_x(TC_N * MV_K, 4242);
-        let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
-            cu_emit(name, "SKIP", "no-finite-reference");
-            *counts.entry("SKIP").or_default() += 1;
-            continue;
-        };
-        let mut cpu_out = vec![0f32; TC_N * MV_M];
-        for r in 0..TC_N {
-            let xr = int8_act_roundtrip(&xb_host[r * MV_K..(r + 1) * MV_K]);
-            let mut row = vec![0f32; MV_M];
-            cpu(&w, &xr, &mut row, MV_M, MV_K);
-            cpu_out[r * MV_M..(r + 1) * MV_M].copy_from_slice(&row);
+        const Q8_NS: [usize; 10] = [8, 13, 16, 21, 27, 32, 37, 48, 64, 200];
+        let mut failed: Option<(&str, String)> = None;
+        for &tc_n in &Q8_NS {
+            let xb_host: Vec<f32> = gen_x(tc_n * MV_K, 4242);
+            let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
+                failed = Some(("SKIP", "no-finite-reference".to_string()));
+                break;
+            };
+            let mut cpu_out = vec![0f32; tc_n * MV_M];
+            for r in 0..tc_n {
+                let xr = int8_act_roundtrip(&xb_host[r * MV_K..(r + 1) * MV_K]);
+                let mut row = vec![0f32; MV_M];
+                cpu(&w, &xr, &mut row, MV_M, MV_K);
+                cpu_out[r * MV_M..(r + 1) * MV_M].copy_from_slice(&row);
+            }
+            let (Some(wb), Some(xbd), Some(mut ob)) = (
+                ck::CudaDeviceBuffer::from_host(&stream, &w),
+                cu_upload_f32(&stream, &xb_host),
+                ck::CudaDeviceBuffer::alloc(&stream, tc_n * MV_M * 4),
+            ) else {
+                failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            // [staged kernels, default kernels] on the same device buffers.
+            let mut outs: Vec<Vec<f32>> = Vec::new();
+            for force in [Some(false), None] {
+                ck::set_gemm_small_reg(force);
+                // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
+                let res = unsafe {
+                    ck::gemm_q8_0_w8a8_tc(
+                        &stream,
+                        wb.as_ptr(),
+                        xbd.as_ptr() as *const f32,
+                        ob.as_mut_ptr() as *mut f32,
+                        MV_M,
+                        MV_K,
+                        tc_n,
+                    )
+                };
+                ck::set_gemm_small_reg(None);
+                if let Err(e) = res {
+                    failed = Some(("KERNEL_ERR", format!("n={tc_n} {e}")));
+                    break;
+                }
+                outs.push(cu_download_f32(&ob, tc_n * MV_M));
+            }
+            if failed.is_some() {
+                break;
+            }
+            let (cos_k, rel_k) = compare(&outs[1], &outs[0]);
+            let (cos_s, rel_s) = compare(&outs[0], &cpu_out);
+            let (cos_d, rel_d) = compare(&outs[1], &cpu_out);
+            if !(cos_k > 0.99999
+                && rel_k < 0.01
+                && cos_s > 0.999
+                && rel_s < 0.05
+                && cos_d > 0.999
+                && rel_d < 0.05)
+            {
+                failed = Some((
+                    "MISCOMPUTE",
+                    format!(
+                        "n={tc_n} vs-staged cos={cos_k:.7} max_rel={rel_k:.5}; vs-cpu staged \
+                         cos={cos_s:.6} max_rel={rel_s:.4}, default cos={cos_d:.6} \
+                         max_rel={rel_d:.4}"
+                    ),
+                ));
+                break;
+            }
         }
-        let (Some(wb), Some(xbd), Some(mut ob)) = (
-            ck::CudaDeviceBuffer::from_host(&stream, &w),
-            cu_upload_f32(&stream, &xb_host),
-            ck::CudaDeviceBuffer::alloc(&stream, TC_N * MV_M * 4),
-        ) else {
-            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
-            *counts.entry("KERNEL_ERR").or_default() += 1;
-            continue;
-        };
-        // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
-        let res = unsafe {
-            ck::gemm_q8_0_w8a8_tc(
-                &stream,
-                wb.as_ptr(),
-                xbd.as_ptr() as *const f32,
-                ob.as_mut_ptr() as *mut f32,
-                MV_M,
-                MV_K,
-                TC_N,
-            )
-        };
-        if let Err(e) = res {
-            cu_emit(name, "KERNEL_ERR", &format!("{e}"));
-            *counts.entry("KERNEL_ERR").or_default() += 1;
-            continue;
-        }
-        let (cos, max_rel) = compare(&cu_download_f32(&ob, TC_N * MV_M), &cpu_out);
-        if !(cos > 0.999 && max_rel < 0.05) {
-            cu_emit(
-                name,
-                "MISCOMPUTE",
-                &format!("cos={cos:.6} max_rel={max_rel:.4}"),
-            );
-            *counts.entry("MISCOMPUTE").or_default() += 1;
+        if let Some((st, d)) = failed {
+            cu_emit(name, st, &d);
+            *counts.entry(st).or_default() += 1;
             continue;
         }
         const PM: usize = 2048;

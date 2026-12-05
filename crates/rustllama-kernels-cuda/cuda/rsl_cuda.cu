@@ -1901,7 +1901,9 @@ __device__ __forceinline__ float q6_k_row_dot_warp(const unsigned char *row,
         return rsl_cuda_check("rsl_cuda_" #NAME "_batched");                 \
     }
 
-RSL_PACKED_MATVEC_WARP(matvec_q8_0_packed_f32, q8_0_row_dot_warp, 32, 34, 32)
+// Q8_0's warp path under an internal name too; the public rsl_cuda_matvec_q8_0_packed_f32
+// entry (below, after the MMVQ kernel) dispatches.
+RSL_PACKED_MATVEC_WARP(matvec_q8_0_bitexact, q8_0_row_dot_warp, 32, 34, 32)
 // Q4_K's bit-exact warp path is generated under an internal name; the public
 // rsl_cuda_matvec_q4_k_packed_f32 entry (below) dispatches to it.
 RSL_PACKED_MATVEC_WARP(matvec_q4_k_bitexact, q4_k_row_dot_warp, 256, 144, 256)
@@ -1914,6 +1916,138 @@ RSL_PACKED_MATVEC_WARP(matvec_q6_k_bitexact, q6_k_row_dot_warp, 256, 210, 256)
 __device__ __forceinline__ unsigned int rsl_ld_u32_a2(const unsigned char *p) {
     const unsigned short *s = reinterpret_cast<const unsigned short *>(p);
     return (unsigned int)s[0] | ((unsigned int)s[1] << 16);
+}
+
+// Signed byte k of `c` as an exact float: the sign bit flipped biases it to 0..255, one
+// byte permute places that as the low mantissa byte of 2^23, one subtraction removes
+// 2^23 + 128 (as the Q6_K body's codes; extract + int->float was 3+ instructions a weight).
+__device__ __forceinline__ float rsl_s8_to_f32(unsigned int c, int k) {
+    return __int_as_float((int)__byte_perm(c ^ 0x80808080u, 0x4B000000u, 0x7650u + (unsigned)k)) -
+           8388736.0f;
+}
+
+// MMVQ-style Q8_0 matvec (f32 activations), straight off the 34-byte blocks — the decode
+// matvec of Q8_0 weights in the shape of the Q4_K / Q6_K ones: a 4-warp block, R rows a
+// block (each loaded activation float4 serves all R rows), a thread per 8 weights of a
+// 32-weight block — four threads a block, a warp over 8 consecutive blocks (272 contiguous
+// bytes of a row), the 4-warp block over 32. The byte-packed warp kernel
+// (q8_0_row_dot_warp: a lane per weight, a byte load each) ran Qwen3-0.6B's 1024x1024 k/v in
+// ~7 us and its 151936-row LM head at ~344 GB/s. A block's int8 sit at +2 of a 34-byte
+// stride, so a thread's 8 bytes are 2-byte aligned: they come in as aligned words
+// funnel-shifted into place, the third word only where they straddle one (it never reaches
+// past the block). Not bit-identical to the warp kernel (a per-block partial dot, then the
+// scale) — graded against the CPU reference like it. Tail rows clamp to the last valid row.
+template <int R>
+__device__ __forceinline__ void q80_mmvq_partial_rows(const unsigned char *wbase, size_t rstride,
+                                                      int nrows, const float *x, int bpr,
+                                                      int tid, float (&acc)[R]) {
+    const int sub = tid & 3;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 2; b < bpr; b += 32) {
+        const float *xb = x + b * 32 + sub * 8;
+        const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+        const float4 a1 = *reinterpret_cast<const float4 *>(xb + 4);
+        const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = wbase + (size_t)rr * rstride + (size_t)b * 34;
+            const float d = rsl_f16_bits_to_f32(*reinterpret_cast<const unsigned short *>(blk));
+            const size_t qa = reinterpret_cast<size_t>(blk + 2 + sub * 8);
+            const unsigned int *wp = reinterpret_cast<const unsigned int *>(qa & ~(size_t)3);
+            const unsigned int sh = (unsigned int)(qa & 3) * 8; // 0 or 16
+            const unsigned int u0 = wp[0], u1 = wp[1];
+            const unsigned int u2 = sh ? wp[2] : 0u;
+            const unsigned int lo = __funnelshift_r(u0, u1, sh);
+            const unsigned int hi = __funnelshift_r(u1, u2, sh);
+            float dot = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) dot += rsl_s8_to_f32(lo, k) * av[k];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) dot += rsl_s8_to_f32(hi, k) * av[4 + k];
+            acc[r] += d * dot;
+        }
+    }
+}
+
+template <int R>
+__global__ void __launch_bounds__(128)
+matvec_q8_0_mmvq_kernel(const unsigned char *w, const float *x, float *out, int M, int K,
+                        int accum) {
+    __shared__ float part[R * 4];
+    const int row0 = blockIdx.x * R;
+    const int nrows = min(R, M - row0);
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int bpr = K / 32;
+    const size_t rstride = (size_t)bpr * 34;
+    float acc[R];
+    q80_mmvq_partial_rows<R>(w + (size_t)row0 * rstride, rstride, nrows, x, bpr, tid, acc);
+    mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid, accum);
+}
+
+// DEFAULT: the Q8_0 MMVQ kernel for every Q8_0 decode matvec (graph-capturable, no repack
+// needed). RUSTLLAMA_Q80_MMVQ=0 → the warp kernel / the repacked decode kernel again;
+// RUSTLLAMA_Q80_MMVQ_ROWS=1|2|4 = rows a block (default 2; every count the same bits).
+static bool rsl_q80_mmvq_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q80_MMVQ");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+static int rsl_q80_rows() {
+    static int r = -1;
+    if (r < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q80_MMVQ_ROWS");
+        const int v = e ? std::atoi(e) : 0;
+        r = (v == 1 || v == 2 || v == 4) ? v : 2;
+    }
+    return r;
+}
+// The kernel's contract: K % 32, the weight 2-byte aligned (a Q8_0 block is 34 bytes, so
+// any block-aligned base is), the activation 16-byte aligned.
+static bool rsl_q80_mmvq_ok(const void *w, const float *x, int M, int K) {
+    return rsl_q80_mmvq_on() && w && x && M > 0 && K > 0 && (K % 32) == 0 &&
+           ((size_t)w & 1) == 0 && ((size_t)x & 15) == 0;
+}
+static void rsl_q80_mmvq_launch(rsl_cuda_stream *s, const void *w, const float *x, float *out,
+                                int M, int K, int accum) {
+    const int R = rsl_q80_rows();
+    const unsigned g = (unsigned)((M + R - 1) / R);
+    const unsigned char *wb = (const unsigned char *)w;
+    if (R == 4)
+        matvec_q8_0_mmvq_kernel<4><<<g, dim3(32, 4), 0, s->stream>>>(wb, x, out, M, K, accum);
+    else if (R == 1)
+        matvec_q8_0_mmvq_kernel<1><<<g, dim3(32, 4), 0, s->stream>>>(wb, x, out, M, K, accum);
+    else
+        matvec_q8_0_mmvq_kernel<2><<<g, dim3(32, 4), 0, s->stream>>>(wb, x, out, M, K, accum);
+}
+extern "C" int rsl_cuda_q8_0_mmvq_on() { return rsl_q80_mmvq_on() ? 1 : 0; }
+extern "C" int rsl_cuda_matvec_q8_0_packed_f32(rsl_cuda_stream *s, const void *w,
+                                               const float *x, float *out, int M, int K) {
+    if (s && out && rsl_q80_mmvq_ok(w, x, M, K)) {
+        cudaSetDevice(s->device);
+        rsl_q80_mmvq_launch(s, w, x, out, M, K, 0);
+        return rsl_cuda_check("rsl_cuda_matvec_q8_0_mmvq_f32");
+    }
+    return rsl_cuda_matvec_q8_0_bitexact(s, w, x, out, M, K);
+}
+extern "C" int rsl_cuda_matvec_q8_0_packed_f32_batched(rsl_cuda_stream *s, const void *w,
+                                                       const float *x, float *out, int M,
+                                                       int K, int N) {
+    return rsl_cuda_matvec_q8_0_bitexact_batched(s, w, x, out, M, K, N);
+}
+// out += W·x (the FFN down's residual fold), via the MMVQ kernel only; -1 where it does
+// not apply (the caller runs the matvec and a separate add). The same dot as the plain
+// MMVQ matvec; the store adds.
+extern "C" int rsl_cuda_matvec_q8_0_accum_f32(rsl_cuda_stream *s, const void *w,
+                                              const float *x, float *out, int M, int K) {
+    if (!s || !out || !rsl_q80_mmvq_ok(w, x, M, K)) return -1;
+    cudaSetDevice(s->device);
+    rsl_q80_mmvq_launch(s, w, x, out, M, K, 1);
+    return rsl_cuda_check("rsl_cuda_matvec_q8_0_accum_f32");
 }
 
 // MMVQ-style Q6_K matvec (f32 acts) — same structure as matvec_q4_k_mmvq_f32_kernel:
@@ -2060,6 +2194,7 @@ extern "C" int rsl_cuda_matvec_q6_k_accum_f32(rsl_cuda_stream *s, const void *w,
 #define RSL_MMVQ_MULTI_MAX 3
 #define RSL_MMVQ_KIND_Q4_K 0
 #define RSL_MMVQ_KIND_Q6_K 1
+#define RSL_MMVQ_KIND_Q8_0 2 // an all-Q8_0 group only (matvec_q80_multi_f32_kernel)
 struct RslMmvqMulti {
     const unsigned char *w[RSL_MMVQ_MULTI_MAX];
     float *out[RSL_MMVQ_MULTI_MAX];
@@ -2134,15 +2269,85 @@ static bool rsl_mmvq_fuse_on() {
     return on != 0;
 }
 
-// n (1..3) matrices sharing input x (length K). kinds: 0 = Q4_K, 1 = Q6_K. Returns
+// The fused multi launch of an all-Q8_0 group (Q8_0 models' q/k/v and gate/up): the
+// segments' rows in one grid, R rows a block as the standalone Q8_0 MMVQ kernel — the
+// same per-row body, so bit-identical to running them separately. A kernel of its own,
+// not a third body in matvec_mmvq_multi_f32_kernel, whose registers bind the Q4_K rows.
+template <int R>
+__global__ void __launch_bounds__(128)
+matvec_q80_multi_f32_kernel(RslMmvqMulti p, const float *x, int K) {
+    __shared__ float part[R * 4];
+    int lb = blockIdx.x;
+    const unsigned char *w = p.w[0];
+    float *out = p.out[0];
+    int m = p.m[0];
+    if (lb >= p.nblk[0]) {
+        lb -= p.nblk[0];
+        w = p.w[1];
+        out = p.out[1];
+        m = p.m[1];
+        if (lb >= p.nblk[1]) {
+            lb -= p.nblk[1];
+            w = p.w[2];
+            out = p.out[2];
+            m = p.m[2];
+        }
+    }
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int bpr = K / 32;
+    const size_t rstride = (size_t)bpr * 34;
+    const int row0 = lb * R;
+    const int nrows = min(R, m - row0);
+    float acc[R];
+    q80_mmvq_partial_rows<R>(w + (size_t)row0 * rstride, rstride, nrows, x, bpr, tid, acc);
+    mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid);
+}
+
+static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const int *kinds,
+                         float *const *outs, const int *ms, const float *x, int K) {
+    RslMmvqMulti p;
+    const int R = rsl_q80_rows();
+    long long total = 0;
+    for (int i = 0; i < RSL_MMVQ_MULTI_MAX; ++i) {
+        p.w[i] = nullptr;
+        p.out[i] = nullptr;
+        p.m[i] = 0;
+        p.nblk[i] = 0;
+        p.kind[i] = RSL_MMVQ_KIND_Q8_0;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (kinds[i] != RSL_MMVQ_KIND_Q8_0 || !outs[i] || !rsl_q80_mmvq_ok(w[i], x, ms[i], K))
+            return 1;
+        p.w[i] = (const unsigned char *)w[i];
+        p.out[i] = outs[i];
+        p.m[i] = ms[i];
+        p.nblk[i] = (ms[i] + R - 1) / R;
+        total += p.nblk[i];
+    }
+    if (total > 0x7FFFFFFF) return 1;
+    cudaSetDevice(s->device);
+    const unsigned grid = (unsigned)total;
+    if (R == 4)
+        matvec_q80_multi_f32_kernel<4><<<grid, dim3(32, 4), 0, s->stream>>>(p, x, K);
+    else if (R == 1)
+        matvec_q80_multi_f32_kernel<1><<<grid, dim3(32, 4), 0, s->stream>>>(p, x, K);
+    else
+        matvec_q80_multi_f32_kernel<2><<<grid, dim3(32, 4), 0, s->stream>>>(p, x, K);
+    return rsl_cuda_check("rsl_cuda_matvec_q80_multi_f32");
+}
+
+// n (1..3) matrices sharing input x (length K). kinds: 0 = Q4_K, 1 = Q6_K (mixed
+// freely), 2 = Q8_0 (every matrix; rsl_q80_multi). Returns
 // 0 on a launch, 1 = NOT HANDLED (gate off / unsupported kind or shape — the caller
 // runs its separate matvecs; nothing was launched), else a CUDA error code.
 extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const void *const *w,
                                               const int *kinds, float *const *outs,
                                               const int *ms, const float *x, int K) {
     if (!rsl_mmvq_fuse_on() || !s || !w || !kinds || !outs || !ms || !x || n < 1 ||
-        n > RSL_MMVQ_MULTI_MAX || K <= 0 || (K % 256) != 0)
+        n > RSL_MMVQ_MULTI_MAX || K <= 0)
         return 1;
+    if (kinds[0] == RSL_MMVQ_KIND_Q8_0) return rsl_q80_multi(s, n, w, kinds, outs, ms, x, K);
+    if ((K % 256) != 0) return 1;
     RslMmvqMulti p;
     long long total = 0; // blocks
     const int nw = rsl_mmvq_nw(K / 256);
@@ -8274,6 +8479,20 @@ __global__ void __launch_bounds__(RSL_Q4K_TC_WARPS * 32, 2)
 }
 
 // Quant pre-pass (emit xq + xs; no xsum for symmetric Q8_0) + int8-TC GEMM.
+static int rsl_gemm_int8_repacked(rsl_cuda_stream *s, const signed char *wq,
+                                  const unsigned short *wd, float *out, int M, int K, int N);
+// Q8_0's repacked weight on the int8 repack's kernels (rsl_gemm_int8_repacked, the Q6_K
+// path's: register-direct, warp-specialized + stream-K, super-block, K-split) instead of
+// the staged kernels below. RUSTLLAMA_GEMM_Q80_INT8_PATH=0 keeps the staged ones.
+static bool rsl_q80_int8_path_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q80_INT8_PATH");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+
 extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
                                           const float *x, float *out, int M, int K,
                                           int N) {
@@ -8348,6 +8567,14 @@ extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
         }
     }
     const bool repacked = (wq != nullptr);
+    // The Q6_K path's kernels (sm_80+, K a multiple of 256). Not under the forced-off
+    // `small_reg` switch: the parity probe's reference run takes the staged kernels.
+    if (repacked && (K % 256) == 0 && g_gemm_small_reg != 0 && rsl_q80_int8_path_on()) {
+        int cc = 0, sms = 0;
+        rsl_dev_caps(s->device, &cc, &sms);
+        if (cc >= 8 && rsl_gemm_int8_repacked(s, wq, wd, out, M, K, N) == 0)
+            return rsl_cuda_check("rsl_cuda_gemm_q8_0_w8a8_tc");
+    }
     // 128x128 tile: DEFAULT OFF (RUSTLLAMA_GEMM_128=1 to opt in). The pod roofline
     // showed it HALVES the re-reads (8x→4x, parity OK) but is NET SLOWER (199 vs
     // 130 us): its 34KB shared (mostly the 16KB Cs round-trip) caps it at 1 block/SM
@@ -9217,88 +9444,19 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #endif
 }
 
-// Q6_K prefill GEMM via a one-time Q6_K → Q8_0 re-quantization (6→8-bit, near-
-// lossless): Q6_K has no native TC GEMM, so route its prefill batches through the
-// optimized Q8_0 int8-TC 64x128 GEMM. The Q8_0 pack is cached per weight device ptr
-// (reset on reload via rsl_cuda_q8_0_repack_reset). Fail-closed: a pack malloc/launch
-// failure returns -2 so the caller falls back to the re-streaming batched matvec.
-extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
-                                           const float *x, float *out, int M, int K,
-                                           int N) {
-    if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0)
-        return -1;
-    cudaSetDevice(s->device);
-    // Look up / build the cached Q6_K -> (wq int8 + wd f16 per-32) repack, keyed by
-    // the Q6_K weight device ptr. Built ONCE; reused every call — so the hot path is
-    // just the activation quant + the GEMM kernel (NOT the full Q8_0 launcher, whose
-    // per-call malloc/repack-cache/gating made the launcher-reuse ~14x slower).
-    const signed char *wq = nullptr;
-    const unsigned short *wd = nullptr;
-    {
-        rsl_cuda_stream::Q6KQ80Pack *hit = nullptr;
-        for (auto &e : s->q6k_q80_pack)
-            if (e.w == w) {
-                hit = &e;
-                break;
-            }
-        if (hit && (hit->M != M || hit->K != K)) {
-            if (hit->wq) cudaFree(hit->wq);
-            if (hit->wd) cudaFree(hit->wd);
-            hit->wq = nullptr;
-            hit->wd = nullptr;
-        }
-        if (hit && hit->wq) {
-            wq = hit->wq;
-            wd = hit->wd;
-        } else {
-            const int spr = K / 32;
-            signed char *nq = nullptr;
-            unsigned short *nd = nullptr;
-            if (cudaMalloc((void **)&nq, (size_t)M * K) == cudaSuccess &&
-                cudaMalloc((void **)&nd, (size_t)M * spr * sizeof(unsigned short)) == cudaSuccess) {
-                dim3 rb(256);
-                dim3 rg((unsigned)(((size_t)M * spr + 255) / 256));
-                q6k_to_q8_0_pack_kernel<<<rg, rb, 0, s->stream>>>((const unsigned char *)w, nq, nd, M,
-                                                                  K);
-                if (cudaGetLastError() == cudaSuccess) {
-                    if (hit) {
-                        hit->wq = nq;
-                        hit->wd = nd;
-                        hit->M = M;
-                        hit->K = K;
-                    } else {
-                        s->q6k_q80_pack.push_back({w, nq, nd, M, K});
-                    }
-                    wq = nq;
-                    wd = nd;
-                } else {
-                    cudaFree(nq);
-                    cudaFree(nd);
-                }
-            } else {
-                if (nq) cudaFree(nq);
-                if (nd) cudaFree(nd);
-                // Repack malloc failed (VRAM-tight — e.g. a big KV mirror). Fail-closed
-                // to the batched matvec; clear the sticky OOM so a later rsl_cuda_check()
-                // doesn't print a misleading "out of memory".
-                cudaGetLastError();
-            }
-        }
-    }
-    if (!wq) return -2; // fail-closed → caller uses the batched matvec
-    // Quant the activation to int8 (+ per-32 f32 scale; no xsum — Q8_0 is symmetric),
-    // then run the Q8_0 64x128 fragment-direct tensor-core kernel DIRECTLY on the
-    // pre-repacked wq/wd — a single GEMM launch, exactly like gemm_q4_k_w8a8_tc.
-    size_t ne = (size_t)N * K;
-    size_t nsub = (size_t)N * (K / 32);
-    if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0)
-        return -2;
+// The int8 repack's GEMM ladder: the layout both the Q6_K -> Q8_0 re-quantization
+// (q6k_to_q8_0_pack_kernel) and Q8_0's own repack (q8_0_repack_kernel) produce — `wq`
+// int8 [M][K], `wd` f16 scale bits per 32 — with the activation already quantized into
+// the stream's scratch (rsl_q4k_quant). The warp-specialized kernel past the
+// register-direct one's batches, the super-block kernel, the register-direct kernel up
+// to 48 tokens, the K-split staged kernel up to 128. 0 = launched (the caller checks the
+// launch), 1 = none applies here, nothing launched (the caller's own full-tile kernel).
+// K % 256 == 0.
+static int rsl_gemm_int8_repacked(rsl_cuda_stream *s, const signed char *wq,
+                                  const unsigned short *wd, float *out, int M, int K,
+                                  int N) {
     signed char *xq = s->q4k_act_xq;
     float *xs = s->q4k_act_xs;
-    dim3 qb(32, 8);
-    dim3 qg((unsigned)((ne / 32 + 7) / 8));
-    rsl_q4k_quant(s, x, ne, false);
-    dim3 g((unsigned)((M + 63) / 64), (unsigned)((N + 127) / 128));
     dim3 b(32, 16); // 512 threads, 64x128 fragment-direct tile
     // Short batch (one token tile): the K-split variant. RUSTLLAMA_GEMM_Q6K_KSPLIT_BLOCKS
     // = blocks to aim for in flight (0 disables); RUSTLLAMA_GEMM_Q6K_KSPLIT_MAX_N = the
@@ -9382,7 +9540,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
                 gemm_q8_0_w8a8_mma_ws_kernel<true><<<(unsigned)sk.S, dim3(32, 12), RSL_W8_SMEM,
                                                      s->stream>>>(wq, wd, xq, xs, out, M, K, N,
                                                                   sk);
-            return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+            return 0;
         }
     }
     if (q6_sb && g_gemm_small_reg != 0 && dev_cc >= 8 && N >= q6_sb_min_n) {
@@ -9400,7 +9558,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
             dim3 gsb((unsigned)((N + 127) / 128), (unsigned)((M + 127) / 128));
             gemm_q8_0_w8a8_mma_sb_kernel<<<gsb, dim3(32, 16), RSL_Q80_SB_SMEM, s->stream>>>(
                 wq, wd, xq, xs, out, M, K, N);
-            return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+            return 0;
         }
     }
     if (want_reg && dev_cc >= 8) {
@@ -9438,7 +9596,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 s->q4k_kpart, out, nm, ks);
         }
-        return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+        return 0;
     }
     if (q6_ks_blocks > 0 && N <= q6_ks_max_n) {
         const int nT = (K / 32) / 2; // K-tiles (KT = 2); a multiple of 4 (K % 256 == 0)
@@ -9457,8 +9615,96 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 s->q4k_kpart, out, nm, ks);
         }
-        return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+        return 0;
     }
+    return 1;
+}
+
+// Q6_K prefill GEMM via a one-time Q6_K → Q8_0 re-quantization (6→8-bit, near-
+// lossless): Q6_K has no native TC GEMM, so route its prefill batches through the
+// optimized Q8_0 int8-TC 64x128 GEMM. The Q8_0 pack is cached per weight device ptr
+// (reset on reload via rsl_cuda_q8_0_repack_reset). Fail-closed: a pack malloc/launch
+// failure returns -2 so the caller falls back to the re-streaming batched matvec.
+extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
+                                           const float *x, float *out, int M, int K,
+                                           int N) {
+    if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0)
+        return -1;
+    cudaSetDevice(s->device);
+    // Look up / build the cached Q6_K -> (wq int8 + wd f16 per-32) repack, keyed by
+    // the Q6_K weight device ptr. Built ONCE; reused every call — so the hot path is
+    // just the activation quant + the GEMM kernel (NOT the full Q8_0 launcher, whose
+    // per-call malloc/repack-cache/gating made the launcher-reuse ~14x slower).
+    const signed char *wq = nullptr;
+    const unsigned short *wd = nullptr;
+    {
+        rsl_cuda_stream::Q6KQ80Pack *hit = nullptr;
+        for (auto &e : s->q6k_q80_pack)
+            if (e.w == w) {
+                hit = &e;
+                break;
+            }
+        if (hit && (hit->M != M || hit->K != K)) {
+            if (hit->wq) cudaFree(hit->wq);
+            if (hit->wd) cudaFree(hit->wd);
+            hit->wq = nullptr;
+            hit->wd = nullptr;
+        }
+        if (hit && hit->wq) {
+            wq = hit->wq;
+            wd = hit->wd;
+        } else {
+            const int spr = K / 32;
+            signed char *nq = nullptr;
+            unsigned short *nd = nullptr;
+            if (cudaMalloc((void **)&nq, (size_t)M * K) == cudaSuccess &&
+                cudaMalloc((void **)&nd, (size_t)M * spr * sizeof(unsigned short)) == cudaSuccess) {
+                dim3 rb(256);
+                dim3 rg((unsigned)(((size_t)M * spr + 255) / 256));
+                q6k_to_q8_0_pack_kernel<<<rg, rb, 0, s->stream>>>((const unsigned char *)w, nq, nd, M,
+                                                                  K);
+                if (cudaGetLastError() == cudaSuccess) {
+                    if (hit) {
+                        hit->wq = nq;
+                        hit->wd = nd;
+                        hit->M = M;
+                        hit->K = K;
+                    } else {
+                        s->q6k_q80_pack.push_back({w, nq, nd, M, K});
+                    }
+                    wq = nq;
+                    wd = nd;
+                } else {
+                    cudaFree(nq);
+                    cudaFree(nd);
+                }
+            } else {
+                if (nq) cudaFree(nq);
+                if (nd) cudaFree(nd);
+                // Repack malloc failed (VRAM-tight — e.g. a big KV mirror). Fail-closed
+                // to the batched matvec; clear the sticky OOM so a later rsl_cuda_check()
+                // doesn't print a misleading "out of memory".
+                cudaGetLastError();
+            }
+        }
+    }
+    if (!wq) return -2; // fail-closed → caller uses the batched matvec
+    // Quant the activation to int8 (+ per-32 f32 scale; no xsum — Q8_0 is symmetric),
+    // then run the Q8_0 64x128 fragment-direct tensor-core kernel DIRECTLY on the
+    // pre-repacked wq/wd — a single GEMM launch, exactly like gemm_q4_k_w8a8_tc.
+    size_t ne = (size_t)N * K;
+    size_t nsub = (size_t)N * (K / 32);
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0)
+        return -2;
+    signed char *xq = s->q4k_act_xq;
+    float *xs = s->q4k_act_xs;
+    dim3 qb(32, 8);
+    dim3 qg((unsigned)((ne / 32 + 7) / 8));
+    rsl_q4k_quant(s, x, ne, false);
+    if (rsl_gemm_int8_repacked(s, wq, wd, out, M, K, N) == 0)
+        return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+    dim3 g((unsigned)((M + 63) / 64), (unsigned)((N + 127) / 128));
+    dim3 b(32, 16); // 512 threads, 64x128 fragment-direct tile
     gemm_q8_0_w8a8_tc_64x128_kernel<true><<<g, b, 0, s->stream>>>(nullptr, wq, wd, xq, xs, out, M, K,
                                                                  N, 0);
     return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
