@@ -308,6 +308,14 @@ commands in the chat REPL/TUI mirror this verb set):
   shared-prefix **cascade attention** path for batched sequences. Canonical
   **Mamba / SSM** models (`mamba` / `mamba2` / `jamba` / `falcon-mamba`) load and
   serve through the `ContiguousEngine` selective-scan forward (F9).
+- **Sampling penalties:** repeat / frequency / presence look at the last 64 tokens
+  of the history (`PENALTY_LAST_N`, llama.cpp's and Ollama's `repeat_last_n`), and
+  the repetition penalty applies once per DISTINCT token (`apply_all_penalties`, the
+  one path every sampler and spec-verify caller goes through; the SYCL GPU sampler
+  matches). Over the whole prompt, per occurrence, Qwen1.5's recommended 1.05
+  compounded to ~4x on every common word and a long-prompt completion lost its
+  spaces ("attributedto") — that looked like a forward-pass bug and was not. DRY
+  still sees the whole history.
 - The GUI embeds the server in-process; it sets `RUSTLLAMA_GUI_EMBEDDED=1` so
   the embedded start skips the blocking first-load autotune (that autotune runs
   as a separate subprocess with a progress modal instead).

@@ -310,7 +310,9 @@ impl Sampler {
             return None;
         }
         let ctx = self.gpu_ctx.as_mut().expect("just initialized above");
-        match ctx.sample(logits, recent, self.rng.state(), &params) {
+        // The GPU pass only applies the rep/freq/presence penalties with
+        // `recent`, so it gets the same window the CPU pass uses.
+        match ctx.sample(logits, penalty_window(recent), self.rng.state(), &params) {
             Ok((idx, new_state)) => {
                 // Advance CPU-side RNG to match the GPU stream so
                 // future CPU-path calls stay in lockstep.
@@ -749,8 +751,26 @@ fn logit_guard_enabled() -> bool {
     })
 }
 
+/// How many of the most recent tokens the repetition / frequency / presence
+/// penalties look at — llama.cpp's and Ollama's `repeat_last_n` default.
+///
+/// The callers hand the sampler the WHOLE history, prompt included. Over a
+/// long prompt every common word (" the", " of", " to") is in it dozens of
+/// times, so an unbounded window penalizes exactly the tokens ordinary prose
+/// needs: with Qwen1.5's recommended repeat 1.05 a 446-token prompt pushed
+/// ` to` (logprob -0.000) below `to` (-10.9) and the completion lost its
+/// spaces ("attributedto"). DRY keeps the full history — it penalizes
+/// repeated SEQUENCES, which is what a long window is for.
+pub(crate) const PENALTY_LAST_N: usize = 64;
+
+/// The tail of `recent` the rep/freq/presence penalties see.
+pub(crate) fn penalty_window(recent: &[u32]) -> &[u32] {
+    &recent[recent.len().saturating_sub(PENALTY_LAST_N)..]
+}
+
 /// Apply the repetition / frequency / presence penalties to `logits` in
-/// place, using `recent` as the token history. Shared with the
+/// place, using the last [`PENALTY_LAST_N`] tokens of `recent` as the
+/// token history. Shared with the
 /// speculative decode paths (`verify_and_commit_speculation` /
 /// `mtp_round`), which apply the SAME penalties to the target logits
 /// before their accept/reject verify so greedy-with-penalties stays
@@ -765,6 +785,7 @@ pub(crate) fn apply_all_penalties(
     frequency: f32,
     presence: f32,
 ) {
+    let recent = penalty_window(recent);
     // Repetition penalty: multiplicative (llama.cpp convention).
     if repeat != 1.0 {
         apply_repetition_penalty(logits, recent, repeat);
@@ -793,10 +814,15 @@ pub(crate) fn apply_all_penalties(
     }
 }
 
+/// Once per DISTINCT token in `recent` (llama.cpp convention): it is a
+/// "has appeared" penalty — the count-scaled one is `frequency`. Applied per
+/// occurrence it compounded to `penalty^count` (1.05^30 = 4.3x on a word
+/// the prompt uses 30 times). `recent` is the short penalty window, so the
+/// first-occurrence scan is at most 64 x 64 compares.
 fn apply_repetition_penalty(logits: &mut [f32], recent: &[u32], penalty: f32) {
-    for &tok in recent {
+    for (i, &tok) in recent.iter().enumerate() {
         let idx = tok as usize;
-        if idx >= logits.len() {
+        if idx >= logits.len() || recent[..i].contains(&tok) {
             continue;
         }
         let v = logits[idx];
@@ -1517,6 +1543,25 @@ mod tests {
         let mut logits = vec![1.0, 1.0, 1.0, 1.0];
         apply_repetition_penalty(&mut logits, &[2], 2.0);
         assert!(logits[2] < logits[0]);
+    }
+
+    #[test]
+    fn repetition_penalty_applies_once_per_distinct_token() {
+        // Token 1 three times, token 2 once: both divided by 2 exactly once.
+        let mut logits = vec![4.0, 4.0, 4.0, -4.0];
+        apply_all_penalties(&mut logits, &[1, 1, 1, 2, 3, 3], 2.0, 0.0, 0.0);
+        assert_eq!(logits, vec![4.0, 2.0, 2.0, -8.0]);
+    }
+
+    #[test]
+    fn penalties_only_see_the_last_n_tokens() {
+        // Token 0 only before the window, token 1 inside it.
+        let mut recent = vec![0u32];
+        recent.extend(std::iter::repeat(1u32).take(PENALTY_LAST_N));
+        let mut logits = vec![4.0, 4.0];
+        apply_all_penalties(&mut logits, &recent, 2.0, 0.0, 0.5);
+        assert_eq!(logits[0], 4.0, "token outside the window was penalized");
+        assert_eq!(logits[1], 2.0 - 0.5);
     }
 
     #[test]

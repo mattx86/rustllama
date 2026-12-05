@@ -8211,8 +8211,8 @@ void rsl_sampler_multinomial_usm(rsl_stream* s,
 // F1 (sampler GPU offload, fourth piece): penalty pass. Applies
 // repetition + frequency + presence penalties to logits before
 // softmax. Mirrors the CPU `apply_all_penalties` reference:
-//   - repetition (multiplicative): for each tok in `recent`, divide
-//     `logits[tok]` by `repeat` if logit ≥ 0, else multiply.
+//   - repetition (multiplicative): for each unique tok in `recent`,
+//     divide `logits[tok]` by `repeat` if logit ≥ 0, else multiply.
 //   - frequency + presence (additive): for each unique tok in
 //     `recent`, subtract `frequency * count(tok) + presence`.
 // O(n²) in `recent.len()` because we sort-free dedup by scanning
@@ -8238,13 +8238,16 @@ inline void sampler_penalty_impl(
     q.submit([&](sycl::handler& h) {
         h.single_task([=]() {
             // Pass 1: repetition penalty (multiplicative). Applied
-            // PER OCCURRENCE — if a token appears N times in
-            // `recent`, the divide/multiply runs N times, matching
-            // the CPU loop.
+            // once per UNIQUE token, matching the CPU loop (per
+            // occurrence it compounded to repeat^count).
             if (repeat != 1.0f) {
                 for (int i = 0; i < recent_n; ++i) {
                     const uint32_t tok = recent[i];
-                    if (tok < static_cast<uint32_t>(vocab)) {
+                    bool first = true;
+                    for (int j = 0; j < i; ++j) {
+                        if (recent[j] == tok) { first = false; break; }
+                    }
+                    if (first && tok < static_cast<uint32_t>(vocab)) {
                         const float v = logits[tok];
                         logits[tok] = (v >= 0.0f) ? (v / repeat) : (v * repeat);
                     }
