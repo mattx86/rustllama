@@ -570,15 +570,28 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_QX_MMVQ=0` — the decode matvecs of the formats with no MMVQ kernel of their
   own (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K / IQ3_S) on the row-dot kernels
   again (default: one generic MMVQ family over the raw blocks, `RslGen<FMT>` — the Q4_K
-  MMVQ layout, 4-warp blocks, `RUSTLLAMA_QX_MMVQ_ROWS=1|2|4` rows a block, default 2, the
-  same bits; q/k/v and gate/up each one multi-matrix launch; graded per format by
-  `matvec:gen_mmvq_multi`). Qwen3-4B decode d0 / d512 vs llama.cpp: Q4_0 33.4 -> 175.0 /
-  168.9 tok/s (169.3 / 165.0), IQ4_XS 21.1 -> 164.9 / 159.9 (170.1 / 166.1), Q3_K_M
-  66.1 -> 154.1 / 149.4 (157.1 / 153.7). IQ3_S (IQ3_M models) reads its 512-word grid —
-  a 9-bit gather per four weights — from a shared-memory copy staged each block (a
+  MMVQ layout, `RUSTLLAMA_QX_MMVQ_ROWS=1|2|4` rows a block, default 4, the same bits; warps
+  a block by K, `rsl_gen_nw` — the count (2..8) whose passes over a row leave the fewest
+  idle: 5 at K = 2560, whose 10 super-blocks took two passes of 4 warps, the second on one
+  warp while three waited at the combine's barrier; `RUSTLLAMA_QX_MMVQ_NW=<n>` pins it; q/k/v
+  and gate/up each one multi-matrix launch; graded per format by `matvec:gen_mmvq_multi`).
+  Q2_K / Q3_K / IQ3_S turn a code into a float with ONE PRMT — the byte under 0.5's
+  exponent as the top mantissa bits, `rsl_b7_f32` = 0.5 + b/256 (Q2_K's code times twice its
+  scale first, one IMAD per four) — FFMA it, and take 0.5·Σx off once per chunk; their
+  scales unpack packed (PRMT-gathered bytes, exact magic-number floats). They ran ~9.4
+  instructions a weight, 2.3x llama.cpp's dp4a count (a FADD per byte for the 2^23 bias,
+  int->float of every scale, ncu + SASS histogram); the bias costs a few ulps of the f32
+  dot (Q2_K max_rel vs the CPU 1e-4 -> 4e-4). IQ3_S (IQ3_M models) reads its 512-word grid
+  — a 9-bit gather per four weights — from a shared-memory copy staged each block (a
   bank-conflicted LDS serves random gathers several times faster than divergent L1 lines),
-  each value's sign an XOR of 0xFE onto the odd magnitude: IQ3_M 27.7 -> 133.5 tok/s
-  (llama.cpp 157.3).
+  stored 4·(16 + v) so a sign is an XOR of 0x78; all its staging loads issue before the
+  first store (a loop over the runtime stride serialized them: 133 -> 125 tok/s).
+  Qwen3-4B decode d0 / d512 vs llama.cpp: Q2_K 163.6 -> 185.8 / 179.4 (194.0 / 189.0),
+  IQ3_M 27.7 -> 133.5 -> 150.1 / 145.2 (157.4 / 154.3), Q3_K_M 66.1 -> 154.1 -> 171.8 /
+  166.7 (157.2 / 153.8), IQ4_XS 21.1 -> 164.9 -> 168.5 / 163.1 (170.2 / 166.2), Q4_0 33.4
+  -> 175.0 -> 179.2 / 172.9 (169.2 / 165.2). 4 rows lost with 4 warps (Q2_K 169 vs 181 at 2
+  rows: the K = 2560 imbalance costs twice per block) and won with 5; a persistent IQ3_S
+  grid (one staging a block for many row groups) lost (152.3 -> 149.8, a barrier a round).
 - `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K
   prefill on the batched matvec again (default on sm_80+, K % 256 == 0 — Q3_K / IQ3_S: % 512: int8 tensor
   cores straight off the GGUF blocks, each kernel decoding them into its int8 slab as it

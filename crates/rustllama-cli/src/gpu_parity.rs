@@ -6886,7 +6886,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // separate matvecs, `out += W·x` equal to the matvec's output added to the old values,
     // and the matvecs graded vs the CPU reference. 193 rows (tail blocks at 2 and 4 rows a
     // block); K = 2560 and, for the 32-weight blocks, 1408 (44 blocks a row, not a multiple
-    // of 256; every other Q4_0 / Q5_0 block starts 2 bytes off a word).
+    // of 256; every other Q4_0 / Q5_0 block starts 2 bytes off a word), 9728 / 4096 for some
+    // super-block formats (several passes of a block's warps over a row).
     for &(dt, fk) in &[
         ("q4_0", 2560usize),
         ("q4_0", 1408),
@@ -6899,7 +6900,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         ("iq4_xs", 2560),
         ("q3_k", 2560),
         ("q2_k", 2560),
+        ("q2_k", 9728),
         ("iq3_s", 2560),
+        ("iq3_s", 4096),
     ] {
         let name = format!("matvec:gen_mmvq_multi:{dt}@{fk}");
         let name = name.as_str();
