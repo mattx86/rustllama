@@ -528,9 +528,17 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   to about six per SM — measured per shape; the occupancy-filling split lost on the
   reduce and uneven chunks). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
   (the int8 repack path; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
-  17..32 tokens run as 16-token chunks, the chunks of one row tile side by side so the
-  second finds the weights in L2 (vs the 64-token-tile kernels: 20 tokens 14.6 -> 11.6 ms,
-  32: 15.1 -> 12.3); `RUSTLLAMA_GEMM_REG_MAX_N=<n>` lowers the 32-token limit.
+  17..24 tokens run in ONE pass over the weights with three 8-token column fragments a warp
+  (each sub-block's MMAs + fold one row fragment at a time, so they fit 32-row warps; 20
+  tokens 11.70 -> 10.31 ms, 24: 11.98 -> 10.63) — `RUSTLLAMA_GEMM_REG_WIDE=0` puts them back
+  on 16-token chunks; 25..32 tokens run as 16-token chunks, the chunks of one row tile side
+  by side so the second finds the weights in L2 (four fragments lost: the Q4_K kernel
+  spills, and even the non-spilling Q6_K one was slower); `RUSTLLAMA_GEMM_REG_MAX_N=<n>`
+  lowers the 32-token limit (past it the 64-token warp-specialized kernels win). Each
+  warp's slab is just its 32 rows and the weight / header loads skip L1
+  (`ld.global.nc.L1::no_allocate`): the old 9 KB block made the driver carve 100 KB of
+  shared memory and leave L1 28 KB, too little for the activations every warp re-reads
+  (16 tokens 8.78 -> 8.32 ms, 32: 12.27 -> 11.51).
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
 - `RUSTLLAMA_GEMM_Q4K_SB=0` — keep long prefill batches on the 64-row Q4_K GEMM (default

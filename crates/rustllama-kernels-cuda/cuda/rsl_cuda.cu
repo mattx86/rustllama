@@ -4859,6 +4859,17 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #endif
 }
 
+// A 16-byte read-only global load that is not kept in L1: the register-direct GEMMs stream
+// each weight byte through once, and allocating it in L1 evicted the activations every
+// warp on the SM re-reads (their L1 is what the shared-memory carveout leaves).
+__device__ __forceinline__ uint4 rsl_ldg_stream_u4(const void *p) {
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+    return v;
+}
+
 // A pointer's value through an opaque register move: the compiler can no longer trace it to
 // its source, which changes only how it schedules the uses (see the reg kernel below).
 __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned char *p) {
@@ -4886,12 +4897,16 @@ __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned ch
 // whole memory lines with the next super-block already requested. 70 -> 47.6 us for that
 // weight, 15.7 -> 12.9 ms for an 8-token prefill of Qwen3-4B (llama.cpp: 7.9).
 //
-// CF = 8-token column fragments per warp: 1 / 2 for N <= 8 / 16; 17..32 tokens run as
-// 16-token chunks (ZS, see rsl_gemm_reg_tsplit) — wider fragments spill and go issue-bound.
-// Against the 64-token-tile kernels that took them before: 20 tokens 14.6 -> 11.6 ms, 32:
-// 15.1 -> 12.3; past 32 those win again (36 tokens 15.5 vs 17.3). Same int8 dot and the
-// same per-sub-block fold expression as the staged kernels; graded by the same
-// gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
+// CF = 8-token column fragments per warp: 1 / 2 for N <= 8 / 16, 3 for 17..24 tokens — the
+// whole batch in one pass over the weights — and 25..32 tokens as two 16-token chunks (ZS),
+// see rsl_gemm_reg_shape. Three fragments fit a 32-row warp with each sub-block's MMAs and
+// fold done one row fragment at a time (PERRF); as 16-token chunks a 20-token batch decoded
+// the weights twice, the second pass costing nearly a 16-token one (RTX 3070 Ti, Qwen3-4B
+// prefill: 20 tokens 11.12 -> 10.29 ms, 24: 11.33 -> 10.67). Four fragments spill (32
+// tokens 13.68 vs 11.52 as chunks), and 16-row warps over every token lost at 20..32 tokens
+// (13.2 vs 11.1 ms at 20): half the bytes in flight a warp, at the same 8 warps an SM. Same
+// int8 dot and the same per-sub-block fold expression as the staged kernels; graded by the
+// same gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
 template <int CF, bool ZS = false, bool MOE = false>
 __global__ void __launch_bounds__(64)
     gemm_q4_k_w8a8_mma_reg_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
@@ -4928,7 +4943,17 @@ __global__ void __launch_bounds__(64)
     // Registers decide how many warps an SM holds, and with no shared memory nothing else
     // does — so rows / tokens are kept as 32-bit indices off one base pointer, not as
     // per-row pointers (135 registers and 6 blocks per SM in the first form).
-    constexpr int NR = 4; // this lane's rows: row0 + q*8, q = rf*2 + g
+    constexpr int RF = 2;      // 16-row fragments: a warp owns 32 rows
+    constexpr int NR = RF * 2; // this lane's rows: row0 + q*8, q = rf*2 + g
+    // PERRF (3 token fragments): each sub-block's MMAs and fold one row fragment at a
+    // time, so only that fragment's int accumulators are live — CF x 4 registers, not
+    // RF x CF x 4 — which is what fits a 24-token batch in a 32-row warp (255 registers and
+    // a 56-byte spill that measured harmless). The same dots and fold expression: the same
+    // bits.
+    constexpr bool PERRF = CF > 2;
+    // Weight / header loads that skip L1 (rsl_ldg_stream_u4); the 1-fragment instantiation
+    // keeps plain loads (8 tokens: its activations fit L1 either way).
+    constexpr bool STRM = CF > 1;
     // Weights reach the MMA through a WARP-PRIVATE shared slab: the warp's 32 rows x the
     // 128 nibble bytes of one super-block. It is filled by 8 load instructions, each
     // lane taking 16 contiguous bytes (4 rows x 128 bytes per instruction, every memory
@@ -4941,9 +4966,13 @@ __global__ void __launch_bounds__(64)
     // shared-memory banks (8 wavefronts per load); 36 words apart it is the 2 that 64
     // words into 32 banks must take.
     constexpr int SP = 144;
-    // Two slabs though the launch runs one warp per block (the second is unused): one or two
-    // measured the same, and the size only caps the launcher's K-split through occupancy.
-    __shared__ __align__(16) unsigned char Ws[2][32][SP];
+    // One slab of the warp's rows. Its size sets the SM's shared-memory carveout, and L1 is
+    // what that leaves: at eight blocks of the 9 KB this used to be (a second, unused slab)
+    // the driver carved 100 KB and left L1 28 KB — too little for a 20-token batch's
+    // activations, which every warp re-reads. With the weight / header loads also kept out
+    // of L1 (STRM): a 16-token prefill of Qwen3-4B 8.80 -> 8.34 ms, 32 tokens (two chunks)
+    // 12.29 -> 11.50.
+    __shared__ __align__(16) unsigned char Ws[RF * 16][SP];
     // The block's matrix of the group (q/k/v stacked: blockIdx.x walks the row tiles of
     // g.m[0], then g.m[1], then g.m[2]) — selects, not a dynamic index into the parameter.
     int bx = bxl, mi = 0;
@@ -4969,7 +4998,7 @@ __global__ void __launch_bounds__(64)
     // it is the other way round (16 tokens: 1-6% on the K-split o / down shapes).
     constexpr bool VROW = CF == 1 && !MOE;
     const int rs = VROW ? (bxl - bx) * 32 : 0;
-    const int wrow0 = VROW ? bxl * 32 : bx * 32;
+    const int wrow0 = VROW ? bxl * 32 : bx * (RF * 16);
     const int Mb = M + rs;
     const int lane = threadIdx.x;
     const int gid = lane >> 2, t4 = lane & 3;
@@ -4977,7 +5006,7 @@ __global__ void __launch_bounds__(64)
     // The moved weight base goes through an opaque copy at CF = 1: the scheduler then
     // treats it as an unknown pointer, 37.9 -> 36.4 us for that gate (at CF = 2: 42 -> 51).
     if (VROW) w = rsl_opaque_ptr(w - (size_t)rs * (K / 256) * 144);
-    unsigned char *ws = &Ws[0][0][0];
+    unsigned char *ws = &Ws[0][0];
     const int lr = lane >> 3, lc = lane & 7; // loader role: row lr of each 4, bytes lc*16
     const int spr = K / 32, bpr = K / 256;
     const int nTiles = spr / 2; // 64-weight tiles (K % 256 == 0)
@@ -5002,9 +5031,9 @@ __global__ void __launch_bounds__(64)
     const signed char *xqb = xq + (size_t)gid * K + t4 * 8; // B operand: token cf*8 + gid
     const int fx = t4 * 2 * spr;                             // fold tokens: cf*8 + t4*2 + j
 
-    float cacc[2][CF][4];
+    float cacc[RF][CF][4];
 #pragma unroll
-    for (int rf = 0; rf < 2; ++rf)
+    for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -5022,12 +5051,13 @@ __global__ void __launch_bounds__(64)
 
     // tb / te are multiples of 4 tiles: whole super-blocks.
     const int sb0 = tb >> 2, sb1 = te >> 2;
-    uint4 nx[8];
+    uint4 nx[RF * 4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < RF * 4; ++i) {
         nx[i] = make_uint4(0u, 0u, 0u, 0u);
         if (sb0 < sb1 && wrow0 + i * 4 + lr < Mb)
-            nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)sb0 * 144);
+            nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + (size_t)sb0 * 144)
+                         : *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)sb0 * 144);
     }
     // The rows' headers ride one super-block ahead as well. Loaded where they are used,
     // they put a cache round trip at the head of every super-block's dependency chain:
@@ -5036,21 +5066,22 @@ __global__ void __launch_bounds__(64)
     uint4 hn[NR];
 #pragma unroll
     for (int q = 0; q < NR; ++q)
-        hn[q] = (sb0 < sb1 && row0 + q * 8 < Mb)
-                    ? *reinterpret_cast<const uint4 *>(wb + q * rstr + (size_t)sb0 * 144)
-                    : make_uint4(0u, 0u, 0u, 0u);
+        hn[q] = !(sb0 < sb1 && row0 + q * 8 < Mb) ? make_uint4(0u, 0u, 0u, 0u)
+                : STRM ? rsl_ldg_stream_u4(wb + q * rstr + (size_t)sb0 * 144)
+                       : *reinterpret_cast<const uint4 *>(wb + q * rstr + (size_t)sb0 * 144);
     for (int sbi = sb0; sbi < sb1; ++sbi) {
         const size_t sboff = (size_t)sbi * 144;
         // This super-block's nibbles into the slab (waits for its loads here)...
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < RF * 4; ++i)
             *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * SP + lc * 16) = nx[i];
         // ...and the next one's loads go out now.
         if (sbi + 1 < sb1) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < RF * 4; ++i)
                 if (wrow0 + i * 4 + lr < Mb)
-                    nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + sboff + 144);
+                    nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + sboff + 144)
+                                 : *reinterpret_cast<const uint4 *>(lb + i * lstr + sboff + 144);
         }
 #pragma unroll
         for (int q = 0; q < NR; ++q) {
@@ -5061,7 +5092,8 @@ __global__ void __launch_bounds__(64)
             hz[q] = h.z;
             hw[q] = h.w;
             if (sbi + 1 < sb1 && row0 + q * 8 < Mb)
-                hn[q] = *reinterpret_cast<const uint4 *>(wb + q * rstr + sboff + 144);
+                hn[q] = STRM ? rsl_ldg_stream_u4(wb + q * rstr + sboff + 144)
+                             : *reinterpret_cast<const uint4 *>(wb + q * rstr + sboff + 144);
         }
 #pragma unroll
       for (int pp = 0; pp < 4; ++pp) {
@@ -5101,9 +5133,76 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const size_t koff = (size_t)(gt + sub) * 32;
-            int d[2][CF][4];
+            if (PERRF) {
+                float dsc_g[NR], dmn_g[NR];
+                const int sb = sh + sub * 8;
 #pragma unroll
-            for (int rf = 0; rf < 2; ++rf)
+                for (int q = 0; q < NR; ++q) {
+                    unsigned int sc, mn;
+                    if (so < 4) {
+                        sc = (hy[q] >> sb) & 0x3Fu;
+                        mn = (hz[q] >> sb) & 0x3Fu;
+                    } else {
+                        sc = ((hw[q] >> sb) & 0x0Fu) | (((hy[q] >> (sb + 6)) & 3u) << 4);
+                        mn = ((hw[q] >> (sb + 4)) & 0x0Fu) | (((hz[q] >> (sb + 6)) & 3u) << 4);
+                    }
+                    dsc_g[q] = hd[q] * (float)sc;
+                    dmn_g[q] = hm[q] * (float)mn;
+                }
+                float xscl_t[CF][2], xsm_f[CF][2];
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        xscl_t[cf][j] = sub ? xsp[cf][j].y : xsp[cf][j].x;
+                        xsm_f[cf][j] = (float)(sub ? xmp[cf][j].y : xmp[cf][j].x);
+                    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                uint2 bw[CF];
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+                    bw[cf] = (cf * 8 + gid < N)
+                                 ? *reinterpret_cast<const uint2 *>(xqb + (size_t)(cf * 8) * K + koff)
+                                 : make_uint2(0u, 0u);
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf) {
+                    int d[CF][4];
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) d[cf][e] = 0;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
+                        const int a0 = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
+                        const int a1 = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf) {
+                            const int b0 = (int)(j ? bw[cf].y : bw[cf].x);
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                                "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                                : "=r"(d[cf][0]), "=r"(d[cf][1]), "=r"(d[cf][2]), "=r"(d[cf][3])
+                                : "r"(a0), "r"(a1), "r"(b0), "r"(d[cf][0]), "r"(d[cf][1]),
+                                  "r"(d[cf][2]), "r"(d[cf][3]));
+                        }
+                    }
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int gsel = e >> 1, tsel = e & 1;
+                            cacc[rf][cf][e] += xscl_t[cf][tsel] *
+                                               (dsc_g[rf * 2 + gsel] * (float)d[cf][e] -
+                                                dmn_g[rf * 2 + gsel] * xsm_f[cf][tsel]);
+                        }
+                }
+#endif
+                continue;
+            }
+            int d[RF][CF][4];
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -5121,9 +5220,9 @@ __global__ void __launch_bounds__(64)
             }
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                int a0[2], a1[2], b0[CF];
+                int a0[RF], a1[RF], b0[CF];
 #pragma unroll
-                for (int rf = 0; rf < 2; ++rf) {
+                for (int rf = 0; rf < RF; ++rf) {
                     const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
                     a0[rf] = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
                     a1[rf] = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
@@ -5135,7 +5234,7 @@ __global__ void __launch_bounds__(64)
                                                               xqb + (size_t)(cf * 8) * K + koff + j * 4)
                                                         : 0);
 #pragma unroll
-                for (int rf = 0; rf < 2; ++rf)
+                for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
                         asm volatile(
@@ -5181,7 +5280,7 @@ __global__ void __launch_bounds__(64)
                     }
                 }
 #pragma unroll
-            for (int rf = 0; rf < 2; ++rf)
+            for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -5196,7 +5295,7 @@ __global__ void __launch_bounds__(64)
     }
 
 #pragma unroll
-    for (int rf = 0; rf < 2; ++rf)
+    for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -5260,10 +5359,9 @@ __global__ void q4k_ksplit_reduce_group_kernel(const float *__restrict__ part, c
     out[i] = acc;
 }
 
-// Whether a batch of N tokens takes the register-direct Q4_K kernel: up to 16 tokens,
-// RUSTLLAMA_GEMM_Q4K_REG=0 (or the parity harness's force) keeps the staged kernel.
-// The largest batch the register-direct kernels (Q4_K and the Q6_K repack) take: 32
-// tokens, four 8-token column fragments per warp. RUSTLLAMA_GEMM_REG_MAX_N=<n> lowers it.
+// The largest batch the register-direct kernels (Q4_K and the Q6_K repack) take: 32 tokens.
+// RUSTLLAMA_GEMM_REG_MAX_N=<n> lowers it. Past 32 the 64-token warp-specialized kernels win:
+// as 24-token chunks of three fragments 36 tokens took 15.88 ms vs 15.40, 48: 17.19 vs 15.15.
 static int rsl_gemm_reg_max_n() {
     static int mx = -1;
     if (mx < 0) {
@@ -5274,13 +5372,28 @@ static int rsl_gemm_reg_max_n() {
     }
     return mx;
 }
-// Batches past 16 tokens run the register-direct kernels as chunks of 16 (two column
-// fragments per warp) rather than wider fragments: at three and four fragments the Q4_K
-// kernel spills (255 registers) and both go issue-bound, 32 tokens 16.8 ms vs 13.0 for two
-// 16-token chunks; 8-token chunks lost too (17.4). Sets *cf and returns the chunk count.
-static int rsl_gemm_reg_tsplit(int N, int *cf) {
+// RUSTLLAMA_GEMM_REG_WIDE=0: 17..24 tokens as 16-token chunks again, not one 3-fragment pass.
+static bool rsl_gemm_reg_wide_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_REG_WIDE");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+// The register-direct kernels' shape for N (<= 32) tokens: sets *cf, the 8-token column
+// fragments a warp, and returns the token chunks (ZS: blockIdx.x's fastest-moving part).
+// Up to 16 tokens one or two fragments; 17..24 three, in one pass over the weights (PERRF);
+// 25..32 two 16-token chunks. Four fragments lost there in both kernels — the Q4_K one
+// spills (32 tokens 13.68 ms vs 11.52 as chunks), and even the Q8_0 / Q6_K one, which does
+// not, cost 28 tokens 11.51 vs 11.22 and 32: 11.96 vs 11.54; 8-token chunks lost too.
+static int rsl_gemm_reg_shape(int N, int *cf) {
     if (N <= 16) {
         *cf = (N + 7) / 8;
+        return 1;
+    }
+    if (N <= 24 && rsl_gemm_reg_wide_on()) {
+        *cf = 3;
         return 1;
     }
     *cf = 2;
@@ -5309,17 +5422,20 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
         reg_blocks = e ? std::atoi(e) : 0;
         if (reg_blocks < 0) reg_blocks = 0;
     }
-    static int reg_occ[2] = {0, 0};
+    static int reg_occ[3] = {0, 0, 0};
     int cfw = 1;
-    const int nz = rsl_gemm_reg_tsplit(N, &cfw);
+    const int nz = rsl_gemm_reg_shape(N, &cfw);
     const int ci = cfw - 1; // column fragments per warp - 1
     if (reg_occ[ci] == 0) {
         int nb = 0;
         if (ci == 0)
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, gemm_q4_k_w8a8_mma_reg_kernel<1>,
                                                           32, 0);
-        else
+        else if (ci == 1)
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, gemm_q4_k_w8a8_mma_reg_kernel<2>,
+                                                          32, 0);
+        else
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, gemm_q4_k_w8a8_mma_reg_kernel<3>,
                                                           32, 0);
         reg_occ[ci] = nb > 0 ? nb : 8;
     }
@@ -5346,12 +5462,15 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
     if (ci == 0)
         gemm_q4_k_w8a8_mma_reg_kernel<1><<<grid, 32, 0, s->stream>>>(g, xq, xs, xsum, part, K, N,
                                                                       kchunk, 1);
-    else if (nz == 1)
+    else if (ci == 1 && nz == 1)
         gemm_q4_k_w8a8_mma_reg_kernel<2><<<grid, 32, 0, s->stream>>>(g, xq, xs, xsum, part, K, N,
                                                                       kchunk, 1);
-    else
+    else if (ci == 1)
         gemm_q4_k_w8a8_mma_reg_kernel<2, true><<<grid, 32, 0, s->stream>>>(g, xq, xs, xsum, part,
                                                                             K, N, kchunk, nz);
+    else
+        gemm_q4_k_w8a8_mma_reg_kernel<3><<<grid, 32, 0, s->stream>>>(g, xq, xs, xsum, part, K, N,
+                                                                      kchunk, 1);
     if (ks > 1) {
         if (n == 1) {
             if (rsl_gemm_defer_reduce(s, ks)) return; // the caller's add sums the partials
@@ -7005,6 +7124,7 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
 // staged short-batch kernel it replaces here ran the 2560x9728 FFN-down weight of Qwen3-4B
 // in 138 us at 8 tokens. Same int8 dot, same `xscl * dw * acc` fold per 32-weight sub-block.
 // K is walked in chunks of 128 weights; `kchunk` is in 64-weight tiles, a multiple of 4.
+// CF and the 17..24-token PERRF form as the Q4_K kernel (see rsl_gemm_reg_shape).
 template <int CF, bool ZS = false>
 __global__ void __launch_bounds__(64)
     gemm_q8_0_w8a8_mma_reg_kernel(const signed char *__restrict__ wq,
@@ -7012,7 +7132,10 @@ __global__ void __launch_bounds__(64)
                                   const signed char *__restrict__ xq,
                                   const float *__restrict__ xs, float *__restrict__ out, int M,
                                   int K, int Nt, int kchunk, int nz) {
-    constexpr int NR = 4; // this lane's rows: row0 + q*8, q = rf*2 + g
+    constexpr int RF = 2;      // 16-row fragments: a warp owns 32 rows
+    constexpr int NR = RF * 2; // this lane's rows: row0 + q*8, q = rf*2 + g
+    constexpr bool PERRF = CF > 2; // as the Q4_K kernel: one row fragment's MMAs + fold at a time
+    constexpr bool STRM = CF > 1;  // L1-bypassing weight loads (as there)
     constexpr int SP = 144; // slab row pitch: see the Q4_K kernel (bank conflicts)
     // Token chunk (ZS): the fastest-moving part of blockIdx.x, as the Q4_K kernel.
     const int bxl = ZS ? (int)blockIdx.x / nz : (int)blockIdx.x;
@@ -7020,10 +7143,10 @@ __global__ void __launch_bounds__(64)
     const int N = min(Nt - t0, CF * 8);
     xq += (size_t)t0 * K;
     xs += (size_t)t0 * (K / 32);
-    __shared__ __align__(16) signed char Ws[2][32][SP];
+    __shared__ __align__(16) signed char Ws[2][RF * 16][SP]; // the block's two warps' slabs
     const int lane = threadIdx.x;
     const int gid = lane >> 2, t4 = lane & 3;
-    const int wrow0 = (bxl * (int)blockDim.y + (int)threadIdx.y) * 32;
+    const int wrow0 = (bxl * (int)blockDim.y + (int)threadIdx.y) * (RF * 16);
     const int row0 = wrow0 + gid;
     signed char *ws = &Ws[threadIdx.y][0][0];
     const int lr = lane >> 3, lc = lane & 7; // loader role: row lr of each 4, bytes lc*16
@@ -7038,33 +7161,36 @@ __global__ void __launch_bounds__(64)
     const signed char *xqb = xq + (size_t)gid * K + t4 * 8; // B operand: token cf*8 + gid
     const int fx = t4 * 2 * spr;                             // fold tokens: cf*8 + t4*2 + j
 
-    float cacc[2][CF][4];
+    float cacc[RF][CF][4];
 #pragma unroll
-    for (int rf = 0; rf < 2; ++rf)
+    for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
             for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
 
     const int c0 = tb >> 1, c1 = te >> 1; // chunks of 128 weights (tb / te are even)
-    uint4 nx[8];
+    uint4 nx[RF * 4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < RF * 4; ++i) {
         nx[i] = make_uint4(0u, 0u, 0u, 0u);
         if (c0 < c1 && wrow0 + i * 4 + lr < M)
-            nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)c0 * 128);
+            nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + (size_t)c0 * 128)
+                         : *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)c0 * 128);
     }
     for (int ch = c0; ch < c1; ++ch) {
         // This chunk's weights into the slab (waits for its loads here)...
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < RF * 4; ++i)
             *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * SP + lc * 16) = nx[i];
         // ...and the next one's loads go out now.
         if (ch + 1 < c1) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < RF * 4; ++i)
                 if (wrow0 + i * 4 + lr < M)
-                    nx[i] = *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)(ch + 1) * 128);
+                    nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + (size_t)(ch + 1) * 128)
+                                 : *reinterpret_cast<const uint4 *>(lb + i * lstr +
+                                                                    (size_t)(ch + 1) * 128);
         }
         // The four f16 sub-block scales of each of this lane's rows (8 aligned bytes).
         uint2 sw[NR];
@@ -7078,9 +7204,72 @@ __global__ void __launch_bounds__(64)
         for (int sub = 0; sub < 4; ++sub) {
             const int g = ch * 4 + sub; // 32-weight sub-block
             const size_t koff = (size_t)g * 32;
-            int d[2][CF][4];
+            if (PERRF) {
+                float dw_g[NR];
 #pragma unroll
-            for (int rf = 0; rf < 2; ++rf)
+                for (int q = 0; q < NR; ++q) {
+                    const unsigned int pair = (sub & 2) ? sw[q].y : sw[q].x;
+                    dw_g[q] = rsl_f16_bits_to_f32(
+                        (unsigned short)((sub & 1) ? (pair >> 16) : (pair & 0xFFFFu)));
+                }
+                float xscl_t[CF][2];
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j)
+                        xscl_t[cf][j] =
+                            (cf * 8 + t4 * 2 + j < N) ? xs[fx + (cf * 8 + j) * spr + g] : 0.0f;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                int bq[CF][2];
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j)
+                        bq[cf][j] = (cf * 8 + gid < N) ? *reinterpret_cast<const int *>(
+                                                             xqb + (size_t)(cf * 8) * K + koff + j * 4)
+                                                       : 0;
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf) {
+                    int aw[2][2];
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uint2 v = *reinterpret_cast<const uint2 *>(
+                            ws + (gid + (rf * 2 + h) * 8) * SP + sub * 32 + t4 * 8);
+                        aw[h][0] = (int)v.x;
+                        aw[h][1] = (int)v.y;
+                    }
+                    int d[CF][4];
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) d[cf][e] = 0;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int a0 = aw[0][j], a1 = aw[1][j];
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf) {
+                            const int b0 = bq[cf][j];
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                                "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                                : "=r"(d[cf][0]), "=r"(d[cf][1]), "=r"(d[cf][2]), "=r"(d[cf][3])
+                                : "r"(a0), "r"(a1), "r"(b0), "r"(d[cf][0]), "r"(d[cf][1]),
+                                  "r"(d[cf][2]), "r"(d[cf][3]));
+                        }
+                    }
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            cacc[rf][cf][e] +=
+                                xscl_t[cf][e & 1] * dw_g[rf * 2 + (e >> 1)] * (float)d[cf][e];
+                }
+#endif
+                continue;
+            }
+            int d[RF][CF][4];
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -7104,7 +7293,7 @@ __global__ void __launch_bounds__(64)
                                                                   j * 4)
                                  : 0;
 #pragma unroll
-                for (int rf = 0; rf < 2; ++rf)
+                for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
                         asm volatile(
@@ -7131,7 +7320,7 @@ __global__ void __launch_bounds__(64)
                     xscl_t[cf][j] =
                         (cf * 8 + t4 * 2 + j < N) ? xs[fx + (cf * 8 + j) * spr + g] : 0.0f;
 #pragma unroll
-            for (int rf = 0; rf < 2; ++rf)
+            for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -7142,7 +7331,7 @@ __global__ void __launch_bounds__(64)
     }
 
 #pragma unroll
-    for (int rf = 0; rf < 2; ++rf)
+    for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -8643,9 +8832,9 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
     if (want_reg && dev_cc >= 8) {
         const int cap = q6_reg_blocks > 0 ? q6_reg_blocks : (N <= 8 ? 20 : 5) * dev_sms; // as Q4_K
         const int nT = (K / 32) / 2;
-        const int rb = (M + 63) / 64;
         int cfw = 1;
-        const int nz = rsl_gemm_reg_tsplit(N, &cfw);
+        const int nz = rsl_gemm_reg_shape(N, &cfw);
+        const int rb = (M + 63) / 64; // two 32-row warps a block
         int kchunk = nT;
         int ks = rsl_gemm_ksplit_plan(rb * nz, nT, cap, &kchunk);
         if (ks > 1 && !rsl_gemm_ensure_kpart(s, (size_t)ks * N * M)) {
@@ -8658,12 +8847,15 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         if (cfw == 1)
             gemm_q8_0_w8a8_mma_reg_kernel<1><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
                                                                           K, N, kchunk, 1);
-        else if (nz == 1)
+        else if (cfw == 2 && nz == 1)
             gemm_q8_0_w8a8_mma_reg_kernel<2><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
                                                                           K, N, kchunk, 1);
-        else
+        else if (cfw == 2)
             gemm_q8_0_w8a8_mma_reg_kernel<2, true><<<greg, breg, 0, s->stream>>>(
                 wq, wd, xq, xs, dst, M, K, N, kchunk, nz);
+        else
+            gemm_q8_0_w8a8_mma_reg_kernel<3><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
+                                                                          K, N, kchunk, 1);
         if (ks > 1 && !rsl_gemm_defer_reduce(s, ks)) {
             const int nm = N * M;
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(

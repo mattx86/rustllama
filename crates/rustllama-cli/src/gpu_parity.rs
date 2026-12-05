@@ -7731,9 +7731,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // tiles) at the row counts its experts see.
     let mut grp_detail: Vec<String> = Vec::new();
     let mut grp_fail: Option<(&str, String)> = None;
-    let grp_cases: [(usize, usize, [usize; 3], usize); 12] = [
+    let grp_cases: [(usize, usize, [usize; 3], usize); 13] = [
         (200, 2560, [512, 136, 120], 700),
         (13, 2560, [512, 136, 120], 700),
+        (20, 2560, [512, 136, 120], 700),
         (27, 2560, [512, 136, 120], 700),
         (446, 2048, [2048, 2048, 2048], 1408),
         (37, 2048, [2048, 2048, 2048], 1408),
@@ -8516,12 +8517,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         let name = "gemm:q4_k_w8a8_tc";
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
         let cpu = cpu_matvec_for("q4_k");
-        // Every batch size class the kernels split on: the 16-column instantiation
-        // with one and two token fragments (8, 13, 16), the 32-column one (27, 32),
-        // the 64-column one (48), the full-tile 64-row kernel (80), and the
-        // super-block-round kernel with one partly filled token tile (100) and with a
-        // full tile plus a partial one (200).
-        const TC_NS: [usize; 9] = [8, 13, 16, 27, 32, 48, 80, 100, 200];
+        // Every batch size class the kernels split on: the register-direct kernel with one,
+        // two and three token fragments (8, 13, 16, 20) and as 16-token chunks (27, 32); the
+        // 64-column kernels (37, 48), the full-tile 64-row kernel (80), and the
+        // super-block-round kernel with one partly filled token tile (100) and with a full
+        // tile plus a partial one (200).
+        const TC_NS: [usize; 11] = [8, 13, 16, 20, 27, 32, 37, 48, 80, 100, 200];
         let mut failed: Option<(&str, String)> = None;
         for &tc_n in &TC_NS {
             let xb_host: Vec<f32> = gen_x(tc_n * MV_K, 4242);
@@ -8634,14 +8635,15 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // error on near-zero outputs), so against the CPU this only checks direction
     // (cosine). What it grades exactly is the register-direct small-batch kernel against
     // the staged one on the same inputs — same repack, same int8 dot, only the float sum
-    // grouping differs. Batch sizes: one to four token fragments of the register-direct
-    // kernel (8, 13, 16, 21, 32), the staged short-batch kernel (48), the full-tile kernel (200).
+    // grouping differs. Batch sizes: the register-direct kernel's one, two and three token
+    // fragments (8, 13, 16, 21) and 16-token chunks (27, 32), the warp-specialized kernel
+    // (37, 48), the full-tile kernel (200).
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
         let name = "gemm:q6_k_via_q8_0";
         let layout = LAYOUTS.iter().find(|l| l.name == "q6_k").expect("layout");
         let cpu = cpu_matvec_for("q6_k");
-        const Q6_NS: [usize; 7] = [8, 13, 16, 21, 32, 48, 200];
+        const Q6_NS: [usize; 9] = [8, 13, 16, 21, 27, 32, 37, 48, 200];
         let mut failed: Option<(&str, String)> = None;
         let mut worst = (1.0f64, 0.0f64, 1.0f64); // cos vs staged, max_rel vs staged, cos vs CPU
         for &tc_n in &Q6_NS {
