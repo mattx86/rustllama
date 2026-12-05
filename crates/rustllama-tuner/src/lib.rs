@@ -219,6 +219,12 @@ pub const VERDICT_GEMM_Q5_0_F32: &str = "gemm:q5_0_f32";
 /// the Q5_K CPU matvec) at every batch-size class, its q/k/v and SwiGLU groups against
 /// per-matrix launches, AND faster than the batched matvec. Backs `q5k_w8a8_tc_enabled`.
 pub const VERDICT_GEMM_Q5K_W8A8_TC: &str = "gemm:q5_k_w8a8_tc";
+/// Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill GEMM — int8 tensor cores straight off
+/// the GGUF blocks (register-direct to 48 tokens, warp-specialized past that; no repacked copy),
+/// W8A8, LOSSY: graded per format against the fair W8A8 reference (int8-round-tripped
+/// activations through the format's CPU matvec) at every batch-size class AND faster than
+/// the batched matvec at 8 and 512 tokens. Backs `raw_w8a8_tc_enabled`.
+pub const VERDICT_GEMM_RAW_W8A8_TC: &str = "gemm:raw_w8a8_tc";
 /// Every routed expert of a MoE prefill layer in one launch per GEMM (the Q4_K gate+up
 /// pair, the Q8_0 / Q5_0 downs) instead of one per expert: the same arithmetic as the
 /// per-expert launches (downs bit-exact, gate/up within the short-batch tolerance) AND

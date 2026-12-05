@@ -6880,6 +6880,179 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- The generic MMVQ family: standalone, a fused one-format group, accum ----
+    // The decode matvecs of the formats with no MMVQ kernel of their own (Q4_0, Q4_1, Q5_0,
+    // Q5_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K): the fused q/k/v launch must be BIT-IDENTICAL to the
+    // separate matvecs, `out += W·x` equal to the matvec's output added to the old values,
+    // and the matvecs graded vs the CPU reference. 193 rows (tail blocks at 2 and 4 rows a
+    // block); K = 2560 and, for the 32-weight blocks, 1408 (44 blocks a row, not a multiple
+    // of 256; every other Q4_0 / Q5_0 block starts 2 bytes off a word).
+    for &(dt, fk) in &[
+        ("q4_0", 2560usize),
+        ("q4_0", 1408),
+        ("q4_1", 2560),
+        ("q5_0", 2560),
+        ("q5_0", 1408),
+        ("q5_1", 2560),
+        ("iq4_nl", 2560),
+        ("iq4_nl", 1408),
+        ("iq4_xs", 2560),
+        ("q3_k", 2560),
+        ("q2_k", 2560),
+    ] {
+        let name = format!("matvec:gen_mmvq_multi:{dt}@{fk}");
+        let name = name.as_str();
+        let kind = match dt {
+            "q4_0" => ck::CudaPackedKind::Q4_0,
+            "q4_1" => ck::CudaPackedKind::Q4_1,
+            "q5_0" => ck::CudaPackedKind::Q5_0,
+            "q5_1" => ck::CudaPackedKind::Q5_1,
+            "iq4_nl" => ck::CudaPackedKind::Iq4_Nl,
+            "iq4_xs" => ck::CudaPackedKind::Iq4_Xs,
+            "q3_k" => ck::CudaPackedKind::Q3_K,
+            _ => ck::CudaPackedKind::Q2_K,
+        };
+        let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
+            continue;
+        };
+        if !ck::gen_mmvq_on() {
+            cu_emit(name, "SKIP", "generic MMVQ off (RUSTLLAMA_QX_MMVQ=0)");
+            *counts.entry("SKIP").or_default() += 1;
+            continue;
+        }
+        let shapes: [usize; 3] = [193, 64, 96];
+        let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+        let x = gen_x(fk, 4747);
+        let mut ws = Vec::new();
+        let mut cpu_all = Vec::new();
+        for (si, &m) in shapes.iter().enumerate() {
+            let w = gen_quant_bytes(layout, m, fk, 0xD00D ^ (si as u32 * 7919));
+            let mut r = vec![0f32; m];
+            cpu_matvec_for(dt)(&w, &x, &mut r, m, fk);
+            cpu_all.extend_from_slice(&r);
+            ws.push(w);
+        }
+        let total: usize = shapes.iter().sum();
+        let base = gen_x(shapes[0], 4748);
+        let bufs: Vec<_> = ws
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
+            .collect();
+        let (Some(xb), Some(mut fo), Some(mut so), Some(mut ab)) = (
+            cu_upload_f32(&stream, &x),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+            cu_upload_f32(&stream, &base),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            continue;
+        };
+        if bufs.iter().any(|b| b.is_none()) || !cpu_all.iter().all(|v| v.is_finite()) {
+            cu_emit(name, "SKIP", "alloc-or-nonfinite-ref");
+            *counts.entry("SKIP").or_default() += 1;
+            continue;
+        }
+        let xp = xb.as_ptr() as *const f32;
+        let fp = fo.as_mut_ptr() as *mut f32;
+        let sp = so.as_mut_ptr() as *mut f32;
+        let mut mats = Vec::new();
+        let mut off = 0usize;
+        // SAFETY: every weight buffer is (m, fk) of `dt`; fo/so hold `total` f32s, ab
+        // shapes[0]; all live on `stream`. Separate + fused write disjoint row ranges.
+        let res = unsafe {
+            let mut sep: Result<(), ck::CudaError> = Ok(());
+            for (si, &m) in shapes.iter().enumerate() {
+                let wp = bufs[si].as_ref().unwrap().as_ptr();
+                let op = sp.add(off);
+                mats.push((wp, fp.add(off), m));
+                if sep.is_ok() {
+                    sep = match kind {
+                        ck::CudaPackedKind::Q4_0 => {
+                            ck::matvec_q4_0_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Q4_1 => {
+                            ck::matvec_q4_1_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Q5_0 => {
+                            ck::matvec_q5_0_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Q5_1 => {
+                            ck::matvec_q5_1_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Iq4_Nl => {
+                            ck::matvec_iq4_nl_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Iq4_Xs => {
+                            ck::matvec_iq4_xs_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Q3_K => {
+                            ck::matvec_q3_k_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        _ => ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk),
+                    };
+                }
+                off += m;
+            }
+            sep.and_then(|()| {
+                let f = ck::matvec_gen_multi_f32(&stream, fmt, &mats, xp, fk)?;
+                let a = ck::matvec_gen_accum_f32(
+                    &stream,
+                    fmt,
+                    bufs[0].as_ref().unwrap().as_ptr(),
+                    xp,
+                    ab.as_mut_ptr() as *mut f32,
+                    shapes[0],
+                    fk,
+                )?;
+                Ok((f, a))
+            })
+        };
+        match res {
+            Err(e) => {
+                cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+            }
+            Ok((false, _)) | Ok((_, false)) => {
+                cu_emit(
+                    name,
+                    "SKIP",
+                    "fusion off / not applicable (RUSTLLAMA_MMVQ_FUSE=0)",
+                );
+                *counts.entry("SKIP").or_default() += 1;
+            }
+            Ok((true, true)) => {
+                let fused = cu_download_f32(&fo, total);
+                let sep = cu_download_f32(&so, total);
+                let acc = cu_download_f32(&ab, shapes[0]);
+                let ndiff = fused
+                    .iter()
+                    .zip(&sep)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                let adiff = acc
+                    .iter()
+                    .zip(base.iter().zip(&sep))
+                    .filter(|(a, (b, s))| a.to_bits() != (*b + *s).to_bits())
+                    .count();
+                if ndiff != 0 || adiff != 0 {
+                    cu_emit(
+                        name,
+                        "MISCOMPUTE",
+                        &format!(
+                            "{ndiff}/{total} fused differ from separate, {adiff}/{} accum \
+                             differ from matvec + add",
+                            shapes[0]
+                        ),
+                    );
+                    *counts.entry("MISCOMPUTE").or_default() += 1;
+                } else {
+                    cu_grade(name, &sep, &cpu_all, 0.999, 0.02, &mut counts);
+                }
+            }
+        }
+    }
+
     // ---- Q8_0 MMVQ: fused multi launch + the residual-accumulating form ----
     // Q8_0 models' q/k/v run as ONE launch of the Q8_0 MMVQ body (matvec_q80_multi_f32):
     // it must be BIT-IDENTICAL to the separate Q8_0 matvecs (same per-row body and rows a
@@ -9471,6 +9644,397 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             "cos>={worst_cos:.6} over {} batch sizes; {}; {} ({PM}x{PK})",
             Q5_NS.len(),
             gdetail.join(", "),
+            pdetail.join(", ")
+        );
+        let status = if slow { "SLOW" } else { "OK" };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
+    // ---- raw-block int8 tensor-core GEMM (verdict: gemm:raw_w8a8_tc, W8A8 LOSSY) ----
+    // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill straight off the GGUF blocks
+    // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
+    // add their block minimum times the activation sum in the fold). Per format: (1) every
+    // batch-size class — the register-direct kernel's one, two and three token fragments and
+    // its 16- / 24-token chunks, the warp-specialized kernel with partial and full token
+    // tiles, forced onto the short batches and with its tail tiles stream-K split — at a full
+    // and a ragged (200-row) shape, within the fair W8A8 reference's tolerance
+    // (int8-round-tripped activations through the format's CPU matvec); (2) faster than the
+    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the seven formats.
+    #[allow(clippy::never_loop)]
+    'raw: for _tc in 0..1usize {
+        let name = "gemm:raw_w8a8_tc";
+        const RAW_NS: [usize; 10] = [8, 13, 20, 27, 32, 37, 48, 64, 100, 200];
+        const PM: usize = 2048;
+        const PK: usize = 4096;
+        type Bmv = unsafe fn(
+            &ck::CudaStream,
+            *const std::ffi::c_void,
+            *const f32,
+            *mut f32,
+            usize,
+            usize,
+            usize,
+        ) -> Result<(), ck::CudaError>;
+        let fmts: [(&str, ck::CudaPackedKind, Bmv); 7] = [
+            (
+                "q4_0",
+                ck::CudaPackedKind::Q4_0,
+                ck::matvec_q4_0_packed_f32_batched,
+            ),
+            (
+                "q5_0",
+                ck::CudaPackedKind::Q5_0,
+                ck::matvec_q5_0_packed_f32_batched,
+            ),
+            (
+                "iq4_nl",
+                ck::CudaPackedKind::Iq4_Nl,
+                ck::matvec_iq4_nl_packed_f32_batched,
+            ),
+            (
+                "iq4_xs",
+                ck::CudaPackedKind::Iq4_Xs,
+                ck::matvec_iq4_xs_packed_f32_batched,
+            ),
+            (
+                "q3_k",
+                ck::CudaPackedKind::Q3_K,
+                ck::matvec_q3_k_packed_f32_batched,
+            ),
+            (
+                "q4_1",
+                ck::CudaPackedKind::Q4_1,
+                ck::matvec_q4_1_packed_f32_batched,
+            ),
+            (
+                "q5_1",
+                ck::CudaPackedKind::Q5_1,
+                ck::matvec_q5_1_packed_f32_batched,
+            ),
+        ];
+        let mut failed: Option<(&str, String)> = None;
+        let mut worst_cos = 1.0f64;
+        let mut pdetail: Vec<String> = Vec::new();
+        let mut slow = false;
+        'fmt: for &(dt, kind, bmv) in &fmts {
+            let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+            let cpu = cpu_matvec_for(dt);
+            for &(gm, gk) in &[(MV_M, MV_K), (200usize, 2560usize)] {
+                let w = gen_quant_bytes(layout, gm, gk, 0x7A11 ^ gm as u32);
+                for &tc_n in &RAW_NS {
+                    let xb_host: Vec<f32> = gen_x(tc_n * gk, 4251);
+                    let mut cpu_out = vec![0f32; tc_n * gm];
+                    for r in 0..tc_n {
+                        let xr = int8_act_roundtrip(&xb_host[r * gk..(r + 1) * gk]);
+                        let mut row = vec![0f32; gm];
+                        cpu(&w, &xr, &mut row, gm, gk);
+                        cpu_out[r * gm..(r + 1) * gm].copy_from_slice(&row);
+                    }
+                    let (Some(wb), Some(xbd), Some(mut ob)) = (
+                        ck::CudaDeviceBuffer::from_host(&stream, &w),
+                        cu_upload_f32(&stream, &xb_host),
+                        ck::CudaDeviceBuffer::alloc(&stream, tc_n * gm * 4),
+                    ) else {
+                        failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                        break 'fmt;
+                    };
+                    // (force to the warp-specialized kernel, force stream-K, tag)
+                    let runs: &[(Option<bool>, Option<bool>, &str)] = if tc_n <= 48 {
+                        &[(None, None, "reg"), (Some(false), None, "ws")]
+                    } else {
+                        &[(None, Some(false), "ws"), (None, Some(true), "ws+sk")]
+                    };
+                    for &(small, split, tag) in runs {
+                        ck::set_gemm_small_reg(small);
+                        ck::set_gemm_ws_sk(split);
+                        // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
+                        let res = unsafe {
+                            ck::gemm_raw_w8a8(
+                                &stream,
+                                kind,
+                                wb.as_ptr(),
+                                xbd.as_ptr() as *const f32,
+                                ob.as_mut_ptr() as *mut f32,
+                                gm,
+                                gk,
+                                tc_n,
+                            )
+                        };
+                        ck::set_gemm_small_reg(None);
+                        ck::set_gemm_ws_sk(None);
+                        match res {
+                            Err(e) => {
+                                failed = Some(("KERNEL_ERR", format!("{dt} n={tc_n} {tag} {e}")));
+                                break 'fmt;
+                            }
+                            Ok(false) => {
+                                failed = Some((
+                                    "SKIP",
+                                    "not handled here (pre-sm_80 or RUSTLLAMA_GEMM_RAW=0)".into(),
+                                ));
+                                break 'fmt;
+                            }
+                            Ok(true) => {}
+                        }
+                        let (cos, max_rel) = compare(&cu_download_f32(&ob, tc_n * gm), &cpu_out);
+                        worst_cos = worst_cos.min(cos);
+                        if !(cos > 0.999 && max_rel < 0.05) {
+                            failed = Some((
+                                "MISCOMPUTE",
+                                format!(
+                                    "{dt} {gm}x{gk} n={tc_n} {tag} cos={cos:.6} max_rel={max_rel:.4}"
+                                ),
+                            ));
+                            break 'fmt;
+                        }
+                    }
+                }
+            }
+            // (2) faster than the batched matvec, at a short and a long prefill batch.
+            let wp = gen_quant_bytes(layout, PM, PK, 0x8ACA);
+            for pn in [8usize, 512] {
+                let xp: Vec<f32> = gen_x(pn * PK, 57);
+                let (Some(wpb), Some(xpb), Some(mut opb)) = (
+                    ck::CudaDeviceBuffer::from_host(&stream, &wp),
+                    cu_upload_f32(&stream, &xp),
+                    ck::CudaDeviceBuffer::alloc(&stream, pn * PM * 4),
+                ) else {
+                    cu_emit(name, "SLOW", "perf-shape device alloc failed");
+                    *counts.entry("SLOW").or_default() += 1;
+                    continue 'raw;
+                };
+                let (wptr, xptr, optr) = (
+                    wpb.as_ptr(),
+                    xpb.as_ptr() as *const f32,
+                    opb.as_mut_ptr() as *mut f32,
+                );
+                let iters = if pn > 64 { 3 } else { 10 };
+                // SAFETY: live device buffers sized for (PM,PK,pn); each wrapper syncs.
+                let (t_tc, t_mv) = unsafe {
+                    for _ in 0..2 {
+                        let _ = ck::gemm_raw_w8a8(&stream, kind, wptr, xptr, optr, PM, PK, pn);
+                        let _ = bmv(&stream, wptr, xptr, optr, PM, PK, pn);
+                    }
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let _ = ck::gemm_raw_w8a8(&stream, kind, wptr, xptr, optr, PM, PK, pn);
+                    }
+                    let tt = t0.elapsed().as_secs_f64();
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let _ = bmv(&stream, wptr, xptr, optr, PM, PK, pn);
+                    }
+                    (tt, t1.elapsed().as_secs_f64())
+                };
+                slow |= t_tc >= t_mv * 0.95;
+                pdetail.push(format!(
+                    "{dt} n={pn}: {:.3} vs {:.3} ms",
+                    t_tc * 1e3 / iters as f64,
+                    t_mv * 1e3 / iters as f64
+                ));
+            }
+        }
+        // (3) the SwiGLU epilogue the warp-specialized int8 kernel applies to an armed `up`
+        // GEMM (whole and stream-K tiles): bit-identical to `up` then silu_mul — here and on
+        // the int8 repack ladder (Q8_0) the same kernel runs.
+        let mut edetail = String::new();
+        if failed.is_none() {
+            let (em, ek) = (1408usize, 2560usize);
+            'epi: for (tag, kind) in [
+                ("q4_0", ck::CudaPackedKind::Q4_0),
+                ("q8_0", ck::CudaPackedKind::Q8_0),
+            ] {
+                let lay = LAYOUTS.iter().find(|l| l.name == tag).expect("layout");
+                let w = gen_quant_bytes(lay, em, ek, 0x51E0);
+                for (en, split) in [(100usize, false), (200, true)] {
+                    let x = gen_x(en * ek, 77);
+                    let gt = gen_x(en * em, 78);
+                    let (Some(wb), Some(xb), Some(gb), Some(mut ub), Some(mut fb)) = (
+                        ck::CudaDeviceBuffer::from_host(&stream, &w),
+                        cu_upload_f32(&stream, &x),
+                        cu_upload_f32(&stream, &gt),
+                        ck::CudaDeviceBuffer::alloc(&stream, en * em * 4),
+                        ck::CudaDeviceBuffer::alloc(&stream, en * em * 4),
+                    ) else {
+                        failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                        break 'epi;
+                    };
+                    let (up, fu) = (ub.as_mut_ptr() as *mut f32, fb.as_mut_ptr() as *mut f32);
+                    let xp = xb.as_ptr() as *const f32;
+                    let gp = gb.as_ptr() as *const f32;
+                    ck::set_gemm_ws_sk(Some(split));
+                    // SAFETY: live device buffers sized for (en, em, ek) on `stream`.
+                    let res = unsafe {
+                        (|| -> Result<bool, ck::CudaError> {
+                            let gemm = |o: *mut f32| -> Result<bool, ck::CudaError> {
+                                if kind == ck::CudaPackedKind::Q8_0 {
+                                    ck::gemm_q8_0_w8a8_tc(&stream, wb.as_ptr(), xp, o, em, ek, en)
+                                        .map(|_| true)
+                                } else {
+                                    ck::gemm_raw_w8a8(&stream, kind, wb.as_ptr(), xp, o, em, ek, en)
+                                }
+                            };
+                            let used = gemm(up)?;
+                            ck::silu_mul_f32(&stream, gp, up, up, en * em)?;
+                            ck::gemm_arm_silu_gate(&stream, gp);
+                            let used2 = gemm(fu);
+                            let done = ck::gemm_take_silu_done(&stream);
+                            Ok(used && used2? && done)
+                        })()
+                    };
+                    ck::set_gemm_ws_sk(None);
+                    match res {
+                        Err(e) => {
+                            failed = Some(("KERNEL_ERR", format!("epilogue {tag} n={en}: {e}")));
+                            break 'epi;
+                        }
+                        Ok(false) => {
+                            failed = Some((
+                                "MISCOMPUTE",
+                                format!("epilogue {tag} n={en}: not applied by the kernel"),
+                            ));
+                            break 'epi;
+                        }
+                        Ok(true) => {}
+                    }
+                    let a = cu_download_f32(&ub, en * em);
+                    let b = cu_download_f32(&fb, en * em);
+                    let nd = a
+                        .iter()
+                        .zip(&b)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count();
+                    if nd != 0 {
+                        failed = Some((
+                            "MISCOMPUTE",
+                            format!("epilogue {tag} n={en}: {nd} values differ from up + silu_mul"),
+                        ));
+                        break 'epi;
+                    }
+                }
+            }
+            edetail = "SwiGLU epilogue bit-identical (q4_0, q8_0; whole + stream-K); ".into();
+        }
+        // (4) the grouped SwiGLU launch (gate + up in one, the product's quantization for the
+        // down projection under a hold): `act` bit-identical to gate and up launched one by
+        // one (whole tiles) then silu_mul, and a down projection over the held quantization
+        // bit-identical to one quantizing the product itself.
+        let mut gdetail = String::new();
+        if failed.is_none() {
+            let (gm, gk, dm) = (1536usize, 2560usize, 512usize);
+            let q40 = ck::CudaPackedKind::Q4_0;
+            ck::set_gemm_ws_sk(Some(false));
+            'grp: for (tag, kind) in [
+                ("q4_0", ck::CudaPackedKind::Q4_0),
+                ("q4_1", ck::CudaPackedKind::Q4_1),
+                ("q3_k", ck::CudaPackedKind::Q3_K),
+                ("iq4_xs", ck::CudaPackedKind::Iq4_Xs),
+            ] {
+                let lay = LAYOUTS.iter().find(|l| l.name == tag).expect("layout");
+                let ld = LAYOUTS.iter().find(|l| l.name == "q4_0").expect("layout");
+                let wg = gen_quant_bytes(lay, gm, gk, 0x6A10);
+                let wu = gen_quant_bytes(lay, gm, gk, 0x6A11);
+                let wdn = gen_quant_bytes(ld, dm, gm, 0x6A12);
+                for gn in [100usize, 200] {
+                    let x = gen_x(gn * gk, 91);
+                    let (
+                        Some(wgb),
+                        Some(wub),
+                        Some(wdb),
+                        Some(xb),
+                        Some(mut gb),
+                        Some(mut ub),
+                        Some(mut ab),
+                        Some(mut r1b),
+                        Some(mut r2b),
+                    ) = (
+                        ck::CudaDeviceBuffer::from_host(&stream, &wg),
+                        ck::CudaDeviceBuffer::from_host(&stream, &wu),
+                        ck::CudaDeviceBuffer::from_host(&stream, &wdn),
+                        cu_upload_f32(&stream, &x),
+                        ck::CudaDeviceBuffer::alloc(&stream, gn * gm * 4),
+                        ck::CudaDeviceBuffer::alloc(&stream, gn * gm * 4),
+                        ck::CudaDeviceBuffer::alloc(&stream, gn * gm * 4),
+                        ck::CudaDeviceBuffer::alloc(&stream, gn * dm * 4),
+                        ck::CudaDeviceBuffer::alloc(&stream, gn * dm * 4),
+                    )
+                    else {
+                        failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                        break 'grp;
+                    };
+                    let (gp, up, ap) = (
+                        gb.as_mut_ptr() as *mut f32,
+                        ub.as_mut_ptr() as *mut f32,
+                        ab.as_mut_ptr() as *mut f32,
+                    );
+                    let (r1, r2) = (r1b.as_mut_ptr() as *mut f32, r2b.as_mut_ptr() as *mut f32);
+                    let (wgp, wup, wdp) = (wgb.as_ptr(), wub.as_ptr(), wdb.as_ptr());
+                    let xp = xb.as_ptr() as *const f32;
+                    // SAFETY: live device buffers sized for (gn, gm, gk, dm) on `stream`.
+                    let res = unsafe {
+                        (|| -> Result<bool, ck::CudaError> {
+                            let a = ck::gemm_raw_w8a8(&stream, kind, wgp, xp, gp, gm, gk, gn)?;
+                            let b = ck::gemm_raw_w8a8(&stream, kind, wup, xp, up, gm, gk, gn)?;
+                            ck::silu_mul_f32(&stream, gp, up, up, gn * gm)?;
+                            let c = ck::gemm_raw_w8a8(&stream, q40, wdp, up, r1, dm, gm, gn)?;
+                            ck::gemm_quant_hold(&stream, true);
+                            let grouped =
+                                ck::gemm_raw_swiglu(&stream, kind, wgp, wup, xp, ap, gm, gk, gn)
+                                    .and_then(|g| {
+                                        Ok(g && ck::gemm_raw_w8a8(
+                                            &stream, q40, wdp, ap, r2, dm, gm, gn,
+                                        )?)
+                                    });
+                            ck::gemm_quant_hold(&stream, false);
+                            Ok(a && b && c && grouped?)
+                        })()
+                    };
+                    let what = match res {
+                        Err(e) => Some(("KERNEL_ERR", format!("grouped SwiGLU {tag} n={gn}: {e}"))),
+                        Ok(false) => Some((
+                            "MISCOMPUTE",
+                            format!("grouped SwiGLU {tag} n={gn}: not run by the kernels"),
+                        )),
+                        Ok(true) => {
+                            let nd = |p: &ck::CudaDeviceBuffer, q: &ck::CudaDeviceBuffer, ne| {
+                                let (a, b) = (cu_download_f32(p, ne), cu_download_f32(q, ne));
+                                a.iter()
+                                    .zip(&b)
+                                    .filter(|(u, v)| u.to_bits() != v.to_bits())
+                                    .count()
+                            };
+                            let (n_act, n_dn) = (nd(&ub, &ab, gn * gm), nd(&r1b, &r2b, gn * dm));
+                            (n_act + n_dn != 0).then(|| {
+                                (
+                                    "MISCOMPUTE",
+                                    format!(
+                                        "grouped SwiGLU {tag} n={gn}: {n_act} product / {n_dn} down values differ"
+                                    ),
+                                )
+                            })
+                        }
+                    };
+                    if what.is_some() {
+                        failed = what;
+                        break 'grp;
+                    }
+                }
+            }
+            ck::set_gemm_ws_sk(None);
+            if failed.is_none() {
+                gdetail =
+                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs); ".into();
+            }
+        }
+        if let Some((status, detail)) = failed {
+            cu_emit(name, status, &detail);
+            *counts.entry(status).or_default() += 1;
+            continue;
+        }
+        let detail = format!(
+            "cos>={worst_cos:.6} over {} batch sizes x 2 shapes; {edetail}{gdetail}vs matvec ({PM}x{PK}): {}",
+            RAW_NS.len(),
             pdetail.join(", ")
         );
         let status = if slow { "SLOW" } else { "OK" };

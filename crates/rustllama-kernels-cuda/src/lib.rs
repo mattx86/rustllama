@@ -478,6 +478,32 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // Raw-block prefill GEMM (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K: `fmt` = the gen_mmvq_fmt
+    // code),
+    // int8 tensor cores off the GGUF blocks (W8A8, lossy). 1 = not handled here.
+    fn rsl_cuda_gemm_raw_w8a8(
+        s: *mut RslCudaStreamRaw,
+        fmt: c_int,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    // The raw-block FFN gate + up + SwiGLU in one launch (`act` = silu(x Wg^T) * (x Wu^T)).
+    // 1 = not handled here (run gate and up one by one).
+    fn rsl_cuda_gemm_raw_swiglu(
+        s: *mut RslCudaStreamRaw,
+        fmt: c_int,
+        wg: *const c_void,
+        wu: *const c_void,
+        x: *const f32,
+        act: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     // Q8_0 prefill GEMM (T3c): int8 tensor-core W8A8 (lossy). Same shape; selected
     // via the `gemm:q8_0_w8a8_tc` verdict. K % 32 == 0.
     fn rsl_cuda_gemm_q8_0_w8a8_tc(
@@ -627,6 +653,19 @@ extern "C" {
         k: c_int,
     ) -> c_int;
     fn rsl_cuda_q5_k_mmvq_on() -> c_int;
+    // The generic MMVQ decode family (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K /
+    // Q2_K; `fmt` = gen_mmvq_fmt): out += W·x (0 = done, 1 = not applicable, -1 = error);
+    // whether it is on.
+    fn rsl_cuda_matvec_gen_accum_f32(
+        s: *mut RslCudaStreamRaw,
+        fmt: c_int,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_gen_mmvq_on() -> c_int;
     // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x, or ≤3
     // Q8_0 ones). Returns 0 = launched, 1 = not handled (caller runs separate matvecs).
     fn rsl_cuda_matvec_mmvq_multi_f32(
@@ -4213,6 +4252,106 @@ pub fn q8_0_mmvq_on() -> bool {
     unsafe { rsl_cuda_q8_0_mmvq_on() != 0 }
 }
 
+/// The format code (`RSL_GEN_*` in rsl_cuda.cu) of a kind whose decode matvecs run the
+/// generic MMVQ family — the formats with no MMVQ kernel of their own — else `None`.
+pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
+    match kind {
+        CudaPackedKind::Q4_0 => Some(0),
+        CudaPackedKind::Q4_1 => Some(1),
+        CudaPackedKind::Q5_0 => Some(2),
+        CudaPackedKind::Q5_1 => Some(3),
+        CudaPackedKind::Iq4_Nl => Some(4),
+        CudaPackedKind::Iq4_Xs => Some(5),
+        CudaPackedKind::Q3_K => Some(6),
+        CudaPackedKind::Q2_K => Some(7),
+        _ => None,
+    }
+}
+
+/// Whether the generic MMVQ family is on (`RUSTLLAMA_QX_MMVQ`, default on).
+pub fn gen_mmvq_on() -> bool {
+    unsafe { rsl_cuda_gen_mmvq_on() != 0 }
+}
+
+/// Fused multi-matrix MMVQ decode matvec of a one-format group of the generic family
+/// (`fmt` = [`gen_mmvq_fmt`]): 1..=3 matrices `(w, out, m)` sharing `x` (length `k`), one
+/// launch, bit-identical to the separate matvecs. `Ok(false)` = not handled
+/// (`RUSTLLAMA_MMVQ_FUSE=0`, `RUSTLLAMA_QX_MMVQ=0`, an unsupported shape or alignment) —
+/// nothing was launched; run the separate matvecs.
+///
+/// # Safety
+/// Each `w` is a live device matrix of that format, `m` rows by `k`; each `out` holds `m`
+/// f32, `x` holds `k`, all on `stream`'s device.
+pub unsafe fn matvec_gen_multi_f32(
+    stream: &CudaStream,
+    fmt: i32,
+    mats: &[(*const c_void, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+) -> Result<bool, CudaError> {
+    if mats.is_empty() || mats.len() > 3 || !(0..8).contains(&fmt) {
+        return Ok(false);
+    }
+    let mut w = [std::ptr::null::<c_void>(); 3];
+    let kinds = [16 + fmt as c_int; 3];
+    let mut outs = [std::ptr::null_mut::<f32>(); 3];
+    let mut ms = [0 as c_int; 3];
+    for (i, &(wp, op, m)) in mats.iter().enumerate() {
+        w[i] = wp;
+        outs[i] = op;
+        ms[i] = m as c_int;
+    }
+    let rc = unsafe {
+        rsl_cuda_matvec_mmvq_multi_f32(
+            stream.raw(),
+            mats.len() as c_int,
+            w.as_ptr(),
+            kinds.as_ptr(),
+            outs.as_ptr(),
+            ms.as_ptr(),
+            x,
+            k as c_int,
+        )
+    };
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
+/// `out += W·x` for a matrix of the generic MMVQ family (`fmt` = [`gen_mmvq_fmt`]), the
+/// FFN down's residual fold. `Ok(false)` = not applicable; nothing launched.
+///
+/// # Safety
+/// `w` is a live device matrix of that format, `m` rows by `k`; `out` holds `m` f32, `x`
+/// `k`, all on `stream`'s device.
+pub unsafe fn matvec_gen_accum_f32(
+    stream: &CudaStream,
+    fmt: i32,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+) -> Result<bool, CudaError> {
+    match unsafe {
+        rsl_cuda_matvec_gen_accum_f32(
+            stream.raw(),
+            fmt as c_int,
+            w,
+            x,
+            out,
+            m as c_int,
+            k as c_int,
+        )
+    } {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
 /// [`matvec_mmvq_multi_f32`] with an int8 choice: `int8 = true` quantizes `x` once
 /// and runs the Q4_K segments through the LOSSY W4A8 DP4A body (Q6_K segments stay
 /// f32) — the fused twin of [`matvec_q4_k_w4a8`]. `Ok(false)` = not handled (no Q4_K
@@ -4870,6 +5009,129 @@ pub unsafe fn gemm_q5_k_w8a8_tc(
         1 => Ok(false),
         rc => Err(CudaError::Kernel(rc)),
     }
+}
+
+/// The kinds the raw-block int8 prefill GEMM ([`gemm_raw_w8a8`]) takes, as its format code:
+/// the formats whose every value (Q3_K: times its per-16 scale; Q4_1 / Q5_1: less the
+/// block minimum) is an exact int8.
+pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
+    match kind {
+        CudaPackedKind::Q4_0
+        | CudaPackedKind::Q4_1
+        | CudaPackedKind::Q5_0
+        | CudaPackedKind::Q5_1
+        | CudaPackedKind::Iq4_Nl
+        | CudaPackedKind::Iq4_Xs
+        | CudaPackedKind::Q3_K => gen_mmvq_fmt(kind),
+        _ => None,
+    }
+}
+
+/// Prefill GEMM for Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K weights: int8 tensor cores
+/// straight off the GGUF blocks, each kernel decoding them into its int8 slab as it stages (no repacked
+/// copy of the weight). The register-direct kernel up to 48 tokens, the warp-specialized
+/// one past that. W8A8, LOSSY — gated by the `gemm:raw_w8a8_tc` verdict. `Ok(false)` = not
+/// handled (another kind, pre-sm_80, K % 256 != 0 — Q3_K: % 512 —, `RUSTLLAMA_GEMM_RAW=0`): nothing
+/// launched, run the batched matvec.
+///
+/// SAFETY: `w` is a live device copy of the `[m, k]` weight, `x` `[n, k]` and `out`
+/// `[n, m]` live device buffers on `stream`.
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn gemm_raw_w8a8(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool, CudaError> {
+    let Some(fmt) = raw_w8a8_fmt(kind) else {
+        return Ok(false);
+    };
+    match rsl_cuda_gemm_raw_w8a8(
+        stream.raw(),
+        fmt as c_int,
+        w,
+        x,
+        out,
+        m as c_int,
+        k as c_int,
+        n as c_int,
+    ) {
+        0 => Ok(true),
+        1 => Ok(false),
+        rc => Err(CudaError::Kernel(rc)),
+    }
+}
+
+/// The FFN's gate + up + SwiGLU for raw-block weights ([`raw_w8a8_fmt`]; gate and up of one
+/// kind and row count `m`) in ONE warp-specialized launch: `act` (`[n, m]`) = silu(x Wg^T) *
+/// (x Wu^T), the gate projection never written; under a quantization hold
+/// ([`gemm_quant_hold`]) the product's int8 quantization for the down projection comes out of
+/// the same epilogue. Bit-identical to [`gemm_raw_w8a8`] for gate and for up (whole tiles)
+/// then [`silu_mul_f32`]. `Ok(false)` = not handled (a short batch — the register-direct
+/// kernel's —, another kind, `RUSTLLAMA_GEMM_RAW_SWIGLU=0`, ...): nothing launched.
+///
+/// SAFETY: `wg` / `wu` are live device copies of the `[m, k]` weights, `x` `[n, k]` and `act`
+/// `[n, m]` live device buffers on `stream`.
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn gemm_raw_swiglu(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    wg: *const c_void,
+    wu: *const c_void,
+    x: *const f32,
+    act: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool, CudaError> {
+    let Some(fmt) = raw_w8a8_fmt(kind) else {
+        return Ok(false);
+    };
+    match rsl_cuda_gemm_raw_swiglu(
+        stream.raw(),
+        fmt as c_int,
+        wg,
+        wu,
+        x,
+        act,
+        m as c_int,
+        k as c_int,
+        n as c_int,
+    ) {
+        0 => Ok(true),
+        1 => Ok(false),
+        rc => Err(CudaError::Kernel(rc)),
+    }
+}
+
+/// Arm (`true`) or drop an activation-quant hold on `stream` (the prefill block's
+/// `QuantHold`, for the parity probes): while armed, int8 GEMMs over the same input pointer
+/// and size quantize it once, and a SwiGLU launch leaves its product quantized for the next.
+/// The caller must not rewrite a held input, and must drop the hold.
+pub fn gemm_quant_hold(stream: &CudaStream, on: bool) {
+    // SAFETY: only sets the stream's hold state.
+    unsafe { rsl_cuda_q4k_quant_hold(stream.raw(), on as c_int) };
+}
+
+/// Offer the SwiGLU epilogue — store `silu(gate) * up` — to the next batched GEMM on
+/// `stream` (the prefill block arms it around its `up` projection); see
+/// [`gemm_take_silu_done`].
+///
+/// SAFETY: `gate` is a live device buffer the size of that GEMM's output.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_arm_silu_gate(stream: &CudaStream, gate: *const f32) {
+    rsl_cuda_gemm_arm_silu_gate(stream.raw(), gate);
+}
+
+/// Whether the GEMM since [`gemm_arm_silu_gate`] applied the epilogue (its output is then
+/// `silu(gate) * up`, else plain `up`). Always disarms.
+pub fn gemm_take_silu_done(stream: &CudaStream) -> bool {
+    // SAFETY: only reads and clears the stream's epilogue state.
+    unsafe { rsl_cuda_gemm_take_silu_done(stream.raw()) != 0 }
 }
 
 /// [`gemm_q4_k_group`] over Q5_K matrices (bit-identical to separate
@@ -8686,6 +8948,9 @@ pub struct CudaMatvecCache {
     // Q5_K prefill batches on the int8 Q5_K GEMM (`gemm:q5_k_w8a8_tc`); off ⇒ the
     // re-streaming batched matvec.
     prefill_q5_k_w8a8_tc: bool,
+    // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill batches on the raw-block int8 GEMM
+    // (`gemm:raw_w8a8_tc`); off ⇒ the re-streaming batched matvec (Q5_0: its f32 GEMM).
+    prefill_raw_w8a8: bool,
     // MoE prefill experts in one launch per GEMM (`gemm:moe_grouped`); off ⇒ one per expert.
     prefill_moe_grouped: bool,
     // Their grouped Q8_0 / Q5_0 downs on int8 tensor cores (`gemm:moe_down_w8a8`, lossy);
@@ -9073,6 +9338,7 @@ impl CudaMatvecCache {
             prefill_q6_k_via_q8_0: false,
             prefill_q5_0_f32: false,
             prefill_q5_k_w8a8_tc: false,
+            prefill_raw_w8a8: false,
             prefill_moe_grouped: false,
             prefill_moe_down_w8a8: false,
             prefill_moe_dev_sort: false,
@@ -10099,6 +10365,37 @@ impl CudaMatvecCache {
                 return true;
             }
         }
+        // A one-format group of the generic MMVQ family (Q4_0 / IQ4_XS / Q3_K ... models).
+        if let Some(fmt) = mats.first().and_then(|m| gen_mmvq_fmt(m.0)) {
+            let kind0 = mats[0].0;
+            let ok = (1..=3).contains(&mats.len())
+                && k > 0
+                && !x_dev.is_null()
+                && mats.iter().all(|&(kind, _, bytes, out, m)| {
+                    kind == kind0
+                        && m > 0
+                        && !out.is_null()
+                        && k % kind.k_alignment() == 0
+                        && bytes.len() >= m * kind.row_bytes(k)
+                });
+            if ok
+                && mats
+                    .iter()
+                    .all(|&(_, key, bytes, _, _)| self.ensure_weight(key, bytes))
+            {
+                let mut fm = [(std::ptr::null::<c_void>(), std::ptr::null_mut::<f32>(), 0); 3];
+                for (i, &(_, key, _, out, m)) in mats.iter().enumerate() {
+                    fm[i] = (self.weights[&key].ptr as *const c_void, out, m);
+                }
+                // SAFETY: cached device weights sized (m,k); x/outs live device pointers on
+                // this stream (the caller's contract).
+                if let Ok(true) =
+                    unsafe { matvec_gen_multi_f32(&self.stream, fmt, &fm[..mats.len()], x_dev, k) }
+                {
+                    return true;
+                }
+            }
+        }
         // A group with Q5_K (Q5_K_M models: Q5_K q/k + Q6_K v, Q5_K gate/up).
         let q5 = (1..=3).contains(&mats.len())
             && k > 0
@@ -10197,21 +10494,24 @@ impl CudaMatvecCache {
         m: usize,
         k: usize,
     ) -> bool {
-        let kmod = if kind == CudaPackedKind::Q8_0 {
-            32
+        let gen = gen_mmvq_fmt(kind);
+        let kmod = if kind == CudaPackedKind::Q8_0 || gen.is_some() {
+            kind.k_alignment()
         } else {
             256
         };
         if m == 0 || k == 0 || k % kmod != 0 || x_dev.is_null() || ph_dev.is_null() {
             return false;
         }
-        if !matches!(
-            kind,
-            CudaPackedKind::Q4_K
-                | CudaPackedKind::Q5_K
-                | CudaPackedKind::Q6_K
-                | CudaPackedKind::Q8_0
-        ) {
+        if gen.is_none()
+            && !matches!(
+                kind,
+                CudaPackedKind::Q4_K
+                    | CudaPackedKind::Q5_K
+                    | CudaPackedKind::Q6_K
+                    | CudaPackedKind::Q8_0
+            )
+        {
             return false;
         }
         if w_bytes.len() < m * kind.row_bytes(k) || !self.ensure_weight(weight_key, w_bytes) {
@@ -10241,6 +10541,15 @@ impl CudaMatvecCache {
                 ),
                 CudaPackedKind::Q5_K => rsl_cuda_matvec_q5_k_accum_f32(
                     self.stream.raw(),
+                    w_ptr,
+                    x_dev,
+                    ph_dev,
+                    m as c_int,
+                    k as c_int,
+                ),
+                _ if gen.is_some() => rsl_cuda_matvec_gen_accum_f32(
+                    self.stream.raw(),
+                    gen.unwrap_or(0) as c_int,
                     w_ptr,
                     x_dev,
                     ph_dev,
@@ -10427,6 +10736,14 @@ impl CudaMatvecCache {
     /// `gemm:q5_k_w8a8_tc` verdict; fail-closed off ⇒ the batched matvec.
     pub fn set_prefill_q5_k(&mut self, enabled: bool) {
         self.prefill_q5_k_w8a8_tc = enabled;
+    }
+
+    /// Route Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill batches through the raw-block int8
+    /// GEMM.
+    /// `accel` sets this from the `gemm:raw_w8a8_tc` verdict; fail-closed off ⇒ the
+    /// batched matvec.
+    pub fn set_prefill_raw_w8a8(&mut self, enabled: bool) {
+        self.prefill_raw_w8a8 = enabled;
     }
 
     /// Run a MoE prefill layer's routed experts in one launch per GEMM (gate+up, down)
@@ -10822,6 +11139,25 @@ impl CudaMatvecCache {
         ) {
             return ok;
         }
+        // Raw-block gate and up of one kind: one launch, SwiGLU (and the down projection's
+        // quantization) in its epilogue.
+        if self.prefill_raw_w8a8
+            && wg.0 == wu.0
+            && d_model % 256 == 0
+            && raw_w8a8_fmt(wg.0).is_some()
+            && wg.2.len() >= d_ff * wg.0.row_bytes(d_model)
+            && wu.2.len() >= d_ff * wu.0.row_bytes(d_model)
+            && self.ensure_weight(wg.1, wg.2)
+            && self.ensure_weight(wu.1, wu.2)
+        {
+            let pg = self.weights[&wg.1].ptr as *const c_void;
+            let pu = self.weights[&wu.1].ptr as *const c_void;
+            match gemm_raw_swiglu(&self.stream, wg.0, pg, pu, x, act, d_ff, d_model, n) {
+                Ok(true) => return consume_error_count() == 0,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
         let raw = self.stream.raw();
         let fused = {
             if !self.matvec_packed_batched_dev_io(wg.0, wg.1, wg.2, x, gate_out, d_ff, d_model, n) {
@@ -10875,6 +11211,16 @@ impl CudaMatvecCache {
             return false;
         }
         let w_ptr = self.weights[&weight_key].ptr;
+        // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K: the raw-block int8 GEMM where it applies
+        // (sm_80+, K % 256 — Q3_K: % 512); `Ok(false)` launched nothing, so the per-kind arms below run.
+        if self.prefill_raw_w8a8 && k % 256 == 0 && raw_w8a8_fmt(kind).is_some() {
+            // SAFETY: as below.
+            match unsafe { gemm_raw_w8a8(&self.stream, kind, w_ptr, x_dev, out_dev, m, k, n) } {
+                Ok(true) => return consume_error_count() == 0,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
         // SAFETY: w is cached device memory of the right size; x_dev/out_dev are
         // caller-guaranteed live device pointers on this stream. Same per-format
         // kernels as the host-in/host-out `matvec_packed_batched` /
@@ -11480,6 +11826,7 @@ impl CudaMatvecCache {
                 let fused = decode_fused_gate_up_enabled()
                     && !(wg.0 == CudaPackedKind::Q8_0 && q8_0_mmvq_on())
                     && !(wg.0 == CudaPackedKind::Q5_K && q5_k_mmvq_on())
+                    && !(gen_mmvq_fmt(wg.0).is_some() && gen_mmvq_on())
                     && self.matvec_gate_up_fused_dev_io(
                         wg.0, wg.1, wg.2, wu.1, wu.2, phn2, p_gate, p_up, d_ff, d_model,
                     );

@@ -567,6 +567,42 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   ms) — everywhere else cp.async cost (8 tokens 8.8 -> 10.7). Qwen3-4B Q5_K_M vs llama.cpp:
   pp8 8.83 / 8.70 ms, pp16 9.4 / 9.9, pp32 12.9 / 13.5, pp128 23.9 / 30.2, pp512 86.9 /
   85.6, pp2048 361 / 358; pp24 (11.7 / 10.3) and pp48 (18.2 / 15.65) still behind.
+- `RUSTLLAMA_QX_MMVQ=0` — the decode matvecs of the formats with no MMVQ kernel of their
+  own (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K) on the row-dot kernels
+  again (default: one generic MMVQ family over the raw blocks, `RslGen<FMT>` — the Q4_K
+  MMVQ layout, 4-warp blocks, `RUSTLLAMA_QX_MMVQ_ROWS=1|2|4` rows a block, default 2, the
+  same bits; q/k/v and gate/up each one multi-matrix launch; graded per format by
+  `matvec:gen_mmvq_multi`). Qwen3-4B decode d0 / d512 vs llama.cpp: Q4_0 33.4 -> 175.0 /
+  168.9 tok/s (169.3 / 165.0), IQ4_XS 21.1 -> 164.9 / 159.9 (170.1 / 166.1), Q3_K_M
+  66.1 -> 154.1 / 149.4 (157.1 / 153.7).
+- `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill on
+  the batched matvec again (default on sm_80+, K % 256 == 0 — Q3_K: % 512: int8 tensor
+  cores straight off the GGUF blocks, each kernel decoding them into its int8 slab as it
+  stages — NO repacked copy; register-direct to 48 tokens, warp-specialized + stream-K
+  past that). Q4_1 / Q5_1's `m` is folded as `m * xs * (sum of the int8 activations)` from
+  the quantizer's per-32 sums (the Q4_K min term); Q3_K's per-16 scale goes INTO the int8
+  (the scale NEGATED times the signed 3-bit value stays in [-128, 124]; un-negated it
+  reaches +128 at the quantizer's extreme scale), so its fold is the 32-weight formats'
+  with `-d`. LOSSY (int8 activations): verdict `gemm:raw_w8a8_tc`, fair W8A8
+  reference across batch sizes AND faster than the matvec. Qwen3-4B pp512: Q4_0 8.5 s ->
+  75.3 ms (llama.cpp 79.9), IQ4_XS 26.9 s -> 77.0 ms (73.9), Q3_K_M 80.1 (92.4). These
+  kernels (and the register-direct Q8_0 / Q6_K one) hold the weights in the m16n8k32
+  A-fragment order — a lane's four operand registers one 16-byte chunk, XOR-swizzled over
+  the banks — so a fragment is one LDS.128 straight into the MMA (the row-major slab took
+  ~3 register moves an MMA to pair up: gate/up time tracked instruction count, not MMAs),
+  and IQ4_NL / IQ4_XS decode through a PRMT codebook lookup whose table is read from a
+  mutable `__device__` array (as constants ptxas rematerialized them at every use). No
+  switch; the same bits. IQ4_XS pp32 16.4 -> 13.9 ms, pp512 86.2 -> 77.0, pp2048 373 ->
+  330 (llama.cpp 12.4 / 73.9 / 311); Q3_K_M pp2048 354 -> 340 (385).
+  `RUSTLLAMA_GEMM_RAW_SWIGLU=0` — gate and up as two launches + `silu_mul` again (default:
+  ONE warp-specialized launch holding the same rows of both, storing `silu(gate) * up` and
+  — under the quant hold — int8-quantizing it for the down projection; bit-identical;
+  pp512 IQ4_XS 104.9 -> 93.3 ms, Q4_0 87.8 -> 78.4, Q3_K_M 101.6 -> 92.4).
+  `RUSTLLAMA_GEMM_RAW_WIDE=0` — keep the 128x64 warp-specialized tile past 64 tokens
+  (default: 64 rows x 128 tokens — the producers decode every weight of a round and were
+  what bounded these kernels; the wide tile has the same MMAs a round on half the rows, and
+  each weight is decoded once per 128 tokens; same bits): IQ4_XS pp512 92.9 -> 85.8 ms,
+  pp2048 397 -> 372.5; Q3_K_M 92.2 -> 83.6, 383 -> 355; Q4_0 78.5 -> 76.2, 336 -> 323.
 - `RUSTLLAMA_GEMM_Q80_INT8_PATH=0` — every Q8_0 prefill GEMM on the 64x128 int8 kernel
   again (default on sm_80+ where the int8 repack exists and K % 256 == 0: the ladder the
   Q6_K tensors' int8 repack path runs — register-direct to 48 tokens, K-split staged to

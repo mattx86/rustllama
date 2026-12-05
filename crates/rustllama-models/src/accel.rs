@@ -1373,6 +1373,14 @@ fn q5k_w8a8_tc_enabled() -> bool {
     *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q5K_W8A8_TC) && cuda_active())
 }
 
+/// **AUTOMATIC** — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill batches on the raw-block
+/// int8 GEMM where `gemm:raw_w8a8_tc` passed: correct against the fair W8A8 reference AND faster
+/// than the re-streaming batched matvec. Fail-closed; cached.
+fn raw_w8a8_tc_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_RAW_W8A8_TC) && cuda_active())
+}
+
 /// MoE prefill: every routed expert's gate+up (Q4_K) and down (Q8_0 / Q5_0) in one launch
 /// each per layer instead of one per expert — the `gemm:moe_grouped` verdict (correct and
 /// faster). `RUSTLLAMA_GEMM_MOE_GROUPED=0|1` overrides it for an A/B.
@@ -6074,6 +6082,7 @@ pub fn try_moe_ffn_prefill_cuda(
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     g.set_prefill_q5_k(q5k_w8a8_tc_enabled());
+    g.set_prefill_raw_w8a8(raw_w8a8_tc_enabled());
     g.set_prefill_moe_grouped(moe_grouped_enabled());
     g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
     g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
@@ -12976,6 +12985,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     g.set_prefill_q5_k(q5k_w8a8_tc_enabled());
+    g.set_prefill_raw_w8a8(raw_w8a8_tc_enabled());
     g.set_prefill_moe_grouped(moe_grouped_enabled());
     g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
     g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
