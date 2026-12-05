@@ -5097,8 +5097,13 @@ __global__ void __launch_bounds__(64)
     // SSC and FENCE no spill). The same dots and fold expression: the same bits.
     constexpr bool PERRF = CF > 2;
     // Weight / header loads that skip L1 (rsl_ldg_stream_u4); the 1-fragment instantiation
-    // keeps plain loads (8 tokens: its activations fit L1 either way).
-    constexpr bool STRM = CF > 1;
+    // keeps plain loads (8 tokens: its activations fit L1 either way). Not in MOE mode: there
+    // each expert's weights are read by every tile of its rows, mostly from L2, and the
+    // bypassing loads cost the expert gate/up launch 897 -> 1074 us a layer (512-token
+    // Qwen1.5-MoE prefill on 2x RTX 3070 Ti: ~80 ms with plain loads, ~85.5 bypassing; plain
+    // nibble loads alone ~80, plain headers alone ~83.8). The dense batches go the other way
+    // (16 tokens 8.24 ms bypassing vs 8.77 plain, 32: 11.36 vs 11.59).
+    constexpr bool STRM = CF > 1 && !MOE;
     // Weights reach the MMA through a WARP-PRIVATE shared slab: the warp's 32 rows x the
     // 128 nibble bytes of one super-block. It is filled by 8 load instructions, each
     // lane taking 16 contiguous bytes (4 rows x 128 bytes per instruction, every memory
