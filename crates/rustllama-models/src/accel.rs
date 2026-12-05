@@ -1380,6 +1380,24 @@ fn moe_grouped_enabled() -> bool {
     })
 }
 
+/// MoE prefill: the grouped expert downs (Q8_0 / Q5_0) on int8 tensor cores (W8A8, lossy)
+/// instead of the f32 grouped GEMM — the `gemm:moe_down_w8a8` verdict (correct against
+/// int8-round-tripped activations AND faster). `RUSTLLAMA_GEMM_MOE_DOWN_W8A8=0|1` overrides.
+fn moe_down_w8a8_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active()
+            && match std::env::var("RUSTLLAMA_GEMM_MOE_DOWN_W8A8")
+                .ok()
+                .as_deref()
+            {
+                Some("0") => false,
+                Some("1") => true,
+                _ => kernel_verdict(rustllama_tuner::VERDICT_GEMM_MOE_DOWN_W8A8),
+            }
+    })
+}
+
 /// **AUTOMATIC** — no env var: the Q4_K W4A8 DECODE matvec (int8 activations,
 /// LOSSY) is on where its probe passed (`kernel_verdict("matvec:q4_k_w4a8")`),
 /// which requires both correctness (vs a fair W8A8 reference) AND beating the
@@ -6033,6 +6051,7 @@ pub fn try_moe_ffn_prefill_cuda(
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     g.set_prefill_moe_grouped(moe_grouped_enabled());
+    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
     g.moe_ffn_prefill(
         h,
         n,
@@ -12932,6 +12951,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     g.set_prefill_moe_grouped(moe_grouped_enabled());
+    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
     // Tensor-core (fp16) vs scalar flash-attn for this block's attention.
     g.set_prefill_flash_tc(prefill_flash_tc_enabled());
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both

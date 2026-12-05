@@ -218,6 +218,11 @@ pub const VERDICT_GEMM_Q5_0_F32: &str = "gemm:q5_0_f32";
 /// per-expert launches (downs bit-exact, gate/up within the short-batch tolerance) AND
 /// faster than them on a many-expert shape. Backs `moe_grouped_enabled`.
 pub const VERDICT_GEMM_MOE_GROUPED: &str = "gemm:moe_grouped";
+/// Those grouped expert downs (Q8_0 / Q5_0) on int8 tensor cores straight off the raw
+/// blocks (W8A8, LOSSY): within a tight tolerance of the f32 grouped GEMM over int8-round-
+/// tripped activations AND faster than it at a 512-token layer's shapes. Backs
+/// `moe_down_w8a8_enabled`.
+pub const VERDICT_GEMM_MOE_DOWN_W8A8: &str = "gemm:moe_down_w8a8";
 /// Q4_K prefill GEMM via int8 tensor cores (W8A8, LOSSY). Backs `q4k_w8a8_tc`,
 /// wired onto the batched/prefill CUDA path ABOVE the bit-exact f32 GEMM (it is
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.

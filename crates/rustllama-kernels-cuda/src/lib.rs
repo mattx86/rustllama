@@ -387,6 +387,20 @@ extern "C" {
         m: c_int,
         out: *mut f32,
     ) -> c_int;
+    // The same on int8 tensor cores (W8A8, lossy): x is quantized per 32 in the call.
+    // 1 = not available here (pre-sm_80, k % 128 != 0; nothing launched).
+    fn rsl_cuda_moe_gemm_legacy_w8a8(
+        s: *mut RslCudaStreamRaw,
+        fmt: c_int,
+        wtab: *const c_void,
+        tiles: *const c_void,
+        n_tiles: c_int,
+        x: *const f32,
+        rows: c_int,
+        k: c_int,
+        m: c_int,
+        out: *mut f32,
+    ) -> c_int;
     // x[r, c] += bias[c] over n rows of width d.
     fn rsl_cuda_add_bias_rows(
         s: *mut RslCudaStreamRaw,
@@ -4072,6 +4086,50 @@ pub unsafe fn moe_gemm_legacy_f32(
         out,
     ) {
         0 => Ok(()),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
+/// MoE prefill: every routed expert's Q8_0 / Q5_0 down projection in ONE int8 tensor-core
+/// launch straight off the raw blocks (W8A8, LOSSY: `x` is quantized per 32 in the call —
+/// graded by `gemm:moe_down_w8a8` against the f32 GEMM over int8-round-tripped
+/// activations). Arguments as [`moe_gemm_legacy_f32`] plus `rows` (of `x`). `Ok(false)`
+/// where it does not run (pre-sm_80, `k % 128 != 0`): nothing launched.
+///
+/// # Safety
+/// As [`moe_gemm_q4k_pair`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_gemm_legacy_w8a8(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    wtab: *const c_void,
+    tiles: *const c_void,
+    n_tiles: usize,
+    x: *const f32,
+    rows: usize,
+    k: usize,
+    m: usize,
+    out: *mut f32,
+) -> Result<bool, CudaError> {
+    let fmt = match kind {
+        CudaPackedKind::Q8_0 => 0,
+        CudaPackedKind::Q5_0 => 1,
+        _ => return Err(CudaError::Kernel(-1)),
+    };
+    match rsl_cuda_moe_gemm_legacy_w8a8(
+        stream.raw(),
+        fmt,
+        wtab,
+        tiles,
+        n_tiles as c_int,
+        x,
+        rows as c_int,
+        k as c_int,
+        m as c_int,
+        out,
+    ) {
+        0 => Ok(true),
+        1 => Ok(false),
         e => Err(CudaError::Kernel(e)),
     }
 }
@@ -7777,6 +7835,9 @@ pub struct CudaMatvecCache {
     prefill_q5_0_f32: bool,
     // MoE prefill experts in one launch per GEMM (`gemm:moe_grouped`); off ⇒ one per expert.
     prefill_moe_grouped: bool,
+    // Their grouped Q8_0 / Q5_0 downs on int8 tensor cores (`gemm:moe_down_w8a8`, lossy);
+    // off ⇒ the f32 grouped GEMM.
+    prefill_moe_down_w8a8: bool,
     // Use the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar f32
     // one) inside the device-resident prefill block. Set by `accel` from the
     // `attn:prefill_tc` verdict before the block runs; lossy (fp16), fail-closed
@@ -8133,6 +8194,7 @@ impl CudaMatvecCache {
             prefill_q6_k_via_q8_0: false,
             prefill_q5_0_f32: false,
             prefill_moe_grouped: false,
+            prefill_moe_down_w8a8: false,
             prefill_flash_tc: false,
             kv_mirror_f16: false,
             prefill_act: None,
@@ -9385,6 +9447,12 @@ impl CudaMatvecCache {
     /// where their kinds allow. `accel` sets this from the `gemm:moe_grouped` verdict.
     pub fn set_prefill_moe_grouped(&mut self, enabled: bool) {
         self.prefill_moe_grouped = enabled;
+    }
+
+    /// Run the grouped expert downs on int8 tensor cores (W8A8) instead of the f32 GEMM.
+    /// `accel` sets this from the `gemm:moe_down_w8a8` verdict.
+    pub fn set_prefill_moe_down_w8a8(&mut self, enabled: bool) {
+        self.prefill_moe_down_w8a8 = enabled;
     }
 
     /// The experts the last device-resident MoE prefill layer routed each row to
@@ -14132,6 +14200,7 @@ impl CudaMatvecCache {
         if gu_grp || dn_grp {
             // [gate ptrs | up ptrs | down ptrs] by group, then the tiles (16-aligned).
             let ng = groups.len();
+            let mut aligned = true;
             let mut tbl: Vec<u8> = Vec::with_capacity(24 * ng + 16 * (nk / 16 + ng + 1));
             for c in 0..3 {
                 for g in groups {
@@ -14140,6 +14209,8 @@ impl CudaMatvecCache {
                         return false;
                     }
                     let p = self.weights[&w.1].ptr as u64;
+                    // The grouped kernels load whole 16-byte lines of a weight from its base.
+                    aligned &= p % 16 == 0;
                     tbl.extend_from_slice(&p.to_ne_bytes());
                 }
             }
@@ -14147,18 +14218,20 @@ impl CudaMatvecCache {
             let tiles_off = tbl.len();
             let n_tiles = moe_expert_tiles(groups.iter().map(|g| (g.0, g.1)), &mut tbl);
             // Blocking: `tbl` is freed on return.
-            if tbl.len() > MoePfLayout::mt_floats(nk, ng) * 4
-                || !self.moe_pf_slab.as_mut().unwrap().upload_at(l.mt * 4, &tbl)
-            {
-                return false;
+            if aligned {
+                if tbl.len() > MoePfLayout::mt_floats(nk, ng) * 4
+                    || !self.moe_pf_slab.as_mut().unwrap().upload_at(l.mt * 4, &tbl)
+                {
+                    return false;
+                }
+                let base = self.moe_pf_slab.as_ref().unwrap().f32_ptr_at(l.mt) as usize;
+                grp = Some((
+                    base as *const c_void,
+                    (base + 2 * ng * 8) as *const c_void,
+                    (base + tiles_off) as *const c_void,
+                    n_tiles,
+                ));
             }
-            let base = self.moe_pf_slab.as_ref().unwrap().f32_ptr_at(l.mt) as usize;
-            grp = Some((
-                base as *const c_void,
-                (base + 2 * ng * 8) as *const c_void,
-                (base + tiles_off) as *const c_void,
-                n_tiles,
-            ));
         }
         // Gate/up -> SwiGLU into `a`.
         let mut gu_done = false;
@@ -14195,7 +14268,7 @@ impl CudaMatvecCache {
         // One expert at a time where a stage is not grouped. Both stages so: one hold per
         // expert — its gate and up share one quantization of its rows, and the down
         // projection finds the SwiGLU output quantized.
-        let down_per_expert = !dn_grp;
+        let down_per_expert = !dn_grp || grp.is_none();
         for &(start, cnt, (wg, wu, wd)) in groups {
             if cnt == 0 || (gu_done && !down_per_expert) {
                 continue;
@@ -14234,6 +14307,26 @@ impl CudaMatvecCache {
         // The downs in one launch, after every expert's SwiGLU output is queued.
         if let (true, Some((_, wt, tiles, n_tiles))) = (dn_grp, grp) {
             let kind = first.map_or(CudaPackedKind::Q8_0, |k| k[2]);
+            if self.prefill_moe_down_w8a8 {
+                match unsafe {
+                    moe_gemm_legacy_w8a8(
+                        &self.stream,
+                        kind,
+                        wt,
+                        tiles,
+                        n_tiles,
+                        pa,
+                        nk,
+                        d_ff,
+                        d_model,
+                        pdp,
+                    )
+                } {
+                    Ok(true) => return true,
+                    Ok(false) => {}
+                    Err(_) => return false,
+                }
+            }
             if unsafe {
                 moe_gemm_legacy_f32(
                     &self.stream,

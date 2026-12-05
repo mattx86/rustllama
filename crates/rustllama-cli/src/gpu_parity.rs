@@ -6149,6 +6149,113 @@ fn moe_grouped_case(
     Ok((gu_worst, dn_diff, t_per, t_grp))
 }
 
+/// One `gemm:moe_down_w8a8` case: experts with `cnts` rows each, a `down` ("q8_0" /
+/// "q5_0") `dm x df` down projection per expert, run grouped on int8 tensor cores and as
+/// the f32 grouped GEMM over the SAME activations round-tripped through the per-32 int8
+/// quantization (the fair reference: the integer dot is exact, so only the f32 fold order
+/// differs). Returns (cosine, worst difference relative to the largest reference output,
+/// f32 grouped ms, int8 grouped ms — the times over `iters` repeats when `iters > 0`, the
+/// f32 one on the raw activations). `Err(("SKIP", ..))` where the int8 kernel does not run.
+fn moe_down_w8a8_case(
+    stream: &ck::CudaStream,
+    dm: usize,
+    df: usize,
+    cnts: &[usize],
+    down: &str,
+    iters: usize,
+) -> Result<(f64, f64, f64, f64), (&'static str, String)> {
+    let alloc = || ("KERNEL_ERR", "device-alloc-failed".to_string());
+    let kerr = |e: ck::CudaError| ("KERNEL_ERR", format!("{e}"));
+    let ql = LAYOUTS.iter().find(|l| l.name == down).expect("layout");
+    let kind = if down == "q8_0" {
+        ck::CudaPackedKind::Q8_0
+    } else {
+        ck::CudaPackedKind::Q5_0
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut nk = 0usize;
+    for &c in cnts.iter().filter(|&&c| c > 0) {
+        runs.push((nk, c));
+        nk += c;
+    }
+    let mut wbufs: Vec<ck::CudaDeviceBuffer> = Vec::new();
+    let mut tbl: Vec<u8> = Vec::new();
+    for gi in 0..runs.len() {
+        let b = ck::CudaDeviceBuffer::from_host(
+            stream,
+            &gen_quant_bytes(ql, dm, df, 0x7300 + gi as u32),
+        )
+        .ok_or_else(alloc)?;
+        tbl.extend_from_slice(&(b.as_ptr() as u64).to_ne_bytes());
+        wbufs.push(b);
+    }
+    tbl.resize(tbl.len().next_multiple_of(16), 0);
+    let toff = tbl.len();
+    let n_tiles = ck::moe_expert_tiles(runs.iter().copied(), &mut tbl);
+    let tb = ck::CudaDeviceBuffer::from_host(stream, &tbl).ok_or_else(alloc)?;
+    let base = tb.as_ptr() as usize;
+    let (wt, tiles) = (
+        base as *const std::ffi::c_void,
+        (base + toff) as *const std::ffi::c_void,
+    );
+    let a = gen_x(nk * df, 4343);
+    let ab = cu_upload_f32(stream, &a).ok_or_else(alloc)?;
+    let rb = cu_upload_f32(stream, &int8_act_roundtrip(&a)).ok_or_else(alloc)?;
+    let mut ob = ck::CudaDeviceBuffer::alloc(stream, nk * dm * 4).ok_or_else(alloc)?;
+    let mut fb = ck::CudaDeviceBuffer::alloc(stream, nk * dm * 4).ok_or_else(alloc)?;
+    let (ap, rp) = (ab.as_ptr() as *const f32, rb.as_ptr() as *const f32);
+    let (op, fp) = (ob.as_mut_ptr() as *mut f32, fb.as_mut_ptr() as *mut f32);
+    // SAFETY (all three): live device buffers on `stream` sized above.
+    let f32_down = |x: *const f32| unsafe {
+        ck::moe_gemm_legacy_f32(stream, kind, wt, tiles, n_tiles, x, df, dm, fp)
+    };
+    let w8_down = || unsafe {
+        ck::moe_gemm_legacy_w8a8(stream, kind, wt, tiles, n_tiles, ap, nk, df, dm, op)
+    };
+    f32_down(rp).map_err(kerr)?;
+    if !w8_down().map_err(kerr)? {
+        return Err(("SKIP", "int8 MoE down not used here (pre-sm_80)".into()));
+    }
+    let r = cu_download_f32(&fb, nk * dm);
+    let g = cu_download_f32(&ob, nk * dm);
+    let scale = r.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6) as f64;
+    let (mut dot, mut nr, mut ng, mut worst) = (0f64, 0f64, 0f64, 0f64);
+    for (&p, &q) in r.iter().zip(&g) {
+        let (p, q) = (p as f64, q as f64);
+        dot += p * q;
+        nr += p * p;
+        ng += q * q;
+        worst = worst.max(if q.is_finite() {
+            (p - q).abs() / scale
+        } else {
+            f64::INFINITY
+        });
+    }
+    let cos = dot / (nr.sqrt() * ng.sqrt()).max(1e-30);
+    let (mut t_f, mut t_w) = (0f64, 0f64);
+    if iters > 0 {
+        for _ in 0..2 {
+            f32_down(ap).map_err(kerr)?;
+            w8_down().map_err(kerr)?;
+        }
+        let _ = cu_download_f32(&ob, 1);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f32_down(ap).map_err(kerr)?;
+        }
+        let _ = cu_download_f32(&fb, 1);
+        t_f = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            w8_down().map_err(kerr)?;
+        }
+        let _ = cu_download_f32(&ob, 1);
+        t_w = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    }
+    drop(tb);
+    Ok((cos, worst, t_f, t_w))
+}
+
 pub fn run_cuda_parity() -> anyhow::Result<()> {
     println!("CUDA kernel parity harness (native NVIDIA backend, in-process)");
     let n_dev = ck::device_count();
@@ -7421,6 +7528,70 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 Err(e) => Err(e),
             };
         }
+        let (status, detail) = match res {
+            Ok(d) => ("OK", d),
+            Err((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
+    // gemm:moe_down_w8a8 — those grouped expert downs on int8 tensor cores, off the raw
+    // Q8_0 / Q5_0 blocks (half of them 2 bytes off a word boundary; Q5_0's high bits and
+    // -16 offset rebuilt in registers): against the f32 grouped GEMM over int8-round-
+    // tripped activations, both kinds, a partial 32-row tile (520 rows) and runs across
+    // the 16-row tile boundary. Then perf at a Qwen1.5-MoE layer's shapes with ~32 rows an
+    // expert (a 512-token prompt's share): on only where it beats the f32 grouped GEMM.
+    {
+        let name = rustllama_tuner::VERDICT_GEMM_MOE_DOWN_W8A8;
+        let mut res: Result<Vec<String>, (&'static str, String)> = Ok(Vec::new());
+        'cases: for (dm, df) in [(512usize, 384usize), (520, 256)] {
+            for down in ["q8_0", "q5_0"] {
+                match moe_down_w8a8_case(&stream, dm, df, &[5, 0, 16, 37, 1, 9, 17], down, 0) {
+                    Ok((cos, w, _, _)) if cos > 0.99999 && w <= 1e-3 => {
+                        if let Ok(d) = res.as_mut() {
+                            d.push(format!("{down} {dm}x{df}: worst/scale {w:.1e}"));
+                        }
+                    }
+                    Ok((cos, w, _, _)) => {
+                        res = Err((
+                            "MISCOMPUTE",
+                            format!("{down} {dm}x{df}: cos {cos:.6}, worst/scale {w:.3e}"),
+                        ));
+                        break 'cases;
+                    }
+                    Err(e) => {
+                        res = Err(e);
+                        break 'cases;
+                    }
+                }
+            }
+        }
+        let res = res.and_then(|d| {
+            let cnts = [
+                32, 28, 36, 30, 34, 40, 24, 32, 31, 33, 29, 35, 32, 30, 34, 32,
+            ];
+            let mut slow = false;
+            let mut d = d;
+            for down in ["q8_0", "q5_0"] {
+                let (cos, w, tf, tw) = moe_down_w8a8_case(&stream, 2048, 1408, &cnts, down, 10)?;
+                if !(cos > 0.99999 && w <= 1e-3) {
+                    return Err((
+                        "MISCOMPUTE",
+                        format!("{down} 2048x1408: cos {cos:.6}, worst/scale {w:.3e}"),
+                    ));
+                }
+                slow |= tw >= tf * 0.95;
+                d.push(format!(
+                    "{down} int8 {tw:.3} vs f32 {tf:.3} ms (16 experts x ~32 rows)"
+                ));
+            }
+            if slow {
+                Err(("SLOW", d.join("; ")))
+            } else {
+                Ok(d.join("; "))
+            }
+        });
         let (status, detail) = match res {
             Ok(d) => ("OK", d),
             Err((st, d)) => (st, d),

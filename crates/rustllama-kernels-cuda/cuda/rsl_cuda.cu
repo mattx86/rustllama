@@ -5826,6 +5826,215 @@ extern "C" int rsl_cuda_moe_gemm_q4k_pair(rsl_cuda_stream *s, const void *const 
     return rsl_cuda_check("rsl_cuda_moe_gemm_q4k_pair");
 }
 
+// Every routed expert's Q8_0 / Q5_0 DOWN projection of a MoE prefill layer in ONE int8
+// tensor-core launch (W8A8, LOSSY like every int8-activation GEMM here), straight off the
+// experts' raw blocks — the down weights are the decode step's per-expert copies and a
+// repacked second copy of each does not fit (rsl_cuda_gemm_q8_0_w8a8_tc's REPACK). The
+// register-direct design of gemm_q8_0_w8a8_mma_reg_kernel (one warp per block, 32 weight
+// rows x one tile of <= 16 of an expert's rows, no block barrier, the next chunk's loads
+// in flight while the current one is computed) with the slab filled by DECODING: lane
+// (gid, t4) turns block t4 of each 128-weight chunk of its four rows into 32 int8 values
+// and an f32 scale. A block is 34 / 22 bytes, so half of them start 2 bytes off a 4-byte
+// boundary: the lane loads the whole words around it and funnel-shifts them into place —
+// the same code for either parity, no divergent branch. Q5_0's value (low nibble | high
+// bit << 4) - 16 is in [-16, 15], an exact int8, built four at a time: the inverted high
+// bits spread to one per byte and multiplied by 0xF0 set the byte's top nibble exactly
+// when the value is negative. Same int8 dot and `xscl * dw * acc` fold per 32-weight
+// sub-block as the dense Q8_0 kernels. The f32 grouped kernel above it ran these at 10%
+// of the GPU's f32 peak: 132 of the 210 ms of a 512-token Qwen1.5-MoE prefill.
+// K % 128 == 0 (whole chunks; a row's bytes are then a multiple of 8 apart).
+template <int FMT>
+__global__ void __launch_bounds__(64)
+    moe_legacy_w8a8_reg_kernel(const unsigned char *const *__restrict__ wtab,
+                               const int4 *__restrict__ mt, const signed char *__restrict__ xq,
+                               const float *__restrict__ xs, float *__restrict__ out, int M,
+                               int K) {
+    constexpr int CF = 2, NR = 4;
+    constexpr int SP = 144; // slab row pitch: see gemm_q4_k_w8a8_mma_reg_kernel (bank conflicts)
+    constexpr int BB = RslLegacyBlk<FMT>::BYTES;
+    constexpr int NW = FMT == 0 ? 9 : 6; // whole words spanning a block from its aligned floor
+    __shared__ __align__(16) signed char Ws[32][SP];
+    __shared__ __align__(16) float Ds[32][4];
+    const int4 rec = mt[blockIdx.y];
+    const unsigned char *w = wtab[rec.x];
+    const int t0 = rec.y, N = rec.z;
+    xq += (size_t)t0 * K;
+    xs += (size_t)t0 * (K / 32);
+    float *dst = out + (size_t)t0 * M;
+    const int lane = threadIdx.x;
+    const int gid = lane >> 2, t4 = lane & 3;
+    const int row0 = blockIdx.x * 32 + gid;
+    const int spr = K / 32, nch = spr / 4;
+    // Loader: block t4 of every chunk of rows row0 + q*8, from the word boundary at or
+    // before it (an odd block starts 2 bytes past one). `odd` picks the shifts below.
+    const int odd = t4 & 1;
+    const unsigned int *lb = reinterpret_cast<const unsigned int *>(
+        w + (size_t)row0 * spr * BB + t4 * BB - odd * 2);
+    const size_t lstr = (size_t)spr * BB * 8 / 4; // 8 rows, in words
+    constexpr int cstr = 4 * BB / 4;              // one chunk, in words
+    const signed char *xqb = xq + (size_t)gid * K + t4 * 8; // B operand: token cf*8 + gid
+    const int fx = t4 * 2 * spr;                             // fold tokens: cf*8 + t4*2 + j
+
+    float cacc[2][CF][4];
+#pragma unroll
+    for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
+
+    unsigned int nw[NR][NW];
+#pragma unroll
+    for (int q = 0; q < NR; ++q)
+#pragma unroll
+        for (int i = 0; i < NW; ++i)
+            nw[q][i] = (nch > 0 && row0 + q * 8 < M) ? lb[q * lstr + i] : 0u;
+    const unsigned int sq = 16u + 16u * (unsigned int)odd; // Q8_0 qs / Q5_0 qh, qs shift
+    const unsigned int sd = 16u * (unsigned int)odd;       // the f16 scale's shift
+    for (int ch = 0; ch < nch; ++ch) {
+        // Decode this chunk's block t4 of each row into the slab (waits for its loads)...
+#pragma unroll
+        for (int q = 0; q < NR; ++q) {
+            unsigned int a[8];
+            if constexpr (FMT == 0) {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) a[m] = __funnelshift_rc(nw[q][m], nw[q][m + 1], sq);
+            } else {
+                const unsigned int qh = __funnelshift_rc(nw[q][0], nw[q][1], sq);
+                unsigned int qs[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) qs[j] = __funnelshift_rc(nw[q][1 + j], nw[q][2 + j], sq);
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const unsigned int lo = (m < 4 ? qs[m] : (qs[m - 4] >> 4)) & 0x0F0F0F0Fu;
+                    const unsigned int inv = (~qh >> (4 * m)) & 0xFu;
+                    a[m] = lo | (((inv * 0x00204081u) & 0x01010101u) * 0xF0u);
+                }
+            }
+            const int r = gid + q * 8;
+            *reinterpret_cast<uint4 *>(&Ws[r][t4 * 32]) = make_uint4(a[0], a[1], a[2], a[3]);
+            *reinterpret_cast<uint4 *>(&Ws[r][t4 * 32 + 16]) = make_uint4(a[4], a[5], a[6], a[7]);
+            Ds[r][t4] = rsl_f16_bits_to_f32(
+                (unsigned short)(__funnelshift_rc(nw[q][0], 0u, sd) & 0xFFFFu));
+        }
+        __syncwarp();
+        // ...and the next chunk's loads go out now.
+        if (ch + 1 < nch) {
+#pragma unroll
+            for (int q = 0; q < NR; ++q)
+                if (row0 + q * 8 < M) {
+#pragma unroll
+                    for (int i = 0; i < NW; ++i)
+                        nw[q][i] = lb[q * lstr + (size_t)(ch + 1) * cstr + i];
+                }
+        }
+        float4 dq[NR];
+#pragma unroll
+        for (int q = 0; q < NR; ++q) dq[q] = *reinterpret_cast<const float4 *>(&Ds[gid + q * 8][0]);
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int g = ch * 4 + sub; // 32-weight sub-block
+            const size_t koff = (size_t)g * 32;
+            int d[2][CF][4];
+#pragma unroll
+            for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) d[rf][cf][e] = 0;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            int aw[NR][2];
+#pragma unroll
+            for (int q = 0; q < NR; ++q) {
+                const uint2 v = *reinterpret_cast<const uint2 *>(&Ws[gid + q * 8][sub * 32 + t4 * 8]);
+                aw[q][0] = (int)v.x;
+                aw[q][1] = (int)v.y;
+            }
+            uint2 bw[CF];
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+                bw[cf] = (cf * 8 + gid < N)
+                             ? *reinterpret_cast<const uint2 *>(xqb + (size_t)(cf * 8) * K + koff)
+                             : make_uint2(0u, 0u);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                            : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
+                              "=r"(d[rf][cf][3])
+                            : "r"(aw[rf * 2][j]), "r"(aw[rf * 2 + 1][j]),
+                              "r"((int)(j ? bw[cf].y : bw[cf].x)), "r"(d[rf][cf][0]),
+                              "r"(d[rf][cf][1]), "r"(d[rf][cf][2]), "r"(d[rf][cf][3]));
+            }
+#endif
+            float dw_g[NR];
+#pragma unroll
+            for (int q = 0; q < NR; ++q)
+                dw_g[q] = sub == 0 ? dq[q].x : sub == 1 ? dq[q].y : sub == 2 ? dq[q].z : dq[q].w;
+            float xscl_t[CF][2];
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    xscl_t[cf][j] =
+                        (cf * 8 + t4 * 2 + j < N) ? xs[fx + (cf * 8 + j) * spr + g] : 0.0f;
+#pragma unroll
+            for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        cacc[rf][cf][e] +=
+                            xscl_t[cf][e & 1] * dw_g[rf * 2 + (e >> 1)] * (float)d[rf][cf][e];
+        }
+        __syncwarp(); // before the next chunk overwrites the slab
+    }
+
+#pragma unroll
+    for (int rf = 0; rf < 2; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int mg = row0 + rf * 16 + (e >> 1) * 8;
+                const int ng = cf * 8 + t4 * 2 + (e & 1);
+                if (mg < M && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
+            }
+}
+
+// fmt 0 = Q8_0, 1 = Q5_0; x [rows, K] expert-sorted f32 (quantized here, one pass for all
+// the experts), out [rows, M] in the same order; wtab / tiles as rsl_cuda_moe_gemm_q4k_pair.
+// Returns 1 where it does not run (pre-sm_80, K % 128 != 0): nothing launched.
+extern "C" int rsl_cuda_moe_gemm_legacy_w8a8(rsl_cuda_stream *s, int fmt, const void *const *wtab,
+                                             const int *tiles, int n_tiles, const float *x,
+                                             int rows, int K, int M, float *out) {
+    if (!s || !wtab || !tiles || !x || !out || n_tiles <= 0 || n_tiles > 65535 || rows <= 0 ||
+        M <= 0 || K <= 0 || (K % 32) != 0 || (fmt != 0 && fmt != 1))
+        return -1;
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    if (cc < 8 || (K % 128) != 0) return 1;
+    cudaSetDevice(s->device);
+    const size_t ne = (size_t)rows * K, nsub = ne / 32;
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0) return -2;
+    rsl_q4k_quant(s, x, ne, false);
+    dim3 grid((unsigned)((M + 31) / 32), (unsigned)n_tiles);
+    if (fmt == 0)
+        moe_legacy_w8a8_reg_kernel<0><<<grid, 32, 0, s->stream>>>(
+            (const unsigned char *const *)wtab, (const int4 *)tiles, s->q4k_act_xq,
+            s->q4k_act_xs, out, M, K);
+    else
+        moe_legacy_w8a8_reg_kernel<1><<<grid, 32, 0, s->stream>>>(
+            (const unsigned char *const *)wtab, (const int4 *)tiles, s->q4k_act_xq,
+            s->q4k_act_xs, out, M, K);
+    return rsl_cuda_check("rsl_cuda_moe_gemm_legacy_w8a8");
+}
+
 // ============================================================
 // Q8_0 prefill GEMM — int8 TENSOR CORES (W8A8; T3c). SAME 64x64/BK=32 tiling + s8
 // nvcuda::wmma 16x16x16 as the Q4_K TC GEMM, but Q8_0 is SIMPLER: SYMMETRIC and

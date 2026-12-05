@@ -638,7 +638,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   device table of the experts' weight pointers + 16-row tiles of each expert's row
   run, `moe_expert_tiles`), and every expert's down ONE f32 Q8_0 / Q5_0 launch over
   the same tiles — bit-identical down, gate/up within the register kernel's K-split
-  rounding; pp128 207 → 86 ms, pp512 313 → 210 ms.
+  rounding; pp128 207 → 86 ms, pp512 313 → 210 ms. `RUSTLLAMA_GEMM_MOE_DOWN_W8A8=0|1`
+  — those grouped downs on the f32 GEMM again / force int8 (default: the
+  `gemm:moe_down_w8a8` verdict): int8 tensor cores straight off the raw Q8_0 / Q5_0
+  blocks (`moe_legacy_w8a8_reg_kernel`: each lane decodes one block of its rows into a
+  warp-private slab — word-aligned loads funnel-shifted, Q5_0's high bits and −16 rebuilt
+  four values at a time; no repacked copy). LOSSY (int8 activations), graded against the
+  f32 GEMM over int8-round-tripped activations; pp128 86 → 38 ms, pp512 211 → 96 ms.
 - (Removed) `RUSTLLAMA_FP4_TC` / `_FP8_WGMMA` / `_FP8_WGMMA_TMA` / `_SYCL_XMX`:
   the Blackwell/Hopper tensor-core + Intel XMX/DPAS GEMM paths now **auto-enable
   per device** via an on-device self-check (`tune --validate-kernels` →
