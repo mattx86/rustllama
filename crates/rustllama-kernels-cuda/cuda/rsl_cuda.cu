@@ -2633,8 +2633,30 @@ extern "C" int rsl_cuda_gemm_q4_k_f32(rsl_cuda_stream *s, const void *w,
 // 32 int8 per BK=32 k-tile vs Q4_K's nibble super-block). Fixes the O(M·K·N) weight
 // re-streaming of the batched matvec for Q8_0 prefill; unlike the TC GEMM it has NO
 // int8 activation round-trip (lossless), so it is the Q8_0 analogue of the Q4_K f32 GEMM.
-__global__ void gemm_q8_0_f32_rb_kernel(const unsigned char *w, const float *x,
-                                        float *out, int M, int K, int N) {
+// The 32-weight legacy blocks the register-blocked f32 GEMM below stages: Q8_0 (f16 d,
+// 32 int8) and Q5_0 (f16 d, 32 high bits, 16 bytes of low nibbles; weight j of the
+// block is low nibble j / high nibble j-16 with bit j of the high bits on top, minus 16).
+template <int FMT> struct RslLegacyBlk;
+template <> struct RslLegacyBlk<0> {
+    static constexpr int BYTES = 34;
+    __device__ static __forceinline__ float at(const unsigned char *blk, float d, int kk) {
+        return d * (float)(signed char)blk[2 + kk];
+    }
+};
+template <> struct RslLegacyBlk<1> {
+    static constexpr int BYTES = 22;
+    __device__ static __forceinline__ float at(const unsigned char *blk, float d, int kk) {
+        const unsigned int qh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8) |
+                                ((unsigned int)blk[4] << 16) | ((unsigned int)blk[5] << 24);
+        const int lo = kk < 16 ? (blk[6 + kk] & 0x0F) : (blk[6 + kk - 16] >> 4);
+        const int q = lo | (int)(((qh >> kk) & 1u) << 4);
+        return d * (float)(q - 16);
+    }
+};
+
+template <int FMT>
+__global__ void gemm_legacy_f32_rb_kernel(const unsigned char *w, const float *x,
+                                          float *out, int M, int K, int N) {
     __shared__ float As[RSL_Q4K_GEMM_BK][RSL_Q4K_GEMM_BM];
     __shared__ float Bs[RSL_Q4K_GEMM_BK][RSL_Q4K_GEMM_BN];
     const int rowBase = blockIdx.x * RSL_Q4K_GEMM_BM;
@@ -2644,7 +2666,7 @@ __global__ void gemm_q8_0_f32_rb_kernel(const unsigned char *w, const float *x,
     const int nthreads = (RSL_Q4K_GEMM_BM / RSL_Q4K_GEMM_TM) *
                          (RSL_Q4K_GEMM_BN / RSL_Q4K_GEMM_TN);
     const int tid = tr * (RSL_Q4K_GEMM_BN / RSL_Q4K_GEMM_TN) + tc;
-    const int bpr = K / 32; // Q8_0 blocks per row
+    const int bpr = K / 32; // blocks per row
     float acc[RSL_Q4K_GEMM_TM][RSL_Q4K_GEMM_TN];
 #pragma unroll
     for (int i = 0; i < RSL_Q4K_GEMM_TM; ++i)
@@ -2657,15 +2679,14 @@ __global__ void gemm_q8_0_f32_rb_kernel(const unsigned char *w, const float *x,
         for (int rl = tid; rl < RSL_Q4K_GEMM_BM; rl += nthreads) {
             int mg = rowBase + rl;
             float d = 0.0f;
-            const signed char *qb = nullptr;
+            const unsigned char *blk = nullptr;
             if (mg < M) {
-                const unsigned char *blk = w + ((size_t)mg * bpr + kt) * 34;
+                blk = w + ((size_t)mg * bpr + kt) * RslLegacyBlk<FMT>::BYTES;
                 d = rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
-                qb = (const signed char *)(blk + 2);
             }
 #pragma unroll
             for (int kk = 0; kk < RSL_Q4K_GEMM_BK; ++kk) {
-                As[kk][rl] = (mg < M) ? d * (float)qb[kk] : 0.0f;
+                As[kk][rl] = (mg < M) ? RslLegacyBlk<FMT>::at(blk, d, kk) : 0.0f;
             }
         }
         // Stage Bs[BK][BN] — the BN tokens' k-tile kt.
@@ -2714,9 +2735,25 @@ extern "C" int rsl_cuda_gemm_q8_0_f32(rsl_cuda_stream *s, const void *w,
     dim3 block(RSL_Q4K_GEMM_BN / RSL_Q4K_GEMM_TN, RSL_Q4K_GEMM_BM / RSL_Q4K_GEMM_TM);
     dim3 grid((unsigned)((M + RSL_Q4K_GEMM_BM - 1) / RSL_Q4K_GEMM_BM),
               (unsigned)((N + RSL_Q4K_GEMM_BN - 1) / RSL_Q4K_GEMM_BN));
-    gemm_q8_0_f32_rb_kernel<<<grid, block, 0, s->stream>>>(
+    gemm_legacy_f32_rb_kernel<0><<<grid, block, 0, s->stream>>>(
         (const unsigned char *)w, x, out, M, K, N);
     return rsl_cuda_check("rsl_cuda_gemm_q8_0_f32");
+}
+
+// out[N,M] = x[N,K] . W[M,K]^T, W = Q5_0 packed (22-byte blocks). K % 32 == 0. The
+// Q5_0 twin of the above: lossless (f32 activations), the weights read once per 64-token
+// tile instead of once per token as by the batched matvec.
+extern "C" int rsl_cuda_gemm_q5_0_f32(rsl_cuda_stream *s, const void *w,
+                                      const float *x, float *out, int M, int K, int N) {
+    if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 32) != 0)
+        return -1;
+    cudaSetDevice(s->device);
+    dim3 block(RSL_Q4K_GEMM_BN / RSL_Q4K_GEMM_TN, RSL_Q4K_GEMM_BM / RSL_Q4K_GEMM_TM);
+    dim3 grid((unsigned)((M + RSL_Q4K_GEMM_BM - 1) / RSL_Q4K_GEMM_BM),
+              (unsigned)((N + RSL_Q4K_GEMM_BN - 1) / RSL_Q4K_GEMM_BN));
+    gemm_legacy_f32_rb_kernel<1><<<grid, block, 0, s->stream>>>(
+        (const unsigned char *)w, x, out, M, K, N);
+    return rsl_cuda_check("rsl_cuda_gemm_q5_0_f32");
 }
 
 // ============================================================
@@ -9593,6 +9630,12 @@ __global__ void moe_route_topk_kernel(const float *__restrict__ x,
                                       float *__restrict__ wts,
                                       float *__restrict__ shared_scale) {
     extern __shared__ float score[]; // [n_exp]
+    // One block per row (the decode step launches one): row r reads x[r], writes
+    // ids/wts[r * top_k ..] and shared_scale[r].
+    x += (size_t)blockIdx.x * d;
+    ids += (size_t)blockIdx.x * top_k;
+    wts += (size_t)blockIdx.x * top_k;
+    if (shared_scale) shared_scale += blockIdx.x;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const int n_dot = n_exp + (shared_gate ? 1 : 0);
     for (int e = warp; e < n_dot; e += nw) {
@@ -9671,6 +9714,25 @@ extern "C" int rsl_cuda_moe_route_topk(rsl_cuda_stream *s, const float *x,
         x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
         ids, wts, shared_scale);
     return rsl_cuda_check("rsl_cuda_moe_route_topk");
+}
+
+// The same routing over `n` rows (prefill): row r's picks at ids/wts[r * top_k ..], its
+// shared-expert scale at shared_scale[r].
+extern "C" int rsl_cuda_moe_route_topk_rows(rsl_cuda_stream *s, const float *x,
+                                            const float *router, const float *sel_bias,
+                                            const float *shared_gate, int n_exp, int d,
+                                            int top_k, int gating_sigmoid, int norm_topk,
+                                            float wscale, int *ids, float *wts,
+                                            float *shared_scale, int n) {
+    if (!s || !x || !router || !ids || !wts || n <= 0 || n_exp <= 0 || n_exp > 1024 ||
+        d <= 0 || top_k <= 0 || top_k > RSL_MOE_TOPK_MAX || top_k > n_exp ||
+        (shared_gate && !shared_scale))
+        return -1;
+    cudaSetDevice(s->device);
+    moe_route_topk_kernel<<<n, 256, (size_t)n_exp * sizeof(float), s->stream>>>(
+        x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
+        ids, wts, shared_scale);
+    return rsl_cuda_check("rsl_cuda_moe_route_topk_rows");
 }
 
 // Picked experts' gate + up rows → ff[j*d_ff + r] = silu(gate·x) * (up·x). One warp
@@ -9777,6 +9839,88 @@ extern "C" int rsl_cuda_moe_step_down(rsl_cuda_stream *s, int kind, const void *
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_down");
+}
+
+// ---------- MoE prefill: expert-sorted gather + pick-order combine ----------
+// The device-resident MoE prefill FFN runs every routed expert's GEMMs over the
+// contiguous run of rows routed to it. `perm[r]` names the token whose normed row
+// expert-sorted row r is; `combine[t*top_k + j]` names the expert-sorted row holding
+// token t's pick j.
+
+// xp[r, :] = x[perm[r], :]; one block per row, float4 when d allows.
+__global__ void moe_gather_rows_kernel(const float *__restrict__ x, const int *__restrict__ perm,
+                                       float *__restrict__ xp, int d) {
+    const int r = blockIdx.x;
+    const float *src = x + (size_t)perm[r] * d;
+    float *dst = xp + (size_t)r * d;
+    if ((d & 3) == 0) {
+        const float4 *s4 = (const float4 *)src;
+        float4 *d4 = (float4 *)dst;
+        for (int i = threadIdx.x; i < d / 4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (int i = threadIdx.x; i < d; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+// out[t, c] = sum_j wts[t*top_k + j] * dp[combine[t*top_k + j], c]   (pick order)
+//           + (shared_out ? shared_scale[t] * shared_out[t, c] : 0)
+// — the per-token path's routed sum in pick order, then the shared expert. `accum`
+// adds that sum to out (the residual stream) instead of storing it.
+__global__ void moe_combine_rows_kernel(const float *__restrict__ dp,
+                                        const int *__restrict__ combine,
+                                        const float *__restrict__ wts, int top_k,
+                                        const float *__restrict__ shared_out,
+                                        const float *__restrict__ shared_scale,
+                                        float *__restrict__ out, int d, int accum) {
+    const int t = blockIdx.x;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < top_k; ++j) {
+            const int r = combine[t * top_k + j];
+            acc += wts[t * top_k + j] * dp[(size_t)r * d + c];
+        }
+        if (shared_out) acc += shared_scale[t] * shared_out[(size_t)t * d + c];
+        out[(size_t)t * d + c] = accum ? out[(size_t)t * d + c] + acc : acc;
+    }
+}
+
+extern "C" int rsl_cuda_moe_gather_rows(rsl_cuda_stream *s, const float *x, const int *perm,
+                                        float *xp, int rows, int d) {
+    if (!s || !x || !perm || !xp || rows <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    moe_gather_rows_kernel<<<rows, 256, 0, s->stream>>>(x, perm, xp, d);
+    return rsl_cuda_check("rsl_cuda_moe_gather_rows");
+}
+
+extern "C" int rsl_cuda_moe_combine_rows(rsl_cuda_stream *s, const float *dp, const int *combine,
+                                         const float *wts, int top_k, const float *shared_out,
+                                         const float *shared_scale, float *out, int n, int d,
+                                         int accum) {
+    if (!s || !dp || !combine || !wts || !out || n <= 0 || d <= 0 || top_k <= 0) return -1;
+    if (shared_out && !shared_scale) return -1;
+    cudaSetDevice(s->device);
+    moe_combine_rows_kernel<<<n, 256, 0, s->stream>>>(dp, combine, wts, top_k, shared_out,
+                                                      shared_scale, out, d, accum);
+    return rsl_cuda_check("rsl_cuda_moe_combine_rows");
+}
+
+// x[r, c] += bias[c] over n rows of width d (the prefill q/k/v projection biases).
+__global__ void add_bias_rows_kernel(float *__restrict__ x, const float *__restrict__ bias,
+                                     long total, int d) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long)gridDim.x * blockDim.x)
+        x[i] += bias[i % d];
+}
+
+extern "C" int rsl_cuda_add_bias_rows(rsl_cuda_stream *s, float *x, const float *bias, int n,
+                                      int d) {
+    if (!s || !x || !bias || n <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    const long total = (long)n * d;
+    const long want = (total + 255) / 256;
+    const int blocks = (int)(want < 4096 ? want : 4096);
+    add_bias_rows_kernel<<<blocks, 256, 0, s->stream>>>(x, bias, total, d);
+    return rsl_cuda_check("rsl_cuda_add_bias_rows");
 }
 
 // ---------- Priority 3: Q3_K + PQ2_0 (parity-gap close) ----------

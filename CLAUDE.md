@@ -615,6 +615,23 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   weight the plan puts on another GPU never falls through to GPU 0's cache
   (`plan_routes_off_default`; the fused expert gate/up matvec runs on its layer's
   GPU).
+- `RUSTLLAMA_MOE_PREFILL_GROUPED=0` — prefill a MoE layer token by token again
+  (default: the chunk is routed once and its rows grouped by expert, each picked
+  expert running ONE batched GEMM over its rows — `moe_chunk_prefill_applies`). On
+  CUDA the whole MoE layer runs inside the device-resident prefill block
+  (`moe_ffn_prefill_resident`): router + top-k on the device, the picks downloaded
+  and counting-sorted into per-expert row groups on the host, then gather → each
+  expert's gate/up (one grouped SwiGLU launch) + down → shared expert → weighted
+  combine on the device; q/k/v biases ride the block too. The experts use the decode
+  step's per-expert device copies (`StepMoe::expert_slices`) and never take a GEMM
+  path that keeps a repacked copy (Q8_0 int8-TC, Q6_K via Q8_0 — a second copy of
+  every expert does not fit). Q5_0 weights (Qwen1.5-MoE's expert downs) have their
+  own f32 GEMM (`gemm:q5_0_f32` verdict, ~10x the batched matvec). Under a pipeline
+  split each layer's block runs on its stage's GPU (`hidden` crosses stages through
+  the host) and numbers that GPU's K/V mirrors within the stage, as the decode step
+  graph does (`pipeline_stage_local`) — with model-wide numbers every request threw
+  the decode mirrors away. Qwen1.5-MoE-A2.7B on 2× RTX 3070 Ti: pp512 7.55 s →
+  0.32 s, decode 130 → 141 tok/s (the prefill leaves the decode mirrors filled).
 - (Removed) `RUSTLLAMA_FP4_TC` / `_FP8_WGMMA` / `_FP8_WGMMA_TMA` / `_SYCL_XMX`:
   the Blackwell/Hopper tensor-core + Intel XMX/DPAS GEMM paths now **auto-enable
   per device** via an on-device self-check (`tune --validate-kernels` →

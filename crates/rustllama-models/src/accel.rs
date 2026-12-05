@@ -521,6 +521,7 @@ fn try_matvec_gate_up_fused_cuda(
 /// Batched (`n`-row) packed matvec via the native CUDA backend.
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_packed_cuda_batched(
+    device: u32,
     kind: ck::CudaPackedKind,
     weight_key: usize,
     w_bytes: &[u8],
@@ -530,7 +531,7 @@ fn try_matvec_packed_cuda_batched(
     k: usize,
     n: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -655,6 +656,7 @@ unsafe fn try_gemm_q4k_w8a8_tc_batched_dev_resident(
 /// token tile (the weight-reuse fix for the re-streaming batched matvec).
 #[allow(clippy::too_many_arguments)]
 fn try_gemm_q4k_f32_batched(
+    device: u32,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -663,7 +665,7 @@ fn try_gemm_q4k_f32_batched(
     k: usize,
     n: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -676,6 +678,7 @@ fn try_gemm_q4k_f32_batched(
 /// `gemm:q4_k_w8a8_tc`, W8A8/lossy). Weights are the SAME packed Q4_K bytes.
 #[allow(clippy::too_many_arguments)]
 fn try_gemm_q4k_w8a8_tc_batched(
+    device: u32,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -684,7 +687,7 @@ fn try_gemm_q4k_w8a8_tc_batched(
     k: usize,
     n: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -703,6 +706,7 @@ fn try_gemm_q4k_w8a8_tc_batched(
 /// the Q8_0 pack is cached device-side. `false` on any miss → the matvec runs.
 #[allow(clippy::too_many_arguments)]
 fn try_gemm_q6_k_via_q8_0_batched(
+    device: u32,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -711,7 +715,7 @@ fn try_gemm_q6_k_via_q8_0_batched(
     k: usize,
     n: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -725,6 +729,7 @@ fn try_gemm_q6_k_via_q8_0_batched(
 /// bytes. Mirrors [`try_gemm_q4k_w8a8_tc_batched`].
 #[allow(clippy::too_many_arguments)]
 fn try_gemm_q8_0_w8a8_tc_batched(
+    device: u32,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -733,7 +738,7 @@ fn try_gemm_q8_0_w8a8_tc_batched(
     k: usize,
     n: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -752,6 +757,7 @@ fn try_gemm_q8_0_w8a8_tc_batched(
 /// re-streaming batched matvec). Weights are the SAME packed Q8_0 bytes.
 #[allow(clippy::too_many_arguments)]
 fn try_gemm_q8_0_f32_batched(
+    device: u32,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -760,7 +766,7 @@ fn try_gemm_q8_0_f32_batched(
     k: usize,
     n: usize,
 ) -> bool {
-    let Some(cache) = cuda_cache() else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut guard) = cache.lock() else {
@@ -1349,6 +1355,14 @@ fn gemm_q8_0_64x128_enabled() -> bool {
 fn q8_0_gemm_f32_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q8_0_F32) && cuda_active())
+}
+
+/// **AUTOMATIC** — the Q5_0 twin of [`q8_0_gemm_f32_enabled`]: Q5_0 prefill batches on
+/// the register-blocked f32 GEMM where `gemm:q5_0_f32` passed (correct AND faster than
+/// the re-streaming batched matvec). Fail-closed; cached.
+fn q5_0_gemm_f32_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q5_0_F32) && cuda_active())
 }
 
 /// **AUTOMATIC** — no env var: the Q4_K W4A8 DECODE matvec (int8 activations,
@@ -2190,6 +2204,36 @@ pub fn pipeline_layer_cuda_device(layer_idx: usize) -> Option<u32> {
         Some(t) if t.backend == GpuBackend::Cuda => Some(t.device_index),
         _ => None,
     }
+}
+
+/// The pipeline stage holding `layer_idx` on CUDA `device`, as `(index of the layer
+/// within the stage, stage length)` — the run of consecutive layers on that device,
+/// which is how the decode step graph splits a pipeline (`step_stages` in
+/// `llama_arch.rs`) and so how it numbers that GPU's K/V mirrors. A prefill block
+/// writing those mirrors must use the same numbering: under the model-wide one the
+/// mirror shape changed between every prefill and the next decode, which threw the
+/// mirrors away and re-seeded and re-captured the whole stage per request (~26 ms
+/// on Qwen1.5-MoE). `(layer_idx, n_layers)` off a pipeline.
+fn pipeline_stage_local(layer_idx: usize, n_layers: usize, device: u32) -> (usize, usize) {
+    let Some(plan) = multi_gpu_plan().filter(|_| pipeline_active()) else {
+        return (layer_idx, n_layers);
+    };
+    let on = |j: usize| {
+        matches!(plan.layer_device(j),
+            Some(t) if t.backend == GpuBackend::Cuda && t.device_index == device)
+    };
+    if !on(layer_idx) {
+        return (layer_idx, n_layers);
+    }
+    let mut start = layer_idx;
+    while start > 0 && on(start - 1) {
+        start -= 1;
+    }
+    let mut end = layer_idx + 1;
+    while end < n_layers && on(end) {
+        end += 1;
+    }
+    (layer_idx - start, end - start)
 }
 
 /// Under a multi-GPU plan, the CUDA device `tensor_name` (in the current layer) is
@@ -3166,28 +3210,6 @@ fn try_matvec_packed_cuda_dev(
         return false;
     };
     guard.matvec_packed(kind, weight_key, w_bytes, x, out, m, k)
-}
-
-/// Batched (`n`-row) packed matvec on a SPECIFIC CUDA device.
-#[allow(clippy::too_many_arguments)]
-fn try_matvec_packed_cuda_dev_batched(
-    device_index: u32,
-    kind: ck::CudaPackedKind,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device_index) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    guard.matvec_packed_batched(kind, weight_key, w_bytes, x, out, m, k, n)
 }
 
 /// Per-thread reusable scratch buffers for the LLaMA forward pass.
@@ -5902,6 +5924,113 @@ fn moe_ffn_grouped_enabled(kind: ck::CudaPackedKind) -> bool {
         && moe_ffn_grouped_verdict_name(kind)
             .map(kernel_verdict)
             .unwrap_or(false)
+}
+
+/// A MoE layer's FFN over a prefill chunk, device-resident on the layer's CUDA
+/// device ([`ck::CudaMatvecCache::moe_ffn_prefill`]): `h` (`[n, d_model]`) and the
+/// host routing go up once, every routed expert's GEMMs run back to back on the
+/// device, one download of `out`. Routing as there: `perm` / `combine` / `wts`
+/// (`n * top_k` each), `groups` = `(first row, rows, expert index)` rows ascending.
+/// `false` (nothing written) when CUDA is off for this layer, the plan puts its
+/// experts off CUDA, a matrix has no CUDA kind, or a launch fails — the caller runs
+/// the host per-expert loop instead.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_ffn_prefill_cuda(
+    h: &[f32],
+    n: usize,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+    perm: &[i32],
+    combine: &[i32],
+    wts: &[f32],
+    groups: &[(usize, usize, usize)],
+    gate: &[Tensor],
+    up: &[Tensor],
+    down: &[Tensor],
+    shared: Option<(&Tensor, &Tensor, &Tensor)>,
+    shared_scale: Option<&[f32]>,
+    out: &mut [f32],
+) -> bool {
+    if !cuda_active() || !gpu_active_for_current_layer() || groups.is_empty() {
+        return false;
+    }
+    let first = groups[0].2;
+    if first >= gate.len() || tensor_forced_to_cpu(&gate[first].name) {
+        return false;
+    }
+    let device = match plan_cuda_device(&gate[first].name) {
+        None => CUDA_DEFAULT_DEVICE,
+        Some(Some(d)) => d,
+        Some(None) => return false,
+    };
+    let mut mats: Vec<(usize, usize, ck::MoeExpertMats<'_>)> = Vec::with_capacity(groups.len());
+    for &(start, cnt, e) in groups {
+        if e >= gate.len() || e >= up.len() || e >= down.len() {
+            return false;
+        }
+        // Host views only (a tier-promoted expert lives in managed memory: its own
+        // grouped device path takes it).
+        if [&gate[e], &up[e], &down[e]]
+            .iter()
+            .any(|t| t.storage.residency() != rustllama_tensor::DeviceBackend::Cpu)
+        {
+            return false;
+        }
+        let (Some(g), Some(u), Some(dn)) = (
+            packed_weight(&gate[e]),
+            packed_weight(&up[e]),
+            packed_weight(&down[e]),
+        ) else {
+            return false;
+        };
+        mats.push((start, cnt, (g, u, dn)));
+    }
+    let shared = match shared {
+        Some((g, u, dn)) => Some((
+            packed_weight(g),
+            packed_weight(u),
+            packed_weight(dn),
+            crate::moe::shared_expert_width(g, d_model),
+        )),
+        None => None,
+    };
+    let shared = match shared {
+        Some((Some(g), Some(u), Some(dn), w)) => Some((g, u, dn, w)),
+        Some(_) => return false,
+        None => None,
+    };
+    let Some(cache) = cuda_cache_for(device) else {
+        return false;
+    };
+    let Ok(mut g) = cache.lock() else {
+        return false;
+    };
+    // The prefill-GEMM selection every other prefill path makes.
+    ck::set_gemm_64x128(Some(gemm_q8_0_64x128_enabled()));
+    ck::set_q4k_direct(Some(q4k_direct_enabled()));
+    g.set_prefill_gemm(
+        q8_0_w8a8_tc_enabled(),
+        q8_0_gemm_f32_enabled(),
+        q4k_w8a8_tc_enabled(),
+        q4k_gemm_f32_enabled(),
+    );
+    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
+    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
+    g.moe_ffn_prefill(
+        h,
+        n,
+        d_model,
+        d_ff,
+        top_k,
+        perm,
+        combine,
+        wts,
+        &mats,
+        shared,
+        shared_scale,
+        out,
+    )
 }
 
 /// Grouped routed-expert FFN — the MoE tiered-expert DECODE fast path. When
@@ -9902,15 +10031,21 @@ pub fn set_kv_mirror_rebuild_probe(on: bool) {
     KV_MIRROR_REBUILD_PROBE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Pending truncation of the CUDA device KV mirrors' valid length (`usize::MAX` = none).
-static CUDA_KV_TRUNC: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Pending truncation of each CUDA device's KV mirrors' valid length (`usize::MAX` =
+/// none), one slot per device: under a pipeline split every GPU's cache holds the mirrors
+/// of its own layers, and a single slot was taken by whichever synced first — the other
+/// GPU kept rows past a rewind and attended over them.
+static CUDA_KV_TRUNC: [std::sync::atomic::AtomicUsize; CUDA_KV_TRUNC_DEVICES] =
+    [const { std::sync::atomic::AtomicUsize::new(usize::MAX) }; CUDA_KV_TRUNC_DEVICES];
+const CUDA_KV_TRUNC_DEVICES: usize = 16;
 
 /// Announce that the host KV cache kept only its first `len` positions of the live sequence
 /// (prefix reuse / rewind). The CUDA device mirrors drop their valid length to `len` at the
 /// next device attention block, so rows past it are re-seeded or rewritten, never trusted.
 pub fn attn_kv_mirror_truncate(len: usize) {
-    CUDA_KV_TRUNC.fetch_min(len, std::sync::atomic::Ordering::Relaxed);
+    for t in &CUDA_KV_TRUNC {
+        t.fetch_min(len, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Bind the CUDA device KV mirrors to the host KV's current identity before a device
@@ -9920,7 +10055,8 @@ pub fn attn_kv_mirror_truncate(len: usize) {
 /// mirror to the specific host slab (another loaded model has its own).
 fn cuda_sync_attn_kv(g: &mut ck::CudaMatvecCache) {
     let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-    let cap = CUDA_KV_TRUNC.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    let slot = (g.device() as usize).min(CUDA_KV_TRUNC_DEVICES - 1);
+    let cap = CUDA_KV_TRUNC[slot].swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
     g.sync_attn_kv(epoch, (cap != usize::MAX).then_some(cap));
 }
 
@@ -11942,11 +12078,8 @@ fn dev_attn_enabled() -> bool {
 /// attention + matvec kernels; a dedicated `doctor --cuda-parity` prefill-block
 /// probe is a follow-up), so the gate is purely perf.
 pub fn dev_prefill_enabled() -> bool {
-    // PP-2: off under a multi-device pipeline split — the block pins the
-    // activation slab on one device across the whole forward.
-    if pipeline_active() {
-        return false;
-    }
+    // A pipeline split runs each layer's block on its stage's GPU (the caller picks the
+    // device; `hidden` crosses stages through the host).
     match DEV_PREFILL_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => return false,
         1 => return true,
@@ -12665,8 +12798,10 @@ pub fn try_decode_attn_block_cuda_f32(
 /// `Some` but any of its weights can't map to a CUDA packed kind, it declines
 /// entirely (`(false, false)`) rather than running attention-only, so the caller
 /// can treat `true` as "the WHOLE layer ran on device" and skip its host body.
-/// Also declines on `has_qkv_bias`, a non-dispatchable attention weight, no
-/// CUDA, or the perf gate off. Fail-soft: the cache method leaves `hidden`
+/// A MoE layer passes `moe` instead of `dense_ffn` (its routed + shared experts run
+/// in the block); `qkv_bias` adds the projection biases on the device. Under a
+/// pipeline split the block runs on the layer's own GPU. Declines on a
+/// non-dispatchable attention weight, no CUDA, or the perf gate off. Fail-soft: the cache method leaves `hidden`
 /// untouched on any failure, so the caller re-runs the host layer from a
 /// coherent `hidden`.
 #[allow(clippy::too_many_arguments)]
@@ -12679,7 +12814,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     post_norm: &[f32],
     q_norm: Option<&[f32]>,
     k_norm: Option<&[f32]>,
-    has_qkv_bias: bool,
+    qkv_bias: Option<(&[f32], &[f32], &[f32])>,
     inv_freq: &[f32],
     hidden: &mut [f32],  // [n_new * d_model]
     h_norm2: &mut [f32], // [n_new * d_model] scratch
@@ -12687,6 +12822,8 @@ pub fn try_prefill_attn_block_cuda_f32(
     k_cache: ck::HostKv<'_>,
     v_cache: ck::HostKv<'_>,
     dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
+    // A MoE layer's FFN (from [`make_step_moe`]) in place of the dense one.
+    moe: Option<ck::StepMoe<'_>>,
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -12702,7 +12839,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     upload_hidden: bool,
     download_hidden: bool,
 ) -> (bool, bool) {
-    if !dev_prefill_enabled() || !cuda_active() || has_qkv_bias {
+    if !dev_prefill_enabled() || !cuda_active() {
         return (false, false);
     }
     let (Some(kq), Some(kk), Some(kv), Some(ko)) = (
@@ -12744,7 +12881,18 @@ pub fn try_prefill_attn_block_cuda_f32(
     if ffn_requested && ffn_dev.is_none() {
         return (false, false);
     }
-    let Some(cache) = cuda_cache() else {
+    // The layer's own GPU under a pipeline split (its weights and K/V mirror live
+    // there), else the default device. `hidden` resident on another stage's GPU comes
+    // over through the host.
+    let device = pipeline_layer_cuda_device(layer_idx).unwrap_or(CUDA_DEFAULT_DEVICE);
+    let mut upload_hidden = upload_hidden;
+    if !upload_hidden && PREFILL_HIDDEN_DEV.load(std::sync::atomic::Ordering::Relaxed) != device {
+        if !fetch_resident_prefill_hidden_cuda_f32(hidden, n_new, d_model) {
+            return (false, false);
+        }
+        upload_hidden = true;
+    }
+    let Some(cache) = cuda_cache_for(device) else {
         return (false, false);
     };
     let Ok(mut g) = cache.lock() else {
@@ -12766,13 +12914,16 @@ pub fn try_prefill_attn_block_cuda_f32(
     // no native TC GEMM, so without this the device-resident block runs the slow
     // re-streaming matvec for ffn_down/attn_v (~87% of Q4_K_M prefill per ncu).
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
+    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     // Tensor-core (fp16) vs scalar flash-attn for this block's attention.
     g.set_prefill_flash_tc(prefill_flash_tc_enabled());
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
     // prefill-TC and decode read it). Gated to 16-aligned head_dim + TC prefill.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
     cuda_sync_attn_kv(&mut g);
-    g.bind_attn_kv(layer_idx, k_cache.addr());
+    // This GPU's mirrors are numbered within its pipeline stage, as decode numbers them.
+    let (mirror_idx, mirror_layers) = pipeline_stage_local(layer_idx, n_layers, device);
+    g.bind_attn_kv(mirror_idx, k_cache.addr());
     let mut hmark = ck::phase_prof::host_mark();
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
@@ -12786,12 +12937,14 @@ pub fn try_prefill_attn_block_cuda_f32(
             post_norm,
             q_norm,
             k_norm,
+            qkv_bias,
             inv_freq,
             hidden,
             h_norm2,
             k_cache,
             v_cache,
             ffn_dev,
+            moe.as_ref(),
             n_heads,
             n_kv_heads,
             head_dim,
@@ -12799,8 +12952,8 @@ pub fn try_prefill_attn_block_cuda_f32(
             kv_len_base,
             n_new,
             max_ctx,
-            n_layers,
-            layer_idx,
+            mirror_layers,
+            mirror_idx,
             rms_eps,
             window as i32,
             softcap,
@@ -12810,6 +12963,18 @@ pub fn try_prefill_attn_block_cuda_f32(
     };
     ck::phase_prof::host_lap(&mut hmark, 2);
     if ok {
+        if !download_hidden {
+            PREFILL_HIDDEN_DEV.store(device, std::sync::atomic::Ordering::Relaxed);
+        }
+        // The expert-usage learning sees the device-routed picks like the host ones.
+        if let Some(m) = moe.as_ref() {
+            let mut picks: Vec<(usize, f32)> = Vec::with_capacity(m.routing.top_k);
+            for row in g.moe_prefill_last_ids().chunks(m.routing.top_k) {
+                picks.clear();
+                picks.extend(row.iter().map(|&e| (e as usize, 0.0)));
+                record_routed_usage(&picks);
+            }
+        }
         // The block already drained the post-RoPE K/V into the host head-major KV
         // cache at [kv_len_base, kv_len_base+n_new) (device-side transpose + one
         // strided D2H), so the host cache matches what a later decode / fallback /
@@ -12823,8 +12988,13 @@ pub fn try_prefill_attn_block_cuda_f32(
             );
         }
     }
-    (ok, ok && ffn_requested)
+    (ok, ok && (ffn_requested || moe.is_some()))
 }
+
+/// The CUDA device whose prefill activation slab holds the cross-layer-resident
+/// `hidden` (the last device-resident prefill block that kept it there).
+static PREFILL_HIDDEN_DEV: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(CUDA_DEFAULT_DEVICE);
 
 /// Feature 1b: the CUDA-GRAPH twin of [`try_decode_attn_block_cuda_f32`]. Runs
 /// the IDENTICAL device-resident attention block, but via
@@ -14166,7 +14336,8 @@ pub fn fetch_resident_prefill_hidden_cuda_f32(
     if !cuda_active() {
         return false;
     }
-    let Some(cache) = cuda_cache() else {
+    let dev = PREFILL_HIDDEN_DEV.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(cache) = cuda_cache_for(dev) else {
         return false;
     };
     let Ok(g) = cache.lock() else {
@@ -21125,6 +21296,82 @@ pub fn try_matvec_f16_usm_f32(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, 
     })
 }
 
+/// The CUDA batched (prefill) ladder on `device`: the verdict-gated GEMMs for the
+/// weight's kind (Q4_K int8-TC then f32; Q8_0 int8-TC then f32; Q6_K via the Q8_0
+/// repack), then the re-streaming batched matvec. The default device and a
+/// multi-GPU plan's other devices run the same ladder, so a pipeline stage on GPU 1
+/// gets the same prefill GEMMs as GPU 0 (it used to get only the batched matvec).
+#[allow(clippy::too_many_arguments)]
+fn cuda_batched_ladder(
+    device: u32,
+    ck_kind: ck::CudaPackedKind,
+    wb: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    let q4k = matches!(ck_kind, ck::CudaPackedKind::Q4_K);
+    // Q4_K int8 tensor-core GEMM (W8A8, lossy) — tried FIRST: its verdict
+    // requires beating the lossless f32 GEMM on-device, so when it's on it
+    // is the fastest Q4_K prefill path. A miss falls through.
+    if q4k
+        && q4k_w8a8_tc_enabled()
+        && n >= 16
+        && k % 256 == 0
+        && try_gemm_q4k_w8a8_tc_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
+    {
+        return true;
+    }
+    // Q4_K prefill GEMM (bit-exact, shared-mem weight reuse) — the lossless
+    // path: fixes the O(M·K·N) weight re-streaming of the batched matvec.
+    if q4k
+        && q4k_gemm_f32_enabled()
+        && n >= 16
+        && k % 256 == 0
+        && try_gemm_q4k_f32_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
+    {
+        return true;
+    }
+    // Q8_0 int8 tensor-core GEMM (W8A8, lossy; T3c) — tried for Q8_0 prefill
+    // batches; its verdict requires beating the f32 batched path on-device,
+    // so when on it is the fastest Q8_0 prefill path. A miss falls through to
+    // the batched matvec below. K % 32 (per the kernel).
+    if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
+        && q8_0_w8a8_tc_enabled()
+        && n >= 16
+        && k % 32 == 0
+        && try_gemm_q8_0_w8a8_tc_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
+    {
+        return true;
+    }
+    // Q8_0 f32-reuse prefill GEMM (bit-exact, LOSSLESS) — the lossless
+    // fallback below the lossy int8-TC GEMM: fixes the O(M·K·N) weight
+    // re-streaming of the batched matvec for Q8_0 when the TC GEMM is off.
+    if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
+        && q8_0_gemm_f32_enabled()
+        && n >= 16
+        && k % 32 == 0
+        && try_gemm_q8_0_f32_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
+    {
+        return true;
+    }
+    // Q6_K prefill GEMM via Q6_K→Q8_0 re-quant + the Q8_0 int8-TC 64x128 GEMM.
+    // Q6_K has no native TC GEMM, so without this its tensors (ffn_down, attn_v
+    // in Q4_K_M) fall to the slow re-streaming batched matvec below — ncu
+    // measured that at ~87% of the 4B prefill. A miss falls through.
+    if matches!(ck_kind, ck::CudaPackedKind::Q6_K)
+        && q6_k_via_q8_0_tc_enabled()
+        && n >= 16
+        && k % 256 == 0
+        && try_gemm_q6_k_via_q8_0_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
+    {
+        return true;
+    }
+    try_matvec_packed_cuda_batched(device, ck_kind, wb.as_ptr() as usize, wb, x, out, m, k, n)
+}
+
 /// Batched analogue of [`try_matvec_tensor_usm_f32`] — computes
 /// `out[n, m] = sum_k W[m, k] * x[n, k]` for `n in 0..N`, `m in
 /// 0..M` in a single kernel launch. Inputs are contiguous row-major:
@@ -21172,12 +21419,10 @@ pub fn try_matvec_tensor_batched_usm_f32(
                     && matvec_above_min_flops(2u64 * n as u64 * m as u64 * k as u64)
                 {
                     if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
-                        let wb = as_bytes(w);
-                        if try_matvec_packed_cuda_dev_batched(
+                        if cuda_batched_ladder(
                             t.device_index,
                             ck_kind,
-                            wb.as_ptr() as usize,
-                            wb,
+                            as_bytes(w),
                             x,
                             out,
                             m,
@@ -21484,65 +21729,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
         && !plan_routes_off_default(&w.name)
     {
         if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
-            let wb = as_bytes(w);
-            let q4k = matches!(ck_kind, ck::CudaPackedKind::Q4_K);
-            // Q4_K int8 tensor-core GEMM (W8A8, lossy) — tried FIRST: its verdict
-            // requires beating the lossless f32 GEMM on-device, so when it's on it
-            // is the fastest Q4_K prefill path. A miss falls through.
-            if q4k
-                && q4k_w8a8_tc_enabled()
-                && n >= 16
-                && k % 256 == 0
-                && try_gemm_q4k_w8a8_tc_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
-            {
-                return true;
-            }
-            // Q4_K prefill GEMM (bit-exact, shared-mem weight reuse) — the lossless
-            // path: fixes the O(M·K·N) weight re-streaming of the batched matvec.
-            if q4k
-                && q4k_gemm_f32_enabled()
-                && n >= 16
-                && k % 256 == 0
-                && try_gemm_q4k_f32_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
-            {
-                return true;
-            }
-            // Q8_0 int8 tensor-core GEMM (W8A8, lossy; T3c) — tried for Q8_0 prefill
-            // batches; its verdict requires beating the f32 batched path on-device,
-            // so when on it is the fastest Q8_0 prefill path. A miss falls through to
-            // the batched matvec below. K % 32 (per the kernel).
-            if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
-                && q8_0_w8a8_tc_enabled()
-                && n >= 16
-                && k % 32 == 0
-                && try_gemm_q8_0_w8a8_tc_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
-            {
-                return true;
-            }
-            // Q8_0 f32-reuse prefill GEMM (bit-exact, LOSSLESS) — the lossless
-            // fallback below the lossy int8-TC GEMM: fixes the O(M·K·N) weight
-            // re-streaming of the batched matvec for Q8_0 when the TC GEMM is off.
-            if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
-                && q8_0_gemm_f32_enabled()
-                && n >= 16
-                && k % 32 == 0
-                && try_gemm_q8_0_f32_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
-            {
-                return true;
-            }
-            // Q6_K prefill GEMM via Q6_K→Q8_0 re-quant + the Q8_0 int8-TC 64x128 GEMM.
-            // Q6_K has no native TC GEMM, so without this its tensors (ffn_down, attn_v
-            // in Q4_K_M) fall to the slow re-streaming batched matvec below — ncu
-            // measured that at ~87% of the 4B prefill. A miss falls through.
-            if matches!(ck_kind, ck::CudaPackedKind::Q6_K)
-                && q6_k_via_q8_0_tc_enabled()
-                && n >= 16
-                && k % 256 == 0
-                && try_gemm_q6_k_via_q8_0_batched(wb.as_ptr() as usize, wb, x, out, m, k, n)
-            {
-                return true;
-            }
-            if try_matvec_packed_cuda_batched(ck_kind, wb.as_ptr() as usize, wb, x, out, m, k, n) {
+            if cuda_batched_ladder(CUDA_DEFAULT_DEVICE, ck_kind, as_bytes(w), x, out, m, k, n) {
                 return true;
             }
         }

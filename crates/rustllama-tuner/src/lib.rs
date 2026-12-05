@@ -208,6 +208,11 @@ pub const VERDICT_GEMM_Q4K_F32: &str = "gemm:q4_k_f32";
 /// it is the lossless fast Q8_0 prefill path when the TC GEMM is perf-gated off.
 /// Graded by the bit-exact batched parity probe; gated fail-closed.
 pub const VERDICT_GEMM_Q8_0_F32: &str = "gemm:q8_0_f32";
+/// Q5_0 prefill GEMM — the register-blocked f32 GEMM of [`VERDICT_GEMM_Q8_0_F32`] over
+/// Q5_0's blocks (lossless). Backs `q5_0_gemm_f32`: Q5_0 prefill batches (the MoE
+/// expert down projections of some Q4_K_M quants) stop re-streaming the weight per
+/// token. Graded like the Q8_0 one (correct AND faster than the batched matvec).
+pub const VERDICT_GEMM_Q5_0_F32: &str = "gemm:q5_0_f32";
 /// Q4_K prefill GEMM via int8 tensor cores (W8A8, LOSSY). Backs `q4k_w8a8_tc`,
 /// wired onto the batched/prefill CUDA path ABOVE the bit-exact f32 GEMM (it is
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.

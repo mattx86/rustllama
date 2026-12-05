@@ -349,6 +349,24 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // The Q5_0 twin of the above (same register-blocked f32 GEMM, 22-byte blocks).
+    fn rsl_cuda_gemm_q5_0_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    // x[r, c] += bias[c] over n rows of width d.
+    fn rsl_cuda_add_bias_rows(
+        s: *mut RslCudaStreamRaw,
+        x: *mut f32,
+        bias: *const f32,
+        n: c_int,
+        d: c_int,
+    ) -> c_int;
     // Q4_K prefill GEMM (Phase 2): int8 tensor-core W8A8 (lossy). Same shape;
     // selected via the `gemm:q4_k_w8a8_tc` verdict.
     fn rsl_cuda_gemm_q4_k_w8a8_tc(
@@ -1176,6 +1194,23 @@ extern "C" {
         wts: *mut f32,
         shared_scale: *mut f32,
     ) -> c_int;
+    fn rsl_cuda_moe_route_topk_rows(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        router: *const f32,
+        sel_bias: *const f32,
+        shared_gate: *const f32,
+        n_exp: c_int,
+        d: c_int,
+        top_k: c_int,
+        gating_sigmoid: c_int,
+        norm_topk: c_int,
+        wscale: f32,
+        ids: *mut c_int,
+        wts: *mut f32,
+        shared_scale: *mut f32,
+        n: c_int,
+    ) -> c_int;
     fn rsl_cuda_moe_step_gate_up(
         s: *mut RslCudaStreamRaw,
         kind: c_int,
@@ -1187,6 +1222,27 @@ extern "C" {
         top_k: c_int,
         d_ff: c_int,
         d_model: c_int,
+    ) -> c_int;
+    fn rsl_cuda_moe_gather_rows(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        perm: *const c_int,
+        xp: *mut f32,
+        rows: c_int,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_moe_combine_rows(
+        s: *mut RslCudaStreamRaw,
+        dp: *const f32,
+        combine: *const c_int,
+        wts: *const f32,
+        top_k: c_int,
+        shared_out: *const f32,
+        shared_scale: *const f32,
+        out: *mut f32,
+        n: c_int,
+        d: c_int,
+        accum: c_int,
     ) -> c_int;
     fn rsl_cuda_moe_step_down(
         s: *mut RslCudaStreamRaw,
@@ -3878,6 +3934,31 @@ pub unsafe fn gemm_q8_0_f32(
     n: usize,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_gemm_q8_0_f32(stream.raw(), w, x, out, m as c_int, k as c_int, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Q5_0 prefill GEMM — the register-blocked f32 GEMM of [`gemm_q8_0_f32`] over Q5_0's
+/// 22-byte blocks: lossless, each weight tile read once per 64 tokens instead of once
+/// per token by the batched matvec. Selected only when the `gemm:q5_0_f32` verdict
+/// passed.
+///
+/// SAFETY: `w`/`x`/`out` are device pointers on `stream`'s device sized for the
+/// Q5_0 block layout and the given M/K/N (K % 32 == 0).
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_q5_0_f32(
+    stream: &CudaStream,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_gemm_q5_0_f32(stream.raw(), w, x, out, m as c_int, k as c_int, n as c_int);
     if rc == 0 {
         Ok(())
     } else {
@@ -7474,6 +7555,12 @@ pub struct CudaMatvecCache {
     /// down matrix address (`3 * n_exp` pointers per MoE layer) the indexed expert
     /// kernels read through the device-side picks. Rebuilt on each capture.
     step_moe_table: Option<RawDevBuf>,
+    /// MoE prefill FFN slab ([`Self::moe_ffn_prefill`]): rows, expert-sorted rows,
+    /// gate / act / down scratch, the shared expert's output, the routing tables.
+    moe_pf_slab: Option<RawDevBuf>,
+    /// The routed experts of the last device-resident MoE prefill layer (`[n, top_k]`),
+    /// read back by `accel` for the expert-usage learning.
+    moe_pf_ids: Vec<i32>,
     /// Bumped on every insert into / removal from `weights`: while it holds, every key
     /// still resolves to the same device buffer.
     weights_epoch: u64,
@@ -7556,6 +7643,9 @@ pub struct CudaMatvecCache {
     // (Q6_K has no native TC GEMM). Set by `accel` from `q6_k_via_q8_0_tc_enabled()`;
     // fail-closed off ⇒ the slow re-streaming batched matvec runs.
     prefill_q6_k_via_q8_0: bool,
+    // Q5_0 prefill batches on the register-blocked f32 GEMM (`gemm:q5_0_f32`); off ⇒
+    // the re-streaming batched matvec.
+    prefill_q5_0_f32: bool,
     // Use the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar f32
     // one) inside the device-resident prefill block. Set by `accel` from the
     // `attn:prefill_tc` verdict before the block runs; lossy (fp16), fail-closed
@@ -7678,6 +7768,14 @@ pub struct StepLayer<'a> {
     pub softcap: f32,
 }
 
+/// One routed expert's gate, up and down matrices `(kind, key, bytes)` for
+/// [`CudaMatvecCache::moe_ffn_prefill`].
+pub type MoeExpertMats<'a> = (
+    (CudaPackedKind, usize, &'a [u8]),
+    (CudaPackedKind, usize, &'a [u8]),
+    (CudaPackedKind, usize, &'a [u8]),
+);
+
 /// A MoE layer's FFN for the whole-decode-step graph: router + top-k on the device,
 /// the picked experts read through per-layer device tables of every expert's matrices
 /// (each expert resident on the device like any weight, so this needs room for every
@@ -7708,6 +7806,62 @@ pub struct StepMoe<'a> {
     /// `[d_model]` f32: the shared expert is scaled by `sigmoid(shared_gate · x)`
     /// (Qwen2-MoE); `None` = unscaled.
     pub shared_gate: Option<(usize, &'a [u8])>,
+}
+
+/// The MoE prefill slab's regions, in f32 units, each 256-byte aligned (the gather
+/// moves float4s): the picks `ids` and their weights `wts` (`[n, top_k]`), the
+/// shared-expert scale `ss` (`[n]`), the expert-sorted `perm` then `combine` tables
+/// (`[n * top_k]` each, back to back — one upload), the gathered rows `xp`, the
+/// gate / SwiGLU products `g` / `a` (routed `[n * top_k, d_ff]` or shared `[n, sw]`),
+/// the expert outputs `dp`, the shared expert's output `sh`, and — for the host-in
+/// entry — the uploaded rows `x`.
+struct MoePfLayout {
+    ids: usize,
+    wts: usize,
+    ss: usize,
+    perm: usize,
+    comb: usize,
+    xp: usize,
+    g: usize,
+    a: usize,
+    dp: usize,
+    sh: usize,
+    x: usize,
+    total: usize,
+}
+
+impl MoePfLayout {
+    fn new(n: usize, top_k: usize, d_model: usize, d_ff: usize, sw: usize, host_x: bool) -> Self {
+        let al = |v: usize| (v + 63) & !63;
+        let nk = n * top_k;
+        let ffw = (nk * d_ff).max(n * sw);
+        let ids = 0;
+        let wts = al(ids + nk);
+        let ss = al(wts + nk);
+        let perm = al(ss + n);
+        let comb = perm + nk;
+        let xp = al(comb + nk);
+        let g = al(xp + nk * d_model);
+        let a = al(g + ffw);
+        let dp = al(a + ffw);
+        let sh = al(dp + nk * d_model);
+        let x = al(sh + if sw > 0 { n * d_model } else { 0 });
+        let total = x + if host_x { n * d_model } else { 0 };
+        Self {
+            ids,
+            wts,
+            ss,
+            perm,
+            comb,
+            xp,
+            g,
+            a,
+            dp,
+            sh,
+            x,
+            total,
+        }
+    }
 }
 
 impl<'a> StepMoe<'a> {
@@ -7805,6 +7959,8 @@ impl CudaMatvecCache {
             step_kv_stage: None,
             step_kv_table: None,
             step_moe_table: None,
+            moe_pf_slab: None,
+            moe_pf_ids: Vec::new(),
             weights_epoch: 0,
             step_wid_memo: None,
             step_kv_host: Vec::new(),
@@ -7823,6 +7979,7 @@ impl CudaMatvecCache {
             prefill_q4_k_w8a8_tc: false,
             prefill_q4_k_f32: false,
             prefill_q6_k_via_q8_0: false,
+            prefill_q5_0_f32: false,
             prefill_flash_tc: false,
             kv_mirror_f16: false,
             prefill_act: None,
@@ -9065,6 +9222,18 @@ impl CudaMatvecCache {
         self.prefill_q6_k_via_q8_0 = enabled;
     }
 
+    /// Route Q5_0 prefill batches through the register-blocked f32 GEMM. `accel` sets
+    /// this from the `gemm:q5_0_f32` verdict; fail-closed off ⇒ the batched matvec.
+    pub fn set_prefill_q5_0(&mut self, enabled: bool) {
+        self.prefill_q5_0_f32 = enabled;
+    }
+
+    /// The experts the last device-resident MoE prefill layer routed each row to
+    /// (`[n, top_k]`, pick order).
+    pub fn moe_prefill_last_ids(&self) -> &[i32] {
+        &self.moe_pf_ids
+    }
+
     /// Select the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar
     /// f32 one) for the device-resident prefill block's attention. `accel` sets
     /// this from the `attn:prefill_tc` verdict before the block runs; lossy, so
@@ -9426,6 +9595,9 @@ impl CudaMatvecCache {
                 // (~87% of Q4_K_M prefill per ncu).
                 CudaPackedKind::Q6_K if self.prefill_q6_k_via_q8_0 && k % 256 == 0 => {
                     gemm_q6_k_via_q8_0(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
+                }
+                CudaPackedKind::Q5_0 if self.prefill_q5_0_f32 && k % 32 == 0 => {
+                    gemm_q5_0_f32(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
                 }
                 CudaPackedKind::Ptq1_0 => {
                     matvec_ptq1_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
@@ -10117,8 +10289,10 @@ impl CudaMatvecCache {
     /// per-head write streams alias the same cache sets). The device KV mirror for
     /// this layer holds `[0, kv_len_base + n_new)` after the call (the prefix is
     /// seeded from the host cache when `kv_len_base > 0`), so a following decode
-    /// continues from it. F32 KV only; no qkv bias; same `(upload_hidden,
-    /// download_hidden)` cross-layer-residency contract as the decode block.
+    /// continues from it. Optional q/k/v biases (`qkv_bias`); a MoE layer passes `moe`
+    /// in place of `dense_ffn` (see [`Self::moe_ffn_prefill_resident`]). Same
+    /// `(upload_hidden, download_hidden)` cross-layer-residency contract as the decode
+    /// block.
     /// Returns false (caller runs the host prefill path, `hidden` untouched since
     /// it is only written back on full success) on bad shape / a mirror gap / any
     /// kernel failure. NOT bit-exact (device rmsnorm/attn parallel reduce + the
@@ -10139,6 +10313,9 @@ impl CudaMatvecCache {
         post_norm: &[f32],
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
+        // q/k/v projection biases (`[d_q]`, `[d_kv]`, `[d_kv]`), added before the norms
+        // and RoPE as on the host.
+        qkv_bias: Option<(&[f32], &[f32], &[f32])>,
         inv_freq: &[f32],
         hidden: &mut [f32],  // [n_new * d_model]
         h_norm2: &mut [f32], // [n_new * d_model] (FFN input when host FFN)
@@ -10153,6 +10330,8 @@ impl CudaMatvecCache {
             (CudaPackedKind, usize, &[u8]),
             usize,
         )>,
+        // A MoE layer's FFN instead of the dense one (see `moe_ffn_prefill_resident`).
+        moe: Option<&StepMoe<'_>>,
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
@@ -10171,10 +10350,15 @@ impl CudaMatvecCache {
         let d_q = n_heads * head_dim;
         let d_kv = n_kv_heads * head_dim;
         let d_ff = dense_ffn.as_ref().map(|f| f.3).unwrap_or(0);
+        // The FFN runs on the host: the block hands it the normed rows.
+        let host_ffn = dense_ffn.is_none() && moe.is_none();
         if n_new == 0
             || hidden.len() != n_new * d_model
             // h_norm2 is only written when the FFN runs on the HOST.
-            || (dense_ffn.is_none() && h_norm2.len() != n_new * d_model)
+            || (host_ffn && h_norm2.len() != n_new * d_model)
+            || (dense_ffn.is_some() && moe.is_some())
+            || moe.is_some_and(|m| !m.fits(d_model))
+            || qkv_bias.is_some_and(|(q, k, v)| q.len() != d_q || k.len() != d_kv || v.len() != d_kv)
             || k_cache.len() < d_kv * max_ctx
             || v_cache.len() < d_kv * max_ctx
             || k_cache.kind() != v_cache.kind()
@@ -10243,6 +10427,12 @@ impl CudaMatvecCache {
             || !Self::ensure_scratch(&mut self.prefill_norms, &self.stream, norm_bytes)
             || !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
             || !Self::ensure_scratch(&mut self.attn_v_mirror[layer_idx], &self.stream, mir_bytes)
+            // The MoE scratch too, before anything runs: past the attention residual add
+            // the resident `hidden` is no longer the layer's input.
+            || moe.is_some_and(|m| {
+                let l = MoePfLayout::new(n_new, m.routing.top_k, d_model, m.d_ff, m.shared.map_or(0, |s| s.3), false);
+                !Self::ensure_scratch(&mut self.moe_pf_slab, &self.stream, l.total * 4)
+            })
         {
             return false;
         }
@@ -10380,6 +10570,22 @@ impl CudaMatvecCache {
             unsafe { self.qkv_proj(wq, wk, wv, phn, pq, pk, pv, d_q, d_kv, d_model, n_new) };
         if !qkv_ok {
             return false;
+        }
+        // 2b. q/k/v biases (resident like the weights, keyed by their host address).
+        if let Some((bq, bk, bv)) = qkv_bias {
+            for (b, p, w) in [(bq, pq, d_q), (bk, pk, d_kv), (bv, pv, d_kv)] {
+                let key = b.as_ptr() as usize;
+                if !self.ensure_weight(key, fb(b)) {
+                    return false;
+                }
+                let bp = self.weights[&key].ptr as *const f32;
+                if unsafe {
+                    rsl_cuda_add_bias_rows(self.stream.raw(), p, bp, n_new as c_int, w as c_int)
+                } != 0
+                {
+                    return false;
+                }
+            }
         }
         if let Some(t) = g_qkv {
             unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
@@ -10761,6 +10967,19 @@ impl CudaMatvecCache {
                 gemm_ns += e;
             }
         }
+        // 8c. Or a MoE layer's routed + shared experts, added into `hidden`.
+        if let Some(m) = moe {
+            let g_ffn = prof.then(std::time::Instant::now);
+            if !unsafe { self.moe_ffn_prefill_resident(m, phn2, ph, n_new, d_model) } {
+                return false;
+            }
+            if let Some(t) = g_ffn {
+                unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
+                let e = t.elapsed().as_nanos() as u64;
+                ffn_ns += e;
+                gemm_ns += e;
+            }
+        }
         if prof {
             unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
             pb[1] += tmark.elapsed().as_nanos() as u64; // compute (post-attn: o + FFN)
@@ -10780,7 +10999,7 @@ impl CudaMatvecCache {
             // event ordered behind the staging kernels — so the rest of the layer
             // stays queued while the host starts on the next one (a fault surfaces at
             // the next sync: the following layer's, or the hidden download's).
-            let host_reads_main = download_hidden || dense_ffn.is_none();
+            let host_reads_main = download_hidden || host_ffn;
             if nosync.is_some()
                 && !(drain_evented && drain.0.is_some() && !host_reads_main)
                 && !stream_sync(&self.stream)
@@ -10838,7 +11057,7 @@ impl CudaMatvecCache {
                     return false;
                 }
             }
-            if dense_ffn.is_none() {
+            if host_ffn {
                 let h2b: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(
                         h_norm2.as_mut_ptr() as *mut u8,
@@ -13456,6 +13675,374 @@ impl CudaMatvecCache {
                 .is_ok()
             };
         ok
+    }
+
+    /// A MoE layer's FFN over `n` prefill rows, device-resident: one upload of the
+    /// normed rows `h` (`[n, d_model]`) and the routing tables, then every routed
+    /// expert's gate/up/SwiGLU and down GEMMs back to back over the contiguous run of
+    /// rows routed to it (gathered expert-sorted on the device), the shared expert
+    /// over all rows, and one combine — each token's picks summed in pick order, plus
+    /// `shared_scale[t]` times the shared output — into `out` (`[n, d_model]`), the
+    /// one download. The host path paid an upload, a download and a sync around every
+    /// expert's every projection.
+    ///
+    /// Routing (host-computed): `perm[r]` is the token of expert-sorted row `r`,
+    /// `combine[t * top_k + j]` the expert-sorted row of token `t`'s pick `j` and
+    /// `wts[t * top_k + j]` its weight; `groups` lists each routed expert's
+    /// `(first row, row count, matrices)`, rows ascending. `shared` is the shared
+    /// expert `(gate, up, down, width)`; `shared_scale` (`[n]`) its per-token scale,
+    /// required with it. The GEMM choice follows [`Self::set_prefill_gemm`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_ffn_prefill(
+        &mut self,
+        h: &[f32],
+        n: usize,
+        d_model: usize,
+        d_ff: usize,
+        top_k: usize,
+        perm: &[i32],
+        combine: &[i32],
+        wts: &[f32],
+        groups: &[(usize, usize, MoeExpertMats<'_>)],
+        shared: Option<(
+            (CudaPackedKind, usize, &[u8]),
+            (CudaPackedKind, usize, &[u8]),
+            (CudaPackedKind, usize, &[u8]),
+            usize,
+        )>,
+        shared_scale: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> bool {
+        let nk = n * top_k;
+        if n == 0
+            || top_k == 0
+            || h.len() != n * d_model
+            || out.len() != n * d_model
+            || perm.len() != nk
+            || combine.len() != nk
+            || wts.len() != nk
+            || shared.is_some() != shared_scale.is_some()
+            || shared_scale.is_some_and(|s| s.len() != n)
+            || groups.iter().any(|g| g.0 + g.1 > nk)
+            || self.stream_window_layers > 0
+        {
+            return false;
+        }
+        let l = MoePfLayout::new(n, top_k, d_model, d_ff, shared.map_or(0, |s| s.3), true);
+        if !Self::ensure_scratch(&mut self.moe_pf_slab, &self.stream, l.total * 4) {
+            return false;
+        }
+        let fb = |v: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        };
+        let ib = |v: &[i32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        };
+        {
+            let slab = self.moe_pf_slab.as_mut().unwrap();
+            if !slab.upload_at_async(l.x * 4, fb(h))
+                || !slab.upload_at_async(l.perm * 4, ib(perm))
+                || !slab.upload_at_async(l.comb * 4, ib(combine))
+                || !slab.upload_at_async(l.wts * 4, fb(wts))
+                || shared_scale.is_some_and(|s| !slab.upload_at_async(l.ss * 4, fb(s)))
+            {
+                return false;
+            }
+        }
+        let px = self.moe_pf_slab.as_ref().unwrap().f32_ptr_at(l.x);
+        // SAFETY: every pointer is inside the slab sized above, on this stream; the
+        // weights go through the cache like any prefill GEMM's. The combined rows
+        // overwrite X (no longer read).
+        unsafe {
+            if !self.moe_rows_dev(&l, px, n, d_model, d_ff, top_k, groups, shared, px, false) {
+                return false;
+            }
+        }
+        let ob: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * d_model * 4) };
+        self.moe_pf_slab.as_ref().unwrap().download_at(l.x * 4, ob) && consume_error_count() == 0
+    }
+
+    /// A MoE layer's FFN over `n` prefill rows that are already on the device — the
+    /// device-resident prefill block's FFN: `x` (`[n, d_model]`, the post-attention
+    /// normed rows) in, the routed experts' sum plus the scaled shared expert ADDED to
+    /// `out` (`[n, d_model]`, the residual stream). Router + top-k run on the device
+    /// (the decode step's routing, one block per row); only the picks come down, to
+    /// sort the rows by expert — each expert's GEMMs need its row count on the host —
+    /// and the sort goes back up as `perm` / `combine`. The routing weights and the
+    /// shared-expert scale never leave the device. The experts are the per-expert
+    /// device copies the decode step and the per-expert matvecs use
+    /// ([`StepMoe::expert_slices`]). The slab must be reserved (the block does it).
+    ///
+    /// # Safety
+    /// `x` and `out` are live device pointers on this stream, `[n, d_model]` each.
+    unsafe fn moe_ffn_prefill_resident(
+        &mut self,
+        m: &StepMoe<'_>,
+        x: *const f32,
+        out: *mut f32,
+        n: usize,
+        d_model: usize,
+    ) -> bool {
+        let r = m.routing;
+        let (top_k, n_exp, d_ff) = (r.top_k, r.n_exp, m.d_ff);
+        let nk = n * top_k;
+        let l = MoePfLayout::new(n, top_k, d_model, d_ff, m.shared.map_or(0, |s| s.3), false);
+        if n == 0
+            || self
+                .moe_pf_slab
+                .as_ref()
+                .map_or(true, |b| b.cap_bytes < l.total * 4)
+        {
+            return false;
+        }
+        // Router, selection bias and shared-expert gate row: resident like any weight.
+        let mut f32_weight = |w: Option<(usize, &[u8])>| -> Option<*const f32> {
+            match w {
+                None => Some(std::ptr::null()),
+                Some((k, b)) => self
+                    .ensure_weight(k, b)
+                    .then(|| self.weights[&k].ptr as *const f32),
+            }
+        };
+        let (Some(router), Some(sel_bias), Some(shared_gate)) = (
+            f32_weight(Some(m.router)),
+            f32_weight(m.sel_bias),
+            f32_weight(m.shared_gate),
+        ) else {
+            return false;
+        };
+        let (pids, pwts, pss) = {
+            let slab = self.moe_pf_slab.as_ref().unwrap();
+            (
+                slab.f32_ptr_at(l.ids) as *mut c_int,
+                slab.f32_ptr_at(l.wts),
+                slab.f32_ptr_at(l.ss),
+            )
+        };
+        if unsafe {
+            rsl_cuda_moe_route_topk_rows(
+                self.stream.raw(),
+                x,
+                router,
+                sel_bias,
+                shared_gate,
+                n_exp as c_int,
+                d_model as c_int,
+                top_k as c_int,
+                r.sigmoid as c_int,
+                r.norm_topk as c_int,
+                r.weights_scale,
+                pids,
+                pwts,
+                pss,
+                n as c_int,
+            )
+        } != 0
+            || !stream_sync(&self.stream)
+        {
+            return false;
+        }
+        let mut ids = std::mem::take(&mut self.moe_pf_ids);
+        ids.clear();
+        ids.resize(nk, 0);
+        {
+            let ib: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, nk * 4) };
+            if !self
+                .moe_pf_slab
+                .as_ref()
+                .unwrap()
+                .download_at(l.ids * 4, ib)
+            {
+                self.moe_pf_ids = ids;
+                return false;
+            }
+        }
+        // Counting sort of the (row, pick) pairs by expert, rows ascending within one.
+        let mut start = vec![0usize; n_exp + 1];
+        for &e in &ids {
+            if e < 0 || e as usize >= n_exp {
+                self.moe_pf_ids = ids;
+                return false;
+            }
+            start[e as usize + 1] += 1;
+        }
+        for e in 0..n_exp {
+            start[e + 1] += start[e];
+        }
+        // perm then combine, back to back as in the slab.
+        let mut tables = vec![0i32; 2 * nk];
+        let mut fill = start.clone();
+        for (i, &e) in ids.iter().enumerate() {
+            let row = fill[e as usize];
+            fill[e as usize] += 1;
+            tables[row] = (i / top_k) as i32;
+            tables[nk + i] = row as i32;
+        }
+        let groups: Vec<(usize, usize, MoeExpertMats<'_>)> = (0..n_exp)
+            .filter(|&e| start[e + 1] > start[e])
+            .map(|e| {
+                let [g, u, d] = m.expert_slices(e);
+                (
+                    start[e],
+                    start[e + 1] - start[e],
+                    (
+                        (m.gate_exps.0, g.0, g.1),
+                        (m.up_exps.0, u.0, u.1),
+                        (m.down_exps.0, d.0, d.1),
+                    ),
+                )
+            })
+            .collect();
+        self.moe_pf_ids = ids;
+        let tb: &[u8] =
+            unsafe { std::slice::from_raw_parts(tables.as_ptr() as *const u8, tables.len() * 4) };
+        // A blocking copy: `tables` is freed when this returns, and an asynchronous copy
+        // out of pageable memory may still be reading it then.
+        if !self.moe_pf_slab.as_mut().unwrap().upload_at(l.perm * 4, tb) {
+            return false;
+        }
+        unsafe { self.moe_rows_dev(&l, x, n, d_model, d_ff, top_k, &groups, m.shared, out, true) }
+    }
+
+    /// The expert-sorted MoE FFN both prefill entries share, on the device: gather
+    /// the rows by `perm`, each routed expert's gate/up/SwiGLU and down GEMMs over its
+    /// run of rows, the shared expert over all `n` rows, and the combine (into `out`,
+    /// or added to it with `accum`). The routing tables and scratch are `l`'s regions
+    /// of the MoE slab.
+    ///
+    /// # Safety
+    /// `x` / `out` are live `[n, d_model]` device pointers on this stream; the slab
+    /// holds `l` with its tables filled (stream-ordered).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn moe_rows_dev(
+        &mut self,
+        l: &MoePfLayout,
+        x: *const f32,
+        n: usize,
+        d_model: usize,
+        d_ff: usize,
+        top_k: usize,
+        groups: &[(usize, usize, MoeExpertMats<'_>)],
+        shared: Option<(
+            (CudaPackedKind, usize, &[u8]),
+            (CudaPackedKind, usize, &[u8]),
+            (CudaPackedKind, usize, &[u8]),
+            usize,
+        )>,
+        out: *mut f32,
+        accum: bool,
+    ) -> bool {
+        let nk = n * top_k;
+        let (pxp, pg, pa, pdp, psh, pperm, pcomb, pwts, pss) = {
+            let slab = self.moe_pf_slab.as_ref().unwrap();
+            (
+                slab.f32_ptr_at(l.xp),
+                slab.f32_ptr_at(l.g),
+                slab.f32_ptr_at(l.a),
+                slab.f32_ptr_at(l.dp),
+                slab.f32_ptr_at(l.sh),
+                slab.f32_ptr_at(l.perm) as *const c_int,
+                slab.f32_ptr_at(l.comb) as *const c_int,
+                slab.f32_ptr_at(l.wts) as *const f32,
+                slab.f32_ptr_at(l.ss) as *const f32,
+            )
+        };
+        if unsafe {
+            rsl_cuda_moe_gather_rows(
+                self.stream.raw(),
+                x,
+                pperm,
+                pxp,
+                nk as c_int,
+                d_model as c_int,
+            )
+        } != 0
+        {
+            return false;
+        }
+        // The experts never take a path that keeps a repacked copy of the weight (the
+        // Q8_0 int8-TC GEMM, Q6_K via Q8_0): one more copy of every expert does not fit
+        // beside them — on a 24-layer Qwen1.5-MoE the Q8_0 down repacks alone were 2 GB.
+        let saved = (self.prefill_q8_0_w8a8_tc, self.prefill_q6_k_via_q8_0);
+        self.prefill_q8_0_w8a8_tc = false;
+        self.prefill_q6_k_via_q8_0 = false;
+        let mut ok = true;
+        for &(start, cnt, (wg, wu, wd)) in groups {
+            if cnt == 0 {
+                continue;
+            }
+            // One hold per expert: its gate and up share one quantization of its rows,
+            // and the down projection finds the SwiGLU output quantized.
+            ok = {
+                let _hold = QuantHold::arm(&self.stream);
+                unsafe {
+                    self.ffn_gate_up_act(
+                        wg,
+                        wu,
+                        pxp.add(start * d_model),
+                        pg.add(start * d_ff),
+                        pa.add(start * d_ff),
+                        d_ff,
+                        d_model,
+                        cnt,
+                    ) && self.matvec_packed_batched_dev_io(
+                        wd.0,
+                        wd.1,
+                        wd.2,
+                        pa.add(start * d_ff),
+                        pdp.add(start * d_model),
+                        d_model,
+                        d_ff,
+                        cnt,
+                    )
+                }
+            };
+            if !ok {
+                break;
+            }
+        }
+        (self.prefill_q8_0_w8a8_tc, self.prefill_q6_k_via_q8_0) = saved;
+        if !ok {
+            return false;
+        }
+        if let Some((sg, su, sd, sw)) = shared {
+            let ok = {
+                let _hold = QuantHold::arm(&self.stream);
+                unsafe {
+                    self.ffn_gate_up_act(sg, su, x, pg, pa, sw, d_model, n)
+                        && self
+                            .matvec_packed_batched_dev_io(sd.0, sd.1, sd.2, pa, psh, d_model, sw, n)
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        unsafe {
+            rsl_cuda_moe_combine_rows(
+                self.stream.raw(),
+                pdp,
+                pcomb,
+                pwts,
+                top_k as c_int,
+                if shared.is_some() {
+                    psh
+                } else {
+                    std::ptr::null()
+                },
+                if shared.is_some() {
+                    pss
+                } else {
+                    std::ptr::null()
+                },
+                out,
+                n as c_int,
+                d_model as c_int,
+                accum as c_int,
+            ) == 0
+        }
     }
 
     /// Drain the cross-layer-resident `hidden` (activation-slab offset 0) to the

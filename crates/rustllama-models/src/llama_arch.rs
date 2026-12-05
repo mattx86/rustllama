@@ -10698,6 +10698,7 @@ impl LlamaModel {
                             n,
                             router,
                             &crate::moe::router_spec_for(cfg),
+                            None,
                             gate_per_expert,
                             up_per_expert,
                             down_per_expert,
@@ -11435,6 +11436,7 @@ impl LlamaModel {
                             n,
                             router,
                             &crate::moe::router_spec_for(cfg),
+                            None,
                             gate_per_expert,
                             up_per_expert,
                             down_per_expert,
@@ -15719,24 +15721,38 @@ impl LlamaModel {
             }
             if let Some(moe) = moe_cfg.as_ref() {
                 let mb = &self.weights.moe_blocks.as_ref().unwrap()[layer_idx];
-                for i in 0..n_new {
-                    let n_row = &h_norm[i * d..(i + 1) * d];
-                    let out_row = &mut ffn_out[i * d..(i + 1) * d];
-                    crate::moe::moe_ffn_one_into(
-                        n_row,
+                if crate::moe::moe_chunk_prefill_applies(mb) {
+                    // One batched pass per routed expert over its tokens.
+                    crate::moe::moe_ffn_chunk_into(
+                        &h_norm,
+                        n_new,
                         mb,
                         d,
                         d_ff,
                         moe.n_experts as usize,
                         moe.n_experts_used as usize,
-                        out_row,
-                        &mut moe_gate_one,
-                        &mut moe_up_one,
-                        &mut moe_ff_one,
-                        &mut moe_down_one,
-                        &mut moe_expert_logits,
-                        &mut moe_routed_picks,
+                        &mut ffn_out,
                     );
+                } else {
+                    for i in 0..n_new {
+                        let n_row = &h_norm[i * d..(i + 1) * d];
+                        let out_row = &mut ffn_out[i * d..(i + 1) * d];
+                        crate::moe::moe_ffn_one_into(
+                            n_row,
+                            mb,
+                            d,
+                            d_ff,
+                            moe.n_experts as usize,
+                            moe.n_experts_used as usize,
+                            out_row,
+                            &mut moe_gate_one,
+                            &mut moe_up_one,
+                            &mut moe_ff_one,
+                            &mut moe_down_one,
+                            &mut moe_expert_logits,
+                            &mut moe_routed_picks,
+                        );
+                    }
                 }
             } else {
                 let dense_block = &self.weights.blocks[layer_idx];
@@ -17495,11 +17511,12 @@ impl LlamaModel {
             // already on device; never download inside the block), so interior
             // layers pay no hidden H2D/D2H. A non-qualifying layer or a block
             // failure drains the resident `hidden` to host first (below), so the
-            // host body always sees a coherent `hidden`. F32 KV + dense + no-bias +
-            // no-tree + no-rope-scaling only; every other case runs the host path.
+            // host body always sees a coherent `hidden`. A MoE layer runs its routed +
+            // shared experts in the block too (device routing, the step's per-expert
+            // device copies). No-tree + no-rope-scaling only; every other case runs the
+            // host path.
             let dev_ran = 'dev: {
-                if moe_cfg.is_some()
-                    || tree.is_some()
+                if tree.is_some()
                     || self.yarn_mscale != 1.0
                     || rope_interleaved_enabled()
                     || !crate::accel::dev_prefill_enabled()
@@ -17518,18 +17535,53 @@ impl LlamaModel {
                 if !kv.layers[layer_idx].is_device_host_kv() {
                     break 'dev false;
                 }
-                let has_bias =
-                    block.b_q().is_some() || block.b_k().is_some() || block.b_v().is_some();
-                if has_bias {
-                    break 'dev false;
-                }
-                let dense_block = &self.weights.blocks[layer_idx];
-                let dense_ffn = Some((
-                    &dense_block.w_gate,
-                    &dense_block.w_up,
-                    &dense_block.w_down,
-                    d_ff,
-                ));
+                // All three q/k/v biases or none.
+                let qkv_bias = match (block.b_q(), block.b_k(), block.b_v()) {
+                    (None, None, None) => None,
+                    (Some(q), Some(k), Some(v)) => Some((&q[..], &k[..], &v[..])),
+                    _ => break 'dev false,
+                };
+                let (dense_ffn, moe_ffn) = match (&moe_cfg, &self.weights.moe_blocks) {
+                    (Some(mc), Some(mbs)) => {
+                        let b = &mbs[layer_idx];
+                        if !crate::moe::moe_chunk_prefill_applies(b) {
+                            break 'dev false;
+                        }
+                        let shared = match (&b.w_gate_shared, &b.w_up_shared, &b.w_down_shared) {
+                            (Some(g), Some(u), Some(dn)) => Some((g, u, dn)),
+                            _ => None,
+                        };
+                        match crate::accel::make_step_moe(
+                            &b.router,
+                            &b.router_spec,
+                            b.exp_probs_b.as_deref(),
+                            &b.w_gate_exps,
+                            &b.w_up_exps,
+                            &b.w_down_exps,
+                            mc.n_experts as usize,
+                            mc.n_experts_used as usize,
+                            d_ff,
+                            shared,
+                            b.shared_router.as_ref(),
+                            d,
+                        ) {
+                            Some(m) => (None, Some(m)),
+                            None => break 'dev false,
+                        }
+                    }
+                    _ => {
+                        let dense_block = &self.weights.blocks[layer_idx];
+                        (
+                            Some((
+                                &dense_block.w_gate,
+                                &dense_block.w_up,
+                                &dense_block.w_down,
+                                d_ff,
+                            )),
+                            None,
+                        )
+                    }
+                };
                 let window = cfg.swa_window(layer_idx) as u32;
                 let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
                 let geom = HostKvGeom {
@@ -17549,13 +17601,14 @@ impl LlamaModel {
                     block.ffn_norm(),
                     block.q_norm(),
                     block.k_norm(),
-                    has_bias,
+                    qkv_bias,
                     &self.rope_inv_freq,
                     &mut hidden,
                     &mut h_norm,
                     kc,
                     vc,
                     dense_ffn,
+                    moe_ffn,
                     n_heads,
                     n_kv_heads,
                     head_dim,
@@ -17697,24 +17750,38 @@ impl LlamaModel {
             // subset of experts.
             if let Some(moe) = moe_cfg.as_ref() {
                 let mb = &self.weights.moe_blocks.as_ref().unwrap()[layer_idx];
-                for i in 0..n_new {
-                    let n_row = &h_norm[i * d..(i + 1) * d];
-                    let out_row = &mut ffn_out[i * d..(i + 1) * d];
-                    crate::moe::moe_ffn_one_into(
-                        n_row,
+                if crate::moe::moe_chunk_prefill_applies(mb) {
+                    // One batched pass per routed expert over its tokens.
+                    crate::moe::moe_ffn_chunk_into(
+                        &h_norm,
+                        n_new,
                         mb,
                         d,
                         d_ff,
                         moe.n_experts as usize,
                         moe.n_experts_used as usize,
-                        out_row,
-                        &mut moe_gate_one,
-                        &mut moe_up_one,
-                        &mut moe_ff_one,
-                        &mut moe_down_one,
-                        &mut moe_expert_logits,
-                        &mut moe_routed_picks,
+                        &mut ffn_out,
                     );
+                } else {
+                    for i in 0..n_new {
+                        let n_row = &h_norm[i * d..(i + 1) * d];
+                        let out_row = &mut ffn_out[i * d..(i + 1) * d];
+                        crate::moe::moe_ffn_one_into(
+                            n_row,
+                            mb,
+                            d,
+                            d_ff,
+                            moe.n_experts as usize,
+                            moe.n_experts_used as usize,
+                            out_row,
+                            &mut moe_gate_one,
+                            &mut moe_up_one,
+                            &mut moe_ff_one,
+                            &mut moe_down_one,
+                            &mut moe_expert_logits,
+                            &mut moe_routed_picks,
+                        );
+                    }
                 }
             } else {
                 let dense_block = &self.weights.blocks[layer_idx];

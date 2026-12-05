@@ -1045,6 +1045,7 @@ pub fn moe_ffn_chunk_into_parts(
     n_tokens: usize,
     router: &Tensor,
     spec: &RouterSpec,
+    routed_bias: Option<&[f32]>,
     gate_per_expert: &[Tensor],
     up_per_expert: &[Tensor],
     down_per_expert: &[Tensor],
@@ -1071,24 +1072,100 @@ pub fn moe_ffn_chunk_into_parts(
     //    routing itself stays per token (tiny matvec).
     let mut expert_logits = vec![0.0f32; n_experts];
     let mut picks: Vec<(usize, f32)> = Vec::with_capacity(top_k);
-    let mut assignments: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    // Per expert: (token, weight, the pick's slot in the token's pick order).
+    let mut assignments: Vec<Vec<(usize, f32, usize)>> = vec![Vec::new(); n_experts];
     let mut max_group = 0usize;
+    let mut full_picks = true;
     for t in 0..n_tokens {
         let hidden = &hidden_rows[t * d_model..(t + 1) * d_model];
-        // D4+M4: per-arch routing policy; hybrid GGUFs carry no routed bias.
+        // D4+M4: per-arch routing policy + routed bias (DeepSeek-V3
+        // `exp_probs_b`; hybrid GGUFs carry none).
         route_topk_into_spec(
             hidden,
             router,
             n_experts,
             top_k,
             spec,
-            None,
+            routed_bias,
             &mut expert_logits,
             &mut picks,
         );
-        for (e, w) in picks.iter() {
-            assignments[*e].push((t, *w));
+        // Same usage learning as the per-token path (tier sidecar ranking).
+        crate::accel::record_routed_usage(&picks);
+        full_picks &= picks.len() == top_k;
+        for (j, (e, w)) in picks.iter().enumerate() {
+            assignments[*e].push((t, *w, j));
             max_group = max_group.max(assignments[*e].len());
+        }
+    }
+
+    // 2a. Device-resident: the rows go up once, every routed expert's GEMMs and the
+    //     shared expert run back to back on the GPU, one combine (each token's picks
+    //     in pick order, then the shared expert), one download. Falls back to the
+    //     per-expert host loop below when it does not apply.
+    if full_picks {
+        let nk = n_tokens * top_k;
+        let mut perm: Vec<i32> = Vec::with_capacity(nk);
+        let mut combine = vec![0i32; nk];
+        let mut wts = vec![0f32; nk];
+        let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+        for (e, assigned) in assignments.iter().enumerate() {
+            if assigned.is_empty() {
+                continue;
+            }
+            groups.push((perm.len(), assigned.len(), e));
+            for &(t, w, j) in assigned {
+                combine[t * top_k + j] = perm.len() as i32;
+                wts[t * top_k + j] = w;
+                perm.push(t as i32);
+            }
+        }
+        let shared = match (w_gate_shared, w_up_shared, w_down_shared) {
+            (Some(g), Some(u), Some(d)) if !no_shared_expert() => Some((g, u, d)),
+            _ => None,
+        };
+        let shared_scale: Option<Vec<f32>> = shared.map(|_| {
+            (0..n_tokens)
+                .map(|t| match shared_router {
+                    Some(sr) => {
+                        let mut s = [0.0f32; 1];
+                        k::matvec_tensor(
+                            sr,
+                            &hidden_rows[t * d_model..(t + 1) * d_model],
+                            &mut s,
+                            1,
+                            d_model,
+                        );
+                        // Numerically stable sigmoid (as the host path below).
+                        if s[0] >= 0.0 {
+                            1.0 / (1.0 + (-s[0]).exp())
+                        } else {
+                            let e = s[0].exp();
+                            e / (1.0 + e)
+                        }
+                    }
+                    None => 1.0,
+                })
+                .collect()
+        });
+        if crate::accel::try_moe_ffn_prefill_cuda(
+            hidden_rows,
+            n_tokens,
+            d_model,
+            d_ff,
+            top_k,
+            &perm,
+            &combine,
+            &wts,
+            &groups,
+            gate_per_expert,
+            up_per_expert,
+            down_per_expert,
+            shared,
+            shared_scale.as_deref(),
+            out_rows,
+        ) {
+            return;
         }
     }
 
@@ -1110,7 +1187,7 @@ pub fn moe_ffn_chunk_into_parts(
         // read of the expert's weights, which is what the learning
         // cache should count.
         let pin = crate::accel::expert_pin_touch(e, w_gate_e, w_up_e, w_down_e);
-        for (i, (t, _)) in assigned.iter().enumerate() {
+        for (i, (t, _, _)) in assigned.iter().enumerate() {
             x_gather[i * d_model..(i + 1) * d_model]
                 .copy_from_slice(&hidden_rows[t * d_model..(t + 1) * d_model]);
         }
@@ -1145,7 +1222,7 @@ pub fn moe_ffn_chunk_into_parts(
             d_ff,
             g,
         );
-        for (i, (t, w)) in assigned.iter().enumerate() {
+        for (i, (t, w, _)) in assigned.iter().enumerate() {
             let dst = &mut out_rows[t * d_model..(t + 1) * d_model];
             let src = &down_rows[i * d_model..(i + 1) * d_model];
             for j in 0..d_model {
@@ -1232,6 +1309,62 @@ pub fn moe_ffn_chunk_into_parts(
             }
         }
     }
+}
+
+/// [`moe_ffn_chunk_into_parts`] over a dense-attention model's MoE block: the
+/// batched-prefill FFN for a chunk of `n_tokens` rows — route every token, then ONE
+/// batched pass per routed expert over all of its tokens (the prefill GEMMs), instead
+/// of `n_tokens` single-token [`moe_ffn_one_into`] calls (a top-4 model ran
+/// 4 x 3 single-row matvecs per token per layer: 49K host round-trips for a 512-token
+/// prompt on a 24-layer model). Same values up to fp summation order (experts add
+/// into a row in index order, not pick order).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_chunk_into(
+    hidden_rows: &[f32],
+    n_tokens: usize,
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    n_experts: usize,
+    top_k: usize,
+    out_rows: &mut [f32],
+) {
+    moe_ffn_chunk_into_parts(
+        hidden_rows,
+        n_tokens,
+        &block.router,
+        &block.router_spec,
+        block.exp_probs_b.as_deref(),
+        &block.gate_per_expert,
+        &block.up_per_expert,
+        &block.down_per_expert,
+        block.w_gate_shared.as_ref(),
+        block.w_up_shared.as_ref(),
+        block.w_down_shared.as_ref(),
+        block.shared_router.as_ref(),
+        d_model,
+        d_ff,
+        n_experts,
+        top_k,
+        out_rows,
+    );
+}
+
+/// Whether a batched prefill takes [`moe_ffn_chunk_into`] for `block`: the experts
+/// are host tensors the batched dispatch can upload (not promoted into the VRAM
+/// tier, whose grouped device path is per token; not EP-owned), and neither layer
+/// streaming nor the disk-spill redirect (both per-expert, per-token) is armed.
+/// `RUSTLLAMA_MOE_PREFILL_GROUPED=0` keeps the per-token loop.
+pub fn moe_chunk_prefill_applies(block: &LlamaMoeBlockWeights) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON
+        .get_or_init(|| std::env::var("RUSTLLAMA_MOE_PREFILL_GROUPED").map_or(true, |v| v != "0"));
+    on && !crate::accel::multi_gpu_mode_is_expert()
+        && crate::accel::stream_window() == 0
+        && !crate::accel::moe_spill_enabled()
+        && block.gate_per_expert.first().map_or(false, |t| {
+            t.storage.residency() == rustllama_tensor::DeviceBackend::Cpu
+        })
 }
 
 thread_local! {
@@ -1556,6 +1689,7 @@ mod tests {
             n_tokens,
             &router,
             &RouterSpec::default(),
+            None,
             &gates,
             &ups,
             &downs,

@@ -7050,13 +7050,36 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // (0.999/0.02 — NO int8 round-trip, the f32 GEMM is lossless); (2) it must beat
     // the Q8_0 f32 BATCHED matvec on a prefill shape, else "SLOW". Dispatched BELOW
     // the lossy int8-TC Q8_0 GEMM, so it is the fast lossless Q8_0 prefill path when
-    // the TC GEMM is perf-gated off. Fail-closed.
-    #[allow(clippy::never_loop)]
-    for _gemm in 0..1usize {
+    // the TC GEMM is perf-gated off. Fail-closed. `gemm:q5_0_f32` is the same register-
+    // blocked kernel over Q5_0's blocks (the MoE expert down projections of some
+    // Q4_K_M quants), graded the same way.
+    type GemmFn = unsafe fn(
+        &ck::CudaStream,
+        *const std::ffi::c_void,
+        *const f32,
+        *mut f32,
+        usize,
+        usize,
+        usize,
+    ) -> Result<(), ck::CudaError>;
+    let legacy_gemms: [(&str, &str, GemmFn, GemmFn); 2] = [
+        (
+            "gemm:q8_0_f32",
+            "q8_0",
+            ck::gemm_q8_0_f32,
+            ck::matvec_q8_0_packed_f32_batched,
+        ),
+        (
+            "gemm:q5_0_f32",
+            "q5_0",
+            ck::gemm_q5_0_f32,
+            ck::matvec_q5_0_packed_f32_batched,
+        ),
+    ];
+    for &(name, lname, gemm_fn, batched_fn) in &legacy_gemms {
         const GEMM_N: usize = 8;
-        let name = "gemm:q8_0_f32";
-        let layout = LAYOUTS.iter().find(|l| l.name == "q8_0").expect("layout");
-        let cpu = cpu_matvec_for("q8_0");
+        let layout = LAYOUTS.iter().find(|l| l.name == lname).expect("layout");
+        let cpu = cpu_matvec_for(lname);
         let xb_host: Vec<f32> = gen_x(GEMM_N * MV_K, 2025);
         let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
             cu_emit(name, "SKIP", "no-finite-reference");
@@ -7081,7 +7104,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // SAFETY: three live device buffers on `stream` sized for (N,M)/(N,K);
         // the wrapper synchronizes before returning.
         let res = unsafe {
-            ck::gemm_q8_0_f32(
+            gemm_fn(
                 &stream,
                 wb.as_ptr(),
                 xbd.as_ptr() as *const f32,
@@ -7135,17 +7158,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // per call, so the ratios are fair.
         let (t_gemm, t_bit) = unsafe {
             for _ in 0..WARMUP {
-                let _ = ck::gemm_q8_0_f32(&stream, wptr, xptr, optr, PM, PK, PN);
-                let _ = ck::matvec_q8_0_packed_f32_batched(&stream, wptr, xptr, optr, PM, PK, PN);
+                let _ = gemm_fn(&stream, wptr, xptr, optr, PM, PK, PN);
+                let _ = batched_fn(&stream, wptr, xptr, optr, PM, PK, PN);
             }
             let t0 = std::time::Instant::now();
             for _ in 0..ITERS {
-                let _ = ck::gemm_q8_0_f32(&stream, wptr, xptr, optr, PM, PK, PN);
+                let _ = gemm_fn(&stream, wptr, xptr, optr, PM, PK, PN);
             }
             let tg = t0.elapsed().as_secs_f64();
             let t1 = std::time::Instant::now();
             for _ in 0..ITERS {
-                let _ = ck::matvec_q8_0_packed_f32_batched(&stream, wptr, xptr, optr, PM, PK, PN);
+                let _ = batched_fn(&stream, wptr, xptr, optr, PM, PK, PN);
             }
             let tb = t1.elapsed().as_secs_f64();
             (tg, tb)
@@ -7169,15 +7192,32 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.
     // At a short batch (13 / 27 tokens: the register-direct kernel) the stacked q/k/v launch
     // splits K differently from three separate ones, so it is graded to a tight relative
-    // tolerance instead of bits, and SwiGLU (not grouped there) is not part of it.
+    // tolerance instead of bits, and SwiGLU (not grouped there) is not part of it. Up to 64
+    // tokens a lone matrix runs the K-split direct kernel while the grouped launch is the
+    // super-block kernel: the same int8 dots folded in a different f32 order, so 33..64
+    // tokens get the same tolerance. The second shape set is a Qwen1.5-MoE layer's: K 2048,
+    // q/k/v of 2048 rows each, and a 1408-row expert gate/up (a whole number of 64-row
+    // tiles) at the row counts its experts see.
     let mut grp_detail: Vec<String> = Vec::new();
     let mut grp_fail: Option<(&str, String)> = None;
-    for &gn in &[200usize, 13, 27] {
+    let grp_cases: [(usize, usize, [usize; 3], usize); 12] = [
+        (200, 2560, [512, 136, 120], 700),
+        (13, 2560, [512, 136, 120], 700),
+        (27, 2560, [512, 136, 120], 700),
+        (446, 2048, [2048, 2048, 2048], 1408),
+        (37, 2048, [2048, 2048, 2048], 1408),
+        (37, 2560, [512, 136, 120], 700),
+        (33, 2048, [2048, 2048, 2048], 1408),
+        (48, 2048, [2048, 2048, 2048], 1408),
+        (63, 2048, [2048, 2048, 2048], 1408),
+        (64, 2048, [2048, 2048, 2048], 1408),
+        (100, 2048, [2048, 2048, 2048], 1408),
+        (37, 2048, [2048, 2048, 2048], 704),
+    ];
+    for &(gn, gk, ms, mf) in &grp_cases {
         let short = gn <= 32;
+        let tol = gn <= 64;
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
-        let gk = 2560usize;
-        let ms = [512usize, 136, 120];
-        let mf = 700usize;
         let x: Vec<f32> = gen_x(gn * gk, 977);
         let wsrc: Vec<Vec<u8>> = ms
             .iter()
@@ -7259,35 +7299,41 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             &[(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2]), (5, 9, mf)]
                         };
                         // Bits (long batch), or the worst difference relative to the
-                        // matrix's largest output (short batch: float addition order).
+                        // matrix's largest output (up to 64 tokens: float addition order).
                         let mut worst = 0f64;
+                        let mut worst_at = 0usize;
+                        let mut n_diff = 0usize;
                         for &(r, g, m) in pairs {
                             let a = cu_download_f32(&ob[r], gn * m);
                             let b = cu_download_f32(&ob[g], gn * m);
                             let scale = a.iter().fold(0f32, |s, v| s.max(v.abs())).max(1e-6);
                             for (p, q) in a.iter().zip(&b) {
                                 if p.to_bits() != q.to_bits() {
-                                    let rel = if short {
+                                    n_diff += 1;
+                                    let rel = if tol {
                                         ((p - q).abs() / scale) as f64
                                     } else {
                                         ((p - q).abs() / p.abs().max(1e-6)) as f64
                                     };
-                                    worst = worst.max(rel.max(f64::MIN_POSITIVE));
+                                    if rel.max(f64::MIN_POSITIVE) > worst {
+                                        worst = rel.max(f64::MIN_POSITIVE);
+                                        worst_at = r;
+                                    }
                                 }
                             }
                         }
-                        let ok = if short { worst <= 1e-5 } else { worst == 0.0 };
+                        let ok = if tol { worst <= 1e-5 } else { worst == 0.0 };
                         verdict = if ok {
-                            Ok(if short {
+                            Ok(if tol {
                                 format!("n={gn}: within {worst:.1e} of per-matrix launches")
                             } else {
-                                format!("n={gn}: bit-identical to per-matrix launches (qkv 512/136/120, swiglu 700)")
+                                format!("n={gn}: bit-identical to per-matrix launches (qkv {}/{}/{}, swiglu {mf}, k {gk})", ms[0], ms[1], ms[2])
                             })
                         } else {
                             Err((
                                 "MISCOMPUTE",
                                 format!(
-                                    "n={gn}: differs from per-matrix launches: max_rel={worst:.3e}"
+                                    "n={gn} k={gk} swiglu {mf}: differs from per-matrix launches: max_rel={worst:.3e} (output {worst_at}; {n_diff} values differ)"
                                 ),
                             ))
                         };
@@ -7295,6 +7341,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 }
             }
             _ => verdict = Err(("KERNEL_ERR", "device-alloc-failed".into())),
+        }
+        if let Err((st, d)) = &verdict {
+            eprintln!("  [q4_k_group case] {st}: {d}");
         }
         match verdict {
             Ok(d) => grp_detail.push(d),
