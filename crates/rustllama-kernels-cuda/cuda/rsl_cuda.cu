@@ -2926,30 +2926,54 @@ matvec_gen_mmvq_kernel(const unsigned char *w, const float *x, float *out, int M
     rsl_gen_reduce_store<R>(acc, part, out + row0, nrows, tid, nw, accum);
 }
 
-// The fused multi launch of a one-format group (q/k/v, gate/up of these models): the
-// segments' rows in one grid, the standalone kernel's per-row body — bit-identical to it.
-template <int FMT, int R>
+// The fused multi launch of a group (q/k/v, gate/up of these models): the segments' rows in
+// one grid, the standalone kernel's per-row body — bit-identical to it. MIX = 1 / 2: one
+// segment is Q4_K / Q5_K (the v of IQ3_M, Q2_K, Q3_K_M, IQ4_XS models, whose q / k are one of
+// these formats) and runs the standalone Q4_K / Q5_K MMVQ kernel's body — 2 rows a block on
+// warps 0..3, its thread map, rows and stride — while the other warps add exact zeros to the
+// combine, so its rows are that kernel's bits too. Apart, v was its own launch, ramping and
+// draining the GPU for 1024 rows (Qwen3-4B Q2_K: q / k / v 12.8 / 4.7 / 5.5 us).
+template <int FMT, int R, int MIX = 0>
 __global__ void __launch_bounds__(256)
 matvec_gen_multi_kernel(RslMmvqMulti p, const float *x, int K) {
-    __shared__ float part[R * 8];
+    __shared__ float part[(R > 2 ? R : 2) * 8];
     int lb = blockIdx.x;
     const unsigned char *w = p.w[0];
     float *out = p.out[0];
     int m = p.m[0];
+    int kind = p.kind[0];
     if (lb >= p.nblk[0]) {
         lb -= p.nblk[0];
         w = p.w[1];
         out = p.out[1];
         m = p.m[1];
+        kind = p.kind[1];
         if (lb >= p.nblk[1]) {
             lb -= p.nblk[1];
             w = p.w[2];
             out = p.out[2];
             m = p.m[2];
+            kind = p.kind[2];
         }
     }
     const int nw = blockDim.y;
     const int tid = threadIdx.y * 32 + threadIdx.x;
+    if constexpr (MIX != 0) {
+        if (kind < RSL_MMVQ_KIND_GEN0) { // block-uniform
+            const int row0 = lb * 2, nrows = min(2, m - row0), bpr = K / 256;
+            float acc[2] = {0.0f, 0.0f};
+            if (tid < 128) { // warps 0..3
+                if constexpr (MIX == 1)
+                    q4k_mmvq_partial_rows<4, 2>(w + (size_t)row0 * bpr * 144, (size_t)bpr * 144,
+                                                nrows, x, bpr, tid, acc);
+                else
+                    q5k_mmvq_partial_rows<4, 2>(w + (size_t)row0 * bpr * 176, (size_t)bpr * 176,
+                                                nrows, x, bpr, tid, acc);
+            }
+            rsl_gen_reduce_store<2>(acc, part, out + row0, nrows, tid, nw, 0);
+            return;
+        }
+    }
     __shared__ unsigned int g3[FMT == RSL_GEN_IQ3_S ? 512 : 1];
     if constexpr (FMT == RSL_GEN_IQ3_S) rsl_iq3s_grid_stage_b7(g3, tid, 32 * nw);
     const size_t rstride = (size_t)(K / RslGen<FMT>::QK) * RslGen<FMT>::BB;
@@ -3034,10 +3058,14 @@ static void rsl_gen_launch_fmt(rsl_cuda_stream *s, const unsigned char *w, const
 }
 template <int FMT>
 static void rsl_gen_multi_fmt(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigned grid,
-                              const float *x, int K) {
+                              const float *x, int K, int mix) {
     const int R = rsl_gen_rows_n();
     const dim3 b(32, (unsigned)rsl_gen_nw(FMT, K));
-    if (R == 4)
+    if (mix == 1)
+        matvec_gen_multi_kernel<FMT, 4, 1><<<grid, b, 0, s->stream>>>(p, x, K);
+    else if (mix == 2)
+        matvec_gen_multi_kernel<FMT, 4, 2><<<grid, b, 0, s->stream>>>(p, x, K);
+    else if (R == 4)
         matvec_gen_multi_kernel<FMT, 4><<<grid, b, 0, s->stream>>>(p, x, K);
     else if (R == 1)
         matvec_gen_multi_kernel<FMT, 1><<<grid, b, 0, s->stream>>>(p, x, K);
@@ -3075,39 +3103,67 @@ extern "C" int rsl_cuda_matvec_gen_accum_f32(rsl_cuda_stream *s, int fmt, const 
     int rc = 0;
     return rsl_gen_try(s, fmt, w, x, out, M, K, 1, &rc) ? rc : 1;
 }
+static bool rsl_q5k_mmvq_on();
+static int rsl_q5k_rows();
+// A group of one of these formats, or of one of them and a Q4_K or a Q5_K matrix (MIX; see
+// matvec_gen_multi_kernel) — only where that matrix's separate matvec is the 4-warp 2-row
+// MMVQ kernel, the launch has those 4 warps, and the family's rows a block are 4 (the one
+// instantiation kept). 1 = not handled.
 static int rsl_gen_multi(rsl_cuda_stream *s, int n, const void *const *w, const int *kinds,
                          float *const *outs, const int *ms, const float *x, int K) {
-    const int fmt = kinds[0] - RSL_MMVQ_KIND_GEN0;
-    RslMmvqMulti p;
+    int fmt = -1, mix = 0;
+    for (int i = 0; i < n; ++i) {
+        const int kd = kinds[i];
+        if (kd >= RSL_MMVQ_KIND_GEN0) {
+            if (fmt >= 0 && kd - RSL_MMVQ_KIND_GEN0 != fmt) return 1;
+            fmt = kd - RSL_MMVQ_KIND_GEN0;
+        } else if (kd == RSL_MMVQ_KIND_Q4_K || kd == RSL_MMVQ_KIND_Q5_K) {
+            const int mk = kd == RSL_MMVQ_KIND_Q4_K ? 1 : 2;
+            if (mix && mix != mk) return 1;
+            mix = mk;
+        } else {
+            return 1;
+        }
+    }
+    if (fmt < 0) return 1;
     const int R = rsl_gen_rows_n();
+    if (mix && (R != 4 || (K % 256) != 0 || rsl_gen_nw(fmt, K) < 4 ||
+                (mix == 1 ? !rsl_q4k_mmvq_on() || rsl_mmvq_nw(K / 256) != 4 ||
+                                rsl_q4k_solo_rows() != 2
+                          : !rsl_q5k_mmvq_on() || rsl_q5k_rows() != 2)))
+        return 1;
+    RslMmvqMulti p;
     long long total = 0;
     for (int i = 0; i < RSL_MMVQ_MULTI_MAX; ++i) {
         p.w[i] = nullptr;
         p.out[i] = nullptr;
         p.m[i] = 0;
         p.nblk[i] = 0;
-        p.kind[i] = kinds[0];
+        p.kind[i] = RSL_MMVQ_KIND_GEN0 + fmt;
     }
     for (int i = 0; i < n; ++i) {
-        if (kinds[i] != kinds[0] || !outs[i] || !rsl_gen_ok(fmt, w[i], x, ms[i], K)) return 1;
+        const bool gen = kinds[i] >= RSL_MMVQ_KIND_GEN0;
+        if (!outs[i] || (gen ? !rsl_gen_ok(fmt, w[i], x, ms[i], K) : (!w[i] || ms[i] <= 0)))
+            return 1;
         p.w[i] = (const unsigned char *)w[i];
         p.out[i] = outs[i];
         p.m[i] = ms[i];
-        p.nblk[i] = (ms[i] + R - 1) / R;
+        p.nblk[i] = gen ? (ms[i] + R - 1) / R : (ms[i] + 1) / 2;
+        p.kind[i] = kinds[i];
         total += p.nblk[i];
     }
     if (total > 0x7FFFFFFF) return 1;
     cudaSetDevice(s->device);
     const unsigned grid = (unsigned)total;
-#define RSL_GEN_M(F) rsl_gen_multi_fmt<F>(s, p, grid, x, K)
+#define RSL_GEN_M(F) rsl_gen_multi_fmt<F>(s, p, grid, x, K, mix)
     RSL_GEN_SWITCH(fmt, RSL_GEN_M)
 #undef RSL_GEN_M
     return rsl_cuda_check("rsl_cuda_matvec_gen_multi_f32");
 }
 
 // n (1..3) matrices sharing input x (length K). kinds: 0 = Q4_K, 1 = Q6_K (mixed
-// freely), 2 = Q8_0 (every matrix; rsl_q80_multi), RSL_MMVQ_KIND_GEN0 + RSL_GEN_* (every
-// matrix one of those formats; rsl_gen_multi). Returns
+// freely), 2 = Q8_0 (every matrix; rsl_q80_multi), RSL_MMVQ_KIND_GEN0 + RSL_GEN_* (one of
+// those formats, beside it Q4_K or Q5_K matrices — not both; rsl_gen_multi). Returns
 // 0 on a launch, 1 = NOT HANDLED (gate off / unsupported kind or shape — the caller
 // runs its separate matvecs; nothing was launched), else a CUDA error code.
 // Q5_K decode matvecs: RUSTLLAMA_Q5K_MMVQ=0 → the one-thread-per-row matvec again;
@@ -3139,7 +3195,8 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
         n > RSL_MMVQ_MULTI_MAX || K <= 0)
         return 1;
     if (kinds[0] == RSL_MMVQ_KIND_Q8_0) return rsl_q80_multi(s, n, w, kinds, outs, ms, x, K);
-    if (kinds[0] >= RSL_MMVQ_KIND_GEN0) return rsl_gen_multi(s, n, w, kinds, outs, ms, x, K);
+    for (int i = 0; i < n; ++i)
+        if (kinds[i] >= RSL_MMVQ_KIND_GEN0) return rsl_gen_multi(s, n, w, kinds, outs, ms, x, K);
     if ((K % 256) != 0) return 1;
     RslMmvqMulti p;
     long long total = 0; // blocks

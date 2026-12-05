@@ -4321,6 +4321,63 @@ pub unsafe fn matvec_gen_multi_f32(
     }
 }
 
+/// Fused multi-matrix MMVQ decode matvec of a group of one generic-family format with
+/// Q4_K or Q5_K matrices beside it (not both) — the q/k/v of IQ3_M, Q2_K, Q3_K_M and IQ4_XS
+/// models, whose v is Q4_K or Q5_K: 1..=3 matrices `(kind, w, out, m)` sharing `x` (length
+/// `k`), one launch, every row bit-identical to its separate matvec (the Q4_K / Q5_K rows to
+/// the f32 MMVQ kernel's — not W4A8's). A one-format group runs as
+/// [`matvec_gen_multi_f32`]. `Ok(false)` = not handled (no generic-family matrix, another
+/// kind, two generic formats, a gate off, an unsupported shape) — nothing was launched.
+///
+/// # Safety
+/// Each `w` is a live device matrix of its kind, `m` rows by `k`; each `out` holds `m` f32,
+/// `x` holds `k`, all on `stream`'s device.
+pub unsafe fn matvec_gen_mixed_multi_f32(
+    stream: &CudaStream,
+    mats: &[(CudaPackedKind, *const c_void, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+) -> Result<bool, CudaError> {
+    if mats.is_empty() || mats.len() > 3 {
+        return Ok(false);
+    }
+    let mut w = [std::ptr::null::<c_void>(); 3];
+    let mut kinds = [0 as c_int; 3];
+    let mut outs = [std::ptr::null_mut::<f32>(); 3];
+    let mut ms = [0 as c_int; 3];
+    for (i, &(kind, wp, op, m)) in mats.iter().enumerate() {
+        kinds[i] = match (kind, gen_mmvq_fmt(kind)) {
+            (_, Some(f)) => 16 + f as c_int,
+            (CudaPackedKind::Q4_K, None) => 0,
+            (CudaPackedKind::Q5_K, None) => 3,
+            _ => return Ok(false),
+        };
+        w[i] = wp;
+        outs[i] = op;
+        ms[i] = m as c_int;
+    }
+    if kinds[..mats.len()].iter().all(|&c| c < 16) {
+        return Ok(false);
+    }
+    let rc = unsafe {
+        rsl_cuda_matvec_mmvq_multi_f32(
+            stream.raw(),
+            mats.len() as c_int,
+            w.as_ptr(),
+            kinds.as_ptr(),
+            outs.as_ptr(),
+            ms.as_ptr(),
+            x,
+            k as c_int,
+        )
+    };
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
 /// `out += W·x` for a matrix of the generic MMVQ family (`fmt` = [`gen_mmvq_fmt`]), the
 /// FFN down's residual fold. `Ok(false)` = not applicable; nothing launched.
 ///
@@ -10370,14 +10427,21 @@ impl CudaMatvecCache {
                 return true;
             }
         }
-        // A one-format group of the generic MMVQ family (Q4_0 / IQ4_XS / Q3_K ... models).
-        if let Some(fmt) = mats.first().and_then(|m| gen_mmvq_fmt(m.0)) {
-            let kind0 = mats[0].0;
+        // A group of the generic MMVQ family (Q4_0 / IQ4_XS / Q3_K ... models): one format,
+        // or one beside Q4_K / Q5_K matrices (the v of IQ3_M / Q2_K / Q3_K_M / IQ4_XS
+        // models) — not where Q4_K's separate matvec would be the W4A8 kernel.
+        if let Some(kind0) = mats
+            .iter()
+            .map(|m| m.0)
+            .find(|&kd| gen_mmvq_fmt(kd).is_some())
+        {
             let ok = (1..=3).contains(&mats.len())
                 && k > 0
                 && !x_dev.is_null()
                 && mats.iter().all(|&(kind, _, bytes, out, m)| {
-                    kind == kind0
+                    (kind == kind0
+                        || kind == CudaPackedKind::Q5_K
+                        || (kind == CudaPackedKind::Q4_K && !self.q4k_w4a8))
                         && m > 0
                         && !out.is_null()
                         && k % kind.k_alignment() == 0
@@ -10388,14 +10452,19 @@ impl CudaMatvecCache {
                     .iter()
                     .all(|&(_, key, bytes, _, _)| self.ensure_weight(key, bytes))
             {
-                let mut fm = [(std::ptr::null::<c_void>(), std::ptr::null_mut::<f32>(), 0); 3];
-                for (i, &(_, key, _, out, m)) in mats.iter().enumerate() {
-                    fm[i] = (self.weights[&key].ptr as *const c_void, out, m);
+                let mut fm = [(
+                    kind0,
+                    std::ptr::null::<c_void>(),
+                    std::ptr::null_mut::<f32>(),
+                    0,
+                ); 3];
+                for (i, &(kind, key, _, out, m)) in mats.iter().enumerate() {
+                    fm[i] = (kind, self.weights[&key].ptr as *const c_void, out, m);
                 }
                 // SAFETY: cached device weights sized (m,k); x/outs live device pointers on
                 // this stream (the caller's contract).
                 if let Ok(true) =
-                    unsafe { matvec_gen_multi_f32(&self.stream, fmt, &fm[..mats.len()], x_dev, k) }
+                    unsafe { matvec_gen_mixed_multi_f32(&self.stream, &fm[..mats.len()], x_dev, k) }
                 {
                     return true;
                 }

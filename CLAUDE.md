@@ -575,6 +575,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   idle: 5 at K = 2560, whose 10 super-blocks took two passes of 4 warps, the second on one
   warp while three waited at the combine's barrier; `RUSTLLAMA_QX_MMVQ_NW=<n>` pins it; q/k/v
   and gate/up each one multi-matrix launch; graded per format by `matvec:gen_mmvq_multi`).
+  A q/k/v whose v is Q4_K or Q5_K (IQ3_M, Q2_K, Q3_K_M, IQ4_XS models) is ONE launch too: the
+  v segment runs the standalone Q4_K / Q5_K MMVQ body (2 rows a block) on 4 of the block's
+  warps, the rest adding exact zeros to the combine — every row the bits of its separate
+  matvec (`matvec:gen_mmvq_mixed`; not where Q4_K's would be W4A8). Q2_K 185.6 -> 189.9
+  tok/s, IQ3_M 149.8 -> 152.9, Q3_K_M 171.9 -> 173.6, IQ4_XS 168.3 -> 173.6 (llama.cpp
+  170.3; d512 167.8 vs 166.4).
   Q2_K / Q3_K / IQ3_S turn a code into a float with ONE PRMT — the byte under 0.5's
   exponent as the top mantissa bits, `rsl_b7_f32` = 0.5 + b/256 (Q2_K's code times twice its
   scale first, one IMAD per four) — FFMA it, and take 0.5·Σx off once per chunk; their

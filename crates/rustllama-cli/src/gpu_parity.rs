@@ -7061,6 +7061,132 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- The generic MMVQ family beside Q4_K / Q5_K: one fused q/k/v launch ----
+    // IQ3_M / Q2_K / Q3_K_M / IQ4_XS models' q and k are a generic-family format and their v
+    // Q4_K or Q5_K: the fused launch (matvec_gen_mixed_multi_f32) must give every row the
+    // bits of its separate matvec — the v rows the Q4_K / Q5_K MMVQ kernel's — and the rows
+    // are graded vs the CPU reference. 97 v rows (a one-row tail block at 2 rows a block);
+    // K = 2560 (5 warps a block: the Q4_K / Q5_K body on 4, the fifth adding zeros) and
+    // 9728 (4 warps).
+    for &(dt, vt, fk) in &[
+        ("q2_k", "q4_k", 2560usize),
+        ("q2_k", "q4_k", 9728),
+        ("iq3_s", "q4_k", 2560),
+        ("q3_k", "q4_k", 2560),
+        ("q3_k", "q5_k", 2560),
+        ("iq4_xs", "q5_k", 2560),
+        ("q4_0", "q4_k", 2560),
+    ] {
+        let name = format!("matvec:gen_mmvq_mixed:{dt}+{vt}@{fk}");
+        let name = name.as_str();
+        let kind_of = |s: &str| match s {
+            "q4_0" => ck::CudaPackedKind::Q4_0,
+            "iq4_xs" => ck::CudaPackedKind::Iq4_Xs,
+            "q3_k" => ck::CudaPackedKind::Q3_K,
+            "iq3_s" => ck::CudaPackedKind::Iq3_S,
+            "q4_k" => ck::CudaPackedKind::Q4_K,
+            "q5_k" => ck::CudaPackedKind::Q5_K,
+            _ => ck::CudaPackedKind::Q2_K,
+        };
+        if !ck::gen_mmvq_on() {
+            cu_emit(name, "SKIP", "generic MMVQ off (RUSTLLAMA_QX_MMVQ=0)");
+            *counts.entry("SKIP").or_default() += 1;
+            continue;
+        }
+        let shapes: [(&str, usize); 3] = [(dt, 193), (dt, 64), (vt, 97)];
+        let x = gen_x(fk, 5757);
+        let mut ws = Vec::new();
+        let mut cpu_all = Vec::new();
+        for (si, &(t, m)) in shapes.iter().enumerate() {
+            let layout = LAYOUTS.iter().find(|l| l.name == t).expect("layout");
+            let w = gen_quant_bytes(layout, m, fk, 0xBEEF ^ (si as u32 * 7919));
+            let mut r = vec![0f32; m];
+            cpu_matvec_for(t)(&w, &x, &mut r, m, fk);
+            cpu_all.extend_from_slice(&r);
+            ws.push(w);
+        }
+        let total: usize = shapes.iter().map(|s| s.1).sum();
+        let bufs: Vec<_> = ws
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
+            .collect();
+        let (Some(xb), Some(mut fo), Some(mut so)) = (
+            cu_upload_f32(&stream, &x),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+            ck::CudaDeviceBuffer::alloc(&stream, total * 4),
+        ) else {
+            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+            *counts.entry("KERNEL_ERR").or_default() += 1;
+            continue;
+        };
+        if bufs.iter().any(|b| b.is_none()) || !cpu_all.iter().all(|v| v.is_finite()) {
+            cu_emit(name, "SKIP", "alloc-or-nonfinite-ref");
+            *counts.entry("SKIP").or_default() += 1;
+            continue;
+        }
+        let xp = xb.as_ptr() as *const f32;
+        let fp = fo.as_mut_ptr() as *mut f32;
+        let sp = so.as_mut_ptr() as *mut f32;
+        let mut mats = Vec::new();
+        let mut off = 0usize;
+        // SAFETY: every weight buffer is (m, fk) of its kind; fo/so hold `total` f32s; all
+        // live on `stream`. Separate + fused write disjoint row ranges.
+        let res = unsafe {
+            let mut sep: Result<(), ck::CudaError> = Ok(());
+            for (si, &(t, m)) in shapes.iter().enumerate() {
+                let wp = bufs[si].as_ref().unwrap().as_ptr();
+                let op = sp.add(off);
+                mats.push((kind_of(t), wp, fp.add(off), m));
+                if sep.is_ok() {
+                    sep = match t {
+                        "q4_0" => ck::matvec_q4_0_packed_f32(&stream, wp, xp, op, m, fk),
+                        "iq4_xs" => ck::matvec_iq4_xs_packed_f32(&stream, wp, xp, op, m, fk),
+                        "q3_k" => ck::matvec_q3_k_packed_f32(&stream, wp, xp, op, m, fk),
+                        "iq3_s" => ck::matvec_iq3_s_packed_f32(&stream, wp, xp, op, m, fk),
+                        "q4_k" => ck::matvec_q4_k_packed_f32(&stream, wp, xp, op, m, fk),
+                        "q5_k" => ck::matvec_q5_k_packed_f32(&stream, wp, xp, op, m, fk),
+                        _ => ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk),
+                    };
+                }
+                off += m;
+            }
+            sep.and_then(|()| ck::matvec_gen_mixed_multi_f32(&stream, &mats, xp, fk))
+        };
+        match res {
+            Err(e) => {
+                cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+            }
+            Ok(false) => {
+                cu_emit(
+                    name,
+                    "SKIP",
+                    "fusion off / not applicable (RUSTLLAMA_MMVQ_FUSE=0, Q4_K / Q5_K rows env)",
+                );
+                *counts.entry("SKIP").or_default() += 1;
+            }
+            Ok(true) => {
+                let fused = cu_download_f32(&fo, total);
+                let sep = cu_download_f32(&so, total);
+                let ndiff = fused
+                    .iter()
+                    .zip(&sep)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                if ndiff != 0 {
+                    cu_emit(
+                        name,
+                        "MISCOMPUTE",
+                        &format!("{ndiff}/{total} fused differ from separate"),
+                    );
+                    *counts.entry("MISCOMPUTE").or_default() += 1;
+                } else {
+                    cu_grade(name, &sep, &cpu_all, 0.999, 0.02, &mut counts);
+                }
+            }
+        }
+    }
+
     // ---- Q8_0 MMVQ: fused multi launch + the residual-accumulating form ----
     // Q8_0 models' q/k/v run as ONE launch of the Q8_0 MMVQ body (matvec_q80_multi_f32):
     // it must be BIT-IDENTICAL to the separate Q8_0 matvecs (same per-row body and rows a
