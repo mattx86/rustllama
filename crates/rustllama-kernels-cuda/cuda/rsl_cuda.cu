@@ -10120,6 +10120,60 @@ __global__ void moe_route_topk_kernel(const float *__restrict__ x,
                       wts);
 }
 
+// The decode router (one row) at full width: a warp per logit read the router (61 rows of
+// 2048 floats on Qwen1.5-MoE, from DRAM — the step's other weights evict it) on ONE SM in
+// 4-byte loads: 45 us a layer, a seventh of the token. Here 8 threads a logit, thread m
+// holding the warp form's lane sums 4m .. 4m + 3 (one float4 a step, in the same order),
+// 128 logits in flight in a 1024-thread block; the shuffle tree's pairs (lane l + 16, + 8,
+// + 4 across threads — xor 4, 2, 1 — then + 2, + 1 inside one) are the same: the same
+// bits. Needs d % 32 == 0 and 16-byte aligned rows.
+__global__ void __launch_bounds__(1024)
+    moe_route_one_kernel(const float *__restrict__ x, const float *__restrict__ router,
+                         const float *__restrict__ sel_bias,
+                         const float *__restrict__ shared_gate, int n_exp, int d, int top_k,
+                         int gating_sigmoid, int norm_topk, float wscale,
+                         int *__restrict__ ids, float *__restrict__ wts,
+                         float *__restrict__ shared_scale) {
+    extern __shared__ float score[]; // [n_exp]
+    const int tid = threadIdx.x, m = tid & 7, nj = d / 32;
+    const int n_dot = n_exp + (shared_gate ? 1 : 0);
+    const float4 *x4 = reinterpret_cast<const float4 *>(x) + m;
+    // A warp's four groups take logits eb .. eb + 3 together (the shuffles need the warp).
+    for (int eb = (tid >> 5) * 4; eb < n_dot; eb += (blockDim.x >> 3)) {
+        const int e = eb + ((tid >> 3) & 3), ec = min(e, n_dot - 1);
+        const float4 *w4 =
+            reinterpret_cast<const float4 *>(ec < n_exp ? router + (size_t)ec * d : shared_gate) +
+            m;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll 8
+        for (int j = 0; j < nj; ++j) {
+            const float4 wv = __ldg(w4 + 8 * j), xv = __ldg(x4 + 8 * j);
+            a0 += wv.x * xv.x;
+            a1 += wv.y * xv.y;
+            a2 += wv.z * xv.z;
+            a3 += wv.w * xv.w;
+        }
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+            a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+            a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+            a3 += __shfl_xor_sync(0xffffffffu, a3, o);
+        }
+        const float a = (a0 + a2) + (a1 + a3);
+        if (m == 0 && e < n_dot) {
+            if (e < n_exp)
+                score[e] = a;
+            else
+                *shared_scale = moe_shared_sigmoid(a);
+        }
+    }
+    __syncthreads();
+    if (tid >= 32) return;
+    moe_topk_row_warp(score, n_exp, top_k, gating_sigmoid, norm_topk, wscale, sel_bias, ids,
+                      wts);
+}
+
 // The prefill router: a block per 8 rows, each warp an 8-row x 8-expert register tile of
 // logits over 64 expert slots at a time (the shared gate is the slot after the last
 // expert), then a warp per row runs moe_topk_row_warp. Each logit is still the decode
@@ -10248,9 +10302,15 @@ extern "C" int rsl_cuda_moe_route_topk(rsl_cuda_stream *s, const float *x,
         (shared_gate && !shared_scale))
         return -1;
     cudaSetDevice(s->device);
-    moe_route_topk_kernel<<<1, 256, (size_t)n_exp * sizeof(float), s->stream>>>(
-        x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
-        ids, wts, shared_scale);
+    const bool al = (((uintptr_t)x | (uintptr_t)router | (uintptr_t)shared_gate) & 15) == 0;
+    if (d % 32 == 0 && al)
+        moe_route_one_kernel<<<1, 1024, (size_t)n_exp * sizeof(float), s->stream>>>(
+            x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
+            ids, wts, shared_scale);
+    else
+        moe_route_topk_kernel<<<1, 256, (size_t)n_exp * sizeof(float), s->stream>>>(
+            x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
+            ids, wts, shared_scale);
     return rsl_cuda_check("rsl_cuda_moe_route_topk");
 }
 
@@ -10410,6 +10470,115 @@ __global__ void moe_step_down_kernel(const unsigned char *const *__restrict__ do
     }
 }
 
+// Lane m's slice (of 8) of one 32-weight Q8_0 / Q5_0 / Q4_0 block `blk` (2-byte aligned:
+// 34 / 22 / 18 bytes): Q8_0 weights 4m .. 4m + 3, Q5_0 / Q4_0 the two quant bytes 2m,
+// 2m + 1 (weights 2m, 2m + 1 and 2m + 16, 2m + 17). 16-bit loads (the blocks are only
+// 2-byte aligned). `xv` is the slice's activations (moe_q32_slice_x). Returns
+// d * sum(q * x) over the slice.
+template <int KIND>
+__device__ __forceinline__ float4 moe_q32_slice_x(const float *__restrict__ x, int m) {
+    if constexpr (KIND == 1) return __ldg(reinterpret_cast<const float4 *>(x) + m);
+    const float2 l = __ldg(reinterpret_cast<const float2 *>(x) + m);
+    const float2 h = __ldg(reinterpret_cast<const float2 *>(x + 16) + m);
+    return make_float4(l.x, l.y, h.x, h.y);
+}
+
+template <int KIND>
+__device__ __forceinline__ float moe_q32_slice_dot(const unsigned char *blk, float4 xv, int m) {
+    const unsigned short *p = reinterpret_cast<const unsigned short *>(blk);
+    const float d = rsl_f16_bits_to_f32(__ldg(p));
+    float s = 0.0f;
+    if constexpr (KIND == 1) { // Q8_0: d, 32 x i8
+        const unsigned q = (unsigned)__ldg(p + 1 + 2 * m) | ((unsigned)__ldg(p + 2 + 2 * m) << 16);
+        s += (float)(signed char)(q & 0xFFu) * xv.x;
+        s += (float)(signed char)((q >> 8) & 0xFFu) * xv.y;
+        s += (float)(signed char)((q >> 16) & 0xFFu) * xv.z;
+        s += (float)(signed char)(q >> 24) * xv.w;
+    } else {
+        // Q5_0: d, qh (bit 4 of weight i), 16 x (lo | hi << 4); Q4_0: d, 16 x (lo | hi << 4).
+        constexpr int QS = KIND == 3 ? 3 : 1; // the quant bytes, in 16-bit words
+        const unsigned qs = __ldg(p + QS + m);
+        const float2 xl = make_float2(xv.x, xv.y), xh = make_float2(xv.z, xv.w);
+        int l0 = (int)(qs & 0x0Fu), l1 = (int)((qs >> 8) & 0x0Fu);
+        int h0 = (int)((qs >> 4) & 0x0Fu), h1 = (int)((qs >> 12) & 0x0Fu);
+        if constexpr (KIND == 3) {
+            const unsigned qh = (unsigned)__ldg(p + 1) | ((unsigned)__ldg(p + 2) << 16);
+            l0 |= (int)((qh >> (2 * m)) & 1u) << 4;
+            l1 |= (int)((qh >> (2 * m + 1)) & 1u) << 4;
+            h0 |= (int)((qh >> (2 * m + 16)) & 1u) << 4;
+            h1 |= (int)((qh >> (2 * m + 17)) & 1u) << 4;
+            l0 -= 16, l1 -= 16, h0 -= 16, h1 -= 16;
+        } else {
+            static_assert(KIND == 4, "Q8_0 / Q5_0 / Q4_0");
+            l0 -= 8, l1 -= 8, h0 -= 8, h1 -= 8;
+        }
+        s += (float)l0 * xl.x;
+        s += (float)l1 * xl.y;
+        s += (float)h0 * xh.x;
+        s += (float)h1 * xh.y;
+    }
+    return d * s;
+}
+
+// moe_step_down_kernel for the 32-weight block kinds (Q8_0 / Q5_0 / Q4_0): a warp per R
+// adjacent output rows (sharing each activation load), 8 lanes a block, four consecutive
+// blocks a step — so a step's weight bytes, scales and activations are contiguous across
+// the lanes. Lane t = weight t of one block (the generic form) issued 8 byte loads per
+// lane per block: load-pipe bound (88%), 68 us for ~10 MB a layer on Qwen1.5-MoE; a block
+// per lane cut the loads but each touched ~9 cache lines (34-byte stride across lanes): 47
+// us; one row a warp, 40 us (1.33 waves, latency-bound); two, 30 us. Reassociated (slice sums, then
+// the picks' weighted lane partials, then the warp): graded vs the CPU by `step:moe`.
+template <int KIND, int R>
+__global__ void moe_step_down_q32_kernel(const unsigned char *const *__restrict__ down_tab,
+                                         const int *__restrict__ ids,
+                                         const float *__restrict__ wts,
+                                         const float *__restrict__ ff,
+                                         const float *__restrict__ shared_out,
+                                         const float *__restrict__ shared_scale,
+                                         float *__restrict__ hidden, int d_model, int d_ff,
+                                         int top_k) {
+    constexpr int BPB = rsl_moe_kind<KIND>::BPB;
+    const int c0 = R * (blockIdx.x * blockDim.y + threadIdx.y);
+    if (c0 >= d_model) return;
+    const int lane = threadIdx.x, m = lane & 7, g = lane >> 3;
+    const int bpr = d_ff / 32;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int j = 0; j < top_k; ++j) {
+        // Rows past d_model repeat the last (dropped).
+        const unsigned char *r0 = down_tab[ids[j]];
+        const unsigned char *rw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) rw[r] = r0 + (size_t)min(c0 + r, d_model - 1) * bpr * BPB;
+        const float *xj = ff + (size_t)j * d_ff;
+        float p[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) p[r] = 0.0f;
+#pragma unroll 4
+        for (int b = g; b < bpr; b += 4) {
+            const float4 xv = moe_q32_slice_x<KIND>(xj + b * 32, m);
+#pragma unroll
+            for (int r = 0; r < R; ++r) p[r] += moe_q32_slice_dot<KIND>(rw[r] + b * BPB, xv, m);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] += wts[j] * p[r];
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        for (int o = 16; o > 0; o >>= 1) acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], o);
+    if (lane == 0) {
+        const float ss = shared_scale ? *shared_scale : 1.0f;
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (c0 + r < d_model) {
+                float a = acc[r];
+                if (shared_out) a += ss * shared_out[c0 + r];
+                hidden[c0 + r] += a;
+            }
+    }
+}
+
 extern "C" int rsl_cuda_moe_step_gate_up(rsl_cuda_stream *s, int kind, const void *gate_tab,
                                          const void *up_tab, const int *ids, const float *x,
                                          float *ff, int top_k, int d_ff, int d_model) {
@@ -10433,6 +10602,7 @@ extern "C" int rsl_cuda_moe_step_gate_up(rsl_cuda_stream *s, int kind, const voi
     return rsl_cuda_check("rsl_cuda_moe_step_gate_up");
 }
 
+#define RSL_DOWN_R 2
 extern "C" int rsl_cuda_moe_step_down(rsl_cuda_stream *s, int kind, const void *down_tab,
                                       const int *ids, const float *wts, const float *ff,
                                       const float *shared_out, const float *shared_scale,
@@ -10444,14 +10614,18 @@ extern "C" int rsl_cuda_moe_step_down(rsl_cuda_stream *s, int kind, const void *
     cudaSetDevice(s->device);
     dim3 block(32, 8);
     dim3 grid((unsigned)((d_model + 7) / 8));
+    // The 32-block kinds: RSL_DOWN_R rows a warp, 8 warps a block (4 rows a warp in 4-warp
+    // blocks: 47 us — too few warps to cover the latency).
+    dim3 block2(32, 8);
+    dim3 grid2((unsigned)((d_model + 8 * RSL_DOWN_R - 1) / (8 * RSL_DOWN_R)));
     typedef const unsigned char *const *tab_t;
     tab_t w = (tab_t)down_tab;
     switch (kind) {
     case 0: moe_step_down_kernel<0><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
-    case 1: moe_step_down_kernel<1><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+    case 1: moe_step_down_q32_kernel<1, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
     case 2: moe_step_down_kernel<2><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
-    case 3: moe_step_down_kernel<3><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
-    case 4: moe_step_down_kernel<4><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+    case 3: moe_step_down_q32_kernel<3, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+    case 4: moe_step_down_q32_kernel<4, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_down");

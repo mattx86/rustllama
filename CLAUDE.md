@@ -609,7 +609,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   split each GPU runs its own stage's step graph (`step_stages` in
   `llama_arch.rs`), hidden handed over through the host. q/k/v biases ride the
   step graph too. Qwen1.5-MoE-A2.7B on 2× RTX 3070 Ti (`multi_gpu = "pp"`):
-  decode 3.9 → 143 tok/s, greedy output identical to the per-layer path.
+  decode 3.9 → 143 tok/s, greedy output identical to the per-layer path. The step's
+  router runs 1024 threads wide (`moe_route_one_kernel`: 8 threads a logit, float4 loads,
+  the same bits — one 256-thread block on one SM was 45 us a layer) and the Q8_0 / Q5_0 /
+  Q4_0 expert downs 8 lanes a block, two rows a warp (`moe_step_down_q32_kernel`,
+  reassociated; the lane-per-weight form was load-pipe bound, 68 → 30 us): 154 → 206
+  tok/s (llama.cpp 219).
   Pipeline stages are now split BUDGET-PROPORTIONALLY (`balance_stages` in
   `multi_gpu.rs`; the greedy fill packed GPU 0 to its budget and OOM'd it), and a
   weight the plan puts on another GPU never falls through to GPU 0's cache
