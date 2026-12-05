@@ -493,6 +493,21 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   recorded after the staging kernels and the block only joins the helper at layer end,
   so the host never waits on the main stream inside the layer loop — GPU idle in an
   8-token prefill 3 ms -> 0.8 ms, 10.98 -> 10.40 ms).
+- `RUSTLLAMA_PREFILL_KV_DRAIN_DEFER=0` — join that drain at its own layer's end again
+  (default: it keeps running into the NEXT layer's block, which joins it just before
+  submitting its own — so it overlaps that block's norm and q/k/v GEMMs too; the blocks
+  alternate between two staging slots, the second allocated only once a drain is left
+  running. The prefill forward's `DecodeKvDrainGuard` joins the last one; a re-seed of
+  the slabs it writes, a mirror reset, a decode step and a failed block (redone on the
+  host into the same slabs) join it first. Packed q8_0 / q4_0 slabs are still joined in
+  the block: the job encodes through the slab's codec, which lives for the call only).
+  `RUSTLLAMA_PREFILL_KV_DRAIN_PINNED=0` — let the drain copy straight into the pageable
+  host slabs again (default: DMA into the helper's page-locked bounce buffer, then the
+  helper copies each head's row into the slab, K's while V's DMA runs — a pageable D2H
+  ran ~3 GB/s here, and issued from the helper thread it held up the main thread's
+  launches: deferred without the bounce, pp2048 was 104 ms). Qwen3-0.6B Q8_0 on an RTX
+  3070 Ti, both on vs both off: pp128 7.85 -> 5.65 ms, pp512 23.6 -> 18.4 (llama.cpp
+  19.4), pp2048 71.6 -> 67.7 (77.8).
 - `RUSTLLAMA_PREFILL_LAST=0` — prefill the prompt minus its last token and run that token
   through a decode forward to get the first completion token (default: where the batched
   contiguous prefill applies it takes the whole prompt and the first token is sampled from

@@ -17495,6 +17495,9 @@ impl LlamaModel {
                 }
             };
 
+        // The device-resident blocks leave each layer's K/V drain into the host cache
+        // running into the next layer; this waits for the last of them on every way out.
+        let _kv_drain = crate::accel::DecodeKvDrainGuard;
         for (layer_idx, block) in attn_views
             .iter()
             .take(if step_graph_ran { 0 } else { n_layers_used })

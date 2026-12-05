@@ -13016,6 +13016,14 @@ pub fn try_prefill_attn_block_cuda_f32(
         )
     };
     ck::phase_prof::host_lap(&mut hmark, 2);
+    // The block leaves its K/V drain running into the host slabs (the next block's
+    // submit, or the prefill forward's DecodeKvDrainGuard, joins it). A failed block's
+    // layer is redone on the host into those same slabs: join it now.
+    if !ok {
+        g.join_decode_drain();
+    } else if g.decode_drain_pending() && device < 32 {
+        DECODE_DRAIN_PENDING.fetch_or(1 << device, std::sync::atomic::Ordering::AcqRel);
+    }
     if ok {
         if !download_hidden {
             PREFILL_HIDDEN_DEV.store(device, std::sync::atomic::Ordering::Relaxed);
@@ -13423,8 +13431,9 @@ pub fn cuda_join_decode_drains() {
     }
 }
 
-/// Held by a decode forward that lets its steps defer their K/V scatter: dropping it
-/// (on every exit path) waits for them, so nothing outside the forward sees a host
+/// Held by a decode forward that lets its steps defer their K/V scatter, and by the
+/// prefill forward whose device-resident blocks leave their K/V drain running: dropping
+/// it (on every exit path) waits for them, so nothing outside the forward sees a host
 /// cache being written.
 pub struct DecodeKvDrainGuard;
 
