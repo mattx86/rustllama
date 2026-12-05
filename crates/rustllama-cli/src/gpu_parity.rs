@@ -6882,7 +6882,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
     // ---- The generic MMVQ family: standalone, a fused one-format group, accum ----
     // The decode matvecs of the formats with no MMVQ kernel of their own (Q4_0, Q4_1, Q5_0,
-    // Q5_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K): the fused q/k/v launch must be BIT-IDENTICAL to the
+    // Q5_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K, IQ3_S): the fused q/k/v launch must be BIT-IDENTICAL to the
     // separate matvecs, `out += W·x` equal to the matvec's output added to the old values,
     // and the matvecs graded vs the CPU reference. 193 rows (tail blocks at 2 and 4 rows a
     // block); K = 2560 and, for the 32-weight blocks, 1408 (44 blocks a row, not a multiple
@@ -6899,6 +6899,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         ("iq4_xs", 2560),
         ("q3_k", 2560),
         ("q2_k", 2560),
+        ("iq3_s", 2560),
     ] {
         let name = format!("matvec:gen_mmvq_multi:{dt}@{fk}");
         let name = name.as_str();
@@ -6910,6 +6911,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             "iq4_nl" => ck::CudaPackedKind::Iq4_Nl,
             "iq4_xs" => ck::CudaPackedKind::Iq4_Xs,
             "q3_k" => ck::CudaPackedKind::Q3_K,
+            "iq3_s" => ck::CudaPackedKind::Iq3_S,
             _ => ck::CudaPackedKind::Q2_K,
         };
         let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
@@ -6988,6 +6990,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         }
                         ck::CudaPackedKind::Q3_K => {
                             ck::matvec_q3_k_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Iq3_S => {
+                            ck::matvec_iq3_s_packed_f32(&stream, wp, xp, op, m, fk)
                         }
                         _ => ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk),
                     };
@@ -9652,7 +9657,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     }
 
     // ---- raw-block int8 tensor-core GEMM (verdict: gemm:raw_w8a8_tc, W8A8 LOSSY) ----
-    // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill straight off the GGUF blocks
+    // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K prefill straight off the GGUF
+    // blocks
     // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
     // add their block minimum times the activation sum in the fold). Per format: (1) every
     // batch-size class — the register-direct kernel's one, two and three token fragments and
@@ -9660,7 +9666,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // tiles, forced onto the short batches and with its tail tiles stream-K split — at a full
     // and a ragged (200-row) shape, within the fair W8A8 reference's tolerance
     // (int8-round-tripped activations through the format's CPU matvec); (2) faster than the
-    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the seven formats.
+    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the nine formats.
     #[allow(clippy::never_loop)]
     'raw: for _tc in 0..1usize {
         let name = "gemm:raw_w8a8_tc";
@@ -9676,7 +9682,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             usize,
             usize,
         ) -> Result<(), ck::CudaError>;
-        let fmts: [(&str, ck::CudaPackedKind, Bmv); 7] = [
+        let fmts: [(&str, ck::CudaPackedKind, Bmv); 9] = [
             (
                 "q4_0",
                 ck::CudaPackedKind::Q4_0,
@@ -9711,6 +9717,16 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 "q5_1",
                 ck::CudaPackedKind::Q5_1,
                 ck::matvec_q5_1_packed_f32_batched,
+            ),
+            (
+                "iq3_s",
+                ck::CudaPackedKind::Iq3_S,
+                ck::matvec_iq3_s_packed_f32_batched,
+            ),
+            (
+                "q2_k",
+                ck::CudaPackedKind::Q2_K,
+                ck::matvec_q2_k_packed_f32_batched,
             ),
         ];
         let mut failed: Option<(&str, String)> = None;

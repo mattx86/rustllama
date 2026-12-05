@@ -568,24 +568,36 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   pp8 8.83 / 8.70 ms, pp16 9.4 / 9.9, pp32 12.9 / 13.5, pp128 23.9 / 30.2, pp512 86.9 /
   85.6, pp2048 361 / 358; pp24 (11.7 / 10.3) and pp48 (18.2 / 15.65) still behind.
 - `RUSTLLAMA_QX_MMVQ=0` — the decode matvecs of the formats with no MMVQ kernel of their
-  own (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K) on the row-dot kernels
+  own (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K / IQ3_S) on the row-dot kernels
   again (default: one generic MMVQ family over the raw blocks, `RslGen<FMT>` — the Q4_K
   MMVQ layout, 4-warp blocks, `RUSTLLAMA_QX_MMVQ_ROWS=1|2|4` rows a block, default 2, the
   same bits; q/k/v and gate/up each one multi-matrix launch; graded per format by
   `matvec:gen_mmvq_multi`). Qwen3-4B decode d0 / d512 vs llama.cpp: Q4_0 33.4 -> 175.0 /
   168.9 tok/s (169.3 / 165.0), IQ4_XS 21.1 -> 164.9 / 159.9 (170.1 / 166.1), Q3_K_M
-  66.1 -> 154.1 / 149.4 (157.1 / 153.7).
-- `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill on
-  the batched matvec again (default on sm_80+, K % 256 == 0 — Q3_K: % 512: int8 tensor
+  66.1 -> 154.1 / 149.4 (157.1 / 153.7). IQ3_S (IQ3_M models) reads its 512-word grid —
+  a 9-bit gather per four weights — from a shared-memory copy staged each block (a
+  bank-conflicted LDS serves random gathers several times faster than divergent L1 lines),
+  each value's sign an XOR of 0xFE onto the odd magnitude: IQ3_M 27.7 -> 133.5 tok/s
+  (llama.cpp 157.3).
+- `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K
+  prefill on the batched matvec again (default on sm_80+, K % 256 == 0 — Q3_K / IQ3_S: % 512: int8 tensor
   cores straight off the GGUF blocks, each kernel decoding them into its int8 slab as it
   stages — NO repacked copy; register-direct to 48 tokens, warp-specialized + stream-K
   past that). Q4_1 / Q5_1's `m` is folded as `m * xs * (sum of the int8 activations)` from
   the quantizer's per-32 sums (the Q4_K min term); Q3_K's per-16 scale goes INTO the int8
   (the scale NEGATED times the signed 3-bit value stays in [-128, 124]; un-negated it
   reaches +128 at the quantizer's extreme scale), so its fold is the 32-weight formats'
-  with `-d`. LOSSY (int8 activations): verdict `gemm:raw_w8a8_tc`, fair W8A8
+  with `-d`. IQ3_S: a grid gather (the grid staged in shared memory each block) and a sign
+  XOR give int8 in [-15, 15], IQ4_XS's per-32 scale shape. Q2_K: the int8 is sc * q (<= 45,
+  fold scale d) and its per-16 minimums take a SECOND MMA a sub-block — A = each row's group
+  minimum copied into every byte of the group's operand registers, its integer dot folded
+  with -dmin (a SPLIT format: the lane that decodes an A chunk consumes it, so the
+  minimums stay in its registers; the warp-specialized producers stage them in the f16
+  scale space). LOSSY (int8 activations): verdict `gemm:raw_w8a8_tc`, fair W8A8
   reference across batch sizes AND faster than the matvec. Qwen3-4B pp512: Q4_0 8.5 s ->
-  75.3 ms (llama.cpp 79.9), IQ4_XS 26.9 s -> 77.0 ms (73.9), Q3_K_M 80.1 (92.4). These
+  75.3 ms (llama.cpp 79.9), IQ4_XS 26.9 s -> 77.0 ms (73.9), Q3_K_M 80.1 (92.4), IQ3_M
+  41.9 s -> 76.1 ms (87.3; pp8 270 -> 10.3 ms vs 9.3, pp2048 323 vs 365), Q2_K 3.48 s ->
+  94.4 ms (106.9; pp8 54.2 -> 9.4 ms vs 12.5, pp2048 393 vs 443). These
   kernels (and the register-direct Q8_0 / Q6_K one) hold the weights in the m16n8k32
   A-fragment order — a lane's four operand registers one 16-byte chunk, XOR-swizzled over
   the banks — so a fragment is one LDS.128 straight into the MMA (the row-major slab took

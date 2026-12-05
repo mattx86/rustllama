@@ -478,8 +478,8 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
-    // Raw-block prefill GEMM (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K: `fmt` = the gen_mmvq_fmt
-    // code),
+    // Raw-block prefill GEMM (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K: `fmt` =
+    // the gen_mmvq_fmt code),
     // int8 tensor cores off the GGUF blocks (W8A8, lossy). 1 = not handled here.
     fn rsl_cuda_gemm_raw_w8a8(
         s: *mut RslCudaStreamRaw,
@@ -654,7 +654,7 @@ extern "C" {
     ) -> c_int;
     fn rsl_cuda_q5_k_mmvq_on() -> c_int;
     // The generic MMVQ decode family (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K /
-    // Q2_K; `fmt` = gen_mmvq_fmt): out += W·x (0 = done, 1 = not applicable, -1 = error);
+    // Q2_K / IQ3_S; `fmt` = gen_mmvq_fmt): out += W·x (0 = done, 1 = not applicable, -1 = error);
     // whether it is on.
     fn rsl_cuda_matvec_gen_accum_f32(
         s: *mut RslCudaStreamRaw,
@@ -4264,6 +4264,7 @@ pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
         CudaPackedKind::Iq4_Xs => Some(5),
         CudaPackedKind::Q3_K => Some(6),
         CudaPackedKind::Q2_K => Some(7),
+        CudaPackedKind::Iq3_S => Some(8),
         _ => None,
     }
 }
@@ -4289,7 +4290,7 @@ pub unsafe fn matvec_gen_multi_f32(
     x: *const f32,
     k: usize,
 ) -> Result<bool, CudaError> {
-    if mats.is_empty() || mats.len() > 3 || !(0..8).contains(&fmt) {
+    if mats.is_empty() || mats.len() > 3 || !(0..9).contains(&fmt) {
         return Ok(false);
     }
     let mut w = [std::ptr::null::<c_void>(); 3];
@@ -5013,7 +5014,8 @@ pub unsafe fn gemm_q5_k_w8a8_tc(
 
 /// The kinds the raw-block int8 prefill GEMM ([`gemm_raw_w8a8`]) takes, as its format code:
 /// the formats whose every value (Q3_K: times its per-16 scale; Q4_1 / Q5_1: less the
-/// block minimum) is an exact int8.
+/// block minimum; IQ3_S: a signed grid magnitude; Q2_K: times its per-16 scale, the per-16
+/// minimums through a second MMA) is an exact int8.
 pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
     match kind {
         CudaPackedKind::Q4_0
@@ -5022,16 +5024,19 @@ pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
         | CudaPackedKind::Q5_1
         | CudaPackedKind::Iq4_Nl
         | CudaPackedKind::Iq4_Xs
-        | CudaPackedKind::Q3_K => gen_mmvq_fmt(kind),
+        | CudaPackedKind::Q3_K
+        | CudaPackedKind::Q2_K
+        | CudaPackedKind::Iq3_S => gen_mmvq_fmt(kind),
         _ => None,
     }
 }
 
-/// Prefill GEMM for Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K weights: int8 tensor cores
+/// Prefill GEMM for Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K weights: int8
+/// tensor cores
 /// straight off the GGUF blocks, each kernel decoding them into its int8 slab as it stages (no repacked
 /// copy of the weight). The register-direct kernel up to 48 tokens, the warp-specialized
 /// one past that. W8A8, LOSSY — gated by the `gemm:raw_w8a8_tc` verdict. `Ok(false)` = not
-/// handled (another kind, pre-sm_80, K % 256 != 0 — Q3_K: % 512 —, `RUSTLLAMA_GEMM_RAW=0`): nothing
+/// handled (another kind, pre-sm_80, K % 256 != 0 — Q3_K / IQ3_S: % 512 —, `RUSTLLAMA_GEMM_RAW=0`): nothing
 /// launched, run the batched matvec.
 ///
 /// SAFETY: `w` is a live device copy of the `[m, k]` weight, `x` `[n, k]` and `out`
@@ -11211,8 +11216,9 @@ impl CudaMatvecCache {
             return false;
         }
         let w_ptr = self.weights[&weight_key].ptr;
-        // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K: the raw-block int8 GEMM where it applies
-        // (sm_80+, K % 256 — Q3_K: % 512); `Ok(false)` launched nothing, so the per-kind arms below run.
+        // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K: the raw-block int8 GEMM
+        // where it applies (sm_80+, K % 256 — Q3_K / IQ3_S: % 512); `Ok(false)` launched nothing,
+        // so the per-kind arms below run.
         if self.prefill_raw_w8a8 && k % 256 == 0 && raw_w8a8_fmt(kind).is_some() {
             // SAFETY: as below.
             match unsafe { gemm_raw_w8a8(&self.stream, kind, w_ptr, x_dev, out_dev, m, k, n) } {

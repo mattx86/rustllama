@@ -1373,7 +1373,7 @@ fn q5k_w8a8_tc_enabled() -> bool {
     *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q5K_W8A8_TC) && cuda_active())
 }
 
-/// **AUTOMATIC** — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K prefill batches on the raw-block
+/// **AUTOMATIC** — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K prefill batches on the raw-block
 /// int8 GEMM where `gemm:raw_w8a8_tc` passed: correct against the fair W8A8 reference AND faster
 /// than the re-streaming batched matvec. Fail-closed; cached.
 fn raw_w8a8_tc_enabled() -> bool {
