@@ -632,6 +632,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   graph does (`pipeline_stage_local`) — with model-wide numbers every request threw
   the decode mirrors away. Qwen1.5-MoE-A2.7B on 2× RTX 3070 Ti: pp512 7.55 s →
   0.32 s, decode 130 → 141 tok/s (the prefill leaves the decode mirrors filled).
+  `RUSTLLAMA_GEMM_MOE_GROUPED=0|1` — run that layer's experts one launch per expert
+  again / force the grouped form (default: the `gemm:moe_grouped` verdict, correct AND
+  faster): every picked expert's gate + up is ONE register-direct Q4_K launch (a
+  device table of the experts' weight pointers + 16-row tiles of each expert's row
+  run, `moe_expert_tiles`), and every expert's down ONE f32 Q8_0 / Q5_0 launch over
+  the same tiles — bit-identical down, gate/up within the register kernel's K-split
+  rounding; pp128 207 → 86 ms, pp512 313 → 210 ms.
 - (Removed) `RUSTLLAMA_FP4_TC` / `_FP8_WGMMA` / `_FP8_WGMMA_TMA` / `_SYCL_XMX`:
   the Blackwell/Hopper tensor-core + Intel XMX/DPAS GEMM paths now **auto-enable
   per device** via an on-device self-check (`tune --validate-kernels` →

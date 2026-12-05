@@ -5961,6 +5961,194 @@ unsafe fn cuda_coh_fused(
     }
 }
 
+/// One `gemm:moe_grouped` case: experts with `cnts` rows each (zero-row experts are not
+/// routed groups, as in the engine), `dm` = d_model, `df` = an expert's d_ff, Q4_K gate/up
+/// and a `down` ("q8_0" / "q5_0") down projection, run once per expert (the reference) and
+/// grouped. Returns (gate/up worst difference relative to the largest output, number of
+/// down values whose bits differ, per-expert ms, grouped ms) — the times over `iters`
+/// repeats when `iters > 0`. `Err(("SKIP", ..))` where the grouped Q4_K kernel does not run.
+fn moe_grouped_case(
+    stream: &ck::CudaStream,
+    dm: usize,
+    df: usize,
+    cnts: &[usize],
+    down: &str,
+    iters: usize,
+) -> Result<(f64, usize, f64, f64), (&'static str, String)> {
+    let alloc = || ("KERNEL_ERR", "device-alloc-failed".to_string());
+    let kerr = |e: ck::CudaError| ("KERNEL_ERR", format!("{e}"));
+    let q4 = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
+    let ql = LAYOUTS.iter().find(|l| l.name == down).expect("layout");
+    let (kind, down_fn): (ck::CudaPackedKind, unsafe fn(_, _, _, _, _, _, _) -> _) =
+        if down == "q8_0" {
+            (ck::CudaPackedKind::Q8_0, ck::gemm_q8_0_f32)
+        } else {
+            (ck::CudaPackedKind::Q5_0, ck::gemm_q5_0_f32)
+        };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut nk = 0usize;
+    for &c in cnts.iter().filter(|&&c| c > 0) {
+        runs.push((nk, c));
+        nk += c;
+    }
+    let ng = runs.len();
+    let mut wbufs: Vec<ck::CudaDeviceBuffer> = Vec::new();
+    let mut ptrs: [Vec<u64>; 3] = Default::default();
+    for gi in 0..ng {
+        for (c, (lay, m, k)) in [(q4, df, dm), (q4, df, dm), (ql, dm, df)]
+            .into_iter()
+            .enumerate()
+        {
+            let b = ck::CudaDeviceBuffer::from_host(
+                stream,
+                &gen_quant_bytes(lay, m, k, 0x7100 + (c * 64 + gi) as u32),
+            )
+            .ok_or_else(alloc)?;
+            ptrs[c].push(b.as_ptr() as u64);
+            wbufs.push(b);
+        }
+    }
+    let mut tbl: Vec<u8> = ptrs
+        .iter()
+        .flatten()
+        .flat_map(|p| p.to_ne_bytes())
+        .collect();
+    tbl.resize(tbl.len().next_multiple_of(16), 0);
+    let toff = tbl.len();
+    let n_tiles = ck::moe_expert_tiles(runs.iter().copied(), &mut tbl);
+    let tb = ck::CudaDeviceBuffer::from_host(stream, &tbl).ok_or_else(alloc)?;
+    let base = tb.as_ptr() as usize;
+    let xb = cu_upload_f32(stream, &gen_x(nk * dm, 4242)).ok_or_else(alloc)?;
+    let ab = cu_upload_f32(stream, &gen_x(nk * df, 4343)).ok_or_else(alloc)?;
+    let mut outs: Vec<ck::CudaDeviceBuffer> = [df, df, dm, df, df, dm]
+        .iter()
+        .map(|&w| ck::CudaDeviceBuffer::alloc(stream, nk * w * 4))
+        .collect::<Option<_>>()
+        .ok_or_else(alloc)?;
+    let o: Vec<*mut f32> = outs
+        .iter_mut()
+        .map(|b| b.as_mut_ptr() as *mut f32)
+        .collect();
+    let (xp, ap) = (xb.as_ptr() as *const f32, ab.as_ptr() as *const f32);
+    let wp = |i: usize| wbufs[i].as_ptr();
+    // SAFETY (both closures): every pointer is a live device buffer on `stream` sized
+    // above; the row offsets stay inside the runs.
+    let per = || -> Result<(), ck::CudaError> {
+        for (gi, &(st, c)) in runs.iter().enumerate() {
+            unsafe {
+                ck::gemm_q4_k_w8a8_tc(
+                    stream,
+                    wp(gi * 3),
+                    xp.add(st * dm),
+                    o[0].add(st * df),
+                    df,
+                    dm,
+                    c,
+                )?;
+                ck::gemm_q4_k_w8a8_tc(
+                    stream,
+                    wp(gi * 3 + 1),
+                    xp.add(st * dm),
+                    o[1].add(st * df),
+                    df,
+                    dm,
+                    c,
+                )?;
+                down_fn(
+                    stream,
+                    wp(gi * 3 + 2),
+                    ap.add(st * df),
+                    o[2].add(st * dm),
+                    dm,
+                    df,
+                    c,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let tiles = (base + toff) as *const std::ffi::c_void;
+    let grp = || -> Result<bool, ck::CudaError> {
+        unsafe {
+            let ran = ck::moe_gemm_q4k_pair(
+                stream,
+                base as *const _,
+                ng,
+                tiles,
+                n_tiles,
+                xp,
+                nk,
+                dm,
+                df,
+                o[3],
+                o[4],
+            )?;
+            ck::moe_gemm_legacy_f32(
+                stream,
+                kind,
+                (base + 2 * ng * 8) as *const _,
+                tiles,
+                n_tiles,
+                ap,
+                df,
+                dm,
+                o[5],
+            )?;
+            Ok(ran)
+        }
+    };
+    per().map_err(kerr)?;
+    if !grp().map_err(kerr)? {
+        return Err((
+            "SKIP",
+            "grouped Q4_K kernel not used here (pre-sm_80 or switched off)".into(),
+        ));
+    }
+    let mut gu_worst = 0f64;
+    for (r, g, w) in [(0usize, 3usize, df), (1, 4, df)] {
+        let a = cu_download_f32(&outs[r], nk * w);
+        let b = cu_download_f32(&outs[g], nk * w);
+        let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        for (p, q) in a.iter().zip(&b) {
+            let d = if p.is_finite() && q.is_finite() {
+                ((p - q).abs() / scale) as f64
+            } else {
+                f64::INFINITY
+            };
+            gu_worst = gu_worst.max(if p.to_bits() == q.to_bits() { 0.0 } else { d });
+        }
+    }
+    let da = cu_download_f32(&outs[2], nk * dm);
+    let db = cu_download_f32(&outs[5], nk * dm);
+    let dn_diff = da
+        .iter()
+        .zip(&db)
+        .filter(|(p, q)| p.to_bits() != q.to_bits())
+        .count();
+    let (mut t_per, mut t_grp) = (0f64, 0f64);
+    if iters > 0 {
+        for _ in 0..2 {
+            per().map_err(kerr)?;
+            grp().map_err(kerr)?;
+        }
+        let _ = cu_download_f32(&outs[5], 1);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            per().map_err(kerr)?;
+        }
+        let _ = cu_download_f32(&outs[2], 1);
+        t_per = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            grp().map_err(kerr)?;
+        }
+        let _ = cu_download_f32(&outs[5], 1);
+        t_grp = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    }
+    drop(tb);
+    Ok((gu_worst, dn_diff, t_per, t_grp))
+}
+
 pub fn run_cuda_parity() -> anyhow::Result<()> {
     println!("CUDA kernel parity harness (native NVIDIA backend, in-process)");
     let n_dev = ck::device_count();
@@ -7185,6 +7373,60 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             cu_emit(name, "SLOW", &detail);
             *counts.entry("SLOW").or_default() += 1;
         }
+    }
+
+    // gemm:moe_grouped — a MoE prefill layer's routed experts in ONE launch per GEMM (every
+    // expert's Q4_K gate and up; their Q8_0 / Q5_0 downs) against one launch per expert: the
+    // downs to the bit (same arithmetic, same K order), gate/up within the short-batch
+    // tolerance (a lone expert's launch may split K), over runs of 0..37 rows (a 16-row
+    // tile boundary, a run past it twice). Then perf at a Qwen1.5-MoE layer's shapes, 16
+    // experts of ~8 rows (a 128-token prompt's share): on only where grouped is faster.
+    {
+        let name = "gemm:moe_grouped";
+        let mut res: Result<String, (&'static str, String)> = Ok(String::new());
+        let mut details: Vec<String> = Vec::new();
+        for down in ["q8_0", "q5_0"] {
+            match moe_grouped_case(&stream, 512, 384, &[5, 0, 16, 37, 1, 9, 17], down, 0) {
+                Ok((gu, dn, _, _)) if gu <= 1e-5 && dn == 0 => details.push(format!(
+                    "{down}: gate/up within {gu:.1e}, down bit-identical"
+                )),
+                Ok((gu, dn, _, _)) => {
+                    res = Err((
+                        "MISCOMPUTE",
+                        format!("{down}: gate/up worst/scale {gu:.3e}, {dn} down values differ"),
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        if res.is_ok() {
+            let cnts = [8, 7, 9, 8, 6, 10, 8, 8, 7, 9, 8, 8, 6, 10, 8, 8];
+            res = match moe_grouped_case(&stream, 2048, 1408, &cnts, "q5_0", 10) {
+                Ok((gu, dn, tp, tg)) if gu <= 1e-5 && dn == 0 => {
+                    let d = format!("{}; grouped {tg:.3} vs per-expert {tp:.3} ms (16 experts x ~8 rows, 2048/1408)", details.join("; "));
+                    if tg < tp * 0.95 {
+                        Ok(d)
+                    } else {
+                        Err(("SLOW", d))
+                    }
+                }
+                Ok((gu, dn, _, _)) => Err((
+                    "MISCOMPUTE",
+                    format!("2048/1408: gate/up worst/scale {gu:.3e}, {dn} down values differ"),
+                )),
+                Err(e) => Err(e),
+            };
+        }
+        let (status, detail) = match res {
+            Ok(d) => ("OK", d),
+            Err((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
     }
 
     // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in

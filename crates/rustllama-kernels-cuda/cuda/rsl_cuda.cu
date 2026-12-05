@@ -2756,6 +2756,118 @@ extern "C" int rsl_cuda_gemm_q5_0_f32(rsl_cuda_stream *s, const void *w,
     return rsl_cuda_check("rsl_cuda_gemm_q5_0_f32");
 }
 
+// Every routed expert's Q8_0 / Q5_0 down projection of a MoE prefill layer in ONE launch:
+// the arithmetic of the register-blocked f32 GEMM above, a block per 64 weight rows of one
+// expert x one tile of at most 16 of its rows (grid.y walks the tile records {group, first
+// row, rows, -}, the weight at wtab[group]). Launched once per expert, that kernel ran 32
+// blocks on 48 SMs, each a serial walk of K at one block per SM, over 64-token tiles
+// mostly empty (an expert sees ~8 rows of a 128-token prompt): 131 us an expert, 161 of
+// the ~200 ms of a 128-token Qwen1.5-MoE prefill. The sum over K runs in the same order
+// (k-tile by k-tile, k ascending), so the results are the same bits.
+template <int FMT>
+__global__ void __launch_bounds__(128)
+    moe_legacy_f32_grp_kernel(const unsigned char *const *__restrict__ wtab,
+                              const int4 *__restrict__ mt, const float *__restrict__ x,
+                              float *__restrict__ out, int M, int K) {
+    constexpr int BM = 64, BN = 16, BK = 32, TM = 2, TN = 4;
+    // +1 pitch: the two staging halves of one row would share a bank at 64, and a warp's
+    // 32 k-consecutive activation stores at 16.
+    __shared__ float As[BK][BM + 1];
+    __shared__ float Bs[BK][BN + 1];
+    const int4 rec = mt[blockIdx.y];
+    const unsigned char *w = wtab[rec.x];
+    const int N = rec.z;
+    const int rowBase = blockIdx.x * BM;
+    const int tid = threadIdx.x;
+    const int tx = tid & 3, ty = tid >> 2; // tokens tx*TN.., rows ty*TM..
+    const int bpr = K / 32;
+    x += (size_t)rec.y * K;
+    float acc[TM][TN];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.0f;
+    // Staging: thread tid dequantizes half (tid & 1) of row (tid >> 1)'s block.
+    const int srow = tid >> 1, half = tid & 1;
+    const int smg = rowBase + srow;
+    const unsigned char *wrow = w + (size_t)smg * bpr * RslLegacyBlk<FMT>::BYTES;
+    for (int kt = 0; kt < bpr; ++kt) {
+        if (smg < M) {
+            const unsigned char *blk = wrow + (size_t)kt * RslLegacyBlk<FMT>::BYTES;
+            const float d =
+                rsl_f16_bits_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+            if constexpr (FMT == 0) {
+#pragma unroll
+                for (int kk = 0; kk < 16; ++kk)
+                    As[half * 16 + kk][srow] = d * (float)(signed char)blk[2 + half * 16 + kk];
+            } else {
+                // RslLegacyBlk<1>::at, its high-bit word read once.
+                const unsigned int qh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8) |
+                                        ((unsigned int)blk[4] << 16) |
+                                        ((unsigned int)blk[5] << 24);
+#pragma unroll
+                for (int kk = 0; kk < 16; ++kk) {
+                    const int lo = half ? (blk[6 + kk] >> 4) : (blk[6 + kk] & 0x0F);
+                    const int q = lo | (int)(((qh >> (half * 16 + kk)) & 1u) << 4);
+                    As[half * 16 + kk][srow] = d * (float)(q - 16);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) As[half * 16 + kk][srow] = 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < (BN * BK) / 128; ++i) {
+            const int e = tid + i * 128;
+            const int tl = e >> 5, kk = e & 31;
+            Bs[kk][tl] = tl < N ? x[(size_t)tl * K + kt * BK + kk] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            float ar[TM], br[TN];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) ar[i] = As[k][ty * TM + i];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) br[j] = Bs[k][tx * TN + j];
+#pragma unroll
+            for (int i = 0; i < TM; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] += ar[i] * br[j];
+        }
+        __syncthreads();
+    }
+    out += (size_t)rec.y * M;
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int mg = rowBase + ty * TM + i;
+        if (mg >= M) continue;
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int ng = tx * TN + j;
+            if (ng < N) out[(size_t)ng * M + mg] = acc[i][j];
+        }
+    }
+}
+
+// fmt 0 = Q8_0, 1 = Q5_0. x [rows, K] expert-sorted, out [rows, M] in the same order.
+extern "C" int rsl_cuda_moe_gemm_legacy_f32(rsl_cuda_stream *s, int fmt, const void *const *wtab,
+                                            const int *tiles, int n_tiles, const float *x,
+                                            int K, int M, float *out) {
+    if (!s || !wtab || !tiles || !x || !out || n_tiles <= 0 || n_tiles > 65535 || M <= 0 ||
+        K <= 0 || (K % 32) != 0 || (fmt != 0 && fmt != 1))
+        return -1;
+    cudaSetDevice(s->device);
+    dim3 grid((unsigned)((M + 63) / 64), (unsigned)n_tiles);
+    if (fmt == 0)
+        moe_legacy_f32_grp_kernel<0><<<grid, 128, 0, s->stream>>>(
+            (const unsigned char *const *)wtab, (const int4 *)tiles, x, out, M, K);
+    else
+        moe_legacy_f32_grp_kernel<1><<<grid, 128, 0, s->stream>>>(
+            (const unsigned char *const *)wtab, (const int4 *)tiles, x, out, M, K);
+    return rsl_cuda_check("rsl_cuda_moe_gemm_legacy_f32");
+}
+
 // ============================================================
 // C1 — resident-state single-token Gated-DeltaNet recurrence step (decode).
 // ONE block per V-head; blockDim.x == head_v_dim (== head_qk_dim for the target
@@ -4022,6 +4134,12 @@ struct RslSbGroup {
     float *out[3];
     int m[3];
     int tiles[3];
+    // MoE experts (the register-direct kernel's MOE mode, rsl_cuda_moe_gemm_q4k_pair):
+    // grid.y walks tile records {group, first row, rows, -} — the rows of one expert in
+    // the expert-sorted order — and matrix i of group gi is wtab[i * ntab + gi].
+    const int4 *mt;
+    const unsigned char *const *wtab;
+    int ntab;
 };
 template <int MODE>
 __global__ void __launch_bounds__(16 * 32, 1)
@@ -4752,7 +4870,7 @@ __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned ch
 // 15.1 -> 12.3; past 32 those win again (36 tokens 15.5 vs 17.3). Same int8 dot and the
 // same per-sub-block fold expression as the staged kernels; graded by the same
 // gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
-template <int CF, bool ZS = false>
+template <int CF, bool ZS = false, bool MOE = false>
 __global__ void __launch_bounds__(64)
     gemm_q4_k_w8a8_mma_reg_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                   const float *__restrict__ xs, const int *__restrict__ xsum,
@@ -4764,8 +4882,12 @@ __global__ void __launch_bounds__(64)
     // the layouts keep the whole batch's Nt. Its own instantiation: deriving the tile from
     // a division in the one-chunk kernels cost 8 tokens 7.64 -> 8.21 ms (codegen).
     const int bxl = ZS ? (int)blockIdx.x / nz : (int)blockIdx.x;
-    const int t0 = ZS ? ((int)blockIdx.x - bxl * nz) * CF * 8 : (int)blockIdx.z * CF * 8;
-    const int N = min(Nt - t0, CF * 8);
+    // MOE: this block's expert tile (see RslSbGroup) — its rows start at t0, N of them.
+    const int4 mrec = MOE ? g.mt[blockIdx.y] : make_int4(0, 0, 0, 0);
+    const int t0 = MOE  ? mrec.y
+                   : ZS ? ((int)blockIdx.x - bxl * nz) * CF * 8
+                        : (int)blockIdx.z * CF * 8;
+    const int N = MOE ? mrec.z : min(Nt - t0, CF * 8);
     xq += (size_t)t0 * K;
     xs += (size_t)t0 * (K / 32);
     xsum += (size_t)t0 * (K / 32);
@@ -4810,7 +4932,10 @@ __global__ void __launch_bounds__(64)
             mi = 2;
         }
     }
-    const unsigned char *w = mi == 0 ? g.w[0] : mi == 1 ? g.w[1] : g.w[2];
+    const unsigned char *w = MOE       ? g.wtab[mi * g.ntab + mrec.x]
+                             : mi == 0 ? g.w[0]
+                             : mi == 1 ? g.w[1]
+                                       : g.w[2];
     const int M = mi == 0 ? g.m[0] : mi == 1 ? g.m[1] : g.m[2];
     // Row numbering. With VROW the rows are the group's STACKED ("virtual") rows — a
     // warp's first row is blockIdx.x * 32 whichever matrix it is in — and the matrix's own
@@ -4819,7 +4944,7 @@ __global__ void __launch_bounds__(64)
     // measurably: a row base taken from the tile subtraction above schedules the loop
     // worse (gate 9728x2560, 8 tokens: 43.5 us, 37.9 us from blockIdx.x * 32). At CF = 2
     // it is the other way round (16 tokens: 1-6% on the K-split o / down shapes).
-    constexpr bool VROW = CF == 1;
+    constexpr bool VROW = CF == 1 && !MOE;
     const int rs = VROW ? (bxl - bx) * 32 : 0;
     const int wrow0 = VROW ? bxl * 32 : bx * 32;
     const int Mb = M + rs;
@@ -4833,7 +4958,7 @@ __global__ void __launch_bounds__(64)
     const int lr = lane >> 3, lc = lane & 7; // loader role: row lr of each 4, bytes lc*16
     const int spr = K / 32, bpr = K / 256;
     const int nTiles = spr / 2; // 64-weight tiles (K % 256 == 0)
-    const int tb = min(nTiles, (int)blockIdx.y * kchunk);
+    const int tb = MOE ? 0 : min(nTiles, (int)blockIdx.y * kchunk); // MOE: grid.y = tiles
     const int te = min(nTiles, tb + kchunk);
     // K-split partials: matrix mi's [ks][N][M] block of `part`, after the earlier matrices'.
     // (Less rs: dst[ng * M + mg] is indexed by the row numbering above.)
@@ -5661,6 +5786,44 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
         s->q4k_hold_ne = ne2;
     }
     return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
+}
+
+// Every routed expert's Q4_K gate AND up of a MoE prefill layer in ONE launch: the
+// register-direct kernel in its MOE mode over the expert-sorted rows `x` ([rows, K]),
+// grid.y walking the expert tiles (records {group, first row, rows <= 16, -}), matrix 0
+// (gate, from wtab[gi]) into out0 and matrix 1 (up, wtab[ntab + gi]) into out1, both
+// [rows, M] in the same row order; out1 null = matrix 0 alone. One activation
+// quantization for all of them. One launch per expert and matrix before: at ~8 rows an
+// expert (128 tokens, top-4 of 60) each was a short K-split launch plus its reduce and
+// its own quantization pass. Same int8 dots and fold as that kernel (no K-split here: the
+// tiles fill the GPU). Returns 1 where it does not run (pre-sm_80, the direct Q4_K
+// kernels switched off): nothing launched.
+extern "C" int rsl_cuda_moe_gemm_q4k_pair(rsl_cuda_stream *s, const void *const *wtab, int ntab,
+                                          const int *tiles, int n_tiles, const float *x,
+                                          int rows, int K, int M, float *out0, float *out1) {
+    if (!s || !wtab || !tiles || !x || !out0 || ntab <= 0 || n_tiles <= 0 || n_tiles > 65535 ||
+        rows <= 0 || M <= 0 || K <= 0 || (K % 256) != 0)
+        return -1;
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    if (cc < 8 || !rsl_q4k_direct_on() || !rsl_q4k_fast_on()) return 1;
+    cudaSetDevice(s->device);
+    const size_t ne = (size_t)rows * K, nsub = ne / 32;
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, nsub) != 0) return -2;
+    rsl_q4k_quant(s, x, ne, true);
+    RslSbGroup g = {};
+    g.out[0] = out0;
+    g.out[1] = out1;
+    g.m[0] = g.m[1] = M;
+    g.tiles[0] = (M + 31) / 32;
+    g.tiles[1] = out1 ? g.tiles[0] : 0;
+    g.mt = (const int4 *)tiles;
+    g.wtab = (const unsigned char *const *)wtab;
+    g.ntab = ntab;
+    dim3 grid((unsigned)(g.tiles[0] + g.tiles[1]), (unsigned)n_tiles);
+    gemm_q4_k_w8a8_mma_reg_kernel<2, false, true><<<grid, 32, 0, s->stream>>>(
+        g, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, nullptr, K, rows, (K / 32) / 2, 1);
+    return rsl_cuda_check("rsl_cuda_moe_gemm_q4k_pair");
 }
 
 // ============================================================

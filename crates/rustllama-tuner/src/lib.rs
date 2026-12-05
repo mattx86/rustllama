@@ -213,6 +213,11 @@ pub const VERDICT_GEMM_Q8_0_F32: &str = "gemm:q8_0_f32";
 /// expert down projections of some Q4_K_M quants) stop re-streaming the weight per
 /// token. Graded like the Q8_0 one (correct AND faster than the batched matvec).
 pub const VERDICT_GEMM_Q5_0_F32: &str = "gemm:q5_0_f32";
+/// Every routed expert of a MoE prefill layer in one launch per GEMM (the Q4_K gate+up
+/// pair, the Q8_0 / Q5_0 downs) instead of one per expert: the same arithmetic as the
+/// per-expert launches (downs bit-exact, gate/up within the short-batch tolerance) AND
+/// faster than them on a many-expert shape. Backs `moe_grouped_enabled`.
+pub const VERDICT_GEMM_MOE_GROUPED: &str = "gemm:moe_grouped";
 /// Q4_K prefill GEMM via int8 tensor cores (W8A8, LOSSY). Backs `q4k_w8a8_tc`,
 /// wired onto the batched/prefill CUDA path ABOVE the bit-exact f32 GEMM (it is
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.

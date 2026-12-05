@@ -1365,6 +1365,21 @@ fn q5_0_gemm_f32_enabled() -> bool {
     *EN.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q5_0_F32) && cuda_active())
 }
 
+/// MoE prefill: every routed expert's gate+up (Q4_K) and down (Q8_0 / Q5_0) in one launch
+/// each per layer instead of one per expert — the `gemm:moe_grouped` verdict (correct and
+/// faster). `RUSTLLAMA_GEMM_MOE_GROUPED=0|1` overrides it for an A/B.
+fn moe_grouped_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active()
+            && match std::env::var("RUSTLLAMA_GEMM_MOE_GROUPED").ok().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => kernel_verdict(rustllama_tuner::VERDICT_GEMM_MOE_GROUPED),
+            }
+    })
+}
+
 /// **AUTOMATIC** — no env var: the Q4_K W4A8 DECODE matvec (int8 activations,
 /// LOSSY) is on where its probe passed (`kernel_verdict("matvec:q4_k_w4a8")`),
 /// which requires both correctness (vs a fair W8A8 reference) AND beating the
@@ -6017,6 +6032,7 @@ pub fn try_moe_ffn_prefill_cuda(
     );
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
+    g.set_prefill_moe_grouped(moe_grouped_enabled());
     g.moe_ffn_prefill(
         h,
         n,
@@ -12915,6 +12931,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     // re-streaming matvec for ffn_down/attn_v (~87% of Q4_K_M prefill per ncu).
     g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
+    g.set_prefill_moe_grouped(moe_grouped_enabled());
     // Tensor-core (fp16) vs scalar flash-attn for this block's attention.
     g.set_prefill_flash_tc(prefill_flash_tc_enabled());
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
