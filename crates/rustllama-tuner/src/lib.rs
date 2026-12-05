@@ -213,6 +213,12 @@ pub const VERDICT_GEMM_Q8_0_F32: &str = "gemm:q8_0_f32";
 /// expert down projections of some Q4_K_M quants) stop re-streaming the weight per
 /// token. Graded like the Q8_0 one (correct AND faster than the batched matvec).
 pub const VERDICT_GEMM_Q5_0_F32: &str = "gemm:q5_0_f32";
+/// Q5_K prefill GEMM — the Q4_K int8 tensor-core kernels (register-direct and warp-
+/// specialized) in their Q5_K forms, the fifth weight bits OR'd into the nibbles (W8A8,
+/// LOSSY): graded against the fair W8A8 reference (int8-round-tripped activations through
+/// the Q5_K CPU matvec) at every batch-size class, its q/k/v and SwiGLU groups against
+/// per-matrix launches, AND faster than the batched matvec. Backs `q5k_w8a8_tc_enabled`.
+pub const VERDICT_GEMM_Q5K_W8A8_TC: &str = "gemm:q5_k_w8a8_tc";
 /// Every routed expert of a MoE prefill layer in one launch per GEMM (the Q4_K gate+up
 /// pair, the Q8_0 / Q5_0 downs) instead of one per expert: the same arithmetic as the
 /// per-expert launches (downs bit-exact, gate/up within the short-batch tolerance) AND

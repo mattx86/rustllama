@@ -150,7 +150,10 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   directly, no partials / arrival) instead of max_ctx (16 splits of a few positions at a
   short context) — 9.9 -> 8.1 us a layer at ~72 positions, 16.6 -> 13.6 at ~576; Qwen3-4B
   decode with the qkv-post fusion below and the 2-row standalone Q4_K: 159.2 -> 165.6
-  tok/s (llama.cpp 160.6), 152.4 -> 160.4 at depth 512 (156.9).
+  tok/s (llama.cpp 160.6), 152.4 -> 160.4 at depth 512 (156.9). The tiled kernel takes
+  any group up to 8, a group of 3 run as 4 and 5..7 as 8 (pad heads get a zero query and
+  are never stored) — Llama-3.2-3B's group of 3 read each K/V row 3 times on the per-head
+  kernel before (decode at depth 512 201.3 -> 202.2 tok/s, llama.cpp 203.3).
   `RUSTLLAMA_DECODE_F16_TILE=0` steps back to the one-position form,
   `RUSTLLAMA_DECODE_F16_SPLIT_POS=<n>` moves the positions a split; the Q4_K
   decode matvecs can also run **W4A8** (int8 activations, LOSSY, graph-capturable +
@@ -542,6 +545,25 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `matvec:q8_0_mmvq_multi`: fused bit-identical to separate, `out += W·x` equal to
   matvec + add). Qwen3-0.6B Q8_0 decode 389 -> 553 tok/s (llama.cpp 440), at depth 512
   370 -> 515 (420).
+- `RUSTLLAMA_Q5K_MMVQ=0` — Q5_K decode matvecs off the MMVQ kernel (default: the Q4_K
+  MMVQ layout over the 176-byte super-blocks, each lane OR-ing its elements' fifth bits
+  in from qh; `RUSTLLAMA_Q5K_MMVQ_ROWS=1|2|4` rows a block, default 2, the same bits; in
+  the fused q/k/v and gate/up multi-matrix launches next to Q4_K / Q6_K, graded by
+  `matvec:q5_k_mmvq_multi`). Qwen3-4B Q5_K_M decode 21.8 -> 144.9 tok/s (llama.cpp 142.6),
+  140.2 at depth 512 (140.0).
+- `RUSTLLAMA_GEMM_Q5K=0` — Q5_K prefill on the batched f32 matvec again (default on
+  sm_80+: the Q4_K int8 tensor-core GEMMs instantiated for Q5_K — register-direct to 48
+  tokens, warp-specialized + stream-K past that, q/k/v and gate/up grouped with the SwiGLU
+  epilogue — the fifth bits staged next to the nibbles and OR'd in as each MMA operand is
+  built: 0..31, the same int8 dot and fold). LOSSY (int8 activations): verdict
+  `gemm:q5_k_w8a8_tc`, graded vs the fair W8A8 reference across batch sizes AND faster than
+  the matvec (2048x4096: 8 tokens 1.01 -> 0.027 ms, 512: ~58 -> 0.23 ms). In the
+  register-direct kernel the qh pieces ride a super-block ahead in registers, except in
+  the token-chunked forms (25..48 tokens), where they go straight into the warp's slab by
+  cp.async (the 24-token-chunk form spilled 44 bytes, 12 with it; 32 tokens 13.5 -> 12.9
+  ms) — everywhere else cp.async cost (8 tokens 8.8 -> 10.7). Qwen3-4B Q5_K_M vs llama.cpp:
+  pp8 8.83 / 8.70 ms, pp16 9.4 / 9.9, pp32 12.9 / 13.5, pp128 23.9 / 30.2, pp512 86.9 /
+  85.6, pp2048 361 / 358; pp24 (11.7 / 10.3) and pp48 (18.2 / 15.65) still behind.
 - `RUSTLLAMA_GEMM_Q80_INT8_PATH=0` — every Q8_0 prefill GEMM on the 64x128 int8 kernel
   again (default on sm_80+ where the int8 repack exists and K % 256 == 0: the ladder the
   Q6_K tensors' int8 repack path runs — register-direct to 48 tokens, K-split staged to
@@ -638,7 +660,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   64 (position, head) rows of ONE kv head's GQA group, so the group shares each K/V tile;
   32-key cp.async double-buffered tiles, ldmatrix operands; 304 -> 96 us per layer at 512
   tokens, 2048-token prefill 461 -> 384 ms; lossy like FA2 — fp16 Q/P, graded by
-  `attn:prefill_tc_f16kv`, same error vs the CPU reference as FA2).
+  `attn:prefill_tc_f16kv`, same error vs the CPU reference as FA2). Any group size: with
+  a group that does not divide 64 (Llama-3.2-3B's 3) a block takes 64 / G positions and
+  masks its pad rows — that model went to the per-head kernel before, pp512 68.1 -> 64.1
+  ms, pp2048 301 -> 257.5 (llama.cpp 62.5 / 258.9).
 - `RUSTLLAMA_QUANT_HOLD=0` — let every int8 prefill GEMM quantize its own input again
   (default: q/k/v share one activation quantization, gate/up another — 5 launches per
   layer down to 2; same values).

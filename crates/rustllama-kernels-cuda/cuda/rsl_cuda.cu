@@ -1534,6 +1534,72 @@ __device__ __forceinline__ void q4k_mmvq_partial_rows(const unsigned char *w0, s
     }
 }
 
+// Q5_K: 176-byte super-blocks — d|dmin and the 12 Q4_K scale bytes, then qh[32] (the fifth
+// bits) and qs[128] in the Q4_K nibble layout. Element l of sub-block s is
+// (qs nibble) | (bit s of qh[l]) << 4, so this is the Q4_K rows body with each thread's two
+// qh words alongside its two nibble words: thread (g, j) covers positions j*4.. and
+// 16+j*4.. of sub-blocks 2g (low nibbles) and 2g+1 (high), i.e. qh bytes [j*4, +4) and
+// [16+j*4, +4), bits 2g and 2g+1. The fifth bit is merged into the nibble bytes before the
+// per-element loop (one AND / shift / OR per 4 elements). Graded vs the CPU reference by
+// matvec:q5_k_mmvq_multi; R rows a block reuse each activation float4 as the Q4_K body does.
+template <int NW, int R>
+__device__ __forceinline__ void q5k_mmvq_partial_rows(const unsigned char *w0, size_t rstride,
+                                                      int nrows, const float *x, int bpr,
+                                                      int tid, float (&acc)[R]) {
+    const int t = tid & 15;
+    const int g = t >> 2;
+    const int j = t & 3;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 4; b < bpr; b += 2 * NW) {
+        const float *xb = x + b * 256 + g * 64 + j * 4;
+        const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+        const float4 a1 = *reinterpret_cast<const float4 *>(xb + 16);
+        const float4 a2 = *reinterpret_cast<const float4 *>(xb + 32);
+        const float4 a3 = *reinterpret_cast<const float4 *>(xb + 48);
+        const float al[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float ah[8] = {a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+        float slo = 0.0f, shi = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            slo += al[k];
+            shi += ah[k];
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = w0 + (size_t)rr * rstride + (size_t)b * 176;
+            const unsigned int ddm = *reinterpret_cast<const unsigned int *>(blk);
+            const float d = rsl_f16_bits_to_f32((unsigned short)(ddm & 0xFFFFu));
+            const float dmin = rsl_f16_bits_to_f32((unsigned short)(ddm >> 16));
+            unsigned char sc0, mn0, sc1, mn1;
+            q4k_get_scale_min(blk + 4, 2 * g, sc0, mn0);
+            q4k_get_scale_min(blk + 4, 2 * g + 1, sc1, mn1);
+            const unsigned char *qh = blk + 16 + j * 4;
+            const unsigned char *qs = blk + 48 + g * 32 + j * 4;
+            const unsigned int h0 = *reinterpret_cast<const unsigned int *>(qh);
+            const unsigned int h1 = *reinterpret_cast<const unsigned int *>(qh + 16);
+            const unsigned int q0 = *reinterpret_cast<const unsigned int *>(qs);
+            const unsigned int q1 = *reinterpret_cast<const unsigned int *>(qs + 16);
+            const unsigned int l0 = (q0 & 0x0F0F0F0Fu) | (((h0 >> (2 * g)) & 0x01010101u) << 4);
+            const unsigned int l1 = (q1 & 0x0F0F0F0Fu) | (((h1 >> (2 * g)) & 0x01010101u) << 4);
+            const unsigned int u0 =
+                ((q0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> (2 * g + 1)) & 0x01010101u) << 4);
+            const unsigned int u1 =
+                ((q1 >> 4) & 0x0F0F0F0Fu) | (((h1 >> (2 * g + 1)) & 0x01010101u) << 4);
+            float dlo = 0.0f, dhi = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int sh = (k & 3) * 8;
+                dlo += (float)(((k < 4 ? l0 : l1) >> sh) & 0xFFu) * al[k];
+                dhi += (float)(((k < 4 ? u0 : u1) >> sh) & 0xFFu) * ah[k];
+            }
+            acc[r] += d * ((float)sc0 * dlo + (float)sc1 * dhi) -
+                      dmin * ((float)mn0 * slo + (float)mn1 * shi);
+        }
+    }
+}
+
 // Block combine for R rows: per-row warp shfl-reduce → part[r][warp]; threads 0..R-1
 // sum their row's NW slots in fixed order (deterministic) and store valid rows.
 template <int NW, int R>
@@ -1682,6 +1748,21 @@ matvec_q4_k_mmvq_rows_kernel(const unsigned char *w, const float *x, float *out,
     const size_t rstride = (size_t)bpr * 144;
     float acc[R];
     q4k_mmvq_partial_rows<4, R>(w + (size_t)row0 * rstride, rstride, nrows, x, bpr, tid, acc);
+    mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid, accum);
+}
+
+template <int R>
+__global__ void __launch_bounds__(32 * 4)
+matvec_q5_k_mmvq_rows_kernel(const unsigned char *w, const float *x, float *out, int M, int K,
+                             int accum) {
+    __shared__ float part[R * 4];
+    const int row0 = blockIdx.x * R;
+    const int nrows = min(R, M - row0);
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int bpr = K / 256;
+    const size_t rstride = (size_t)bpr * 176;
+    float acc[R];
+    q5k_mmvq_partial_rows<4, R>(w + (size_t)row0 * rstride, rstride, nrows, x, bpr, tid, acc);
     mmvq_reduce_store_rows<4, R>(acc, part, out + row0, nrows, tid, accum);
 }
 
@@ -2195,6 +2276,7 @@ extern "C" int rsl_cuda_matvec_q6_k_accum_f32(rsl_cuda_stream *s, const void *w,
 #define RSL_MMVQ_KIND_Q4_K 0
 #define RSL_MMVQ_KIND_Q6_K 1
 #define RSL_MMVQ_KIND_Q8_0 2 // an all-Q8_0 group only (matvec_q80_multi_f32_kernel)
+#define RSL_MMVQ_KIND_Q5_K 3 // with Q6_K, not Q4_K (the Q5 instantiations below)
 struct RslMmvqMulti {
     const unsigned char *w[RSL_MMVQ_MULTI_MAX];
     float *out[RSL_MMVQ_MULTI_MAX];
@@ -2206,7 +2288,9 @@ struct RslMmvqMulti {
 // R = Q4_K rows per block (as the standalone entry: R > 1 only with NW == 4); Q6_K
 // segments stay one row per block. Same R=2 occupancy cap as the standalone rows kernel
 // (binds only the R>1 instantiations; the Q6_K body here wants ≤40 regs anyway).
-template <int NW, int R, bool CAP>
+// Q5: the group's 4-bit-family kind is Q5_K (Q5_K_M models: Q5_K q/k and gate/up, Q6_K
+// attn_v) — the Q5_K body takes the Q4_K body's place, so a Q4_K model's kernel is unchanged.
+template <int NW, int R, bool CAP, bool Q5 = false>
 __global__ void __launch_bounds__(32 * NW, (R > 1 && CAP) ? RSL_Q4K_MINB : 1)
 matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K, int atomic) {
     __shared__ float part[NW * R];
@@ -2233,9 +2317,9 @@ matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K, int atomic) 
     }
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int bpr = K / 256;
-    if (R > 1 && kind == RSL_MMVQ_KIND_Q4_K) { // block-uniform
+    if (R > 1 && kind == (Q5 ? RSL_MMVQ_KIND_Q5_K : RSL_MMVQ_KIND_Q4_K)) { // block-uniform
         const int row0 = lb * R;
-        const size_t rstride = (size_t)bpr * 144;
+        const size_t rstride = (size_t)bpr * (Q5 ? 176 : 144);
         // Pre-zero the arrival counter with a START barrier (balanced ⇒ near-free) when
         // the atomic-arrival reduction is on.
         if (atomic) {
@@ -2243,8 +2327,12 @@ matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K, int atomic) 
             __syncthreads();
         }
         float acc[R];
-        q4k_mmvq_partial_rows<NW, R>(w + (size_t)row0 * rstride, rstride, min(R, m - row0), x,
-                                     bpr, tid, acc);
+        if (Q5)
+            q5k_mmvq_partial_rows<NW, R>(w + (size_t)row0 * rstride, rstride, min(R, m - row0),
+                                         x, bpr, tid, acc);
+        else
+            q4k_mmvq_partial_rows<NW, R>(w + (size_t)row0 * rstride, rstride, min(R, m - row0),
+                                         x, bpr, tid, acc);
         if (atomic)
             mmvq_reduce_store_rows_atomic<NW, R>(acc, part, &arrive, out + row0, min(R, m - row0),
                                                  tid);
@@ -2253,9 +2341,16 @@ matvec_mmvq_multi_f32_kernel(RslMmvqMulti p, const float *x, int K, int atomic) 
         return;
     }
     const int row = lb;
-    const float acc = (kind == RSL_MMVQ_KIND_Q6_K)
-                          ? q6k_mmvq_partial<NW>(w + (size_t)row * bpr * 210, x, bpr, tid)
-                          : q4k_mmvq_partial<NW>(w + (size_t)row * bpr * 144, x, bpr, tid);
+    float acc;
+    if (kind == RSL_MMVQ_KIND_Q6_K) {
+        acc = q6k_mmvq_partial<NW>(w + (size_t)row * bpr * 210, x, bpr, tid);
+    } else if (Q5) {
+        float a1[1];
+        q5k_mmvq_partial_rows<NW, 1>(w + (size_t)row * bpr * 176, 0, 1, x, bpr, tid, a1);
+        acc = a1[0];
+    } else {
+        acc = q4k_mmvq_partial<NW>(w + (size_t)row * bpr * 144, x, bpr, tid);
+    }
     mmvq_reduce_store<NW>(acc, part, out + row, tid);
 }
 
@@ -2340,6 +2435,28 @@ static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const 
 // freely), 2 = Q8_0 (every matrix; rsl_q80_multi). Returns
 // 0 on a launch, 1 = NOT HANDLED (gate off / unsupported kind or shape — the caller
 // runs its separate matvecs; nothing was launched), else a CUDA error code.
+// Q5_K decode matvecs: RUSTLLAMA_Q5K_MMVQ=0 → the one-thread-per-row matvec again;
+// RUSTLLAMA_Q5K_MMVQ_ROWS=1|2|4 = rows a block (default 2) of the standalone and the fused
+// launches alike.
+static bool rsl_q5k_mmvq_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q5K_MMVQ");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+extern "C" int rsl_cuda_q5_k_mmvq_on() { return rsl_q5k_mmvq_on() ? 1 : 0; }
+static int rsl_q5k_rows() {
+    static int r = -1;
+    if (r < 0) {
+        const char *e = std::getenv("RUSTLLAMA_Q5K_MMVQ_ROWS");
+        const int v = e ? std::atoi(e) : 0;
+        r = (v == 1 || v == 2 || v == 4) ? v : 2;
+    }
+    return r;
+}
+
 extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const void *const *w,
                                               const int *kinds, float *const *outs,
                                               const int *ms, const float *x, int K) {
@@ -2350,8 +2467,15 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
     if ((K % 256) != 0) return 1;
     RslMmvqMulti p;
     long long total = 0; // blocks
-    const int nw = rsl_mmvq_nw(K / 256);
-    const int rows = nw == 4 ? rsl_q4k_rows() : 1;
+    // A group with Q5_K runs the Q5 instantiation (Q5_K + Q6_K; not mixed with Q4_K).
+    bool q5 = false, q4 = false;
+    for (int i = 0; i < n; ++i) {
+        q5 |= kinds[i] == RSL_MMVQ_KIND_Q5_K;
+        q4 |= kinds[i] == RSL_MMVQ_KIND_Q4_K;
+    }
+    if (q5 && (q4 || !rsl_q5k_mmvq_on())) return 1;
+    const int nw = q5 ? 4 : rsl_mmvq_nw(K / 256);
+    const int rows = q5 ? rsl_q5k_rows() : nw == 4 ? rsl_q4k_rows() : 1;
     for (int i = 0; i < RSL_MMVQ_MULTI_MAX; ++i) {
         p.w[i] = nullptr;
         p.out[i] = nullptr;
@@ -2362,8 +2486,8 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
     for (int i = 0; i < n; ++i) {
         if (!w[i] || !outs[i] || ms[i] <= 0) return 1;
         int nblk = ms[i];
-        if (kinds[i] == RSL_MMVQ_KIND_Q4_K) {
-            if (!rsl_q4k_mmvq_on()) return 1;
+        if (kinds[i] == RSL_MMVQ_KIND_Q4_K || kinds[i] == RSL_MMVQ_KIND_Q5_K) {
+            if (kinds[i] == RSL_MMVQ_KIND_Q4_K && !rsl_q4k_mmvq_on()) return 1;
             nblk = (ms[i] + rows - 1) / rows;
         } else if (kinds[i] == RSL_MMVQ_KIND_Q6_K) {
             if (!rsl_q6k_mmvq_on()) return 1;
@@ -2383,6 +2507,17 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_f32(rsl_cuda_stream *s, int n, const v
     cudaStream_t st = s->stream;
     const bool cap = rsl_q4k_cap_on();
     const int atm = rsl_q4k_atomic_red_on() ? 1 : 0;
+    if (q5) {
+        if (rows == 4)
+            cap ? matvec_mmvq_multi_f32_kernel<4, 4, true, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm)
+                : matvec_mmvq_multi_f32_kernel<4, 4, false, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm);
+        else if (rows == 2)
+            cap ? matvec_mmvq_multi_f32_kernel<4, 2, true, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm)
+                : matvec_mmvq_multi_f32_kernel<4, 2, false, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm);
+        else
+            matvec_mmvq_multi_f32_kernel<4, 1, false, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, 0);
+        return rsl_cuda_check("rsl_cuda_matvec_mmvq_multi_f32");
+    }
     if (rows == 4) {
         cap ? matvec_mmvq_multi_f32_kernel<4, 4, true><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm)
             : matvec_mmvq_multi_f32_kernel<4, 4, false><<<grid, dim3(32, 4), 0, st>>>(p, x, K, atm);
@@ -4788,6 +4923,8 @@ constexpr int RSL_WS_BS = 4 * 64 * 32;        // activations [sub 4][token 64][3
 constexpr int RSL_WS_XS = 2 * 2 * 64 * 2 * 4; // [kind][K-tile][token][2]
 constexpr int RSL_WS_STAGE = RSL_WS_NB + RSL_WS_BS + RSL_WS_XS;
 constexpr int RSL_WS_SMEM = RSL_WS_NST * RSL_WS_STAGE + 2 * 128 * 16 + 2 * 128 * 16 * 4 + 16;
+// The Q5_K instantiation also stages each super-block's fifth bits: [2][128 rows][32 B].
+constexpr int RSL_WS_SMEM_Q5 = RSL_WS_SMEM + 2 * 128 * 32;
 __device__ __forceinline__ void rsl_bar_sync(int id, int n) {
     asm volatile("bar.sync %0, %1;\n" : : "r"(id), "r"(n) : "memory");
 }
@@ -4883,7 +5020,7 @@ __device__ __forceinline__ bool rsl_ws_sk_join(float (&acc)[RF][CF][4], const Rs
     }
     return true;
 }
-template <int MODE, bool SK>
+template <int MODE, bool SK, bool Q5 = false>
 __global__ void __launch_bounds__(12 * 32, 1)
     gemm_q4_k_w8a8_mma_ws_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                  const float *__restrict__ xs, const int *__restrict__ xsum,
@@ -4895,10 +5032,17 @@ __global__ void __launch_bounds__(12 * 32, 1)
     // Barrier ids: 1..NST FULL[stage], NST+1..2*NST EMPTY[stage], 2*NST+1 consumers only
     // (0 is __syncthreads, unusable once the producers have returned).
     constexpr int BAR_CONS = 2 * NST + 1;
+    // Q5 (Q5_K weights): 176-byte super-blocks — the Q4_K header, then qh[32] (bit s of byte
+    // l: element l's fifth bit in sub-block s), then the Q4_K nibble layout. The fifth bits of
+    // a super-block are staged beside its scales (qhs, at h == 0, the same two-deep parity)
+    // and OR'd into the nibbles as the operands are built: values 0..31, the same int8 dot and
+    // the same fold.
+    constexpr int BB = Q5 ? 176 : 144, QO = Q5 ? 48 : 16;
     extern __shared__ __align__(16) unsigned char ws_smem[];
     unsigned char *hdr = ws_smem + NST * RSL_WS_STAGE;         // [2][BM][16]
     float *sds = reinterpret_cast<float *>(hdr + 2 * BM * 16); // [2][BM][16]
-    volatile int *skflag = reinterpret_cast<volatile int *>(sds + 2 * BM * 16);
+    unsigned char *qhs = reinterpret_cast<unsigned char *>(sds + 2 * BM * 16); // Q5: [2][BM][32]
+    volatile int *skflag = reinterpret_cast<volatile int *>(qhs + (Q5 ? 2 * BM * 32 : 0));
     const int warpId = threadIdx.y, lane = threadIdx.x;
     const int spr = K / 32, bpr = K / 256;
     // The block's super-blocks [ja, jb) of the tiles' K-loops laid end to end (RslWsSk):
@@ -4937,7 +5081,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
     auto wrow_src = [&](int sr) -> const unsigned char * {
         const unsigned char *wm = MODE == 2 ? ((sr >> 6) ? g.w[1] : g.w[0]) : wcur;
         const int gr = MODE == 2 ? rowBase + (sr & 63) : rowBase + sr;
-        return wm + (size_t)min(gr, M - 1) * bpr * 144;
+        return wm + (size_t)min(gr, M - 1) * bpr * BB;
     };
     if (warpId >= 8) {
         // ---------------- producers: 128 threads ----------------
@@ -4961,7 +5105,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
             for (int j = 0; j < 4; ++j) {
                 const int q = pt + 128 * j, row = q >> 2, pw = q & 3;
                 __pipeline_memcpy_async(buf + ((pw >> 1) * BM + row) * 32 + (pw & 1) * 16,
-                                        wrow_src(row) + (size_t)sb * 144 + 16 + h * 64 + pw * 16,
+                                        wrow_src(row) + (size_t)sb * BB + QO + h * 64 + pw * 16,
                                         16);
             }
             // Activations: 64 tokens x 128 bytes = 512 pieces, 4 per thread.
@@ -4984,9 +5128,18 @@ __global__ void __launch_bounds__(12 * 32, 1)
                 __pipeline_memcpy_async(
                     buf + RSL_WS_NB + RSL_WS_BS + ((kd * 2 + tl) * BN + tok) * 2 * 4, src, 8);
             }
-            if (h == 0)
-                __pipeline_memcpy_async(hdr + (sp * BM + pt) * 16, hrow + (size_t)sb * 144,
-                                        16);
+            if (h == 0) {
+                __pipeline_memcpy_async(hdr + (sp * BM + pt) * 16, hrow + (size_t)sb * BB, 16);
+                if (Q5) {
+                    // The fifth bits: 128 rows x 32 bytes = 256 pieces, 2 per thread.
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int q = pt + 128 * j, row = q >> 1, hf = q & 1;
+                        __pipeline_memcpy_async(qhs + (sp * BM + row) * 32 + hf * 16,
+                                                wrow_src(row) + (size_t)sb * BB + 16 + hf * 16, 16);
+                    }
+                }
+            }
             __pipeline_commit();
             __pipeline_wait_prior(0);
             if (h == 0) {
@@ -5052,6 +5205,18 @@ __global__ void __launch_bounds__(12 * 32, 1)
             const signed char *Bs = reinterpret_cast<const signed char *>(buf + RSL_WS_NB);
             const unsigned *xsx = reinterpret_cast<const unsigned *>(buf + RSL_WS_NB + RSL_WS_BS);
             const float *sdc = sds + sp * BM * 16;
+            // Q5: this super-block's fifth bits of the lane's rows (bytes t4*8.. of qh, the
+            // elements its operands hold), for both of the round's sub-block pairs.
+            uint2 qa[RF][2];
+            if (Q5) {
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf) {
+                    const int rr = frow(rf) + gid;
+                    qa[rf][0] = *reinterpret_cast<const uint2 *>(qhs + (sp * BM + rr) * 32 + t4 * 8);
+                    qa[rf][1] =
+                        *reinterpret_cast<const uint2 *>(qhs + (sp * BM + rr + 8) * 32 + t4 * 8);
+                }
+            }
 #pragma unroll
             for (int tl = 0; tl < 2; ++tl) {
                 const int tq = h * 2 + tl;
@@ -5082,6 +5247,16 @@ __global__ void __launch_bounds__(12 * 32, 1)
                         a[rf][1] = (int)((na[rf][1].x >> (4 * sub)) & 0x0F0F0F0Fu); // row g+8, K lo
                         a[rf][2] = (int)((na[rf][0].y >> (4 * sub)) & 0x0F0F0F0Fu); // row g,   K hi
                         a[rf][3] = (int)((na[rf][1].y >> (4 * sub)) & 0x0F0F0F0Fu); // row g+8, K hi
+                    }
+                    if (Q5) {
+                        const int sbit = h * 4 + tl * 2 + sub; // this sub-block's qh bit
+#pragma unroll
+                        for (int rf = 0; rf < RF; ++rf) {
+                            a[rf][0] |= (int)(((qa[rf][0].x >> sbit) & 0x01010101u) << 4);
+                            a[rf][1] |= (int)(((qa[rf][1].x >> sbit) & 0x01010101u) << 4);
+                            a[rf][2] |= (int)(((qa[rf][0].y >> sbit) & 0x01010101u) << 4);
+                            a[rf][3] |= (int)(((qa[rf][1].y >> sbit) & 0x01010101u) << 4);
+                        }
                     }
                     uint2 bb[CF];
 #pragma unroll
@@ -5271,6 +5446,25 @@ __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned ch
     return reinterpret_cast<const unsigned char *>(v);
 }
 
+// A 16-byte asynchronous global -> shared copy kept out of L1 (cp.async.cg), and its group
+// commit / wait. sm_80+ (no-ops below: the kernels using them only launch there).
+__device__ __forceinline__ void rsl_cp_async_cg16(void *smem, const void *gmem) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const unsigned a = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(gmem) : "memory");
+#endif
+}
+__device__ __forceinline__ void rsl_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N> __device__ __forceinline__ void rsl_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
+}
+
 // Small-batch (<= 48 tokens) direct-Q4_K GEMM with no block-wide staging: each warp owns 32
 // weight rows, pulls them through a warp-private slab and feeds mma.sync from registers.
 //
@@ -5301,7 +5495,7 @@ __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned ch
 // int8 dot and the same per-sub-block fold expression as the staged kernels; graded by the
 // same gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
 template <int CF, bool ZS = false, bool MOE = false, bool SSC = false, bool FENCE = false,
-          bool PAIR = false>
+          bool PAIR = false, bool Q5 = false>
 __global__ void __launch_bounds__(64)
     gemm_q4_k_w8a8_mma_reg_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                   const float *__restrict__ xs, const int *__restrict__ xsum,
@@ -5363,7 +5557,22 @@ __global__ void __launch_bounds__(64)
     // each of 8 rows per lane group, and at a 32-word pitch all 8 rows hit the same
     // shared-memory banks (8 wavefronts per load); 36 words apart it is the 2 that 64
     // words into 32 banks must take.
-    constexpr int SP = 144;
+    // Q5 (Q5_K weights, dense only): 176-byte super-blocks — the Q4_K header, qh[32] (bit s
+    // of byte l: element l's fifth bit in sub-block s), then the Q4_K nibbles. Each row's qh
+    // rides in its slab row after the nibbles (bytes [128, 160)) and is OR'd into the
+    // nibbles as the operands are built: values 0..31, the same int8 dot and the same fold.
+    // Like the nibbles, qh is loaded into registers a super-block ahead and stored with
+    // them — except in the token-chunked forms (QCP), where it goes straight into the slab
+    // by cp.async, two super-blocks' worth (bytes [128 + 32 * b, +32), b = the super-block's
+    // parity): there it saves the registers (ptxas, sm_86: the 24-token-chunk form spilled
+    // 44 bytes, 12 with it; RTX 3070 Ti, Qwen3-4B Q5_K_M, 32 tokens 13.52 -> 13.02 ms),
+    // while in the one-fragment form it cost 8 tokens 8.8 -> 10.7 ms and in the
+    // three-fragment one-pass form it did not help (24 tokens 11.75 vs 11.92). Every pitch
+    // (176, 208) still takes the 2 wavefronts an operand load must.
+    static_assert(!Q5 || !MOE, "Q5 is the dense form");
+    constexpr bool QCP = Q5 && ZS;
+    constexpr int SP = QCP ? 208 : Q5 ? 176 : 144;
+    constexpr int BB = Q5 ? 176 : 144, QO = Q5 ? 48 : 16;
     // One slab of the warp's rows. Its size sets the SM's shared-memory carveout, and L1 is
     // what that leaves: at eight blocks of the 9 KB this used to be (a second, unused slab)
     // the driver carved 100 KB and left L1 28 KB — too little for a 20-token batch's
@@ -5415,7 +5624,7 @@ __global__ void __launch_bounds__(64)
     const int row0 = wrow0 + gid;
     // The moved weight base goes through an opaque copy at CF = 1: the scheduler then
     // treats it as an unknown pointer, 37.9 -> 36.4 us for that gate (at CF = 2: 42 -> 51).
-    if (VROW) w = rsl_opaque_ptr(w - (size_t)rs * (K / 256) * 144);
+    if (VROW) w = rsl_opaque_ptr(w - (size_t)rs * (K / 256) * BB);
     unsigned char *ws = &Ws[0][0];
     const int lr = lane >> 3, lc = lane & 7; // loader role: row lr of each 4, bytes lc*16
     const int spr = K / 32, bpr = K / 256;
@@ -5434,13 +5643,17 @@ __global__ void __launch_bounds__(64)
     dst += (size_t)t0 * M;
     // Row q's super-blocks start at wb + q * rstr (only dereferenced for rows < Mb); in PAIR
     // form rows q >= 2 at wbu + (q - 2) * rstr (lbu likewise for the loader's rows i >= 4).
-    const unsigned char *wb = w + (size_t)row0 * bpr * 144;
-    const size_t rstr = (size_t)bpr * 144 * 8;
+    const unsigned char *wb = w + (size_t)row0 * bpr * BB;
+    const size_t rstr = (size_t)bpr * BB * 8;
     // Loader: row wrow0 + i*4 + lr, nibble bytes [lc*16, +16) of a super-block.
-    const unsigned char *lb = w + (size_t)(wrow0 + lr) * bpr * 144 + 16 + lc * 16;
-    const size_t lstr = (size_t)bpr * 144 * 4;
-    const unsigned char *wbu = PAIR ? wu + (size_t)row0 * bpr * 144 : wb;
-    const unsigned char *lbu = PAIR ? wu + (size_t)(wrow0 + lr) * bpr * 144 + 16 + lc * 16 : lb;
+    const unsigned char *lb = w + (size_t)(wrow0 + lr) * bpr * BB + QO + lc * 16;
+    const size_t lstr = (size_t)bpr * BB * 4;
+    const unsigned char *wbu = PAIR ? wu + (size_t)row0 * bpr * BB : wb;
+    const unsigned char *lbu = PAIR ? wu + (size_t)(wrow0 + lr) * bpr * BB + QO + lc * 16 : lb;
+    // Q5 loader: the warp's 32 rows x 32 qh bytes as 64 pieces of 16, piece i * 32 + lane =
+    // row i * 16 + (lane >> 1), half lane & 1.
+    const unsigned char *qhb = w + (size_t)(wrow0 + (lane >> 1)) * bpr * BB + 16 + (lane & 1) * 16;
+    const size_t qstr = (size_t)bpr * BB * 16;
     const signed char *xqb = xq + (size_t)gid * K + t4 * 8; // B operand: token cf*8 + gid
     const int fx = t4 * 2 * spr;                             // fold tokens: cf*8 + t4*2 + j
 
@@ -5469,10 +5682,32 @@ __global__ void __launch_bounds__(64)
     for (int i = 0; i < RF * 4; ++i) {
         nx[i] = make_uint4(0u, 0u, 0u, 0u);
         const unsigned char *li =
-            (PAIR && i >= 4 ? lbu + (i - 4) * lstr : lb + i * lstr) + (size_t)sb0 * 144;
+            (PAIR && i >= 4 ? lbu + (i - 4) * lstr : lb + i * lstr) + (size_t)sb0 * BB;
         if (sb0 < sb1 && wrow0 + (PAIR ? (i & 3) : i) * 4 + lr < Mb)
             nx[i] = STRM ? rsl_ldg_stream_u4(li) : *reinterpret_cast<const uint4 *>(li);
     }
+    // Q5, not QCP: this lane's qh pieces, a super-block ahead like the nibbles.
+    uint4 nh[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        nh[i] = make_uint4(0u, 0u, 0u, 0u);
+        if (Q5 && !QCP && sb0 < sb1 && wrow0 + i * 16 + (lane >> 1) < Mb) {
+            const unsigned char *hp = qhb + i * qstr + (size_t)sb0 * BB;
+            nh[i] = STRM ? rsl_ldg_stream_u4(hp) : *reinterpret_cast<const uint4 *>(hp);
+        }
+    }
+    // QCP: the qh pieces go straight into the slab by cp.async (L2 only), a super-block
+    // ahead into the other parity's bytes.
+    auto qh_issue = [&](int sbn) {
+        const int b = (sbn - sb0) & 1;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            if (wrow0 + i * 16 + (lane >> 1) < Mb)
+                rsl_cp_async_cg16(ws + (i * 16 + (lane >> 1)) * SP + 128 + b * 32 + (lane & 1) * 16,
+                                  qhb + i * qstr + (size_t)sbn * BB);
+        rsl_cp_async_commit();
+    };
+    if (QCP && sb0 < sb1) qh_issue(sb0);
     // The rows' headers ride one super-block ahead as well. Loaded where they are used,
     // they put a cache round trip at the head of every super-block's dependency chain:
     // 37.6 -> 33.4 us for the 9728x2560 FFN weight at 8 tokens (microbenchmark, RTX 3070 Ti).
@@ -5481,7 +5716,7 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
     for (int q = 0; q < NR; ++q) {
         const unsigned char *hq =
-            (PAIR && q >= 2 ? wbu + (q - 2) * rstr : wb + q * rstr) + (size_t)sb0 * 144;
+            (PAIR && q >= 2 ? wbu + (q - 2) * rstr : wb + q * rstr) + (size_t)sb0 * BB;
         hn[q] = (SSC || !(sb0 < sb1 && row0 + (PAIR ? (q & 1) : q) * 8 < Mb))
                     ? make_uint4(0u, 0u, 0u, 0u)
                 : STRM ? rsl_ldg_stream_u4(hq)
@@ -5489,14 +5724,14 @@ __global__ void __launch_bounds__(64)
     }
     // SSC: this lane's own row's header, one super-block ahead.
     const unsigned char *hb =
-        (PAIR && lane >= 16 ? wu : w) + (size_t)(wrow0 + (PAIR ? (lane & 15) : lane)) * bpr * 144;
+        (PAIR && lane >= 16 ? wu : w) + (size_t)(wrow0 + (PAIR ? (lane & 15) : lane)) * bpr * BB;
     const bool hok = SSC && wrow0 + (PAIR ? (lane & 15) : lane) < Mb;
     uint4 hn1 = make_uint4(0u, 0u, 0u, 0u);
     if (hok && sb0 < sb1)
-        hn1 = STRM ? rsl_ldg_stream_u4(hb + (size_t)sb0 * 144)
-                   : *reinterpret_cast<const uint4 *>(hb + (size_t)sb0 * 144);
+        hn1 = STRM ? rsl_ldg_stream_u4(hb + (size_t)sb0 * BB)
+                   : *reinterpret_cast<const uint4 *>(hb + (size_t)sb0 * BB);
     for (int sbi = sb0; sbi < sb1; ++sbi) {
-        const size_t sboff = (size_t)sbi * 144;
+        const size_t sboff = (size_t)sbi * BB;
         // FENCE: a branch the compiler cannot rule out (kchunk is never negative) at the top
         // of each super-block. Ending a basic block here keeps the scheduler from pulling
         // the next super-block's loads up into this one, which at two and three fragments
@@ -5509,15 +5744,42 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
         for (int i = 0; i < RF * 4; ++i)
             *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * SP + lc * 16) = nx[i];
+        if (Q5 && !QCP) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+                *reinterpret_cast<uint4 *>(ws + (i * 16 + (lane >> 1)) * SP + 128 +
+                                           (lane & 1) * 16) = nh[i];
+        }
+        if (QCP) {
+            // The next super-block's qh goes out (into the parity this one's predecessor
+            // used, read in the last iteration), and this one's must have landed.
+            if (sbi + 1 < sb1) {
+                qh_issue(sbi + 1);
+                rsl_cp_async_wait<1>();
+            } else {
+                rsl_cp_async_wait<0>();
+            }
+            __syncwarp();
+        }
+        // Q5: this super-block's qh in a slab row.
+        const int qho = QCP ? 128 + ((sbi - sb0) & 1) * 32 : 128;
         // ...and the next one's loads go out now.
         if (sbi + 1 < sb1) {
 #pragma unroll
             for (int i = 0; i < RF * 4; ++i)
                 if (wrow0 + (PAIR ? (i & 3) : i) * 4 + lr < Mb) {
                     const unsigned char *li =
-                        (PAIR && i >= 4 ? lbu + (i - 4) * lstr : lb + i * lstr) + sboff + 144;
+                        (PAIR && i >= 4 ? lbu + (i - 4) * lstr : lb + i * lstr) + sboff + BB;
                     nx[i] = STRM ? rsl_ldg_stream_u4(li) : *reinterpret_cast<const uint4 *>(li);
                 }
+            if (Q5 && !QCP) {
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    if (wrow0 + i * 16 + (lane >> 1) < Mb) {
+                        const unsigned char *hp = qhb + i * qstr + sboff + BB;
+                        nh[i] = STRM ? rsl_ldg_stream_u4(hp) : *reinterpret_cast<const uint4 *>(hp);
+                    }
+            }
         }
         if (SSC) {
             // get_scale_min_k4 of sub-block s = 0..7 on the packed bytes (y = bytes 0..3,
@@ -5545,8 +5807,8 @@ __global__ void __launch_bounds__(64)
                 Sc[pp][lane] = make_float4(v[0], v[1], v[2], v[3]);
             }
             if (hok && sbi + 1 < sb1)
-                hn1 = STRM ? rsl_ldg_stream_u4(hb + sboff + 144)
-                           : *reinterpret_cast<const uint4 *>(hb + sboff + 144);
+                hn1 = STRM ? rsl_ldg_stream_u4(hb + sboff + BB)
+                           : *reinterpret_cast<const uint4 *>(hb + sboff + BB);
         }
 #pragma unroll
         for (int q = 0; q < NR && !SSC; ++q) {
@@ -5558,7 +5820,7 @@ __global__ void __launch_bounds__(64)
             hw[q] = h.w;
             if (sbi + 1 < sb1 && row0 + (PAIR ? (q & 1) : q) * 8 < Mb) {
                 const unsigned char *hq =
-                    (PAIR && q >= 2 ? wbu + (q - 2) * rstr : wb + q * rstr) + sboff + 144;
+                    (PAIR && q >= 2 ? wbu + (q - 2) * rstr : wb + q * rstr) + sboff + BB;
                 hn[q] = STRM ? rsl_ldg_stream_u4(hq) : *reinterpret_cast<const uint4 *>(hq);
             }
         }
@@ -5574,6 +5836,14 @@ __global__ void __launch_bounds__(64)
             nbw[q][0] = v.x;
             nbw[q][1] = v.y;
         }
+        // Q5: the rows' qh bytes of the lane's elements (bit pp * 2 + sub of each). PERRF reads
+        // them per row fragment instead, where they are used (registers).
+        uint2 qhw[NR];
+#pragma unroll
+        for (int q = 0; q < NR; ++q)
+            qhw[q] = (Q5 && !PERRF)
+                         ? *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * SP + qho + t4 * 8)
+                         : make_uint2(0u, 0u);
         const int sh = (so & 3) * 8; // bit offset of this tile's first sub-block scale byte
         float4 scv[NR]; // SSC: this pair's decoded scales of the lane's rows
 #pragma unroll
@@ -5647,11 +5917,23 @@ __global__ void __launch_bounds__(64)
                     for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                         for (int e = 0; e < 4; ++e) d[cf][e] = 0;
+                    uint2 qf0 = make_uint2(0u, 0u), qf1 = make_uint2(0u, 0u);
+                    if (Q5) {
+                        qf0 = *reinterpret_cast<const uint2 *>(ws + (gid + rf * 16) * SP + qho +
+                                                               t4 * 8);
+                        qf1 = *reinterpret_cast<const uint2 *>(ws + (gid + rf * 16 + 8) * SP +
+                                                               qho + t4 * 8);
+                    }
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
-                        const int a0 = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
-                        const int a1 = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+                        int a0 = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
+                        int a1 = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+                        if (Q5) {
+                            const int sbit = pp * 2 + sub;
+                            a0 |= (int)((((j ? qf0.y : qf0.x) >> sbit) & 0x01010101u) << 4);
+                            a1 |= (int)((((j ? qf1.y : qf1.x) >> sbit) & 0x01010101u) << 4);
+                        }
 #pragma unroll
                         for (int cf = 0; cf < CF; ++cf) {
                             const int b0 = (int)(j ? bw[cf].y : bw[cf].x);
@@ -5702,6 +5984,13 @@ __global__ void __launch_bounds__(64)
                     const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
                     a0[rf] = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
                     a1[rf] = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+                    if (Q5) {
+                        const int sbit = pp * 2 + sub;
+                        const unsigned int h0 = j ? qhw[rf * 2].y : qhw[rf * 2].x;
+                        const unsigned int h1 = j ? qhw[rf * 2 + 1].y : qhw[rf * 2 + 1].x;
+                        a0[rf] |= (int)(((h0 >> sbit) & 0x01010101u) << 4);
+                        a1[rf] |= (int)(((h1 >> sbit) & 0x01010101u) << 4);
+                    }
                 }
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
@@ -5920,7 +6209,8 @@ static bool rsl_q4k_reg_on(int N) {
 // spills even with FENCE); at two it LOST (16 tokens 8.24 -> 8.99) — two fragments do not
 // spill, and the shared-memory reads of the scales then sit on the critical path where the
 // register decode did not.
-// The variant: SSC + 2 * FENCE.
+// The variant: SSC + 2 * FENCE. (The Q5_K forms the same: SSC at two fragments lost there
+// too — Qwen3-4B Q5_K_M, 16 tokens 9.39 -> 10.8 ms, 32: 13.5 -> 15.2.)
 static int rsl_gemm_reg_variant(int cf) {
     static int ssc = -1, fence = -1;
     if (ssc < 0) {
@@ -5933,43 +6223,47 @@ static int rsl_gemm_reg_variant(int cf) {
     }
     return ((ssc >> (cf - 1)) & 1) + 2 * ((fence >> (cf - 1)) & 1);
 }
-template <int CF, bool ZS, bool SSC, bool FENCE>
+template <int CF, bool ZS, bool SSC, bool FENCE, bool Q5>
 static void rsl_q4k_reg_go1(dim3 grid, cudaStream_t st, const RslSbGroup &g,
                             const signed char *xq, const float *xs, const int *xsum,
                             float *part, int K, int N, int kchunk, int nz) {
-    gemm_q4_k_w8a8_mma_reg_kernel<CF, ZS, false, SSC, FENCE>
+    gemm_q4_k_w8a8_mma_reg_kernel<CF, ZS, false, SSC, FENCE, false, Q5>
         <<<grid, 32, 0, st>>>(g, xq, xs, xsum, part, K, N, kchunk, nz);
 }
-template <int CF, bool ZS>
+template <int CF, bool ZS, bool Q5>
 static void rsl_q4k_reg_go(int v, dim3 grid, cudaStream_t st, const RslSbGroup &g,
                            const signed char *xq, const float *xs, const int *xsum, float *part,
                            int K, int N, int kchunk, int nz) {
     if (v == 3)
-        rsl_q4k_reg_go1<CF, ZS, true, true>(grid, st, g, xq, xs, xsum, part, K, N, kchunk, nz);
+        rsl_q4k_reg_go1<CF, ZS, true, true, Q5>(grid, st, g, xq, xs, xsum, part, K, N, kchunk, nz);
     else if (v == 2)
-        rsl_q4k_reg_go1<CF, ZS, false, true>(grid, st, g, xq, xs, xsum, part, K, N, kchunk, nz);
+        rsl_q4k_reg_go1<CF, ZS, false, true, Q5>(grid, st, g, xq, xs, xsum, part, K, N, kchunk,
+                                                 nz);
     else if (v == 1)
-        rsl_q4k_reg_go1<CF, ZS, true, false>(grid, st, g, xq, xs, xsum, part, K, N, kchunk, nz);
+        rsl_q4k_reg_go1<CF, ZS, true, false, Q5>(grid, st, g, xq, xs, xsum, part, K, N, kchunk,
+                                                 nz);
     else
-        rsl_q4k_reg_go1<CF, ZS, false, false>(grid, st, g, xq, xs, xsum, part, K, N, kchunk, nz);
+        rsl_q4k_reg_go1<CF, ZS, false, false, Q5>(grid, st, g, xq, xs, xsum, part, K, N, kchunk,
+                                                  nz);
 }
-template <int CF, bool SSC, bool FENCE> static int rsl_q4k_reg_occ1() {
+template <int CF, bool SSC, bool FENCE, bool Q5> static int rsl_q4k_reg_occ1() {
     int nb = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &nb, gemm_q4_k_w8a8_mma_reg_kernel<CF, false, false, SSC, FENCE>, 32, 0);
+        &nb, gemm_q4_k_w8a8_mma_reg_kernel<CF, false, false, SSC, FENCE, false, Q5>, 32, 0);
     return nb > 0 ? nb : 8;
 }
-template <int CF> static int rsl_q4k_reg_occ(int v) {
-    return v == 3   ? rsl_q4k_reg_occ1<CF, true, true>()
-           : v == 2 ? rsl_q4k_reg_occ1<CF, false, true>()
-           : v == 1 ? rsl_q4k_reg_occ1<CF, true, false>()
-                    : rsl_q4k_reg_occ1<CF, false, false>();
+template <int CF, bool Q5> static int rsl_q4k_reg_occ(int v) {
+    return v == 3   ? rsl_q4k_reg_occ1<CF, true, true, Q5>()
+           : v == 2 ? rsl_q4k_reg_occ1<CF, false, true, Q5>()
+           : v == 1 ? rsl_q4k_reg_occ1<CF, true, false, Q5>()
+                    : rsl_q4k_reg_occ1<CF, false, false, Q5>();
 }
 // Launch the register-direct Q4_K kernel over `n` stacked matrices (g, row tiles of 32) of
 // one quantized input, one warp per block. The K-split aims for the blocks the SMs hold at
 // once — the kernel's register count decides that, asked of the runtime once per
 // instantiation; RUSTLLAMA_GEMM_Q4K_REG_BLOCKS=<n> overrides — so a weight (or group) with
-// enough row tiles walks whole rows, no partials, no reduce.
+// enough row tiles walks whole rows, no partials, no reduce. Q5: the Q5_K instantiations.
+template <bool Q5 = false>
 static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
                                const signed char *xq, const float *xs, const int *xsum, int K,
                                int N) {
@@ -5985,9 +6279,9 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
     const int ci = cfw - 1; // column fragments per warp - 1
     const int v = rsl_gemm_reg_variant(cfw);
     if (reg_occ[v][ci] == 0)
-        reg_occ[v][ci] = ci == 0   ? rsl_q4k_reg_occ<1>(v)
-                         : ci == 1 ? rsl_q4k_reg_occ<2>(v)
-                                   : rsl_q4k_reg_occ<3>(v);
+        reg_occ[v][ci] = ci == 0   ? rsl_q4k_reg_occ<1, Q5>(v)
+                         : ci == 1 ? rsl_q4k_reg_occ<2, Q5>(v)
+                                   : rsl_q4k_reg_occ<3, Q5>(v);
     int cc = 0, sms = 0;
     rsl_dev_caps(s->device, &cc, &sms);
     const int nT = (K / 32) / 2; // K-tiles; a multiple of 4 (K % 256 == 0)
@@ -6009,15 +6303,15 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
     float *part = ks > 1 ? s->q4k_kpart : nullptr;
     dim3 grid((unsigned)(tiles * nz), (unsigned)ks);
     if (ci == 0)
-        rsl_q4k_reg_go<1, false>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
+        rsl_q4k_reg_go<1, false, Q5>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
     else if (ci == 1 && nz == 1)
-        rsl_q4k_reg_go<2, false>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
+        rsl_q4k_reg_go<2, false, Q5>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
     else if (ci == 1)
-        rsl_q4k_reg_go<2, true>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
+        rsl_q4k_reg_go<2, true, Q5>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
     else if (nz == 1)
-        rsl_q4k_reg_go<3, false>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
+        rsl_q4k_reg_go<3, false, Q5>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
     else
-        rsl_q4k_reg_go<3, true>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
+        rsl_q4k_reg_go<3, true, Q5>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
     if (ks > 1) {
         if (n == 1) {
             if (rsl_gemm_defer_reduce(s, ks)) return; // the caller's add sums the partials
@@ -6140,24 +6434,27 @@ static RslWsSk rsl_ws_sk_plan(rsl_cuda_stream *s, int gx, int T, int units, int 
     sk.cnt = s->ws_sk_cnt;
     return sk;
 }
-template <int MODE>
+// Q5: the Q5_K instantiations — warp-specialized only (there is no super-block-round Q5_K
+// kernel), so false where that cannot run.
+template <int MODE, bool Q5 = false>
 static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_tiles,
                               const signed char *xq, const float *xs, const int *xsum, int K,
                               int N, const float *gate, signed char *qo = nullptr,
                               float *qs = nullptr, int *qsum = nullptr) {
-    if (rsl_q4k_ws_on()) {
+    constexpr int WSM = Q5 ? RSL_WS_SMEM_Q5 : RSL_WS_SMEM;
+    if (Q5 || rsl_q4k_ws_on()) {
         static bool wattr[16] = {false};
         const int dv = s->device;
         if (dv >= 0 && dv < 16) {
             bool ok = wattr[dv];
             if (!ok) {
-                ok = cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, false>,
+                ok = cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          RSL_WS_SMEM) == cudaSuccess &&
+                                          WSM) == cudaSuccess &&
                      (MODE == 2 ||
-                      cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, MODE != 2>,
+                      cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, MODE != 2, Q5>,
                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           RSL_WS_SMEM) == cudaSuccess);
+                                           WSM) == cudaSuccess);
                 if (ok) wattr[dv] = true;
                 else cudaGetLastError();
             }
@@ -6165,26 +6462,27 @@ static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_t
                 static int resident[16] = {0};
                 if (!resident[dv])
                     resident[dv] = rsl_ws_resident(
-                        dv, (const void *)gemm_q4_k_w8a8_mma_ws_kernel<MODE, false>, RSL_WS_SMEM);
+                        dv, (const void *)gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5>, WSM);
                 // SwiGLU (MODE 2) keeps its tiles whole: its epilogue quantizes across a
                 // tile's rows through the stage buffers.
                 const int gx = (N + 63) / 64;
                 const RslWsSk sk = rsl_ws_sk_plan(s, gx, gx * row_tiles, K / 256,
                                                   MODE == 2 ? 0 : resident[dv]);
                 if (sk.D > 0)
-                    gemm_q4_k_w8a8_mma_ws_kernel<MODE, false>
-                        <<<(unsigned)sk.D, dim3(32, 12), RSL_WS_SMEM, s->stream>>>(
+                    gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5>
+                        <<<(unsigned)sk.D, dim3(32, 12), WSM, s->stream>>>(
                             g, xq, xs, xsum, K, N, gate, qo, qs, qsum, sk);
                 if constexpr (MODE != 2) {
                     if (sk.S > 0)
-                        gemm_q4_k_w8a8_mma_ws_kernel<MODE, true>
-                            <<<(unsigned)sk.S, dim3(32, 12), RSL_WS_SMEM, s->stream>>>(
+                        gemm_q4_k_w8a8_mma_ws_kernel<MODE, true, Q5>
+                            <<<(unsigned)sk.S, dim3(32, 12), WSM, s->stream>>>(
                                 g, xq, xs, xsum, K, N, gate, qo, qs, qsum, sk);
                 }
                 return true;
             }
         }
     }
+    if (Q5) return false;
     // 76 KB of shared memory per block: more than the static limit, so the kernel takes
     // it dynamically (opted in once per device and instantiation).
     static bool attr[16] = {false};
@@ -6453,15 +6751,67 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
     return rsl_cuda_check("rsl_cuda_gemm_q4_k_w8a8_tc");
 }
 
-// Several Q4_K matrices over ONE input in one launch of the super-block-round kernel:
-// swiglu = 0 stacks n (1..3) matrices (q/k/v), each written to its out[i]; swiglu = 1
+// ---- Q5_K prefill GEMM ----
+// Q5_K is Q4_K plus a fifth bit per weight (qh[32] after the header; bit s of byte l is
+// element l's in sub-block s): the same header, scales, mins and nibble layout. So it runs
+// the Q4_K kernels in their Q5 instantiations, which OR the fifth bits into the nibbles as
+// they build the MMA operands — values 0..31 still fit the int8 dot, and the fold is
+// unchanged. Up to 48 tokens the register-direct kernel, past that the warp-specialized one
+// (its stream-K tail and its SwiGLU / quantizing epilogues included). It used to be the
+// batched matvec — every token re-reading the weights. There is no pre-sm_80 form: 1 (not
+// handled, nothing launched) there and under RUSTLLAMA_GEMM_Q5K=0. LOSSY (int8
+// activations), as the Q4_K one; `gemm:q5_k_w8a8_tc` grades it against the same fair W8A8
+// reference and enables it only where it is also faster than the batched matvec.
+static bool rsl_q5k_gemm_ok(rsl_cuda_stream *s) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q5K");
+        env = (e && e[0] == '0') ? 0 : 1;
+    }
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    return env != 0 && cc >= 8;
+}
+// The register-direct kernel takes the batch, else the warp-specialized one. Q4_K's size
+// limit (RUSTLLAMA_GEMM_REG_MAX_N); the parity harness's force to the staged kernels sends a
+// short batch to the warp-specialized one instead.
+static bool rsl_q5k_reg_on(int N) { return N <= rsl_gemm_reg_max_n() && g_gemm_small_reg != 0; }
+extern "C" int rsl_cuda_gemm_q5_k_w8a8_tc(rsl_cuda_stream *s, const void *w, const float *x,
+                                          float *out, int M, int K, int N) {
+    if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) return -1;
+    if (!rsl_q5k_gemm_ok(s)) return 1;
+    cudaSetDevice(s->device);
+    const size_t ne = (size_t)N * K, nsub = (size_t)N * (K / 32);
+    if (rsl_q4k_ensure_scratch(s, ne, nsub, nsub) != 0) return -2;
+    rsl_q4k_quant(s, x, ne, true);
+    RslSbGroup g = {};
+    g.w[0] = (const unsigned char *)w;
+    g.out[0] = out;
+    g.m[0] = M;
+    if (rsl_q5k_reg_on(N)) {
+        g.tiles[0] = (M + 31) / 32;
+        rsl_q4k_reg_launch<true>(s, g, 1, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N);
+    } else {
+        // An armed SwiGLU epilogue is applied here as on the Q4_K path.
+        const float *gate = s->gemm_silu_gate;
+        if (!rsl_q4k_sb_launch<0, true>(s, g, (M + 127) / 128, s->q4k_act_xq, s->q4k_act_xs,
+                                        s->q4k_xsum, K, N, gate))
+            return 1;
+        if (gate) s->gemm_silu_done = true;
+    }
+    return rsl_cuda_check("rsl_cuda_gemm_q5_k_w8a8_tc");
+}
+
+// Several Q4_K (Q5: Q5_K) matrices over ONE input in one launch of the super-block-round
+// kernel: swiglu = 0 stacks n (1..3) matrices (q/k/v), each written to its out[i]; swiglu = 1
 // takes n = 2 (gate, up; m[0] == m[1]) and writes silu(gate) * up to out[0]. The same
 // dots and fold as one launch per matrix, so the same bits. Returns 1 — nothing done —
 // where that kernel would not be the one a single call picks (short batch, pre-sm_80,
 // its switches off), for the caller to run the matrices one by one; 0 on success.
-extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *const *w,
-                                        float *const *out, const int *m, const float *x, int K,
-                                        int N, int swiglu) {
+template <bool Q5>
+static int rsl_gemm_q4k_group_impl(rsl_cuda_stream *s, int n, const void *const *w,
+                                   float *const *out, const int *m, const float *x, int K, int N,
+                                   int swiglu) {
     if (!s || !w || !out || !m || !x || n < 1 || n > 3 || K <= 0 || N <= 0 || (K % 256) != 0)
         return -1;
     if (swiglu && (n != 2 || m[0] != m[1])) return -1;
@@ -6482,7 +6832,8 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
     // kernel's tail plus ~0.7 us of idle GPU, and the stack fills the SMs with fewer splits.
     // The same per-matrix dots and folds. (SwiGLU at these sizes stays two launches and the
     // separate silu_mul pass: see the kernel on why it has no epilogue.)
-    const bool reg = cc >= 8 && rsl_q4k_direct_on() && rsl_q4k_fast_on() && rsl_q4k_reg_on(N);
+    const bool reg = Q5 ? rsl_q5k_gemm_ok(s) && rsl_q5k_reg_on(N)
+                       : cc >= 8 && rsl_q4k_direct_on() && rsl_q4k_fast_on() && rsl_q4k_reg_on(N);
     if (swiglu && reg) return 1; // gate and up one by one on the register-direct kernel
     if (!swiglu && reg) {
         cudaSetDevice(s->device);
@@ -6496,10 +6847,12 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
             g.tiles[i] = (m[i] + 31) / 32;
         }
         rsl_q4k_quant(s, x, ne, true);
-        rsl_q4k_reg_launch(s, g, n, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N);
+        rsl_q4k_reg_launch<Q5>(s, g, n, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N);
         return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
     }
-    if (!rsl_q4k_direct_on() || !rsl_q4k_fast_on() || !sb_on || cc < 8 || N < sb_min_n) return 1;
+    if (Q5 ? !rsl_q5k_gemm_ok(s)
+           : (!rsl_q4k_direct_on() || !rsl_q4k_fast_on() || !sb_on || cc < 8 || N < sb_min_n))
+        return 1;
     cudaSetDevice(s->device);
     const size_t ne = (size_t)N * K, nsub = (size_t)N * (K / 32);
     if (rsl_q4k_ensure_scratch(s, ne, nsub, nsub) != 0) return -2;
@@ -6515,8 +6868,8 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
     if (swiglu) tiles = g.tiles[0];
     rsl_q4k_quant(s, x, ne, true);
     if (!swiglu) {
-        if (!rsl_q4k_sb_launch<1>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N,
-                                  nullptr))
+        if (!rsl_q4k_sb_launch<1, Q5>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K,
+                                      N, nullptr))
             return 1;
         return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
     }
@@ -6554,9 +6907,9 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
             preq = false;
         }
     }
-    if (!rsl_q4k_sb_launch<2>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N,
-                              nullptr, preq ? s->q4k_act2_xq : nullptr,
-                              preq ? s->q4k_act2_xs : nullptr, preq ? s->q4k_xsum2 : nullptr))
+    if (!rsl_q4k_sb_launch<2, Q5>(s, g, tiles, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N,
+                                  nullptr, preq ? s->q4k_act2_xq : nullptr,
+                                  preq ? s->q4k_act2_xs : nullptr, preq ? s->q4k_xsum2 : nullptr))
         return 1;
     if (preq) {
         std::swap(s->q4k_act_xq, s->q4k_act2_xq);
@@ -6569,6 +6922,17 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
         s->q4k_hold_ne = ne2;
     }
     return rsl_cuda_check("rsl_cuda_gemm_q4_k_group");
+}
+extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *const *w,
+                                        float *const *out, const int *m, const float *x, int K,
+                                        int N, int swiglu) {
+    return rsl_gemm_q4k_group_impl<false>(s, n, w, out, m, x, K, N, swiglu);
+}
+// The Q5_K group (see rsl_cuda_gemm_q5_k_w8a8_tc): the same launches in their Q5 forms.
+extern "C" int rsl_cuda_gemm_q5_k_group(rsl_cuda_stream *s, int n, const void *const *w,
+                                        float *const *out, const int *m, const float *x, int K,
+                                        int N, int swiglu) {
+    return rsl_gemm_q4k_group_impl<true>(s, n, w, out, m, x, K, N, swiglu);
 }
 
 // RUSTLLAMA_MOE_GU_SWIGLU=0: rsl_cuda_moe_gemm_q4k_swiglu declines (the caller runs the
@@ -10759,7 +11123,42 @@ __device__ __forceinline__ float mxfp8_row_dot(const unsigned char *row,
 
 // Wire single + batched kernels + extern-"C" launchers for each format.
 //                  NAME                       ROWDOT          KMOD BPB  EPB
-RSL_PACKED_MATVEC(matvec_q5_k_packed_f32,   q5_k_row_dot,   256, 176, 256)
+RSL_PACKED_MATVEC(matvec_q5_k_bitexact,     q5_k_row_dot,   256, 176, 256)
+// Q5_K decode through the MMVQ rows kernel (RUSTLLAMA_Q5K_MMVQ=0: the one-thread-per-row
+// matvec above); `accum` != 0 adds into `out` (the FFN down's residual fold).
+static int rsl_q5k_mmvq_launch(rsl_cuda_stream *s, const void *w, const float *x, float *out,
+                               int M, int K, int accum) {
+    cudaSetDevice(s->device);
+    const int rows = rsl_q5k_rows();
+    const unsigned grid = (unsigned)((M + rows - 1) / rows);
+    const dim3 blk(32, 4);
+    const unsigned char *wb = (const unsigned char *)w;
+    if (rows == 4)
+        matvec_q5_k_mmvq_rows_kernel<4><<<grid, blk, 0, s->stream>>>(wb, x, out, M, K, accum);
+    else if (rows == 2)
+        matvec_q5_k_mmvq_rows_kernel<2><<<grid, blk, 0, s->stream>>>(wb, x, out, M, K, accum);
+    else
+        matvec_q5_k_mmvq_rows_kernel<1><<<grid, blk, 0, s->stream>>>(wb, x, out, M, K, accum);
+    return rsl_cuda_check("rsl_cuda_matvec_q5_k_mmvq");
+}
+extern "C" int rsl_cuda_matvec_q5_k_packed_f32(rsl_cuda_stream *s, const void *w, const float *x,
+                                               float *out, int M, int K) {
+    if (rsl_q5k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0)
+        return rsl_q5k_mmvq_launch(s, w, x, out, M, K, 0);
+    return rsl_cuda_matvec_q5_k_bitexact(s, w, x, out, M, K);
+}
+extern "C" int rsl_cuda_matvec_q5_k_packed_f32_batched(rsl_cuda_stream *s, const void *w,
+                                                       const float *x, float *out, int M, int K,
+                                                       int N) {
+    return rsl_cuda_matvec_q5_k_bitexact_batched(s, w, x, out, M, K, N);
+}
+// out += W·x through the MMVQ kernel; -1 = not applicable (MMVQ off, K % 256).
+extern "C" int rsl_cuda_matvec_q5_k_accum_f32(rsl_cuda_stream *s, const void *w, const float *x,
+                                              float *out, int M, int K) {
+    if (rsl_q5k_mmvq_on() && s && w && x && out && M > 0 && K > 0 && (K % 256) == 0)
+        return rsl_q5k_mmvq_launch(s, w, x, out, M, K, 1);
+    return -1;
+}
 RSL_PACKED_MATVEC(matvec_q2_k_packed_f32,   q2_k_row_dot,   256,  84, 256)
 RSL_PACKED_MATVEC(matvec_q8_k_packed_f32,   q8_k_row_dot,   256, 292, 256)
 RSL_PACKED_MATVEC(matvec_q4_0_packed_f32,   q4_0_row_dot,    32,  18,  32)
@@ -14825,10 +15224,14 @@ static inline int rsl_dec_tile_split_pos() {
     return g_dec_tile_split_pos;
 }
 
+// NG is the group the kernel is built for, a power of two (the transposed butterfly's); G
+// <= NG the model's. A group of 3 runs as 4, of 5..7 as 8: the pad heads take a zero query
+// and are never stored — their dots are the cost of reading each K/V row once for the
+// group (as the per-head kernel, Llama-3.2-3B's group of 3 read it 3 times).
 template <int VC, int NG, typename KT>
 __device__ __forceinline__ void flash_decode_gqa_tile_body(
     const float *q, const KT *k, const KT *v, float *partials, int *counter, float *out,
-    int n_kv_heads, int head_dim, int max_ctx, int kv_len, int n_splits, int split_pos,
+    int n_kv_heads, int G, int head_dim, int max_ctx, int kv_len, int n_splits, int split_pos,
     float scale, int window, float softcap) {
     using KV = RslKV4<KT>;
     using T = RslDecTile<NG>;
@@ -14863,7 +15266,8 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
 #pragma unroll
         for (int c = 0; c < VC; ++c) {
             qreg[g][c] =
-                reinterpret_cast<const float4 *>(q + (kv_h * NG + g) * head_dim + 128 * c)[lane];
+                g < G ? reinterpret_cast<const float4 *>(q + (kv_h * G + g) * head_dim + 128 * c)[lane]
+                      : make_float4(0.f, 0.f, 0.f, 0.f);
             acc[g][c] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     float m_mine = -INFINITY, l_mine = 0.f;
@@ -14929,25 +15333,25 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     __syncthreads();
     const int stride = head_dim + 2;
     if (ns_eff == 1) {
-        for (int e = tid; e < NG * head_dim; e += nthreads) {
+        for (int e = tid; e < G * head_dim; e += nthreads) {
             const int g = e / head_dim, d = e - g * head_dim;
             float o = 0.f;
 #pragma unroll
             for (int w = 0; w < W; ++w) o += sh_acc[(g * W + w) * head_dim + d] * sh_f[g * W + w];
             const float L = sh_L[g];
-            out[(kv_h * NG + g) * head_dim + d] = L > 0.f ? o / L : 0.f;
+            out[(kv_h * G + g) * head_dim + d] = L > 0.f ? o / L : 0.f;
         }
         return;
     }
-    for (int e = tid; e < NG * head_dim; e += nthreads) {
+    for (int e = tid; e < G * head_dim; e += nthreads) {
         const int g = e / head_dim, d = e - g * head_dim;
         float o = 0.f;
 #pragma unroll
         for (int w = 0; w < W; ++w) o += sh_acc[(g * W + w) * head_dim + d] * sh_f[g * W + w];
-        partials[(size_t)((kv_h * NG + g) * n_splits + sp) * stride + d] = o;
+        partials[(size_t)((kv_h * G + g) * n_splits + sp) * stride + d] = o;
     }
-    if (tid < NG) {
-        float *pg = partials + (size_t)((kv_h * NG + tid) * n_splits + sp) * stride;
+    if (tid < G) {
+        float *pg = partials + (size_t)((kv_h * G + tid) * n_splits + sp) * stride;
         pg[head_dim] = sh_M[tid];
         pg[head_dim + 1] = sh_L[tid];
     }
@@ -14964,8 +15368,8 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     __threadfence();
     // Last split of this KV head: per-(head, split) factors exp(m_s - M) / L, then the
     // weighted sum of the ns_eff partials (L2 reads, all in flight together).
-    if (warp < NG) {
-        const float *base = partials + (size_t)(kv_h * NG + warp) * n_splits * stride;
+    if (warp < G) {
+        const float *base = partials + (size_t)(kv_h * G + warp) * n_splits * stride;
         float M = -INFINITY;
         for (int s2 = lane; s2 < ns_eff; s2 += 32) {
             const float cm = __ldcg(base + s2 * stride + head_dim);
@@ -14988,9 +15392,9 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
         for (int s2 = lane; s2 < ns_eff; s2 += 32) sh_F[warp][s2] *= inv;
     }
     __syncthreads();
-    for (int e = tid; e < NG * head_dim; e += nthreads) {
+    for (int e = tid; e < G * head_dim; e += nthreads) {
         const int g = e / head_dim, d = e - g * head_dim;
-        const float *base = partials + (size_t)(kv_h * NG + g) * n_splits * stride + d;
+        const float *base = partials + (size_t)(kv_h * G + g) * n_splits * stride + d;
         float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
         int s2 = 0;
         for (; s2 + 4 <= ns_eff; s2 += 4) {
@@ -15002,7 +15406,7 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
             o3 += a3 * sh_F[g][s2 + 3];
         }
         for (; s2 < ns_eff; ++s2) o0 += __ldcg(base + s2 * stride) * sh_F[g][s2];
-        out[(kv_h * NG + g) * head_dim + d] = (o0 + o1) + (o2 + o3);
+        out[(kv_h * G + g) * head_dim + d] = (o0 + o1) + (o2 + o3);
     }
 }
 
@@ -15010,12 +15414,16 @@ template <int VC, int NG>
 __global__ void __launch_bounds__(32 * RSL_FLASH_DECODE_W)
 flash_attn_decode_gqa_tile_f16_kernel(const float *q, const __half *k, const __half *v,
                                       float *partials, int *counter, float *out,
-                                      int n_kv_heads, int head_dim, int max_ctx, int kv_len,
+                                      int n_kv_heads, int G, int head_dim, int max_ctx, int kv_len,
                                       const int *d_pos, int n_splits, int split_pos,
                                       float scale, int window, float softcap) {
-    flash_decode_gqa_tile_body<VC, NG, __half>(q, k, v, partials, counter, out, n_kv_heads,
+    flash_decode_gqa_tile_body<VC, NG, __half>(q, k, v, partials, counter, out, n_kv_heads, G,
                                                head_dim, max_ctx, d_pos ? d_pos[0] + 1 : kv_len,
                                                n_splits, split_pos, scale, window, softcap);
+}
+// The power-of-two group the tiled decode runs a group of n_gqa as (0: none; see the body).
+static inline int rsl_gqa_tile_ng(int n_gqa) {
+    return n_gqa == 2 ? 2 : n_gqa <= 4 ? (n_gqa > 2 ? 4 : 0) : n_gqa <= 8 ? 8 : 0;
 }
 
 // Tiled GQA f16 decode gate: DEFAULT ON; RUSTLLAMA_DECODE_F16_TILE=0 → the pipe4 GQA body.
@@ -15085,13 +15493,16 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
     const int n_splits = rsl_f16_decode_n_splits(max_ctx);
     if (n_splits <= 1) return false;
     const bool vc2 = (head_dim / 128) == 2;
-    // GQA-shared variant first (each K/V position read once per KV-head group).
-    if (rsl_f16_gqa_on() && n_gqa > 1 && rsl_gqa_ng_supported(n_gqa) && n_heads % n_gqa == 0) {
+    // GQA-shared variant first (each K/V position read once per KV-head group). The tiled
+    // kernel takes any group up to 8 (padded to a power of two), the pipe4 one 2 / 4 / 8.
+    const bool tile = rsl_f16_tile_on();
+    const int ngt = tile ? rsl_gqa_tile_ng(n_gqa) : (rsl_gqa_ng_supported(n_gqa) ? n_gqa : 0);
+    if (rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0 && n_heads % n_gqa == 0) {
         const int n_kv_heads = n_heads / n_gqa;
         int ns_g = n_splits * rsl_f16_gqa_split_mult();
         if (ns_g > RSL_F16_GQA_MAX_SPLITS) ns_g = RSL_F16_GQA_MAX_SPLITS;
         const size_t need_g = (size_t)n_heads * ns_g * (head_dim + 2);
-        const size_t shmem_g = rsl_gqa_shmem_bytes(n_gqa, head_dim);
+        const size_t shmem_g = rsl_gqa_shmem_bytes(ngt, head_dim);
         if (shmem_g <= (size_t)48 * 1024 && s->fd_partials && s->fd_partials_cap >= need_g &&
             s->fd_counter && s->fd_counter_cap >= (size_t)n_kv_heads) {
             static int logged_g = 0;
@@ -15104,13 +15515,13 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
             }
             dim3 block(32, RSL_FLASH_DECODE_W);
             dim3 grid((unsigned)n_kv_heads, (unsigned)ns_g);
-            if (rsl_f16_tile_on()) {
+            if (tile) {
                 const int spos = rsl_dec_tile_split_pos();
 #define RSL_F16_TILE_LAUNCH(VC, NG)                                                        \
     flash_attn_decode_gqa_tile_f16_kernel<VC, NG><<<grid, block, shmem_g, s->stream>>>(   \
-        q, k, v, s->fd_partials, s->fd_counter, out, n_kv_heads, head_dim, max_ctx, kv_len, \
-        d_pos, ns_g, spos, scale, window, softcap)
-                switch (n_gqa * 10 + (vc2 ? 2 : 1)) {
+        q, k, v, s->fd_partials, s->fd_counter, out, n_kv_heads, n_gqa, head_dim, max_ctx,  \
+        kv_len, d_pos, ns_g, spos, scale, window, softcap)
+                switch (ngt * 10 + (vc2 ? 2 : 1)) {
                 case 21: RSL_F16_TILE_LAUNCH(1, 2); break;
                 case 22: RSL_F16_TILE_LAUNCH(2, 2); break;
                 case 41: RSL_F16_TILE_LAUNCH(1, 4); break;
@@ -17014,8 +17425,13 @@ __global__ void __launch_bounds__(NW * 32, MINBLK) flash_attn_prefill_fa2_kernel
 // separate 2-byte loads). 309 us per layer at 512 tokens of Qwen3-4B on an RTX 3070 Ti.
 // Here:
 //  * a block's 64 rows are (query position, head) pairs of ONE kv head's group: row r =
-//    position q0 + r / G, head kv_h * G + r % G (G = n_gqa, dividing 64), so the group
-//    shares every K/V tile and a block covers 64 / G positions (finer causal tiles);
+//    position q0 + r / G, head kv_h * G + r % G (G = n_gqa <= 64), so the group shares
+//    every K/V tile and a block covers 64 / G positions (finer causal tiles). Where G
+//    does not divide 64 the last 64 % G rows idle (G = 3: 63 of 64 rows, 6: 60); they
+//    are masked like rows past n_new — computed, they would be the next block's first
+//    position over this block's (shorter) key range, stored over its right value. (With
+//    G dividing 64 required, Llama-3.2-3B's G = 3 ran the per-head FA2 kernel: 512-token
+//    prefill 68.1 ms vs llama.cpp 62.6, 2048: 301 vs 260.)
 //  * K/V tiles of 32 keys, double-buffered and staged by 16-byte cp.async, rows 272
 //    bytes apart, operands fetched with ldmatrix (.trans for V) — conflict-free;
 //  * Q fragments are read once from global into registers; O accumulates in registers
@@ -17074,7 +17490,7 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
         const int row = warp * 16 + gid + 8 * r;
         pos[r] = q0 + row / G;
         head[r] = kv_h * G + row % G;
-        valid[r] = pos[r] < n_new;
+        valid[r] = row < ppb * G && pos[r] < n_new;
         p_self[r] = kv_len_base + pos[r];
         t_start[r] = (window > 0 && p_self[r] - window + 1 > 0) ? p_self[r] - window + 1 : 0;
     }
@@ -17272,7 +17688,7 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
             const char *e = std::getenv("RUSTLLAMA_FLASH_PREFILL_FA2");
             fa2_env = (e && e[0] == '0') ? 0 : 1; // DEFAULT ON for HD==128
         }
-        // GQA-grouped kernel (see it): f16 K/V mirror, a group size dividing 64, sm_80+.
+        // GQA-grouped kernel (see it): f16 K/V mirror, a group of up to 64 heads, sm_80+.
         // RUSTLLAMA_FLASH_PREFILL_GQA=0 keeps the FA2 kernel.
         static int gqa_env = -1;
         if (gqa_env < 0) {
@@ -17281,7 +17697,7 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
         }
         int dev_cc = 0, dev_sms = 0;
         rsl_dev_caps(s->device, &dev_cc, &dev_sms);
-        if (gqa_env && D == 128 && kv_f16 && dev_cc >= 8 && n_gqa <= 64 && (64 % n_gqa) == 0 &&
+        if (gqa_env && D == 128 && kv_f16 && dev_cc >= 8 && n_gqa <= 64 &&
             (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) == 0) {
             const int ppb = 64 / n_gqa;
             dim3 g3((unsigned)((n_new + ppb - 1) / ppb), (unsigned)n_kv_heads);
