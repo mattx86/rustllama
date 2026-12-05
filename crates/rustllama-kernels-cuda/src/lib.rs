@@ -1190,6 +1190,24 @@ extern "C" {
         kmirror: *mut c_void,
         max_ctx: c_int,
     ) -> c_int;
+    // The decode step's q/k norm + RoPE and K/V f16 mirror rows in one launch.
+    fn rsl_cuda_qkv_norm_rope_scatter_dpos(
+        s: *mut RslCudaStreamRaw,
+        q: *mut f32,
+        k: *mut f32,
+        v: *const f32,
+        qw: *const f32,
+        kw: *const f32,
+        inv_freq: *const f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        d_pos: *const c_int,
+        eps: f32,
+        kmirror: *mut c_void,
+        vmirror: *mut c_void,
+        max_ctx: c_int,
+    ) -> c_int;
     // Device-pos fused qk-norm + RoPE (base_pos from d_pos[0], single decode row).
     fn rsl_cuda_qk_norm_rope_f32_dpos(
         s: *mut RslCudaStreamRaw,
@@ -4568,6 +4586,17 @@ fn decode_fuse_qknorm_rope_enabled() -> bool {
 /// kernel). Default on; `RUSTLLAMA_DECODE_FUSE_KSCATTER=0` for the A/B. Only engages on
 /// the f16-mirror graph decode paths; bit-exact (the mirror gets f16(rotated K), exactly
 /// what the separate scatter wrote).
+fn decode_fuse_qkv_post_enabled() -> bool {
+    // `RUSTLLAMA_DECODE_FUSE_QKV_POST=0`: the decode step's q / k norm-RoPE and the V
+    // scatter as three launches again (default: one, `qkv_norm_rope_scatter_dpos`).
+    static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EN.get_or_init(|| {
+        std::env::var("RUSTLLAMA_DECODE_FUSE_QKV_POST")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 fn decode_fuse_kscatter_enabled() -> bool {
     static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EN.get_or_init(|| {
@@ -5201,6 +5230,57 @@ pub unsafe fn qk_norm_rope_f32(
 /// # Safety
 /// `buf`/`w`/`inv_freq`/`d_pos` are live device pointers on `stream` sized for a
 /// decode row of `(n_heads, head_dim)`; `head_dim` even and ≤ 2048.
+/// The decode step's q/k/v post-projection step in one launch: [`qk_norm_rope_f32_dpos`]
+/// over the q heads, the same over the k heads writing each post-RoPE row into the f16 K
+/// mirror at `d_pos[0]`, and the v rows into the f16 V mirror there
+/// ([`kv_scatter_rows_f16_dpos`]) — the same values as those three launches.
+///
+/// # Safety
+/// `q`/`k`/`v` hold `(n_heads | n_kv_heads, head_dim)` f32 rows, `qw`/`kw` the head-norm
+/// weights, `inv_freq` `head_dim / 2` floats, the mirrors are f16 `[n_kv_heads, max_ctx,
+/// head_dim]`; all live device pointers on `stream`.
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn qkv_norm_rope_scatter_dpos(
+    stream: &CudaStream,
+    q: *mut f32,
+    k: *mut f32,
+    v: *const f32,
+    qw: *const f32,
+    kw: *const f32,
+    inv_freq: *const f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_pos: *const c_int,
+    eps: f32,
+    kmirror: *mut c_void,
+    vmirror: *mut c_void,
+    max_ctx: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_qkv_norm_rope_scatter_dpos(
+        stream.raw(),
+        q,
+        k,
+        v,
+        qw,
+        kw,
+        inv_freq,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        d_pos,
+        eps,
+        kmirror,
+        vmirror,
+        max_ctx as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 pub unsafe fn qk_norm_rope_f32_dpos(
     stream: &CudaStream,
@@ -13895,7 +13975,32 @@ impl CudaMatvecCache {
         } else {
             std::ptr::null_mut()
         };
-        if fuse_qkr {
+        // With the K scatter folded, the V scatter joins too: q / k norm-RoPE and both
+        // mirror rows in one launch.
+        let fuse_qkv_post = fuse_kscatter && decode_fuse_qkv_post_enabled();
+        if fuse_qkv_post {
+            chain_ok = chain_ok
+                && unsafe {
+                    qkv_norm_rope_scatter_dpos(
+                        &self.stream,
+                        pq,
+                        pk,
+                        pv,
+                        pqn,
+                        pkn,
+                        pif,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        d_pos,
+                        rms_eps,
+                        km_base as *mut c_void,
+                        vm_base as *mut c_void,
+                        max_ctx,
+                    )
+                    .is_ok()
+                };
+        } else if fuse_qkr {
             chain_ok = chain_ok
                 && unsafe {
                     qk_norm_rope_f32_dpos(
@@ -13970,18 +14075,19 @@ impl CudaMatvecCache {
                         .is_ok()
                     });
             chain_ok = chain_ok
-                && unsafe {
-                    kv_scatter_rows_f16_dpos(
-                        &self.stream,
-                        vm_base as *mut std::ffi::c_void,
-                        pv,
-                        n_kv_heads,
-                        head_dim,
-                        max_ctx,
-                        d_pos,
-                    )
-                    .is_ok()
-                };
+                && (fuse_qkv_post
+                    || unsafe {
+                        kv_scatter_rows_f16_dpos(
+                            &self.stream,
+                            vm_base as *mut std::ffi::c_void,
+                            pv,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            d_pos,
+                        )
+                        .is_ok()
+                    });
         } else {
             chain_ok = chain_ok
                 && unsafe {

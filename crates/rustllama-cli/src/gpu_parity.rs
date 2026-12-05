@@ -10341,14 +10341,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
         // attn:kv_mirror_f16 (whole-mirror f16 KV): the f16-KV decode flash
         // (`flash_attn_decode_f16kv`) reads K/V from an f16 mirror; graded vs the
-        // SAME f32 CPU flash-decode reference with an f16-appropriate tolerance (f16
-        // KV is lossy). head_dim=128 (the feature only engages for 16-aligned
-        // head_dim). Same 3 folded cases (passthrough / swa16 / softcap50). The
-        // (lossy) f16-of-the-f32-history IS the kernel's real input, so a kernel bug
-        // still shows (cos collapses). Two shapes: max_ctx 256 (one split ⇒ the base
-        // 1-block-per-head kernel) and a Qwen3-like 32q/8kv max_ctx 2048 that engages
-        // the f16 split-KV path (8 splits; swa16 there also leaves most splits empty,
-        // exercising the empty-partial combine). Worst case across both is graded.
+        // SAME f32 CPU flash-decode reference over the f16-rounded K/V (the kernel's
+        // real input), so what is left is the kernel's own error. Same 3 folded cases
+        // (passthrough / swa16 / softcap50). Shapes: max_ctx 256 (one split ⇒ the base
+        // 1-block-per-head kernel), a Qwen3-like 32q/8kv max_ctx 2048 that engages the
+        // f16 split-KV path (swa16 there also leaves most of the window's splits empty),
+        // then the tiled GQA kernel's cases below. Worst case across all is graded.
         {
             let to_f16_bytes = |v: &[f32]| -> Vec<u8> {
                 let bits: Vec<u16> = v
@@ -10359,8 +10357,20 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     .to_vec()
             };
             let dec_cases: [(u32, f32); 3] = [(0, 0.0), (16, 0.0), (0, 50.0)];
-            let shapes: [(usize, usize, usize, usize, usize); 2] =
-                [(8, 2, 128, 256, 200), (32, 8, 128, 2048, 1900)];
+            // (n_heads, n_kv_heads, head_dim, max_ctx, kv_len). Past the first two: the
+            // tiled GQA kernel sizes its splits from kv_len, so short windows (one split:
+            // the direct write; two; ragged tile tails) and each group size (2 / 4 / 8)
+            // and head_dim 256.
+            let shapes: [(usize, usize, usize, usize, usize); 8] = [
+                (8, 2, 128, 256, 200),
+                (32, 8, 128, 2048, 1900),
+                (32, 8, 128, 4096, 7),
+                (32, 8, 128, 4096, 70),
+                (32, 8, 128, 4096, 577),
+                (32, 4, 128, 2048, 333),
+                (16, 8, 128, 2048, 130),
+                (16, 4, 256, 2048, 301),
+            ];
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
             let mut err: Option<String> = None;
             let mut ran = false;
@@ -10371,8 +10381,16 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     break;
                 }
                 let q = gen_x(n_heads * head_dim, 71 + si as u32 * 100);
-                let kc = gen_x(n_kv_heads * max_ctx * head_dim, 73 + si as u32 * 100);
-                let vc = gen_x(n_kv_heads * max_ctx * head_dim, 79 + si as u32 * 100);
+                // The reference reads the f16-rounded K/V the kernel reads, so the grade is
+                // the kernel's error, not f16's (a short window can leave an output element
+                // near zero, where f16 rounding alone is ~5% relative).
+                let f16_rt = |v: Vec<f32>| -> Vec<f32> {
+                    v.into_iter()
+                        .map(|x| half::f16::from_f32(x).to_f32())
+                        .collect()
+                };
+                let kc = f16_rt(gen_x(n_kv_heads * max_ctx * head_dim, 73 + si as u32 * 100));
+                let vc = f16_rt(gen_x(n_kv_heads * max_ctx * head_dim, 79 + si as u32 * 100));
                 let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
                     cu_upload_f32(&stream, &q),
                     ck::CudaDeviceBuffer::from_host(&stream, &to_f16_bytes(&kc)),
@@ -10430,9 +10448,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         *counts.entry("KERNEL_ERR").or_default() += 1;
                     }
                     None => {
-                        // f16 KV is lossy → an f16-appropriate tolerance (a real bug
-                        // collapses cos well below this).
-                        let key: &'static str = if worst_cos > 0.995 && worst_rel < 0.05 {
+                        // The reference reads the same f16 K/V: only f32 summation order
+                        // is left (measured < 5e-5 relative).
+                        let key: &'static str = if worst_cos > 0.99999 && worst_rel < 1e-3 {
                             "OK"
                         } else {
                             "MISCOMPUTE"
@@ -10443,7 +10461,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             key,
                             &format!(
                                 "cos={worst_cos:.6} max_rel={worst_rel:.4} f16-KV \
-                                 (pass+swa16+cap50; base ctx256 + split ctx2048)"
+                                 (pass+swa16+cap50; base ctx256 + split shapes)"
                             ),
                         );
                     }

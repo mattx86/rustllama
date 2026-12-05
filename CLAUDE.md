@@ -135,12 +135,24 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   was L1-bound on activation reads, not DRAM-bound); 2-vs-4 is AUTO per-system via the
   `matvec:q4_k_rows4` verdict (4-row banked only where it measured faster on the fused
   qkv+gate/up decode shape — LOSSLESS, bit-identical; fail-closed to 2; RTX 3070 Ti
-  sm_86 picks 4 = +5.2% decode), `RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4` overrides;
+  sm_86 picks 4 = +5.2% decode), `RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4` overrides; the
+  STANDALONE Q4_K matvec (o_proj, a Q4_K ffn_down) stays at 2 rows — 4 rows there is 115
+  regs and 3.3 waves of a 2560-row matrix (decode 161.1 vs 162.2 tok/s) —
+  `RUSTLLAMA_Q4K_SOLO_ROWS=2|4` overrides that one alone;
   the decode block runs q/k/v and gate/up each as ONE fused multi-matrix MMVQ
   launch, mixed Q4_K/Q6_K, bit-identical to the separate launches —
   `RUSTLLAMA_MMVQ_FUSE=0` disables; decode attention over the f16 KV mirror is
   split-KV and GQA-group-shared, K/V read once per KV head —
-  `RUSTLLAMA_DECODE_F16_GQA=0` / `RUSTLLAMA_DECODE_F16_SPLIT=0` step back; the Q4_K
+  `RUSTLLAMA_DECODE_F16_GQA=0` / `RUSTLLAMA_DECODE_F16_SPLIT=0` step back — and TILED: a
+  warp takes 4 positions a step, all the group's head x position dots reduced in one
+  transposed butterfly and each lane exponentiating only its own score, with the split
+  count following the LIVE window (~64 positions a split; one split writes `out`
+  directly, no partials / arrival) instead of max_ctx (16 splits of a few positions at a
+  short context) — 9.9 -> 8.1 us a layer at ~72 positions, 16.6 -> 13.6 at ~576; Qwen3-4B
+  decode with the qkv-post fusion below and the 2-row standalone Q4_K: 159.2 -> 165.6
+  tok/s (llama.cpp 160.6), 152.4 -> 160.4 at depth 512 (156.9).
+  `RUSTLLAMA_DECODE_F16_TILE=0` steps back to the one-position form,
+  `RUSTLLAMA_DECODE_F16_SPLIT_POS=<n>` moves the positions a split; the Q4_K
   decode matvecs can also run **W4A8** (int8 activations, LOSSY, graph-capturable +
   fused — one quant pass per q/k/v or gate/up group), auto-enabled only where the
   `matvec:q4_k_w4a8` verdict is correct AND faster, `RUSTLLAMA_Q4K_W4A8=0|1` to
@@ -496,6 +508,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
+- `RUSTLLAMA_DECODE_FUSE_QKV_POST=0` — run the CUDA decode step's q / k head-norm + RoPE
+  and the V mirror write as three launches again (default where both norms exist and the
+  K write is folded: one `qkv_norm_rope_scatter_dpos` launch — q heads, k heads writing
+  the f16 K mirror row, v rows into the V mirror; the same values).
 - `RUSTLLAMA_DECODE_KV_SCATTER_ASYNC=0` — scatter that drained K/V into the host caches
   in line again (default: f32 / f16 host slabs are written on the drain helper while the
   next pipeline stage and the LM head run — only `hidden` is copied before the step
