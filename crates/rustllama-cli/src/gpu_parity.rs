@@ -7721,11 +7721,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in
     // registers) must give exactly the bits of one launch per matrix (+ silu_mul). Row
     // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.
-    // At a short batch (13 / 27 tokens: the register-direct kernel) the stacked q/k/v launch
-    // splits K differently from three separate ones, so it is graded to a tight relative
-    // tolerance instead of bits, and SwiGLU (not grouped there) is not part of it. Up to 64
-    // tokens a lone matrix runs the K-split direct kernel while the grouped launch is the
-    // super-block kernel: the same int8 dots folded in a different f32 order, so 33..64
+    // Up to 48 tokens (the register-direct kernel: 13 / 20 / 27 / 33 / 37 / 48) the stacked
+    // q/k/v launch splits K differently from three separate ones, so it is graded to a tight
+    // relative tolerance instead of bits, and SwiGLU (not grouped there) is not part of it.
+    // Up to 64 tokens a lone matrix runs the K-split direct kernel while the grouped launch is
+    // the super-block kernel: the same int8 dots folded in a different f32 order, so 49..64
     // tokens get the same tolerance. The second shape set is a Qwen1.5-MoE layer's: K 2048,
     // q/k/v of 2048 rows each, and a 1408-row expert gate/up (a whole number of 64-row
     // tiles) at the row counts its experts see.
@@ -7747,7 +7747,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         (37, 2048, [2048, 2048, 2048], 704),
     ];
     for &(gn, gk, ms, mf) in &grp_cases {
-        let short = gn <= 32;
+        let short = gn <= 48;
         let tol = gn <= 64;
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
         let x: Vec<f32> = gen_x(gn * gk, 977);
@@ -8518,10 +8518,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         let layout = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
         let cpu = cpu_matvec_for("q4_k");
         // Every batch size class the kernels split on: the register-direct kernel with one,
-        // two and three token fragments (8, 13, 16, 20) and as 16-token chunks (27, 32); the
-        // 64-column kernels (37, 48), the full-tile 64-row kernel (80), and the
-        // super-block-round kernel with one partly filled token tile (100) and with a full
-        // tile plus a partial one (200).
+        // two and three token fragments (8, 13, 16, 20), as 16-token chunks (27, 32) and as
+        // 24-token chunks, the second partial or full (37, 48); the full-tile 64-row kernel
+        // (80), and the super-block-round kernel with one partly filled token tile (100) and
+        // with a full tile plus a partial one (200).
         const TC_NS: [usize; 11] = [8, 13, 16, 20, 27, 32, 37, 48, 80, 100, 200];
         let mut failed: Option<(&str, String)> = None;
         for &tc_n in &TC_NS {
@@ -8636,14 +8636,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // (cosine). What it grades exactly is the register-direct small-batch kernel against
     // the staged one on the same inputs — same repack, same int8 dot, only the float sum
     // grouping differs. Batch sizes: the register-direct kernel's one, two and three token
-    // fragments (8, 13, 16, 21) and 16-token chunks (27, 32), the warp-specialized kernel
-    // (37, 48), the full-tile kernel (200).
+    // fragments (8, 13, 16, 21), 16-token chunks (27, 32) and 24-token chunks (37, 48), the
+    // warp-specialized kernel (64), the full-tile kernel (200).
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
         let name = "gemm:q6_k_via_q8_0";
         let layout = LAYOUTS.iter().find(|l| l.name == "q6_k").expect("layout");
         let cpu = cpu_matvec_for("q6_k");
-        const Q6_NS: [usize; 9] = [8, 13, 16, 21, 27, 32, 37, 48, 200];
+        const Q6_NS: [usize; 10] = [8, 13, 16, 21, 27, 32, 37, 48, 64, 200];
         let mut failed: Option<(&str, String)> = None;
         let mut worst = (1.0f64, 0.0f64, 1.0f64); // cos vs staged, max_rel vs staged, cos vs CPU
         for &tc_n in &Q6_NS {

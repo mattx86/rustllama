@@ -4878,7 +4878,7 @@ __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned ch
     return reinterpret_cast<const unsigned char *>(v);
 }
 
-// Small-batch (<= 32 tokens) direct-Q4_K GEMM with no block-wide staging: each warp owns 32
+// Small-batch (<= 48 tokens) direct-Q4_K GEMM with no block-wide staging: each warp owns 32
 // weight rows, pulls them through a warp-private slab and feeds mma.sync from registers.
 //
 // Why: at a handful of tokens the staged short-batch kernel above is bound by its staging
@@ -4898,8 +4898,8 @@ __device__ __forceinline__ const unsigned char *rsl_opaque_ptr(const unsigned ch
 // weight, 15.7 -> 12.9 ms for an 8-token prefill of Qwen3-4B (llama.cpp: 7.9).
 //
 // CF = 8-token column fragments per warp: 1 / 2 for N <= 8 / 16, 3 for 17..24 tokens — the
-// whole batch in one pass over the weights — and 25..32 tokens as two 16-token chunks (ZS),
-// see rsl_gemm_reg_shape. Three fragments fit a 32-row warp with each sub-block's MMAs and
+// whole batch in one pass over the weights — 25..32 tokens as two 16-token chunks (ZS) and
+// 33..48 as two 24-token ones, see rsl_gemm_reg_shape. Three fragments fit a 32-row warp with each sub-block's MMAs and
 // fold done one row fragment at a time (PERRF); as 16-token chunks a 20-token batch decoded
 // the weights twice, the second pass costing nearly a 16-token one (RTX 3070 Ti, Qwen3-4B
 // prefill: 20 tokens 11.12 -> 10.29 ms, 24: 11.33 -> 10.67). Four fragments spill (32
@@ -4912,7 +4912,7 @@ __global__ void __launch_bounds__(64)
     gemm_q4_k_w8a8_mma_reg_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                   const float *__restrict__ xs, const int *__restrict__ xsum,
                                   float *__restrict__ part, int K, int Nt, int kchunk, int nz) {
-    // Tokens (ZS): a batch past 16 runs as nz chunks of 16 (CF = 2), the chunk index the
+    // Tokens (ZS): a batch past 24 runs as nz chunks of CF * 8 (16 or 24), the chunk index the
     // fastest-moving part of blockIdx.x so the chunks of one row tile run side by side and
     // all but the first find its weights in L2 (as grid.z they ran a wave apart and read
     // the 9728x2560 FFN weight from DRAM 1.8 times at 32 tokens). N is this block's share;
@@ -5423,16 +5423,17 @@ __global__ void q4k_ksplit_reduce_group_kernel(const float *__restrict__ part, c
     out[i] = acc;
 }
 
-// The largest batch the register-direct kernels (Q4_K and the Q6_K repack) take: 32 tokens.
-// RUSTLLAMA_GEMM_REG_MAX_N=<n> lowers it. Past 32 the 64-token warp-specialized kernels win:
-// as 24-token chunks of three fragments 36 tokens took 15.88 ms vs 15.40, 48: 17.19 vs 15.15.
+// The largest batch the register-direct kernels (Q4_K and the Q6_K repack) take: 48 tokens.
+// RUSTLLAMA_GEMM_REG_MAX_N=<n> lowers it. Past 48 the 64-token warp-specialized kernels win
+// (they cost ~15.3 ms for a Qwen3-4B prefill anywhere in 33..64 tokens on an RTX 3070 Ti;
+// three 24-token chunks would be ~17); up to 48 two 24-token chunks are faster (below).
 static int rsl_gemm_reg_max_n() {
     static int mx = -1;
     if (mx < 0) {
         const char *e = std::getenv("RUSTLLAMA_GEMM_REG_MAX_N");
-        mx = e ? std::atoi(e) : 32;
+        mx = e ? std::atoi(e) : 48;
         if (mx < 0) mx = 0;
-        if (mx > 32) mx = 32;
+        if (mx > 48) mx = 48;
     }
     return mx;
 }
@@ -5445,12 +5446,16 @@ static bool rsl_gemm_reg_wide_on() {
     }
     return on != 0;
 }
-// The register-direct kernels' shape for N (<= 32) tokens: sets *cf, the 8-token column
+// The register-direct kernels' shape for N (<= 48) tokens: sets *cf, the 8-token column
 // fragments a warp, and returns the token chunks (ZS: blockIdx.x's fastest-moving part).
 // Up to 16 tokens one or two fragments; 17..24 three, in one pass over the weights (PERRF);
-// 25..32 two 16-token chunks. Four fragments lost there in both kernels — the Q4_K one
-// spills (32 tokens 13.68 ms vs 11.52 as chunks), and even the Q8_0 / Q6_K one, which does
-// not, cost 28 tokens 11.51 vs 11.22 and 32: 11.96 vs 11.54; 8-token chunks lost too.
+// 25..32 two 16-token chunks; 33..48 two 24-token chunks of three fragments — the second
+// finds the weights in L2 (Qwen3-4B prefill on an RTX 3070 Ti, vs the 64-token kernels:
+// 33 tokens 15.42 -> 12.77 ms, 36: 15.52 -> 13.18, 40: 15.79 -> 13.72, 48: 15.23 ->
+// 14.73; as three 16-token chunks they were slower than those kernels). Four fragments lost
+// in both kernels — the Q4_K one spills (32 tokens 13.68 ms vs 11.52 as chunks; with the
+// SSC + FENCE forms still 80+ bytes, 13.77 vs 11.39), and even the Q8_0 / Q6_K one, which
+// does not, cost 28 tokens 11.51 vs 11.22 and 32: 11.96 vs 11.54; 8-token chunks lost too.
 static int rsl_gemm_reg_shape(int N, int *cf) {
     if (N <= 16) {
         *cf = (N + 7) / 8;
@@ -5459,6 +5464,10 @@ static int rsl_gemm_reg_shape(int N, int *cf) {
     if (N <= 24 && rsl_gemm_reg_wide_on()) {
         *cf = 3;
         return 1;
+    }
+    if (N > 32) {
+        *cf = 3;
+        return (N + 23) / 24;
     }
     *cf = 2;
     return (N + 15) / 16;
@@ -5574,8 +5583,10 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
         rsl_q4k_reg_go<2, false>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
     else if (ci == 1)
         rsl_q4k_reg_go<2, true>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
-    else
+    else if (nz == 1)
         rsl_q4k_reg_go<3, false>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, 1);
+    else
+        rsl_q4k_reg_go<3, true>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
     if (ks > 1) {
         if (n == 1) {
             if (rsl_gemm_defer_reduce(s, ks)) return; // the caller's add sums the partials
@@ -5832,7 +5843,7 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
             q4k_part_max = pe ? std::atoi(pe) : 64;
             if (q4k_part_max > 64) q4k_part_max = 64; // PART stages 64 columns
         }
-        // Up to 32 tokens: the register-direct kernel (see it and rsl_q4k_reg_launch).
+        // Up to 48 tokens: the register-direct kernel (see it and rsl_q4k_reg_launch).
         int dev_cc = 0, dev_sms = 0;
         const bool want_reg = q4k_fast && rsl_q4k_reg_on(N);
         rsl_dev_caps(s->device, &dev_cc, &dev_sms);
@@ -5941,7 +5952,7 @@ extern "C" int rsl_cuda_gemm_q4_k_group(rsl_cuda_stream *s, int n, const void *c
     int sb_on = 0, sb_min_n = 96, cc = 0, sms = 0;
     rsl_q4k_sb_cfg(&sb_on, &sb_min_n);
     rsl_dev_caps(s->device, &cc, &sms);
-    // Up to 32 tokens, q/k/v: one register-direct launch over the stacked row tiles (and one
+    // Up to 48 tokens, q/k/v: one register-direct launch over the stacked row tiles (and one
     // reduce if it splits) instead of three of each — at 8 tokens each launch costs its
     // kernel's tail plus ~0.7 us of idle GPU, and the stack fills the SMs with fewer splits.
     // The same per-matrix dots and folds. (SwiGLU at these sizes stays two launches and the
@@ -8858,7 +8869,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         q6_ks_max_n = ne2 ? std::atoi(ne2) : 128;
         if (q6_ks_max_n > 128) q6_ks_max_n = 128;
     }
-    // Up to 32 tokens: the register-direct kernel (as the Q4_K GEMM; same block target).
+    // Up to 48 tokens: the register-direct kernel (as the Q4_K GEMM; same block target).
     // RUSTLLAMA_GEMM_Q6K_REG=0 keeps every short batch on the staged kernel.
     static int q6_reg = -1, q6_reg_blocks = 0;
     if (q6_reg < 0) {
@@ -8886,7 +8897,7 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         const char *sn = std::getenv("RUSTLLAMA_GEMM_Q6K_SB_MIN_N");
         if (sn && std::atoi(sn) > 0) q6_sb_min_n = std::atoi(sn);
     }
-    // Past the register-direct kernel's 32 tokens (sm_80+): the warp-specialized kernel.
+    // Past the register-direct kernel's 48 tokens (sm_80+): the warp-specialized kernel.
     // RUSTLLAMA_GEMM_Q6K_WS=0 keeps the staged / super-block kernels;
     // RUSTLLAMA_GEMM_Q6K_WS_MIN_N=<n> moves the threshold. Like the super-block kernel it
     // is skipped under the forced-off `small_reg` switch (the parity probe's reference).
@@ -8958,9 +8969,12 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         else if (cfw == 2)
             gemm_q8_0_w8a8_mma_reg_kernel<2, true><<<greg, breg, 0, s->stream>>>(
                 wq, wd, xq, xs, dst, M, K, N, kchunk, nz);
-        else
+        else if (nz == 1)
             gemm_q8_0_w8a8_mma_reg_kernel<3><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
                                                                           K, N, kchunk, 1);
+        else
+            gemm_q8_0_w8a8_mma_reg_kernel<3, true><<<greg, breg, 0, s->stream>>>(
+                wq, wd, xq, xs, dst, M, K, N, kchunk, nz);
         if (ks > 1 && !rsl_gemm_defer_reduce(s, ks)) {
             const int nm = N * M;
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(

@@ -518,7 +518,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   returns; the decode forward joins it as it returns, `DecodeKvDrainGuard`; packed q8_0 /
   q4_0 slabs stay in line). The drain went 76 -> 4.5 us a stage call; Qwen1.5-MoE 2-GPU
   decode 211.6 -> 213.8 tok/s, dense Qwen3-4B 156.0 -> 156.7.
-- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 32 tokens or fewer on the staged
+- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 48 tokens or fewer on the staged
   short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
   block barriers, each row's next super-block header prefetched with its nibbles, one warp
@@ -531,10 +531,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   17..24 tokens run in ONE pass over the weights with three 8-token column fragments a warp
   (each sub-block's MMAs + fold one row fragment at a time, so they fit 32-row warps; 20
   tokens 11.70 -> 10.31 ms, 24: 11.98 -> 10.63) — `RUSTLLAMA_GEMM_REG_WIDE=0` puts them back
-  on 16-token chunks; 25..32 tokens run as 16-token chunks, the chunks of one row tile side
-  by side so the second finds the weights in L2 (four fragments lost: the Q4_K kernel
-  spills, and even the non-spilling Q6_K one was slower); `RUSTLLAMA_GEMM_REG_MAX_N=<n>`
-  lowers the 32-token limit (past it the 64-token warp-specialized kernels win). Each
+  on 16-token chunks; 25..32 tokens run as 16-token chunks and 33..48 as two 24-token
+  chunks of three fragments, the chunks of one row tile side by side so the second finds
+  the weights in L2 (33 tokens 15.42 -> 12.77 ms vs the 64-token kernels, 40: 15.79 ->
+  13.72, 48: 15.23 -> 14.73; four fragments lost: the Q4_K kernel spills, and even the
+  non-spilling Q6_K one was slower); `RUSTLLAMA_GEMM_REG_MAX_N=<n>` lowers the 48-token
+  limit (past it the 64-token warp-specialized kernels win). Each
   warp's slab is just its 32 rows and the weight / header loads skip L1
   (`ld.global.nc.L1::no_allocate`): the old 9 KB block made the driver carve 100 KB of
   shared memory and leave L1 28 KB, too little for the activations every warp re-reads
@@ -561,7 +563,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
   GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms) —
   now behind `RUSTLLAMA_GEMM_Q6K_WS=0` / `_WS_MIN_N`: the warp-specialized int8 kernel
-  takes every Q6_K batch past 16 tokens (32 tokens 16.8 -> 15.5 ms, 128: 24.6 -> 22.8).
+  takes every Q6_K batch past the register-direct kernel's 48 tokens (128: 24.6 -> 22.8).
 - `RUSTLLAMA_GEMM_Q4K_WS=0` — run those long-batch Q4_K launches on the super-block-round
   kernel instead of its WARP-SPECIALIZED successor (default on sm_80+: 4 producer warps only
   stage — cp.async + scale decode — and 8 consumer warps only compute, handing 3 stage
@@ -572,7 +574,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
   directly — fuller waves with one block per SM, and the gate projection is never
   written; bit-identical, graded by `gemm:q4_k_group`; 512 tokens 97.4 -> 90.1 ms, 128
-  tokens 36.0 -> 31.1). Up to 32 tokens the register-direct kernel takes the Q4_K q/k/v
+  tokens 36.0 -> 31.1). Up to 48 tokens the register-direct kernel takes the Q4_K q/k/v
   as one launch the same way (one K-split reduce for the group; its split can differ from
   the per-matrix launches', so the probe grades it within 1e-5 of their largest output;
   8 tokens 8.42 -> 8.05 ms, 16: 9.57 -> 9.19).
@@ -583,7 +585,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_GEMM_SILU_FUSED=0` — keep SwiGLU's `silu(gate) * up` as its own pass
   (default: the super-block Q4_K kernel computing `up` applies it as it stores its
   result; same values; 512 tokens 106.3 -> 105.0 ms).
-- `RUSTLLAMA_GEMM_DEFER_REDUCE=0` — let the short-batch (<= 32 tokens) o and FFN-down
+- `RUSTLLAMA_GEMM_DEFER_REDUCE=0` — let the short-batch (<= 48 tokens) o and FFN-down
   GEMMs reduce their own K-split again (default: the prefill block arms a stream hand-off
   — `gemm_arm_defer_reduce` — and the residual add, or add + RMSNorm after o, sums the
   partials as it reads them: one launch less per projection, the same bits, graded by
