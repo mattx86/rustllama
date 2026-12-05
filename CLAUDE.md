@@ -718,6 +718,20 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   router + rows cp.async-staged, top-k a warp per row — the same bits as the decode
   step's one-block-per-row router (176 → 53 us a 512-token layer). pp512 96 → 78 ms
   (llama.cpp ~80), pp128 38 → 32 ms.
+  `RUSTLLAMA_MOE_GU_SWIGLU=0` — store the grouped expert gate and up and run `silu(gate) *
+  up` as its own pass again (default: the grouped gate/up launch's warps hold 16 rows of
+  gate AND the same 16 of up, store `silu(gate) * up` directly — the dense grouped SwiGLU's
+  epilogue, bit-identical — and quantize their input straight from the unsorted rows
+  through the sort's permutation, `q4k_quant_act_gather_kernel`, so the gathered f32 copy is
+  never written). `RUSTLLAMA_MOE_GU_CF3=0` — every expert's rows in 16-row records again
+  (default: an expert's rows go in 24-row records — three token fragments a weight pass,
+  for gate/up and the int8 down alike — where `125 * ceil(c/24) < 100 * ceil(c/16)`;
+  `_CF3_COST=<n>` moves the 125, `_CF3_MODE=0` the mixed cut, 24-row records plus a 16-row
+  rest, which reads a split expert's weights twice). pp512 78.3 → 74.1 ms, pp128 32.6 →
+  31.9; head to head pp512 73.4 vs llama.cpp 79.0, pp128 31.6 vs 36.5.
+- The prefill block's q/k/v BIASES (Qwen1.5/2/2.5) ride the fused qkv-post kernel
+  (`RUSTLLAMA_PREFILL_QKV_POST`): added to each row as it is loaded, no separate
+  `add_bias_rows` pass of q, k and v (three launches a layer, ~19 us each at 512 tokens).
 - (Removed) `RUSTLLAMA_FP4_TC` / `_FP8_WGMMA` / `_FP8_WGMMA_TMA` / `_SYCL_XMX`:
   the Blackwell/Hopper tensor-core + Intel XMX/DPAS GEMM paths now **auto-enable
   per device** via an on-device self-check (`tune --validate-kernels` →

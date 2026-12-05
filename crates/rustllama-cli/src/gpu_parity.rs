@@ -5965,8 +5965,10 @@ unsafe fn cuda_coh_fused(
 /// routed groups, as in the engine), `dm` = d_model, `df` = an expert's d_ff, Q4_K gate/up
 /// and a `down` ("q8_0" / "q5_0") down projection, run once per expert (the reference) and
 /// grouped. Returns (gate/up worst difference relative to the largest output, number of
-/// down values whose bits differ, per-expert ms, grouped ms) — the times over `iters`
-/// repeats when `iters > 0`. `Err(("SKIP", ..))` where the grouped Q4_K kernel does not run.
+/// down values whose bits differ, per-expert ms, grouped ms, number of SwiGLU-epilogue
+/// values whose bits differ from the grouped gate / up through silu_mul — over the 16-row
+/// tiles and over mixed 16- / 24-row records) — the times over `iters` repeats when
+/// `iters > 0`. `Err(("SKIP", ..))` where the grouped Q4_K kernel does not run.
 fn moe_grouped_case(
     stream: &ck::CudaStream,
     dm: usize,
@@ -5974,7 +5976,7 @@ fn moe_grouped_case(
     cnts: &[usize],
     down: &str,
     iters: usize,
-) -> Result<(f64, usize, f64, f64), (&'static str, String)> {
+) -> Result<(f64, usize, f64, f64, usize), (&'static str, String)> {
     let alloc = || ("KERNEL_ERR", "device-alloc-failed".to_string());
     let kerr = |e: ck::CudaError| ("KERNEL_ERR", format!("{e}"));
     let q4 = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
@@ -6118,6 +6120,79 @@ fn moe_grouped_case(
             gu_worst = gu_worst.max(if p.to_bits() == q.to_bits() { 0.0 } else { d });
         }
     }
+    // The SwiGLU epilogue form the engine runs: silu(gate) * up stored by the GEMM, over the
+    // same 16-row tiles and over the device sort's mixed 16- / 24-row records (w3 125, built
+    // here by its host form), and quantizing its rows through a `perm` from an un-gathered
+    // input: each must be the grouped gate / up through silu_mul, bit for bit.
+    let mut sw_diff = 0usize;
+    {
+        let mut sref = ck::CudaDeviceBuffer::alloc(stream, nk * df * 4).ok_or_else(alloc)?;
+        let mut sw = ck::CudaDeviceBuffer::alloc(stream, nk * df * 4).ok_or_else(alloc)?;
+        // SAFETY: live buffers of nk * df floats on `stream`.
+        unsafe { ck::silu_mul_f32(stream, o[3], o[4], sref.as_mut_ptr() as *mut f32, nk * df) }
+            .map_err(kerr)?;
+        let want = cu_download_f32(&sref, nk * df);
+        let (mut b2, mut b3) = (Vec::new(), Vec::new());
+        let (n2, n3) = ck::moe_gu_tiles(runs.iter().copied(), 125, false, &mut b2, &mut b3);
+        b2.resize(b2.len().max(16), 0);
+        b3.resize(b3.len().max(16), 0);
+        let t2b = ck::CudaDeviceBuffer::from_host(stream, &b2).ok_or_else(alloc)?;
+        let t3b = ck::CudaDeviceBuffer::from_host(stream, &b3).ok_or_else(alloc)?;
+        // The gathered form too: the rows stored reversed and `perm` naming them back, over
+        // the mixed records.
+        let xh = gen_x(nk * dm, 4242);
+        let xrev: Vec<f32> = xh.chunks(dm).rev().flatten().copied().collect();
+        let xrb = cu_upload_f32(stream, &xrev).ok_or_else(alloc)?;
+        let pv: Vec<u8> = (0..nk)
+            .flat_map(|r| ((nk - 1 - r) as i32).to_ne_bytes())
+            .collect();
+        let pb = ck::CudaDeviceBuffer::from_host(stream, &pv).ok_or_else(alloc)?;
+        let (t2p, t3p) = (
+            t2b.as_ptr() as *const std::ffi::c_void,
+            t3b.as_ptr() as *const std::ffi::c_void,
+        );
+        let lists = [
+            (tiles, n_tiles, std::ptr::null(), 0, xp, std::ptr::null()),
+            (t2p, n2, t3p, n3, xp, std::ptr::null()),
+            (
+                t2p,
+                n2,
+                t3p,
+                n3,
+                xrb.as_ptr() as *const f32,
+                pb.as_ptr() as *const i32,
+            ),
+        ];
+        for (t2, c2, t3, c3, xin, perm) in lists {
+            // SAFETY: the tables / records / buffers above, on `stream`.
+            let ran = unsafe {
+                ck::moe_gemm_q4k_swiglu(
+                    stream,
+                    base as *const _,
+                    ng,
+                    t2,
+                    c2,
+                    t3,
+                    c3,
+                    xin,
+                    perm,
+                    nk,
+                    dm,
+                    df,
+                    sw.as_mut_ptr() as *mut f32,
+                )
+            }
+            .map_err(kerr)?;
+            if ran {
+                let got = cu_download_f32(&sw, nk * df);
+                sw_diff += got
+                    .iter()
+                    .zip(&want)
+                    .filter(|(p, q)| p.to_bits() != q.to_bits())
+                    .count();
+            }
+        }
+    }
     let da = cu_download_f32(&outs[2], nk * dm);
     let db = cu_download_f32(&outs[5], nk * dm);
     let dn_diff = da
@@ -6146,7 +6221,7 @@ fn moe_grouped_case(
         t_grp = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
     }
     drop(tb);
-    Ok((gu_worst, dn_diff, t_per, t_grp))
+    Ok((gu_worst, dn_diff, t_per, t_grp, sw_diff))
 }
 
 /// One `gemm:moe_down_w8a8` case: experts with `cnts` rows each, a `down` ("q8_0" /
@@ -6163,7 +6238,7 @@ fn moe_down_w8a8_case(
     cnts: &[usize],
     down: &str,
     iters: usize,
-) -> Result<(f64, f64, f64, f64), (&'static str, String)> {
+) -> Result<(f64, f64, f64, f64, usize), (&'static str, String)> {
     let alloc = || ("KERNEL_ERR", "device-alloc-failed".to_string());
     let kerr = |e: ck::CudaError| ("KERNEL_ERR", format!("{e}"));
     let ql = LAYOUTS.iter().find(|l| l.name == down).expect("layout");
@@ -6210,7 +6285,20 @@ fn moe_down_w8a8_case(
         ck::moe_gemm_legacy_f32(stream, kind, wt, tiles, n_tiles, x, df, dm, fp)
     };
     let w8_down = || unsafe {
-        ck::moe_gemm_legacy_w8a8(stream, kind, wt, tiles, n_tiles, ap, nk, df, dm, op)
+        ck::moe_gemm_legacy_w8a8(
+            stream,
+            kind,
+            wt,
+            tiles,
+            n_tiles,
+            std::ptr::null(),
+            0,
+            ap,
+            nk,
+            df,
+            dm,
+            op,
+        )
     };
     f32_down(rp).map_err(kerr)?;
     if !w8_down().map_err(kerr)? {
@@ -6218,6 +6306,40 @@ fn moe_down_w8a8_case(
     }
     let r = cu_download_f32(&fb, nk * dm);
     let g = cu_download_f32(&ob, nk * dm);
+    // Over the gate/up launch's mixed 16- / 24-row records (the engine's lists, w3 125): the
+    // same bits as over the 16-row tiles.
+    let mix_diff = {
+        let (mut b2, mut b3) = (Vec::new(), Vec::new());
+        let (n2, n3) = ck::moe_gu_tiles(runs.iter().copied(), 125, false, &mut b2, &mut b3);
+        b2.resize(b2.len().max(16), 0);
+        b3.resize(b3.len().max(16), 0);
+        let t2b = ck::CudaDeviceBuffer::from_host(stream, &b2).ok_or_else(alloc)?;
+        let t3b = ck::CudaDeviceBuffer::from_host(stream, &b3).ok_or_else(alloc)?;
+        let mut mb = ck::CudaDeviceBuffer::alloc(stream, nk * dm * 4).ok_or_else(alloc)?;
+        // SAFETY: the tables / records / buffers above, on `stream`.
+        unsafe {
+            ck::moe_gemm_legacy_w8a8(
+                stream,
+                kind,
+                wt,
+                t2b.as_ptr() as *const std::ffi::c_void,
+                n2,
+                t3b.as_ptr() as *const std::ffi::c_void,
+                n3,
+                ap,
+                nk,
+                df,
+                dm,
+                mb.as_mut_ptr() as *mut f32,
+            )
+        }
+        .map_err(kerr)?;
+        cu_download_f32(&mb, nk * dm)
+            .iter()
+            .zip(&g)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count()
+    };
     let scale = r.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6) as f64;
     let (mut dot, mut nr, mut ng, mut worst) = (0f64, 0f64, 0f64, 0f64);
     for (&p, &q) in r.iter().zip(&g) {
@@ -6253,7 +6375,7 @@ fn moe_down_w8a8_case(
         t_w = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
     }
     drop(tb);
-    Ok((cos, worst, t_f, t_w))
+    Ok((cos, worst, t_f, t_w, mix_diff))
 }
 
 pub fn run_cuda_parity() -> anyhow::Result<()> {
@@ -7494,13 +7616,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         let mut details: Vec<String> = Vec::new();
         for down in ["q8_0", "q5_0"] {
             match moe_grouped_case(&stream, 512, 384, &[5, 0, 16, 37, 1, 9, 17], down, 0) {
-                Ok((gu, dn, _, _)) if gu <= 1e-5 && dn == 0 => details.push(format!(
-                    "{down}: gate/up within {gu:.1e}, down bit-identical"
-                )),
-                Ok((gu, dn, _, _)) => {
+                Ok((gu, dn, _, _, sw)) if gu <= 1e-5 && dn == 0 && sw == 0 => {
+                    details.push(format!(
+                        "{down}: gate/up within {gu:.1e}, down + SwiGLU epilogue bit-identical"
+                    ))
+                }
+                Ok((gu, dn, _, _, sw)) => {
                     res = Err((
                         "MISCOMPUTE",
-                        format!("{down}: gate/up worst/scale {gu:.3e}, {dn} down values differ"),
+                        format!(
+                            "{down}: gate/up worst/scale {gu:.3e}, {dn} down / {sw} SwiGLU values differ"
+                        ),
                     ));
                     break;
                 }
@@ -7513,7 +7639,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         if res.is_ok() {
             let cnts = [8, 7, 9, 8, 6, 10, 8, 8, 7, 9, 8, 8, 6, 10, 8, 8];
             res = match moe_grouped_case(&stream, 2048, 1408, &cnts, "q5_0", 10) {
-                Ok((gu, dn, tp, tg)) if gu <= 1e-5 && dn == 0 => {
+                Ok((gu, dn, tp, tg, sw)) if gu <= 1e-5 && dn == 0 && sw == 0 => {
                     let d = format!("{}; grouped {tg:.3} vs per-expert {tp:.3} ms (16 experts x ~8 rows, 2048/1408)", details.join("; "));
                     if tg < tp * 0.95 {
                         Ok(d)
@@ -7521,9 +7647,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         Err(("SLOW", d))
                     }
                 }
-                Ok((gu, dn, _, _)) => Err((
+                Ok((gu, dn, _, _, sw)) => Err((
                     "MISCOMPUTE",
-                    format!("2048/1408: gate/up worst/scale {gu:.3e}, {dn} down values differ"),
+                    format!(
+                        "2048/1408: gate/up worst/scale {gu:.3e}, {dn} down / {sw} SwiGLU values differ"
+                    ),
                 )),
                 Err(e) => Err(e),
             };
@@ -7548,15 +7676,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         'cases: for (dm, df) in [(512usize, 384usize), (520, 256)] {
             for down in ["q8_0", "q5_0"] {
                 match moe_down_w8a8_case(&stream, dm, df, &[5, 0, 16, 37, 1, 9, 17], down, 0) {
-                    Ok((cos, w, _, _)) if cos > 0.99999 && w <= 1e-3 => {
+                    Ok((cos, w, _, _, 0)) if cos > 0.99999 && w <= 1e-3 => {
                         if let Ok(d) = res.as_mut() {
                             d.push(format!("{down} {dm}x{df}: worst/scale {w:.1e}"));
                         }
                     }
-                    Ok((cos, w, _, _)) => {
+                    Ok((cos, w, _, _, mx)) => {
                         res = Err((
                             "MISCOMPUTE",
-                            format!("{down} {dm}x{df}: cos {cos:.6}, worst/scale {w:.3e}"),
+                            format!(
+                                "{down} {dm}x{df}: cos {cos:.6}, worst/scale {w:.3e}, {mx} differ over 16/24-row records"
+                            ),
                         ));
                         break 'cases;
                     }
@@ -7574,11 +7704,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             let mut slow = false;
             let mut d = d;
             for down in ["q8_0", "q5_0"] {
-                let (cos, w, tf, tw) = moe_down_w8a8_case(&stream, 2048, 1408, &cnts, down, 10)?;
-                if !(cos > 0.99999 && w <= 1e-3) {
+                let (cos, w, tf, tw, mx) =
+                    moe_down_w8a8_case(&stream, 2048, 1408, &cnts, down, 10)?;
+                if !(cos > 0.99999 && w <= 1e-3 && mx == 0) {
                     return Err((
                         "MISCOMPUTE",
-                        format!("{down} 2048x1408: cos {cos:.6}, worst/scale {w:.3e}"),
+                        format!(
+                            "{down} 2048x1408: cos {cos:.6}, worst/scale {w:.3e}, {mx} differ over 16/24-row records"
+                        ),
                     ));
                 }
                 slow |= tw >= tf * 0.95;
@@ -7602,8 +7735,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
     // moe:dev_sort — a MoE prefill layer's rows sorted by expert on the device must be the
     // host counting sort exactly: perm, combine, and the tile records (expert id, first
-    // row, rows <= 16) followed by empty records. Skewed picks (a hot expert past several
-    // tiles, cold ones absent) over 60 experts, top-4, at 1 / 37 / 512 tokens.
+    // row, rows <= 16) followed by empty records — and the expert gate/up launch's two
+    // record lists (16- / 24-row, moe_gu_tiles' cut). Skewed picks (a hot expert past
+    // several tiles, cold ones absent) over 60 experts, top-4, at 1 / 37 / 512 tokens.
     {
         let name = rustllama_tuner::VERDICT_MOE_DEV_SORT;
         let mut res: Result<String, (&'static str, String)> = Ok(String::new());
@@ -7657,13 +7791,35 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             }
             let n_real = tiles.len() / 4;
             tiles.resize(max_tiles * 4, 0);
+            const W3: usize = 125;
+            // Both cuts: uniform at 1 token, mixed at 37 and 512.
+            let uni = n == 1;
+            let (m2, m3) = ck::moe_gu_bounds(nk, NE, uni);
+            let (mut h2, mut h3) = (Vec::new(), Vec::new());
+            let _ = ck::moe_gu_tiles(
+                (0..NE).map(|e| (start[e], start[e + 1] - start[e])),
+                W3,
+                uni,
+                &mut h2,
+                &mut h3,
+            );
+            h2.resize(m2 * 16, 0);
+            h3.resize(m3 * 16, 0);
+            let to_i = |b: &[u8]| -> Vec<i32> {
+                b.chunks_exact(4)
+                    .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            };
+            let (h2, h3) = (to_i(&h2), to_i(&h3));
             let ib = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
-            let (Some(db), Some(pb), Some(cb), Some(tb)) = (
+            let (Some(db), Some(pb), Some(cb), Some(tb), Some(g2b), Some(g3b)) = (
                 ck::CudaDeviceBuffer::from_host(&stream, &ib(&ids)),
                 ck::CudaDeviceBuffer::alloc(&stream, nk * 4),
                 ck::CudaDeviceBuffer::alloc(&stream, nk * 4),
                 // Pre-filled with junk: the empty records must be written.
                 ck::CudaDeviceBuffer::from_host(&stream, &vec![0x5Au8; max_tiles * 16]),
+                ck::CudaDeviceBuffer::from_host(&stream, &vec![0x5Au8; m2 * 16]),
+                ck::CudaDeviceBuffer::from_host(&stream, &vec![0x5Au8; m3 * 16]),
             ) else {
                 res = Err(("KERNEL_ERR", "device-alloc-failed".into()));
                 break 'sort;
@@ -7680,6 +7836,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     cb.as_ptr() as *mut i32,
                     tb.as_ptr() as *mut i32,
                     max_tiles,
+                    Some((
+                        g2b.as_ptr() as *mut i32,
+                        m2,
+                        g3b.as_ptr() as *mut i32,
+                        m3,
+                        W3,
+                        uni,
+                    )),
                 )
             };
             if let Err(e) = r {
@@ -7693,15 +7857,18 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     .collect()
             };
             let (gp, gc, gt) = (dl(&pb, nk), dl(&cb, nk), dl(&tb, max_tiles * 4));
-            if gp != perm || gc != comb || gt != tiles {
+            let (g2, g3) = (dl(&g2b, m2 * 4), dl(&g3b, m3 * 4));
+            if gp != perm || gc != comb || gt != tiles || g2 != h2 || g3 != h3 {
                 let diff = |a: &[i32], b: &[i32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
                 res = Err((
                     "MISCOMPUTE",
                     format!(
-                        "{n} tokens: perm {} / comb {} / tile ints {} differ",
+                        "{n} tokens: perm {} / comb {} / tile ints {} / gate-up ints {} + {} differ",
                         diff(&gp, &perm),
                         diff(&gc, &comb),
-                        diff(&gt, &tiles)
+                        diff(&gt, &tiles),
+                        diff(&g2, &h2),
+                        diff(&g3, &h3)
                     ),
                 ));
                 break 'sort;
@@ -8154,9 +8321,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // fused:qkv_post — the prefill block's q/k norm + RoPE and K/V mirror + staging writes
     // in one launch (qkv_post_f32) against the six launches it replaces
     // (qk_norm_rope_rows_f32 for q and k, then a kv_scatter_rows per K/V for the mirror and
-    // for the staging): every byte of q, both mirrors and both stagings must match. f16 and
-    // f32 mirrors and stagings, with and without the q/k norms, an 8-token chunk at column 0
-    // and a 13-token one at column 37.
+    // for the staging), and with q/k/v biases the add_bias_rows before them: every byte of
+    // q, both mirrors and both stagings must match. f16 and f32 mirrors and stagings, with
+    // and without the q/k norms and the biases, an 8-token chunk at column 0 and a 13-token
+    // one at column 37.
     {
         let name = "fused:qkv_post";
         const NH: usize = 32;
@@ -8165,18 +8333,23 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         const MC: usize = 64;
         let mut detail: Vec<String> = Vec::new();
         let mut fail: Option<(&str, String)> = None;
-        let cases: [(usize, usize, bool, bool, bool); 4] = [
-            (8, 0, true, true, true),
-            (13, 37, true, false, true),
-            (8, 5, false, false, true),
-            (13, 0, true, true, false),
+        let cases: [(usize, usize, bool, bool, bool, bool); 4] = [
+            (8, 0, true, true, true, false),
+            (13, 37, true, false, true, true),
+            (8, 5, false, false, true, true),
+            (13, 0, true, true, false, true),
         ];
-        'case: for &(n, base, mf16, sf16, norms) in &cases {
+        'case: for &(n, base, mf16, sf16, norms, bias) in &cases {
             let q0 = gen_x(n * NH * HD, 7001 + n as u32);
             let k0 = gen_x(n * NKV * HD, 7003 + n as u32);
             let v0 = gen_x(n * NKV * HD, 7005 + n as u32);
             let qw = gen_x(HD, 7007);
             let kw = gen_x(HD, 7009);
+            let (bq0, bk0, bv0) = (
+                gen_x(NH * HD, 7011),
+                gen_x(NKV * HD, 7013),
+                gen_x(NKV * HD, 7015),
+            );
             let invf: Vec<f32> = (0..HD / 2)
                 .map(|i| 1.0 / 1_000_000f32.powf(2.0 * i as f32 / HD as f32))
                 .collect();
@@ -8188,7 +8361,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 let (
                     Some(mut qb),
                     Some(mut kb),
-                    Some(vb),
+                    Some(mut vb),
                     Some(qwb),
                     Some(kwb),
                     Some(ifb),
@@ -8196,6 +8369,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     Some(mut vmb),
                     Some(mut ksb),
                     Some(mut vsb),
+                    Some(bqb),
+                    Some(bkb),
+                    Some(bvb),
                 ) = (
                     cu_upload_f32(&stream, &q0),
                     cu_upload_f32(&stream, &k0),
@@ -8207,6 +8383,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     ck::CudaDeviceBuffer::from_host(&stream, &mzero),
                     ck::CudaDeviceBuffer::from_host(&stream, &szero),
                     ck::CudaDeviceBuffer::from_host(&stream, &szero),
+                    cu_upload_f32(&stream, &bq0),
+                    cu_upload_f32(&stream, &bk0),
+                    cu_upload_f32(&stream, &bv0),
                 )
                 else {
                     fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
@@ -8215,8 +8394,15 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 let (qp, kp, vp) = (
                     qb.as_mut_ptr() as *mut f32,
                     kb.as_mut_ptr() as *mut f32,
-                    vb.as_ptr() as *const f32,
+                    vb.as_mut_ptr() as *mut f32,
                 );
+                let bias_p = bias.then(|| {
+                    (
+                        bqb.as_ptr() as *const f32,
+                        bkb.as_ptr() as *const f32,
+                        bvb.as_ptr() as *const f32,
+                    )
+                });
                 let (qn, kn) = if norms {
                     (
                         Some(qwb.as_ptr() as *const f32),
@@ -8236,20 +8422,25 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 let res = unsafe {
                     if fused {
                         ck::qkv_post_f32(
-                            &stream, qp, kp, vp, qn, kn, ifp, kmp, vmp, mf16, ksp, vsp, sf16, n,
-                            NH, NKV, HD, MC, base, 1e-6,
+                            &stream, qp, kp, vp, qn, kn, bias_p, ifp, kmp, vmp, mf16, ksp, vsp,
+                            sf16, n, NH, NKV, HD, MC, base, 1e-6,
                         )
                     } else {
                         (|| -> Result<bool, ck::CudaError> {
+                            if let Some((bqp, bkp, bvp)) = bias_p {
+                                ck::add_bias_rows_f32(&stream, qp, bqp, n, NH * HD)?;
+                                ck::add_bias_rows_f32(&stream, kp, bkp, n, NKV * HD)?;
+                                ck::add_bias_rows_f32(&stream, vp, bvp, n, NKV * HD)?;
+                            }
                             ck::qk_norm_rope_rows_f32(&stream, qp, qn, n, NH, HD, base, ifp, 1e-6)?;
                             ck::qk_norm_rope_rows_f32(
                                 &stream, kp, kn, n, NKV, HD, base, ifp, 1e-6,
                             )?;
                             for (dst, src, pitch, col, f16) in [
                                 (kmp, kp as *const f32, MC, base, mf16),
-                                (vmp, vp, MC, base, mf16),
+                                (vmp, vp as *const f32, MC, base, mf16),
                                 (ksp, kp as *const f32, n, 0, sf16),
-                                (vsp, vp, n, 0, sf16),
+                                (vsp, vp as *const f32, n, 0, sf16),
                             ] {
                                 if f16 {
                                     ck::kv_scatter_rows_f16(
@@ -8314,17 +8505,18 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 fail = Some((
                     "MISCOMPUTE",
                     format!(
-                        "n={n} base={base} mirror_f16={mf16} stage_f16={sf16} norms={norms}: \
-                         words differing q/kmirror/vmirror/kstage/vstage = {diff:?}"
+                        "n={n} base={base} mirror_f16={mf16} stage_f16={sf16} norms={norms} \
+                         bias={bias}: words differing q/kmirror/vmirror/kstage/vstage = {diff:?}"
                     ),
                 ));
                 break;
             }
             detail.push(format!(
-                "n={n}@{base} m{} s{}{}",
+                "n={n}@{base} m{} s{}{}{}",
                 if mf16 { "16" } else { "32" },
                 if sf16 { "16" } else { "32" },
-                if norms { "" } else { " no-norm" }
+                if norms { "" } else { " no-norm" },
+                if bias { " bias" } else { "" }
             ));
         }
         let (status, detail) = match fail {

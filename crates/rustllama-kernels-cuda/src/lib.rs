@@ -377,6 +377,25 @@ extern "C" {
         out0: *mut f32,
         out1: *mut f32,
     ) -> c_int;
+    // Every routed expert's Q4_K gate and up with SwiGLU in the epilogue: act = silu(gate x)
+    // * (up x), records t2 (<= 16 rows, n2) then t3 (<= 24 rows, n3). 1 = not run here.
+    fn rsl_cuda_moe_gemm_q4k_swiglu(
+        s: *mut RslCudaStreamRaw,
+        wtab: *const c_void,
+        ntab: c_int,
+        t2: *const c_void,
+        n2: c_int,
+        t3: *const c_void,
+        n3: c_int,
+        x: *const f32,
+        perm: *const c_int,
+        rows: c_int,
+        k: c_int,
+        m: c_int,
+        act: *mut f32,
+    ) -> c_int;
+    // 1 where rsl_cuda_moe_gemm_q4k_swiglu runs on this stream's device.
+    fn rsl_cuda_moe_gu_swiglu_ok(s: *mut RslCudaStreamRaw) -> c_int;
     // The same for the experts' down projections, Q8_0 (fmt 0) or Q5_0 (fmt 1), f32.
     fn rsl_cuda_moe_gemm_legacy_f32(
         s: *mut RslCudaStreamRaw,
@@ -389,10 +408,12 @@ extern "C" {
         m: c_int,
         out: *mut f32,
     ) -> c_int;
-    // The MoE prefill expert sort on the device: perm / comb ([nk] each) and the grouped
+    // The MoE prefill expert sort on the device: perm / comb ([nk] each), the grouped
     // launches' tile records (int4 {expert, first row, rows <= 16, 0}, then empty ones up
-    // to max_tiles) from the picks `ids` ([nk]).
-    fn rsl_cuda_moe_sort_rows(
+    // to max_tiles) from the picks `ids` ([nk]) — and the expert gate/up launch's two record
+    // lists (<= 16 rows, <= 24 rows, each expert's rows cut by moe_gu_split's rule with cost
+    // w3; empty records up to max2 / max3). gu2 / gu3 both null = none.
+    fn rsl_cuda_moe_sort_rows_gu(
         s: *mut RslCudaStreamRaw,
         ids: *const c_int,
         nk: c_int,
@@ -402,17 +423,26 @@ extern "C" {
         comb: *mut c_int,
         tiles: *mut c_int,
         max_tiles: c_int,
+        gu2: *mut c_int,
+        max2: c_int,
+        gu3: *mut c_int,
+        max3: c_int,
+        w3: c_int,
+        mode: c_int,
     ) -> c_int;
     // 1 where the grouped Q4_K MoE launch runs on this stream's device.
     fn rsl_cuda_moe_grouped_ok(s: *mut RslCudaStreamRaw) -> c_int;
     // The same on int8 tensor cores (W8A8, lossy): x is quantized per 32 in the call.
     // 1 = not available here (pre-sm_80, k % 128 != 0; nothing launched).
+    // tiles3: n3 records of <= 24 rows (may be null / 0; n_tiles may be 0 with it).
     fn rsl_cuda_moe_gemm_legacy_w8a8(
         s: *mut RslCudaStreamRaw,
         fmt: c_int,
         wtab: *const c_void,
         tiles: *const c_void,
         n_tiles: c_int,
+        tiles3: *const c_void,
+        n3: c_int,
         x: *const f32,
         rows: c_int,
         k: c_int,
@@ -1679,6 +1709,9 @@ extern "C" {
         v: *const f32,
         qw: *const f32,
         kw: *const f32,
+        qb: *const f32,
+        kb: *const f32,
+        vb: *const f32,
         inv_freq: *const f32,
         km: *mut c_void,
         vm: *mut c_void,
@@ -4200,6 +4233,54 @@ pub unsafe fn moe_gemm_q4k_pair(
     }
 }
 
+/// MoE prefill: every routed expert's Q4_K gate AND up with SwiGLU applied as they are
+/// stored — `act` `[rows, m]` = silu(gate x) * (up x), the gate projection never written —
+/// over two record lists: `t2` (`n2` records of <= 16 rows) and `t3` (`n3` of <= 24 rows:
+/// one pass over an expert's weights for up to 24 of its rows). The same bits as
+/// [`moe_gemm_q4k_pair`] followed by [`silu_mul_f32`]. `perm` non-null: `x` is the
+/// un-gathered input and row r of the launch is its row `perm[r]`, quantized straight from
+/// there (no gathered f32 copy; the same codes). `Ok(false)` where it does not run (as
+/// there, or `RUSTLLAMA_MOE_GU_SWIGLU=0`): nothing launched.
+///
+/// # Safety
+/// As [`moe_gemm_q4k_pair`]; `t2` / `t3` hold `n2` / `n3` records (may be null where 0).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_gemm_q4k_swiglu(
+    stream: &CudaStream,
+    wtab: *const c_void,
+    ntab: usize,
+    t2: *const c_void,
+    n2: usize,
+    t3: *const c_void,
+    n3: usize,
+    x: *const f32,
+    perm: *const i32,
+    rows: usize,
+    k: usize,
+    m: usize,
+    act: *mut f32,
+) -> Result<bool, CudaError> {
+    match rsl_cuda_moe_gemm_q4k_swiglu(
+        stream.raw(),
+        wtab,
+        ntab as c_int,
+        t2,
+        n2 as c_int,
+        t3,
+        n3 as c_int,
+        x,
+        perm,
+        rows as c_int,
+        k as c_int,
+        m as c_int,
+        act,
+    ) {
+        0 => Ok(true),
+        1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
 /// MoE prefill: every routed expert's Q8_0 / Q5_0 down projection in ONE launch (the f32
 /// register-blocked GEMM's arithmetic, bit-identical to one [`gemm_q8_0_f32`] /
 /// [`gemm_q5_0_f32`] per expert). `wtab` = device table of the groups' weight pointers,
@@ -4243,8 +4324,10 @@ pub unsafe fn moe_gemm_legacy_f32(
 /// MoE prefill: every routed expert's Q8_0 / Q5_0 down projection in ONE int8 tensor-core
 /// launch straight off the raw blocks (W8A8, LOSSY: `x` is quantized per 32 in the call —
 /// graded by `gemm:moe_down_w8a8` against the f32 GEMM over int8-round-tripped
-/// activations). Arguments as [`moe_gemm_legacy_f32`] plus `rows` (of `x`). `Ok(false)`
-/// where it does not run (pre-sm_80, `k % 128 != 0`): nothing launched.
+/// activations). Arguments as [`moe_gemm_legacy_f32`] plus `rows` (of `x`) and `tiles3`
+/// (`n3` records of <= 24 rows, the gate/up launch's mixed lists — [`moe_gemm_q4k_swiglu`];
+/// null / 0 for none, `n_tiles` may then be 0): a row's result does not depend on its
+/// record. `Ok(false)` where it does not run (pre-sm_80, `k % 128 != 0`): nothing launched.
 ///
 /// # Safety
 /// As [`moe_gemm_q4k_pair`].
@@ -4255,6 +4338,8 @@ pub unsafe fn moe_gemm_legacy_w8a8(
     wtab: *const c_void,
     tiles: *const c_void,
     n_tiles: usize,
+    tiles3: *const c_void,
+    n3: usize,
     x: *const f32,
     rows: usize,
     k: usize,
@@ -4272,6 +4357,8 @@ pub unsafe fn moe_gemm_legacy_w8a8(
         wtab,
         tiles,
         n_tiles as c_int,
+        tiles3,
+        n3 as c_int,
         x,
         rows as c_int,
         k as c_int,
@@ -4288,7 +4375,10 @@ pub unsafe fn moe_gemm_legacy_w8a8(
 /// DEVICE — `perm[row]` the token of expert-sorted row `row`, `comb[i]` the row of pick
 /// `i` (rows of one expert in pick order), and `tiles` the grouped launches' records
 /// {expert, first row, rows <= 16, 0}, then empty records up to `max_tiles` (>= `nk / 16`
-/// rounded up + `n_exp`).
+/// rounded up + `n_exp`). `gu` = (`gu2`, `max2`, `gu3`, `max3`, `w3`, uniform): also the expert
+/// gate/up launch's record lists ([`moe_gemm_q4k_swiglu`]) — every expert's rows cut by
+/// [`moe_gu_split`] into 24-row records (`gu3`) and then 16-row ones (`gu2`), each list
+/// padded with empty records to its bound ([`moe_gu_bounds`]).
 ///
 /// # Safety
 /// Every pointer is a live device pointer on `stream`'s device, sized as described.
@@ -4303,8 +4393,11 @@ pub unsafe fn moe_sort_rows(
     comb: *mut i32,
     tiles: *mut i32,
     max_tiles: usize,
+    gu: Option<(*mut i32, usize, *mut i32, usize, usize, bool)>,
 ) -> Result<(), CudaError> {
-    match rsl_cuda_moe_sort_rows(
+    let (g2, m2, g3, m3, w3, uni) =
+        gu.unwrap_or((std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0, false));
+    match rsl_cuda_moe_sort_rows_gu(
         stream.raw(),
         ids,
         nk as c_int,
@@ -4314,6 +4407,12 @@ pub unsafe fn moe_sort_rows(
         comb,
         tiles,
         max_tiles as c_int,
+        g2,
+        m2 as c_int,
+        g3,
+        m3 as c_int,
+        w3 as c_int,
+        uni as c_int,
     ) {
         0 => Ok(()),
         e => Err(CudaError::Kernel(e)),
@@ -4337,6 +4436,117 @@ pub fn moe_expert_tiles(runs: impl Iterator<Item = (usize, usize)>, out: &mut Ve
         }
     }
     n
+}
+
+/// The expert gate/up launch's cut of an expert's `c` rows (the device sort's rule, see
+/// moe_sort_rows_kernel): how many records of 24 rows (three token fragments, one pass over
+/// the expert's weights) — the rest in records of 16 (two fragments) — minimizing
+/// `100 * n16 + w3 * n24`, `w3` a three-fragment pass's cost in hundredths of a
+/// two-fragment one; ties to fewer 24-row records. Never more than two 16-row records (the
+/// search starts where the rest is <= 32 rows; three would cost more than two 24-row ones
+/// anyway wherever w3 < 150), which is what bounds that list ([`moe_gu_bounds`]).
+/// `uniform`: all 24-row records or all 16-row ones, whichever costs less — no expert's
+/// weights read by both launches.
+pub fn moe_gu_split(c: usize, w3: usize, uniform: bool) -> usize {
+    if uniform {
+        let q = c.div_ceil(24);
+        return if w3 * q < 100 * c.div_ceil(16) { q } else { 0 };
+    }
+    let lo = c.saturating_sub(32).div_ceil(24);
+    let mut best = (usize::MAX, 0);
+    for q in lo..=c.div_ceil(24) {
+        let cost = 100 * c.saturating_sub(24 * q).div_ceil(16) + w3 * q;
+        if cost < best.0 {
+            best = (cost, q);
+        }
+    }
+    best.1
+}
+
+/// Bounds of the two gate/up record lists for `nk` rows over `n_exp` experts: (16-row
+/// records, 24-row records).
+pub fn moe_gu_bounds(nk: usize, n_exp: usize, uniform: bool) -> (usize, usize) {
+    let all16 = nk.div_ceil(16) + n_exp;
+    (
+        if uniform {
+            all16
+        } else {
+            (2 * n_exp).min(all16)
+        },
+        nk.div_ceil(24) + n_exp,
+    )
+}
+
+/// The host form of the device sort's gate/up record lists over `runs` (`(first row, rows)`
+/// per group, in group order): int4 records appended to `out2` (<= 16 rows) and `out3`
+/// (<= 24 rows). Returns their counts.
+pub fn moe_gu_tiles(
+    runs: impl Iterator<Item = (usize, usize)>,
+    w3: usize,
+    uniform: bool,
+    out2: &mut Vec<u8>,
+    out3: &mut Vec<u8>,
+) -> (usize, usize) {
+    let (mut n2, mut n3) = (0, 0);
+    let put = |out: &mut Vec<u8>, v: [i32; 4]| {
+        for x in v {
+            out.extend_from_slice(&x.to_ne_bytes());
+        }
+    };
+    for (gi, (start, cnt)) in runs.enumerate() {
+        let q = moe_gu_split(cnt, w3, uniform);
+        for j in 0..q {
+            put(
+                out3,
+                [
+                    gi as i32,
+                    (start + 24 * j) as i32,
+                    (cnt - 24 * j).min(24) as i32,
+                    0,
+                ],
+            );
+            n3 += 1;
+        }
+        let r = cnt.saturating_sub(24 * q);
+        let mut j = 0;
+        while j * 16 < r {
+            put(
+                out2,
+                [
+                    gi as i32,
+                    (start + 24 * q + 16 * j) as i32,
+                    (r - 16 * j).min(16) as i32,
+                    0,
+                ],
+            );
+            n2 += 1;
+            j += 1;
+        }
+    }
+    (n2, n3)
+}
+
+/// The expert gate/up launch's 24-row record cost (`moe_gu_split`'s `w3`) and cut
+/// (uniform), or `None` for 16-row records only: `RUSTLLAMA_MOE_GU_CF3=0` off,
+/// `RUSTLLAMA_MOE_GU_CF3_COST=<w3>` (default 125: a 24-row pass measured ~1.25 16-row
+/// ones), `RUSTLLAMA_MOE_GU_CF3_MODE=0` the mixed cut. The uniform cut is the default: an
+/// expert whose rows the mixed cut split across both launches had its weights read from
+/// DRAM twice (the launches do not run together) — Qwen1.5-MoE pp512 on 2x RTX 3070 Ti:
+/// 16-row records only 75.9 ms, mixed 75.2, uniform 74.1; pp128 31.7 / 32.0 / 31.9.
+fn moe_gu_cf3_cost() -> Option<(usize, bool)> {
+    static W: std::sync::OnceLock<Option<(usize, bool)>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        if std::env::var("RUSTLLAMA_MOE_GU_CF3").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        let w3 = std::env::var("RUSTLLAMA_MOE_GU_CF3_COST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&w| w > 0 && w < 10_000)
+            .unwrap_or(125);
+        let uni = !std::env::var("RUSTLLAMA_MOE_GU_CF3_MODE").is_ok_and(|v| v.trim() == "0");
+        Some((w3, uni))
+    })
 }
 
 /// Safe wrapper for the Q4_K int8 tensor-core prefill GEMM (W8A8, lossy). Same
@@ -5073,9 +5283,11 @@ pub unsafe fn kv_scatter_rows_f16(
 /// `base_pos + row`, q left in place, and k / v written into the head-major KV mirror
 /// (`km` / `vm`, f16 when `mirror_f16`) at column `base_pos + row` and — when `ks` / `vs`
 /// are non-null — into the chunk staging (pitch `n_new`, column 0; f16 when `stage_f16`).
-/// The same values as [`qk_norm_rope_rows_f32`] twice then [`kv_scatter_rows_f16`] /
-/// [`kv_scatter_rows_f32`] four times. `Ok(false)`: no fused form here (head_dim other than
-/// 128, an unaligned buffer, `RUSTLLAMA_PREFILL_QKV_POST=0`), nothing launched — run those.
+/// The same values as [`add_bias_rows_f32`] per bias, [`qk_norm_rope_rows_f32`] twice then
+/// [`kv_scatter_rows_f16`] / [`kv_scatter_rows_f32`] four times. `Ok(false)`: no fused form
+/// here (head_dim other than 128, an unaligned buffer, `RUSTLLAMA_PREFILL_QKV_POST=0`),
+/// nothing launched — run those. `bias`: the q / k / v projection biases (device, one value
+/// per output column), added to each row as it is loaded.
 ///
 /// # Safety
 /// Device pointers on `stream`: `q` (`n_new * n_heads * head_dim` f32), `k` / `v`
@@ -5090,6 +5302,7 @@ pub unsafe fn qkv_post_f32(
     v: *const f32,
     q_norm: Option<*const f32>,
     k_norm: Option<*const f32>,
+    bias: Option<(*const f32, *const f32, *const f32)>,
     inv_freq: *const f32,
     km: *mut c_void,
     vm: *mut c_void,
@@ -5105,13 +5318,18 @@ pub unsafe fn qkv_post_f32(
     base_pos: usize,
     eps: f32,
 ) -> Result<bool, CudaError> {
+    let nul = std::ptr::null();
+    let (qb, kb, vb) = bias.unwrap_or((nul, nul, nul));
     let rc = rsl_cuda_qkv_post_f32(
         stream.raw(),
         q,
         k,
         v,
-        q_norm.unwrap_or(std::ptr::null()),
-        k_norm.unwrap_or(std::ptr::null()),
+        q_norm.unwrap_or(nul),
+        k_norm.unwrap_or(nul),
+        qb,
+        kb,
+        vb,
         inv_freq,
         km,
         vm,
@@ -5131,6 +5349,23 @@ pub unsafe fn qkv_post_f32(
         0 => Ok(true),
         1 => Ok(false),
         _ => Err(CudaError::Kernel(rc)),
+    }
+}
+
+/// `x[r][c] += bias[c]` over `n` rows of width `d` (device pointers on `stream`).
+///
+/// # Safety
+/// `x` holds `n * d` f32 and `bias` `d`, both device memory on `stream`.
+pub unsafe fn add_bias_rows_f32(
+    stream: &CudaStream,
+    x: *mut f32,
+    bias: *const f32,
+    n: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    match rsl_cuda_add_bias_rows(stream.raw(), x, bias, n as c_int, d as c_int) {
+        0 => Ok(()),
+        rc => Err(CudaError::Kernel(rc)),
     }
 }
 
@@ -8350,14 +8585,26 @@ impl MoePfLayout {
 
     /// Room for [`MoePfLayout::mt`]: the pointer table and every tile any routing of
     /// `nk` (row, pick) pairs over `n_exp` experts can need.
+    /// Then the device sort's two gate/up record lists ([`moe_gu_bounds`], the larger cut).
     fn mt_floats(nk: usize, n_exp: usize) -> usize {
-        6 * n_exp + 4 + 4 * (nk.div_ceil(16) + n_exp)
+        let (m2, m3) = moe_gu_bounds(nk, n_exp, true);
+        6 * n_exp + 4 + 4 * (nk.div_ceil(16) + n_exp) + 4 * (m2 + m3)
     }
 }
 
-/// The device-sorted MoE prefill's launch tables: (every expert's gate | up | down device
-/// pointers, `n_exp` each; `n_exp`; the tile records; their bound).
-type MoeDevTabs = (*const c_void, usize, *const c_void, usize);
+/// The device-sorted MoE prefill's launch tables.
+#[derive(Clone, Copy)]
+struct MoeDevTabs {
+    /// Every expert's gate | up | down device pointers, `n_exp` each.
+    wt: *const c_void,
+    n_exp: usize,
+    /// The 16-row tile records and their bound.
+    tiles: *const c_void,
+    max_tiles: usize,
+    /// The gate/up launch's own lists where the sort wrote them: (16-row records, bound,
+    /// 24-row records, bound).
+    gu: Option<(*const c_void, usize, *const c_void, usize)>,
+}
 
 impl<'a> StepMoe<'a> {
     /// Expert `e`'s gate / up / down matrices as `(key, bytes)`: the slices of the whole
@@ -11136,22 +11383,20 @@ impl CudaMatvecCache {
         if !qkv_ok {
             return false;
         }
-        // 2b. q/k/v biases (resident like the weights, keyed by their host address).
+        // 2b. q/k/v biases (resident like the weights, keyed by their host address), added
+        // by the fused post step below as it loads each row, or on their own where it has
+        // no form.
+        let mut bias_dev = [std::ptr::null::<f32>(); 3];
         if let Some((bq, bk, bv)) = qkv_bias {
-            for (b, p, w) in [(bq, pq, d_q), (bk, pk, d_kv), (bv, pv, d_kv)] {
+            for (i, b) in [bq, bk, bv].into_iter().enumerate() {
                 let key = b.as_ptr() as usize;
                 if !self.ensure_weight(key, fb(b)) {
                     return false;
                 }
-                let bp = self.weights[&key].ptr as *const f32;
-                if unsafe {
-                    rsl_cuda_add_bias_rows(self.stream.raw(), p, bp, n_new as c_int, w as c_int)
-                } != 0
-                {
-                    return false;
-                }
+                bias_dev[i] = self.weights[&key].ptr as *const f32;
             }
         }
+        let bias_opt = qkv_bias.map(|_| (bias_dev[0], bias_dev[1], bias_dev[2]));
         if let Some(t) = g_qkv {
             unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
             gemm_ns += t.elapsed().as_nanos() as u64;
@@ -11173,6 +11418,7 @@ impl CudaMatvecCache {
                     pv,
                     q_norm.map(|_| pqn as *const f32),
                     k_norm.map(|_| pkn as *const f32),
+                    bias_opt,
                     pif,
                     km as *mut c_void,
                     vm as *mut c_void,
@@ -11193,6 +11439,18 @@ impl CudaMatvecCache {
                 Err(_) => return false,
             }
         };
+        // No fused form: the biases on their own, before the norm / RoPE below.
+        if !fused_post && qkv_bias.is_some() {
+            for (bp, p, w) in [
+                (bias_dev[0], pq, d_q),
+                (bias_dev[1], pk, d_kv),
+                (bias_dev[2], pv, d_kv),
+            ] {
+                if unsafe { add_bias_rows_f32(&self.stream, p, bp, n_new, w) }.is_err() {
+                    return false;
+                }
+            }
+        }
         // 3. Qwen3 per-head q/k RMSNorm over all n_new*heads rows (shared weight);
         // 4. batched RoPE (each row at kv_len_base+row).
         unsafe {
@@ -14653,6 +14911,8 @@ impl CudaMatvecCache {
         let (top_k, n_exp, d_ff) = (m.routing.top_k, m.routing.n_exp, m.d_ff);
         let nk = n * top_k;
         let max_tiles = nk.div_ceil(16) + n_exp;
+        let cut = moe_gu_cf3_cost();
+        let (max2, max3) = moe_gu_bounds(nk, n_exp, cut.is_some_and(|c| c.1));
         let (pids, pperm, pcomb, ptiles) = {
             let slab = self.moe_pf_slab.as_ref().unwrap();
             (
@@ -14662,8 +14922,16 @@ impl CudaMatvecCache {
                 slab.f32_ptr_at(l.mt) as *mut c_int,
             )
         };
+        // The gate/up lists follow the 16-row tiles in the slab's `mt` region.
+        // SAFETY: inside the region (MoePfLayout::mt_floats).
+        let (pg2, pg3) = unsafe {
+            (
+                ptiles.add(4 * max_tiles),
+                ptiles.add(4 * (max_tiles + max2)),
+            )
+        };
         if unsafe {
-            rsl_cuda_moe_sort_rows(
+            rsl_cuda_moe_sort_rows_gu(
                 self.stream.raw(),
                 pids,
                 nk as c_int,
@@ -14673,6 +14941,20 @@ impl CudaMatvecCache {
                 pcomb,
                 ptiles,
                 max_tiles as c_int,
+                if cut.is_some() {
+                    pg2
+                } else {
+                    std::ptr::null_mut()
+                },
+                max2 as c_int,
+                if cut.is_some() {
+                    pg3
+                } else {
+                    std::ptr::null_mut()
+                },
+                max3 as c_int,
+                cut.map_or(0, |c| c.0) as c_int,
+                cut.is_some_and(|c| c.1) as c_int,
             )
         } != 0
         {
@@ -14680,7 +14962,13 @@ impl CudaMatvecCache {
         }
         self.moe_queue_picks(l, nk);
         let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
-        let dev = (wt, n_exp, ptiles as *const c_void, max_tiles);
+        let dev = MoeDevTabs {
+            wt,
+            n_exp,
+            tiles: ptiles as *const c_void,
+            max_tiles,
+            gu: cut.map(|_| (pg2 as *const c_void, max2, pg3 as *const c_void, max3)),
+        };
         unsafe {
             self.moe_rows_dev(
                 l,
@@ -14777,7 +15065,9 @@ impl CudaMatvecCache {
     /// their bound) with `kinds`, `groups` then empty — both stages must be grouped there.
     ///
     /// # Safety
-    /// The pointers are live `l` regions of the MoE slab on this stream.
+    /// The pointers are live `l` regions of the MoE slab on this stream. `perm` non-null:
+    /// `pxp` is the un-gathered input (`[n, d_model]`) and row r is its row `perm[r]` — only
+    /// the SwiGLU gate/up launch reads it then.
     #[allow(clippy::too_many_arguments)]
     unsafe fn moe_experts_dev(
         &mut self,
@@ -14785,7 +15075,8 @@ impl CudaMatvecCache {
         groups: &[(usize, usize, MoeExpertMats<'_>)],
         dev: Option<MoeDevTabs>,
         kinds: Option<[CudaPackedKind; 3]>,
-        pxp: *mut f32,
+        pxp: *const f32,
+        perm: *const c_int,
         pg: *mut f32,
         pa: *mut f32,
         pdp: *mut f32,
@@ -14805,16 +15096,16 @@ impl CudaMatvecCache {
         // pointers, tiles, tile count) and the pointer table's stride.
         let mut grp: Option<(*const c_void, *const c_void, *const c_void, usize)> = None;
         let mut ntab = groups.len();
-        if let Some((wt, n_exp, tiles, n_tiles)) = dev {
+        if let Some(d) = dev {
             if !(gu_grp && dn_grp) {
                 return false;
             }
-            ntab = n_exp;
+            ntab = d.n_exp;
             grp = Some((
-                wt,
-                (wt as usize + 2 * n_exp * 8) as *const c_void,
-                tiles,
-                n_tiles,
+                d.wt,
+                (d.wt as usize + 2 * d.n_exp * 8) as *const c_void,
+                d.tiles,
+                d.max_tiles,
             ));
         } else if gu_grp || dn_grp {
             // [gate ptrs | up ptrs | down ptrs] by group, then the tiles (16-aligned).
@@ -14852,9 +15143,40 @@ impl CudaMatvecCache {
                 ));
             }
         }
-        // Gate/up -> SwiGLU into `a`.
+        // Gate/up -> SwiGLU into `a`: in the GEMM's epilogue (over the device sort's mixed
+        // 16- / 24-row records where it wrote them), else the pair launch + silu_mul.
         let mut gu_done = false;
         if let (true, Some((wt, _, tiles, n_tiles))) = (gu_grp, grp) {
+            let (t2, n2, t3, n3) = match dev.and_then(|d| d.gu) {
+                Some(g) => g,
+                None => (tiles, n_tiles, std::ptr::null(), 0),
+            };
+            match unsafe {
+                moe_gemm_q4k_swiglu(
+                    &self.stream,
+                    wt,
+                    ntab,
+                    t2,
+                    n2,
+                    t3,
+                    n3,
+                    pxp,
+                    perm,
+                    nk,
+                    d_model,
+                    d_ff,
+                    pa,
+                )
+            } {
+                Ok(true) => gu_done = true,
+                // `pxp` is the un-gathered input with a `perm`: nothing else can read it
+                // (the caller only passes one where this launch runs).
+                Ok(false) if !perm.is_null() => return false,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
+        if let (true, false, Some((wt, _, tiles, n_tiles))) = (gu_grp, gu_done, grp) {
             match unsafe {
                 moe_gemm_q4k_pair(
                     &self.stream,
@@ -14924,17 +15246,24 @@ impl CudaMatvecCache {
                 return false;
             }
         }
-        // The downs in one launch, after every expert's SwiGLU output is queued.
+        // The downs in one launch, after every expert's SwiGLU output is queued (int8: over
+        // the gate/up launch's mixed 16- / 24-row records where the device sort wrote them).
         if let (true, Some((_, wt, tiles, n_tiles))) = (dn_grp, grp) {
             let kind = first.map_or(CudaPackedKind::Q8_0, |k| k[2]);
             if dn_w8 {
+                let (t2, n2, t3, n3) = match dev.and_then(|d| d.gu) {
+                    Some(g) => g,
+                    None => (tiles, n_tiles, std::ptr::null(), 0),
+                };
                 match unsafe {
                     moe_gemm_legacy_w8a8(
                         &self.stream,
                         kind,
                         wt,
-                        tiles,
-                        n_tiles,
+                        t2,
+                        n2,
+                        t3,
+                        n3,
                         pa,
                         nk,
                         d_ff,
@@ -15014,16 +15343,21 @@ impl CudaMatvecCache {
                 slab.f32_ptr_at(l.ss) as *const f32,
             )
         };
-        if unsafe {
-            rsl_cuda_moe_gather_rows(
-                self.stream.raw(),
-                x,
-                pperm,
-                pxp,
-                nk as c_int,
-                d_model as c_int,
-            )
-        } != 0
+        // Device-sorted with the SwiGLU gate/up launch (the only reader of the gathered rows
+        // there): it quantizes the rows straight from `x` through `perm`, no f32 copy.
+        // SAFETY: FFI on this cache's stream.
+        let fuse = dev.is_some() && unsafe { rsl_cuda_moe_gu_swiglu_ok(self.stream.raw()) } != 0;
+        if !fuse
+            && unsafe {
+                rsl_cuda_moe_gather_rows(
+                    self.stream.raw(),
+                    x,
+                    pperm,
+                    pxp,
+                    nk as c_int,
+                    d_model as c_int,
+                )
+            } != 0
         {
             return false;
         }
@@ -15034,7 +15368,20 @@ impl CudaMatvecCache {
         self.prefill_q8_0_w8a8_tc = false;
         self.prefill_q6_k_via_q8_0 = false;
         let ok = unsafe {
-            self.moe_experts_dev(l, groups, dev, kinds, pxp, pg, pa, pdp, d_model, d_ff, nk)
+            self.moe_experts_dev(
+                l,
+                groups,
+                dev,
+                kinds,
+                if fuse { x } else { pxp as *const f32 },
+                if fuse { pperm } else { std::ptr::null() },
+                pg,
+                pa,
+                pdp,
+                d_model,
+                d_ff,
+                nk,
+            )
         };
         (self.prefill_q8_0_w8a8_tc, self.prefill_q6_k_via_q8_0) = saved;
         if !ok {
