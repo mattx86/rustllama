@@ -593,7 +593,14 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   and IQ4_NL / IQ4_XS decode through a PRMT codebook lookup whose table is read from a
   mutable `__device__` array (as constants ptxas rematerialized them at every use). No
   switch; the same bits. IQ4_XS pp32 16.4 -> 13.9 ms, pp512 86.2 -> 77.0, pp2048 373 ->
-  330 (llama.cpp 12.4 / 73.9 / 311); Q3_K_M pp2048 354 -> 340 (385).
+  330 (llama.cpp 12.4 / 73.9 / 311); Q3_K_M pp2048 354 -> 340 (385). Short batches: every
+  K-split boundary's memory sectors are read twice a wave apart (the IQ4_XS gate at 5
+  splits read 18.9 MB of DRAM for 13.2 MB of weight), so the register-direct kernel keeps
+  TWO chunks' raw words in flight for IQ4_XS at one / two token fragments and splits K
+  less (4 blocks per SM at <= 8 tokens; the 32-weight-block formats 8 per SM at one / two
+  fragments): IQ4_XS pp8 10.70 -> 8.23 ms (llama.cpp 7.59), pp32 13.9 -> 13.35; Q4_0 pp16
+  11.42 -> 10.77, pp32 14.35 -> 13.83. `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS` overrides the split
+  target here too.
   `RUSTLLAMA_GEMM_RAW_SWIGLU=0` — gate and up as two launches + `silu_mul` again (default:
   ONE warp-specialized launch holding the same rows of both, storing `silu(gate) * up` and
   — under the quant hold — int8-quantizing it for the down projection; bit-identical;

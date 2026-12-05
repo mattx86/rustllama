@@ -2532,9 +2532,11 @@ __device__ __forceinline__ uint2 rsl_ld_u64_a2(const unsigned char *p) {
 
 // The dot of the 16 weights in qs bytes q0, q1 (low nibbles: xv[0..7], high: xv[8..15])
 // with FMT's value of a nibble; Q5_0 / Q5_1 take element j's fifth bit from bit j of hb.
+// IQ4_NL / IQ4_XS look the codebook up with rsl_iq4_word (`tab`: rsl_iq4_tab_load, read once
+// by the caller) — 13 instructions for 8 values where rsl_iq4nl_lut4 took ~25. Same values.
 template <int FMT>
 __device__ __forceinline__ float rsl_gen_dot16(unsigned int q0, unsigned int q1, unsigned int hb,
-                                               const float (&xv)[16]) {
+                                               const float (&xv)[16], const RslIq4Tab &tab) {
     constexpr bool Q5 = FMT == RSL_GEN_Q5_0 || FMT == RSL_GEN_Q5_1;
     constexpr bool LUT = FMT == RSL_GEN_IQ4_NL || FMT == RSL_GEN_IQ4_XS;
     // The values' bias: Q4_0 8, Q5_0 16, the codebook's (sign-flipped) int8 128; the affine
@@ -2543,14 +2545,20 @@ __device__ __forceinline__ float rsl_gen_dot16(unsigned int q0, unsigned int q1,
                                         : FMT == RSL_GEN_Q5_0 ? 16.0f
                                         : LUT                 ? 128.0f
                                                               : 0.0f);
-    const unsigned int c[4] = {q0 & 0x0F0F0F0Fu, q1 & 0x0F0F0F0Fu, (q0 >> 4) & 0x0F0F0F0Fu,
-                               (q1 >> 4) & 0x0F0F0F0Fu};
+    unsigned int c[4] = {q0 & 0x0F0F0F0Fu, q1 & 0x0F0F0F0Fu, (q0 >> 4) & 0x0F0F0F0Fu,
+                         (q1 >> 4) & 0x0F0F0F0Fu};
+    if constexpr (LUT) {
+        // the codebook's int8, sign bit flipped: the biased byte rsl_u8_to_f32 reads
+        rsl_iq4_word(q0, tab, c[0], c[2]);
+        rsl_iq4_word(q1, tab, c[1], c[3]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) c[i] ^= 0x80808080u;
+    }
     float dot = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         unsigned int v = c[i];
         if (Q5) v |= ((((hb >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u) << 4;
-        if (LUT) v = rsl_iq4nl_lut4(v) ^ 0x80808080u;
 #pragma unroll
         for (int k = 0; k < 4; ++k) dot += rsl_u8_to_f32(v, k, off) * xv[i * 4 + k];
     }
@@ -2564,6 +2572,7 @@ __device__ __forceinline__ void rsl_gen_rows32(const unsigned char *wbase, size_
     constexpr int BB = RslGen<FMT>::BB;
     constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1;
     const int h = tid & 1;
+    [[maybe_unused]] const RslIq4Tab tab = rsl_iq4_tab_load();
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
     for (int b = tid >> 1; b < bpr; b += 64) {
@@ -2610,7 +2619,7 @@ __device__ __forceinline__ void rsl_gen_rows32(const unsigned char *wbase, size_
             // The fifth bits of this thread's elements: 8h + j and 16 + 8h + j.
             const unsigned int hb =
                 ((qh >> (8 * h)) & 0xFFu) | (((qh >> (16 + 8 * h)) & 0xFFu) << 8);
-            const float dot = rsl_gen_dot16<FMT>(q.x, q.y, hb, xv);
+            const float dot = rsl_gen_dot16<FMT>(q.x, q.y, hb, xv, tab);
             acc[r] += AFF ? d * dot + m * sx : d * dot;
         }
     }
@@ -2621,6 +2630,7 @@ __device__ __forceinline__ void rsl_gen_rows_iq4xs(const unsigned char *wbase, s
                                                    int nrows, const float *x, int bpr, int tid,
                                                    float (&acc)[R]) {
     const int t = tid & 15, ib = t >> 1, h = t & 1;
+    const RslIq4Tab tab = rsl_iq4_tab_load();
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
     for (int sb = tid >> 4; sb < bpr; sb += 8) {
@@ -2640,7 +2650,7 @@ __device__ __forceinline__ void rsl_gen_rows_iq4xs(const unsigned char *wbase, s
             const int ls =
                 (int)(((hd.y >> (4 * ib)) & 0xFu) | (((hd.x >> (16 + 2 * ib)) & 3u) << 4)) - 32;
             acc[r] += rsl_f16_bits_to_f32((unsigned short)(hd.x & 0xFFFFu)) * (float)ls *
-                      rsl_gen_dot16<RSL_GEN_IQ4_XS>(q.x, q.y, 0u, xv);
+                      rsl_gen_dot16<RSL_GEN_IQ4_XS>(q.x, q.y, 0u, xv, tab);
         }
     }
 }
@@ -8924,7 +8934,21 @@ __global__ void __launch_bounds__(64)
     float *dmw = &Dm[AFF ? threadIdx.y : 0][0][0];
     const size_t rbytes = RAW ? (size_t)(K / RW::QK) * RW::BB : 0;
     const unsigned char *rwb = reinterpret_cast<const unsigned char *>(wq) + (size_t)row0 * rbytes;
+    // IQ4_XS at one or two token fragments: TWO chunks' words in flight, not one — rv and
+    // rv2, the chunk loop running two chunks an iteration, one off each, so both stay in
+    // registers; a chunk's loads go out as the one two before it is decoded. With one chunk
+    // (~2.3 KB a warp) in flight it was load-latency bound: at the same 304 warps (no
+    // K-split) it ran the 9728x2560 gate in 59 us where the Q4_K kernel, a 4.6 KB super-block
+    // in flight, takes 39, and the deep K-splits that made up the warps read 43% more DRAM
+    // than the weight. RTX 3070 Ti, Qwen3-4B IQ4_XS prefill: 8 tokens 10.74 -> 9.34 ms (8.22
+    // with the lighter K-split it allows, rsl_gemm_int8_raw), 16: 10.53 -> 10.30, 32 (two
+    // 16-token chunks): 13.81 -> 13.27. NOT at three fragments (24 tokens 11.79 -> 13.5, 48:
+    // 17.85 -> 19.9) nor for the other formats (Q4_0 1-6% slower at 8..48 tokens, Q3_K_M
+    // 32 tokens 15.13 -> 17.3): the registers cost more than the latency hidden. Same MMAs
+    // and fold: the same bits.
+    constexpr int PD = (RAW && FMT == RSL_GEN_IQ4_XS && CF <= 2) ? 2 : 1; // chunks in flight
     unsigned int rv[RAW ? NR : 1][RW::NW];
+    [[maybe_unused]] unsigned int rv2[RAW ? NR : 1][RW::NW];
     // Loader role: row lr of each 4, bytes lc*16 — lanes 0..3 / 4..7 of each 8 two rows' first
     // (or last) four pieces, so each 8 lanes' paired stores below hit distinct banks.
     const int lr = ((lane >> 2) & 1) | ((lane >> 3) & 2), lc = (lane & 3) | ((lane >> 1) & 4);
@@ -8956,6 +8980,10 @@ __global__ void __launch_bounds__(64)
             for (int i = 0; i < RW::NW; ++i) rv[q][i] = 0u;
             if (c0 < c1 && row0 + q * 8 < M)
                 rsl_w8raw_load<FMT>(rwb + (size_t)q * 8 * rbytes, c0 * 4 + t4, rv[q]);
+#pragma unroll
+            for (int i = 0; i < RW::NW; ++i) rv2[q][i] = 0u;
+            if (PD == 2 && c0 + 1 < c1 && row0 + q * 8 < M)
+                rsl_w8raw_load<FMT>(rwb + (size_t)q * 8 * rbytes, (c0 + 1) * 4 + t4, rv2[q]);
         }
     } else {
 #pragma unroll
@@ -8966,7 +8994,9 @@ __global__ void __launch_bounds__(64)
                              : *reinterpret_cast<const uint4 *>(lb + i * lstr + (size_t)c0 * 128);
         }
     }
-    for (int ch = c0; ch < c1; ++ch) {
+    // One chunk: decode `rvc` (RAW: this chunk's words) into the slab, refill it with chunk
+    // ch + PD's, then the chunk's MMAs and fold.
+    auto chunk_step = [&](int ch, unsigned int(&rvc)[RAW ? NR : 1][RW::NW]) {
         uint2 sw[NR];
         float4 dq[NR], mq[NR];
         if constexpr (RAW) {
@@ -8975,8 +9005,8 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
             for (int rf = 0; rf < RF; ++rf) {
                 unsigned int a0[8], a1[8];
-                const float s0 = rsl_w8raw_decode<FMT>(rv[rf * 2], ch * 4 + t4, a0, itab);
-                const float s1 = rsl_w8raw_decode<FMT>(rv[rf * 2 + 1], ch * 4 + t4, a1, itab);
+                const float s0 = rsl_w8raw_decode<FMT>(rvc[rf * 2], ch * 4 + t4, a0, itab);
+                const float s1 = rsl_w8raw_decode<FMT>(rvc[rf * 2 + 1], ch * 4 + t4, a1, itab);
                 if constexpr (RW::SPLIT) {
                     // octet t4 of each of the chunk's four sub-blocks (one fold scale)
 #pragma unroll
@@ -8991,17 +9021,18 @@ __global__ void __launch_bounds__(64)
                 dsw[(gid + rf * 16) * 4 + t4] = s0;
                 dsw[(gid + rf * 16 + 8) * 4 + t4] = s1;
                 if constexpr (AFF) {
-                    dmw[(gid + rf * 16) * 4 + t4] = rsl_w8raw_min<FMT>(rv[rf * 2]);
-                    dmw[(gid + rf * 16 + 8) * 4 + t4] = rsl_w8raw_min<FMT>(rv[rf * 2 + 1]);
+                    dmw[(gid + rf * 16) * 4 + t4] = rsl_w8raw_min<FMT>(rvc[rf * 2]);
+                    dmw[(gid + rf * 16 + 8) * 4 + t4] = rsl_w8raw_min<FMT>(rvc[rf * 2 + 1]);
                 }
             }
             __syncwarp();
-            // ...the next chunk's words go out now...
-            if (ch + 1 < c1) {
+            // ...chunk ch + PD's words go out now (into the registers just decoded)...
+            if (ch + PD < c1) {
 #pragma unroll
                 for (int q = 0; q < NR; ++q)
                     if (row0 + q * 8 < M)
-                        rsl_w8raw_load<FMT>(rwb + (size_t)q * 8 * rbytes, (ch + 1) * 4 + t4, rv[q]);
+                        rsl_w8raw_load<FMT>(rwb + (size_t)q * 8 * rbytes, (ch + PD) * 4 + t4,
+                                            rvc[q]);
             }
             // ...and the four sub-block scales of each of this lane's rows.
 #pragma unroll
@@ -9182,6 +9213,14 @@ __global__ void __launch_bounds__(64)
                             (AFF ? xsf_t[cf][e & 1] * mw_g[rf * 2 + (e >> 1)] : 0.0f);
         }
         if (RAW) __syncwarp(); // before the next chunk overwrites the slab
+    };
+    if constexpr (PD == 2) {
+        for (int ch = c0; ch < c1; ch += 2) {
+            chunk_step(ch, rv);
+            if (ch + 1 < c1) chunk_step(ch + 1, rv2);
+        }
+    } else {
+        for (int ch = c0; ch < c1; ++ch) chunk_step(ch, rv);
     }
 
 #pragma unroll
@@ -11134,10 +11173,22 @@ static int rsl_gemm_int8_raw(rsl_cuda_stream *s, const void *w, float *out, int 
         if (reg_blocks < 0) reg_blocks = 0;
     }
     if (N <= rsl_gemm_reg_max_n() && g_gemm_small_reg != 0) {
-        const int cap = reg_blocks > 0 ? reg_blocks : (N <= 8 ? 20 : 5) * dev_sms; // as Q4_K
-        const int nT = (K / 32) / 2;
+        // The K-split's block target, per SM (RUSTLLAMA_GEMM_Q4K_REG_BLOCKS overrides; Q3_K
+        // as Q4_K's). Each split boundary's memory sectors are read twice, a wave apart (the
+        // 9728x2560 IQ4_XS gate at 5 splits read 18.9 MB of DRAM for its 13.2), so the
+        // fewest splits that still fill the SMs win, and that depends on the bytes a warp
+        // keeps in flight. Measured (RTX 3070 Ti, Qwen3-4B prefill; target 4 / 8 / the old
+        // 20 (<= 8 tokens) and 5 per SM): IQ4_XS (two chunks in flight) 8 tokens 8.23 / 9.60 /
+        // 10.70 ms; Q4_0 at 8 vs the old: 8 tokens 9.59 / 9.78, 16: 10.77 / 11.42, 32: 13.83 /
+        // 14.35 — but at three token fragments 8 lost (24 tokens 14.33 / 12.95, 48: 19.8 / 19.1).
+        constexpr bool B32 = RslW8Raw<FMT>::QK == 32;
         int cfw = 1;
         const int nz = rsl_gemm_reg_shape(N, &cfw);
+        const int cap = reg_blocks > 0                     ? reg_blocks
+                        : (FMT == RSL_GEN_IQ4_XS && N <= 8) ? 4 * dev_sms
+                        : (B32 && cfw <= 2)                 ? 8 * dev_sms
+                                                            : (N <= 8 ? 20 : 5) * dev_sms;
+        const int nT = (K / 32) / 2;
         const int rb = (M + 63) / 64; // two 32-row warps a block
         int kchunk = nT;
         int ks = rsl_gemm_ksplit_plan(rb * nz, nT, cap, &kchunk);
