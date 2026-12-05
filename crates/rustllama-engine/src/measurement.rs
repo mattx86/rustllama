@@ -848,6 +848,13 @@ pub struct KvDtypeCandidateResult {
     pub max_tps: Option<f64>,
     pub error: Option<String>,
     pub decode_tokens: Option<Vec<u32>>,
+    /// Median prompt tok/s of a [`KV_PREFILL_PROBE_TOKENS`]-token prefill (`None`
+    /// when it failed or did not run). The host K/V type is not just a decode
+    /// cost: a packed (q8_0 / q4_0) host cache is encoded on the CPU as every
+    /// prefill layer drains its K/V back — on Qwen3-0.6B a 512-token prefill went
+    /// from 19 to 86 ms under q8_0 with decode unchanged, so a decode-only grade
+    /// picked it.
+    pub prefill_tps: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -859,8 +866,14 @@ pub struct KvDtypeMeasurementReport {
 }
 
 /// How much slower than the fastest coherent KV dtype a SMALLER one may measure and
-/// still be picked (median decode tok/s; run-to-run noise on a warm GPU is ~1-2%).
+/// still be picked — in median decode tok/s AND in median prefill tok/s (run-to-run
+/// noise on a warm GPU is ~1-2% for both).
 pub const KV_DTYPE_SPEED_TOLERANCE: f64 = 0.03;
+
+/// Prompt length of the K/V stage's prefill probe (capped to the sweep's context).
+/// Long enough that the per-layer K/V drain into the host cache — what the host
+/// type changes — is a real share of the prefill, as it is in serving.
+pub const KV_PREFILL_PROBE_TOKENS: usize = 512;
 
 impl KvDtypeMeasurementReport {
     /// Coherence-first KV dtype selection.
@@ -935,7 +948,8 @@ impl KvDtypeMeasurementReport {
     /// `agreement_threshold` with the highest-precision reference —
     /// same reference + coherence gate as [`Self::pick_coherence_first`])
     /// and whose KV cache fits the memory budget, take those within
-    /// [`KV_DTYPE_SPEED_TOLERANCE`] of the fastest median tok/s and pick
+    /// [`KV_DTYPE_SPEED_TOLERANCE`] of the fastest median decode tok/s AND
+    /// of the fastest median prefill tok/s (where the probe ran) and pick
     /// the one with the fewest bits per element (ties: the faster).
     /// `kv_bytes(dt)` returns the estimated total K+V cache size at the
     /// deployment context for dtype `dt`; a candidate is eligible only
@@ -982,8 +996,8 @@ impl KvDtypeMeasurementReport {
         let (ref_dt, ref_toks) = reference?;
 
         // Coherent candidates that produced a median tps:
-        // (kv_dtype, bits_per_element, median_tps).
-        let mut coherent: Vec<(KvDtype, f32, f64)> = Vec::new();
+        // (kv_dtype, bits_per_element, median_tps, prefill_tps).
+        let mut coherent: Vec<(KvDtype, f32, f64, Option<f64>)> = Vec::new();
         for c in &self.candidates {
             let Some(toks) = c.decode_tokens.as_deref() else {
                 continue;
@@ -995,7 +1009,12 @@ impl KvDtypeMeasurementReport {
             if c.kv_dtype != ref_dt && agree < agreement_threshold {
                 continue;
             }
-            coherent.push((c.kv_dtype, c.kv_dtype.approx_bits_per_element(), med));
+            coherent.push((
+                c.kv_dtype,
+                c.kv_dtype.approx_bits_per_element(),
+                med,
+                c.prefill_tps,
+            ));
         }
         if coherent.is_empty() {
             return Some(ref_dt);
@@ -1004,11 +1023,25 @@ impl KvDtypeMeasurementReport {
         // Coherent candidates that fit the budget (0 = no gate): the smallest of
         // those within the speed tolerance of the fastest.
         let fits = |dt: KvDtype| budget_bytes == 0 || kv_bytes(dt) <= budget_bytes;
-        let fitting: Vec<&(KvDtype, f32, f64)> =
-            coherent.iter().filter(|(dt, _, _)| fits(*dt)).collect();
+        let fitting: Vec<&(KvDtype, f32, f64, Option<f64>)> =
+            coherent.iter().filter(|(dt, _, _, _)| fits(*dt)).collect();
         if let Some(best) = fitting.iter().map(|c| c.2).reduce(f64::max) {
             let floor = best * (1.0 - KV_DTYPE_SPEED_TOLERANCE);
-            if let Some((dt, _, _)) = fitting.iter().filter(|c| c.2 >= floor).min_by(|a, b| {
+            // The same tolerance on prefill, where it was measured (a candidate whose
+            // probe failed is graded on decode alone).
+            let pf_floor = fitting
+                .iter()
+                .filter_map(|c| c.3)
+                .reduce(f64::max)
+                .map(|b| b * (1.0 - KV_DTYPE_SPEED_TOLERANCE));
+            let fast = |c: &&&(KvDtype, f32, f64, Option<f64>)| {
+                c.2 >= floor
+                    && match (c.3, pf_floor) {
+                        (Some(p), Some(f)) => p >= f,
+                        _ => true,
+                    }
+            };
+            if let Some((dt, _, _, _)) = fitting.iter().filter(fast).min_by(|a, b| {
                 a.1.partial_cmp(&b.1)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
@@ -1136,6 +1169,7 @@ pub fn measure_kv_dtype_candidates(
                 max_tps: None,
                 error: Some(e),
                 decode_tokens: None,
+                prefill_tps: None,
             });
             continue;
         }
@@ -1183,6 +1217,7 @@ pub fn measure_kv_dtype_candidates(
                     max_tps: None,
                     error: Some(format!("warmup failed: {e}")),
                     decode_tokens: None,
+                    prefill_tps: None,
                 });
                 continue;
             }
@@ -1198,6 +1233,7 @@ pub fn measure_kv_dtype_candidates(
                 max_tps: None,
                 error: Some(last_err.unwrap_or_else(|| "every measurement run failed".into())),
                 decode_tokens: decode_tokens_seq,
+                prefill_tps: None,
             });
             continue;
         }
@@ -1208,6 +1244,34 @@ pub fn measure_kv_dtype_candidates(
             (runs[runs.len() / 2 - 1] + runs[runs.len() / 2]) / 2.0
         };
         let max = runs[runs.len() - 1];
+        // The prefill probe: a KV_PREFILL_PROBE_TOKENS prompt, one generated token.
+        let probe_len = KV_PREFILL_PROBE_TOKENS.min(ctx_size.saturating_sub(8));
+        let prefill_tps = if probe_len >= 64 {
+            let probe_ids: Vec<i32> = (0..probe_len as i32)
+                .map(|i| 1 + ((i * 7 + 3) % vocab.max(2).saturating_sub(1)))
+                .collect();
+            let probe_sampling = SamplingParams {
+                max_tokens: 1,
+                ..sampling.clone()
+            };
+            let mut pf: Vec<f64> = Vec::with_capacity(3);
+            for _ in 0..3 {
+                cpu.clear_prefix_cache();
+                if cpu
+                    .generate_token_ids(&probe_ids, 1, &probe_sampling)
+                    .is_ok()
+                {
+                    let st = cpu.last_request_stats();
+                    if st.prefill_ms > 0.0 && st.tokens_prefilled > 0 {
+                        pf.push(st.tokens_prefilled as f64 / (st.prefill_ms / 1000.0));
+                    }
+                }
+            }
+            pf.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            pf.get(pf.len() / 2).copied()
+        } else {
+            None
+        };
         report_candidates.push(KvDtypeCandidateResult {
             kv_dtype: dt,
             warmup_ms,
@@ -1215,6 +1279,7 @@ pub fn measure_kv_dtype_candidates(
             max_tps: Some(max),
             error: None,
             decode_tokens: decode_tokens_seq,
+            prefill_tps,
         });
         if median > best_tps {
             best_tps = median;
@@ -5785,6 +5850,7 @@ mod kv_coherence_tests {
             max_tps: Some(tps),
             error: None,
             decode_tokens: toks,
+            prefill_tps: None,
         }
     }
 
@@ -6028,6 +6094,49 @@ mod kv_coherence_tests {
         assert_eq!(
             report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
             Some(KvDtype::F16)
+        );
+    }
+
+    #[test]
+    fn a_smaller_type_that_costs_prefill_is_not_the_pick() {
+        // Decode ties (the GPU attends over its own mirror) but the packed host
+        // types are encoded on the CPU as each prefill layer drains: q8_0 / q4_0
+        // cost a quarter of the prefill rate, so f16 is the smallest NOT slower.
+        let pf = |dt, tps, p| KvDtypeCandidateResult {
+            prefill_tps: Some(p),
+            ..mk(dt, tps, Some(vec![1, 2, 3, 4]))
+        };
+        let report = KvDtypeMeasurementReport {
+            total_load_ms: 0.0,
+            winner: Some(KvDtype::F16),
+            winner_tps: 156.0,
+            candidates: vec![
+                pf(KvDtype::F32, 154.0, 26_000.0),
+                pf(KvDtype::F16, 156.0, 27_000.0),
+                pf(KvDtype::Q8_0, 155.0, 6_000.0),
+                pf(KvDtype::Q4_0, 155.5, 5_800.0),
+            ],
+        };
+        assert_eq!(
+            report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
+            Some(KvDtype::F16)
+        );
+        // Within the tolerance on both it is still the pick; a candidate whose
+        // probe did not run is graded on decode alone.
+        let report = KvDtypeMeasurementReport {
+            total_load_ms: 0.0,
+            winner: Some(KvDtype::F16),
+            winner_tps: 156.0,
+            candidates: vec![
+                pf(KvDtype::F32, 154.0, 26_000.0),
+                pf(KvDtype::F16, 156.0, 27_000.0),
+                pf(KvDtype::Q8_0, 155.0, 26_500.0),
+                mk(KvDtype::Q4_0, 155.5, Some(vec![1, 2, 3, 4])),
+            ],
+        };
+        assert_eq!(
+            report.pick_smallest_not_slower_if_fits(0.90, 0, |_dt| u64::MAX),
+            Some(KvDtype::Q4_0)
         );
     }
 

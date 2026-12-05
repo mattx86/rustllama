@@ -7957,8 +7957,10 @@ fn cmd_tune_kv_dtype(
         n_gpu_layers: cfg.inference.n_gpu_layers,
         optimize_for: rustllama_tuner::OptimizeFor::Throughput,
     };
-    let ctx_size =
-        (prompt_tokens as usize + decode_tokens as usize + 8).max(cfg.inference.ctx_size as usize);
+    // Room for the per-candidate prefill probe too (see `KV_PREFILL_PROBE_TOKENS`).
+    let ctx_size = (prompt_tokens as usize + decode_tokens as usize + 8)
+        .max(rustllama_engine::measurement::KV_PREFILL_PROBE_TOKENS + 8)
+        .max(cfg.inference.ctx_size as usize);
 
     println!("rustllama tune --kv-dtype");
     println!("  model         = {}", model_path.display());
@@ -8017,8 +8019,8 @@ fn cmd_tune_kv_dtype(
     let agreements = report.agreement_vs(reference_dt);
 
     println!(
-        "  {:>6}  {:>9}  {:>11}  {:>11}  {:>7}  {:>9}  notes",
-        "dtype", "warmup", "median tps", "p100 tps", "bpe", "vs-ref"
+        "  {:>6}  {:>9}  {:>11}  {:>11}  {:>11}  {:>7}  {:>9}  notes",
+        "dtype", "warmup", "median tps", "p100 tps", "prefill tps", "bpe", "vs-ref"
     );
     // Coherence threshold: a candidate must agree with the reference dtype on
     // 100% of the measured decode tokens (EXACT top-1 match) to remain eligible.
@@ -8116,15 +8118,19 @@ fn cmd_tune_kv_dtype(
         };
         match (c.median_tps, c.max_tps, c.error.as_ref()) {
             (Some(med), Some(max), _) => {
+                let pf = c
+                    .prefill_tps
+                    .map(|p| format!("{p:>7.0} tps"))
+                    .unwrap_or_else(|| format!("{:>11}", "—"));
                 println!(
-                    "  {name:>6}  {:>7.0} ms  {med:>7.2} tps  {max:>7.2} tps  {bpe:>5.1}b  {agree_str:>9}{pick_marker}",
+                    "  {name:>6}  {:>7.0} ms  {med:>7.2} tps  {max:>7.2} tps  {pf}  {bpe:>5.1}b  {agree_str:>9}{pick_marker}",
                     c.warmup_ms,
                 );
             }
             (_, _, Some(err)) => {
                 println!(
-                    "  {name:>6}  {:>7.0} ms  {:>11}  {:>11}  {bpe:>5.1}b  {agree_str:>9}  {err}",
-                    c.warmup_ms, "—", "—"
+                    "  {name:>6}  {:>7.0} ms  {:>11}  {:>11}  {:>11}  {bpe:>5.1}b  {agree_str:>9}  {err}",
+                    c.warmup_ms, "—", "—", "—"
                 );
             }
             _ => {}
@@ -8148,7 +8154,7 @@ fn cmd_tune_kv_dtype(
                 let fits = kv_budget_bytes == 0 || kv_bytes_for(dt) <= kv_budget_bytes;
                 if fits {
                     format!(
-                        "smallest dtype with ≥{:.0}% top-1 agreement vs {ref_s} that fits the memory budget and is within {:.0}% of the fastest",
+                        "smallest dtype with ≥{:.0}% top-1 agreement vs {ref_s} that fits the memory budget and is within {:.0}% of the fastest in decode and prefill",
                         COHERENCE_THRESHOLD * 100.0,
                         rustllama_engine::measurement::KV_DTYPE_SPEED_TOLERANCE * 100.0
                     )

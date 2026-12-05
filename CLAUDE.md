@@ -290,11 +290,14 @@ commands in the chat REPL/TUI mirror this verb set):
   the same prompt can continue differently cold vs. restored. That is LOSSY and why
   the tuner's K/V stage grades every candidate with the mirror rebuilt before each
   token (`accel::set_kv_mirror_rebuild_probe`) and picks the smallest type that
-  still matches f32 exactly and is within 3% of the fastest. Row packing is on the
-  CPU (AVX2, `rustllama-kernels-cpu/src/kv_pack.rs`): ~1.5% (q8_0) / ~2.6% (q4_0) of
-  decode on a 1.8 GHz Xeon. `RUSTLLAMA_HOST_KV_PACKED=0` puts those two dtypes back
-  on the host attention path. Other KV dtypes take the host attention path; the
-  per-layer (non-step-graph) decode blocks are f32-host only.
+  still matches f32 exactly and is within 3% of the fastest in decode AND in a
+  512-token prefill (`KV_PREFILL_PROBE_TOKENS`). Row packing is on the CPU (AVX2,
+  `rustllama-kernels-cpu/src/kv_pack.rs`): ~1.5% (q8_0) / ~2.6% (q4_0) of decode on a
+  1.8 GHz Xeon, but every prefill layer's whole chunk is packed as it drains, inside
+  the block (pp512 under q8_0: Qwen3-0.6B 19 -> 86 ms, Qwen3-4B Q4_K_M +35 ms) — graded
+  on decode alone, the stage picked q8_0 for that. `RUSTLLAMA_HOST_KV_PACKED=0` puts
+  those two dtypes back on the host attention path. Other KV dtypes take the host
+  attention path; the per-layer (non-step-graph) decode blocks are f32-host only.
 - **VLM / vision:** set `[model].mmproj` to a paired vision-tower (mmproj) GGUF
   to enable image inputs on `/v1/chat/completions` (OpenAI `image_url` content
   blocks) and `chat --image`; the loader verifies projector/decoder dims and
