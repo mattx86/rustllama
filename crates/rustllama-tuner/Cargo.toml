@@ -22,6 +22,8 @@ rustllama-runtime = { path = "../rustllama-runtime" }
 # SYCL backend is always compiled, and `fingerprint_device` returns
 # None when no SYCL device is present.
 rustllama-kernels-sycl = { path = "../rustllama-kernels-sycl", default-features = false }
+# `KERNEL_HASH` only (folded into `kernel_build_id`); toolchain-free.
+rustllama-kernels-cpu = { path = "../rustllama-kernels-cpu" }
 # Enumerate NVIDIA GPUs for the whole-SYSTEM placement fingerprint (device
 # UUIDs of every GPU, not just the single SYCL device). Inert on non-NVIDIA
 # hosts (`device_count()` returns 0).

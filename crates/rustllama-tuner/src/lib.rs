@@ -741,10 +741,11 @@ pub fn set_verdict(result: &mut TuningResult, name: &str, pass: bool) {
     result.kernel_verdicts.insert(name.to_string(), pass);
 }
 
-/// T4 — build identity that changes whenever the crate VERSION *or any GPU
-/// kernel source* changes. Format: `"{version}+{sycl}+{cuda}+{mlx}"`, where each
+/// T4 — build identity that changes whenever the crate VERSION *or any kernel
+/// source* changes. Format: `"{version}+{sycl}+{cuda}+{mlx}+{cpu}"`, where each
 /// `{backend}` is the FNV-1a hash that the backend's `build.rs` computed over its
-/// kernel sources and exposed as `rustllama_kernels_*::KERNEL_HASH`.
+/// kernel sources and exposed as `rustllama_kernels_*::KERNEL_HASH` (the CPU one
+/// covers the `cpu:w8a8:*` verdicts' kernels).
 ///
 /// Stamped into [`TuningResult::kernel_build_id`] by `tune --validate-kernels`
 /// and compared (not just `rustllama_version`) at the first-load verdict
@@ -755,11 +756,12 @@ pub fn set_verdict(result: &mut TuningResult, name: &str, pass: bool) {
 /// as stale and re-validated (safe).
 pub fn kernel_build_id() -> String {
     format!(
-        "{}+{}+{}+{}",
+        "{}+{}+{}+{}+{}",
         env!("CARGO_PKG_VERSION"),
         rustllama_kernels_sycl::KERNEL_HASH,
         rustllama_kernels_cuda::KERNEL_HASH,
         rustllama_kernels_mlx::KERNEL_HASH,
+        rustllama_kernels_cpu::KERNEL_HASH,
     )
 }
 
@@ -1993,7 +1995,11 @@ mod tests {
     fn kernel_build_id_is_well_formed() {
         let id = kernel_build_id();
         let parts: Vec<&str> = id.split('+').collect();
-        assert_eq!(parts.len(), 4, "expected version+sycl+cuda+mlx, got {id:?}");
+        assert_eq!(
+            parts.len(),
+            5,
+            "expected version+sycl+cuda+mlx+cpu, got {id:?}"
+        );
         assert_eq!(parts[0], env!("CARGO_PKG_VERSION"));
         for h in &parts[1..] {
             assert_eq!(h.len(), 16, "kernel hash {h:?} is not 16 hex chars");

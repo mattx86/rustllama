@@ -4741,6 +4741,7 @@ pub fn sycl_tier_self_check() -> SyclTierCheck {
 /// concurrently-serving other model this evicts its cached weights, which it
 /// simply re-uploads on its next matvec (correctness preserved; minor churn).
 pub fn reset_device_caches_for_new_model() {
+    apply_cpu_w8a8_verdicts();
     if let Some(cache) = cuda_cache() {
         if let Ok(mut g) = cache.lock() {
             g.clear();
@@ -6699,6 +6700,28 @@ static FUSIONS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// recording path. Re-exported as `rustllama_engine::set_fusions_disabled`.
 pub fn set_fusions_disabled(disabled: bool) {
     FUSIONS_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+    apply_cpu_w8a8_verdicts();
+}
+
+/// Turn the CPU int8-activation (W·A8) matvec / GEMM on for exactly the weight formats whose
+/// `cpu:w8a8:<fmt>` verdict passed on this host (correct vs the fair W8A8 reference AND faster
+/// than the f32 kernel — `tune --validate-kernels`); off for the rest, and for all while the
+/// fusions are disabled (imatrix collection wants the reference arithmetic).
+/// `RUSTLLAMA_CPU_W8A8=0|1` still overrides inside `q8act::enabled`. Runs at every model load.
+fn apply_cpu_w8a8_verdicts() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        use rustllama_kernels_cpu::q8act;
+        let mut mask = 0u32;
+        if !fusions_disabled() {
+            for f in q8act::Fmt::ALL {
+                if kernel_verdict(&format!("cpu:w8a8:{}", f.name())) {
+                    mask |= f.bit();
+                }
+            }
+        }
+        q8act::set_formats(mask);
+    }
 }
 
 /// Whether the P5b fusions are force-disabled for this process.

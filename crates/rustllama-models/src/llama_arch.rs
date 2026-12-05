@@ -199,6 +199,18 @@ pub(crate) fn matvec_tensor_batched_dispatch(
         k::matvec_tensor_batched(w, x, out, m_dim, k_dim, n_rows);
         return;
     }
+    // The CPU W·A8 prefill GEMM (Q8_0 / Q4_0 / Q4_K / Q6_K where enabled): the chunk's
+    // activations quantized once, each weight block decoded once per tile of tokens —
+    // instead of the per-token loop below re-streaming the whole weight per token. Not
+    // while an imatrix is collected (it records each row through the single-row hook).
+    if !lora_adapted
+        && n_rows > 1
+        && !crate::imatrix_collect::is_collecting()
+        && k::matvec_tensor_batched_is_gemm(w, k_dim)
+    {
+        k::matvec_tensor_batched(w, x, out, m_dim, k_dim, n_rows);
+        return;
+    }
     // Fallback: per-row dispatch via the single-row hook, which
     // tries single-row USM then CPU. Identical to the pre-batched
     // behavior. P11: when a LoRA selection is active, set the current row

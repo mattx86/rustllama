@@ -468,6 +468,19 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   offload leaves in RAM; on a CPU-only host they are copied (mapped pages measured ~7%
   slower to compute from) unless the copy would not fit in free RAM, in which case
   the file is mapped (`accel::zerocopy_spill_rule`).
+- `RUSTLLAMA_CPU_W8A8=0|1` — CPU int8-activation (W8A8) matvecs + prefill GEMMs off / on
+  for every format they cover (default: per format from the `cpu:w8a8:<fmt>` verdict — the
+  `tune --validate-kernels` probe grades each against the fair W8A8 reference and enables it
+  only where it is also >=3% faster than the f32-activation kernel; LOSSY, fail-closed).
+  `rustllama-kernels-cpu/src/q8act.rs`, x86 AVX2 (`maddubs`) and aarch64 dotprod (`sdot`,
+  inline asm — the intrinsic is past the MSRV). Q8_0 / Q4_0 take a per-32 activation scale,
+  Q4_K / Q6_K a per-256 one with the sub-block scales inside the integer dot (int32 across
+  the super-block). The batched matvec runs as one GEMM over the chunk (row blocks across
+  the pool, token tiles of 4). Qwen3-0.6B Q8_0 on a 10-core Broadwell: pp512 12.0 -> 2.16 s.
+- `RUSTLLAMA_CPU_ATTN_TILED=0` — CPU GQA attention back on the per-head flash kernels
+  (default where head_dim % 32 == 0: `attn_tiled.rs` — the KV group's query rows share each
+  64-key tile, two rows a pass, scores / softmax / P·V in registers; decode splits the window
+  across threads; AVX2 + NEON; within 1e-5 of the scalar reference).
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.

@@ -6838,6 +6838,9 @@ fn cmd_tune_validate_kernels() -> anyhow::Result<()> {
     }
     verdicts.extend(crate::gpu_parity::collect_xmx_verdict());
     verdicts.extend(crate::gpu_parity::collect_npu_verdict());
+    // The CPU int8-activation (W·A8) matvec / GEMM per weight format: correct vs the fair
+    // W8A8 reference AND faster than the f32 kernel here ⇒ ON (`q8act::set_formats` at load).
+    verdicts.extend(crate::gpu_parity::collect_cpu_verdicts());
     // P5a: bank the SYCL parity harness verdicts (`fused:*` / `matvec:*` /
     // `matvecb:*` / `attn:*` / `matvec_f16in:*`) — previously the SYCL harness
     // printed these but nothing persisted them, so the P5b fusion gates (e.g.

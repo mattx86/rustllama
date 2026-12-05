@@ -778,6 +778,48 @@ pub fn collect_metal_verdicts() -> anyhow::Result<Vec<(String, Option<bool>)>> {
         .collect())
 }
 
+/// The CPU W·A8 probes (`k::q8act::validate`), printed as they run: per format, correct vs
+/// the fair W8A8 reference and the decode-shaped matvec timed against the f32 kernel.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn cpu_w8a8_probes() -> Vec<(String, Option<k::q8act::Verdict>)> {
+    k::q8act::Fmt::ALL
+        .iter()
+        .map(|&f| {
+            let name = format!("cpu:w8a8:{}", f.name());
+            let v = k::q8act::validate(f);
+            match v {
+                None => println!("  {name:<24} SKIP        no int8-dot ISA on this CPU"),
+                Some(v) => println!(
+                    "  {name:<24} {:<11} w8a8 {:.0} us vs f32 {:.0} us ({:.2}x){}",
+                    if v.correct { "OK" } else { "MISCOMPUTE" },
+                    v.w8a8_us,
+                    v.f32_us,
+                    v.f32_us / v.w8a8_us.max(1e-9),
+                    if v.pass() { "" } else { "  -> stays off" }
+                ),
+            }
+            (name, v)
+        })
+        .collect()
+}
+
+/// `cpu:w8a8:<fmt>` verdicts for `tune --validate-kernels`: ON only where the int8 kernel
+/// matches the fair W8A8 reference AND beat the f32 kernel on this CPU; SKIP (no verdict,
+/// off) where the ISA is absent.
+pub fn collect_cpu_verdicts() -> Vec<(String, Option<bool>)> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        cpu_w8a8_probes()
+            .into_iter()
+            .map(|(n, v)| (n, v.map(|v| v.pass())))
+            .collect()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Vec::new()
+    }
+}
+
 /// Run the SYCL XMX/DPAS GEMM parity probe and return its verdict. Empty
 /// when there is no usable SYCL device (no verdict recorded → XMX stays
 /// off). WRITE-BLIND note: in-process here (no XMX HW in play); if a real
@@ -15342,6 +15384,17 @@ pub fn run_cpu_parity() -> anyhow::Result<()> {
                 *counts.entry("SKIP").or_default() += 1;
             }
         }
+    }
+
+    // ---- W·A8 (int8-activation) matvec / GEMM: the `cpu:w8a8:<fmt>` verdicts ----
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    for (_, v) in cpu_w8a8_probes() {
+        let verdict = match v {
+            None => "SKIP",
+            Some(v) if !v.correct => "MISCOMPUTE",
+            Some(_) => "OK",
+        };
+        *counts.entry(verdict).or_default() += 1;
     }
 
     println!();

@@ -55,6 +55,25 @@ mod amx;
 #[cfg(target_arch = "x86_64")]
 pub mod vnni;
 
+/// W·A8 matvec + prefill GEMM (int8 activations: AVX2 `maddubs` dots on x86_64, NEON `sdot`
+/// on aarch64) for Q8_0 / Q4_0 / Q4_K / Q6_K. Lossy, off unless enabled per format
+/// (`q8act::set_formats`, from the `cpu:w8a8:<fmt>` verdicts) or `RUSTLLAMA_CPU_W8A8=1`. See
+/// `q8act.rs`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod q8act;
+
+/// Parallel, tiled f32-KV attention (prefill + decode) for x86_64 AVX2 and aarch64 NEON —
+/// the full-attention dispatchers below route to it where `attn_tiled::usable`. See
+/// `attn_tiled.rs`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod attn_tiled;
+pub mod hostinfo;
+
+/// FNV-1a-64 hash (hex) of this crate's sources, from `build.rs`. Folded into
+/// `rustllama_tuner::kernel_build_id()` (with the SYCL / CUDA / MLX twins) so a CPU kernel
+/// edit re-runs the first-load verdict self-heal (the `cpu:w8a8:*` verdicts).
+pub const KERNEL_HASH: &str = env!("RSL_CPU_KERNEL_HASH");
+
 /// AVX-512-BF16 prefill GEMM — the AMD / older-Intel companion to AMX. x86-64
 /// only; self-check-gated + fail-closed, inert off AVX-512-BF16 hardware.
 /// See `avx512bf16.rs`.
@@ -144,6 +163,13 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
         Dtype::F16 => return matvec_f16_w_f32_a(as_slice_f16(w), x, out, m, k),
         Dtype::F32 => return matvec_f32(as_slice_f32(w), x, out, m, k),
         _ => {}
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(fmt) = q8act_fmt(w.dtype) {
+        if q8act::enabled(fmt, k) {
+            matvec_tensor_w8a8(fmt, w, x, out, m, k);
+            return;
+        }
     }
     // Row-parallel fast path for the byte-addressed row-major
     // kernels: every quant dtype stores rows contiguously
@@ -239,6 +265,67 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
     matvec_tensor_serial(w, x, out, m, k)
 }
 
+/// The W·A8 kernel format of a weight dtype, if it has one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
+    match d {
+        Dtype::Q8_0Raw => Some(q8act::Fmt::Q8_0),
+        Dtype::Q4_0Raw => Some(q8act::Fmt::Q4_0),
+        Dtype::Q4_KRaw => Some(q8act::Fmt::Q4K),
+        Dtype::Q6_KRaw => Some(q8act::Fmt::Q6K),
+        _ => None,
+    }
+}
+
+/// One-token W·A8 matvec: the activation quantized once (a per-thread buffer), the rows
+/// split across the pool like the f32 kernels (smaller chunks — a row is ~4x cheaper).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn matvec_tensor_w8a8(fmt: q8act::Fmt, w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    use std::cell::RefCell;
+    thread_local! {
+        static ACT: RefCell<q8act::Q8Act> = RefCell::new(q8act::Q8Act::default());
+    }
+    ACT.with(|cell| {
+        let mut act = cell.borrow_mut();
+        act.quantize_into(fmt, &x[..k], k, 1);
+        let act = &*act;
+        let w_bytes = as_bytes(w);
+        let crossover = parallel_matvec_crossover();
+        if crossover > 0 && m >= crossover {
+            use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+            use rayon::slice::ParallelSliceMut;
+            let rb = fmt.row_bytes(k);
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_rows = m.div_ceil(4 * n_threads).max(16).min(m);
+            out[..m]
+                .par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(ci, oc)| {
+                    let r0 = ci * chunk_rows;
+                    let nr = oc.len();
+                    q8act::matvec_rows(fmt, &w_bytes[r0 * rb..(r0 + nr) * rb], act, 0, oc, nr);
+                });
+        } else {
+            q8act::matvec_rows(fmt, w_bytes, act, 0, out, m);
+        }
+    })
+}
+
+/// Whether [`matvec_tensor_batched`] runs a real GEMM for this weight (each weight block
+/// decoded once per tile of tokens) rather than a per-token matvec loop: PTQ1_0, or a
+/// format whose W·A8 GEMM is enabled.
+pub fn matvec_tensor_batched_is_gemm(w: &Tensor, k: usize) -> bool {
+    if w.dtype == Dtype::PTQ1_0Raw {
+        return true;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(fmt) = q8act_fmt(w.dtype) {
+        return q8act::enabled(fmt, k);
+    }
+    let _ = k;
+    false
+}
+
 /// Batched tensor matvec: `out[t][i] = W[i] · xs[t]` for all
 /// `t in 0..n_rows`. PTQ1_0 routes to the decode-once batched kernel
 /// ([`matvec_ptq1_0_w_f32_a_batched`] — bitwise-equal to per-row
@@ -257,6 +344,16 @@ pub fn matvec_tensor_batched(
         let w_bytes = as_bytes(w);
         matvec_ptq1_0_w_f32_a_batched(w_bytes, xs, out, m, k, n_rows);
         return;
+    }
+    // W·A8 prefill GEMM: the chunk's activations quantized once, each weight block decoded
+    // once per tile of tokens (q8act::gemm). One token falls through to the matvec path.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(fmt) = q8act_fmt(w.dtype) {
+        if n_rows > 1 && q8act::enabled(fmt, k) {
+            let act = q8act::Q8Act::quantize(fmt, &xs[..n_rows * k], k, n_rows);
+            q8act::gemm(fmt, as_bytes(w), &act, out, m);
+            return;
+        }
     }
     // AMX-INT8 W8A8 Q8_0 prefill GEMM: the batched (prefill) matvec→GEMM for
     // Q8_0 weights on Sapphire-Rapids+ Xeon. OPT-IN (the shared lossy-W8A8 switch
@@ -13605,6 +13702,15 @@ pub fn gqa_attention_one_step(
     debug_assert_eq!(v_cache.len(), n_kv_heads * max_ctx * head_dim);
     debug_assert!(kv_len <= max_ctx);
 
+    // The same softmax as the two-pass kernels below (exact max, sum, normalize), tiled and
+    // spread over the pool.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if kv_len > 0 && attn_tiled::usable(head_dim) {
+        attn_tiled::decode(
+            q, k_cache, v_cache, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
+        );
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -13960,6 +14066,13 @@ pub fn gqa_attention_flash_decode(
         }
         return;
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if attn_tiled::usable(head_dim) {
+        attn_tiled::decode(
+            q, k_cache, v_cache, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
+        );
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -14115,6 +14228,22 @@ pub fn gqa_attention_flash_prefill(
     kv_len_base: usize,
     n_new: usize,
 ) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if attn_tiled::usable(head_dim) {
+        attn_tiled::prefill(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            kv_len_base,
+            n_new,
+        );
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
