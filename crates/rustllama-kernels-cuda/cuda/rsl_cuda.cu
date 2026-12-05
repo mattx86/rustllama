@@ -551,6 +551,12 @@ struct rsl_cuda_stream {
     // K-split partial sums of the short-batch direct Q4_K GEMM ([ks][n][m] floats).
     float *q4k_kpart = nullptr;
     size_t q4k_kpart_cap = 0; // floats
+    // The warp-specialized GEMMs' stream-K partial sums and per-tile arrival counters
+    // (RslWsSk; the counters are zero between launches).
+    float *ws_sk_part = nullptr;
+    size_t ws_sk_part_cap = 0; // floats
+    int *ws_sk_cnt = nullptr;
+    int ws_sk_cnt_cap = 0;
     // K-split hand-off for the NEXT one-matrix short-batch GEMM
     // (rsl_cuda_gemm_arm_defer_reduce): leave the partials for the caller's consumer, and
     // the split count it left there.
@@ -649,6 +655,8 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     if (s->q4k_act2_xs) cudaFree(s->q4k_act2_xs);
     if (s->q4k_xsum2) cudaFree(s->q4k_xsum2);
     if (s->q4k_kpart) cudaFree(s->q4k_kpart);
+    if (s->ws_sk_part) cudaFree(s->ws_sk_part);
+    if (s->ws_sk_cnt) cudaFree(s->ws_sk_cnt);
     for (auto &e : s->q80_repack) {
         if (e.wq) cudaFree(e.wq);
         if (e.wd) cudaFree(e.wd);
@@ -4524,27 +4532,117 @@ __global__ void __launch_bounds__(16 * 32, 1)
 // a super-block: 2 K-tiles). Per stage: weights [K-tile][row][32 B], activations [sub][token]
 // [32 B], act scales / sums [kind][K-tile][token][2]; scale records per super-block parity.
 // The group modes, the dots, the fold expression and its sub-block order are the super-block
-// kernel's (see RslSbGroup), so the outputs are bit-identical to it (graded by
-// gemm:q4_k_w8a8_tc and gemm:q4_k_group).
+// kernel's (see RslSbGroup), so a whole tile's outputs are bit-identical to it (graded by
+// gemm:q4_k_w8a8_tc and gemm:q4_k_group); the stream-K tail (RslWsSk, not in the SwiGLU
+// mode) reorders the float sums of the tiles it splits.
 constexpr int RSL_WS_NST = 3;
 constexpr int RSL_WS_NB = 2 * 128 * 32;       // weights [K-tile 2][row][32 B]
 constexpr int RSL_WS_BS = 4 * 64 * 32;        // activations [sub 4][token 64][32 B]
 constexpr int RSL_WS_XS = 2 * 2 * 64 * 2 * 4; // [kind][K-tile][token][2]
 constexpr int RSL_WS_STAGE = RSL_WS_NB + RSL_WS_BS + RSL_WS_XS;
-constexpr int RSL_WS_SMEM = RSL_WS_NST * RSL_WS_STAGE + 2 * 128 * 16 + 2 * 128 * 16 * 4;
+constexpr int RSL_WS_SMEM = RSL_WS_NST * RSL_WS_STAGE + 2 * 128 * 16 + 2 * 128 * 16 * 4 + 16;
 __device__ __forceinline__ void rsl_bar_sync(int id, int n) {
     asm volatile("bar.sync %0, %1;\n" : : "r"(id), "r"(n) : "memory");
 }
 __device__ __forceinline__ void rsl_bar_arrive(int id, int n) {
     asm volatile("bar.arrive %0, %1;\n" : : "r"(id), "r"(n) : "memory");
 }
-template <int MODE>
+// STREAM-K TAIL of the warp-specialized GEMMs (this one and the int8 one below). They run
+// one block per SM, so a launch of T tiles takes ceil(T / P) rounds of P blocks (P = SMs x
+// blocks per SM) and the last round holds T % P tiles on as many SMs: at 512 tokens the o
+// and FFN-down projections of Qwen3-4B are 160 tiles, 3.33 rounds on an RTX 3070 Ti's 48
+// SMs, and with the fourth round on 16 SMs a call took the same ~306 us at 512 tokens as
+// at 576's 180 tiles. So such a GEMM runs as two launches: the first D = T - T % P tiles
+// whole, a block each (the kernels' SK = false form), then the rest's K-loops — their units
+// (Q4_K: super-blocks; int8: 128-wide rounds) laid end to end — split evenly across
+// S = min(P, units) blocks (SK = true). A stream-K block's range [ja, jb) is the end of one
+// tile and / or the start of the next (never more: a range is at most a tile's units). The
+// pieces of a split tile each store their partial sums (slot 2 x block + piece); the last
+// piece to arrive (a per-tile counter, which that block resets for the next launch) adds
+// them up in piece order — the same order whichever block it is, so the output stays
+// deterministic — and stores the tile. Only the float addition order of the split tiles
+// differs from whole-tile launches (graded within 1e-5 by gemm:ws_stream_k). Two launches,
+// not one with both kinds of block: in one kernel the stream-K code cost the whole-tile
+// blocks' loop (the int8 FFN-down call 414 -> 461 us); SK = false compiles to the one-tile
+// loop.
+struct RslWsSk {
+    int gx;      // token tiles: tile t is row tile t / gx, token tile t % gx
+    int T, D, S; // tiles; whole tiles (the first launch); stream-K blocks (0: none)
+    float *part; // [S][2][32 values][256 consumer threads]
+    int *cnt;    // [T - D] arrivals
+};
+__device__ __forceinline__ int rsl_ws_start(int s, int S, int U) {
+    return (int)((long long)s * U / S);
+}
+// The stream-K block whose range holds unit j of U.
+__device__ __forceinline__ int rsl_ws_owner(int j, int S, int U) {
+    return (int)(((long long)(j + 1) * S - 1) / U);
+}
+// This block's units [ja, jb), the tiles' K-loops of `units` each laid end to end.
+template <bool SK>
+__device__ __forceinline__ void rsl_ws_range(const RslWsSk &sk, int units, int *ja, int *jb) {
+    if (!SK) {
+        *ja = blockIdx.x * units;
+        *jb = *ja + units;
+        return;
+    }
+    const int s = blockIdx.x, U = (sk.T - sk.D) * units;
+    *ja = sk.D * units + rsl_ws_start(s, sk.S, U);
+    *jb = sk.D * units + rsl_ws_start(s + 1, sk.S, U);
+}
+// A stream-K piece (`seg` 0 / 1: the block's first / second tile) of `tile` is in the 8
+// consumer warps' accumulators: store it, count its arrival, and if it is the tile's last,
+// replace the accumulators with the sum of all the tile's pieces in piece order. True when
+// this block now stores the tile. `bar`: the consumers' named barrier; `flag`: a shared int.
+template <int RF, int CF>
+__device__ __forceinline__ bool rsl_ws_sk_join(float (&acc)[RF][CF][4], const RslWsSk &sk,
+                                               int units, int seg, int tile, int ct,
+                                               volatile int *flag, int bar) {
+    constexpr int NE = RF * CF * 4;
+    const int s = blockIdx.x, tt = tile - sk.D;
+    const int U = (sk.T - sk.D) * units, j0 = tt * units;
+    const int sf = rsl_ws_owner(j0, sk.S, U);
+    const int np = rsl_ws_owner(j0 + units - 1, sk.S, U) - sf + 1;
+    float *mine = sk.part + (size_t)(s * 2 + seg) * (NE * 256) + ct;
+#pragma unroll
+    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) mine[((rf * CF + cf) * 4 + e) * 256] = acc[rf][cf][e];
+    __threadfence();
+    rsl_bar_sync(bar, 256);
+    if (ct == 0) {
+        const int last = atomicAdd(sk.cnt + tt, 1) == np - 1;
+        if (last) sk.cnt[tt] = 0;
+        *flag = last;
+    }
+    rsl_bar_sync(bar, 256);
+    if (!*flag) return false;
+    __threadfence();
+    for (int q = 0; q < np; ++q) {
+        // Piece q is block sf + q's; the first can be that block's second tile.
+        const int sq = sf + q, kq = (q == 0 && rsl_ws_start(sq, sk.S, U) < j0) ? 1 : 0;
+        const float *pq = sk.part + (size_t)(sq * 2 + kq) * (NE * 256) + ct;
+#pragma unroll
+        for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float v = __ldcg(pq + ((rf * CF + cf) * 4 + e) * 256);
+                    acc[rf][cf][e] = q ? acc[rf][cf][e] + v : v;
+                }
+    }
+    return true;
+}
+template <int MODE, bool SK>
 __global__ void __launch_bounds__(12 * 32, 1)
     gemm_q4_k_w8a8_mma_ws_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                  const float *__restrict__ xs, const int *__restrict__ xsum,
                                  int K, int N, const float *__restrict__ gate,
                                  signed char *__restrict__ qo, float *__restrict__ qs,
-                                 int *__restrict__ qsum) {
+                                 int *__restrict__ qsum, const RslWsSk sk) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 128, BN = 64, RF = 2, CF = 4, NST = RSL_WS_NST, NT = 12 * 32;
     // Barrier ids: 1..NST FULL[stage], NST+1..2*NST EMPTY[stage], 2*NST+1 consumers only
@@ -4553,34 +4651,62 @@ __global__ void __launch_bounds__(12 * 32, 1)
     extern __shared__ __align__(16) unsigned char ws_smem[];
     unsigned char *hdr = ws_smem + NST * RSL_WS_STAGE;         // [2][BM][16]
     float *sds = reinterpret_cast<float *>(hdr + 2 * BM * 16); // [2][BM][16]
-    // Which matrix / row tile this block is (as the super-block kernel).
-    int mi = 0, ry = blockIdx.y;
-    if (MODE == 1 && ry >= g.tiles[0]) {
-        ry -= g.tiles[0];
-        mi = 1;
-        if (ry >= g.tiles[1]) {
-            ry -= g.tiles[1];
-            mi = 2;
-        }
-    }
-    const int M = g.m[mi];
-    const int rowBase = ry * (MODE == 2 ? BM / 2 : BM);
-    const int tokBase = blockIdx.x * BN;
+    volatile int *skflag = reinterpret_cast<volatile int *>(sds + 2 * BM * 16);
     const int warpId = threadIdx.y, lane = threadIdx.x;
-    const int spr = K / 32, bpr = K / 256, nr = 2 * bpr;
+    const int spr = K / 32, bpr = K / 256;
+    // The block's super-blocks [ja, jb) of the tiles' K-loops laid end to end (RslWsSk):
+    // one whole tile, or a stream-K piece — the end of tile tA and / or the start of tA + 1.
+    int ja, jb;
+    rsl_ws_range<SK>(sk, bpr, &ja, &jb);
+    const int tA = SK ? ja / bpr : (int)blockIdx.x;
+    const int a0 = SK ? ja - tA * bpr : 0, a1 = SK ? min(bpr, jb - tA * bpr) : bpr;
+    const int b1 = SK ? jb - (tA + 1) * bpr : 0; // > 0: super-blocks [0, b1) of tA + 1
+    const int nA = 2 * (a1 - a0);                // the rounds in tile tA
+    const int nrr = nA + 2 * max(b1, 0);         // the block's rounds
+    // A tile's matrix, row tile (stacked as the super-block kernel's grid y) and token tile.
+    // (Selects, not indexing g.m and co. by mi: a kernel-parameter array indexed at run time is
+    // copied to local memory.)
+    int mi = 0, M = 0, rowBase = 0, tokBase = 0;
+    const unsigned char *wcur = g.w[0];
+    float *ocur = g.out[0];
+    auto set_tile = [&](int tile) {
+        int ry = tile / sk.gx;
+        tokBase = (tile - ry * sk.gx) * BN;
+        mi = 0;
+        if (MODE == 1 && ry >= g.tiles[0]) {
+            ry -= g.tiles[0];
+            mi = 1;
+            if (ry >= g.tiles[1]) {
+                ry -= g.tiles[1];
+                mi = 2;
+            }
+        }
+        M = mi == 0 ? g.m[0] : (mi == 1 ? g.m[1] : g.m[2]);
+        wcur = mi == 0 ? g.w[0] : (mi == 1 ? g.w[1] : g.w[2]);
+        ocur = mi == 0 ? g.out[0] : (mi == 1 ? g.out[1] : g.out[2]);
+        rowBase = ry * (MODE == 2 ? BM / 2 : BM);
+    };
     // Shared-memory row -> that row's super-blocks. MODE 2: rows 0..63 gate, 64..127 up.
     auto wrow_src = [&](int sr) -> const unsigned char * {
-        const unsigned char *wm = MODE == 2 ? ((sr >> 6) ? g.w[1] : g.w[0]) : g.w[mi];
+        const unsigned char *wm = MODE == 2 ? ((sr >> 6) ? g.w[1] : g.w[0]) : wcur;
         const int gr = MODE == 2 ? rowBase + (sr & 63) : rowBase + sr;
         return wm + (size_t)min(gr, M - 1) * bpr * 144;
     };
     if (warpId >= 8) {
         // ---------------- producers: 128 threads ----------------
         const int pt = (warpId - 8) * 32 + lane;
+        set_tile(tA);
         const unsigned char *hrow = wrow_src(pt);
-        for (int r = 0; r < nr; ++r) {
-            const int st = r % NST, sb = r >> 1, h = r & 1;
-            if (r >= NST) rsl_bar_sync(1 + NST + st, NT); // the consumers freed this stage
+        // i: the block's round — the stage, the barriers and the scale buffers' parity follow
+        // it (a piece starts on a whole super-block, so i is even there); r: the tile's.
+        for (int i = 0; i < nrr; ++i) {
+            if (SK && i == nA) {
+                set_tile(tA + 1);
+                hrow = wrow_src(pt);
+            }
+            const int r = (SK && i >= nA) ? i - nA : 2 * a0 + i;
+            const int st = i % NST, sb = r >> 1, h = r & 1, sp = (i >> 1) & 1;
+            if (i >= NST) rsl_bar_sync(1 + NST + st, NT); // the consumers freed this stage
             unsigned char *buf = ws_smem + st * RSL_WS_STAGE;
             // Weights: 128 rows x 64 nibble bytes = 512 pieces, 4 per thread (piece q: row
             // q >> 2, 16-byte piece q & 3 — 4 consecutive threads read a row's 64 bytes).
@@ -4612,14 +4738,14 @@ __global__ void __launch_bounds__(12 * 32, 1)
                     buf + RSL_WS_NB + RSL_WS_BS + ((kd * 2 + tl) * BN + tok) * 2 * 4, src, 8);
             }
             if (h == 0)
-                __pipeline_memcpy_async(hdr + ((sb & 1) * BM + pt) * 16, hrow + (size_t)sb * 144,
+                __pipeline_memcpy_async(hdr + (sp * BM + pt) * 16, hrow + (size_t)sb * 144,
                                         16);
             __pipeline_commit();
             __pipeline_wait_prior(0);
             if (h == 0) {
-                // This super-block's scales -> sds[sb & 1] (last read by super-block sb - 2,
-                // whose rounds the EMPTY wait above has retired). get_scale_min_k4.
-                const uint4 hv = *reinterpret_cast<const uint4 *>(hdr + ((sb & 1) * BM + pt) * 16);
+                // This super-block's scales -> sds[sp] (last read by the block's super-block
+                // two back, whose rounds the EMPTY wait above has retired). get_scale_min_k4.
+                const uint4 hv = *reinterpret_cast<const uint4 *>(hdr + (sp * BM + pt) * 16);
                 const float d = rsl_f16_bits_to_f32((unsigned short)(hv.x & 0xFFFFu));
                 const float dmin = rsl_f16_bits_to_f32((unsigned short)(hv.x >> 16));
                 float rec[16];
@@ -4640,7 +4766,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
                     rec[(sidx >> 1) * 4 + (sidx & 1)] = d * (float)sc;
                     rec[(sidx >> 1) * 4 + 2 + (sidx & 1)] = dmin * (float)mn;
                 }
-                float *o = sds + ((sb & 1) * BM + pt) * 16;
+                float *o = sds + (sp * BM + pt) * 16;
 #pragma unroll
                 for (int q4 = 0; q4 < 4; ++q4)
                     *reinterpret_cast<float4 *>(o + q4 * 4) = make_float4(
@@ -4666,84 +4792,126 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #pragma unroll
             for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
     const int zr = 0;
-    for (int r = 0; r < nr; ++r) {
-        const int st = r % NST, sb = r >> 1, h = r & 1;
-        rsl_bar_sync(1 + st, NT);
-        const unsigned char *buf = ws_smem + st * RSL_WS_STAGE;
-        const unsigned char *Nb = buf;
-        const signed char *Bs = reinterpret_cast<const signed char *>(buf + RSL_WS_NB);
-        const unsigned *xsx = reinterpret_cast<const unsigned *>(buf + RSL_WS_NB + RSL_WS_BS);
-        const float *sdc = sds + (sb & 1) * BM * 16;
+    set_tile(tA);
+    // The block's tiles — one, or the two a stream-K piece spans; i (the block's round) runs
+    // on across them. The store stays out of the round loop: inside it, it cost the loop's
+    // code (512 tokens, RTX 3070 Ti: the o / FFN-down call 305 -> 322 us).
+    for (int seg = 0, i = 0; seg < (SK ? 2 : 1) && i < nrr; ++seg) {
+        for (const int iend = seg ? nrr : nA; i < iend; ++i) {
+            const int st = i % NST, h = i & 1, sp = (i >> 1) & 1;
+            rsl_bar_sync(1 + st, NT);
+            const unsigned char *buf = ws_smem + st * RSL_WS_STAGE;
+            const unsigned char *Nb = buf;
+            const signed char *Bs = reinterpret_cast<const signed char *>(buf + RSL_WS_NB);
+            const unsigned *xsx = reinterpret_cast<const unsigned *>(buf + RSL_WS_NB + RSL_WS_BS);
+            const float *sdc = sds + sp * BM * 16;
 #pragma unroll
-        for (int tl = 0; tl < 2; ++tl) {
-            const int tq = h * 2 + tl;
-            uint2 na[RF][2];
-            float4 sg[RF][2];
-#pragma unroll
-            for (int rf = 0; rf < RF; ++rf) {
-                const int rr = frow(rf) + gid;
-                na[rf][0] = *reinterpret_cast<const uint2 *>(Nb + (tl * BM + rr) * 32 + t4 * 8);
-                na[rf][1] = *reinterpret_cast<const uint2 *>(Nb + (tl * BM + rr + 8) * 32 + t4 * 8);
-                sg[rf][0] = *reinterpret_cast<const float4 *>(sdc + rr * 16 + tq * 4);
-                sg[rf][1] = *reinterpret_cast<const float4 *>(sdc + (rr + 8) * 16 + tq * 4);
-            }
-            float4 xs4[CF];
-            int4 xm4[CF];
-#pragma unroll
-            for (int cf = 0; cf < CF; ++cf) {
-                const int t0 = wtok0 + cf * 8 + t4 * 2;
-                xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + t0) * 2);
-                xm4[cf] = *reinterpret_cast<const int4 *>(xsx + ((2 + tl) * BN + t0) * 2);
-            }
-#pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                int a[RF][4];
+            for (int tl = 0; tl < 2; ++tl) {
+                const int tq = h * 2 + tl;
+                uint2 na[RF][2];
+                float4 sg[RF][2];
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf) {
-                    a[rf][0] = (int)((na[rf][0].x >> (4 * sub)) & 0x0F0F0F0Fu); // row g,   K lo
-                    a[rf][1] = (int)((na[rf][1].x >> (4 * sub)) & 0x0F0F0F0Fu); // row g+8, K lo
-                    a[rf][2] = (int)((na[rf][0].y >> (4 * sub)) & 0x0F0F0F0Fu); // row g,   K hi
-                    a[rf][3] = (int)((na[rf][1].y >> (4 * sub)) & 0x0F0F0F0Fu); // row g+8, K hi
+                    const int rr = frow(rf) + gid;
+                    na[rf][0] = *reinterpret_cast<const uint2 *>(Nb + (tl * BM + rr) * 32 + t4 * 8);
+                    na[rf][1] = *reinterpret_cast<const uint2 *>(Nb + (tl * BM + rr + 8) * 32 + t4 * 8);
+                    sg[rf][0] = *reinterpret_cast<const float4 *>(sdc + rr * 16 + tq * 4);
+                    sg[rf][1] = *reinterpret_cast<const float4 *>(sdc + (rr + 8) * 16 + tq * 4);
                 }
-                uint2 bb[CF];
+                float4 xs4[CF];
+                int4 xm4[CF];
 #pragma unroll
-                for (int cf = 0; cf < CF; ++cf)
-                    bb[cf] = *reinterpret_cast<const uint2 *>(
-                        Bs + ((tl * 2 + sub) * BN + wtok0 + cf * 8 + gid) * 32 + t4 * 8);
-                int d[RF][CF][4];
+                for (int cf = 0; cf < CF; ++cf) {
+                    const int t0 = wtok0 + cf * 8 + t4 * 2;
+                    xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + t0) * 2);
+                    xm4[cf] = *reinterpret_cast<const int4 *>(xsx + ((2 + tl) * BN + t0) * 2);
+                }
 #pragma unroll
-                for (int rf = 0; rf < RF; ++rf)
+                for (int sub = 0; sub < 2; ++sub) {
+                    int a[RF][4];
+#pragma unroll
+                    for (int rf = 0; rf < RF; ++rf) {
+                        a[rf][0] = (int)((na[rf][0].x >> (4 * sub)) & 0x0F0F0F0Fu); // row g,   K lo
+                        a[rf][1] = (int)((na[rf][1].x >> (4 * sub)) & 0x0F0F0F0Fu); // row g+8, K lo
+                        a[rf][2] = (int)((na[rf][0].y >> (4 * sub)) & 0x0F0F0F0Fu); // row g,   K hi
+                        a[rf][3] = (int)((na[rf][1].y >> (4 * sub)) & 0x0F0F0F0Fu); // row g+8, K hi
+                    }
+                    uint2 bb[CF];
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
-                        asm volatile(
-                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-                            : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
-                              "=r"(d[rf][cf][3])
-                            : "r"(a[rf][0]), "r"(a[rf][1]), "r"(a[rf][2]), "r"(a[rf][3]),
-                              "r"(bb[cf].x), "r"(bb[cf].y), "r"(zr));
-                // Per-sub-block fold — the super-block kernel's expression, element for element.
+                        bb[cf] = *reinterpret_cast<const uint2 *>(
+                            Bs + ((tl * 2 + sub) * BN + wtok0 + cf * 8 + gid) * 32 + t4 * 8);
+                    int d[RF][CF][4];
+#pragma unroll
+                    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                                : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
+                                  "=r"(d[rf][cf][3])
+                                : "r"(a[rf][0]), "r"(a[rf][1]), "r"(a[rf][2]), "r"(a[rf][3]),
+                                  "r"(bb[cf].x), "r"(bb[cf].y), "r"(zr));
+                    // Per-sub-block fold — the super-block kernel's expression, element for element.
+#pragma unroll
+                    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const int gsel = e >> 1, tsel = e & 1;
+                                const float dsc_g = sub ? sg[rf][gsel].y : sg[rf][gsel].x;
+                                const float dmn_g = sub ? sg[rf][gsel].w : sg[rf][gsel].z;
+                                const float xscl_t = tsel ? (sub ? xs4[cf].w : xs4[cf].z)
+                                                          : (sub ? xs4[cf].y : xs4[cf].x);
+                                const float xsm_f = (float)(tsel ? (sub ? xm4[cf].w : xm4[cf].z)
+                                                                 : (sub ? xm4[cf].y : xm4[cf].x));
+                                cacc[rf][cf][e] +=
+                                    xscl_t * (dsc_g * (float)d[rf][cf][e] - dmn_g * xsm_f);
+                            }
+                }
+            }
+            // Stage st is free — except in the block's last NST rounds, whose stages nothing
+            // restages (an arrival nobody waits for would be left pending).
+            if (i + NST < nrr) rsl_bar_arrive(1 + NST + st, NT);
+        }
+        if (MODE != 2) {
+            // A tile, or a stream-K piece of one, is done: store it (the piece that completes
+            // a split tile stores the whole tile).
+            set_tile(tA + seg);
+            const bool whole = !SK || (seg ? b1 >= bpr : (a0 == 0 && a1 == bpr));
+            if (whole ||
+                rsl_ws_sk_join<RF, CF>(cacc, sk, bpr, seg, tA + seg, ct, skflag, BAR_CONS)) {
+                float *out = ocur;
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                         for (int e = 0; e < 4; ++e) {
-                            const int gsel = e >> 1, tsel = e & 1;
-                            const float dsc_g = sub ? sg[rf][gsel].y : sg[rf][gsel].x;
-                            const float dmn_g = sub ? sg[rf][gsel].w : sg[rf][gsel].z;
-                            const float xscl_t = tsel ? (sub ? xs4[cf].w : xs4[cf].z)
-                                                      : (sub ? xs4[cf].y : xs4[cf].x);
-                            const float xsm_f = (float)(tsel ? (sub ? xm4[cf].w : xm4[cf].z)
-                                                             : (sub ? xm4[cf].y : xm4[cf].x));
-                            cacc[rf][cf][e] +=
-                                xscl_t * (dsc_g * (float)d[rf][cf][e] - dmn_g * xsm_f);
+                            const int rl = (e >> 1) ? gid + 8 : gid;
+                            const int mg = rowBase + wrow0 + rf * 16 + rl;
+                            const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
+                            if (mg < M && ng < N) {
+                                const size_t oi = (size_t)ng * M + mg;
+                                float v = cacc[rf][cf][e];
+                                if (MODE == 0 && gate) {
+                                    const float xv = gate[oi];
+                                    const float silu = xv / (1.0f + expf(-xv));
+                                    v = silu * v;
+                                }
+                                out[oi] = v;
+                            }
                         }
             }
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
         }
-        // Stage st is free — except in the last NST rounds, whose stages nothing restages
-        // (an arrival nobody waits for would be left pending).
-        if (r + NST < nr) rsl_bar_arrive(1 + NST + st, NT);
     }
 
     if (MODE == 2) {
@@ -4833,28 +5001,6 @@ __global__ void __launch_bounds__(12 * 32, 1)
                     }
             }
         }
-    } else {
-        float *out = g.out[mi];
-#pragma unroll
-        for (int rf = 0; rf < RF; ++rf)
-#pragma unroll
-            for (int cf = 0; cf < CF; ++cf)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int rl = (e >> 1) ? gid + 8 : gid;
-                    const int mg = rowBase + wrow0 + rf * 16 + rl;
-                    const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
-                    if (mg < M && ng < N) {
-                        const size_t oi = (size_t)ng * M + mg;
-                        float v = cacc[rf][cf][e];
-                        if (MODE == 0 && gate) {
-                            const float xv = gate[oi];
-                            const float silu = xv / (1.0f + expf(-xv));
-                            v = silu * v;
-                        }
-                        out[oi] = v;
-                    }
-                }
     }
 #endif
 }
@@ -5635,6 +5781,80 @@ static bool rsl_q4k_ws_on() {
     }
     return on != 0;
 }
+// The warp-specialized GEMMs' stream-K tail (RslWsSk): RUSTLLAMA_GEMM_WS_SK=0 keeps every
+// tile whole (A/B); rsl_cuda_set_gemm_ws_sk forces it either way (1 / 0; -1 the env), which
+// the parity probe uses to grade split tiles against whole ones.
+static int g_gemm_ws_sk = -1;
+extern "C" void rsl_cuda_set_gemm_ws_sk(int v) { g_gemm_ws_sk = v; }
+// Blocks of a warp-specialized kernel resident at once on `dev` (-1: unknown).
+static int rsl_ws_resident(int dev, const void *kern, int smem) {
+    int nb = 0, cc = 0, sms = 0;
+    rsl_dev_caps(dev, &cc, &sms);
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kern, 12 * 32, (size_t)smem) !=
+        cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return nb > 0 && sms > 0 ? nb * sms : -1;
+}
+// The launch plan of T tiles of `units` K-units each (gx token tiles) with P blocks resident:
+// whole tiles, then the last partial round's split across min(P, its units) blocks (see
+// RslWsSk) — when that round holds at most half as many tiles as SMs
+// (RUSTLLAMA_GEMM_WS_SK_MAX=<percent of P>, default 50). A fuller last round is already
+// faster per tile than a full one (fewer SMs contend for L2 / DRAM), and splitting it gained
+// nothing (RTX 3070 Ti, Qwen3-4B, 1024 tokens: the 32-of-48 rounds' o / FFN-down call 541 ->
+// 476 + 66 us) or lost (128 tokens, 40 of 48: prefill 22.24 -> 22.52 ms); a third full gains
+// (512 tokens, 16 of 48: 308 -> 240 + 37 us). Whole tiles only when P <= 0, past that, or
+// when the scratch cannot be had.
+static RslWsSk rsl_ws_sk_plan(rsl_cuda_stream *s, int gx, int T, int units, int P) {
+    RslWsSk sk = {gx, T, T, 0, nullptr, nullptr};
+    static int env = -1, maxpct = 50;
+    if (env < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_WS_SK");
+        env = (e && e[0] == '0') ? 0 : 1;
+        const char *m = std::getenv("RUSTLLAMA_GEMM_WS_SK_MAX");
+        if (m) maxpct = std::atoi(m) < 0 ? 0 : (std::atoi(m) > 100 ? 100 : std::atoi(m));
+    }
+    const bool on = g_gemm_ws_sk >= 0 ? g_gemm_ws_sk != 0 : env != 0;
+    if (!on || P <= 0 || units <= 0) return sk;
+    const int t = T % P;
+    // (A forced run, the parity probe's, splits whatever the tail.)
+    if (t == 0 || (g_gemm_ws_sk < 0 && t * 100 > P * maxpct)) return sk;
+    const int U = t * units, S = U < P ? U : P;
+    const size_t nf = (size_t)S * 2 * 32 * 256;
+    if (nf > s->ws_sk_part_cap || t > s->ws_sk_cnt_cap) {
+        // Replacing scratch a queued launch may still use: drain first (as
+        // rsl_gemm_ensure_kpart).
+        if (g_rsl_cuda_nosync) cudaStreamSynchronize(s->stream);
+        if (nf > s->ws_sk_part_cap) {
+            if (s->ws_sk_part) cudaFree(s->ws_sk_part);
+            s->ws_sk_part = nullptr;
+            s->ws_sk_part_cap = 0;
+            if (cudaMalloc((void **)&s->ws_sk_part, nf * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError();
+                return sk;
+            }
+            s->ws_sk_part_cap = nf;
+        }
+        if (t > s->ws_sk_cnt_cap) {
+            const int nc = t > 1024 ? t : 1024;
+            if (s->ws_sk_cnt) cudaFree(s->ws_sk_cnt);
+            s->ws_sk_cnt = nullptr;
+            s->ws_sk_cnt_cap = 0;
+            if (cudaMalloc((void **)&s->ws_sk_cnt, nc * sizeof(int)) != cudaSuccess) {
+                cudaGetLastError();
+                return sk;
+            }
+            cudaMemsetAsync(s->ws_sk_cnt, 0, nc * sizeof(int), s->stream);
+            s->ws_sk_cnt_cap = nc;
+        }
+    }
+    sk.D = T - t;
+    sk.S = S;
+    sk.part = s->ws_sk_part;
+    sk.cnt = s->ws_sk_cnt;
+    return sk;
+}
 template <int MODE>
 static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_tiles,
                               const signed char *xq, const float *xs, const int *xsum, int K,
@@ -5646,16 +5866,36 @@ static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_t
         if (dv >= 0 && dv < 16) {
             bool ok = wattr[dv];
             if (!ok) {
-                ok = cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE>,
+                ok = cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, false>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          RSL_WS_SMEM) == cudaSuccess;
+                                          RSL_WS_SMEM) == cudaSuccess &&
+                     (MODE == 2 ||
+                      cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, MODE != 2>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           RSL_WS_SMEM) == cudaSuccess);
                 if (ok) wattr[dv] = true;
                 else cudaGetLastError();
             }
             if (ok) {
-                dim3 grid((unsigned)((N + 63) / 64), (unsigned)row_tiles);
-                gemm_q4_k_w8a8_mma_ws_kernel<MODE><<<grid, dim3(32, 12), RSL_WS_SMEM, s->stream>>>(
-                    g, xq, xs, xsum, K, N, gate, qo, qs, qsum);
+                static int resident[16] = {0};
+                if (!resident[dv])
+                    resident[dv] = rsl_ws_resident(
+                        dv, (const void *)gemm_q4_k_w8a8_mma_ws_kernel<MODE, false>, RSL_WS_SMEM);
+                // SwiGLU (MODE 2) keeps its tiles whole: its epilogue quantizes across a
+                // tile's rows through the stage buffers.
+                const int gx = (N + 63) / 64;
+                const RslWsSk sk = rsl_ws_sk_plan(s, gx, gx * row_tiles, K / 256,
+                                                  MODE == 2 ? 0 : resident[dv]);
+                if (sk.D > 0)
+                    gemm_q4_k_w8a8_mma_ws_kernel<MODE, false>
+                        <<<(unsigned)sk.D, dim3(32, 12), RSL_WS_SMEM, s->stream>>>(
+                            g, xq, xs, xsum, K, N, gate, qo, qs, qsum, sk);
+                if constexpr (MODE != 2) {
+                    if (sk.S > 0)
+                        gemm_q4_k_w8a8_mma_ws_kernel<MODE, true>
+                            <<<(unsigned)sk.S, dim3(32, 12), RSL_WS_SMEM, s->stream>>>(
+                                g, xq, xs, xsum, K, N, gate, qo, qs, qsum, sk);
+                }
                 return true;
             }
         }
@@ -8613,8 +8853,9 @@ __global__ void __launch_bounds__(16 * 32, 1)
 // buffers handed over through named barriers, 128 rows x 64 tokens, rounds of 128 weights)
 // for int8 weights with one f16 scale per 32 — no nibbles, no sum term. The producers also
 // convert each round's weight scales to float. The fold is the staged 64x128 kernel's
-// `xscl * dw * (float)dot` in its sub-block order, so the output is bit-identical to it
-// (graded against it by gemm:q6_k_via_q8_0). sm_80+.
+// `xscl * dw * (float)dot` in its sub-block order, so a whole tile's output is bit-identical
+// to it (graded against it by gemm:q6_k_via_q8_0); the stream-K tail (RslWsSk) reorders the
+// float sums of the tiles it splits. sm_80+.
 constexpr int RSL_W8_NST = 3;
 constexpr int RSL_W8_W = 4 * 128 * 32;   // weights [sub 4][row 128][32 B]
 constexpr int RSL_W8_B = 4 * 64 * 32;    // activations [sub 4][token 64][32 B]
@@ -8622,24 +8863,42 @@ constexpr int RSL_W8_X = 2 * 64 * 2 * 4; // act scales [K-tile 2][token 64][2]
 constexpr int RSL_W8_H = 128 * 4 * 2;    // weight scales, f16 as staged [row][4]
 constexpr int RSL_W8_D = 128 * 4 * 4;    // weight scales, float [row][4]
 constexpr int RSL_W8_STAGE = RSL_W8_W + RSL_W8_B + RSL_W8_X + RSL_W8_H + RSL_W8_D;
-constexpr int RSL_W8_SMEM = RSL_W8_NST * RSL_W8_STAGE;
+constexpr int RSL_W8_SMEM = RSL_W8_NST * RSL_W8_STAGE + 16;
+template <bool SK>
 __global__ void __launch_bounds__(12 * 32, 1)
     gemm_q8_0_w8a8_mma_ws_kernel(const signed char *__restrict__ wq,
                                  const unsigned short *__restrict__ wd,
                                  const signed char *__restrict__ xq, const float *__restrict__ xs,
-                                 float *__restrict__ out, int M, int K, int N) {
+                                 float *__restrict__ out, int M, int K, int N,
+                                 const RslWsSk sk) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int BM = 128, BN = 64, RF = 2, CF = 4, NST = RSL_W8_NST, NT = 12 * 32;
     extern __shared__ __align__(16) unsigned char w8_smem[];
-    const int rowBase = blockIdx.y * BM, tokBase = blockIdx.x * BN;
+    volatile int *skflag = reinterpret_cast<volatile int *>(w8_smem + NST * RSL_W8_STAGE);
     const int warpId = threadIdx.y, lane = threadIdx.x;
     const int spr = K / 32, nr = K / 128;
+    // The block's rounds [ja, jb) of the tiles' K-loops laid end to end (RslWsSk).
+    int ja, jb;
+    rsl_ws_range<SK>(sk, nr, &ja, &jb);
+    const int tA = SK ? ja / nr : (int)blockIdx.x;
+    const int a0 = SK ? ja - tA * nr : 0, a1 = SK ? min(nr, jb - tA * nr) : nr;
+    const int b1 = SK ? jb - (tA + 1) * nr : 0; // > 0: rounds [0, b1) of tile tA + 1
+    const int nA = a1 - a0, nrr = nA + max(b1, 0);
+    int rowBase = 0, tokBase = 0;
+    auto set_tile = [&](int tile) {
+        const int ry = tile / sk.gx;
+        rowBase = ry * BM;
+        tokBase = (tile - ry * sk.gx) * BN;
+    };
     if (warpId >= 8) {
         // ---------------- producers: 128 threads ----------------
         const int pt = (warpId - 8) * 32 + lane;
-        for (int r = 0; r < nr; ++r) {
-            const int st = r % NST;
-            if (r >= NST) rsl_bar_sync(1 + NST + st, NT);
+        set_tile(tA);
+        for (int i = 0; i < nrr; ++i) {
+            if (SK && i == nA) set_tile(tA + 1);
+            const int r = (SK && i >= nA) ? i - nA : a0 + i; // the tile's round; i: the block's
+            const int st = i % NST;
+            if (i >= NST) rsl_bar_sync(1 + NST + st, NT);
             unsigned char *buf = w8_smem + st * RSL_W8_STAGE;
             // Weights: 128 rows x 128 bytes = 1024 pieces, 8 per thread (piece q: row q >> 3,
             // 16-byte piece q & 7 of the round's 128 bytes = sub (q & 7) >> 1, half q & 1).
@@ -8696,81 +8955,95 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #pragma unroll
             for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
     const int zr = 0;
-    for (int r = 0; r < nr; ++r) {
-        const int st = r % NST;
-        rsl_bar_sync(1 + st, NT);
-        const unsigned char *buf = w8_smem + st * RSL_W8_STAGE;
-        const signed char *Ws = reinterpret_cast<const signed char *>(buf);
-        const signed char *Bs = reinterpret_cast<const signed char *>(buf + RSL_W8_W);
-        const float *xsx = reinterpret_cast<const float *>(buf + RSL_W8_W + RSL_W8_B);
-        const float *dws =
-            reinterpret_cast<const float *>(buf + RSL_W8_W + RSL_W8_B + RSL_W8_X + RSL_W8_H);
+    // The block's tiles, the store after each one's rounds (see the Q4_K kernel).
+    for (int seg = 0, i = 0; seg < (SK ? 2 : 1) && i < nrr; ++seg) {
+        for (const int iend = seg ? nrr : nA; i < iend; ++i) {
+            const int st = i % NST;
+            rsl_bar_sync(1 + st, NT);
+            const unsigned char *buf = w8_smem + st * RSL_W8_STAGE;
+            const signed char *Ws = reinterpret_cast<const signed char *>(buf);
+            const signed char *Bs = reinterpret_cast<const signed char *>(buf + RSL_W8_W);
+            const float *xsx = reinterpret_cast<const float *>(buf + RSL_W8_W + RSL_W8_B);
+            const float *dws =
+                reinterpret_cast<const float *>(buf + RSL_W8_W + RSL_W8_B + RSL_W8_X + RSL_W8_H);
 #pragma unroll
-        for (int tl = 0; tl < 2; ++tl) {
-            float2 dg[RF][2];
-#pragma unroll
-            for (int rf = 0; rf < RF; ++rf) {
-                const int rr = wrow0 + rf * 16 + gid;
-                dg[rf][0] = *reinterpret_cast<const float2 *>(dws + rr * 4 + tl * 2);
-                dg[rf][1] = *reinterpret_cast<const float2 *>(dws + (rr + 8) * 4 + tl * 2);
-            }
-            float4 xs4[CF];
-#pragma unroll
-            for (int cf = 0; cf < CF; ++cf)
-                xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + wtok0 + cf * 8 + t4 * 2) * 2);
-#pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int sl = tl * 2 + sub;
-                uint2 aa[RF][2], bb[CF];
+            for (int tl = 0; tl < 2; ++tl) {
+                float2 dg[RF][2];
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf) {
                     const int rr = wrow0 + rf * 16 + gid;
-                    aa[rf][0] = *reinterpret_cast<const uint2 *>(Ws + (sl * BM + rr) * 32 + t4 * 8);
-                    aa[rf][1] = *reinterpret_cast<const uint2 *>(Ws + (sl * BM + rr + 8) * 32 + t4 * 8);
+                    dg[rf][0] = *reinterpret_cast<const float2 *>(dws + rr * 4 + tl * 2);
+                    dg[rf][1] = *reinterpret_cast<const float2 *>(dws + (rr + 8) * 4 + tl * 2);
                 }
+                float4 xs4[CF];
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
-                    bb[cf] = *reinterpret_cast<const uint2 *>(
-                        Bs + (sl * BN + wtok0 + cf * 8 + gid) * 32 + t4 * 8);
-                int d[RF][CF][4];
+                    xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + wtok0 + cf * 8 + t4 * 2) * 2);
 #pragma unroll
-                for (int rf = 0; rf < RF; ++rf)
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int sl = tl * 2 + sub;
+                    uint2 aa[RF][2], bb[CF];
 #pragma unroll
-                    for (int cf = 0; cf < CF; ++cf)
-                        asm volatile(
-                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-                            : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
-                              "=r"(d[rf][cf][3])
-                            : "r"(aa[rf][0].x), "r"(aa[rf][1].x), "r"(aa[rf][0].y),
-                              "r"(aa[rf][1].y), "r"(bb[cf].x), "r"(bb[cf].y), "r"(zr));
-#pragma unroll
-                for (int rf = 0; rf < RF; ++rf)
+                    for (int rf = 0; rf < RF; ++rf) {
+                        const int rr = wrow0 + rf * 16 + gid;
+                        aa[rf][0] = *reinterpret_cast<const uint2 *>(Ws + (sl * BM + rr) * 32 + t4 * 8);
+                        aa[rf][1] = *reinterpret_cast<const uint2 *>(Ws + (sl * BM + rr + 8) * 32 + t4 * 8);
+                    }
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
+                        bb[cf] = *reinterpret_cast<const uint2 *>(
+                            Bs + (sl * BN + wtok0 + cf * 8 + gid) * 32 + t4 * 8);
+                    int d[RF][CF][4];
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const int gsel = e >> 1, tsel = e & 1;
-                            const float dw_g = sub ? dg[rf][gsel].y : dg[rf][gsel].x;
-                            const float xscl_t = tsel ? (sub ? xs4[cf].w : xs4[cf].z)
-                                                      : (sub ? xs4[cf].y : xs4[cf].x);
-                            cacc[rf][cf][e] += xscl_t * dw_g * (float)d[rf][cf][e];
-                        }
+                    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                                : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
+                                  "=r"(d[rf][cf][3])
+                                : "r"(aa[rf][0].x), "r"(aa[rf][1].x), "r"(aa[rf][0].y),
+                                  "r"(aa[rf][1].y), "r"(bb[cf].x), "r"(bb[cf].y), "r"(zr));
+#pragma unroll
+                    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const int gsel = e >> 1, tsel = e & 1;
+                                const float dw_g = sub ? dg[rf][gsel].y : dg[rf][gsel].x;
+                                const float xscl_t = tsel ? (sub ? xs4[cf].w : xs4[cf].z)
+                                                          : (sub ? xs4[cf].y : xs4[cf].x);
+                                cacc[rf][cf][e] += xscl_t * dw_g * (float)d[rf][cf][e];
+                            }
+                }
             }
+            if (i + NST < nrr) rsl_bar_arrive(1 + NST + st, NT);
         }
-        if (r + NST < nr) rsl_bar_arrive(1 + NST + st, NT);
+        set_tile(tA + seg);
+        const bool whole = !SK || (seg ? b1 >= nr : (a0 == 0 && a1 == nr));
+        if (whole || rsl_ws_sk_join<RF, CF>(cacc, sk, nr, seg, tA + seg, warpId * 32 + lane,
+                                            skflag, 2 * NST + 1)) {
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int rl = (e >> 1) ? gid + 8 : gid;
+                        const int mg = rowBase + wrow0 + rf * 16 + rl;
+                        const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
+                        if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[rf][cf][e];
+                    }
+        }
+#pragma unroll
+        for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) cacc[rf][cf][e] = 0.0f;
     }
-#pragma unroll
-    for (int rf = 0; rf < RF; ++rf)
-#pragma unroll
-        for (int cf = 0; cf < CF; ++cf)
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int rl = (e >> 1) ? gid + 8 : gid;
-                const int mg = rowBase + wrow0 + rf * 16 + rl;
-                const int ng = tokBase + wtok0 + cf * 8 + t4 * 2 + (e & 1);
-                if (mg < M && ng < N) out[(size_t)ng * M + mg] = cacc[rf][cf][e];
-            }
 #endif
 }
 
@@ -8914,16 +9187,31 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
         const int dv = s->device;
         bool ws_ok = dv >= 0 && dv < 16;
         if (ws_ok && !ws_attr[dv]) {
-            ws_ok = cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel,
+            ws_ok = cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         RSL_W8_SMEM) == cudaSuccess &&
+                    cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<true>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          RSL_W8_SMEM) == cudaSuccess;
             if (ws_ok) ws_attr[dv] = true;
             else cudaGetLastError();
         }
         if (ws_ok) {
-            dim3 gws((unsigned)((N + 63) / 64), (unsigned)((M + 127) / 128));
-            gemm_q8_0_w8a8_mma_ws_kernel<<<gws, dim3(32, 12), RSL_W8_SMEM, s->stream>>>(
-                wq, wd, xq, xs, out, M, K, N);
+            static int resident[16] = {0};
+            if (!resident[dv])
+                resident[dv] = rsl_ws_resident(
+                    dv, (const void *)gemm_q8_0_w8a8_mma_ws_kernel<false>, RSL_W8_SMEM);
+            const int gx = (N + 63) / 64;
+            const RslWsSk sk =
+                rsl_ws_sk_plan(s, gx, gx * ((M + 127) / 128), K / 128, resident[dv]);
+            if (sk.D > 0)
+                gemm_q8_0_w8a8_mma_ws_kernel<false><<<(unsigned)sk.D, dim3(32, 12), RSL_W8_SMEM,
+                                                      s->stream>>>(wq, wd, xq, xs, out, M, K, N,
+                                                                   sk);
+            if (sk.S > 0)
+                gemm_q8_0_w8a8_mma_ws_kernel<true><<<(unsigned)sk.S, dim3(32, 12), RSL_W8_SMEM,
+                                                     s->stream>>>(wq, wd, xq, xs, out, M, K, N,
+                                                                  sk);
             return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
         }
     }

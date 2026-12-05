@@ -1531,6 +1531,8 @@ extern "C" {
     fn rsl_cuda_set_q4k_direct(v: c_int);
     // Force for the register-direct small-batch GEMMs (1 on / 0 staged / -1 env default).
     fn rsl_cuda_set_gemm_small_reg(v: c_int);
+    // Force the warp-specialized GEMMs' stream-K tail (1 on / 0 whole tiles / -1 env default).
+    fn rsl_cuda_set_gemm_ws_sk(v: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
     fn rsl_cuda_gemm_q4_k_group(
         s: *mut RslCudaStreamRaw,
@@ -5857,6 +5859,19 @@ pub fn set_gemm_small_reg(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_gemm_small_reg(v) }
+}
+
+/// Force the warp-specialized prefill GEMMs' stream-K tail on or off (`None` = the env
+/// default, on): with it, a launch's last partial wave of tiles is split by K across every
+/// SM. Process-global; the parity harness uses it to grade split tiles against whole ones.
+pub fn set_gemm_ws_sk(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_gemm_ws_sk(v) }
 }
 
 /// Override the Q4_K MMVQ decode rows-per-block body. `Some(4)` forces the 4-row

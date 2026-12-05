@@ -7728,7 +7728,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // the super-block kernel: the same int8 dots folded in a different f32 order, so 49..64
     // tokens get the same tolerance. The second shape set is a Qwen1.5-MoE layer's: K 2048,
     // q/k/v of 2048 rows each, and a 1408-row expert gate/up (a whole number of 64-row
-    // tiles) at the row counts its experts see.
+    // tiles) at the row counts its experts see. The stream-K tail is off here: it splits
+    // other tiles of a stacked launch than of the separate ones (gemm:ws_stream_k grades it).
+    ck::set_gemm_ws_sk(Some(false));
     let mut grp_detail: Vec<String> = Vec::new();
     let mut grp_fail: Option<(&str, String)> = None;
     let grp_cases: [(usize, usize, [usize; 3], usize); 13] = [
@@ -7886,10 +7888,134 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             }
         }
     }
+    ck::set_gemm_ws_sk(None);
     {
         let name = "gemm:q4_k_group";
         let (status, detail) = match grp_fail {
             None => ("OK", grp_detail.join("; ")),
+            Some((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
+    // gemm:ws_stream_k — the warp-specialized GEMMs' stream-K tail (RslWsSk in the .cu): a
+    // launch's last partial wave of tiles is split by K across every SM, and the last piece
+    // of each tile to finish adds up the pieces' partial sums. Only the float addition order
+    // of those tiles may change, so each launch is graded against the same launch with every
+    // tile whole, within 1e-5 of its largest output. Shapes (as split on a 48-SM GPU): the
+    // Q4_K o projection at 512 tokens (160 tiles, the last 16 split, pieces straddling two
+    // tiles), the FFN down at 128 (40 tiles, all split), a 4-tile launch whose pieces are
+    // single super-blocks, the stacked q/k launch at 512 (320 tiles, 32 split), and the two
+    // Q6_K (int8 repack) shapes, the FFN down and the v projection, at 512.
+    {
+        let name = "gemm:ws_stream_k";
+        // (kind, rows, k, n): kind 0 = one Q4_K matrix, 1 = a stacked Q4_K group, 2 = Q6_K.
+        let cases: [(u8, &[usize], usize, usize); 6] = [
+            (0, &[2560], 4096, 512),
+            (0, &[2560], 9728, 128),
+            (0, &[256], 2048, 100),
+            (1, &[4096, 1024], 2560, 512),
+            (2, &[2560], 9728, 512),
+            (2, &[1024], 2560, 512),
+        ];
+        let mut detail: Vec<String> = Vec::new();
+        let mut fail: Option<(&str, String)> = None;
+        for &(kind, ms, sk_k, sk_n) in &cases {
+            let lname = if kind == 2 { "q6_k" } else { "q4_k" };
+            let layout = LAYOUTS.iter().find(|l| l.name == lname).expect("layout");
+            let x: Vec<f32> = gen_x(sk_n * sk_k, 733);
+            let dev: Option<Vec<ck::CudaDeviceBuffer>> = ms
+                .iter()
+                .enumerate()
+                .map(|(i, &m)| {
+                    let w = gen_quant_bytes(layout, m, sk_k, 0x5C00 + i as u32);
+                    ck::CudaDeviceBuffer::from_host(&stream, &w)
+                })
+                .collect();
+            let outs: Option<Vec<ck::CudaDeviceBuffer>> = ms
+                .iter()
+                .chain(ms.iter())
+                .map(|&m| ck::CudaDeviceBuffer::alloc(&stream, sk_n * m * 4))
+                .collect();
+            let (Some(wd), Some(mut ob), Some(xb)) = (dev, outs, cu_upload_f32(&stream, &x)) else {
+                fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                break;
+            };
+            let xp = xb.as_ptr() as *const f32;
+            let op: Vec<*mut f32> = ob.iter_mut().map(|b| b.as_mut_ptr() as *mut f32).collect();
+            let nm = ms.len();
+            let wp: Vec<_> = wd.iter().map(|b| b.as_ptr()).collect();
+            // Whole tiles into the first half of `op`, stream-K into the second.
+            let mut used = true;
+            let mut err: Option<ck::CudaError> = None;
+            for (half, split) in [(0usize, false), (1, true)] {
+                ck::set_gemm_ws_sk(Some(split));
+                let o = &op[half * nm..half * nm + nm];
+                // SAFETY: device buffers sized above on `stream`.
+                let r = unsafe {
+                    match kind {
+                        0 => ck::gemm_q4_k_w8a8_tc(&stream, wp[0], xp, o[0], ms[0], sk_k, sk_n)
+                            .map(|_| true),
+                        1 => ck::gemm_q4_k_group(&stream, &wp, o, ms, xp, sk_k, sk_n, false),
+                        _ => ck::gemm_q6_k_via_q8_0(&stream, wp[0], xp, o[0], ms[0], sk_k, sk_n)
+                            .map(|_| true),
+                    }
+                };
+                ck::set_gemm_ws_sk(None);
+                match r {
+                    Ok(u) => used &= u,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = err {
+                fail = Some(("KERNEL_ERR", format!("{lname} {ms:?}x{sk_k} n={sk_n}: {e}")));
+                break;
+            }
+            if !used {
+                fail = Some((
+                    "SKIP",
+                    "grouped kernel not used here (pre-sm_80 or switched off)".into(),
+                ));
+                break;
+            }
+            let mut worst = 0f64;
+            let mut n_diff = 0usize;
+            for i in 0..nm {
+                let a = cu_download_f32(&ob[i], sk_n * ms[i]);
+                let b = cu_download_f32(&ob[nm + i], sk_n * ms[i]);
+                let scale = a.iter().fold(0f32, |s, v| s.max(v.abs())).max(1e-6);
+                for (p, q) in a.iter().zip(&b) {
+                    if p.to_bits() != q.to_bits() {
+                        n_diff += 1;
+                        // NaN-safe: a NaN difference counts as the worst.
+                        let rel = ((p - q).abs() / scale) as f64;
+                        worst = if rel.is_nan() {
+                            f64::INFINITY
+                        } else {
+                            worst.max(rel)
+                        };
+                    }
+                }
+            }
+            if worst > 1e-5 {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!(
+                        "{lname} {ms:?}x{sk_k} n={sk_n}: split tiles differ from whole ones: max {worst:.3e} of the largest output ({n_diff} values)"
+                    ),
+                ));
+                break;
+            }
+            detail.push(format!(
+                "{lname} {ms:?}x{sk_k} n={sk_n}: within {worst:.1e} ({n_diff} values differ)"
+            ));
+        }
+        let (status, detail) = match fail {
+            None => ("OK", detail.join("; ")),
             Some((st, d)) => (st, d),
         };
         cu_emit(name, status, &detail);

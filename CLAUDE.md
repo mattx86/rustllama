@@ -569,6 +569,17 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   stage — cp.async + scale decode — and 8 consumer warps only compute, handing 3 stage
   buffers over through named barriers; 128x64 tiles; same group modes / epilogues; bit-
   identical; the FFN call 561 -> 442 us; prefill 128 tokens 30.5 -> 24.4 ms, 2048: 362 -> 343).
+- `RUSTLLAMA_GEMM_WS_SK=0` — keep every tile of the warp-specialized GEMMs (Q4_K and the Q6_K
+  int8 repack) whole. Default: they run one block per SM, so when a launch's last wave holds
+  at most half as many tiles as SMs (`RUSTLLAMA_GEMM_WS_SK_MAX=<percent>`, default 50), those
+  tiles' K-loops are split evenly across every SM in a second, STREAM-K launch (`RslWsSk`):
+  each piece stores its partial sums and the last piece of a tile to finish adds them up in
+  piece order (deterministic) and stores the tile. Not for the SwiGLU launch (its quantizing
+  epilogue needs whole tiles). Only the split tiles' float addition order changes — graded
+  within 1e-5 by `gemm:ws_stream_k`. Qwen3-4B on an RTX 3070 Ti: pp320 54.6 -> 50.9 ms, pp384
+  61.8 -> 60.2, pp512 83.6 -> 81.0, pp640 103.1 -> 101.1. A 2/3-full last wave gained nothing
+  (it already runs faster per tile, fewer SMs contending) and the stream-K blocks in the
+  whole-tile kernel cost its loop code, hence a separate `SK = true` instantiation and launch.
 - `RUSTLLAMA_GEMM_Q4K_GROUP=0` — one prefill GEMM launch per Q4_K matrix again (default:
   where the super-block kernel runs, q/k/v that are Q4_K go in one launch and gate + up
   in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
