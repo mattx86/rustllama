@@ -496,6 +496,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_KV_GATHER=0` — step the CUDA decode step graph's per-token
   K/V host drain back to two strided copies per layer (default: one captured
   gather node + one D2H).
+- `RUSTLLAMA_DECODE_KV_SCATTER_ASYNC=0` — scatter that drained K/V into the host caches
+  in line again (default: f32 / f16 host slabs are written on the drain helper while the
+  next pipeline stage and the LM head run — only `hidden` is copied before the step
+  returns; the decode forward joins it as it returns, `DecodeKvDrainGuard`; packed q8_0 /
+  q4_0 slabs stay in line). The drain went 76 -> 4.5 us a stage call; Qwen1.5-MoE 2-GPU
+  decode 211.6 -> 213.8 tok/s, dense Qwen3-4B 156.0 -> 156.7.
 - `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 32 tokens or fewer on the staged
   short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
@@ -614,7 +620,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   the same bits — one 256-thread block on one SM was 45 us a layer) and the Q8_0 / Q5_0 /
   Q4_0 expert downs 8 lanes a block, two rows a warp (`moe_step_down_q32_kernel`,
   reassociated; the lane-per-weight form was load-pipe bound, 68 → 30 us): 154 → 206
-  tok/s (llama.cpp 219).
+  tok/s (llama.cpp 219). The Q4_K expert gate/up runs in the MMVQ layout, two rows of
+  gate and up a 4-warp block (`moe_step_gate_up_mmvq_kernel`; 36.3 → 30.7 us a layer;
+  `RUSTLLAMA_MOE_GU_ROWS=0` the warp-per-row kernel again, `1|2|4` the rows a block):
+  206 → 211.
   Pipeline stages are now split BUDGET-PROPORTIONALLY (`balance_stages` in
   `multi_gpu.rs`; the greedy fill packed GPU 0 to its budget and OOM'd it), and a
   weight the plan puts on another GPU never falls through to GPU 0's cache

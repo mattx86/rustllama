@@ -12404,6 +12404,10 @@ impl LlamaModel {
         // RUSTLLAMA_PHASE_PROFILE host buckets for the decode token (10..=13).
         let mut hmark = rustllama_kernels_cuda::phase_prof::host_mark();
         let mut hwall = hmark;
+        // The decode step graph leaves each stage's K/V scatter into the host caches
+        // running behind the next stage and the LM head; this waits for it as the
+        // forward returns (declared first, dropped last).
+        let _kv_drain = crate::accel::DecodeKvDrainGuard;
 
         // Take ownership of each scratch buffer for the duration
         // of this call so the body's `&mut buf` / `&buf` patterns
@@ -12676,6 +12680,7 @@ impl LlamaModel {
                             cfg.rms_eps,
                             *dev,
                             staged,
+                            true,
                         ) {
                             break;
                         }

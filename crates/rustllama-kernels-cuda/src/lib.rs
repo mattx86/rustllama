@@ -3287,6 +3287,77 @@ struct KvDrainJob {
     codec: Option<(CodecPtr, CodecPtr)>,
     at0: usize,
     at_pitch: usize,
+    /// The decode step's K/V scatter instead (host only — the rows are already on the
+    /// host): every other field is unused.
+    scatter: Option<Box<DecodeScatter>>,
+}
+
+/// A host K/V slab the decode scatter writes, as raw parts — the job holds it past the
+/// borrow it came from, and is joined before the slab is touched again (`DecodeScatter`).
+/// Plain slabs only (a packed slab's codec does not outlive the call).
+#[derive(Clone, Copy)]
+enum RawHostKv {
+    F32(usize, usize),
+    F16(usize, usize),
+}
+
+impl RawHostKv {
+    fn of(kv: &mut HostKv<'_>) -> Self {
+        match kv {
+            HostKv::F32(s) => Self::F32(s.as_mut_ptr() as usize, s.len()),
+            HostKv::F16(s) => Self::F16(s.as_mut_ptr() as usize, s.len()),
+            HostKv::Coded(_) => unreachable!("the decode scatter takes plain slabs"),
+        }
+    }
+    /// # Safety
+    /// The slab is alive and nothing else touches it until the job is joined.
+    unsafe fn store(self, at: usize, src: &[u8], src_f16: bool) {
+        match self {
+            Self::F32(p, n) => HostKv::F32(std::slice::from_raw_parts_mut(p as *mut f32, n))
+                .store_from_device(at, src, src_f16),
+            Self::F16(p, n) => HostKv::F16(std::slice::from_raw_parts_mut(p as *mut u16, n))
+                .store_from_device(at, src, src_f16),
+        }
+    }
+}
+
+/// The decode step's K/V rows — staged on the host by the gather drain, K then V per
+/// layer, head-major, in the mirror's element type — into each layer's host slab at
+/// `pos`. 2 * layers * kv heads rows, each in its own page of a large slab: ~200 ns a
+/// row in cache and TLB misses — 76 us a 12-layer stage, which the next pipeline stage
+/// (or the LM head) waited on. On the drain helper it overlaps them.
+struct DecodeScatter {
+    /// The staging (the cache's `step_kv_host`, untouched until the job is joined).
+    stage: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_kv: usize,
+    max_ctx: usize,
+    pos: usize,
+    mirror_f16: bool,
+    targets: Vec<(RawHostKv, RawHostKv)>,
+}
+
+impl DecodeScatter {
+    /// # Safety
+    /// As [`RawHostKv::store`]; `stage` holds `2 * targets.len() * d_kv` elements.
+    unsafe fn run(&self) {
+        let me = if self.mirror_f16 { 2 } else { 4 };
+        let st = std::slice::from_raw_parts(
+            self.stage as *const u8,
+            2 * self.targets.len() * self.d_kv * me,
+        );
+        let row = self.head_dim * me;
+        for (i, (kt, vt)) in self.targets.iter().enumerate() {
+            for h in 0..self.n_kv_heads {
+                let dst = (h * self.max_ctx + self.pos) * self.head_dim;
+                let ks = (2 * i * self.d_kv + h * self.head_dim) * me;
+                let vs = ks + self.d_kv * me;
+                kt.store(dst, &st[ks..ks + row], self.mirror_f16);
+                vt.store(dst, &st[vs..vs + row], self.mirror_f16);
+            }
+        }
+    }
 }
 
 /// Completion slot shared by the drain worker and the block: `None` = a job is running.
@@ -3313,6 +3384,15 @@ impl KvDrainWorker {
                 // Exits when the cache (the only sender) is dropped.
                 let mut packed_stage: Vec<u16> = Vec::new();
                 while let Ok(j) = rx.recv() {
+                    if let Some(sc) = j.scatter {
+                        // SAFETY: the cache keeps the staging and the caller the slabs
+                        // alive and untouched until this job is joined.
+                        unsafe { sc.run() };
+                        let (m, cv) = &*slot;
+                        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
+                        cv.notify_all();
+                        continue;
+                    }
                     if let Some((ck, cv)) = j.codec {
                         // Packed host slabs: one contiguous D2H of the f16 staging,
                         // then the encode — both off the block's critical path.
@@ -3421,6 +3501,20 @@ impl Drop for KvDrainJoin {
             let _ = Self::wait(&d);
         }
     }
+}
+
+/// `RUSTLLAMA_DECODE_KV_SCATTER_ASYNC=0` keeps the decode step's K/V scatter into the
+/// host slabs in line (default: on the drain helper, where the caller joins it).
+fn decode_kv_scatter_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_DECODE_KV_SCATTER_ASYNC").map_or(true, |v| v != "0")
+    })
+}
+
+/// The decode scatter has a K and a V slab for every layer of the step.
+fn targets_ok(n_layers: usize, nk: usize, nv: usize) -> bool {
+    nk >= n_layers && nv >= n_layers
 }
 
 /// `RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC=0` steps the prefill K/V host-cache drain back
@@ -7836,6 +7930,13 @@ pub struct CudaMatvecCache {
     step_wid_memo: Option<(u64, u64, u64)>,
     step_kv_host: Vec<u32>,
     step_kv_gather_live: bool,
+    /// The last decode step's K/V scatter on the drain helper (reads `step_kv_host`,
+    /// writes the caller's host slabs) — joined before the next step / prefill job /
+    /// mirror re-seed on this cache, and by the caller before the token ends.
+    decode_drain: Option<KvDrainJoin>,
+    /// The caller joins [`Self::join_decode_drain`] before the host slabs are touched
+    /// again: the decode step may leave its scatter running (`set_decode_scatter_async`).
+    decode_scatter_async: bool,
     /// Host-KV identity epoch the device KV mirrors were last validated under (see
     /// [`Self::sync_attn_kv`]). 0 = never bound.
     attn_kv_epoch: u64,
@@ -8265,6 +8366,8 @@ impl CudaMatvecCache {
             weights_epoch: 0,
             step_wid_memo: None,
             step_kv_host: Vec::new(),
+            decode_drain: None,
+            decode_scatter_async: false,
             step_kv_gather_live: false,
             attn_kv_epoch: 0,
             attn_graph_exec: Vec::new(),
@@ -9596,7 +9699,27 @@ impl CudaMatvecCache {
     /// many positions of the live sequence, so anything past it in the mirror is stale.
     /// Without this, a prompt served from the cross-request prefix-cache pool decoded against
     /// the PREVIOUS request's K/V (same prompt, temp 0, answer mixed with another prompt).
+    /// Let the next decode steps leave their K/V scatter into the host slabs running
+    /// on the drain helper. The caller then MUST call [`Self::join_decode_drain`]
+    /// before it touches or releases those slabs (the decode forward joins at its end).
+    pub fn set_decode_scatter_async(&mut self, on: bool) {
+        self.decode_scatter_async = on;
+    }
+
+    /// A decode step's K/V scatter is still running (see [`Self::join_decode_drain`]).
+    pub fn decode_drain_pending(&self) -> bool {
+        self.decode_drain.is_some()
+    }
+
+    /// Wait for the last decode step's K/V scatter (no-op when none is running).
+    pub fn join_decode_drain(&mut self) {
+        if let Some(mut j) = self.decode_drain.take() {
+            j.finish();
+        }
+    }
+
     pub fn sync_attn_kv(&mut self, epoch: u64, cap: Option<usize>) {
+        self.join_decode_drain();
         if self.attn_kv_epoch != epoch {
             self.attn_kv_epoch = epoch;
             for v in self.attn_valid_len.iter_mut() {
@@ -11183,7 +11306,9 @@ impl CudaMatvecCache {
                 codec: k_cache.codec_ptr().zip(v_cache.codec_ptr()),
                 at0: kv_len_base * head_dim,
                 at_pitch: max_ctx * head_dim,
+                scatter: None,
             };
+            self.join_decode_drain();
             if let Some(j) = self
                 .prefill_drain_worker
                 .as_ref()
@@ -12433,6 +12558,8 @@ impl CudaMatvecCache {
         max_ctx: usize,
         rms_eps: f32,
     ) -> bool {
+        // The previous step's scatter reads `step_kv_host`, which this step refills.
+        self.join_decode_drain();
         let mut dmark = phase_prof::host_mark(); // RUSTLLAMA_PHASE_PROFILE host buckets
                                                  // W4A8 per the pushed verdict (or the A/B override); its int8 scratch is
                                                  // pre-sized at the pre-capture point below.
@@ -12992,6 +13119,65 @@ impl CudaMatvecCache {
                 }
             }
             let base = self.step_kv_host.as_ptr();
+            let hid: &[f32] = unsafe {
+                std::slice::from_raw_parts((base as *const f32).add(stage_bytes / 4), d_model)
+            };
+            hidden.copy_from_slice(hid);
+            // The rows into the host slabs on the drain helper where the caller joins
+            // it (`set_decode_scatter_async`): the next stage / the LM head need only
+            // `hidden`. Plain slabs only — they belong to the caller's KV cache, while a
+            // packed slab's codec is the per-call `HostKv`'s and goes with it.
+            // RUSTLLAMA_DECODE_KV_SCATTER_ASYNC=0 keeps it in line.
+            if self.decode_scatter_async
+                && decode_kv_scatter_async()
+                && targets_ok(n_layers, k_caches.len(), v_caches.len())
+                && k_caches
+                    .iter()
+                    .chain(v_caches.iter())
+                    .all(|c| !c.is_coded())
+            {
+                if self.prefill_drain_worker.is_none() {
+                    self.prefill_drain_worker = KvDrainWorker::spawn();
+                }
+                let targets: Vec<(RawHostKv, RawHostKv)> = k_caches
+                    .iter_mut()
+                    .zip(v_caches.iter_mut())
+                    .take(n_layers)
+                    .map(|(k, v)| (RawHostKv::of(k), RawHostKv::of(v)))
+                    .collect();
+                let job = KvDrainJob {
+                    raw: 0,
+                    sk: 0,
+                    sv: 0,
+                    kp: 0,
+                    vp: 0,
+                    pitch: 0,
+                    row: 0,
+                    heads: 0,
+                    codec: None,
+                    at0: 0,
+                    at_pitch: 0,
+                    scatter: Some(Box::new(DecodeScatter {
+                        stage: base as usize,
+                        n_kv_heads,
+                        head_dim,
+                        d_kv,
+                        max_ctx,
+                        pos,
+                        mirror_f16: self.kv_mirror_f16,
+                        targets,
+                    })),
+                };
+                if let Some(j) = self
+                    .prefill_drain_worker
+                    .as_ref()
+                    .and_then(|w| w.submit(job))
+                {
+                    self.decode_drain = Some(j);
+                    phase_prof::host_lap(&mut dmark, 8);
+                    return true;
+                }
+            }
             // Staging row b = 2*i (K) / 2*i+1 (V), head-major [h, e], in the MIRROR's
             // element type; the host cache row is [(h*max_ctx + pos)*head_dim ..]
             // [..head_dim] in the HOST slab's — a plain copy when they match (f16 mirror
@@ -13009,10 +13195,6 @@ impl CudaMatvecCache {
                     v_caches[i].store_from_device(dst, &st[vs..vs + head_dim * me], mirror_f16);
                 }
             }
-            let hid: &[f32] = unsafe {
-                std::slice::from_raw_parts((base as *const f32).add(stage_bytes / 4), d_model)
-            };
-            hidden.copy_from_slice(hid);
             phase_prof::host_lap(&mut dmark, 8);
             return true;
         }

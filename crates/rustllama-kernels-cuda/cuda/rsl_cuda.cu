@@ -10439,6 +10439,102 @@ __global__ void moe_step_gate_up_kernel(const unsigned char *const *__restrict__
     if (lane == 0) ff[(size_t)j * d_ff + r] = g / (1.0f + expf(-g)) * u;
 }
 
+// moe_step_gate_up_kernel for Q4_K experts on the dense decode MMVQ layout: a 4-warp block
+// per R rows of one pick, its R gate rows and R up rows (2R weight streams) sharing each
+// activation float4 and its sums; 16 threads a super-block, 16 weights a thread (the scale
+// decode amortized over twice the weights of the warp-per-row form, which ran 36 us for
+// ~13 MB a layer on Qwen1.5-MoE). The per-thread sums are q4k_mmvq_partial_rows' — so
+// reassociated vs the warp-per-row form; graded by `step:moe`.
+template <int R>
+__global__ void __launch_bounds__(128)
+    moe_step_gate_up_mmvq_kernel(const unsigned char *const *__restrict__ gate_tab,
+                                 const unsigned char *const *__restrict__ up_tab,
+                                 const int *__restrict__ ids, const float *__restrict__ x,
+                                 float *__restrict__ ff, int d_ff, int d_model) {
+    constexpr int NW = 4;
+    __shared__ float part[2 * R * NW];
+    const int j = blockIdx.y, r0 = blockIdx.x * R, nrows = min(R, d_ff - r0);
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int t = tid & 15, g = t >> 2, jq = t & 3;
+    const int bpr = d_model / 256;
+    const size_t rstride = (size_t)bpr * 144;
+    const int e = ids[j];
+    const unsigned char *wg = gate_tab[e] + (size_t)r0 * rstride;
+    const unsigned char *wu = up_tab[e] + (size_t)r0 * rstride;
+    float acc[2 * R];
+#pragma unroll
+    for (int r = 0; r < 2 * R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 4; b < bpr; b += 2 * NW) {
+        const float *xb = x + b * 256 + g * 64 + jq * 4;
+        const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+        const float4 a1 = *reinterpret_cast<const float4 *>(xb + 16);
+        const float4 a2 = *reinterpret_cast<const float4 *>(xb + 32);
+        const float4 a3 = *reinterpret_cast<const float4 *>(xb + 48);
+        const float al[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float ah[8] = {a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+        float slo = 0.0f, shi = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            slo += al[k];
+            shi += ah[k];
+        }
+#pragma unroll
+        for (int r = 0; r < 2 * R; ++r) {
+            const int rr = (r % R) < nrows ? (r % R) : nrows - 1; // tail rows: the last again
+            const unsigned char *blk = (r < R ? wg : wu) + (size_t)rr * rstride + (size_t)b * 144;
+            const unsigned int ddm = *reinterpret_cast<const unsigned int *>(blk);
+            const float d = rsl_f16_bits_to_f32((unsigned short)(ddm & 0xFFFFu));
+            const float dmin = rsl_f16_bits_to_f32((unsigned short)(ddm >> 16));
+            unsigned char sc0, mn0, sc1, mn1;
+            q4k_get_scale_min(blk + 4, 2 * g, sc0, mn0);
+            q4k_get_scale_min(blk + 4, 2 * g + 1, sc1, mn1);
+            const unsigned char *qs = blk + 16 + g * 32 + jq * 4;
+            const unsigned int q0 = *reinterpret_cast<const unsigned int *>(qs);
+            const unsigned int q1 = *reinterpret_cast<const unsigned int *>(qs + 16);
+            float dlo = 0.0f, dhi = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned int qw = (k < 4) ? q0 : q1;
+                const unsigned int qb = (qw >> ((k & 3) * 8)) & 0xFFu;
+                dlo += (float)(qb & 0x0F) * al[k];
+                dhi += (float)(qb >> 4) * ah[k];
+            }
+            acc[r] += d * ((float)sc0 * dlo + (float)sc1 * dhi) -
+                      dmin * ((float)mn0 * slo + (float)mn1 * shi);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2 * R; ++r) {
+        float a = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+        if (threadIdx.x == 0) part[r * NW + threadIdx.y] = a;
+    }
+    __syncthreads();
+    if (tid < nrows) {
+        float gs = 0.0f, us = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) {
+            gs += part[tid * NW + i];
+            us += part[(R + tid) * NW + i];
+        }
+        ff[(size_t)j * d_ff + r0 + tid] = gs / (1.0f + expf(-gs)) * us;
+    }
+}
+
+// RUSTLLAMA_MOE_GU_ROWS=0 runs the Q4_K expert gate/up warp-per-row again; 1 / 2 / 4 sets
+// the MMVQ form's rows a block. Default 2 — Qwen1.5-MoE on an RTX 3070 Ti, us a layer:
+// warp-per-row 36.3, 1 row 32.7, 2 rows 30.7, 4 rows 36.8 (8 weight streams: registers).
+static int rsl_moe_gu_rows() {
+    static int r = -1;
+    if (r < 0) {
+        const char *e = std::getenv("RUSTLLAMA_MOE_GU_ROWS");
+        const int v = e ? std::atoi(e) : 2;
+        r = (v == 0 || v == 1 || v == 2 || v == 4) ? v : 2;
+    }
+    return r;
+}
+
 // Picked experts' down rows, weighted and summed in pick order, plus the shared
 // expert's (optionally sigmoid-gated) output, added into the residual:
 //   hidden[c] += (Σ_j w_j · down_j[c]·ff_j) + scale · shared_out[c]
@@ -10592,7 +10688,20 @@ extern "C" int rsl_cuda_moe_step_gate_up(rsl_cuda_stream *s, int kind, const voi
     typedef const unsigned char *const *tab_t;
     tab_t g = (tab_t)gate_tab, u = (tab_t)up_tab;
     switch (kind) {
-    case 0: moe_step_gate_up_kernel<0><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
+    case 0:
+        if (d_model % 256 == 0 && rsl_moe_gu_rows() > 0) {
+            const int R = rsl_moe_gu_rows();
+            const dim3 g2((unsigned)((d_ff + R - 1) / R), (unsigned)top_k), b2(32, 4);
+            if (R == 4)
+                moe_step_gate_up_mmvq_kernel<4><<<g2, b2, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model);
+            else if (R == 2)
+                moe_step_gate_up_mmvq_kernel<2><<<g2, b2, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model);
+            else
+                moe_step_gate_up_mmvq_kernel<1><<<g2, b2, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model);
+        } else {
+            moe_step_gate_up_kernel<0><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model);
+        }
+        break;
     case 1: moe_step_gate_up_kernel<1><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
     case 2: moe_step_gate_up_kernel<2><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
     case 3: moe_step_gate_up_kernel<3><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;

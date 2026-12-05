@@ -13405,6 +13405,35 @@ pub fn make_step_moe<'a>(
     })
 }
 
+/// Devices (bit = CUDA index) whose last decode step left its K/V scatter running.
+static DECODE_DRAIN_PENDING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Wait for every decode step's K/V scatter into the host caches (see
+/// [`try_decode_step_cuda_graph_f32`]'s `defer_kv_scatter`).
+pub fn cuda_join_decode_drains() {
+    let mut m = DECODE_DRAIN_PENDING.swap(0, std::sync::atomic::Ordering::AcqRel);
+    while m != 0 {
+        let dev = m.trailing_zeros();
+        m &= m - 1;
+        if let Some(c) = cuda_cache_for(dev) {
+            if let Ok(mut g) = c.lock() {
+                g.join_decode_drain();
+            }
+        }
+    }
+}
+
+/// Held by a decode forward that lets its steps defer their K/V scatter: dropping it
+/// (on every exit path) waits for them, so nothing outside the forward sees a host
+/// cache being written.
+pub struct DecodeKvDrainGuard;
+
+impl Drop for DecodeKvDrainGuard {
+    fn drop(&mut self) {
+        cuda_join_decode_drains();
+    }
+}
+
 /// T2 (B1) — drive the whole-decode-step CUDA graph for all dense `layers`. Gated
 /// AND with the two per-layer graph verdicts + `cuda_active()` + no-streaming;
 /// fail-closed ⇒ `false` ⇒ the caller runs the existing per-layer ladder. On
@@ -13430,6 +13459,9 @@ pub fn try_decode_step_cuda_graph_f32(
     // whole model on the default device.
     device: u32,
     staged: bool,
+    // The caller holds a [`DecodeKvDrainGuard`] until it is done with the host caches:
+    // the step may leave its K/V scatter into them running on the drain helper.
+    defer_kv_scatter: bool,
 ) -> bool {
     // Gate on the STEP verdict alone (+ cuda_active + not-streaming). The step
     // graph is SELF-CONTAINED — it captures the full attn+FFN chain itself
@@ -13489,12 +13521,17 @@ pub fn try_decode_step_cuda_graph_f32(
     ck::set_q4k_rows(Some(if q4k_rows4_enabled() { 4 } else { 2 }));
     // Q4_K W4A8 decode matvecs (lossy, verdict-gated): pushed before capture likewise.
     g.set_q4k_w4a8_allowed(q4k_w4a8_enabled());
+    g.set_decode_scatter_async(defer_kv_scatter);
     let ok = unsafe {
         g.decode_step_graph_f32(
             layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model, pos,
             max_ctx, rms_eps,
         )
     };
+    g.set_decode_scatter_async(false);
+    if g.decode_drain_pending() && device < 32 {
+        DECODE_DRAIN_PENDING.fetch_or(1 << device, std::sync::atomic::Ordering::AcqRel);
+    }
     ck::phase_prof::host_lap(&mut hmark, 9);
     if ok {
         note_dev_step_hit();
