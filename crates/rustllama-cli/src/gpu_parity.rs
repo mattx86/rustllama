@@ -7600,6 +7600,124 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         *counts.entry(status).or_default() += 1;
     }
 
+    // moe:dev_sort — a MoE prefill layer's rows sorted by expert on the device must be the
+    // host counting sort exactly: perm, combine, and the tile records (expert id, first
+    // row, rows <= 16) followed by empty records. Skewed picks (a hot expert past several
+    // tiles, cold ones absent) over 60 experts, top-4, at 1 / 37 / 512 tokens.
+    {
+        let name = rustllama_tuner::VERDICT_MOE_DEV_SORT;
+        let mut res: Result<String, (&'static str, String)> = Ok(String::new());
+        'sort: for n in [1usize, 37, 512] {
+            const NE: usize = 60;
+            const TK: usize = 4;
+            let nk = n * TK;
+            let max_tiles = nk.div_ceil(16) + NE;
+            // Picks: distinct per row, skewed toward low experts.
+            let mut ids = vec![0i32; nk];
+            let mut st = 0x9E37_79B9u32 ^ n as u32;
+            for r in 0..n {
+                let mut j = 0;
+                while j < TK {
+                    st ^= st << 13;
+                    st ^= st >> 17;
+                    st ^= st << 5;
+                    let u = (st % 97) as usize;
+                    let e = (u * u / 97 % NE) as i32;
+                    if !ids[r * TK..r * TK + j].contains(&e) {
+                        ids[r * TK + j] = e;
+                        j += 1;
+                    }
+                }
+            }
+            // Host reference.
+            let mut start = vec![0usize; NE + 1];
+            for &e in &ids {
+                start[e as usize + 1] += 1;
+            }
+            for e in 0..NE {
+                start[e + 1] += start[e];
+            }
+            let (mut perm, mut comb) = (vec![0i32; nk], vec![0i32; nk]);
+            let mut fill = start.clone();
+            for (i, &e) in ids.iter().enumerate() {
+                let row = fill[e as usize];
+                fill[e as usize] += 1;
+                perm[row] = (i / TK) as i32;
+                comb[i] = row as i32;
+            }
+            let mut tiles: Vec<i32> = Vec::new();
+            for e in 0..NE {
+                let c = start[e + 1] - start[e];
+                let mut r = 0;
+                while r < c {
+                    let k = (c - r).min(16);
+                    tiles.extend_from_slice(&[e as i32, (start[e] + r) as i32, k as i32, 0]);
+                    r += k;
+                }
+            }
+            let n_real = tiles.len() / 4;
+            tiles.resize(max_tiles * 4, 0);
+            let ib = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
+            let (Some(db), Some(pb), Some(cb), Some(tb)) = (
+                ck::CudaDeviceBuffer::from_host(&stream, &ib(&ids)),
+                ck::CudaDeviceBuffer::alloc(&stream, nk * 4),
+                ck::CudaDeviceBuffer::alloc(&stream, nk * 4),
+                // Pre-filled with junk: the empty records must be written.
+                ck::CudaDeviceBuffer::from_host(&stream, &vec![0x5Au8; max_tiles * 16]),
+            ) else {
+                res = Err(("KERNEL_ERR", "device-alloc-failed".into()));
+                break 'sort;
+            };
+            // SAFETY: the buffers above, sized for nk picks / max_tiles records.
+            let r = unsafe {
+                ck::moe_sort_rows(
+                    &stream,
+                    db.as_ptr() as *const i32,
+                    nk,
+                    TK,
+                    NE,
+                    pb.as_ptr() as *mut i32,
+                    cb.as_ptr() as *mut i32,
+                    tb.as_ptr() as *mut i32,
+                    max_tiles,
+                )
+            };
+            if let Err(e) = r {
+                res = Err(("KERNEL_ERR", format!("{e}")));
+                break 'sort;
+            }
+            let dl = |b: &ck::CudaDeviceBuffer, len: usize| -> Vec<i32> {
+                cu_download_f32(b, len)
+                    .iter()
+                    .map(|v| v.to_bits() as i32)
+                    .collect()
+            };
+            let (gp, gc, gt) = (dl(&pb, nk), dl(&cb, nk), dl(&tb, max_tiles * 4));
+            if gp != perm || gc != comb || gt != tiles {
+                let diff = |a: &[i32], b: &[i32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+                res = Err((
+                    "MISCOMPUTE",
+                    format!(
+                        "{n} tokens: perm {} / comb {} / tile ints {} differ",
+                        diff(&gp, &perm),
+                        diff(&gc, &comb),
+                        diff(&gt, &tiles)
+                    ),
+                ));
+                break 'sort;
+            }
+            if let Ok(d) = res.as_mut() {
+                d.push_str(&format!("{n} tok exact ({n_real} tiles); "));
+            }
+        }
+        let (status, detail) = match res {
+            Ok(d) => ("OK", d),
+            Err((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
     // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in
     // registers) must give exactly the bits of one launch per matrix (+ silu_mul). Row
     // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.

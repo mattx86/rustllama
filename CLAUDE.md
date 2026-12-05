@@ -645,6 +645,17 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   warp-private slab — word-aligned loads funnel-shifted, Q5_0's high bits and −16 rebuilt
   four values at a time; no repacked copy). LOSSY (int8 activations), graded against the
   f32 GEMM over int8-round-tripped activations; pp128 86 → 38 ms, pp512 211 → 96 ms.
+  `RUSTLLAMA_MOE_DEV_SORT=0|1` — sort the layer's rows by expert on the host again / force
+  the device sort (default: the `moe:dev_sort` verdict, exact vs the host counting sort;
+  only where both expert GEMMs run grouped): `moe_sort_rows_kernel` writes perm / combine /
+  the grouped launches' tiles (padded with empty records, so no count comes back), the
+  layer never syncs, and the picks reach the expert-usage sidecar by an async download
+  read a layer later — the per-layer picks download, host sort and table uploads stalled
+  behind the K/V drain (~650 us of idle GPU a layer). The prefill router
+  (`moe_route_rows_kernel`) runs 8 rows a block, an 8x8 register tile of logits a warp,
+  router + rows cp.async-staged, top-k a warp per row — the same bits as the decode
+  step's one-block-per-row router (176 → 53 us a 512-token layer). pp512 96 → 78 ms
+  (llama.cpp ~80), pp128 38 → 32 ms.
 - (Removed) `RUSTLLAMA_FP4_TC` / `_FP8_WGMMA` / `_FP8_WGMMA_TMA` / `_SYCL_XMX`:
   the Blackwell/Hopper tensor-core + Intel XMX/DPAS GEMM paths now **auto-enable
   per device** via an on-device self-check (`tune --validate-kernels` →

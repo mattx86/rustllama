@@ -2775,6 +2775,7 @@ __global__ void __launch_bounds__(128)
     __shared__ float As[BK][BM + 1];
     __shared__ float Bs[BK][BN + 1];
     const int4 rec = mt[blockIdx.y];
+    if (rec.z <= 0) return; // an empty record past the device sort's tiles (whole block)
     const unsigned char *w = wtab[rec.x];
     const int N = rec.z;
     const int rowBase = blockIdx.x * BM;
@@ -4888,6 +4889,7 @@ __global__ void __launch_bounds__(64)
                    : ZS ? ((int)blockIdx.x - bxl * nz) * CF * 8
                         : (int)blockIdx.z * CF * 8;
     const int N = MOE ? mrec.z : min(Nt - t0, CF * 8);
+    if (MOE && N <= 0) return; // an empty record past the device sort's tiles
     xq += (size_t)t0 * K;
     xs += (size_t)t0 * (K / 32);
     xsum += (size_t)t0 * (K / 32);
@@ -5856,6 +5858,7 @@ __global__ void __launch_bounds__(64)
     __shared__ __align__(16) signed char Ws[32][SP];
     __shared__ __align__(16) float Ds[32][4];
     const int4 rec = mt[blockIdx.y];
+    if (rec.z <= 0) return; // an empty record past the device sort's tiles
     const unsigned char *w = wtab[rec.x];
     const int t0 = rec.y, N = rec.z;
     xq += (size_t)t0 * K;
@@ -6005,6 +6008,15 @@ __global__ void __launch_bounds__(64)
                 const int ng = cf * 8 + t4 * 2 + (e & 1);
                 if (mg < M && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
             }
+}
+
+// 1 where rsl_cuda_moe_gemm_q4k_pair runs on this stream's device (sm_80+, the direct Q4_K
+// kernels on): the device-sorted MoE prefill path needs to know before it commits.
+extern "C" int rsl_cuda_moe_grouped_ok(rsl_cuda_stream *s) {
+    if (!s) return 0;
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    return (cc >= 8 && rsl_q4k_direct_on() && rsl_q4k_fast_on()) ? 1 : 0;
 }
 
 // fmt 0 = Q8_0, 1 = Q5_0; x [rows, K] expert-sorted f32 (quantized here, one pass for all
@@ -7392,6 +7404,13 @@ extern "C" float rsl_cuda_event_elapsed_ms(void *a, void *b) {
 }
 extern "C" void rsl_cuda_event_destroy(void *e) {
     if (e) cudaEventDestroy((cudaEvent_t)e);
+}
+extern "C" int rsl_cuda_event_query(void *e) {
+    if (!e) return -1;
+    const cudaError_t r = cudaEventQuery((cudaEvent_t)e);
+    if (r == cudaSuccess) return 1;
+    if (r == cudaErrorNotReady) return 0;
+    return -1;
 }
 
 // Grid-stride float4 copy — the peak-DRAM-bandwidth micro-benchmark for the
@@ -9987,12 +10006,86 @@ static int rsl_moe_kind_epb(int kind) {
 
 #define RSL_MOE_TOPK_MAX 16
 
-// Router + top-k (one block). Warps form the n_exp router logits (and the shared
-// expert's sigmoid gate, when given) from the post-attention norm `x`; thread 0
-// then applies the gating (softmax over all experts, or a per-expert sigmoid),
-// picks the top-k by selection score (score + optional selection bias; ties to
-// the lower index — the CPU route_topk_into_spec order), writes each pick's
-// routing score as its weight, renormalizes the picks (norm_topk) and scales them.
+// One row's gating + top-k over its router logits `score` ([n_exp], overwritten), run by
+// ONE WARP (every lane calls it): the gating (softmax over all experts, or a per-expert
+// sigmoid), the top-k by selection score (score + optional selection bias; ties to the
+// lower index — the CPU route_topk_into_spec order), each pick's routing score as its
+// weight, the picks renormalized (norm_topk) and scaled. The bits of a serial pass by one
+// thread: the gating is per expert, the softmax max is order-free, its sum runs on lane 0
+// in expert order, and each pick is a warp argmax that breaks ties to the lower index —
+// the first maximum. (One thread doing it all was ~10 us of serial shared-memory latency
+// per launch.)
+__device__ __forceinline__ void moe_topk_row_warp(float *score, int n_exp, int top_k,
+                                                  int gating_sigmoid, int norm_topk,
+                                                  float wscale,
+                                                  const float *__restrict__ sel_bias,
+                                                  int *ids, float *wts) {
+    const int lane = threadIdx.x & 31;
+    if (gating_sigmoid) {
+        for (int e = lane; e < n_exp; e += 32) score[e] = 1.0f / (1.0f + expf(-score[e]));
+    } else {
+        float mx = -INFINITY;
+        for (int e = lane; e < n_exp; e += 32) mx = fmaxf(mx, score[e]);
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        for (int e = lane; e < n_exp; e += 32) score[e] = expf(score[e] - mx);
+        __syncwarp();
+        float sum = 0.0f;
+        if (lane == 0)
+            for (int e = 0; e < n_exp; ++e) sum += score[e];
+        sum = __shfl_sync(0xffffffffu, sum, 0);
+        if (sum > 0.0f) {
+            const float inv = 1.0f / sum;
+            for (int e = lane; e < n_exp; e += 32) score[e] *= inv;
+        }
+    }
+    __syncwarp();
+    int pick[RSL_MOE_TOPK_MAX];
+    float wsum = 0.0f;
+    for (int j = 0; j < top_k; ++j) {
+        int best = -1;
+        float bv = -INFINITY;
+        for (int e = lane; e < n_exp; e += 32) {
+            bool taken = false;
+            for (int t = 0; t < j; ++t) taken |= (pick[t] == e);
+            if (taken) continue;
+            const float s = score[e] + (sel_bias ? sel_bias[e] : 0.0f);
+            if (best < 0 || s > bv) {
+                best = e;
+                bv = s;
+            }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oe = __shfl_xor_sync(0xffffffffu, best, o);
+            if (oe >= 0 && (best < 0 || ov > bv || (ov == bv && oe < best))) {
+                best = oe;
+                bv = ov;
+            }
+        }
+        pick[j] = best;
+        wsum += score[best];
+    }
+    if (lane != 0) return;
+    const float inv = (norm_topk && wsum > 0.0f) ? 1.0f / wsum : 1.0f;
+    for (int j = 0; j < top_k; ++j) {
+        float w = score[pick[j]];
+        if (norm_topk && wsum > 0.0f) w *= inv;
+        if (wscale != 1.0f) w *= wscale;
+        ids[j] = pick[j];
+        wts[j] = w;
+    }
+}
+
+// The shared expert's sigmoid gate from its logit, overflow-safe both ways.
+__device__ __forceinline__ float moe_shared_sigmoid(float a) {
+    if (a >= 0.0f) return 1.0f / (1.0f + expf(-a));
+    const float t = expf(a);
+    return t / (1.0f + t);
+}
+
+// Router + top-k (one block per row; the decode step launches one). Warps form the n_exp
+// router logits (and the shared expert's sigmoid gate, when given) from the post-attention
+// norm `x`; warp 0 then runs moe_topk_row_warp.
 __global__ void moe_route_topk_kernel(const float *__restrict__ x,
                                       const float *__restrict__ router,
                                       const float *__restrict__ sel_bias,
@@ -10002,8 +10095,7 @@ __global__ void moe_route_topk_kernel(const float *__restrict__ x,
                                       float *__restrict__ wts,
                                       float *__restrict__ shared_scale) {
     extern __shared__ float score[]; // [n_exp]
-    // One block per row (the decode step launches one): row r reads x[r], writes
-    // ids/wts[r * top_k ..] and shared_scale[r].
+    // Row r = blockIdx.x reads x[r], writes ids/wts[r * top_k ..] and shared_scale[r].
     x += (size_t)blockIdx.x * d;
     ids += (size_t)blockIdx.x * top_k;
     wts += (size_t)blockIdx.x * top_k;
@@ -10016,59 +10108,133 @@ __global__ void moe_route_topk_kernel(const float *__restrict__ x,
         for (int i = lane; i < d; i += 32) acc += w[i] * x[i];
         for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
         if (lane == 0) {
-            if (e < n_exp) {
+            if (e < n_exp)
                 score[e] = acc;
-            } else if (acc >= 0.0f) {
-                *shared_scale = 1.0f / (1.0f + expf(-acc));
+            else
+                *shared_scale = moe_shared_sigmoid(acc);
+        }
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    moe_topk_row_warp(score, n_exp, top_k, gating_sigmoid, norm_topk, wscale, sel_bias, ids,
+                      wts);
+}
+
+// The prefill router: a block per 8 rows, each warp an 8-row x 8-expert register tile of
+// logits over 64 expert slots at a time (the shared gate is the slot after the last
+// expert), then a warp per row runs moe_topk_row_warp. Each logit is still the decode
+// kernel's sum — lane l adds i = l, l + 32, ... in order, then the same shuffle tree — so
+// the picks and weights are the same bits. The router and the rows stream through shared
+// memory 32 columns a stage, RSL_ROUTE_NS stages in flight (cp.async): read straight from
+// global the warps sat on load latency (90 us a 512-token layer, two warps a scheduler);
+// one block per row re-read the whole router (61 rows of 2048 floats on Qwen1.5-MoE) per
+// token: 176 us. Needs d % 32 == 0 and 16-byte aligned rows.
+#define RSL_ROUTE_TT 8
+#define RSL_ROUTE_TE 8
+#define RSL_ROUTE_NS 4
+#define RSL_ROUTE_SROWS (8 * RSL_ROUTE_TE + RSL_ROUTE_TT) // staged rows: 64 experts + 8 rows
+__global__ void __launch_bounds__(256, 2)
+    moe_route_rows_kernel(const float *__restrict__ x, const float *__restrict__ router,
+                          const float *__restrict__ sel_bias,
+                          const float *__restrict__ shared_gate, int n_exp, int d, int top_k,
+                          int gating_sigmoid, int norm_topk, float wscale,
+                          int *__restrict__ ids, float *__restrict__ wts,
+                          float *__restrict__ shared_scale, int n) {
+    extern __shared__ __align__(16) float rsm[]; // stages [NS][SROWS][32], scores [TT][n_exp]
+    float *score_all = rsm + RSL_ROUTE_NS * RSL_ROUTE_SROWS * 32;
+    const int r0 = blockIdx.x * RSL_ROUTE_TT, nr = min(RSL_ROUTE_TT, n - r0);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n_dot = n_exp + (shared_gate ? 1 : 0), nk = d / 32;
+    // This thread's 16-byte chunks of a stage (SROWS rows x 8): chunk tid + 256 c.
+    constexpr int NCH = (RSL_ROUTE_SROWS * 8 + 255) / 256;
+    for (int g0 = 0; g0 < n_dot; g0 += 8 * RSL_ROUTE_TE) {
+        // Stage k is columns 32k .. 32k + 32 of the group's 64 expert slots (past the last:
+        // the last again, dropped) and of the block's rows (past n: the last row).
+        const float *src[NCH];
+        int dof[NCH];
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            const int ch = min(tid + 256 * c, RSL_ROUTE_SROWS * 8 - 1);
+            const int r = ch >> 3, q = (ch & 7) * 4;
+            const float *row;
+            if (r < 8 * RSL_ROUTE_TE) {
+                const int e = min(g0 + r, n_dot - 1);
+                row = e < n_exp ? router + (size_t)e * d : shared_gate;
             } else {
-                const float t = expf(acc);
-                *shared_scale = t / (1.0f + t);
+                row = x + (size_t)(r0 + min(r - 8 * RSL_ROUTE_TE, nr - 1)) * d;
+            }
+            src[c] = row + q;
+            dof[c] = r * 32 + q;
+        }
+        auto issue = [&](int k) {
+            if (k < nk) {
+                float *dst = rsm + (k % RSL_ROUTE_NS) * RSL_ROUTE_SROWS * 32;
+#pragma unroll
+                for (int c = 0; c < NCH; ++c)
+                    if (tid + 256 * c < RSL_ROUTE_SROWS * 8)
+                        __pipeline_memcpy_async(dst + dof[c], src[c] + k * 32, 16);
+            }
+            __pipeline_commit();
+        };
+        float acc[RSL_ROUTE_TT][RSL_ROUTE_TE];
+#pragma unroll
+        for (int t = 0; t < RSL_ROUTE_TT; ++t)
+#pragma unroll
+            for (int b = 0; b < RSL_ROUTE_TE; ++b) acc[t][b] = 0.0f;
+        for (int k = 0; k < RSL_ROUTE_NS - 1; ++k) issue(k);
+        for (int k = 0; k < nk; ++k) {
+            __pipeline_wait_prior(RSL_ROUTE_NS - 2);
+            __syncthreads(); // stage k landed for every thread; stage k - 1 is consumed
+            issue(k + RSL_ROUTE_NS - 1);
+            const float *st = rsm + (k % RSL_ROUTE_NS) * RSL_ROUTE_SROWS * 32 + lane;
+            float wv[RSL_ROUTE_TE], xv[RSL_ROUTE_TT];
+#pragma unroll
+            for (int b = 0; b < RSL_ROUTE_TE; ++b) wv[b] = st[(warp * RSL_ROUTE_TE + b) * 32];
+#pragma unroll
+            for (int t = 0; t < RSL_ROUTE_TT; ++t) xv[t] = st[(8 * RSL_ROUTE_TE + t) * 32];
+#pragma unroll
+            for (int t = 0; t < RSL_ROUTE_TT; ++t)
+#pragma unroll
+                for (int b = 0; b < RSL_ROUTE_TE; ++b) acc[t][b] += wv[b] * xv[t];
+        }
+        __syncthreads(); // every stage consumed before the next group's prologue
+        // The 64 sums, transposed: at each level a lane keeps the half of its values its
+        // lane bit selects and adds the partner's copy of them — 62 shuffles, not 320 —
+        // the same pairs as the shuffle-down tree (a_l + a_(l+16), then + 8, ...; adds
+        // commute), so the same bits. Lane l ends with values 2l and 2l + 1 (t * 8 + b).
+        float v[RSL_ROUTE_TT * RSL_ROUTE_TE];
+#pragma unroll
+        for (int t = 0; t < RSL_ROUTE_TT; ++t)
+#pragma unroll
+            for (int b = 0; b < RSL_ROUTE_TE; ++b) v[t * RSL_ROUTE_TE + b] = acc[t][b];
+#pragma unroll
+        for (int o = 16, m = RSL_ROUTE_TT * RSL_ROUTE_TE; o > 0; o >>= 1, m >>= 1) {
+            const bool hi = (lane & o) != 0;
+#pragma unroll
+            for (int i = 0; i < m / 2; ++i) {
+                const float keep = hi ? v[i + m / 2] : v[i];
+                const float send = hi ? v[i] : v[i + m / 2];
+                v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            }
+        }
+        static_assert(RSL_ROUTE_TT * RSL_ROUTE_TE == 64, "two sums a lane");
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int t = (2 * lane + i) / RSL_ROUTE_TE;
+            const int e = g0 + warp * RSL_ROUTE_TE + (2 * lane + i) % RSL_ROUTE_TE;
+            if (t < nr && e < n_dot) {
+                if (e < n_exp)
+                    score_all[t * n_exp + e] = v[i];
+                else
+                    shared_scale[r0 + t] = moe_shared_sigmoid(v[i]);
             }
         }
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
-    if (gating_sigmoid) {
-        for (int e = 0; e < n_exp; ++e) score[e] = 1.0f / (1.0f + expf(-score[e]));
-    } else {
-        float mx = -INFINITY;
-        for (int e = 0; e < n_exp; ++e) mx = fmaxf(mx, score[e]);
-        float sum = 0.0f;
-        for (int e = 0; e < n_exp; ++e) {
-            score[e] = expf(score[e] - mx);
-            sum += score[e];
-        }
-        if (sum > 0.0f) {
-            const float inv = 1.0f / sum;
-            for (int e = 0; e < n_exp; ++e) score[e] *= inv;
-        }
-    }
-    int pick[RSL_MOE_TOPK_MAX];
-    float wsum = 0.0f;
-    for (int j = 0; j < top_k; ++j) {
-        int best = -1;
-        float bv = -INFINITY;
-        for (int e = 0; e < n_exp; ++e) {
-            bool taken = false;
-            for (int t = 0; t < j; ++t) taken |= (pick[t] == e);
-            if (taken) continue;
-            const float s = score[e] + (sel_bias ? sel_bias[e] : 0.0f);
-            if (best < 0 || s > bv) {
-                best = e;
-                bv = s;
-            }
-        }
-        pick[j] = best;
-        wsum += score[best];
-    }
-    const float inv = (norm_topk && wsum > 0.0f) ? 1.0f / wsum : 1.0f;
-    for (int j = 0; j < top_k; ++j) {
-        float w = score[pick[j]];
-        if (norm_topk && wsum > 0.0f) w *= inv;
-        if (wscale != 1.0f) w *= wscale;
-        ids[j] = pick[j];
-        wts[j] = w;
-    }
+    if (warp >= nr) return;
+    moe_topk_row_warp(score_all + warp * n_exp, n_exp, top_k, gating_sigmoid, norm_topk,
+                      wscale, sel_bias, ids + (size_t)(r0 + warp) * top_k,
+                      wts + (size_t)(r0 + warp) * top_k);
 }
 
 extern "C" int rsl_cuda_moe_route_topk(rsl_cuda_stream *s, const float *x,
@@ -10101,10 +10267,88 @@ extern "C" int rsl_cuda_moe_route_topk_rows(rsl_cuda_stream *s, const float *x,
         (shared_gate && !shared_scale))
         return -1;
     cudaSetDevice(s->device);
-    moe_route_topk_kernel<<<n, 256, (size_t)n_exp * sizeof(float), s->stream>>>(
-        x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
-        ids, wts, shared_scale);
+    // The staged form: whole 16-byte chunks of every row, and its shared memory under the
+    // default 48 KB (n_exp up to ~340); else one block per row as the decode step.
+    const size_t smem =
+        ((size_t)RSL_ROUTE_NS * RSL_ROUTE_SROWS * 32 + (size_t)RSL_ROUTE_TT * n_exp) *
+        sizeof(float);
+    const bool al = (((uintptr_t)x | (uintptr_t)router | (uintptr_t)shared_gate) & 15) == 0;
+    if (d % 32 == 0 && al && smem <= 48 * 1024)
+        moe_route_rows_kernel<<<(n + RSL_ROUTE_TT - 1) / RSL_ROUTE_TT, 256, smem, s->stream>>>(
+            x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
+            ids, wts, shared_scale, n);
+    else
+        moe_route_topk_kernel<<<n, 256, (size_t)n_exp * sizeof(float), s->stream>>>(
+            x, router, sel_bias, shared_gate, n_exp, d, top_k, gating_sigmoid, norm_topk, wscale,
+            ids, wts, shared_scale);
     return rsl_cuda_check("rsl_cuda_moe_route_topk_rows");
+}
+
+// The MoE prefill's expert sort ON THE DEVICE, from the picks `ids` ([nk] = [n, top_k]):
+// perm[row] = the token of expert-sorted row `row`, comb[i] = the row of pick i, and the
+// grouped launches' tile records {expert, first row, rows <= 16, 0} — every tile of every
+// routed expert, then empty records (rows 0) up to `max_tiles`, so a launch sized for the
+// worst case needs no count from the host (empty tiles return at once). Rows of one expert
+// keep pick order (a stable counting sort, the host sort's order). One block: counts by
+// shared-memory atomics, prefix sums by one thread (n_exp is small), then one warp per
+// expert places its rows by ballot over the picks. It replaces a picks download, a host
+// sort and two uploads per layer — and the stall of the uploads behind the layer's K/V
+// drain on the copy engine: ~650 us of idle GPU a layer at 512 tokens.
+__global__ void __launch_bounds__(1024)
+    moe_sort_rows_kernel(const int *__restrict__ ids, int nk, int top_k, int n_exp,
+                         int *__restrict__ perm, int *__restrict__ comb, int4 *__restrict__ tiles,
+                         int max_tiles) {
+    extern __shared__ int srt[]; // cnt[n_exp], start[n_exp + 1], tile start[n_exp + 1]
+    int *cnt = srt, *st = srt + n_exp, *ts = st + n_exp + 1;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    for (int e = tid; e < n_exp; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = tid; i < nk; i += blockDim.x) atomicAdd(&cnt[min(max(ids[i], 0), n_exp - 1)], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int a = 0, t = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            st[e] = a;
+            ts[e] = t;
+            a += cnt[e];
+            t += (cnt[e] + 15) >> 4;
+        }
+        st[n_exp] = a;
+        ts[n_exp] = t;
+    }
+    __syncthreads();
+    const unsigned lt = (1u << lane) - 1u;
+    for (int e = warp; e < n_exp; e += nw) {
+        const int c = cnt[e];
+        if (c == 0) continue;
+        int run = st[e];
+        const int end = run + c;
+        for (int b = 0; b < nk && run < end; b += 32) {
+            const int i = b + lane;
+            const int v = i < nk ? min(max(ids[i], 0), n_exp - 1) : -1;
+            const unsigned m = __ballot_sync(0xffffffffu, v == e);
+            if (v == e) {
+                const int row = run + __popc(m & lt);
+                perm[row] = i / top_k;
+                comb[i] = row;
+            }
+            run += __popc(m);
+        }
+        for (int j = lane; j * 16 < c; j += 32)
+            tiles[ts[e] + j] = make_int4(e, st[e] + j * 16, min(16, c - j * 16), 0);
+    }
+    for (int t = ts[n_exp] + tid; t < max_tiles; t += blockDim.x) tiles[t] = make_int4(0, 0, 0, 0);
+}
+
+extern "C" int rsl_cuda_moe_sort_rows(rsl_cuda_stream *s, const int *ids, int nk, int top_k,
+                                      int n_exp, int *perm, int *comb, int *tiles, int max_tiles) {
+    if (!s || !ids || !perm || !comb || !tiles || nk <= 0 || top_k <= 0 || n_exp <= 0 ||
+        n_exp > 1024 || max_tiles < (nk + 15) / 16 + n_exp)
+        return -1;
+    cudaSetDevice(s->device);
+    moe_sort_rows_kernel<<<1, 1024, (size_t)(3 * n_exp + 2) * sizeof(int), s->stream>>>(
+        ids, nk, top_k, n_exp, perm, comb, (int4 *)tiles, max_tiles);
+    return rsl_cuda_check("rsl_cuda_moe_sort_rows");
 }
 
 // Picked experts' gate + up rows → ff[j*d_ff + r] = silu(gate·x) * (up·x). One warp

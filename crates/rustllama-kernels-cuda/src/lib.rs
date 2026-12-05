@@ -237,6 +237,8 @@ extern "C" {
     fn rsl_cuda_event_record(e: *mut std::ffi::c_void, s: *mut RslCudaStreamRaw) -> c_int;
     fn rsl_cuda_event_elapsed_ms(a: *mut std::ffi::c_void, b: *mut std::ffi::c_void) -> f32;
     fn rsl_cuda_event_destroy(e: *mut std::ffi::c_void);
+    // 1 = the event's work is done, 0 = not yet, < 0 = error. Never blocks.
+    fn rsl_cuda_event_query(e: *mut std::ffi::c_void) -> c_int;
     // C1 — resident-state single-token Gated-DeltaNet recurrence step. All pointers
     // are DEVICE pointers; `state` is the RESIDENT per-layer S (caller-owned), the
     // rest are the uploaded per-token I/O. Declines (nonzero) when qk != vd.
@@ -387,6 +389,22 @@ extern "C" {
         m: c_int,
         out: *mut f32,
     ) -> c_int;
+    // The MoE prefill expert sort on the device: perm / comb ([nk] each) and the grouped
+    // launches' tile records (int4 {expert, first row, rows <= 16, 0}, then empty ones up
+    // to max_tiles) from the picks `ids` ([nk]).
+    fn rsl_cuda_moe_sort_rows(
+        s: *mut RslCudaStreamRaw,
+        ids: *const c_int,
+        nk: c_int,
+        top_k: c_int,
+        n_exp: c_int,
+        perm: *mut c_int,
+        comb: *mut c_int,
+        tiles: *mut c_int,
+        max_tiles: c_int,
+    ) -> c_int;
+    // 1 where the grouped Q4_K MoE launch runs on this stream's device.
+    fn rsl_cuda_moe_grouped_ok(s: *mut RslCudaStreamRaw) -> c_int;
     // The same on int8 tensor cores (W8A8, lossy): x is quantized per 32 in the call.
     // 1 = not available here (pre-sm_80, k % 128 != 0; nothing launched).
     fn rsl_cuda_moe_gemm_legacy_w8a8(
@@ -3519,6 +3537,24 @@ impl Drop for PinnedBuf {
     }
 }
 
+/// One device-sorted MoE prefill layer's picks on their way to the host (for the
+/// expert-usage learning): an asynchronous copy into page-locked memory and an event
+/// recorded after it, which the host polls — it never waits on the layer for them.
+struct MoePickSlot {
+    buf: Option<PinnedBuf>,
+    n: usize,
+    ev: *mut c_void,
+    pending: bool,
+}
+// SAFETY: the event handle and the page-locked buffer are owned by this value.
+unsafe impl Send for MoePickSlot {}
+impl Drop for MoePickSlot {
+    fn drop(&mut self) {
+        // SAFETY: created by rsl_cuda_event_create, destroyed once.
+        unsafe { rsl_cuda_event_destroy(self.ev) };
+    }
+}
+
 /// Rows from which a single-row matvec takes the chunked, overlapped download.
 const MATVEC_CHUNKED_MIN_ROWS: usize = 32768;
 /// `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` keeps the large single-row matvec (the LM head) as
@@ -4130,6 +4166,42 @@ pub unsafe fn moe_gemm_legacy_w8a8(
     ) {
         0 => Ok(true),
         1 => Ok(false),
+        e => Err(CudaError::Kernel(e)),
+    }
+}
+
+/// MoE prefill: sort the picks `ids` (`[nk]`, `[n, top_k]` row-major) by expert ON THE
+/// DEVICE — `perm[row]` the token of expert-sorted row `row`, `comb[i]` the row of pick
+/// `i` (rows of one expert in pick order), and `tiles` the grouped launches' records
+/// {expert, first row, rows <= 16, 0}, then empty records up to `max_tiles` (>= `nk / 16`
+/// rounded up + `n_exp`).
+///
+/// # Safety
+/// Every pointer is a live device pointer on `stream`'s device, sized as described.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_sort_rows(
+    stream: &CudaStream,
+    ids: *const i32,
+    nk: usize,
+    top_k: usize,
+    n_exp: usize,
+    perm: *mut i32,
+    comb: *mut i32,
+    tiles: *mut i32,
+    max_tiles: usize,
+) -> Result<(), CudaError> {
+    match rsl_cuda_moe_sort_rows(
+        stream.raw(),
+        ids,
+        nk as c_int,
+        top_k as c_int,
+        n_exp as c_int,
+        perm,
+        comb,
+        tiles,
+        max_tiles as c_int,
+    ) {
+        0 => Ok(()),
         e => Err(CudaError::Kernel(e)),
     }
 }
@@ -7745,9 +7817,16 @@ pub struct CudaMatvecCache {
     /// MoE prefill FFN slab ([`Self::moe_ffn_prefill`]): rows, expert-sorted rows,
     /// gate / act / down scratch, the shared expert's output, the routing tables.
     moe_pf_slab: Option<RawDevBuf>,
-    /// The routed experts of the last device-resident MoE prefill layer (`[n, top_k]`),
-    /// read back by `accel` for the expert-usage learning.
+    /// The routed experts of device-resident MoE prefill layers (`[n, top_k]` each) not
+    /// yet taken by `accel` for the expert-usage learning.
     moe_pf_ids: Vec<i32>,
+    /// Device-sorted layers' picks still on their way down (see [`MoePickSlot`]).
+    moe_pf_picks: Vec<MoePickSlot>,
+    /// Device-sorted MoE prefill: per MoE layer (keyed by its down-experts tensor), every
+    /// expert's gate | up | down device address (`3 * n_exp`), the `weights_epoch` they
+    /// were last resolved at, and their device copy, which the grouped launches index by
+    /// expert id.
+    moe_pf_tabs: HashMap<usize, (u64, Vec<u64>, Option<RawDevBuf>)>,
     /// Bumped on every insert into / removal from `weights`: while it holds, every key
     /// still resolves to the same device buffer.
     weights_epoch: u64,
@@ -7838,6 +7917,9 @@ pub struct CudaMatvecCache {
     // Their grouped Q8_0 / Q5_0 downs on int8 tensor cores (`gemm:moe_down_w8a8`, lossy);
     // off ⇒ the f32 grouped GEMM.
     prefill_moe_down_w8a8: bool,
+    // Sort a MoE prefill layer's rows by expert on the device (`moe:dev_sort`) where every
+    // expert launch is grouped; off ⇒ picks down, host sort, tables up.
+    prefill_moe_dev_sort: bool,
     // Use the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar f32
     // one) inside the device-resident prefill block. Set by `accel` from the
     // `attn:prefill_tc` verdict before the block runs; lossy (fp16), fail-closed
@@ -8077,6 +8159,10 @@ impl MoePfLayout {
     }
 }
 
+/// The device-sorted MoE prefill's launch tables: (every expert's gate | up | down device
+/// pointers, `n_exp` each; `n_exp`; the tile records; their bound).
+type MoeDevTabs = (*const c_void, usize, *const c_void, usize);
+
 impl<'a> StepMoe<'a> {
     /// Expert `e`'s gate / up / down matrices as `(key, bytes)`: the slices of the whole
     /// tensors at its offset, keyed by their host address. That is the key the
@@ -8174,6 +8260,8 @@ impl CudaMatvecCache {
             step_moe_table: None,
             moe_pf_slab: None,
             moe_pf_ids: Vec::new(),
+            moe_pf_picks: Vec::new(),
+            moe_pf_tabs: HashMap::new(),
             weights_epoch: 0,
             step_wid_memo: None,
             step_kv_host: Vec::new(),
@@ -8195,6 +8283,7 @@ impl CudaMatvecCache {
             prefill_q5_0_f32: false,
             prefill_moe_grouped: false,
             prefill_moe_down_w8a8: false,
+            prefill_moe_dev_sort: false,
             prefill_flash_tc: false,
             kv_mirror_f16: false,
             prefill_act: None,
@@ -9455,10 +9544,33 @@ impl CudaMatvecCache {
         self.prefill_moe_down_w8a8 = enabled;
     }
 
-    /// The experts the last device-resident MoE prefill layer routed each row to
-    /// (`[n, top_k]`, pick order).
-    pub fn moe_prefill_last_ids(&self) -> &[i32] {
-        &self.moe_pf_ids
+    /// Sort MoE prefill rows by expert on the device where every expert launch is grouped
+    /// (no picks download / host sort / table upload per layer). `accel` sets this from
+    /// the `moe:dev_sort` verdict.
+    pub fn set_prefill_moe_dev_sort(&mut self, enabled: bool) {
+        self.prefill_moe_dev_sort = enabled;
+    }
+
+    /// The experts device-resident MoE prefill layers routed their rows to (`[n, top_k]`
+    /// per layer, pick order), TAKEN: every layer's picks that reached the host since the
+    /// last call. A device-sorted layer's come down asynchronously and may arrive a call
+    /// or two late (the host does not wait on the layer for them); a host-sorted layer's
+    /// are there at once.
+    pub fn moe_prefill_take_ids(&mut self) -> Vec<i32> {
+        for sl in self.moe_pf_picks.iter_mut().filter(|sl| sl.pending) {
+            // SAFETY: a live event of this slot.
+            let q = unsafe { rsl_cuda_event_query(sl.ev) };
+            if q == 0 {
+                continue;
+            }
+            sl.pending = false;
+            if let (1, Some(b)) = (q, sl.buf.as_ref()) {
+                // SAFETY: the copy into `b` (>= n ints) has completed.
+                let v = unsafe { std::slice::from_raw_parts(b.ptr as *const i32, sl.n) };
+                self.moe_pf_ids.extend_from_slice(v);
+            }
+        }
+        std::mem::take(&mut self.moe_pf_ids)
     }
 
     /// Select the FP16-WMMA tensor-core flash-attn prefill kernel (vs the scalar
@@ -13997,7 +14109,9 @@ impl CudaMatvecCache {
         // weights go through the cache like any prefill GEMM's. The combined rows
         // overwrite X (no longer read).
         unsafe {
-            if !self.moe_rows_dev(&l, px, n, d_model, d_ff, top_k, groups, shared, px, false) {
+            if !self.moe_rows_dev(
+                &l, px, n, d_model, d_ff, top_k, groups, None, None, shared, px, false,
+            ) {
                 return false;
             }
         }
@@ -14090,13 +14204,26 @@ impl CudaMatvecCache {
                 n as c_int,
             )
         } != 0
-            || !stream_sync(&self.stream)
         {
             return false;
         }
-        let mut ids = std::mem::take(&mut self.moe_pf_ids);
-        ids.clear();
-        ids.resize(nk, 0);
+        // Grouped launches throughout: sort on the device too, nothing comes back up.
+        let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
+        let (gu, dn_w8, dn_f32) = self.moe_grouped_modes(kinds, d_model, d_ff);
+        if gu
+            && (dn_w8 || dn_f32)
+            && n_exp <= 1024
+            && self.prefill_moe_dev_sort
+            && unsafe { rsl_cuda_moe_grouped_ok(self.stream.raw()) } == 1
+        {
+            if let Some(wt) = self.moe_layer_table(m) {
+                return unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model) };
+            }
+        }
+        if !stream_sync(&self.stream) {
+            return false;
+        }
+        let mut ids = vec![0i32; nk];
         {
             let ib: &mut [u8] =
                 unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, nk * 4) };
@@ -14106,7 +14233,6 @@ impl CudaMatvecCache {
                 .unwrap()
                 .download_at(l.ids * 4, ib)
             {
-                self.moe_pf_ids = ids;
                 return false;
             }
         }
@@ -14114,7 +14240,6 @@ impl CudaMatvecCache {
         let mut start = vec![0usize; n_exp + 1];
         for &e in &ids {
             if e < 0 || e as usize >= n_exp {
-                self.moe_pf_ids = ids;
                 return false;
             }
             start[e as usize + 1] += 1;
@@ -14146,7 +14271,7 @@ impl CudaMatvecCache {
                 )
             })
             .collect();
-        self.moe_pf_ids = ids;
+        self.moe_pf_ids.extend_from_slice(&ids);
         let tb: &[u8] =
             unsafe { std::slice::from_raw_parts(tables.as_ptr() as *const u8, tables.len() * 4) };
         // A blocking copy: `tables` is freed when this returns, and an asynchronous copy
@@ -14154,15 +14279,199 @@ impl CudaMatvecCache {
         if !self.moe_pf_slab.as_mut().unwrap().upload_at(l.perm * 4, tb) {
             return false;
         }
-        unsafe { self.moe_rows_dev(&l, x, n, d_model, d_ff, top_k, &groups, m.shared, out, true) }
+        unsafe {
+            self.moe_rows_dev(
+                &l, x, n, d_model, d_ff, top_k, &groups, None, None, m.shared, out, true,
+            )
+        }
+    }
+
+    /// The device table of every expert's gate | up | down device pointers of MoE layer
+    /// `m` ([`MoeDevTabs`]), resolved (and every expert made resident) when the weight
+    /// set changed since it was last checked, uploaded when the pointers moved. `None`
+    /// where a weight cannot be made resident or is not 16-aligned (the grouped kernels
+    /// load whole 16-byte lines from a weight's base): the host-sorted path then runs.
+    fn moe_layer_table(&mut self, m: &StepMoe<'_>) -> Option<*const c_void> {
+        let key = m.down_exps.1;
+        if let Some((ep, _, Some(b))) = self.moe_pf_tabs.get(&key) {
+            if *ep == self.weights_epoch {
+                return Some(b.ptr as *const c_void);
+            }
+        }
+        let n = m.routing.n_exp;
+        let mut cols: [Vec<u64>; 3] = Default::default();
+        for e in 0..n {
+            for (c, (k, b)) in m.expert_slices(e).into_iter().enumerate() {
+                if !self.ensure_weight(k, b) {
+                    return None;
+                }
+                cols[c].push(self.weights[&k].ptr as u64);
+            }
+        }
+        let ptrs: Vec<u64> = cols.into_iter().flatten().collect();
+        if ptrs.iter().any(|p| p % 16 != 0) {
+            return None;
+        }
+        let epoch = self.weights_epoch;
+        let ent = self.moe_pf_tabs.entry(key).or_insert((0, Vec::new(), None));
+        if ent.1 != ptrs || ent.2.is_none() {
+            let bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_ne_bytes()).collect();
+            // Stream-ordered: launches queued against the old table read it first.
+            if !Self::ensure_scratch(&mut ent.2, &self.stream, bytes.len())
+                || !ent.2.as_mut().unwrap().upload_at(0, &bytes)
+            {
+                ent.2 = None;
+                return None;
+            }
+            ent.1 = ptrs;
+        }
+        ent.0 = epoch;
+        Some(ent.2.as_ref().unwrap().ptr as *const c_void)
+    }
+
+    /// The device-sorted remainder of [`Self::moe_ffn_prefill_resident`] (the picks are in
+    /// the slab): sort the rows by expert into `perm` / `combine` and the grouped
+    /// launches' tiles on the device, queue the picks' copy to the host, then the shared
+    /// expert-sorted FFN with the layer's pointer table `wt` — no host round trip.
+    ///
+    /// # Safety
+    /// As [`Self::moe_ffn_prefill_resident`]; `l` is its layout with the picks written.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn moe_rows_dev_sorted(
+        &mut self,
+        m: &StepMoe<'_>,
+        l: &MoePfLayout,
+        wt: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        n: usize,
+        d_model: usize,
+    ) -> bool {
+        let (top_k, n_exp, d_ff) = (m.routing.top_k, m.routing.n_exp, m.d_ff);
+        let nk = n * top_k;
+        let max_tiles = nk.div_ceil(16) + n_exp;
+        let (pids, pperm, pcomb, ptiles) = {
+            let slab = self.moe_pf_slab.as_ref().unwrap();
+            (
+                slab.f32_ptr_at(l.ids) as *const c_int,
+                slab.f32_ptr_at(l.perm) as *mut c_int,
+                slab.f32_ptr_at(l.comb) as *mut c_int,
+                slab.f32_ptr_at(l.mt) as *mut c_int,
+            )
+        };
+        if unsafe {
+            rsl_cuda_moe_sort_rows(
+                self.stream.raw(),
+                pids,
+                nk as c_int,
+                top_k as c_int,
+                n_exp as c_int,
+                pperm,
+                pcomb,
+                ptiles,
+                max_tiles as c_int,
+            )
+        } != 0
+        {
+            return false;
+        }
+        self.moe_queue_picks(l, nk);
+        let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
+        let dev = (wt, n_exp, ptiles as *const c_void, max_tiles);
+        unsafe {
+            self.moe_rows_dev(
+                l,
+                x,
+                n,
+                d_model,
+                d_ff,
+                top_k,
+                &[],
+                Some(dev),
+                Some(kinds),
+                m.shared,
+                out,
+                true,
+            )
+        }
+    }
+
+    /// Queue the copy of the slab's `nk` picks to the host (a free [`MoePickSlot`]: the
+    /// page-locked buffer, then the event). Best effort — it only feeds statistics — and
+    /// bounded: past 64 slots in flight the picks are not recorded.
+    fn moe_queue_picks(&mut self, l: &MoePfLayout, nk: usize) {
+        let i = match self.moe_pf_picks.iter().position(|sl| !sl.pending) {
+            Some(i) => i,
+            None if self.moe_pf_picks.len() < 64 => {
+                // SAFETY: FFI; a null event is checked.
+                let ev = unsafe { rsl_cuda_event_create() };
+                if ev.is_null() {
+                    return;
+                }
+                self.moe_pf_picks.push(MoePickSlot {
+                    buf: None,
+                    n: 0,
+                    ev,
+                    pending: false,
+                });
+                self.moe_pf_picks.len() - 1
+            }
+            None => return,
+        };
+        let sl = &mut self.moe_pf_picks[i];
+        let Some(p) = PinnedBuf::ensure(&mut sl.buf, nk * 4) else {
+            return;
+        };
+        // SAFETY: `p` holds >= nk * 4 bytes, page-locked, owned by the slot until it is
+        // harvested (the slot stays pending until the copy is done).
+        let dst = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, nk * 4) };
+        if self
+            .moe_pf_slab
+            .as_ref()
+            .unwrap()
+            .download_at_async(l.ids * 4, dst)
+            && unsafe { rsl_cuda_event_record(sl.ev, self.stream.raw()) } == 0
+        {
+            sl.n = nk;
+            sl.pending = true;
+        }
+    }
+
+    /// Which grouped MoE expert launches apply to a layer of these kinds (gate, up, down)
+    /// and widths: (gate+up in one launch, the downs on int8, the downs on f32).
+    fn moe_grouped_modes(
+        &self,
+        k: [CudaPackedKind; 3],
+        d_model: usize,
+        d_ff: usize,
+    ) -> (bool, bool, bool) {
+        let on = self.prefill_moe_grouped;
+        let gu = on
+            && self.prefill_q4_k_w8a8_tc
+            && d_model % 256 == 0
+            && k[0] == CudaPackedKind::Q4_K
+            && k[1] == CudaPackedKind::Q4_K;
+        let legacy = matches!(k[2], CudaPackedKind::Q8_0 | CudaPackedKind::Q5_0);
+        let dn_w8 = on && legacy && self.prefill_moe_down_w8a8 && d_ff % 128 == 0;
+        let dn_f32 = on
+            && d_ff % 32 == 0
+            && match k[2] {
+                CudaPackedKind::Q8_0 => self.prefill_q8_0_f32,
+                CudaPackedKind::Q5_0 => self.prefill_q5_0_f32,
+                _ => false,
+            };
+        (gu, dn_w8, dn_f32)
     }
 
     /// Every routed expert's gate/up -> SwiGLU -> down over its run of the gathered rows
     /// `xp` into `dp` (expert-sorted rows, `[nk, d_model]`). Where `gemm:moe_grouped`
     /// passed and the kinds allow, ONE launch covers all the experts' Q4_K gate and up,
-    /// one pass applies SwiGLU, and ONE launch their Q8_0 / Q5_0 downs, through a table of
-    /// the experts' device weights and their 16-row tiles uploaded first; a stage that
-    /// cannot (another kind, pre-sm_80) runs one expert at a time as before.
+    /// one pass applies SwiGLU, and ONE launch their Q8_0 / Q5_0 downs (on int8 tensor
+    /// cores where `gemm:moe_down_w8a8` passed), through a table of the experts' device
+    /// weights and their 16-row tiles; a stage that cannot (another kind, pre-sm_80) runs
+    /// one expert at a time as before. The table is either built here from `groups` (the
+    /// host sort) or `dev` = (every expert's pointers, `n_exp`, the device sort's tiles,
+    /// their bound) with `kinds`, `groups` then empty — both stages must be grouped there.
     ///
     /// # Safety
     /// The pointers are live `l` regions of the MoE slab on this stream.
@@ -14171,6 +14480,8 @@ impl CudaMatvecCache {
         &mut self,
         l: &MoePfLayout,
         groups: &[(usize, usize, MoeExpertMats<'_>)],
+        dev: Option<MoeDevTabs>,
+        kinds: Option<[CudaPackedKind; 3]>,
         pxp: *mut f32,
         pg: *mut f32,
         pa: *mut f32,
@@ -14179,25 +14490,30 @@ impl CudaMatvecCache {
         d_ff: usize,
         nk: usize,
     ) -> bool {
-        let kinds = |g: &(usize, usize, MoeExpertMats<'_>)| [g.2 .0 .0, g.2 .1 .0, g.2 .2 .0];
-        let first = groups.first().map(kinds);
-        let uniform = groups.iter().all(|g| Some(kinds(g)) == first);
-        let gu_grp = self.prefill_moe_grouped
-            && uniform
-            && self.prefill_q4_k_w8a8_tc
-            && d_model % 256 == 0
-            && first.is_some_and(|k| k[0] == CudaPackedKind::Q4_K && k[1] == CudaPackedKind::Q4_K);
-        let dn_grp = self.prefill_moe_grouped
-            && uniform
-            && d_ff % 32 == 0
-            && match first.map(|k| k[2]) {
-                Some(CudaPackedKind::Q8_0) => self.prefill_q8_0_f32,
-                Some(CudaPackedKind::Q5_0) => self.prefill_q5_0_f32,
-                _ => false,
-            };
-        // The device tables both grouped launches read (uploaded once).
+        let kinds_of = |g: &(usize, usize, MoeExpertMats<'_>)| [g.2 .0 .0, g.2 .1 .0, g.2 .2 .0];
+        let first = kinds.or_else(|| groups.first().map(kinds_of));
+        let uniform = dev.is_some() || groups.iter().all(|g| Some(kinds_of(g)) == first);
+        let (gu_m, dn_w8, dn_f32) = first.map_or((false, false, false), |k| {
+            self.moe_grouped_modes(k, d_model, d_ff)
+        });
+        let gu_grp = uniform && gu_m;
+        let dn_grp = uniform && (dn_w8 || dn_f32);
+        // The device tables both grouped launches read: (gate | up pointers, down
+        // pointers, tiles, tile count) and the pointer table's stride.
         let mut grp: Option<(*const c_void, *const c_void, *const c_void, usize)> = None;
-        if gu_grp || dn_grp {
+        let mut ntab = groups.len();
+        if let Some((wt, n_exp, tiles, n_tiles)) = dev {
+            if !(gu_grp && dn_grp) {
+                return false;
+            }
+            ntab = n_exp;
+            grp = Some((
+                wt,
+                (wt as usize + 2 * n_exp * 8) as *const c_void,
+                tiles,
+                n_tiles,
+            ));
+        } else if gu_grp || dn_grp {
             // [gate ptrs | up ptrs | down ptrs] by group, then the tiles (16-aligned).
             let ng = groups.len();
             let mut aligned = true;
@@ -14236,12 +14552,11 @@ impl CudaMatvecCache {
         // Gate/up -> SwiGLU into `a`.
         let mut gu_done = false;
         if let (true, Some((wt, _, tiles, n_tiles))) = (gu_grp, grp) {
-            let ng = groups.len();
             match unsafe {
                 moe_gemm_q4k_pair(
                     &self.stream,
                     wt,
-                    ng,
+                    ntab,
                     tiles,
                     n_tiles,
                     pxp,
@@ -14261,6 +14576,8 @@ impl CudaMatvecCache {
                     }
                     gu_done = true;
                 }
+                // The device-sorted path checked availability first: no host groups here.
+                Ok(false) if dev.is_some() => return false,
                 Ok(false) => {}
                 Err(_) => return false,
             }
@@ -14307,7 +14624,7 @@ impl CudaMatvecCache {
         // The downs in one launch, after every expert's SwiGLU output is queued.
         if let (true, Some((_, wt, tiles, n_tiles))) = (dn_grp, grp) {
             let kind = first.map_or(CudaPackedKind::Q8_0, |k| k[2]);
-            if self.prefill_moe_down_w8a8 {
+            if dn_w8 {
                 match unsafe {
                     moe_gemm_legacy_w8a8(
                         &self.stream,
@@ -14327,20 +14644,21 @@ impl CudaMatvecCache {
                     Err(_) => return false,
                 }
             }
-            if unsafe {
-                moe_gemm_legacy_f32(
-                    &self.stream,
-                    kind,
-                    wt,
-                    tiles,
-                    n_tiles,
-                    pa,
-                    d_ff,
-                    d_model,
-                    pdp,
-                )
-            }
-            .is_err()
+            if !dn_f32
+                || unsafe {
+                    moe_gemm_legacy_f32(
+                        &self.stream,
+                        kind,
+                        wt,
+                        tiles,
+                        n_tiles,
+                        pa,
+                        d_ff,
+                        d_model,
+                        pdp,
+                    )
+                }
+                .is_err()
             {
                 return false;
             }
@@ -14367,6 +14685,8 @@ impl CudaMatvecCache {
         d_ff: usize,
         top_k: usize,
         groups: &[(usize, usize, MoeExpertMats<'_>)],
+        dev: Option<MoeDevTabs>,
+        kinds: Option<[CudaPackedKind; 3]>,
         shared: Option<(
             (CudaPackedKind, usize, &[u8]),
             (CudaPackedKind, usize, &[u8]),
@@ -14410,7 +14730,9 @@ impl CudaMatvecCache {
         let saved = (self.prefill_q8_0_w8a8_tc, self.prefill_q6_k_via_q8_0);
         self.prefill_q8_0_w8a8_tc = false;
         self.prefill_q6_k_via_q8_0 = false;
-        let ok = unsafe { self.moe_experts_dev(l, groups, pxp, pg, pa, pdp, d_model, d_ff, nk) };
+        let ok = unsafe {
+            self.moe_experts_dev(l, groups, dev, kinds, pxp, pg, pa, pdp, d_model, d_ff, nk)
+        };
         (self.prefill_q8_0_w8a8_tc, self.prefill_q6_k_via_q8_0) = saved;
         if !ok {
             return false;

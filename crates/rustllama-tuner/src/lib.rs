@@ -223,6 +223,10 @@ pub const VERDICT_GEMM_MOE_GROUPED: &str = "gemm:moe_grouped";
 /// tripped activations AND faster than it at a 512-token layer's shapes. Backs
 /// `moe_down_w8a8_enabled`.
 pub const VERDICT_GEMM_MOE_DOWN_W8A8: &str = "gemm:moe_down_w8a8";
+/// A MoE prefill layer's rows sorted by expert ON THE DEVICE (perm / combine / the grouped
+/// launches' tiles), exactly as the host counting sort orders them. Backs
+/// `moe_dev_sort_enabled`.
+pub const VERDICT_MOE_DEV_SORT: &str = "moe:dev_sort";
 /// Q4_K prefill GEMM via int8 tensor cores (W8A8, LOSSY). Backs `q4k_w8a8_tc`,
 /// wired onto the batched/prefill CUDA path ABOVE the bit-exact f32 GEMM (it is
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.

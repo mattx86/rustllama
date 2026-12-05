@@ -1398,6 +1398,21 @@ fn moe_down_w8a8_enabled() -> bool {
     })
 }
 
+/// MoE prefill: sort a layer's rows by expert on the device where every expert launch is
+/// grouped — the `moe:dev_sort` verdict (the device sort matched the host's exactly).
+/// `RUSTLLAMA_MOE_DEV_SORT=0|1` overrides.
+fn moe_dev_sort_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active()
+            && match std::env::var("RUSTLLAMA_MOE_DEV_SORT").ok().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => kernel_verdict(rustllama_tuner::VERDICT_MOE_DEV_SORT),
+            }
+    })
+}
+
 /// **AUTOMATIC** — no env var: the Q4_K W4A8 DECODE matvec (int8 activations,
 /// LOSSY) is on where its probe passed (`kernel_verdict("matvec:q4_k_w4a8")`),
 /// which requires both correctness (vs a fair W8A8 reference) AND beating the
@@ -6052,6 +6067,7 @@ pub fn try_moe_ffn_prefill_cuda(
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     g.set_prefill_moe_grouped(moe_grouped_enabled());
     g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
+    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
     g.moe_ffn_prefill(
         h,
         n,
@@ -12952,6 +12968,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
     g.set_prefill_moe_grouped(moe_grouped_enabled());
     g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
+    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
     // Tensor-core (fp16) vs scalar flash-attn for this block's attention.
     g.set_prefill_flash_tc(prefill_flash_tc_enabled());
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
@@ -13006,7 +13023,7 @@ pub fn try_prefill_attn_block_cuda_f32(
         // The expert-usage learning sees the device-routed picks like the host ones.
         if let Some(m) = moe.as_ref() {
             let mut picks: Vec<(usize, f32)> = Vec::with_capacity(m.routing.top_k);
-            for row in g.moe_prefill_last_ids().chunks(m.routing.top_k) {
+            for row in g.moe_prefill_take_ids().chunks(m.routing.top_k) {
                 picks.clear();
                 picks.extend(row.iter().map(|&e| (e as usize, 0.0)));
                 record_routed_usage(&picks);
