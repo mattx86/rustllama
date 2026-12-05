@@ -539,6 +539,17 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (`ld.global.nc.L1::no_allocate`): the old 9 KB block made the driver carve 100 KB of
   shared memory and leave L1 28 KB, too little for the activations every warp re-reads
   (16 tokens 8.78 -> 8.32 ms, 32: 12.27 -> 11.51).
+  The Q4_K kernel at one and three fragments decodes its rows' scales ONCE a super-block,
+  a lane per row, into shared memory (`RUSTLLAMA_GEMM_REG_SSC=<mask>`, bit cf-1; default 5)
+  instead of each of a row's four lanes re-deriving them in the fold, and at two and three
+  ends each super-block's basic block with a never-taken branch on a kernel argument
+  (`RUSTLLAMA_GEMM_REG_FENCE=<mask>`, default 6) so the scheduler stops pulling the next
+  super-block's loads up into this one — at 255 registers that spilled. Same bits; 8 tokens
+  7.65 -> 7.49 ms, 20: 10.27 -> 9.30, 24: 10.65 -> 9.63. (SSC at two fragments LOST — no
+  spill there to remove, and the scale reads land on the critical path; cp.async of the
+  weights a K-tile at a time was 30% slower — 32 bytes of each of 16 rows a request is ~4x
+  the cache-line lookups of whole-row loads, and the activation loads queued behind them; an
+  L1 prefetch of the next super-block's activations lost too.)
   `doctor --cuda-parity` grades both across batch sizes (`gemm:q4_k_w8a8_tc`,
   `gemm:q6_k_via_q8_0`).
 - `RUSTLLAMA_GEMM_Q4K_SB=0` — keep long prefill batches on the 64-row Q4_K GEMM (default
