@@ -363,6 +363,26 @@ mod imp {
             // per-layer SWA window (0=full) + Gemma2 soft-cap (0=off).
             window: c_int,
             softcap: f32,
+            // optional Qwen3 q/k head-norm weights + Qwen2 q/k/v biases (null = absent)
+            q_norm: *const f32,
+            k_norm: *const f32,
+            b_q: *const f32,
+            b_k: *const f32,
+            b_v: *const f32,
+            // chaining: K/V + staging slot, slot count, flags (bit 0 = residual
+            // already in the slab, bit 1 = defer the sync + copy-out)
+            slot: c_int,
+            n_slots: c_int,
+            flags: c_int,
+        ) -> c_int;
+
+        // Complete the chained decode-block layers (see `decode_block_drain`).
+        pub(super) fn rsl_decode_block_drain(
+            s: *mut rsl_stream,
+            hidden: *mut f32,
+            d_model: c_int,
+            kv_base: *mut *const f32,
+            kv_stride: *mut i64,
         ) -> c_int;
 
         pub(super) fn rsl_flash_attn_decode_v2_usm(
@@ -411,22 +431,6 @@ mod imp {
             kv_len_base: c_int,
             n_new: c_int,
             // SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off).
-            window: c_int,
-            softcap: f32,
-        );
-
-        pub(super) fn rsl_flash_attn_prefill_v2_usm(
-            s: *mut rsl_stream,
-            q_usm: *const f32,
-            k_cache_usm: *const f32,
-            v_cache_usm: *const f32,
-            out_usm: *mut f32,
-            n_heads: c_int,
-            n_kv_heads: c_int,
-            head_dim: c_int,
-            max_ctx: c_int,
-            kv_len_base: c_int,
-            n_new: c_int,
             window: c_int,
             softcap: f32,
         );
@@ -1738,136 +1742,6 @@ mod imp {
             m: c_int,
             k: c_int,
             eps: f32,
-            lws: c_int,
-        );
-
-        // H8: F16-input mixed-precision matvec. `x_f16` is the
-        // activation vector as F16 bits; weights + output stay packed
-        // / F32. Per packed-quant dtype.
-        pub(super) fn rsl_matvec_q8_0_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_q4_k_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_q5_k_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_q6_k_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq4_nl_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq4_xs_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq1_s_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq1_m_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq2_xxs_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq2_xs_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq2_s_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq3_xxs_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_iq3_s_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
-            lws: c_int,
-        );
-        pub(super) fn rsl_matvec_ptq1_0_f16in_packed_f32_usm(
-            s: *mut rsl_stream,
-            w_bytes_usm: *const std::ffi::c_void,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: c_int,
-            k: c_int,
             lws: c_int,
         );
 
@@ -3772,62 +3646,6 @@ mod imp {
             )));
         }
         Ok(())
-    }
-
-    /// FA-v2 prefill entry point (sub-group cooperation). Same
-    /// shape constraints as [`flash_attn_decode_v2_usm`]: head_dim
-    /// must be a multiple of 16 and ≤ 256.
-    #[allow(clippy::too_many_arguments)]
-    pub fn flash_attn_prefill_v2_usm(
-        stream: &SyclStream,
-        q_usm: *const f32,
-        k_cache_usm: *const f32,
-        v_cache_usm: *const f32,
-        out_usm: *mut f32,
-        n_heads: u32,
-        n_kv_heads: u32,
-        head_dim: u32,
-        max_ctx: u32,
-        kv_len_base: u32,
-        n_new: u32,
-        window: u32,
-        softcap: f32,
-    ) -> Result<()> {
-        if n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
-            return Err(SyclError::InvalidShape(format!(
-                "flash_attn_prefill_v2_usm: n_heads={n_heads} not divisible by n_kv_heads={n_kv_heads}"
-            )));
-        }
-        if kv_len_base.saturating_add(n_new) > max_ctx {
-            return Err(SyclError::InvalidShape(format!(
-                "flash_attn_prefill_v2_usm: kv_len_base={kv_len_base} + n_new={n_new} > max_ctx={max_ctx}"
-            )));
-        }
-        if head_dim == 0 || head_dim % 16 != 0 || head_dim > 256 {
-            return Err(SyclError::InvalidShape(format!(
-                "flash_attn_prefill_v2_usm: head_dim={head_dim} must be a multiple of 16 and ≤ 256 for v2 sub-group dispatch"
-            )));
-        }
-        // SAFETY: pointer ownership / size is the SyclSharedBuffer
-        // wrapper's responsibility.
-        unsafe {
-            rsl_flash_attn_prefill_v2_usm(
-                stream.raw,
-                q_usm,
-                k_cache_usm,
-                v_cache_usm,
-                out_usm,
-                n_heads as c_int,
-                n_kv_heads as c_int,
-                head_dim as c_int,
-                max_ctx as c_int,
-                kv_len_base as c_int,
-                n_new as c_int,
-                window as c_int,
-                softcap,
-            );
-        }
-        consume_error()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6471,122 +6289,6 @@ mod imp {
         128
     );
 
-    // H8: F16-input matvec safe wrappers — identical shape, only the
-    // FFI symbol + K-alignment differ.
-    macro_rules! h8_real_wrapper {
-        ($name:ident, $ffi:ident, $align:expr) => {
-            pub fn $name(
-                stream: &SyclStream,
-                w_bytes_usm: *const u8,
-                x_f16: *const u16,
-                out_usm: *mut f32,
-                m: u32,
-                k: u32,
-                lws: u32,
-            ) -> Result<()> {
-                if m == 0 || k == 0 {
-                    return Err(SyclError::InvalidShape(format!(
-                        concat!(stringify!($name), ": zero dim (M={}, K={})"),
-                        m, k
-                    )));
-                }
-                if k % $align != 0 {
-                    return Err(SyclError::InvalidShape(format!(
-                        concat!(
-                            stringify!($name),
-                            ": K must be a multiple of ",
-                            stringify!($align),
-                            ", got {}"
-                        ),
-                        k
-                    )));
-                }
-                unsafe {
-                    $ffi(
-                        stream.raw,
-                        w_bytes_usm as *const std::ffi::c_void,
-                        x_f16,
-                        out_usm,
-                        m as c_int,
-                        k as c_int,
-                        lws as c_int,
-                    );
-                }
-                consume_error()
-            }
-        };
-    }
-    h8_real_wrapper!(
-        matvec_q8_0_f16in_packed_f32_usm,
-        rsl_matvec_q8_0_f16in_packed_f32_usm,
-        32
-    );
-    h8_real_wrapper!(
-        matvec_q4_k_f16in_packed_f32_usm,
-        rsl_matvec_q4_k_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_q5_k_f16in_packed_f32_usm,
-        rsl_matvec_q5_k_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_q6_k_f16in_packed_f32_usm,
-        rsl_matvec_q6_k_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq4_nl_f16in_packed_f32_usm,
-        rsl_matvec_iq4_nl_f16in_packed_f32_usm,
-        32
-    );
-    h8_real_wrapper!(
-        matvec_iq4_xs_f16in_packed_f32_usm,
-        rsl_matvec_iq4_xs_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq1_s_f16in_packed_f32_usm,
-        rsl_matvec_iq1_s_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq1_m_f16in_packed_f32_usm,
-        rsl_matvec_iq1_m_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq2_xxs_f16in_packed_f32_usm,
-        rsl_matvec_iq2_xxs_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq2_xs_f16in_packed_f32_usm,
-        rsl_matvec_iq2_xs_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq2_s_f16in_packed_f32_usm,
-        rsl_matvec_iq2_s_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq3_xxs_f16in_packed_f32_usm,
-        rsl_matvec_iq3_xxs_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_iq3_s_f16in_packed_f32_usm,
-        rsl_matvec_iq3_s_f16in_packed_f32_usm,
-        256
-    );
-    h8_real_wrapper!(
-        matvec_ptq1_0_f16in_packed_f32_usm,
-        rsl_matvec_ptq1_0_f16in_packed_f32_usm,
-        128
-    );
-
     /// G5: K-quant → F32 dequant (USM-in / USM-out). `format` selects
     /// the kernel; `bytes_usm` must point to `n_blocks * block_size`
     /// USM-resident bytes; `out_usm` must point to `n_blocks * 256`
@@ -7210,8 +6912,12 @@ pub unsafe fn flash_attn_decode_paged_usm(
 /// (bad shape / alloc / unsupported matvec code) — the caller must fall back to
 /// the per-op ladder, as the host buffers are then unchanged. `Err` = an FFI
 /// exception was latched. `kq/kk/kv_kind/ko` are weight format codes
-/// (0 = Q4_K, 1 = Q8_0). `k_mirror`/`v_mirror` are the layer's persistent f16
-/// USM KV buffers, pre-seeded with rows `[0, pos)`.
+/// (0 = Q4_K, 1 = Q8_0, 2 = Q6_K). `k_mirror`/`v_mirror` are the layer's persistent
+/// f16 USM KV buffers, pre-seeded with rows `[0, pos)`.
+///
+/// `extras` carries the optional per-layer vectors the block applies after the
+/// q/k/v projections, in the CPU reference's order — the q/k/v biases (Qwen2),
+/// then the per-head q/k RMSNorm (Qwen3) — each a host f32 pointer or null.
 ///
 /// Optional dense SwiGLU FFN: pass `dense_ffn = Some((wg, kg, wu, ku, wd, kd,
 /// d_ff))` (each weight a USM-resident packed-byte pointer + format code) to run
@@ -7229,8 +6935,14 @@ pub unsafe fn flash_attn_decode_paged_usm(
 /// `n_kv_heads*head_dim` (host); `k_mirror`/`v_mirror` ≥
 /// `n_kv_heads*max_ctx*head_dim` (USM). The dense-FFN weights (when `Some`) are
 /// USM packed bytes sized to `[d_ff×d_model]` (gate/up) and `[d_model×d_ff]`
-/// (down). The block syncs before returning, so no host/device overlap on the
-/// staged buffers.
+/// (down). Unless `chain.defer`, the block syncs before returning, so no
+/// host/device overlap on the staged buffers.
+///
+/// `chain` lets consecutive DENSE layers run back to back with no host sync between
+/// them (see [`DecodeBlockChain`]): a deferred layer returns `Ok((true, true))`
+/// having only SUBMITTED its work — `hidden` / `k_row` / `v_row` are not written;
+/// the residual stays on the device for the next layer and [`decode_block_drain`]
+/// completes the chain.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn decode_attn_block_usm_raw(
     stream: &SyclStream,
@@ -7274,6 +6986,8 @@ pub unsafe fn decode_attn_block_usm_raw(
     // no-ops at 0 so a non-SWA / non-Gemma2 layer is byte-identical.
     window: u32,
     softcap: f32,
+    extras: DecodeBlockExtras,
+    chain: DecodeBlockChain,
 ) -> Result<(bool, bool)> {
     // Unpack the optional dense-FFN tuple into the raw C args (null pointers +
     // d_ff=0 when absent ⇒ the C++ side stays attention-only, fail-closed).
@@ -7320,9 +7034,83 @@ pub unsafe fn decode_attn_block_usm_raw(
         rms_eps,
         window as std::os::raw::c_int,
         softcap,
+        extras.q_norm,
+        extras.k_norm,
+        extras.b_q,
+        extras.b_k,
+        extras.b_v,
+        chain.slot as std::os::raw::c_int,
+        chain.n_slots as std::os::raw::c_int,
+        (chain.hidden_resident as std::os::raw::c_int)
+            | ((chain.defer as std::os::raw::c_int) << 1),
     );
     imp::consume_error()?;
     Ok((ran == 1, ran == 1 && ffn_ran == 1))
+}
+
+/// How a [`decode_attn_block_usm_raw`] layer joins the per-token chain. `slot` (the
+/// layer index, `< n_slots`) is the layer's K / V row + staging slot.
+/// `hidden_resident`: the previous layer's block left the residual on the device —
+/// the host `hidden` is stale and not read. `defer`: submit without a sync or any
+/// copy-out (dense FFN only); the residual stays on the device and the layer's
+/// K / V row in its slot until [`decode_block_drain`].
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeBlockChain {
+    pub slot: u32,
+    pub n_slots: u32,
+    pub hidden_resident: bool,
+    pub defer: bool,
+}
+
+/// Complete every decode-block layer chained on `stream` since its last sync: wait
+/// for them, copy the residual they left on the device into `hidden` (when given),
+/// and return the per-layer slots `(base, stride)` — layer `l`'s K row (`n_kv_heads ·
+/// head_dim` floats) at `base + l·stride`, its V row right after. The slots are
+/// host-readable shared USM and stay valid until the next block call on `stream`.
+/// `Ok(None)` when `hidden` was asked for but no block has left a residual.
+///
+/// # Safety
+///
+/// `hidden` must not alias the slots; the returned pointer must not be read past
+/// the next block call on `stream`.
+pub unsafe fn decode_block_drain(
+    stream: &SyclStream,
+    hidden: Option<&mut [f32]>,
+) -> Result<Option<(*const f32, usize)>> {
+    let (hp, d) = match hidden {
+        Some(h) => (h.as_mut_ptr(), h.len() as std::os::raw::c_int),
+        None => (std::ptr::null_mut(), 0),
+    };
+    let mut base: *const f32 = std::ptr::null();
+    let mut stride: i64 = 0;
+    let ok = imp::rsl_decode_block_drain(stream.raw, hp, d, &mut base, &mut stride);
+    imp::consume_error()?;
+    Ok((ok == 1).then_some((base, stride.max(0) as usize)))
+}
+
+/// The optional per-layer vectors of [`decode_attn_block_usm_raw`]: Qwen3 per-head
+/// q/k RMSNorm weights (`head_dim` each) and Qwen2 q/k/v biases (`n_heads·head_dim`,
+/// `n_kv_heads·head_dim` ×2). Host f32; null = absent.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeBlockExtras {
+    pub q_norm: *const f32,
+    pub k_norm: *const f32,
+    pub b_q: *const f32,
+    pub b_k: *const f32,
+    pub b_v: *const f32,
+}
+
+impl Default for DecodeBlockExtras {
+    fn default() -> Self {
+        let n = std::ptr::null();
+        DecodeBlockExtras {
+            q_norm: n,
+            k_norm: n,
+            b_q: n,
+            b_k: n,
+            b_v: n,
+        }
+    }
 }
 
 /// Raw-pointer variant of [`rmsnorm_usm`]. Same SAFETY contract as
@@ -9906,63 +9694,6 @@ pub unsafe fn flash_attn_prefill_v3_usm_raw(
     )
 }
 
-/// FA-v2 prefill (sub-group cooperation). Drop-in replacement for
-/// [`flash_attn_prefill_usm`] when `head_dim % 16 == 0` and
-/// `head_dim ≤ 256`. Returns `InvalidShape` on mismatch.
-#[allow(clippy::too_many_arguments)]
-pub fn flash_attn_prefill_v2_usm(
-    stream: &SyclStream,
-    q: &SyclSharedBuffer<f32>,
-    k_cache: &SyclSharedBuffer<f32>,
-    v_cache: &SyclSharedBuffer<f32>,
-    out: &mut SyclSharedBuffer<f32>,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    kv_len_base: u32,
-    n_new: u32,
-) -> Result<()> {
-    if n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
-        return Err(SyclError::InvalidShape(format!(
-            "flash_attn_prefill_v2_usm: n_heads={n_heads} not divisible by n_kv_heads={n_kv_heads}"
-        )));
-    }
-    if kv_len_base.saturating_add(n_new) > max_ctx {
-        return Err(SyclError::InvalidShape(format!(
-            "flash_attn_prefill_v2_usm: kv_len_base={kv_len_base} + n_new={n_new} > max_ctx={max_ctx}"
-        )));
-    }
-    if head_dim == 0 || head_dim % 16 != 0 || head_dim > 256 {
-        return Err(SyclError::InvalidShape(format!(
-            "flash_attn_prefill_v2_usm: head_dim={head_dim} must be a multiple of 16 and ≤ 256"
-        )));
-    }
-    let need_q = (n_new as usize) * (n_heads as usize) * (head_dim as usize);
-    let need_kv = (n_kv_heads as usize) * (max_ctx as usize) * (head_dim as usize);
-    if q.len() < need_q || out.len() < need_q || k_cache.len() < need_kv || v_cache.len() < need_kv
-    {
-        return Err(SyclError::InvalidShape(
-            "flash_attn_prefill_v2_usm: buffer too small for shape".into(),
-        ));
-    }
-    imp::flash_attn_prefill_v2_usm(
-        stream,
-        q.as_ptr(),
-        k_cache.as_ptr(),
-        v_cache.as_ptr(),
-        out.as_mut_ptr(),
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        kv_len_base,
-        n_new,
-        0,
-        0.0, // safe wrapper is full-causal/no-softcap
-    )
-}
-
 /// Raw-pointer variant of [`flash_attn_prefill_usm`] for callers
 /// that already hold USM pointers (e.g. the accelerator scratch
 /// pool in `rustllama-models::accel`). Same contract as the safe
@@ -10632,56 +10363,6 @@ pub unsafe fn flash_attn_decode_v2_usm_raw(
     imp::flash_attn_decode_v2_usm(
         stream, q_usm, k_usm, v_usm, out_usm, n_heads, n_kv_heads, head_dim, max_ctx, kv_len, 0,
         0.0, // raw variant is full-attention/no-softcap
-    )
-}
-
-/// Raw-pointer FA-v2 prefill. Same contract as
-/// [`flash_attn_prefill_usm_raw`] plus the v2 head_dim constraint.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn flash_attn_prefill_v2_usm_raw(
-    stream: &SyclStream,
-    q_usm: *const f32,
-    k_cache_usm: *const f32,
-    v_cache_usm: *const f32,
-    out_usm: *mut f32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    kv_len_base: u32,
-    n_new: u32,
-    window: u32,
-    softcap: f32,
-) -> Result<()> {
-    if n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
-        return Err(SyclError::InvalidShape(format!(
-            "flash_attn_prefill_v2_usm_raw: n_heads={n_heads} not divisible by n_kv_heads={n_kv_heads}"
-        )));
-    }
-    if kv_len_base.saturating_add(n_new) > max_ctx {
-        return Err(SyclError::InvalidShape(format!(
-            "flash_attn_prefill_v2_usm_raw: kv_len_base={kv_len_base} + n_new={n_new} > max_ctx={max_ctx}"
-        )));
-    }
-    if head_dim == 0 || head_dim % 16 != 0 || head_dim > 256 {
-        return Err(SyclError::InvalidShape(format!(
-            "flash_attn_prefill_v2_usm_raw: head_dim={head_dim} must be a multiple of 16 and ≤ 256"
-        )));
-    }
-    imp::flash_attn_prefill_v2_usm(
-        stream,
-        q_usm,
-        k_cache_usm,
-        v_cache_usm,
-        out_usm,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        kv_len_base,
-        n_new,
-        window,
-        softcap,
     )
 }
 
@@ -12080,83 +11761,6 @@ h6_raw_wrapper!(
 h6_raw_wrapper!(
     matvec_ptq1_0_add_rmsnorm_usm_raw,
     matvec_ptq1_0_add_rmsnorm_usm
-);
-
-/// H8: F16-input matvec raw-pointer entries. `x_f16` is the F16-bit
-/// activation vector (≥ K u16); `w_bytes_usm` packed weights; output
-/// ≥ M f32. All USM on the same `stream`.
-macro_rules! h8_raw_wrapper {
-    ($raw:ident, $imp:ident) => {
-        /// # Safety
-        /// See [`matvec_q4_k_f16in_packed_f32_usm_raw`].
-        pub unsafe fn $raw(
-            stream: &SyclStream,
-            w_bytes_usm: *const u8,
-            x_f16: *const u16,
-            out_usm: *mut f32,
-            m: u32,
-            k: u32,
-            lws: u32,
-        ) -> Result<()> {
-            imp::$imp(stream, w_bytes_usm, x_f16, out_usm, m, k, lws)
-        }
-    };
-}
-h8_raw_wrapper!(
-    matvec_q8_0_f16in_packed_f32_usm_raw,
-    matvec_q8_0_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_q4_k_f16in_packed_f32_usm_raw,
-    matvec_q4_k_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_q5_k_f16in_packed_f32_usm_raw,
-    matvec_q5_k_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_q6_k_f16in_packed_f32_usm_raw,
-    matvec_q6_k_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq4_nl_f16in_packed_f32_usm_raw,
-    matvec_iq4_nl_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq4_xs_f16in_packed_f32_usm_raw,
-    matvec_iq4_xs_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq1_s_f16in_packed_f32_usm_raw,
-    matvec_iq1_s_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq1_m_f16in_packed_f32_usm_raw,
-    matvec_iq1_m_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq2_xxs_f16in_packed_f32_usm_raw,
-    matvec_iq2_xxs_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq2_xs_f16in_packed_f32_usm_raw,
-    matvec_iq2_xs_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq2_s_f16in_packed_f32_usm_raw,
-    matvec_iq2_s_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq3_xxs_f16in_packed_f32_usm_raw,
-    matvec_iq3_xxs_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_iq3_s_f16in_packed_f32_usm_raw,
-    matvec_iq3_s_f16in_packed_f32_usm
-);
-h8_raw_wrapper!(
-    matvec_ptq1_0_f16in_packed_f32_usm_raw,
-    matvec_ptq1_0_f16in_packed_f32_usm
 );
 
 /// USM-resident embedding gather. `table` is the embedding matrix
@@ -14659,114 +14263,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// P-7: FA-v2 prefill parity, same shape as v1 prefill test.
-    #[test]
-    #[ignore = "requires SYCL GPU; run with -- --ignored"]
-    fn usm_flash_attn_prefill_v2_matches_cpu_reference() {
-        let stream = match create_stream(0) {
-            Ok(s) => s,
-            Err(e) => panic!("no SYCL device: {e}"),
-        };
-        let n_heads = 4u32;
-        let n_kv_heads = 2u32;
-        let head_dim = 16u32; // multiple of 16 → v2-eligible
-        let max_ctx = 64u32;
-        let kv_len_base = 8u32;
-        let n_new = 5u32;
-        let q_len = (n_new * n_heads * head_dim) as usize;
-        let kv_buf_len = (n_kv_heads * max_ctx * head_dim) as usize;
-        let out_len = q_len;
-        let mut q_buf: SyclSharedBuffer<f32> =
-            SyclSharedBuffer::alloc(&stream, q_len).expect("alloc Q");
-        let mut k_buf: SyclSharedBuffer<f32> =
-            SyclSharedBuffer::alloc(&stream, kv_buf_len).expect("alloc K");
-        let mut v_buf: SyclSharedBuffer<f32> =
-            SyclSharedBuffer::alloc(&stream, kv_buf_len).expect("alloc V");
-        let mut out_buf: SyclSharedBuffer<f32> =
-            SyclSharedBuffer::alloc(&stream, out_len).expect("alloc Out");
-        for (i, dst) in q_buf.as_mut_slice().iter_mut().enumerate() {
-            *dst = ((i % 23) as f32 - 11.0) * 0.13;
-        }
-        for (i, dst) in k_buf.as_mut_slice().iter_mut().enumerate() {
-            *dst = ((i % 29) as f32 - 14.0) * 0.07;
-        }
-        for (i, dst) in v_buf.as_mut_slice().iter_mut().enumerate() {
-            *dst = ((i % 31) as f32 - 15.0) * 0.09;
-        }
-        for dst in out_buf.as_mut_slice().iter_mut() {
-            *dst = 0.0;
-        }
-        flash_attn_prefill_v2_usm(
-            &stream,
-            &q_buf,
-            &k_buf,
-            &v_buf,
-            &mut out_buf,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-        )
-        .expect("flash_attn_prefill_v2_usm");
-
-        // Inline CPU prefill reference (same as v1 parity test).
-        let mut out_cpu = vec![0f32; out_len];
-        let n_gqa = (n_heads / n_kv_heads) as usize;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
-        for q_pos in 0..n_new as usize {
-            for h in 0..n_heads as usize {
-                let kv_h = h / n_gqa;
-                let q_off = (q_pos * n_heads as usize + h) * head_dim as usize;
-                let out_off = q_off;
-                let kv_len_for_q = kv_len_base as usize + q_pos + 1;
-                let mut m = f32::NEG_INFINITY;
-                let mut l = 0.0f32;
-                for t in 0..kv_len_for_q {
-                    let kv_off = (kv_h * max_ctx as usize + t) * head_dim as usize;
-                    let mut sd = 0f32;
-                    for d in 0..head_dim as usize {
-                        sd += q_buf.as_slice()[q_off + d] * k_buf.as_slice()[kv_off + d];
-                    }
-                    sd *= scale;
-                    let m_new = m.max(sd);
-                    let rescale = if m.is_finite() {
-                        (m - m_new).exp()
-                    } else {
-                        0.0
-                    };
-                    let p = (sd - m_new).exp();
-                    l = l * rescale + p;
-                    for d in 0..head_dim as usize {
-                        out_cpu[out_off + d] =
-                            out_cpu[out_off + d] * rescale + p * v_buf.as_slice()[kv_off + d];
-                    }
-                    m = m_new;
-                }
-                let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
-                for d in 0..head_dim as usize {
-                    out_cpu[out_off + d] *= inv_l;
-                }
-            }
-        }
-        let mut max_err = 0f32;
-        for (i, &got) in out_buf.as_slice().iter().enumerate() {
-            let err = (got - out_cpu[i]).abs();
-            if err > max_err {
-                max_err = err;
-            }
-        }
-        eprintln!(
-            "usm_flash_attn_prefill_v2 parity (n_new={n_new}, kv_len_base={kv_len_base}): \
-             max_abs_err = {max_err:.6}"
-        );
-        assert!(
-            max_err < 1e-4,
-            "FA-v2 prefill vs CPU max_abs_err {max_err} > 1e-4"
-        );
     }
 
     /// Compile-time check: `SyclSharedBuffer` is callable with the

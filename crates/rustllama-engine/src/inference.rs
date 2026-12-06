@@ -10803,6 +10803,17 @@ impl Utf8Stream {
     }
 }
 
+/// Set by `model bench`: generation runs to `max_tokens` whatever the model samples (no
+/// end-of-generation stop), as llama-bench's tg does. A synthetic prompt often makes a
+/// model emit its end token first, and the "decode" figure was then one token's time.
+static IGNORE_EOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make every generation in this process ignore end-of-generation tokens (see
+/// [`IGNORE_EOS`]). Benchmarks only.
+pub fn set_ignore_eos(on: bool) {
+    IGNORE_EOS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Build the set of token ids that END generation for this model: the single
 /// configured `eos_token_id` PLUS every end-of-turn / EOS control token the
 /// tokenizer resolves ([`Tokenizer::eog_token_ids`]). Chat models routinely
@@ -10819,6 +10830,9 @@ pub(crate) fn build_stop_token_ids(
     tokenizer: Option<&Tokenizer>,
 ) -> std::collections::HashSet<u32> {
     let mut set = std::collections::HashSet::new();
+    if IGNORE_EOS.load(std::sync::atomic::Ordering::Relaxed) {
+        return set;
+    }
     if let Some(e) = eos {
         set.insert(e);
     }

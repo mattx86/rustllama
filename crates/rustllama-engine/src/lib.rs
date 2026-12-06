@@ -37,7 +37,7 @@ pub mod tool_grammar;
 pub mod tuner_apply;
 
 pub use beam::{BeamHypothesis, BeamParams};
-pub use inference::{ContiguousEngine, ContiguousEngineError};
+pub use inference::{set_ignore_eos, ContiguousEngine, ContiguousEngineError};
 pub use load_options::{LoadOptions, LoadOptionsInput};
 // T3: re-export the typed load-option setters/getters so the CLI + server
 // (which don't depend on `rustllama-models` directly) can drive them at the

@@ -30,10 +30,10 @@ fn main() -> anyhow::Result<()> {
     // binds (the kernel lib is delay-loaded) so the loader reads it at init, and
     // leave a user-provided value alone for debugging.
     if std::env::var_os("UR_LOG_LOADER").is_none() {
-        std::env::set_var("UR_LOG_LOADER", "level:quiet;flush:off");
+        std::env::set_var("UR_LOG_LOADER", "level:quiet");
     }
     if std::env::var_os("UR_LOG_LEVEL_ZERO").is_none() {
-        std::env::set_var("UR_LOG_LEVEL_ZERO", "level:quiet;flush:off");
+        std::env::set_var("UR_LOG_LEVEL_ZERO", "level:quiet");
     }
     let cli = Cli::parse();
 

@@ -3894,7 +3894,8 @@ pub fn measure_flash_attn_bench(
     let v3_prefill_tps = bench_prefill(&mut cpu);
     let v3_decode_tps = bench_decode(&mut cpu);
 
-    // FA-v2 arm: force v3 off, v2 on.
+    // FA-v2 arm: force v3 off, v2 on. (Prefill has no v2 any more — that arm's
+    // prefill figure is the v1 kernel's.)
     rustllama_models::accel::set_fa_v3(Some(false));
     rustllama_models::accel::set_fa_v2(Some(true));
     let v2_prefill_tps = bench_prefill(&mut cpu);

@@ -13,8 +13,9 @@
 //! * P·V with the two rows' output held in registers 32 floats at a time — each V load feeds
 //!   both rows, each output element is loaded and stored once a tile, not once a key.
 //!
-//! Work is split over the rayon pool: prefill by (kv head, block of query positions) — the
-//! group's query heads ride in the same task so each K/V tile is read once for all of them —
+//! Work is split over the decode pool (`spin_pool`): prefill by (kv head, block of query
+//! positions) — the group's query heads ride in the same task so each K/V tile is read once
+//! for all of them —
 //! and decode by (kv head, key range) with a split-softmax combine when there are too few kv
 //! heads to fill the pool. Small calls stay on the calling thread.
 //!
@@ -22,10 +23,14 @@
 //! with a different summation order and the polynomial `exp`: within ~1e-5 of
 //! `gqa_attention_flash_prefill_scalar` (`tiled_matches_scalar_reference`).
 //! `RUSTLLAMA_CPU_ATTN_TILED=0` steps back to the per-key kernels.
+//!
+//! An f16 / bf16 cache ([`decode_half`], [`prefill_half`]) takes the same path: each task
+//! converts a key tile's K and V rows into its own f32 scratch once (`half`'s slice conversion
+//! — F16C / the aarch64 FP16 converts) and every row of the task runs on that. The forward used
+//! to allocate and dequantize the whole live K/V of a layer for every decode token, which grew
+//! with the context (Qwen3-4B decode at depth 512: half the depth-128 rate).
 
 use std::sync::atomic::{AtomicU8, Ordering};
-
-use rayon::prelude::*;
 
 /// Keys a tile. A tile's K and V rows (64 × head_dim × 4 B each — 64 KB together at 128) stay in
 /// L2 while every row of the task takes them.
@@ -402,6 +407,63 @@ mod simd {
     const _: () = assert!(KT % 8 == 0);
 }
 
+/// Where a kv head's K / V rows come from: f32 rows used in place, or f16 / bf16 bit rows,
+/// or int8 rows with one scale a row (the Q8_0 K/V cache), converted a tile at a time.
+#[derive(Clone, Copy)]
+enum Src {
+    F32 {
+        k: *const f32,
+        v: *const f32,
+    },
+    Half {
+        k: *const u16,
+        v: *const u16,
+        bf16: bool,
+    },
+    Q8 {
+        k: *const i8,
+        ks: *const f32,
+        v: *const i8,
+        vs: *const f32,
+    },
+}
+
+impl Src {
+    /// The same source moved to element `off` (a kv head's row 0, a multiple of `hd`).
+    unsafe fn at(self, off: usize, hd: usize) -> Src {
+        match self {
+            Src::F32 { k, v } => Src::F32 {
+                k: k.add(off),
+                v: v.add(off),
+            },
+            Src::Half { k, v, bf16 } => Src::Half {
+                k: k.add(off),
+                v: v.add(off),
+                bf16,
+            },
+            Src::Q8 { k, ks, v, vs } => Src::Q8 {
+                k: k.add(off),
+                ks: ks.add(off / hd),
+                v: v.add(off),
+                vs: vs.add(off / hd),
+            },
+        }
+    }
+}
+
+/// `dst[d] = src[d] * s` — one int8 K/V row back to f32 (vectorized inside [`core`]'s
+/// target features).
+#[inline(always)]
+fn deq_i8_row(src: &[i8], s: f32, dst: &mut [f32]) {
+    for (d, &q) in dst.iter_mut().zip(src) {
+        *d = q as f32 * s;
+    }
+}
+
+// SAFETY: as `Sp` — read-only inputs carried into the rayon closures.
+unsafe impl Send for Src {}
+unsafe impl Sync for Src {}
+
 #[derive(Clone, Copy)]
 struct Sp<T>(T);
 // SAFETY: the pointers are only dereferenced inside tasks that touch disjoint output rows /
@@ -410,8 +472,9 @@ unsafe impl<T> Send for Sp<T> {}
 unsafe impl<T> Sync for Sp<T> {}
 
 /// Rows `q[r]` (outputs `o[r]`, unnormalized, state `m[r]` / `l[r]`) against keys
-/// `[t_begin, t_end)` of one kv head (`kb` / `vb` = its row 0); row r admits keys below
-/// `lim[r]`. Key tile outer, row pairs inner, so a tile is read from cache by every row.
+/// `[t_begin, t_end)` of one kv head (`src` at its row 0); row r admits keys below
+/// `lim[r]`. Key tile outer, row pairs inner, so a tile is read from cache by every row (a
+/// half-precision tile is converted once, before the rows).
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx,avx2,fma"))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn core(
@@ -420,20 +483,54 @@ unsafe fn core(
     lim: &[usize],
     m: &mut [f32],
     l: &mut [f32],
-    kb: *const f32,
-    vb: *const f32,
+    src: Src,
     hd: usize,
     t_begin: usize,
     t_end: usize,
     scale: f32,
 ) {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
     let nr = q.len();
     let mut s = [[0f32; SP]; 2];
     let mut p = [[0f32; SP]; 2];
     let mut dummy = [0f32; 512];
+    let (mut kt, mut vt) = match src {
+        Src::F32 { .. } => (Vec::new(), Vec::new()),
+        Src::Half { .. } | Src::Q8 { .. } => (vec![0f32; KT * hd], vec![0f32; KT * hd]),
+    };
     let mut t0 = t_begin;
     while t0 < t_end {
         let t1 = (t0 + KT).min(t_end);
+        let (kb, vb) = match src {
+            Src::F32 { k, v } => (k.add(t0 * hd), v.add(t0 * hd)),
+            Src::Half { k, v, bf16 } => {
+                let n = (t1 - t0) * hd;
+                let ks = std::slice::from_raw_parts(k.add(t0 * hd), n);
+                let vs = std::slice::from_raw_parts(v.add(t0 * hd), n);
+                if bf16 {
+                    ks.reinterpret_cast::<half::bf16>()
+                        .convert_to_f32_slice(&mut kt[..n]);
+                    vs.reinterpret_cast::<half::bf16>()
+                        .convert_to_f32_slice(&mut vt[..n]);
+                } else {
+                    ks.reinterpret_cast::<half::f16>()
+                        .convert_to_f32_slice(&mut kt[..n]);
+                    vs.reinterpret_cast::<half::f16>()
+                        .convert_to_f32_slice(&mut vt[..n]);
+                }
+                (kt.as_ptr(), vt.as_ptr())
+            }
+            Src::Q8 { k, ks, v, vs } => {
+                for t in t0..t1 {
+                    let (a, b) = ((t - t0) * hd, (t - t0 + 1) * hd);
+                    let kr = std::slice::from_raw_parts(k.add(t * hd), hd);
+                    let vr = std::slice::from_raw_parts(v.add(t * hd), hd);
+                    deq_i8_row(kr, *ks.add(t), &mut kt[a..b]);
+                    deq_i8_row(vr, *vs.add(t), &mut vt[a..b]);
+                }
+                (kt.as_ptr(), vt.as_ptr())
+            }
+        };
         let mut r = 0;
         while r < nr {
             let pair = r + 1 < nr;
@@ -446,7 +543,7 @@ unsafe fn core(
             };
             let nmax = n0.max(n1);
             if nmax > 0 {
-                simd::dots2(q[r], q[r1], kb.add(t0 * hd), hd, nmax, scale, &mut s);
+                simd::dots2(q[r], q[r1], kb, hd, nmax, scale, &mut s);
                 let [s0, s1] = &mut s;
                 let [p0, p1] = &mut p;
                 let a0 = simd::softmax_row(s0, p0, n0, nmax, &mut m[r], &mut l[r]);
@@ -457,7 +554,7 @@ unsafe fn core(
                     p1[..(nmax + 7) & !7].fill(0.0);
                     (1.0, dummy.as_mut_ptr())
                 };
-                simd::pv2(o[r], o1, a0, a1, p0, p1, vb.add(t0 * hd), hd, nmax);
+                simd::pv2(o[r], o1, a0, a1, p0, p1, vb, hd, nmax);
             }
             r += 2;
         }
@@ -472,9 +569,11 @@ unsafe fn scale_row(o: *mut f32, hd: usize, f: f32) {
     }
 }
 
+/// The tasks on the decode pool ([`crate::spin_pool`]): a decode step's attention is one
+/// of a few hundred short parallel calls a token, where rayon's per-call cost showed.
 fn run(ntask: usize, par: bool, f: impl Fn(usize) + Sync + Send) {
     if par {
-        (0..ntask).into_par_iter().for_each(f);
+        crate::spin_pool::par_for(ntask, f);
     } else {
         (0..ntask).for_each(f);
     }
@@ -497,11 +596,115 @@ pub fn prefill(
     kv_len_base: usize,
     n_new: usize,
 ) {
+    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    let src = Src::F32 {
+        k: k.as_ptr(),
+        v: v.as_ptr(),
+    };
+    prefill_src(
+        q,
+        src,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+    );
+}
+
+/// [`prefill`] over an f16 (`bf16 = false`) or bf16 cache given as its bit patterns, same
+/// layout.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_half(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    bf16: bool,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len_base: usize,
+    n_new: usize,
+) {
+    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    let src = Src::Half {
+        k: k.as_ptr(),
+        v: v.as_ptr(),
+        bf16,
+    };
+    prefill_src(
+        q,
+        src,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+    );
+}
+
+/// [`prefill`] over a Q8_0 K/V cache: int8 rows `[n_kv_heads, max_ctx, head_dim]` with one
+/// f32 scale a row (`[n_kv_heads, max_ctx]`).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_q8(
+    q: &[f32],
+    k: &[i8],
+    k_scales: &[f32],
+    v: &[i8],
+    v_scales: &[f32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len_base: usize,
+    n_new: usize,
+) {
+    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(k_scales.len() >= n_kv_heads * max_ctx && v_scales.len() >= n_kv_heads * max_ctx);
+    let src = Src::Q8 {
+        k: k.as_ptr(),
+        ks: k_scales.as_ptr(),
+        v: v.as_ptr(),
+        vs: v_scales.as_ptr(),
+    };
+    prefill_src(
+        q,
+        src,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_src(
+    q: &[f32],
+    src: Src,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len_base: usize,
+    n_new: usize,
+) {
     assert!(usable(head_dim));
     assert!(n_heads % n_kv_heads == 0 && kv_len_base + n_new <= max_ctx);
     assert!(q.len() >= n_new * n_heads * head_dim && out.len() >= n_new * n_heads * head_dim);
-    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
-    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
     if n_new == 0 {
         return;
     }
@@ -519,14 +722,9 @@ pub fn prefill(
         }
     }
     let nqb = n_new.div_ceil(qb);
-    let (qp, kp, vp, op) = (
-        Sp(q.as_ptr()),
-        Sp(k.as_ptr()),
-        Sp(v.as_ptr()),
-        Sp(out.as_mut_ptr()),
-    );
+    let (qp, op) = (Sp(q.as_ptr()), Sp(out.as_mut_ptr()));
     run(n_kv_heads * nqb, par, move |i| {
-        let (qp, kp, vp, op) = (qp, kp, vp, op);
+        let (qp, op) = (qp, op);
         // The latest query blocks (most keys) first.
         let b = nqb - 1 - i / n_kv_heads;
         let kvh = i % n_kv_heads;
@@ -560,8 +758,7 @@ pub fn prefill(
                 &lim,
                 &mut m,
                 &mut l,
-                kp.0.add(base),
-                vp.0.add(base),
+                src.at(base, hd),
                 hd,
                 0,
                 kv_len_base + qe,
@@ -589,11 +786,81 @@ pub fn decode(
     max_ctx: usize,
     kv_len: usize,
 ) {
+    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    let src = Src::F32 {
+        k: k.as_ptr(),
+        v: v.as_ptr(),
+    };
+    decode_src(q, src, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len);
+}
+
+/// [`decode`] over an f16 (`bf16 = false`) or bf16 cache given as its bit patterns, same
+/// layout.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_half(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    bf16: bool,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len: usize,
+) {
+    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    let src = Src::Half {
+        k: k.as_ptr(),
+        v: v.as_ptr(),
+        bf16,
+    };
+    decode_src(q, src, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len);
+}
+
+/// [`decode`] over a Q8_0 K/V cache, layouts as [`prefill_q8`].
+#[allow(clippy::too_many_arguments)]
+pub fn decode_q8(
+    q: &[f32],
+    k: &[i8],
+    k_scales: &[f32],
+    v: &[i8],
+    v_scales: &[f32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len: usize,
+) {
+    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(k_scales.len() >= n_kv_heads * max_ctx && v_scales.len() >= n_kv_heads * max_ctx);
+    let src = Src::Q8 {
+        k: k.as_ptr(),
+        ks: k_scales.as_ptr(),
+        v: v.as_ptr(),
+        vs: v_scales.as_ptr(),
+    };
+    decode_src(q, src, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_src(
+    q: &[f32],
+    src: Src,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len: usize,
+) {
     assert!(usable(head_dim));
     assert!(n_heads % n_kv_heads == 0 && kv_len <= max_ctx);
     assert!(q.len() >= n_heads * head_dim && out.len() >= n_heads * head_dim);
-    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
-    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
     let hd = head_dim;
     if kv_len == 0 {
         out[..n_heads * hd].fill(0.0);
@@ -610,11 +877,11 @@ pub fn decode(
     };
     let chunk = kv_len.div_ceil(splits);
     let splits = kv_len.div_ceil(chunk);
-    let (qp, kp, vp) = (Sp(q.as_ptr()), Sp(k.as_ptr()), Sp(v.as_ptr()));
+    let qp = Sp(q.as_ptr());
     if splits == 1 {
         let op = Sp(out.as_mut_ptr());
         run(n_kv_heads, par, move |kvh| {
-            let (qp, kp, vp, op) = (qp, kp, vp, op);
+            let (qp, op) = (qp, op);
             let mut qr = Vec::with_capacity(g);
             let mut or = Vec::with_capacity(g);
             for gi in 0..g {
@@ -639,8 +906,7 @@ pub fn decode(
                     &lim,
                     &mut m,
                     &mut l,
-                    kp.0.add(base),
-                    vp.0.add(base),
+                    src.at(base, hd),
                     hd,
                     0,
                     kv_len,
@@ -664,7 +930,7 @@ pub fn decode(
             Sp(ls.as_mut_ptr()),
         );
         run(n_kv_heads * splits, par, move |i| {
-            let (qp, kp, vp, ap, mp, lp) = (qp, kp, vp, ap, mp, lp);
+            let (qp, ap, mp, lp) = (qp, ap, mp, lp);
             let kvh = i / splits;
             let sidx = i % splits;
             let t0 = sidx * chunk;
@@ -691,8 +957,7 @@ pub fn decode(
                     &lim,
                     &mut m,
                     &mut l,
-                    kp.0.add(base),
-                    vp.0.add(base),
+                    src.at(base, hd),
                     hd,
                     t0,
                     t1,
@@ -804,5 +1069,127 @@ mod tests {
             decode(&q, &k, &v, &mut got, nh, nkv, hd, mc, kvl);
             check(&got, &want, &format!("decode {nh}/{nkv}/{hd} kv {kvl}"));
         }
+    }
+
+    /// The f16 / bf16 cache path against the scalar reference over the same rounded values.
+    #[test]
+    fn half_cache_matches_scalar_reference() {
+        if !usable(64) {
+            return;
+        }
+        for bf16 in [false, true] {
+            let enc = |x: &[f32]| -> (Vec<u16>, Vec<f32>) {
+                let bits: Vec<u16> = x
+                    .iter()
+                    .map(|&v| {
+                        if bf16 {
+                            half::bf16::from_f32(v).to_bits()
+                        } else {
+                            half::f16::from_f32(v).to_bits()
+                        }
+                    })
+                    .collect();
+                let back = bits
+                    .iter()
+                    .map(|&b| {
+                        if bf16 {
+                            half::bf16::from_bits(b).to_f32()
+                        } else {
+                            half::f16::from_bits(b).to_f32()
+                        }
+                    })
+                    .collect();
+                (bits, back)
+            };
+            for &(nh, nkv, hd, mc, kvl) in &[
+                (16usize, 8usize, 128usize, 1024usize, 700usize),
+                (32, 8, 128, 600, 513),
+                (4, 4, 64, 8, 3),
+            ] {
+                let q: Vec<f32> = fill(nh * hd, 7).iter().map(|x| 3.0 * x).collect();
+                let k: Vec<f32> = fill(nkv * mc * hd, 8).iter().map(|x| 3.0 * x).collect();
+                let (kb, kr) = enc(&k);
+                let (vb, vr) = enc(&fill(nkv * mc * hd, 9));
+                let mut want = vec![0f32; nh * hd];
+                crate::gqa_attention_flash_decode_scalar(
+                    &q, &kr, &vr, &mut want, nh, nkv, hd, mc, kvl, 0, 0.0,
+                );
+                let mut got = vec![f32::NAN; nh * hd];
+                decode_half(&q, &kb, &vb, bf16, &mut got, nh, nkv, hd, mc, kvl);
+                check(
+                    &got,
+                    &want,
+                    &format!("decode_half bf16={bf16} {nh}/{nkv}/{hd} kv {kvl}"),
+                );
+            }
+            let (nh, nkv, hd, mc, base, nn) =
+                (16usize, 8usize, 128usize, 200usize, 40usize, 37usize);
+            let q: Vec<f32> = fill(nn * nh * hd, 10).iter().map(|x| 3.0 * x).collect();
+            let k: Vec<f32> = fill(nkv * mc * hd, 11).iter().map(|x| 3.0 * x).collect();
+            let (kb, kr) = enc(&k);
+            let (vb, vr) = enc(&fill(nkv * mc * hd, 12));
+            let mut want = vec![0f32; nn * nh * hd];
+            crate::gqa_attention_flash_prefill_scalar(
+                &q, &kr, &vr, &mut want, nh, nkv, hd, mc, base, nn, 0, 0.0,
+            );
+            let mut got = vec![f32::NAN; nn * nh * hd];
+            prefill_half(&q, &kb, &vb, bf16, &mut got, nh, nkv, hd, mc, base, nn);
+            check(&got, &want, &format!("prefill_half bf16={bf16}"));
+        }
+    }
+
+    /// int8 rows + a scale a row (the Q8_0 K/V cache) against the scalar kernels over the
+    /// same rows dequantized.
+    #[test]
+    fn q8_cache_matches_scalar_reference() {
+        if !usable(64) {
+            return;
+        }
+        let enc = |x: &[f32], hd: usize| -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+            let mut qs = vec![0i8; x.len()];
+            let mut sc = vec![0f32; x.len() / hd];
+            let mut back = vec![0f32; x.len()];
+            for (r, row) in x.chunks(hd).enumerate() {
+                let amax = row.iter().fold(0f32, |a, &v| a.max(v.abs()));
+                let d = amax / 127.0;
+                let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+                sc[r] = d;
+                for (i, &v) in row.iter().enumerate() {
+                    let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+                    qs[r * hd + i] = q;
+                    back[r * hd + i] = q as f32 * d;
+                }
+            }
+            (qs, sc, back)
+        };
+        for &(nh, nkv, hd, mc, kvl) in &[
+            (16usize, 8usize, 128usize, 1024usize, 700usize),
+            (32, 8, 128, 600, 513),
+            (4, 4, 64, 8, 3),
+        ] {
+            let q: Vec<f32> = fill(nh * hd, 7).iter().map(|x| 3.0 * x).collect();
+            let k: Vec<f32> = fill(nkv * mc * hd, 8).iter().map(|x| 3.0 * x).collect();
+            let (kq, ks, kr) = enc(&k, hd);
+            let (vq, vs, vr) = enc(&fill(nkv * mc * hd, 9), hd);
+            let mut want = vec![0f32; nh * hd];
+            crate::gqa_attention_flash_decode_scalar(
+                &q, &kr, &vr, &mut want, nh, nkv, hd, mc, kvl, 0, 0.0,
+            );
+            let mut got = vec![f32::NAN; nh * hd];
+            decode_q8(&q, &kq, &ks, &vq, &vs, &mut got, nh, nkv, hd, mc, kvl);
+            check(&got, &want, &format!("decode_q8 {nh}/{nkv}/{hd} kv {kvl}"));
+        }
+        let (nh, nkv, hd, mc, base, nn) = (16usize, 8usize, 128usize, 200usize, 40usize, 37usize);
+        let q: Vec<f32> = fill(nn * nh * hd, 10).iter().map(|x| 3.0 * x).collect();
+        let k: Vec<f32> = fill(nkv * mc * hd, 11).iter().map(|x| 3.0 * x).collect();
+        let (kq, ks, kr) = enc(&k, hd);
+        let (vq, vs, vr) = enc(&fill(nkv * mc * hd, 12), hd);
+        let mut want = vec![0f32; nn * nh * hd];
+        crate::gqa_attention_flash_prefill_scalar(
+            &q, &kr, &vr, &mut want, nh, nkv, hd, mc, base, nn, 0, 0.0,
+        );
+        let mut got = vec![f32::NAN; nn * nh * hd];
+        prefill_q8(&q, &kq, &ks, &vq, &vs, &mut got, nh, nkv, hd, mc, base, nn);
+        check(&got, &want, "prefill_q8");
     }
 }

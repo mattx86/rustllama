@@ -55,12 +55,12 @@ EXPORTS
     rsl_add_rmsnorm_usm
     rsl_add_rmsnorm_f32_usm
     rsl_decode_attn_block_usm
+    rsl_decode_block_drain
     rsl_flash_attn_decode_usm
     rsl_flash_attn_decode_paged_usm
     rsl_flash_attn_decode_v2_usm
     rsl_flash_attn_decode_v3_usm
     rsl_flash_attn_prefill_usm
-    rsl_flash_attn_prefill_v2_usm
     rsl_flash_attn_prefill_v3_usm
     rsl_flash_attn_decode_q4_0_usm
     rsl_flash_attn_prefill_q4_0_usm
@@ -183,20 +183,6 @@ EXPORTS
     rsl_matvec_iq3_xxs_add_rmsnorm_usm
     rsl_matvec_iq3_s_add_rmsnorm_usm
     rsl_matvec_ptq1_0_add_rmsnorm_usm
-    rsl_matvec_q8_0_f16in_packed_f32_usm
-    rsl_matvec_q4_k_f16in_packed_f32_usm
-    rsl_matvec_q5_k_f16in_packed_f32_usm
-    rsl_matvec_q6_k_f16in_packed_f32_usm
-    rsl_matvec_iq4_nl_f16in_packed_f32_usm
-    rsl_matvec_iq4_xs_f16in_packed_f32_usm
-    rsl_matvec_iq1_s_f16in_packed_f32_usm
-    rsl_matvec_iq1_m_f16in_packed_f32_usm
-    rsl_matvec_iq2_xxs_f16in_packed_f32_usm
-    rsl_matvec_iq2_xs_f16in_packed_f32_usm
-    rsl_matvec_iq2_s_f16in_packed_f32_usm
-    rsl_matvec_iq3_xxs_f16in_packed_f32_usm
-    rsl_matvec_iq3_s_f16in_packed_f32_usm
-    rsl_matvec_ptq1_0_f16in_packed_f32_usm
 
     ; G5: K-quant → F32 dequant (USM-in / USM-out)
     rsl_dequant_q4_k_to_f32_usm

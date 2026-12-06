@@ -101,6 +101,24 @@ pub enum Command {
         /// numeric validation.
         #[arg(long, default_value_t = false)]
         npu_parity: bool,
+        /// Kernel benchmark: every weight format's decode matvec (one token) and
+        /// prefill GEMM (`--tokens`) on synthetic 4096x4096 weights through the
+        /// forward pass's own dispatch, plus the CPU attention kernels — µs, GB/s,
+        /// GOPS. `--backend` picks the device (default: what `serve` would use).
+        #[arg(long, default_value_t = false)]
+        kernel_bench: bool,
+        /// Backend for `--kernel-bench` (auto, cpu, cuda, sycl, metal, npu).
+        #[arg(long, value_enum, default_value_t = BenchBackend::Auto)]
+        backend: BenchBackend,
+        /// Formats for `--kernel-bench`, comma-separated (default: all).
+        #[arg(long, value_delimiter = ',')]
+        formats: Vec<String>,
+        /// Tokens in `--kernel-bench`'s prefill GEMM.
+        #[arg(long, default_value_t = 512)]
+        tokens: usize,
+        /// CPU worker threads for `--kernel-bench` (default: `[inference].threads`).
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Print the rustllama version.
     Version,
@@ -1032,7 +1050,37 @@ pub enum ModelCmd {
         /// Default 3.
         #[arg(long, default_value_t = 3)]
         repeats: u32,
+        /// Compute backend to measure. `auto` runs what `serve` would; any other
+        /// value switches the remaining backends' dispatch off for this run and
+        /// fails if the requested one is not present (never silently measures a
+        /// different device).
+        #[arg(long, value_enum, default_value_t = BenchBackend::Auto)]
+        backend: BenchBackend,
+        /// CPU worker threads for this run (default: `[inference].threads`, 0 =
+        /// one per logical processor).
+        #[arg(long)]
+        threads: Option<usize>,
     },
+}
+
+/// The compute backend `model bench` measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum BenchBackend {
+    /// What `serve` would use: CUDA, else SYCL, else Metal, else the CPU (the NPU
+    /// where its verdicts enable it).
+    Auto,
+    /// The CPU kernels alone (x86_64 AVX2 / AVX-512, aarch64 NEON): every GPU and
+    /// NPU dispatch off.
+    Cpu,
+    /// NVIDIA CUDA (SYCL, Metal and the NPU off).
+    Cuda,
+    /// An Intel SYCL GPU (CUDA, Metal and the NPU off).
+    Sycl,
+    /// Apple Metal / MLX (CUDA, SYCL and the NPU off).
+    Metal,
+    /// The CPU with the prefill GEMMs on the NPU (Intel OpenVINO / AMD Ryzen AI)
+    /// wherever its correctness verdict passed; GPUs off.
+    Npu,
 }
 
 /// Subcommands for `rustllama chat` that manage saved chat history —
@@ -1195,8 +1243,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             metal_parity,
             sycl_tier_parity,
             npu_parity,
+            kernel_bench,
+            backend,
+            formats,
+            tokens,
+            threads,
         } => {
-            if let Some(probe) = sycl_parity_probe {
+            if kernel_bench {
+                run_kernel_bench(&config_path, backend, formats, tokens, threads)
+            } else if let Some(probe) = sycl_parity_probe {
                 crate::gpu_parity::run_probe(&probe)
             } else if sycl_parity {
                 crate::gpu_parity::run_parent()
@@ -1426,10 +1481,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             prompt_tokens,
             decode_tokens,
             repeats,
+            backend,
+            threads,
         }) => {
             // `bench` drives synthetic decode — don't let it train the MoE
-            // routed-expert usage sidecar (see the `tune` arm).
+            // routed-expert usage sidecar (see the `tune` arm) — and, like llama-bench's
+            // tg, decodes all `decode_tokens` whatever the model samples.
             rustllama_engine::set_synthetic_run(true);
+            rustllama_engine::set_ignore_eos(true);
             bench(
                 &config_path,
                 cli.profile.as_deref(),
@@ -1440,6 +1499,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 prompt_tokens,
                 decode_tokens,
                 repeats,
+                backend,
+                threads,
             )
         }
         Command::Config(ConfigCmd::Show) => config_show(&config_path),
@@ -6838,11 +6899,12 @@ fn cmd_tune_validate_kernels() -> anyhow::Result<()> {
     }
     verdicts.extend(crate::gpu_parity::collect_xmx_verdict());
     verdicts.extend(crate::gpu_parity::collect_npu_verdict());
-    // The CPU int8-activation (W·A8) matvec / GEMM per weight format: correct vs the fair
-    // W8A8 reference AND faster than the f32 kernel here ⇒ ON (`q8act::set_formats` at load).
+    // The CPU int8-activation (W·A8) matvec and prefill GEMM per weight format, graded
+    // separately: correct vs the fair W8A8 reference AND faster than the f32 path here ⇒ ON
+    // (`q8act::set_formats` / `set_gemm_formats` at load).
     verdicts.extend(crate::gpu_parity::collect_cpu_verdicts());
     // P5a: bank the SYCL parity harness verdicts (`fused:*` / `matvec:*` /
-    // `matvecb:*` / `attn:*` / `matvec_f16in:*`) — previously the SYCL harness
+    // `matvecb:*` / `attn:*`) — previously the SYCL harness
     // printed these but nothing persisted them, so the P5b fusion gates (e.g.
     // `moe_gate_up_fused` per-dtype `fused:<dtype>`) had no verdict to read. On a
     // host with no SYCL device every probe SKIPs fast (child create_stream Err),
@@ -12428,6 +12490,225 @@ pub fn read_dims_and_quant_from_gguf(
     ))
 }
 
+/// How many accelerated-kernel verdicts are live for THIS build, for the bench headers.
+/// Empty / stale ⇒ the verdict-gated fast paths (tensor cores, CUDA graphs, int-dot, CPU
+/// W8A8 …) are fail-closed OFF and a bench measures the conservative path.
+fn kernel_verdict_status() -> Option<String> {
+    let dir = rustllama_tuner::default_cache_dir()?;
+    let key = rustllama_tuner::system_fingerprint();
+    let t = rustllama_tuner::load_cache(&dir, &key).ok()??;
+    let passing = t.kernel_verdicts.values().filter(|v| **v).count();
+    let total = t.kernel_verdicts.len();
+    let stale =
+        !t.kernel_verdicts.is_empty() && t.kernel_build_id != rustllama_tuner::kernel_build_id();
+    let note = if stale {
+        " (STALE build-id → fast paths OFF; run `tune --validate-kernels`)"
+    } else if total == 0 {
+        " (none validated → fast paths OFF; run `tune --validate-kernels`)"
+    } else {
+        ""
+    };
+    Some(format!("{passing}/{total} verdicts ON{note}"))
+}
+
+/// `doctor --kernel-bench`: see [`rustllama_models::kernel_bench`].
+fn run_kernel_bench(
+    config_path: &std::path::Path,
+    backend: BenchBackend,
+    formats: Vec<String>,
+    tokens: usize,
+    threads: Option<usize>,
+) -> anyhow::Result<()> {
+    use rustllama_models::kernel_bench as kb;
+    let mut cfg = rustllama_config::load_with_profile(config_path, None).unwrap_or_default();
+    rustllama_kernels_cpu::install_thread_pool(threads.unwrap_or(cfg.inference.threads as usize));
+    apply_bench_backend(backend, &mut cfg.inference)?;
+    if let Some(bad) = formats
+        .iter()
+        .find(|f| !kb::format_names().iter().any(|n| n.eq_ignore_ascii_case(f)))
+    {
+        anyhow::bail!(
+            "unknown format {bad:?} (known: {})",
+            kb::format_names().join(", ")
+        );
+    }
+    let gpu = !matches!(backend, BenchBackend::Cpu | BenchBackend::Npu);
+    let opts = kb::KernelBenchOpts {
+        formats,
+        n: tokens.max(2),
+        // the CPU attention kernels are what a CPU run uses; on a GPU backend attention
+        // runs inside the device-resident blocks (`model bench`)
+        attention: !gpu,
+        ..Default::default()
+    };
+    println!("rustllama kernel bench");
+    println!(
+        "  backend  = {}",
+        bench_backend_report(backend, if gpu { 1 } else { 0 })
+    );
+    println!(
+        "  cpu      = {}",
+        rustllama_kernels_cpu::hostinfo::detect().summary()
+    );
+    println!(
+        "  threads  = {}",
+        rustllama_kernels_cpu::hostinfo::pool_threads()
+    );
+    println!(
+        "  kernels  = {}",
+        kernel_verdict_status().unwrap_or_else(|| "no tuner cache (fast paths OFF)".into())
+    );
+    println!(
+        "  shapes   = matvec {m}x{k}, gemm {m}x{k}x{n}; best of {r} (matvec {r4})",
+        m = opts.m,
+        k = opts.k,
+        n = opts.n,
+        r = opts.reps,
+        r4 = opts.reps * 4
+    );
+    if gpu {
+        println!(
+            "  note     = GPU rows go through the host dispatch (activations up, outputs down);              `model bench` measures the device-resident blocks. dev = where a row ran"
+        );
+    }
+    println!();
+    println!(
+        "  {:<9} {:<13} {:>16} {:>12} {:>9} {:>9}  {}",
+        "format", "op", "shape", "time", "GB/s", "GOPS", "dev"
+    );
+    kb::run(&opts, |r| {
+        let time = if r.us >= 10_000.0 {
+            format!("{:.2} ms", r.us / 1e3)
+        } else {
+            format!("{:.1} us", r.us)
+        };
+        println!(
+            "  {:<9} {:<13} {:>16} {:>12} {:>9.1} {:>9.1}  {}",
+            r.format,
+            r.op,
+            format!("{}x{}x{}", r.m, r.k, r.n),
+            time,
+            r.gbps,
+            r.gops,
+            r.device
+        );
+    });
+    Ok(())
+}
+
+/// Restrict this process to `backend` (see [`BenchBackend`]): the other backends'
+/// dispatch switches go off (env, read when each backend first initializes — so this
+/// runs before the model loads), and a backend that is not present is an error.
+fn apply_bench_backend(
+    backend: BenchBackend,
+    inf: &mut rustllama_config::InferenceConfig,
+) -> anyhow::Result<()> {
+    let off = |vars: &[&str]| {
+        for v in vars {
+            std::env::set_var(v, "0");
+        }
+    };
+    const CUDA: &str = "RUSTLLAMA_CUDA_DISPATCH";
+    const SYCL: &str = "RUSTLLAMA_SYCL_DISPATCH";
+    const MLX: &str = "RUSTLLAMA_MLX_DISPATCH";
+    const NPU: &str = "RUSTLLAMA_NPU_ENABLED";
+    let sycl_gpus = || rustllama_kernels_sycl::device_count().unwrap_or(0);
+    match backend {
+        BenchBackend::Auto => {}
+        BenchBackend::Cpu => {
+            off(&[CUDA, SYCL, MLX, NPU]);
+            inf.gpu_enabled = false;
+            inf.npu_enabled = false;
+        }
+        BenchBackend::Cuda => {
+            if rustllama_kernels_cuda::device_count() == 0 {
+                anyhow::bail!("--backend cuda: no NVIDIA CUDA device is visible");
+            }
+            off(&[SYCL, MLX, NPU]);
+            inf.npu_enabled = false;
+        }
+        BenchBackend::Sycl => {
+            if sycl_gpus() == 0 {
+                anyhow::bail!("--backend sycl: no SYCL GPU is visible");
+            }
+            off(&[CUDA, MLX, NPU]);
+            inf.npu_enabled = false;
+        }
+        BenchBackend::Metal => {
+            if rustllama_kernels_mlx::device_count() == 0 {
+                anyhow::bail!("--backend metal: no Metal GPU is visible");
+            }
+            off(&[CUDA, SYCL, NPU]);
+            inf.npu_enabled = false;
+        }
+        BenchBackend::Npu => {
+            off(&[CUDA, SYCL, MLX]);
+            inf.gpu_enabled = false;
+            inf.npu_enabled = true;
+            rustllama_models::accel::set_npu_offload_forced(true);
+            if rustllama_models::accel::npu_offload_status().is_none() {
+                anyhow::bail!(
+                    "--backend npu: no usable NPU (Intel via OpenVINO, AMD via Ryzen AI / XRT)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The device(s) the bench actually runs on, for the header: names the GPU behind the
+/// active dispatch (or why the run is on the CPU) and the NPU offload state.
+fn bench_backend_report(requested: BenchBackend, n_gpu_layers: u32) -> String {
+    use rustllama_models::accel;
+    let req = format!("{requested:?}").to_lowercase();
+    let mut s = if n_gpu_layers == 0 {
+        "cpu".to_string()
+    } else if accel::cuda_available() {
+        let n = rustllama_kernels_cuda::device_count();
+        let info = rustllama_kernels_cuda::device_info(0).ok();
+        match info {
+            Some(i) => format!(
+                "cuda ({}{}, sm_{}{})",
+                i.name,
+                if n > 1 {
+                    format!(" ×{n}")
+                } else {
+                    String::new()
+                },
+                i.compute_capability.0,
+                i.compute_capability.1
+            ),
+            None => "cuda".to_string(),
+        }
+    } else if accel::mlx_available() {
+        match rustllama_kernels_mlx::device_info(0) {
+            Ok(i) => format!("metal ({})", i.name),
+            Err(_) => "metal".to_string(),
+        }
+    } else if rustllama_kernels_sycl::device_count().unwrap_or(0) > 0
+        && !std::env::var("RUSTLLAMA_SYCL_DISPATCH").is_ok_and(|v| v == "0")
+    {
+        match accel::first_enabled_sycl_device_index()
+            .and_then(|d| rustllama_kernels_sycl::device_info(d).ok())
+        {
+            Some(i) => format!("sycl ({})", i.name),
+            None => "sycl".to_string(),
+        }
+    } else {
+        "cpu".to_string()
+    };
+    if let Some((vendor, on)) = accel::npu_offload_status() {
+        s += &format!(
+            " + npu {vendor} prefill offload {}",
+            if on { "ON" } else { "off (no passing verdict)" }
+        );
+    }
+    if requested != BenchBackend::Auto {
+        s += &format!("   [requested: {req}]");
+    }
+    s
+}
+
 /// fields without writing to disk. The synthetic prompt is a
 /// monotonic token sequence (1, 2, 3, …) clipped to the vocab — any
 /// real model has a vocab in the thousands, so this exercises the
@@ -12443,13 +12724,19 @@ fn bench(
     prompt_tokens: u32,
     decode_tokens: u32,
     repeats: u32,
+    backend: BenchBackend,
+    threads: Option<usize>,
 ) -> anyhow::Result<()> {
     use rustllama_engine::{ContiguousEngine, SamplingParams};
 
-    let cfg = rustllama_config::load_with_profile(config_path, profile)?;
+    let mut cfg = rustllama_config::load_with_profile(config_path, profile)?;
+    // The CPU pool is built once per process, before the first parallel kernel.
+    rustllama_kernels_cpu::install_thread_pool(threads.unwrap_or(cfg.inference.threads as usize));
     let model_path = effective_model_path(model_override.map(str::to_string), &cfg, config_path)?;
     let ctx_size = ctx_size_override
         .unwrap_or_else(|| resolve_config_ctx(cfg.inference.ctx_size, &model_path) as usize);
+    // An AUTO ctx (no --ctx-size, config 0) is fitted to memory below, as serve does.
+    let auto_ctx = ctx_size_override.is_none() && cfg.inference.ctx_size == 0;
 
     // T0a (measurement fairness): make `bench` measure what `serve` actually runs.
     // `serve` force-runs the first-load autotune before load — it populates
@@ -12464,6 +12751,9 @@ fn bench(
     if !model_path.is_dir() {
         rustllama_server::maybe_first_load_autotune(&model_path, true);
     }
+    // After the autotune (its subprocess must not inherit a single-backend env and
+    // bank that as the system's winners), before anything touches a device.
+    apply_bench_backend(backend, &mut cfg.inference)?;
     // This model's own tuner winners (over the system-wide ones).
     let tuned_key = rustllama_tuner::model_key(&model_path);
 
@@ -12476,6 +12766,20 @@ fn bench(
             .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string()),
     };
     let kv_dtype = parse_kv_dtype(&kv_dtype_str)?;
+    // Fit an AUTO window to memory exactly as serve does, once the backend is chosen.
+    let ctx_size = if auto_ctx {
+        let (capped, note) = vram_capped_auto_ctx(
+            ctx_size as u32,
+            &model_path,
+            host_kv_bytes_per_32(&kv_dtype_str),
+        );
+        if let Some(note) = note {
+            tracing::warn!(model = %model_path.display(), "{note}");
+        }
+        capped as usize
+    } else {
+        ctx_size
+    };
     // Flash precedence mirrors kv_dtype: `--flash` override → tuner winner → config.
     let flash_enabled = match flash_override {
         Some(b) => b,
@@ -12497,22 +12801,8 @@ fn bench(
     // for THIS build. Empty / stale ⇒ the TC / CUDA-graph / int-dot fast paths are
     // fail-closed OFF, so the numbers below are the conservative path — re-run
     // `tune --validate-kernels` (every rebuild re-stamps the build id).
-    if let Some(dir) = rustllama_tuner::default_cache_dir() {
-        let key = rustllama_tuner::system_fingerprint();
-        if let Ok(Some(t)) = rustllama_tuner::load_cache(&dir, &key) {
-            let passing = t.kernel_verdicts.values().filter(|v| **v).count();
-            let total = t.kernel_verdicts.len();
-            let stale = !t.kernel_verdicts.is_empty()
-                && t.kernel_build_id != rustllama_tuner::kernel_build_id();
-            let note = if stale {
-                " (STALE build-id → fast paths OFF; run `tune --validate-kernels`)"
-            } else if total == 0 {
-                " (none validated → fast paths OFF; run `tune --validate-kernels`)"
-            } else {
-                ""
-            };
-            println!("  kernel paths  = {passing}/{total} verdicts ON{note}");
-        }
+    if let Some(s) = kernel_verdict_status() {
+        println!("  kernel paths  = {s}");
     }
     println!();
 
@@ -12595,6 +12885,13 @@ fn bench(
             "bench placement: resolved n_gpu_layers (AUTO → VRAM-fit/heat plan)"
         );
     }
+    // GPUs disabled (`gpu_enabled = false`, `--backend cpu|npu`): no layer is offloaded,
+    // whatever a cached placement says.
+    let applied_n_gpu_layers = if cfg.inference.gpu_enabled {
+        applied_n_gpu_layers
+    } else {
+        0
+    };
     cpu.set_n_gpu_layers(applied_n_gpu_layers);
     cpu.set_prefix_cache(false); // bench is comparable across repeats only without prefix reuse
 
@@ -12689,6 +12986,18 @@ fn bench(
     println!(
         "  n_gpu_layers  = {applied_n_gpu_layers} / {} total",
         cpu.n_layers()
+    );
+    println!(
+        "  backend       = {}",
+        bench_backend_report(backend, applied_n_gpu_layers)
+    );
+    println!(
+        "  cpu           = {}",
+        rustllama_kernels_cpu::hostinfo::detect().summary()
+    );
+    println!(
+        "  threads       = {}",
+        rustllama_kernels_cpu::hostinfo::pool_threads()
     );
     // Surface MoE info post-load so users comparing MoE vs dense
     // tok/s rows can see at a glance which row is which.
@@ -13522,8 +13831,10 @@ fn vram_capped_auto_ctx(
     // full trained window fits — the single-GPU cap would wrongly shrink it. The
     // MODE check matters because this runs at engine-load, BEFORE placement installs
     // the plan (so `multi_gpu_plan_active()` is not yet true here on the pp path).
-    if !rustllama_models::accel::cuda_active()
-        || rustllama_models::accel::multi_gpu_mode_is_pipeline()
+    if !rustllama_models::accel::cuda_active() {
+        return host_memory_capped_auto_ctx(resolved_ctx, model_path, host_kv_bytes_per_32);
+    }
+    if rustllama_models::accel::multi_gpu_mode_is_pipeline()
         || rustllama_models::accel::multi_gpu_mode_is_context()
         || rustllama_models::accel::multi_gpu_plan_spans_devices()
     {
@@ -13578,6 +13889,60 @@ fn vram_capped_auto_ctx(
         human_bytes(fit.device_capacity),
     );
     (ctx_cap, Some(note))
+}
+
+/// The AUTO-context fit off CUDA, where every K/V copy lives in system RAM: the host cache,
+/// and on a GPU that shares RAM (an integrated SYCL GPU such as Iris Xe, or an Apple GPU) the
+/// f16 device mirror and the device copy of the weights as well. The window is the largest
+/// whose K/V fits in half the free RAM left after the weights — the RAM half of the CUDA
+/// fit. Unbounded before: at AUTO 32768 a 0.6B model on an Iris Xe laptop committed a
+/// 3.5 GiB USM mirror up front with 3.7 GiB free, and every decode token paged (3.6 tok/s,
+/// against 7 at a 4096 window). Only ever reduces a value.
+fn host_memory_capped_auto_ctx(
+    resolved_ctx: u32,
+    model_path: &std::path::Path,
+    host_kv_bytes_per_32: u64,
+) -> (u32, Option<String>) {
+    let Ok((dims, _quant)) = read_dims_and_quant_from_gguf(model_path) else {
+        return (resolved_ctx, None);
+    };
+    let avail = rustllama_models::accel::available_ram_bytes();
+    if avail == u64::MAX {
+        return (resolved_ctx, None);
+    }
+    let file_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let shared_gpu = rustllama_models::accel::unified_memory_gpu_active();
+    let host_weights = if rustllama_models::accel::zerocopy_weights() {
+        0
+    } else {
+        file_bytes
+    };
+    let device_weights = if shared_gpu { file_bytes } else { 0 };
+    let elems =
+        (dims.n_layers.max(1) as u64) * 2 * (dims.n_kv_heads as u64) * (dims.head_dim as u64);
+    // bytes per ctx token, x32: the host cache, plus the f16 mirror (2 bytes = 64 / 32)
+    let per_ctx_x32 = elems * (host_kv_bytes_per_32 + if shared_gpu { 64 } else { 0 });
+    if per_ctx_x32 == 0 {
+        return (resolved_ctx, None);
+    }
+    let budget = avail.saturating_sub(host_weights + device_weights) / 2;
+    let cap = ((budget.saturating_mul(32) / per_ctx_x32).min(u32::MAX as u64) as u32 / 256 * 256)
+        .max(2048);
+    if resolved_ctx <= cap {
+        return (resolved_ctx, None);
+    }
+    let note = format!(
+        "auto ctx {resolved_ctx} → {cap}: per 1K ctx tokens the K/V takes ~{} of system RAM{};          with ~{} free and ~{} of weights to hold, {resolved_ctx} ctx does not fit in half of          what is left. Set [inference].ctx_size explicitly to override.",
+        human_bytes(per_ctx_x32 * 1024 / 32),
+        if shared_gpu {
+            " (host cache + the GPU's f16 mirror, which shares it)"
+        } else {
+            ""
+        },
+        human_bytes(avail),
+        human_bytes(host_weights + device_weights),
+    );
+    (cap, Some(note))
 }
 
 /// Host K/V cache size of a `kv_dtype` name, in bytes per 32 elements (see

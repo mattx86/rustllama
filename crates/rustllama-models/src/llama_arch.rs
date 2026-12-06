@@ -86,11 +86,7 @@ pub(crate) fn matvec_tensor_dispatch(
         crate::imatrix_collect::record(&w.name, x);
     }
 
-    // H8: F16-input mixed-precision matvec (per-dtype `matvec_f16in:<dtype>`
-    // verdict-gated, fail-closed). Tried before the F32 USM path; on miss
-    // (dtype off / no verdict) falls straight through with no cost.
-    let base_done = crate::accel::try_matvec_tensor_f16in_usm_f32(w, x, out, m, k_dim)
-        || crate::accel::try_matvec_tensor_usm_f32(w, x, out, m, k_dim)
+    let base_done = crate::accel::try_matvec_tensor_usm_f32(w, x, out, m, k_dim)
         || crate::accel::try_matvec_f16_usm_f32(w, x, out, m, k_dim);
     if !base_done {
         k::matvec_tensor(w, x, out, m, k_dim);
@@ -103,6 +99,56 @@ pub(crate) fn matvec_tensor_dispatch(
     // *adapted* tensor through this single-row dispatch (see their gates) so
     // the delta is applied exactly once per row.
     crate::lora::apply_delta(&w.name, x, out);
+}
+
+/// Several projections off one input — q / k / v, gate / up — each through
+/// [`matvec_tensor_dispatch`]'s GPU tiers first; those every GPU path declines run on the
+/// CPU as ONE fused call where they all have a W·A8 kernel
+/// (`rustllama_kernels_cpu::matvec_tensors_multi`: the input quantized once, one parallel
+/// dispatch instead of one each — every output the bits of its own call). imatrix
+/// collection or an adapted (LoRA) weight takes the per-weight path, which hooks both.
+pub(crate) fn matvec_tensor_dispatch_multi(
+    ws: &[&Tensor],
+    x: &[f32],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k_dim: usize,
+) {
+    let n = ws.len();
+    assert!(outs.len() == n && ms.len() == n);
+    let hooked = crate::imatrix_collect::is_collecting()
+        || ws
+            .iter()
+            .any(|w| crate::lora::lora_adapts(&w.name) || crate::lora::row_lora_adapts(&w.name));
+    if hooked || n > 4 {
+        for i in 0..n {
+            matvec_tensor_dispatch(ws[i], x, outs[i], ms[i], k_dim);
+        }
+        return;
+    }
+    let mut on_cpu = [false; 4];
+    for i in 0..n {
+        // C1a: see `matvec_tensor_dispatch`
+        assert_eq!(
+            ws[i].element_count() as usize,
+            ms[i] * k_dim,
+            "matvec_tensor_dispatch_multi: weight `{}` has {} elements, expected m*k = {}*{}",
+            ws[i].name,
+            ws[i].element_count(),
+            ms[i],
+            k_dim,
+        );
+        on_cpu[i] = !(crate::accel::try_matvec_tensor_usm_f32(ws[i], x, outs[i], ms[i], k_dim)
+            || crate::accel::try_matvec_f16_usm_f32(ws[i], x, outs[i], ms[i], k_dim));
+    }
+    if on_cpu[..n].iter().all(|&c| c) && k::matvec_tensors_multi(ws, x, outs, ms, k_dim) {
+        return;
+    }
+    for i in 0..n {
+        if on_cpu[i] {
+            k::matvec_tensor(ws[i], x, outs[i], ms[i], k_dim);
+        }
+    }
 }
 
 /// Numerically-stable logistic sigmoid `1 / (1 + e^-x)`, evaluated as
@@ -321,8 +367,7 @@ pub(crate) fn matvec_tensor_gate_up_fused_dispatch(
     {
         return;
     }
-    matvec_tensor_dispatch(w_gate, x, gate_out, m, k_dim);
-    matvec_tensor_dispatch(w_up, x, up_out, m, k_dim);
+    matvec_tensor_dispatch_multi(&[w_gate, w_up], x, &mut [gate_out, up_out], &[m, m], k_dim);
 }
 
 /// Rotate a single activation vector when `w` is Hadamard-folded.
@@ -2892,10 +2937,17 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
         .tensor(name)
         .ok_or_else(|| LlamaLoadError::NotF32(name.into()))?;
 
-    // Estimate the tensor's F16-equivalent size; if it would fit in L3 the
-    // F16 dequant-on-load path is usually faster (no inline bit-extraction
-    // each call). Above that, raw quantized storage wins because the
-    // matvec is memory-bound and the smaller footprint reduces DRAM traffic.
+    // Estimate the tensor's F16-equivalent size; for a format whose CPU kernels
+    // still take f32 activations, a tensor that would fit in L3 runs faster
+    // dequantized to F16 once at load (no inline bit-extraction each call).
+    // Above that, raw quantized storage wins because the matvec is
+    // memory-bound and the smaller footprint reduces DRAM traffic. The formats
+    // with int8-activation (W8A8) CPU kernels stay raw at every size: on a
+    // 10-core Broadwell, 4096x4096, Q4_K's matvec is 148 us and its 512-token
+    // GEMM 36 ms against F16's 510 us / 287 ms (Q6_K 184 / 56, Q4_0 287 / 74;
+    // Q5_K's f32-activation kernel was 1216 us / 486 ms, its W8A8 one ~1/6 of that),
+    // and a CPU-only host dequantizing Qwen3-4B Q4_K_M's attention projections
+    // ran prefill 1.8x and decode 1.4x slower in 3.5x the RAM.
     //
     // Low-memory hosts can flip the trade by setting
     // `RUSTLLAMA_KEEP_QUANT_RAW=1` (CLI's `serve` sets this from
@@ -2909,6 +2961,15 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
         .map(|v| !v.is_empty() && v != "0" && v.to_ascii_lowercase() != "false")
         .unwrap_or(false);
     let fits_in_l3 = !keep_raw_global && f16_bytes <= L3_HINT_BYTES;
+    // Every format with an int8-activation CPU kernel (AVX2 / Arm dotprod) stays raw at
+    // every size: one decode forward touches each tensor once, so "fits in L3" never
+    // held between uses — the F16 copy just read 4-6x the bytes (Qwen3-4B IQ4_XS / Q3_K /
+    // Q2_K on a CPU-only host: q/k/v/o went F16, 40 s of load-time dequant, decode
+    // through the F16 matvec).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let w8a8_cpu = rustllama_kernels_cpu::q8act::cpu_ok();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let w8a8_cpu = false;
 
     let target = match info.dtype {
         GgmlType::F32 => Dtype::F32,
@@ -2930,20 +2991,18 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
         // raw_passthrough_source.
         GgmlType::PQ2_0 => Dtype::PQ2_0Raw,
         GgmlType::PTQ1_0 => Dtype::PTQ1_0Raw,
-        // Q5_0 / Q4_K have nontrivial bit-extraction overhead per block.
-        // Only worth keeping raw when the tensor exceeds L3 (LM heads, big
-        // FFN). Below the threshold the F16 path (dequant once at load,
-        // then AVX2 F16 matvec) is faster.
-        // Q4_0: legacy 4-bit format (32-weight blocks, single per-block
-        // scale, no min). Cheap enough to dequant per-load below L3 but
-        // worth the memory win above.
-        GgmlType::Q4_0 if !fits_in_l3 => Dtype::Q4_0Raw,
-        GgmlType::Q5_0 if !fits_in_l3 => Dtype::Q5_0Raw,
+        // Q4_0 / Q4_K / Q5_K / Q6_K: int8-activation CPU kernels — raw at every size
+        // (see above). The other formats with such kernels (Q5_0 / Q4_1 / Q5_1 / Q2_K /
+        // Q3_K / IQ4_XS / IQ4_NL) are raw wherever those kernels run (`w8a8_cpu`); on a
+        // CPU without them, their f32-activation kernels' per-block bit extraction loses
+        // to the F16 matvec below the L3 threshold.
+        GgmlType::Q4_0 => Dtype::Q4_0Raw,
+        GgmlType::Q5_0 if w8a8_cpu || !fits_in_l3 => Dtype::Q5_0Raw,
         // Q4_1 / Q5_1: legacy 4/5-bit asymmetric formats. Same block-
         // shape as Q4_0/Q5_0 with an extra f16 min/offset; matvec is a
         // one-fmadd extension. Same L3 threshold as the symmetric pair.
-        GgmlType::Q4_1 if !fits_in_l3 => Dtype::Q4_1Raw,
-        GgmlType::Q5_1 if !fits_in_l3 => Dtype::Q5_1Raw,
+        GgmlType::Q4_1 if w8a8_cpu || !fits_in_l3 => Dtype::Q4_1Raw,
+        GgmlType::Q5_1 if w8a8_cpu || !fits_in_l3 => Dtype::Q5_1Raw,
         // Q8_K: 9.125 bpw, usually shipped as an intermediate
         // activation dtype rather than weight storage; rare in
         // practice. Same threshold logic as the rest.
@@ -2953,22 +3012,19 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
         // because of the AVX2 F16 matvec; raw-bytes win above L3
         // because the matvec becomes memory-bound and the ~84%
         // memory reduction more than pays for the per-block decode.
-        GgmlType::Q2_K if !fits_in_l3 => Dtype::Q2_KRaw,
+        GgmlType::Q2_K if w8a8_cpu || !fits_in_l3 => Dtype::Q2_KRaw,
         // Q3_K (3.4375 bpw): smaller than Q4_K, slower per-tensor dequant
         // because of the 12-byte packed-scale layout, but the memory win
         // above L3 still beats a F16-dequant-on-load.
-        GgmlType::Q3_K if !fits_in_l3 => Dtype::Q3_KRaw,
-        GgmlType::Q4_K if !fits_in_l3 => Dtype::Q4_KRaw,
-        GgmlType::Q5_K if !fits_in_l3 => Dtype::Q5_KRaw,
-        GgmlType::Q6_K if !fits_in_l3 => Dtype::Q6_KRaw,
-        // IQ4_XS: codebook-indexed 4-bit + sub-block scales. The
-        // matvec is scalar (no AVX path yet) so we lean a bit harder
-        // on F16-from-load below the threshold. Above, keep raw for
-        // the memory win.
-        GgmlType::IQ4_XS if !fits_in_l3 => Dtype::IQ4_XSRaw,
-        // IQ4_NL has the same codebook overhead as IQ4_XS but with a
-        // simpler per-block scale; same L3-threshold heuristic applies.
-        GgmlType::IQ4_NL if !fits_in_l3 => Dtype::IQ4_NLRaw,
+        GgmlType::Q3_K if w8a8_cpu || !fits_in_l3 => Dtype::Q3_KRaw,
+        GgmlType::Q4_K => Dtype::Q4_KRaw,
+        GgmlType::Q5_K => Dtype::Q5_KRaw,
+        GgmlType::Q6_K => Dtype::Q6_KRaw,
+        // IQ4_XS / IQ4_NL: codebook-indexed 4-bit + (sub-)block scales. Without the
+        // int8-activation kernels F16-from-load wins below the threshold; above it,
+        // raw for the memory win.
+        GgmlType::IQ4_XS if w8a8_cpu || !fits_in_l3 => Dtype::IQ4_XSRaw,
+        GgmlType::IQ4_NL if w8a8_cpu || !fits_in_l3 => Dtype::IQ4_NLRaw,
         // IQ3_S uses a 9-bit codebook + per-element sign bits. Raw matvec
         // is scalar-only for now but still beats a full F16 dequant copy.
         GgmlType::IQ3_S if !fits_in_l3 => Dtype::IQ3_SRaw,
@@ -6936,8 +6992,32 @@ impl BatchedKv for HalfKv {
                         );
                     }
                 }
-                // 2. Dequant the live region to compact f32 scratch and
-                //    run the F32 flash-prefill over it (stride = kv_len).
+                // 2. With no GPU for this layer, the tiled CPU kernels read the half
+                //    cache in place, a key tile converted at a time.
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if window == 0
+                    && softcap == 0.0
+                    && !crate::accel::gpu_active_for_current_layer()
+                    && k::attn_tiled::usable(head_dim)
+                {
+                    k::attn_tiled::prefill_half(
+                        q_buf,
+                        k,
+                        v,
+                        *bf16,
+                        attn_out,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len_base,
+                        n_new,
+                    );
+                    return;
+                }
+                // Otherwise dequant the live region to compact f32 scratch and run
+                // the F32 flash-prefill over it (stride = kv_len) — on the GPU where
+                // one takes it.
                 let kv_len = kv_len_base + n_new;
                 let mut k_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
                 let mut v_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
@@ -12516,6 +12596,10 @@ impl LlamaModel {
         // across layers; a drain to host happens on a fallback to the host path
         // and once after the loop (before the final norm / LM head).
         let mut hidden_dev_resident = false;
+        // ...and it is the SYCL decode block's chain that holds it: the layers it ran
+        // were only submitted (no host sync), their K/V rows reach the host caches
+        // with the residual when `sycl_decode_chain_drain` completes them.
+        let mut hidden_on_sycl = false;
 
         // T2 (B1) — whole-decode-step CUDA graph: with all preconditions met and the
         // step verdict (or `RUSTLLAMA_DEV_STEP_GRAPH`) on, capture EVERY layer's
@@ -12887,7 +12971,10 @@ impl LlamaModel {
                     // (pointers dangle → illegal access on replay). The eager block
                     // below re-reads the cache's CURRENT device pointers every call,
                     // so it is safe under eviction; fall straight through to it.
-                    let (mut attn_ran, mut ffn_ran) = if crate::accel::stream_window() > 0 {
+                    // (Neither CUDA block while the SYCL chain holds the residual.)
+                    let (mut attn_ran, mut ffn_ran) = if crate::accel::stream_window() > 0
+                        || hidden_on_sycl
+                    {
                         (false, false)
                     } else {
                         crate::accel::try_decode_attn_block_cuda_graph_f32(
@@ -12923,7 +13010,7 @@ impl LlamaModel {
                             download_hidden,
                         )
                     };
-                    if !attn_ran {
+                    if !attn_ran && !hidden_on_sycl {
                         let (a_eager, f_eager) = crate::accel::try_decode_attn_block_cuda_f32(
                             block.w_q(),
                             block.w_k(),
@@ -12975,41 +13062,64 @@ impl LlamaModel {
                         // skipped. It stays attention-only (sycl_ffn=false, host
                         // FFN runs) for MoE/hybrid layers or non-dispatchable FFN
                         // weights. Fed the same scaled rope table as the CUDA block.
-                        let (sycl_ran, sycl_ffn) = crate::accel::try_decode_attn_block_sycl_f32(
-                            block.w_q(),
-                            block.w_k(),
-                            block.w_v(),
-                            block.w_o(),
-                            block.attn_norm(),
-                            block.ffn_norm(),
-                            block.q_norm(),
-                            block.k_norm(),
-                            block.b_q().is_some() || block.b_k().is_some() || block.b_v().is_some(),
-                            &self.rope_inv_freq,
-                            &mut hidden,
-                            &mut h_norm,
-                            &mut k_buf,
-                            &mut v_buf,
-                            k,
-                            v,
-                            dense_ffn_arg,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            d,
-                            cur_pos,
-                            kv_max_ctx,
-                            cfg.n_layers,
-                            layer_idx,
-                            cfg.rms_eps,
-                            dev_window,
-                            dev_softcap,
-                        );
+                        //
+                        // CHAINED across dense layers: a layer whose FFN ran here too
+                        // is only submitted — the residual stays on the device for the
+                        // next layer's block (`hidden_on_sycl`), no host sync per layer;
+                        // `sycl_decode_chain_drain` completes the chain where the host
+                        // needs `hidden` (a declined layer, the end of the loop).
+                        let (sycl_ran, sycl_ffn, sycl_chained) =
+                            crate::accel::try_decode_attn_block_sycl_f32(
+                                block.w_q(),
+                                block.w_k(),
+                                block.w_v(),
+                                block.w_o(),
+                                block.attn_norm(),
+                                block.ffn_norm(),
+                                block.q_norm(),
+                                block.k_norm(),
+                                (
+                                    block.b_q().map(|b| b.as_slice()),
+                                    block.b_k().map(|b| b.as_slice()),
+                                    block.b_v().map(|b| b.as_slice()),
+                                ),
+                                &self.rope_inv_freq,
+                                &mut hidden,
+                                &mut h_norm,
+                                &mut k_buf,
+                                &mut v_buf,
+                                k,
+                                v,
+                                dense_ffn_arg,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                d,
+                                cur_pos,
+                                kv_max_ctx,
+                                cfg.n_layers,
+                                layer_idx,
+                                cfg.rms_eps,
+                                dev_window,
+                                dev_softcap,
+                                hidden_on_sycl,
+                                cross_layer
+                                    && !is_stage_last
+                                    && crate::accel::sycl_block_chain_enabled(),
+                            );
                         device_attn_is_sycl = sycl_ran;
                         if sycl_ran {
                             device_dense_ffn = sycl_ffn;
+                            hidden_on_sycl = sycl_chained;
                             true
                         } else {
+                            if hidden_on_sycl {
+                                // The chain holds the residual: back to the host before
+                                // any other path reads `hidden`.
+                                crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
+                                hidden_on_sycl = false;
+                                hidden_dev_resident = false;
+                            }
                             // Feature 1c: the Metal/MLX device-resident DECODE
                             // block, tried when neither CUDA nor SYCL ran. Inert
                             // off Apple Silicon (the gate returns false →
@@ -13067,19 +13177,27 @@ impl LlamaModel {
             };
             if device_attn {
                 // Cross-layer: hidden stays on device (host stale); per-layer:
-                // it was downloaded, so host is authoritative. The SYCL + MLX
-                // blocks are always per-layer, so they never keep hidden
-                // resident.
+                // it was downloaded, so host is authoritative. The MLX block is
+                // always per-layer, so it never keeps hidden resident; the SYCL
+                // block keeps it when it chained the layer.
                 // PP-2b: a stage's LAST layer downloaded `hidden` to host for the
                 // next stage, so it is no longer resident.
-                hidden_dev_resident =
-                    cross_layer && !device_attn_is_sycl && !device_attn_is_mlx && !is_stage_last;
+                hidden_dev_resident = if device_attn_is_sycl {
+                    hidden_on_sycl
+                } else {
+                    cross_layer && !device_attn_is_mlx && !is_stage_last
+                };
             } else if hidden_dev_resident {
                 // The device path declined this layer but the slab holds the
                 // current hidden (a prior dense layer left it resident); refresh
                 // the host copy before the host attention/FFN path runs. Under a
                 // pipeline split the resident copy is on this stage's device.
-                crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, stage_device);
+                if hidden_on_sycl {
+                    crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
+                    hidden_on_sycl = false;
+                } else {
+                    crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, stage_device);
+                }
                 hidden_dev_resident = false;
             }
             if !device_attn {
@@ -13098,9 +13216,13 @@ impl LlamaModel {
                 ) {
                     k::rmsnorm_f32_row(&hidden, block.attn_norm(), &mut h_norm, cfg.rms_eps);
                 }
-                matvec_tensor_dispatch(block.w_q(), &h_norm, &mut q_buf, d_q, d);
-                matvec_tensor_dispatch(block.w_k(), &h_norm, &mut k_buf, d_kv, d);
-                matvec_tensor_dispatch(block.w_v(), &h_norm, &mut v_buf, d_kv, d);
+                matvec_tensor_dispatch_multi(
+                    &[block.w_q(), block.w_k(), block.w_v()],
+                    &h_norm,
+                    &mut [&mut q_buf[..], &mut k_buf[..], &mut v_buf[..]],
+                    &[d_q, d_kv, d_kv],
+                    d,
+                );
                 if let Some(bq) = block.b_q() {
                     k::add_inplace_f32(&mut q_buf, bq);
                 }
@@ -14064,41 +14186,65 @@ impl LlamaModel {
                         }
                         let swa_win = cfg.swa_window(layer_idx);
                         let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
-                        let mut k_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
-                        let mut v_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
-                        half_dequant_region(
-                            bf16, k, v, n_kv_heads, max_ctx, head_dim, kv_len, &mut k_f32,
-                            &mut v_f32,
-                        );
-                        let flash_min = flash_kv_len_min();
-                        if crate::accel::flash_attention_enabled() && kv_len >= flash_min {
-                            k::gqa_attention_flash_decode_capped_windowed(
+                        // The tiled kernels read the half cache in place, a key tile
+                        // converted at a time (no per-token allocation or dequant of the
+                        // whole live region, which grew with the context).
+                        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                        let tiled =
+                            swa_win == 0 && softcap == 0.0 && k::attn_tiled::usable(head_dim);
+                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                        let tiled = false;
+                        if tiled {
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            k::attn_tiled::decode_half(
                                 &q_buf,
-                                &k_f32,
-                                &v_f32,
+                                k,
+                                v,
+                                bf16,
                                 &mut attn_out,
                                 n_heads,
                                 n_kv_heads,
                                 head_dim,
-                                /* max_ctx (compact stride) */ kv_len,
+                                max_ctx,
                                 kv_len,
-                                swa_win,
-                                softcap,
                             );
                         } else {
-                            k::gqa_attention_one_step_capped_windowed(
-                                &q_buf,
-                                &k_f32,
-                                &v_f32,
-                                &mut attn_out,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                kv_len,
-                                kv_len,
-                                swa_win,
-                                softcap,
+                            let mut k_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
+                            let mut v_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
+                            half_dequant_region(
+                                bf16, k, v, n_kv_heads, max_ctx, head_dim, kv_len, &mut k_f32,
+                                &mut v_f32,
                             );
+                            let flash_min = flash_kv_len_min();
+                            if crate::accel::flash_attention_enabled() && kv_len >= flash_min {
+                                k::gqa_attention_flash_decode_capped_windowed(
+                                    &q_buf,
+                                    &k_f32,
+                                    &v_f32,
+                                    &mut attn_out,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    /* max_ctx (compact stride) */ kv_len,
+                                    kv_len,
+                                    swa_win,
+                                    softcap,
+                                );
+                            } else {
+                                k::gqa_attention_one_step_capped_windowed(
+                                    &q_buf,
+                                    &k_f32,
+                                    &v_f32,
+                                    &mut attn_out,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    kv_len,
+                                    kv_len,
+                                    swa_win,
+                                    softcap,
+                                );
+                            }
                         }
                     }
                 }
@@ -14290,7 +14436,12 @@ impl LlamaModel {
         // so it already downloaded `hidden` (`hidden_dev_resident == false` here) —
         // this drain is reached only on the single-device path (device 0).
         if hidden_dev_resident {
-            crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, 0);
+            if hidden_on_sycl {
+                // The SYCL chain: ONE host sync for the token's chained layers.
+                crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
+            } else {
+                crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, 0);
+            }
         }
 
         // ---- output norm + LM head ----
@@ -16351,9 +16502,13 @@ impl LlamaModel {
             // Pre-attention RMSNorm (CPU; matches prefill mirror).
             k::rmsnorm_f32_row(&hidden, block.attn_norm(), &mut h_norm, cfg.rms_eps);
             // Q / K / V projections via the standard matmul ladder.
-            matvec_tensor_dispatch(block.w_q(), &h_norm, &mut q_buf, d_q, d);
-            matvec_tensor_dispatch(block.w_k(), &h_norm, &mut k_buf, d_kv, d);
-            matvec_tensor_dispatch(block.w_v(), &h_norm, &mut v_buf, d_kv, d);
+            matvec_tensor_dispatch_multi(
+                &[block.w_q(), block.w_k(), block.w_v()],
+                &h_norm,
+                &mut [&mut q_buf[..], &mut k_buf[..], &mut v_buf[..]],
+                &[d_q, d_kv, d_kv],
+                d,
+            );
             if let Some(bq) = block.b_q() {
                 k::add_inplace_f32(&mut q_buf, bq);
             }
@@ -17734,6 +17889,7 @@ impl LlamaModel {
             // dtypes ignore all three (they only ever get 0 / 0.0 / None).
             let window = cfg.swa_window(layer_idx);
             let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
+            let mut amark = rustllama_kernels_cuda::phase_prof::host_mark();
             kv_impl.write_and_attend(
                 kv,
                 layer_idx,
@@ -17751,6 +17907,7 @@ impl LlamaModel {
                 softcap,
                 tree.as_ref(),
             );
+            rustllama_kernels_cuda::phase_prof::host_lap(&mut amark, 14);
 
             // Stage 4 (batched): output projection in one kernel.
             matvec_tensor_batched_dispatch(block.w_o(), &attn_out, &mut attn_proj, d, d_q, n_new);

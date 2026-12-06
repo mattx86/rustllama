@@ -56,7 +56,8 @@ mod amx;
 pub mod vnni;
 
 /// W·A8 matvec + prefill GEMM (int8 activations: AVX2 `maddubs` dots on x86_64, NEON `sdot`
-/// on aarch64) for Q8_0 / Q4_0 / Q4_K / Q6_K. Lossy, off unless enabled per format
+/// on aarch64) for Q8_0 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / Q2_K / Q3_K / Q4_K / Q5_K /
+/// Q6_K / IQ4_XS. Lossy, off unless enabled per format
 /// (`q8act::set_formats`, from the `cpu:w8a8:<fmt>` verdicts) or `RUSTLLAMA_CPU_W8A8=1`. See
 /// `q8act.rs`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -68,6 +69,11 @@ pub mod q8act;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod attn_tiled;
 pub mod hostinfo;
+
+/// Persistent spinning thread pool for the decode step's many short parallel calls (the
+/// one-token matvecs, decode attention); rayon's cold-injection cost per call was ~20% of
+/// a small model's CPU decode. See `spin_pool.rs`.
+pub mod spin_pool;
 
 /// FNV-1a-64 hash (hex) of this crate's sources, from `build.rs`. Folded into
 /// `rustllama_tuner::kernel_build_id()` (with the SYCL / CUDA / MLX twins) so a CPU kernel
@@ -240,25 +246,25 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
             _ => None,
         };
         if let Some(serial_fn) = serial {
-            use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-            use rayon::slice::ParallelSliceMut;
             let row_bytes = w.dtype.byte_size(k as u64) as usize;
             let w_bytes = as_bytes(w);
-            let n_threads = rayon::current_num_threads().max(1);
-            let chunk_rows = ((m + 4 * n_threads - 1) / (4 * n_threads)).max(64).min(m);
-            out.par_chunks_mut(chunk_rows)
-                .enumerate()
-                .for_each(|(ci, oc)| {
-                    let r0 = ci * chunk_rows;
-                    let nr = oc.len();
-                    serial_fn(
-                        &w_bytes[r0 * row_bytes..(r0 + nr) * row_bytes],
-                        x,
-                        oc,
-                        nr,
-                        k,
-                    );
-                });
+            let n_threads = spin_pool::threads().max(1);
+            let chunk_rows = m.div_ceil(4 * n_threads).max(64).min(m);
+            let op = OutPtr(out.as_mut_ptr());
+            // on the decode pool (`spin_pool`): one of a decode step's many short calls
+            spin_pool::par_for(m.div_ceil(chunk_rows), |ci| {
+                let r0 = ci * chunk_rows;
+                let nr = chunk_rows.min(m - r0);
+                // SAFETY: rows r0..r0 + nr of `out` belong to this task alone.
+                let oc = unsafe { std::slice::from_raw_parts_mut(op.get().add(r0), nr) };
+                serial_fn(
+                    &w_bytes[r0 * row_bytes..(r0 + nr) * row_bytes],
+                    x,
+                    oc,
+                    nr,
+                    k,
+                );
+            });
             return;
         }
     }
@@ -272,7 +278,15 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
         Dtype::Q8_0Raw => Some(q8act::Fmt::Q8_0),
         Dtype::Q4_0Raw => Some(q8act::Fmt::Q4_0),
         Dtype::Q4_KRaw => Some(q8act::Fmt::Q4K),
+        Dtype::Q5_KRaw => Some(q8act::Fmt::Q5K),
         Dtype::Q6_KRaw => Some(q8act::Fmt::Q6K),
+        Dtype::Q4_1Raw => Some(q8act::Fmt::Q4_1),
+        Dtype::Q5_0Raw => Some(q8act::Fmt::Q5_0),
+        Dtype::Q5_1Raw => Some(q8act::Fmt::Q5_1),
+        Dtype::IQ4_NLRaw => Some(q8act::Fmt::IQ4NL),
+        Dtype::IQ4_XSRaw => Some(q8act::Fmt::IQ4XS),
+        Dtype::Q3_KRaw => Some(q8act::Fmt::Q3K),
+        Dtype::Q2_KRaw => Some(q8act::Fmt::Q2K),
         _ => None,
     }
 }
@@ -281,34 +295,152 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
 /// split across the pool like the f32 kernels (smaller chunks — a row is ~4x cheaper).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn matvec_tensor_w8a8(fmt: q8act::Fmt, w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    let mats = [W8a8Mat {
+        fmt,
+        w: as_bytes(w),
+        out: out.as_mut_ptr(),
+        m,
+    }];
+    run_w8a8(&mats, x, k);
+}
+
+/// An output pointer carried into a parallel call whose tasks write disjoint ranges of it.
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+// SAFETY: see the type's doc — every user writes disjoint elements.
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+impl OutPtr {
+    /// The pointer (a method, so a closure captures the Sync wrapper, not the raw field).
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// One matrix of a [`run_w8a8`] call: its format, row-major bytes, and `m` outputs.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct W8a8Mat<'a> {
+    fmt: q8act::Fmt,
+    w: &'a [u8],
+    out: *mut f32,
+    m: usize,
+}
+// SAFETY: the tasks of one call write disjoint row ranges of each `out`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+unsafe impl Sync for W8a8Mat<'_> {}
+
+/// Most matrices one [`run_w8a8`] call takes (q / k / v).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const W8A8_MAX_MATS: usize = 4;
+
+/// One-token W·A8 matvecs of up to [`W8A8_MAX_MATS`] matrices over the same input: `x`
+/// quantized once per activation layout ([`q8act::Fmt::act_slot`] — the quantization
+/// depends on nothing else), every matrix's row chunks in ONE parallel call. A chunk is a multiple
+/// of 4 rows from its matrix's start (see `q8act::gemm`: the four-row kernels group rows
+/// from each chunk's start), so each output has the bits of the matrix alone, serial or
+/// parallel, whatever the other matrices are.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_w8a8(mats: &[W8a8Mat], x: &[f32], k: usize) {
     use std::cell::RefCell;
     thread_local! {
-        static ACT: RefCell<q8act::Q8Act> = RefCell::new(q8act::Q8Act::default());
+        static ACT: RefCell<[q8act::Q8Act; 3]> = RefCell::new(Default::default());
     }
+    assert!(mats.len() <= W8A8_MAX_MATS);
     ACT.with(|cell| {
-        let mut act = cell.borrow_mut();
-        act.quantize_into(fmt, &x[..k], k, 1);
-        let act = &*act;
-        let w_bytes = as_bytes(w);
-        let crossover = parallel_matvec_crossover();
-        if crossover > 0 && m >= crossover {
-            use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-            use rayon::slice::ParallelSliceMut;
-            let rb = fmt.row_bytes(k);
-            let n_threads = rayon::current_num_threads().max(1);
-            let chunk_rows = m.div_ceil(4 * n_threads).max(16).min(m);
-            out[..m]
-                .par_chunks_mut(chunk_rows)
-                .enumerate()
-                .for_each(|(ci, oc)| {
-                    let r0 = ci * chunk_rows;
-                    let nr = oc.len();
-                    q8act::matvec_rows(fmt, &w_bytes[r0 * rb..(r0 + nr) * rb], act, 0, oc, nr);
-                });
-        } else {
-            q8act::matvec_rows(fmt, w_bytes, act, 0, out, m);
+        let mut acts = cell.borrow_mut();
+        let slot = |f: q8act::Fmt| f.act_slot();
+        let mut have = [false; 3];
+        for mt in mats {
+            let s = slot(mt.fmt);
+            if !have[s] {
+                acts[s].quantize_into(mt.fmt, &x[..k], k, 1);
+                have[s] = true;
+            }
         }
+        let acts = &*acts;
+        let rows: usize = mats.iter().map(|mt| mt.m).sum();
+        let crossover = parallel_matvec_crossover();
+        if crossover == 0 || rows < crossover {
+            for mt in mats {
+                // SAFETY: out holds m floats (the caller's slice).
+                let out = unsafe { std::slice::from_raw_parts_mut(mt.out, mt.m) };
+                q8act::matvec_rows(mt.fmt, mt.w, &acts[slot(mt.fmt)], 0, out, mt.m);
+            }
+            return;
+        }
+        let threads = spin_pool::threads().max(1);
+        // chunk size and the first task index of each matrix
+        let mut chunk = [0usize; W8A8_MAX_MATS];
+        let mut first = [0usize; W8A8_MAX_MATS + 1];
+        for (i, mt) in mats.iter().enumerate() {
+            chunk[i] =
+                mt.m.div_ceil(4 * threads)
+                    .max(16)
+                    .next_multiple_of(4)
+                    .min(mt.m)
+                    .max(1);
+            first[i + 1] = first[i] + mt.m.div_ceil(chunk[i]);
+        }
+        let n_mats = mats.len();
+        spin_pool::par_for(first[n_mats], |t| {
+            let i = (0..n_mats).rfind(|&i| first[i] <= t).unwrap_or(0);
+            let mt = &mats[i];
+            let r0 = (t - first[i]) * chunk[i];
+            let nr = chunk[i].min(mt.m - r0);
+            let rb = mt.fmt.row_bytes(k);
+            // SAFETY: rows r0..r0 + nr of this matrix's output belong to this task alone.
+            let out = unsafe { std::slice::from_raw_parts_mut(mt.out.add(r0), nr) };
+            let a = &acts[slot(mt.fmt)];
+            q8act::matvec_rows(mt.fmt, &mt.w[r0 * rb..(r0 + nr) * rb], a, 0, out, nr);
+        });
     })
+}
+
+/// One-token matvecs of several weights over the same input `x` — q / k / v, gate / up.
+/// Where every weight takes the W·A8 path, `x` is quantized once per activation layout
+/// and all their row chunks go out as ONE parallel call (each output the bits
+/// [`matvec_tensor`] writes alone). Returns `false` without writing anything otherwise;
+/// the caller then runs them one by one.
+pub fn matvec_tensors_multi(
+    ws: &[&Tensor],
+    x: &[f32],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k: usize,
+) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let n = ws.len();
+        if !(2..=W8A8_MAX_MATS).contains(&n) || outs.len() != n || ms.len() != n {
+            return false;
+        }
+        let mut fmts = [q8act::Fmt::Q8_0; W8A8_MAX_MATS];
+        for i in 0..n {
+            let ok = ws[i].element_count() as usize == ms[i] * k && outs[i].len() >= ms[i];
+            match q8act_fmt(ws[i].dtype).filter(|&f| ok && q8act::enabled(f, k)) {
+                Some(f) => fmts[i] = f,
+                None => return false,
+            }
+        }
+        let mut it = outs.iter_mut();
+        let mut mk = |i: usize| W8a8Mat {
+            fmt: fmts[i],
+            w: as_bytes(ws[i]),
+            out: it.next().map_or(std::ptr::null_mut(), |o| o.as_mut_ptr()),
+            m: ms[i],
+        };
+        match n {
+            2 => run_w8a8(&[mk(0), mk(1)], x, k),
+            3 => run_w8a8(&[mk(0), mk(1), mk(2)], x, k),
+            _ => run_w8a8(&[mk(0), mk(1), mk(2), mk(3)], x, k),
+        }
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (ws, x, outs, ms, k);
+        false
+    }
 }
 
 /// Whether [`matvec_tensor_batched`] runs a real GEMM for this weight (each weight block
@@ -320,7 +452,7 @@ pub fn matvec_tensor_batched_is_gemm(w: &Tensor, k: usize) -> bool {
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(fmt) = q8act_fmt(w.dtype) {
-        return q8act::enabled(fmt, k);
+        return q8act::gemm_enabled(fmt, k);
     }
     let _ = k;
     false
@@ -349,7 +481,7 @@ pub fn matvec_tensor_batched(
     // once per tile of tokens (q8act::gemm). One token falls through to the matvec path.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(fmt) = q8act_fmt(w.dtype) {
-        if n_rows > 1 && q8act::enabled(fmt, k) {
+        if n_rows > 1 && q8act::gemm_enabled(fmt, k) {
             let act = q8act::Q8Act::quantize(fmt, &xs[..n_rows * k], k, n_rows);
             q8act::gemm(fmt, as_bytes(w), &act, out, m);
             return;
@@ -477,6 +609,66 @@ mod matvec_parallel_parity {
                 s.to_bits(),
                 "row {i}: parallel {p} vs serial {s}"
             );
+        }
+    }
+
+    /// The fused multi-matrix W·A8 call (q / k / v, gate / up) writes each output with the
+    /// bits of its own one-matrix call (what `matvec_tensor`'s W·A8 path runs) — mixed
+    /// formats and both activation block sizes in one call, row counts off the 4-row grid,
+    /// small (serial) and large (parallel) totals. Calls the runner directly: the format
+    /// switches are process-global and other tests read them.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn w8a8_multi_bit_identical_to_separate() {
+        use q8act::Fmt;
+        if !q8act::cpu_ok() {
+            return;
+        }
+        let k = 512usize;
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i * 53 + 7) % 97) as f32 * 0.021 - 1.0)
+            .collect();
+        let cases: [&[(Fmt, usize)]; 4] = [
+            &[(Fmt::Q4K, 2048), (Fmt::Q4K, 1024), (Fmt::Q6K, 1022)],
+            &[(Fmt::Q8_0, 37), (Fmt::Q4_0, 18)],
+            &[(Fmt::IQ4XS, 3000), (Fmt::Q2K, 3001)],
+            &[
+                (Fmt::Q8_0, 600),
+                (Fmt::Q4K, 260),
+                (Fmt::Q6K, 4),
+                (Fmt::Q4_0, 1100),
+            ],
+        ];
+        for (ci, case) in cases.iter().enumerate() {
+            let ws: Vec<Vec<u8>> = case
+                .iter()
+                .enumerate()
+                .map(|(i, &(f, m))| q8act::synth_weights(f, m, k, (ci * 8 + i) as u64))
+                .collect();
+            let mut fused: Vec<Vec<f32>> = case.iter().map(|&(_, m)| vec![0f32; m]).collect();
+            let mats: Vec<W8a8Mat> = case
+                .iter()
+                .zip(&ws)
+                .zip(fused.iter_mut())
+                .map(|((&(fmt, m), w), o)| W8a8Mat {
+                    fmt,
+                    w,
+                    out: o.as_mut_ptr(),
+                    m,
+                })
+                .collect();
+            run_w8a8(&mats, &x, k);
+            for (i, &(fmt, m)) in case.iter().enumerate() {
+                let mut alone = vec![0f32; m];
+                let one = [W8a8Mat {
+                    fmt,
+                    w: &ws[i],
+                    out: alone.as_mut_ptr(),
+                    m,
+                }];
+                run_w8a8(&one, &x, k);
+                assert_bits_eq(&fused[i], &alone);
+            }
         }
     }
 
@@ -11237,8 +11429,6 @@ fn pin_current_thread_to_cpu(_cpu: u32) {
 /// per chunk keeps work-stealing latency low without producing
 /// tiny tasks.
 pub fn matvec_f16_w_f32_a_parallel(w: &[f16], x: &[f32], out: &mut [f32], m: usize, k: usize) {
-    use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-    use rayon::slice::ParallelSliceMut;
     debug_assert_eq!(w.len(), m * k);
     debug_assert_eq!(x.len(), k);
     debug_assert_eq!(out.len(), m);
@@ -11251,20 +11441,19 @@ pub fn matvec_f16_w_f32_a_parallel(w: &[f16], x: &[f32], out: &mut [f32], m: usi
     // Iris Xe (8 logical cores), 32-row chunks were 10× too small
     // — overhead dominated until M=16384. With this gate the
     // crossover drops to M≈1024.
-    let n_threads = rayon::current_num_threads().max(1);
-    let chunk_rows = ((m + 4 * n_threads - 1) / (4 * n_threads)).max(64).min(m);
-    out.par_chunks_mut(chunk_rows)
-        .enumerate()
-        .for_each(|(chunk_idx, out_chunk)| {
-            let row_start = chunk_idx * chunk_rows;
-            let row_end = (row_start + out_chunk.len()).min(m);
-            let w_chunk = &w[row_start * k..row_end * k];
-            let n_rows = out_chunk.len();
-            // Each chunk uses the serial path. Calling the auto-
-            // dispatcher would recurse into rayon and starve the work-
-            // steal queue.
-            matvec_f16_w_f32_a_serial(w_chunk, x, out_chunk, n_rows, k);
-        });
+    let n_threads = spin_pool::threads().max(1);
+    let chunk_rows = m.div_ceil(4 * n_threads).max(64).min(m);
+    let op = OutPtr(out.as_mut_ptr());
+    // on the decode pool (`spin_pool`): one of a decode step's many short calls. Each
+    // chunk runs the serial kernel (the auto-dispatcher would recurse into the pool).
+    spin_pool::par_for(m.div_ceil(chunk_rows), |ci| {
+        let row_start = ci * chunk_rows;
+        let n_rows = chunk_rows.min(m - row_start);
+        // SAFETY: rows row_start.. of `out` belong to this task alone.
+        let out_chunk = unsafe { std::slice::from_raw_parts_mut(op.get().add(row_start), n_rows) };
+        let w_chunk = &w[row_start * k..(row_start + n_rows) * k];
+        matvec_f16_w_f32_a_serial(w_chunk, x, out_chunk, n_rows, k);
+    });
 }
 
 pub fn matvec_f16_w_f32_a(w: &[f16], x: &[f32], out: &mut [f32], m: usize, k: usize) {
@@ -11801,17 +11990,16 @@ pub fn embed_lookup_bf16(table_bytes: &[u8], ids: &[i32], out: &mut [f32], d: us
 pub fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     let crossover = parallel_matvec_crossover();
     if crossover > 0 && m >= crossover {
-        use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-        use rayon::slice::ParallelSliceMut;
-        let n_threads = rayon::current_num_threads().max(1);
-        let chunk_rows = ((m + 4 * n_threads - 1) / (4 * n_threads)).max(64).min(m);
-        out.par_chunks_mut(chunk_rows)
-            .enumerate()
-            .for_each(|(ci, oc)| {
-                let r0 = ci * chunk_rows;
-                let nr = oc.len();
-                matvec_f32_serial(&w[r0 * k..(r0 + nr) * k], x, oc, nr, k);
-            });
+        let n_threads = spin_pool::threads().max(1);
+        let chunk_rows = m.div_ceil(4 * n_threads).max(64).min(m);
+        let op = OutPtr(out.as_mut_ptr());
+        spin_pool::par_for(m.div_ceil(chunk_rows), |ci| {
+            let r0 = ci * chunk_rows;
+            let nr = chunk_rows.min(m - r0);
+            // SAFETY: rows r0..r0 + nr of `out` belong to this task alone.
+            let oc = unsafe { std::slice::from_raw_parts_mut(op.get().add(r0), nr) };
+            matvec_f32_serial(&w[r0 * k..(r0 + nr) * k], x, oc, nr, k);
+        });
         return;
     }
     matvec_f32_serial(w, x, out, m, k);
@@ -15410,6 +15598,16 @@ pub fn gqa_attention_one_step_q8_0(
     debug_assert_eq!(v_scales.len(), n_kv_heads * max_ctx);
     debug_assert!(kv_len <= max_ctx);
 
+    // int8 rows converted a key tile at a time into the tiled f32 kernel (the same
+    // exact-max softmax), the kv heads' query groups sharing each tile.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if kv_len > 0 && attn_tiled::usable(head_dim) {
+        attn_tiled::decode_q8(
+            q, k_q, k_scales, v_q, v_scales, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
+        );
+        return;
+    }
+
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
@@ -15707,6 +15905,16 @@ pub fn gqa_attention_flash_decode_q8_0(
     debug_assert_eq!(k_scales.len(), n_kv_heads * max_ctx);
     debug_assert_eq!(v_scales.len(), n_kv_heads * max_ctx);
     debug_assert!(kv_len <= max_ctx);
+
+    // int8 rows converted a key tile at a time into the tiled f32 kernel (the same
+    // exact-max softmax), the kv heads' query groups sharing each tile.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if kv_len > 0 && attn_tiled::usable(head_dim) {
+        attn_tiled::decode_q8(
+            q, k_q, k_scales, v_q, v_scales, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
+        );
+        return;
+    }
     if kv_len == 0 {
         for v in out.iter_mut() {
             *v = 0.0;
@@ -15941,6 +16149,25 @@ pub fn gqa_attention_flash_prefill_q8_0(
     debug_assert_eq!(v_scales.len(), n_kv_heads * max_ctx);
     debug_assert!(kv_len_base + n_new <= max_ctx);
     if n_new == 0 {
+        return;
+    }
+    // int8 rows converted a key tile at a time into the tiled f32 kernel.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if attn_tiled::usable(head_dim) {
+        attn_tiled::prefill_q8(
+            q,
+            k_q,
+            k_scales,
+            v_q,
+            v_scales,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            kv_len_base,
+            n_new,
+        );
         return;
     }
     #[cfg(target_arch = "x86_64")]

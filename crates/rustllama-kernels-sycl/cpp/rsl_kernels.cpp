@@ -66,6 +66,24 @@ struct rsl_stream {
     // Freed in `rsl_stream_destroy` below.
     int32_t* embed_ids_scratch = nullptr;
     std::size_t embed_ids_capacity = 0;
+    // The decode block's shared-USM slab (activations, staged norms / biases, the
+    // flash-decode split partials). Kept across calls and grown on demand — a
+    // malloc_shared + free per layer per token was pure overhead. Freed in
+    // `rsl_stream_destroy`.
+    float* blk_slab = nullptr;
+    std::size_t blk_slab_cap = 0;
+    // The decode block's per-layer slots (shared USM): each layer's K / V row and its
+    // staged norms / inv_freq / biases. A chained layer (submitted without a sync)
+    // leaves its K / V row in its slot until `rsl_decode_block_drain`, and a later
+    // layer stages its vectors into its OWN slot while earlier layers' kernels may
+    // still be reading theirs. `blk_lslab_stride` floats a slot.
+    float* blk_lslab = nullptr;
+    std::size_t blk_lslab_cap = 0;
+    std::size_t blk_lslab_stride = 0;
+    // Layers queued without a sync since the last drain (their slots are live).
+    bool blk_chain = false;
+    // `blk_slab[0..d_model)` holds the residual the last block left there.
+    bool blk_hidden_ok = false;
 };
 
 // Intel XMX/DPAS joint_matrix bf16 GEMM, gated on RSL_SYCL_XMX (build.rs sets it
@@ -544,6 +562,17 @@ void rsl_stream_destroy(rsl_stream* s) RSL_FFI_BODY_VOID("rsl_stream_destroy", {
             sycl::free(s->embed_ids_scratch, s->q);
             s->embed_ids_scratch = nullptr;
             s->embed_ids_capacity = 0;
+        }
+        if (s->blk_slab != nullptr || s->blk_lslab != nullptr) s->q.wait();
+        if (s->blk_slab != nullptr) {
+            sycl::free(s->blk_slab, s->q);
+            s->blk_slab = nullptr;
+            s->blk_slab_cap = 0;
+        }
+        if (s->blk_lslab != nullptr) {
+            sycl::free(s->blk_lslab, s->q);
+            s->blk_lslab = nullptr;
+            s->blk_lslab_cap = 0;
         }
     }
     delete s;
@@ -2747,139 +2776,141 @@ int rsl_flash_attn_prefill_tq_usm(rsl_stream* s,
     return 0;
 })
 
-// FlashAttention v2 prefill (sub-group cooperation, F32 K/V cache).
+// FlashAttention v3 prefill (F32 K/V cache): key tiles, one reduction a tile.
 //
-// Same sub-group striping pattern as `rsl_flash_attn_decode_v2_usm`:
-// SG_SIZE = 16 work-items cooperate on one (head, q_pos) pair, each
-// holding head_dim/SG_SIZE elements of Q + accumulator in private
-// registers. Per-kv-position Q·K dot is computed via partial sums +
-// `sycl::reduce_over_group`. Causal mask still drives the per-q
-// loop bound: query at q_pos attends `[0, kv_len_base + q_pos]`
-// inclusive.
-//
-// Dispatch shape: nd_range<2> = (n_heads*SG_SIZE, n_new) with
-// local = (SG_SIZE, 1). Each (head, q_pos) gets its own sub-group;
-// no cross-WI dependencies between rows.
-//
-// Constraints (caller-enforced; dispatch falls back to v1 on
-// mismatch):
-//   - head_dim % SG_SIZE == 0
-//   - head_dim <= 256 (MAX_DIM_PER_LANE)
-//   - n_heads % n_kv_heads == 0 (GQA)
-//
-// Same numerical-equivalence claim as the v2 decode: outputs match
-// the v1 / CPU reference to within fp16 reduction tolerance, but
-// not bit-identically (parallel partial sums vs serial accumulate).
-void rsl_flash_attn_prefill_v2_usm(rsl_stream* s,
-                                   const float* q_usm,
-                                   const float* k_cache_usm,
-                                   const float* v_cache_usm,
-                                   float* out_usm,
-                                   int n_heads, int n_kv_heads,
-                                   int head_dim, int max_ctx,
-                                   int kv_len_base, int n_new,
-                                   int window, float softcap) RSL_FFI_BODY_VOID("rsl_flash_attn_prefill_v2_usm", {
-    if (s == nullptr || q_usm == nullptr || k_cache_usm == nullptr
-        || v_cache_usm == nullptr || out_usm == nullptr) return;
-    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0) return;
-    if (n_new <= 0) return;
-    if ((n_heads % n_kv_heads) != 0) return;
-    if (kv_len_base < 0 || kv_len_base + n_new > max_ctx) return;
+// One sub-group per (query position, head), the heads of a kv group's query in
+// adjacent sub-groups of one work-group (they read the kv head's rows through L1
+// together), latest queries first. A sub-group walks its causal window 16 keys at a
+// time: each lane dots its head_dim/16 slice of q against the slice of every key of
+// the tile (each key row read whole by the sub-group), one transposed butterfly (15
+// shuffles) leaves lane j the score of key j, one max and one sum reduction update the
+// running softmax, and each key's probability is broadcast lane to lane for P·V. The
+// per-key form (v2) pays a 16-lane reduction and two exponentials a key; the first v3
+// kept a 32 KB K/V tile in shared memory per 16-lane work-group, a few work-groups a
+// subslice, and was 8x slower than v2 at 512 tokens on an Iris Xe. This form took
+// Qwen3-0.6B's 512-token prefill attention 2.19 -> 0.74 s there, and v2 was removed:
+// every head_dim % 16 == 0 up to 256 is instantiated below, the rest take v1.
+}  // extern "C" — the kernel template needs C++ linkage
 
-    constexpr int SG_SIZE = 16;
-    constexpr int MAX_DIM_PER_LANE = 16;  // head_dim <= 256
-    if ((head_dim % SG_SIZE) != 0) return;
-    const int dim_per_lane = head_dim / SG_SIZE;
-    if (dim_per_lane > MAX_DIM_PER_LANE) return;
-
+template <int DPL>
+static void rsl_fa_prefill_tiled_submit(sycl::queue& queue, const float* q_usm,
+                                        const float* k_cache_usm, const float* v_cache_usm,
+                                        float* out_usm, int n_heads, int n_kv_heads,
+                                        int max_ctx, int kv_len_base, int n_new,
+                                        int window, float softcap) {
+    constexpr int SG = 16;
+    constexpr int NSG = 4;
+    constexpr int HD = DPL * SG;
     const int n_gqa = n_heads / n_kv_heads;
-    const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_dim));
-    auto& queue = s->q;
-
-    // 2D dispatch: x = n_heads * SG_SIZE (one SG per head), y = n_new
-    // (one row of SGs per new query position). Local = (SG_SIZE, 1).
-    sycl::range<2> global(static_cast<std::size_t>(n_heads) * SG_SIZE,
-                          static_cast<std::size_t>(n_new));
-    sycl::range<2> local(SG_SIZE, 1);
-    queue.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
-                auto sg = it.get_sub_group();
-                const int hh = static_cast<int>(it.get_group(0));
-                const int q_pos = static_cast<int>(it.get_global_id(1));
-                const int lane = static_cast<int>(it.get_local_id(0));
-                if (hh >= n_heads || q_pos >= n_new) return;
-                const int kv_h = hh / n_gqa;
-                const int q_base = (q_pos * n_heads + hh) * head_dim;
-                const int out_base = q_base;
-                const int lane_off = lane * dim_per_lane;
-                // Causal: query at q_pos attends positions
-                // `[0, kv_len_base + q_pos]` inclusive (own row
-                // included since the caller appended the new K/V
-                // rows before invocation).
-                const int kv_len_for_q = kv_len_base + q_pos + 1;
-                // SWA lower bound: P = kv_len_base + q_pos; attend `[P-window+1, P]`.
-                const int p_abs = kv_len_base + q_pos;
-                const int t_start = (window > 0 && p_abs - window + 1 > 0)
-                    ? (p_abs - window + 1) : 0;
-
-                float q_slice[MAX_DIM_PER_LANE];
-                for (int d = 0; d < dim_per_lane; ++d) {
-                    q_slice[d] = q_usm[q_base + lane_off + d];
-                }
-                float out_slice[MAX_DIM_PER_LANE];
-                for (int d = 0; d < dim_per_lane; ++d) {
-                    out_slice[d] = 0.0f;
-                }
-                float m_state = -INFINITY;
-                float l_state = 0.0f;
-
-                for (int t = t_start; t < kv_len_for_q; ++t) {
-                    const int kv_off = (kv_h * max_ctx + t) * head_dim;
-                    float partial = 0.0f;
-                    for (int d = 0; d < dim_per_lane; ++d) {
-                        partial += q_slice[d] * k_cache_usm[kv_off + lane_off + d];
+    const float scale = 1.0f / sycl::sqrt(static_cast<float>(HD));
+    const long units = static_cast<long>(n_heads) * n_new;
+    const std::size_t n_wg = static_cast<std::size_t>((units + NSG - 1) / NSG);
+    queue.parallel_for(
+        sycl::nd_range<1>(n_wg * NSG * SG, NSG * SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const long u = static_cast<long>(it.get_group(0)) * NSG
+                + static_cast<long>(sg.get_group_linear_id());
+            if (u >= units) return;
+            const int g = static_cast<int>(u % n_gqa);
+            const long r = u / n_gqa;
+            const int qi = n_new - 1 - static_cast<int>(r % n_new);
+            const int kvh = static_cast<int>(r / n_new);
+            const int hh = kvh * n_gqa + g;
+            // causal: keys [0, kv_len_base + qi]; SWA: the last `window` of them
+            const int p_abs = kv_len_base + qi;
+            const int lim = p_abs + 1;
+            const int t_start = (window > 0 && p_abs - window + 1 > 0) ? (p_abs - window + 1) : 0;
+            const long row = (static_cast<long>(qi) * n_heads + hh) * HD + lane * DPL;
+            float qv[DPL];
+            float o[DPL];
+            for (int d = 0; d < DPL; ++d) {
+                qv[d] = q_usm[row + d];
+                o[d] = 0.0f;
+            }
+            const float* kb = k_cache_usm + static_cast<long>(kvh) * max_ctx * HD + lane * DPL;
+            const float* vb = v_cache_usm + static_cast<long>(kvh) * max_ctx * HD + lane * DPL;
+            float m = -INFINITY;
+            float l = 0.0f;
+            for (int t0 = t_start; t0 < lim; t0 += SG) {
+                const int nk = (lim - t0 < SG) ? (lim - t0) : SG;
+                float part[SG];
+                for (int j = 0; j < SG; ++j) {
+                    float acc = 0.0f;
+                    if (j < nk) {
+                        const float* kr = kb + static_cast<long>(t0 + j) * HD;
+                        for (int d = 0; d < DPL; ++d) acc += qv[d] * kr[d];
                     }
-                    float full_dot = sycl::reduce_over_group(
-                        sg, partial, sycl::plus<float>());
-                    full_dot *= scale;
-                    // Gemma2 attention-logit soft-cap (no-op at softcap==0).
-                    if (softcap > 0.0f) full_dot = softcap * sycl::tanh(full_dot / softcap);
-                    const float m_new = sycl::fmax(m_state, full_dot);
-                    const float rescale =
-                        sycl::isfinite(m_state) ? sycl::exp(m_state - m_new) : 0.0f;
-                    const float p = sycl::exp(full_dot - m_new);
-                    l_state = l_state * rescale + p;
-                    m_state = m_new;
-                    for (int d = 0; d < dim_per_lane; ++d) {
-                        out_slice[d] = out_slice[d] * rescale
-                            + p * v_cache_usm[kv_off + lane_off + d];
+                    part[j] = acc;
+                }
+                // Transposed butterfly: at stage w a lane keeps the half of its partial
+                // dots whose key bit w matches its own lane bit and adds its partner's
+                // copy of that half; after w = 8, 4, 2, 1 lane j holds key j's full dot.
+                {
+                    const bool hi = (lane & 8) != 0;
+                    for (int i = 0; i < 8; ++i) {
+                        const float send = hi ? part[i] : part[i + 8];
+                        const float keep = hi ? part[i + 8] : part[i];
+                        part[i] = keep + sycl::permute_group_by_xor(sg, send, 8);
                     }
                 }
-
-                const float inv_l = (l_state > 0.0f) ? 1.0f / l_state : 0.0f;
-                for (int d = 0; d < dim_per_lane; ++d) {
-                    out_usm[out_base + lane_off + d] = out_slice[d] * inv_l;
+                {
+                    const bool hi = (lane & 4) != 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const float send = hi ? part[i] : part[i + 4];
+                        const float keep = hi ? part[i + 4] : part[i];
+                        part[i] = keep + sycl::permute_group_by_xor(sg, send, 4);
+                    }
                 }
-            });
-    }).wait();
-})
+                {
+                    const bool hi = (lane & 2) != 0;
+                    for (int i = 0; i < 2; ++i) {
+                        const float send = hi ? part[i] : part[i + 2];
+                        const float keep = hi ? part[i + 2] : part[i];
+                        part[i] = keep + sycl::permute_group_by_xor(sg, send, 2);
+                    }
+                }
+                {
+                    const bool hi = (lane & 1) != 0;
+                    const float send = hi ? part[0] : part[1];
+                    const float keep = hi ? part[1] : part[0];
+                    part[0] = keep + sycl::permute_group_by_xor(sg, send, 1);
+                }
+                const bool live = lane < nk;
+                float sc = part[0] * scale;
+                // Gemma2 attention-logit soft-cap (no-op at softcap == 0).
+                if (softcap > 0.0f) sc = softcap * sycl::tanh(sc / softcap);
+                sc = live ? sc : -INFINITY;
+                const float m_tile = sycl::reduce_over_group(sg, sc, sycl::maximum<float>());
+                const float m_new = (m > m_tile) ? m : m_tile;
+                const float rescale = sycl::exp(m - m_new);
+                const float p = live ? sycl::exp(sc - m_new) : 0.0f;
+                l = l * rescale + sycl::reduce_over_group(sg, p, sycl::plus<float>());
+                m = m_new;
+                for (int d = 0; d < DPL; ++d) o[d] *= rescale;
+                for (int j = 0; j < nk; ++j) {
+                    const float pj = sycl::group_broadcast(sg, p, j);
+                    const float* vr = vb + static_cast<long>(t0 + j) * HD;
+                    for (int d = 0; d < DPL; ++d) o[d] += pj * vr[d];
+                }
+            }
+            const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
+            for (int d = 0; d < DPL; ++d) out_usm[row + d] = o[d] * inv_l;
+        });
+}
 
-// FlashAttention v3 prefill (SLM K/V tiling, F32 K/V cache).
-//
-// Combines v2's sub-group cooperation with SLM-resident K/V tiles
-// loaded cooperatively per outer block of kv positions. Same
-// constraints as v3 decode (head_dim % 16 == 0, ≤ 256). 2D dispatch
-// `(n_heads*SG_SIZE, n_new)` with one SG per (head, q_pos); each SG
-// owns one work-group so SLM tiles aren't shared across rows of
-// queries.
-//
-// Per-q causal mask drives a tighter inner-loop bound:
-// `kv_len_for_q = kv_len_base + q_pos + 1`. Tiles past that point
-// are skipped entirely; partial tiles at the boundary still load
-// the whole tile (cooperative load) but the inner loop processes
-// only the in-mask positions.
+extern "C" {
+
+// (outside the FFI body: a directive inside the RSL_FFI_BODY macro's argument is not
+// preprocessed)
+#define RSL_FAP_CASE(N)                                                                  \
+    case N:                                                                              \
+        rsl_fa_prefill_tiled_submit<N>(queue, q_usm, k_cache_usm, v_cache_usm, out_usm,  \
+                                       n_heads, n_kv_heads, max_ctx, kv_len_base, n_new, \
+                                       window, softcap);                                 \
+        break;
+
 void rsl_flash_attn_prefill_v3_usm(rsl_stream* s,
                                    const float* q_usm,
                                    const float* k_cache_usm,
@@ -2895,106 +2926,31 @@ void rsl_flash_attn_prefill_v3_usm(rsl_stream* s,
     if (n_new <= 0) return;
     if ((n_heads % n_kv_heads) != 0) return;
     if (kv_len_base < 0 || kv_len_base + n_new > max_ctx) return;
-
-    constexpr int SG_SIZE = 16;
-    constexpr int MAX_DIM_PER_LANE = 16;
-    constexpr int KV_TILE = 32;
-    if ((head_dim % SG_SIZE) != 0) return;
-    const int dim_per_lane = head_dim / SG_SIZE;
-    if (dim_per_lane > MAX_DIM_PER_LANE) return;
-
-    const int n_gqa = n_heads / n_kv_heads;
-    const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_dim));
-    const std::size_t slm_elems = static_cast<std::size_t>(KV_TILE) * head_dim;
-
+    if ((head_dim % 16) != 0 || head_dim > 256) return;
     auto& queue = s->q;
-    sycl::range<2> global(static_cast<std::size_t>(n_heads) * SG_SIZE,
-                          static_cast<std::size_t>(n_new));
-    sycl::range<2> local(SG_SIZE, 1);
-    queue.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> k_tile(sycl::range<1>(slm_elems), h);
-        sycl::local_accessor<float, 1> v_tile(sycl::range<1>(slm_elems), h);
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
-                auto sg = it.get_sub_group();
-                const int hh = static_cast<int>(it.get_group(0));
-                const int q_pos = static_cast<int>(it.get_global_id(1));
-                const int lane = static_cast<int>(it.get_local_id(0));
-                if (hh >= n_heads || q_pos >= n_new) return;
-                const int kv_h = hh / n_gqa;
-                const int q_base = (q_pos * n_heads + hh) * head_dim;
-                const int out_base = q_base;
-                const int lane_off = lane * dim_per_lane;
-                const int kv_len_for_q = kv_len_base + q_pos + 1;
-                // SWA lower bound: P = kv_len_base + q_pos; attend `[P-window+1, P]`.
-                // The SLM tiles still load from 0; the per-position guard below
-                // skips positions `< t_start` so the online-softmax attends only
-                // the windowed range (matching the CPU reference).
-                const int p_abs = kv_len_base + q_pos;
-                const int t_start = (window > 0 && p_abs - window + 1 > 0)
-                    ? (p_abs - window + 1) : 0;
-
-                float q_slice[MAX_DIM_PER_LANE];
-                for (int d = 0; d < dim_per_lane; ++d) {
-                    q_slice[d] = q_usm[q_base + lane_off + d];
-                }
-                float out_slice[MAX_DIM_PER_LANE];
-                for (int d = 0; d < dim_per_lane; ++d) {
-                    out_slice[d] = 0.0f;
-                }
-                float m_state = -INFINITY;
-                float l_state = 0.0f;
-
-                for (int kv_base = 0; kv_base < kv_len_for_q; kv_base += KV_TILE) {
-                    const int kv_block_end = (kv_base + KV_TILE < kv_len_for_q)
-                        ? (kv_base + KV_TILE) : kv_len_for_q;
-                    const int kv_block_size = kv_block_end - kv_base;
-                    const int tile_elems = kv_block_size * head_dim;
-
-                    for (int i = lane; i < tile_elems; i += SG_SIZE) {
-                        const int t = i / head_dim;
-                        const int d = i % head_dim;
-                        const int src_off = (kv_h * max_ctx + kv_base + t) * head_dim + d;
-                        k_tile[i] = k_cache_usm[src_off];
-                        v_tile[i] = v_cache_usm[src_off];
-                    }
-                    sycl::group_barrier(it.get_group());
-
-                    for (int t_off = 0; t_off < kv_block_size; ++t_off) {
-                        // SWA: skip cached positions before the window start.
-                        if (kv_base + t_off < t_start) continue;
-                        const int tile_off = t_off * head_dim;
-                        float partial = 0.0f;
-                        for (int d = 0; d < dim_per_lane; ++d) {
-                            partial += q_slice[d] * k_tile[tile_off + lane_off + d];
-                        }
-                        float full_dot = sycl::reduce_over_group(
-                            sg, partial, sycl::plus<float>());
-                        full_dot *= scale;
-                        // Gemma2 attention-logit soft-cap (no-op at softcap==0).
-                        if (softcap > 0.0f) full_dot = softcap * sycl::tanh(full_dot / softcap);
-                        const float m_new = sycl::fmax(m_state, full_dot);
-                        const float rescale =
-                            sycl::isfinite(m_state) ? sycl::exp(m_state - m_new) : 0.0f;
-                        const float p = sycl::exp(full_dot - m_new);
-                        l_state = l_state * rescale + p;
-                        m_state = m_new;
-                        for (int d = 0; d < dim_per_lane; ++d) {
-                            out_slice[d] = out_slice[d] * rescale
-                                + p * v_tile[tile_off + lane_off + d];
-                        }
-                    }
-                    sycl::group_barrier(it.get_group());
-                }
-
-                const float inv_l = (l_state > 0.0f) ? 1.0f / l_state : 0.0f;
-                for (int d = 0; d < dim_per_lane; ++d) {
-                    out_usm[out_base + lane_off + d] = out_slice[d] * inv_l;
-                }
-            });
-    }).wait();
+    switch (head_dim / 16) {
+        RSL_FAP_CASE(1)
+        RSL_FAP_CASE(2)
+        RSL_FAP_CASE(3)
+        RSL_FAP_CASE(4)
+        RSL_FAP_CASE(5)
+        RSL_FAP_CASE(6)
+        RSL_FAP_CASE(7)
+        RSL_FAP_CASE(8)
+        RSL_FAP_CASE(9)
+        RSL_FAP_CASE(10)
+        RSL_FAP_CASE(11)
+        RSL_FAP_CASE(12)
+        RSL_FAP_CASE(13)
+        RSL_FAP_CASE(14)
+        RSL_FAP_CASE(15)
+        RSL_FAP_CASE(16)
+        default:
+            return;
+    }
+    queue.wait();
 })
+#undef RSL_FAP_CASE
 
 // USM-resident Q8_0 weight × F32 activation matvec.
 // One work-item per output row. Each walks K = (K/32) blocks of
@@ -3332,6 +3288,616 @@ void rsl_release_imported_usm(rsl_stream* stream, void* dev_ptr)
 // just before the dispatcher (same pattern as Q4_K above).
 }  // extern "C"
 
+// ============================================================
+// MMVQ-style sub-group matvecs (decode) — the CUDA backend's MMVQ layout
+// (rsl_cuda.cu: q4k_mmvq_partial_rows / q80_mmvq_partial_rows / q6k_mmvq_partial)
+// brought to SYCL. The one-work-item-per-row kernels below read a row's bytes one at a
+// time from a single lane and re-read every activation per row; here a 16-lane sub-group
+// takes a block's weights in words (a lane per 16 weights of a Q4_K / Q6_K super-block,
+// per 8 weights of a Q8_0 block), NW sub-groups of a work-group (1, 2 or 4 by K —
+// `rsl_mmvq_nw`) split the row's blocks,
+// and each activation a lane loads serves all R rows of the work-group. Partial dots are
+// reduced across the sub-group, then across the NW sub-groups through local memory.
+// Graded against the CPU reference like the kernels they replace (a per-block partial
+// dot, then the scales — not bit-identical to the per-row form). gate+up runs as ONE
+// launch (2·R rows a work-group: R of gate, the same R of up). Every LWS instantiation of
+// the old kernels routes here, so the LWS sweep's outputs stay identical to each other.
+// The per-row kernels are gone: the block sizes keep every word load aligned on an
+// aligned USM base. RUSTLLAMA_SYCL_MMVQ_ROWS=1|2|4 = rows a work-group (default 2).
+// The decode block runs a one-format q / k / v as one stacked launch (`rsl_mmvq_run3`).
+// ============================================================
+
+constexpr int RSL_MMVQ_SG = 16;
+
+static int rsl_sycl_mmvq_rows() {
+    static const int r = [] {
+        const char* e = std::getenv("RUSTLLAMA_SYCL_MMVQ_ROWS");
+        const int v = e ? std::atoi(e) : 0;
+        return (v == 1 || v == 2 || v == 4) ? v : 2;
+    }();
+    return r;
+}
+
+// 4 bytes from a 2-byte-aligned address (Q8_0 / Q6_K blocks are 34 / 210 bytes, so half
+// of them sit at ≡ 2 mod 4).
+inline uint32_t rsl_ld_u32_a2(const uint8_t* p) {
+    const uint16_t* s = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 16);
+}
+
+// Q4_K: lane t of a super-block owns group g = t/4 (64 weights: sub-blocks 2g low
+// nibbles, 2g+1 high) and columns 4j.., 16+4j.. (j = t%4) of its 32-byte qs chunk — two
+// aligned words of weights, 16 activations, and the two sub-blocks' activation sums
+// (shared by every row for the mins).
+struct RslMmvqQ4K {
+    static constexpr int QK = 256, BYTES = 144, SLOTS = 16;
+    struct X { float al[8], ah[8], slo, shi; };
+    static inline void load_x(const float* x, int b, int t, X& v) {
+        const int g = t >> 2, j = t & 3;
+        const float* xb = x + b * 256 + g * 64 + j * 4;
+        v.slo = 0.0f;
+        v.shi = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v.al[k] = xb[k];
+            v.al[4 + k] = xb[16 + k];
+            v.ah[k] = xb[32 + k];
+            v.ah[4 + k] = xb[48 + k];
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            v.slo += v.al[k];
+            v.shi += v.ah[k];
+        }
+    }
+    static inline float dot(const uint8_t* blk, int t, const X& v) {
+        const int g = t >> 2, j = t & 3;
+        const uint32_t ddm = *reinterpret_cast<const uint32_t*>(blk);
+        const float d = bits_to_f32(static_cast<uint16_t>(ddm & 0xFFFFu));
+        const float dmin = bits_to_f32(static_cast<uint16_t>(ddm >> 16));
+        const uint8_t* sb = blk + 4;
+        const int s0 = 2 * g, s1 = 2 * g + 1;
+        float sc0, mn0, sc1, mn1;
+        if (g < 2) {
+            sc0 = static_cast<float>(sb[s0] & 0x3F);
+            mn0 = static_cast<float>(sb[s0 + 4] & 0x3F);
+            sc1 = static_cast<float>(sb[s1] & 0x3F);
+            mn1 = static_cast<float>(sb[s1 + 4] & 0x3F);
+        } else {
+            sc0 = static_cast<float>((sb[s0 + 4] & 0x0F) | ((sb[s0 - 4] >> 6) << 4));
+            mn0 = static_cast<float>((sb[s0 + 4] >> 4) | ((sb[s0] >> 6) << 4));
+            sc1 = static_cast<float>((sb[s1 + 4] & 0x0F) | ((sb[s1 - 4] >> 6) << 4));
+            mn1 = static_cast<float>((sb[s1 + 4] >> 4) | ((sb[s1] >> 6) << 4));
+        }
+        const uint8_t* qs = blk + 16 + g * 32 + j * 4;
+        const uint32_t q0 = *reinterpret_cast<const uint32_t*>(qs);
+        const uint32_t q1 = *reinterpret_cast<const uint32_t*>(qs + 16);
+        float dlo = 0.0f, dhi = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t qb = (((k < 4) ? q0 : q1) >> ((k & 3) * 8)) & 0xFFu;
+            dlo += static_cast<float>(qb & 0x0Fu) * v.al[k];
+            dhi += static_cast<float>(qb >> 4) * v.ah[k];
+        }
+        return d * (sc0 * dlo + sc1 * dhi) - dmin * (mn0 * v.slo + mn1 * v.shi);
+    }
+};
+
+// Q8_0: four lanes a 32-weight block, 8 weights each (2-byte aligned: the int8 sit at +2
+// of a 34-byte stride) — a sub-group over 4 consecutive blocks, 136 contiguous bytes.
+struct RslMmvqQ80 {
+    static constexpr int QK = 32, BYTES = 34, SLOTS = 4;
+    struct X { float a[8]; };
+    static inline void load_x(const float* x, int b, int t, X& v) {
+        const float* xb = x + b * 32 + t * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v.a[k] = xb[k];
+    }
+    static inline float dot(const uint8_t* blk, int t, const X& v) {
+        const float d = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+        const uint32_t lo = rsl_ld_u32_a2(blk + 2 + t * 8);
+        const uint32_t hi = rsl_ld_u32_a2(blk + 2 + t * 8 + 4);
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            s += static_cast<float>(static_cast<int8_t>((lo >> (8 * k)) & 0xFFu)) * v.a[k];
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            s += static_cast<float>(static_cast<int8_t>((hi >> (8 * k)) & 0xFFu)) * v.a[4 + k];
+        return d * s;
+    }
+};
+
+// Q6_K: lane t owns half n = t/8 and lanes c..c+3 (c = 4·(t%8)) of the reference's
+// 32-lane loop: three packed words (ql[64n+c], ql[64n+32+c], qh[32n+c]) give its 16
+// six-bit codes, assembled four at a time with word-wide masks; positions 128n+c+{0,32,
+// 64,96}, each four sharing one 16-weight scale (is = 8n + c/16, +2, +4, +6).
+struct RslMmvqQ6K {
+    static constexpr int QK = 256, BYTES = 210, SLOTS = 16;
+    struct X { float v[16]; };
+    static inline void load_x(const float* x, int b, int t, X& v) {
+        const int n = t >> 3, c = (t & 7) * 4;
+        const float* xb = x + b * 256 + 128 * n + c;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v.v[k] = xb[k];
+            v.v[4 + k] = xb[32 + k];
+            v.v[8 + k] = xb[64 + k];
+            v.v[12 + k] = xb[96 + k];
+        }
+    }
+    static inline float dot(const uint8_t* blk, int t, const X& v) {
+        const int n = t >> 3, c = (t & 7) * 4;
+        const uint32_t qa = rsl_ld_u32_a2(blk + 64 * n + c);
+        const uint32_t qb = rsl_ld_u32_a2(blk + 64 * n + 32 + c);
+        const uint32_t qh = rsl_ld_u32_a2(blk + 128 + 32 * n + c);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+        const int is = 8 * n + (c >> 4);
+        const float d = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+        const uint32_t c0 = (qa & 0x0F0F0F0Fu) | ((qh << 4) & 0x30303030u);
+        const uint32_t c1 = (qb & 0x0F0F0F0Fu) | ((qh << 2) & 0x30303030u);
+        const uint32_t c2 = ((qa >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+        const uint32_t c3 = ((qb >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int sh = 8 * k;
+            d0 += (static_cast<float>((c0 >> sh) & 0xFFu) - 32.0f) * v.v[k];
+            d1 += (static_cast<float>((c1 >> sh) & 0xFFu) - 32.0f) * v.v[4 + k];
+            d2 += (static_cast<float>((c2 >> sh) & 0xFFu) - 32.0f) * v.v[8 + k];
+            d3 += (static_cast<float>((c3 >> sh) & 0xFFu) - 32.0f) * v.v[12 + k];
+        }
+        return d * (static_cast<float>(sc[is]) * d0 + static_cast<float>(sc[is + 2]) * d1 +
+                    static_cast<float>(sc[is + 4]) * d2 + static_cast<float>(sc[is + 6]) * d3);
+    }
+};
+
+// Sub-groups a work-group, by K: a row's blocks are split across NW sub-groups that
+// combine through local memory. A short row has little to split — at K = 1024 a Q8_0 row
+// is 8 sub-group passes, so four sub-groups took two each and the barrier + combine was
+// much of the work (q / k / v / o ran at 14-28 GB/s on an Iris Xe). Two sub-groups for
+// rows under 32 passes, four from there: Qwen3-0.6B Q8_0 decode on an Iris Xe, every
+// matvec at NW = 4 / 2 / 1: 29.4 / 30.5 / 28.6 tok/s (one sub-group a row leaves too few
+// in flight for the small matrices). RUSTLLAMA_SYCL_MMVQ_NW=1|2|4 pins it; every NW is
+// graded the same way (only the f32 summation order differs).
+template <typename F>
+static int rsl_mmvq_nw(int K) {
+    static const int forced = [] {
+        const char* e = std::getenv("RUSTLLAMA_SYCL_MMVQ_NW");
+        const int v = e ? std::atoi(e) : 0;
+        return (v == 1 || v == 2 || v == 4) ? v : 0;
+    }();
+    if (forced != 0) return forced;
+    const int passes = (K / F::QK) / (RSL_MMVQ_SG / F::SLOTS);
+    return passes >= 32 ? 4 : 2;
+}
+
+// R rows of NSEG matrices (NSEG = 2 is gate + up, the same rows of both) for one
+// work-group of NW 16-lane sub-groups, rows `row0..` of an M-row matrix. Tail rows clamp
+// their loads to the last valid row (branch-free) and are not stored.
+//
+// `accum`: out[row] += W·x instead of = (the FFN down projection adding straight into the
+// residual — the same float addition the separate add pass made).
+template <typename F, int R, int NSEG, int NW>
+inline void rsl_mmvq_rows(sycl::nd_item<1> it, float* part, const uint8_t* w0,
+                          const uint8_t* w1, const float* x, float* o0, float* o1, int M,
+                          int row0, int bpr, std::size_t rstride, bool accum) {
+    constexpr int BPS = RSL_MMVQ_SG / F::SLOTS; // blocks a sub-group pass
+    constexpr int NA = NSEG * R;
+    auto sg = it.get_sub_group();
+    const int lid = static_cast<int>(it.get_local_id(0));
+    const int sgi = lid / RSL_MMVQ_SG;
+    const int lane = lid % RSL_MMVQ_SG;
+    const int nrows = (M - row0 < R) ? (M - row0) : R;
+    const int slot = lane % F::SLOTS;
+    const uint8_t* rp[NA];
+#pragma unroll
+    for (int i = 0; i < NA; ++i) {
+        const int r = i % R;
+        const int rr = r < nrows ? r : nrows - 1;
+        rp[i] = (i < R ? w0 : w1) + static_cast<std::size_t>(row0 + rr) * rstride;
+    }
+    float acc[NA];
+#pragma unroll
+    for (int i = 0; i < NA; ++i) acc[i] = 0.0f;
+    for (int b = sgi * BPS + lane / F::SLOTS; b < bpr; b += NW * BPS) {
+        typename F::X xv;
+        F::load_x(x, b, slot, xv);
+#pragma unroll
+        for (int i = 0; i < NA; ++i)
+            acc[i] += F::dot(rp[i] + static_cast<std::size_t>(b) * F::BYTES, slot, xv);
+    }
+    if constexpr (NW == 1) {
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const float a = sycl::reduce_over_group(sg, acc[i], sycl::plus<float>());
+            const int r = i % R;
+            if (lane == 0 && r < nrows) {
+                float& o = (i < R ? o0 : o1)[row0 + r];
+                o = accum ? o + a : a;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const float a = sycl::reduce_over_group(sg, acc[i], sycl::plus<float>());
+            if (lane == 0) part[i * NW + sgi] = a;
+        }
+        sycl::group_barrier(it.get_group());
+        if (lid < NA) {
+            const int r = lid % R;
+            if (r < nrows) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < NW; ++k) s += part[lid * NW + k];
+                float& o = (lid < R ? o0 : o1)[row0 + r];
+                o = accum ? o + s : s;
+            }
+        }
+    }
+}
+
+// One launch: R rows of NSEG matrices a work-group (see `rsl_mmvq_rows`).
+template <typename F, int R, int NSEG, int NW>
+sycl::event rsl_mmvq_submit(sycl::queue& q, const uint8_t* w0, const uint8_t* w1,
+                            const float* x, float* o0, float* o1, int M, int K,
+                            bool acc = false) {
+    constexpr int LW = NW * RSL_MMVQ_SG;
+    const int bpr = K / F::QK;
+    const std::size_t rstride = static_cast<std::size_t>(bpr) * F::BYTES;
+    const std::size_t n_wg = static_cast<std::size_t>((M + R - 1) / R);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(NSEG * R * NW), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wg * LW), sycl::range<1>(LW)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(RSL_MMVQ_SG)]] {
+                rsl_mmvq_rows<F, R, NSEG, NW>(
+                    it, &part[0], w0,
+                    w1, x, o0, o1, M, static_cast<int>(it.get_group(0)) * R, bpr, rstride, acc);
+            });
+    });
+}
+
+// q / k / v as ONE launch: three matrices of one format over the same input, stacked —
+// the work-groups of q, then k's, then v's, each running exactly what its own launch
+// would (the same bits). The small k / v matrices alone did not fill the GPU.
+template <typename F, int R, int NW>
+sycl::event rsl_mmvq_stack3_submit(sycl::queue& q, const uint8_t* w0, const uint8_t* w1,
+                                   const uint8_t* w2, const float* x, float* o0, float* o1,
+                                   float* o2, int M0, int M1, int M2, int K) {
+    constexpr int LW = NW * RSL_MMVQ_SG;
+    const int bpr = K / F::QK;
+    const std::size_t rstride = static_cast<std::size_t>(bpr) * F::BYTES;
+    const int g0 = (M0 + R - 1) / R, g1 = (M1 + R - 1) / R, g2 = (M2 + R - 1) / R;
+    const std::size_t n_wg = static_cast<std::size_t>(g0 + g1 + g2);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(R * NW), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wg * LW), sycl::range<1>(LW)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(RSL_MMVQ_SG)]] {
+                int g = static_cast<int>(it.get_group(0));
+                const uint8_t* w = w0;
+                float* o = o0;
+                int M = M0;
+                if (g >= g0 + g1) {
+                    g -= g0 + g1;
+                    w = w2;
+                    o = o2;
+                    M = M2;
+                } else if (g >= g0) {
+                    g -= g0;
+                    w = w1;
+                    o = o1;
+                    M = M1;
+                }
+                rsl_mmvq_rows<F, R, 1, NW>(
+                    it, &part[0], w, w,
+                    x, o, o, M, g * R, bpr, rstride, false);
+            });
+    });
+}
+
+// Run W·x (and, with w1 / o1, the gate+up pair). A shape or layout these kernels cannot
+// take throws: the FFI wrapper logs it and counts the error, and the Rust caller falls
+// back to the CPU path for that call (fail-closed; there is no second GPU kernel).
+template <typename F>
+void rsl_mmvq_run(sycl::queue& q, const void* w0, const void* w1, const float* x, float* o0,
+                  float* o1, int M, int K, bool wait_after, bool acc = false) {
+    if (w0 == nullptr || x == nullptr || o0 == nullptr || M <= 0 || K <= 0 || (K % F::QK) != 0)
+        throw std::runtime_error("mmvq matvec: bad shape or null pointer");
+    // Q4_K takes 4-byte words; Q8_0 / Q6_K 2-byte halves
+    const std::uintptr_t amask = (F::BYTES % 4 == 0) ? 3 : 1;
+    const bool pair = (w1 != nullptr && o1 != nullptr);
+    if ((reinterpret_cast<std::uintptr_t>(w0) & amask) != 0
+        || (pair && (reinterpret_cast<std::uintptr_t>(w1) & amask) != 0))
+        throw std::runtime_error("mmvq matvec: weight base misaligned");
+    const uint8_t* a = static_cast<const uint8_t*>(w0);
+    const uint8_t* b = static_cast<const uint8_t*>(w1);
+    sycl::event ev;
+    const int nw = rsl_mmvq_nw<F>(K);
+#define RSL_MMVQ_GO(RR, NWW)                                                              \
+    ev = pair ? rsl_mmvq_submit<F, RR, 2, NWW>(q, a, b, x, o0, o1, M, K)                   \
+              : rsl_mmvq_submit<F, RR, 1, NWW>(q, a, a, x, o0, o0, M, K, acc)
+#define RSL_MMVQ_NWS(RR)                                                                  \
+    if (nw == 1) { RSL_MMVQ_GO(RR, 1); } else if (nw == 2) { RSL_MMVQ_GO(RR, 2); }         \
+    else { RSL_MMVQ_GO(RR, 4); }
+    switch (rsl_sycl_mmvq_rows()) {
+        case 1: RSL_MMVQ_NWS(1); break;
+        case 4: RSL_MMVQ_NWS(4); break;
+        default: RSL_MMVQ_NWS(2); break;
+    }
+#undef RSL_MMVQ_NWS
+#undef RSL_MMVQ_GO
+    if (wait_after) ev.wait();
+}
+
+// q / k / v (one format, the same K) as one stacked launch, nowait. False (nothing
+// submitted) where it does not apply — the default 2 rows a work-group only — and the
+// caller runs the three launches instead.
+template <typename F>
+bool rsl_mmvq_run3(sycl::queue& q, const void* w0, const void* w1, const void* w2,
+                   const float* x, float* o0, float* o1, float* o2, int M0, int M1, int M2,
+                   int K) {
+    if (rsl_sycl_mmvq_rows() != 2 || w0 == nullptr || w1 == nullptr || w2 == nullptr
+        || x == nullptr || M0 <= 0 || M1 <= 0 || M2 <= 0 || K <= 0 || (K % F::QK) != 0)
+        return false;
+    const std::uintptr_t amask = (F::BYTES % 4 == 0) ? 3 : 1;
+    if (((reinterpret_cast<std::uintptr_t>(w0) | reinterpret_cast<std::uintptr_t>(w1)
+          | reinterpret_cast<std::uintptr_t>(w2)) & amask) != 0)
+        return false;
+    const auto* a = static_cast<const uint8_t*>(w0);
+    const auto* b = static_cast<const uint8_t*>(w1);
+    const auto* c = static_cast<const uint8_t*>(w2);
+    switch (rsl_mmvq_nw<F>(K)) {
+        case 1: rsl_mmvq_stack3_submit<F, 2, 1>(q, a, b, c, x, o0, o1, o2, M0, M1, M2, K); break;
+        case 2: rsl_mmvq_stack3_submit<F, 2, 2>(q, a, b, c, x, o0, o1, o2, M0, M1, M2, K); break;
+        default: rsl_mmvq_stack3_submit<F, 2, 4>(q, a, b, c, x, o0, o1, o2, M0, M1, M2, K); break;
+    }
+    return true;
+}
+
+// ============================================================
+// Tiled prefill GEMM over quantized weights: out[n, m] = Σ_k W[m, k]·x[n, k] for a
+// chunk of N tokens. The batched kernels this replaces ran one work-item per (token,
+// row), so every token re-read and re-decoded the whole weight row (a 32-token
+// Qwen3-0.6B prefill ran its matrices at ~43 GFLOPS on an Iris Xe). Here a 256-item
+// work-group owns a 64-row x TN-token tile: each 32-wide K step it decodes the tile's
+// weights into local memory once (8 a work-item, the format's `deq8`), stages the
+// tokens' activations beside them, and each work-item accumulates a 4-row x TN/16-token
+// register tile from both — a weight is decoded once per TN tokens instead of once per
+// token. Work-groups sharing a weight tile run adjacent (token tiles fastest), so the
+// weights come from DRAM about once. Graded against the CPU reference (decode, then a
+// dot — the f32 summation order differs from the per-block form).
+// ============================================================
+
+constexpr int RSL_GT_M = 64;  // weight rows a work-group
+constexpr int RSL_GT_K = 32;  // K step (one Q8_0 / Q4_0 block, one K-quant sub-block)
+
+// deq8(row, k0, w): weights k0..k0+7 of a row (k0 a multiple of 8) as f32.
+struct RslDeqQ80 {
+    static constexpr int QK = 32, BYTES = 34;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 5) * 34;
+        const float d = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+        const uint32_t lo = rsl_ld_u32_a2(blk + 2 + (k0 & 31));
+        const uint32_t hi = rsl_ld_u32_a2(blk + 6 + (k0 & 31));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = d * static_cast<float>(static_cast<int8_t>((lo >> (8 * e)) & 0xFFu));
+            w[4 + e] = d * static_cast<float>(static_cast<int8_t>((hi >> (8 * e)) & 0xFFu));
+        }
+    }
+};
+
+// Q4_0: 18-byte blocks, d then 16 bytes — elements 0..15 the low nibbles, 16..31 the
+// high ones; value d·(q − 8).
+struct RslDeqQ40 {
+    static constexpr int QK = 32, BYTES = 18;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 5) * 18;
+        const float d = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+        const int l = k0 & 31;
+        const int sh = (l >= 16) ? 4 : 0;
+        const uint8_t* qs = blk + 2 + (l & 15);
+        const uint32_t lo = rsl_ld_u32_a2(qs);
+        const uint32_t hi = rsl_ld_u32_a2(qs + 4);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = d * (static_cast<float>((lo >> (8 * e + sh)) & 0xFu) - 8.0f);
+            w[4 + e] = d * (static_cast<float>((hi >> (8 * e + sh)) & 0xFu) - 8.0f);
+        }
+    }
+};
+
+// The 6-bit (scale, min) pair of K-quant sub-block j from the 12 packed bytes.
+inline void rsl_kq_scale_min(const uint8_t* sb, int j, float& sc, float& mn) {
+    if (j < 4) {
+        sc = static_cast<float>(sb[j] & 0x3F);
+        mn = static_cast<float>(sb[j + 4] & 0x3F);
+    } else {
+        sc = static_cast<float>((sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4));
+        mn = static_cast<float>((sb[j + 4] >> 4) | ((sb[j] >> 6) << 4));
+    }
+}
+
+// Q4_K: sub-block j = (k0 % 256) / 32 is the low (even j) or high (odd j) nibbles of
+// qs[(j/2)·32 + l]; value d·sc·q − dmin·m.
+struct RslDeqQ4K {
+    static constexpr int QK = 256, BYTES = 144;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 8) * 144;
+        const int j = (k0 & 255) >> 5;
+        const int l = k0 & 31;
+        const uint32_t ddm = *reinterpret_cast<const uint32_t*>(blk);
+        float sc, mn;
+        rsl_kq_scale_min(blk + 4, j, sc, mn);
+        const float dsc = bits_to_f32(static_cast<uint16_t>(ddm & 0xFFFFu)) * sc;
+        const float dmn = bits_to_f32(static_cast<uint16_t>(ddm >> 16)) * mn;
+        const uint8_t* qs = blk + 16 + (j >> 1) * 32 + l;
+        const uint32_t a = *reinterpret_cast<const uint32_t*>(qs);
+        const uint32_t b = *reinterpret_cast<const uint32_t*>(qs + 4);
+        const int sh = (j & 1) * 4;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = dsc * static_cast<float>((a >> (8 * e + sh)) & 0xFu) - dmn;
+            w[4 + e] = dsc * static_cast<float>((b >> (8 * e + sh)) & 0xFu) - dmn;
+        }
+    }
+};
+
+// Q5_K: the Q4_K layout with qh[32] (the fifth bits) before qs: element l of sub-block j
+// adds bit j of qh[l] as 16.
+struct RslDeqQ5K {
+    static constexpr int QK = 256, BYTES = 176;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 8) * 176;
+        const int j = (k0 & 255) >> 5;
+        const int l = k0 & 31;
+        const uint32_t ddm = *reinterpret_cast<const uint32_t*>(blk);
+        float sc, mn;
+        rsl_kq_scale_min(blk + 4, j, sc, mn);
+        const float dsc = bits_to_f32(static_cast<uint16_t>(ddm & 0xFFFFu)) * sc;
+        const float dmn = bits_to_f32(static_cast<uint16_t>(ddm >> 16)) * mn;
+        const uint8_t* qh = blk + 16 + l;
+        const uint8_t* qs = blk + 48 + (j >> 1) * 32 + l;
+        const uint32_t a = *reinterpret_cast<const uint32_t*>(qs);
+        const uint32_t b = *reinterpret_cast<const uint32_t*>(qs + 4);
+        const uint32_t ha = *reinterpret_cast<const uint32_t*>(qh);
+        const uint32_t hb = *reinterpret_cast<const uint32_t*>(qh + 4);
+        const int sh = (j & 1) * 4;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t qa = ((a >> (8 * e + sh)) & 0xFu) | (((ha >> (8 * e + j)) & 1u) << 4);
+            const uint32_t qb = ((b >> (8 * e + sh)) & 0xFu) | (((hb >> (8 * e + j)) & 1u) << 4);
+            w[e] = dsc * static_cast<float>(qa) - dmn;
+            w[4 + e] = dsc * static_cast<float>(qb) - dmn;
+        }
+    }
+};
+
+// Q6_K: half n = (k0 % 256) / 128, quarter qd = (k0 % 128) / 32, lane l: low nibble of
+// ql[64n + l] (qd 0) / ql[64n + 32 + l] (qd 1) or their high nibbles (qd 2 / 3), with
+// bits 2·qd of qh[32n + l] on top; scale sc[8n + l/16 + 2·qd]; value d·sc·(q − 32).
+struct RslDeqQ6K {
+    static constexpr int QK = 256, BYTES = 210;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 8) * 210;
+        const int n = (k0 & 255) >> 7;
+        const int qd = (k0 & 127) >> 5;
+        const int l = k0 & 31;
+        const float dsc = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208)) *
+                          static_cast<float>(reinterpret_cast<const int8_t*>(blk + 192)[8 * n + (l >> 4) + 2 * qd]);
+        const uint8_t* ql = blk + 64 * n + (qd & 1) * 32 + l;
+        const uint8_t* qh = blk + 128 + 32 * n + l;
+        const uint32_t a = rsl_ld_u32_a2(ql), b = rsl_ld_u32_a2(ql + 4);
+        const uint32_t ha = rsl_ld_u32_a2(qh), hb = rsl_ld_u32_a2(qh + 4);
+        const int sh = (qd >> 1) * 4;
+        const int hs = 2 * qd;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t qa = ((a >> (8 * e + sh)) & 0xFu) | (((ha >> (8 * e + hs)) & 3u) << 4);
+            const uint32_t qb = ((b >> (8 * e + sh)) & 0xFu) | (((hb >> (8 * e + hs)) & 3u) << 4);
+            w[e] = dsc * (static_cast<float>(qa) - 32.0f);
+            w[4 + e] = dsc * (static_cast<float>(qb) - 32.0f);
+        }
+    }
+};
+
+template <typename F, int TNJ>
+sycl::event rsl_gemm_tiled_submit(sycl::queue& q, const uint8_t* w, const float* x, float* out,
+                                  int M, int K, int N) {
+    constexpr int TN = 16 * TNJ;          // tokens a work-group
+    constexpr int WP = RSL_GT_M + 4;      // local-memory row pitches (padded)
+    constexpr int XP = TN + 4;
+    const std::size_t rstride = static_cast<std::size_t>(K / F::QK) * F::BYTES;
+    const int gm = (M + RSL_GT_M - 1) / RSL_GT_M;
+    const int gn = (N + TN - 1) / TN;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ws(sycl::range<1>(RSL_GT_K * WP), h);
+        sycl::local_accessor<float, 1> xs(sycl::range<1>(RSL_GT_K * XP), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(gm) * gn * 256),
+                              sycl::range<1>(256)),
+            [=](sycl::nd_item<1> it) {
+            const int g = static_cast<int>(it.get_group(0));
+            const int m0 = (g / gn) * RSL_GT_M;
+            const int n0 = (g % gn) * TN;
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int tx = lid & 15;  // 4 rows: m0 + 4·tx ..
+            const int ty = lid >> 4;  // TNJ tokens: n0 + TNJ·ty ..
+            // staging: work-item → (row or token sr, 8 K-columns from sp)
+            const int sr = lid >> 2;
+            const int sp = (lid & 3) * 8;
+            const int wrow = (m0 + sr < M) ? (m0 + sr) : (M - 1);
+            const uint8_t* wr = w + static_cast<std::size_t>(wrow) * rstride;
+            const bool xstage = sr < TN;
+            const bool xin = xstage && (n0 + sr < N);
+            const float* xr = x + static_cast<std::size_t>(xin ? (n0 + sr) : 0) * K;
+            float acc[4][TNJ];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < TNJ; ++j) acc[i][j] = 0.0f;
+            for (int k0 = 0; k0 < K; k0 += RSL_GT_K) {
+                float wv[8];
+                F::deq8(wr, k0 + sp, wv);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) ws[(sp + e) * WP + sr] = wv[e];
+                if (xstage) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) xs[(sp + e) * XP + sr] = xin ? xr[k0 + sp + e] : 0.0f;
+                }
+                sycl::group_barrier(it.get_group());
+#pragma unroll 8
+                for (int kk = 0; kk < RSL_GT_K; ++kk) {
+                    float a[4], b[TNJ];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) a[i] = ws[kk * WP + 4 * tx + i];
+#pragma unroll
+                    for (int j = 0; j < TNJ; ++j) b[j] = xs[kk * XP + TNJ * ty + j];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int j = 0; j < TNJ; ++j) acc[i][j] += a[i] * b[j];
+                }
+                sycl::group_barrier(it.get_group());
+            }
+#pragma unroll
+            for (int j = 0; j < TNJ; ++j) {
+                const int n = n0 + TNJ * ty + j;
+                if (n >= N) continue;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int m = m0 + 4 * tx + i;
+                    if (m < M) out[static_cast<std::size_t>(n) * M + m] = acc[i][j];
+                }
+            }
+        });
+    });
+}
+
+// Run the tiled GEMM (waits). Shapes it cannot take throw — the FFI wrapper logs and
+// counts the error and the Rust caller falls back to the CPU for that call.
+template <typename F>
+void rsl_gemm_tiled(sycl::queue& q, const void* w, const float* x, float* out, int M, int K,
+                    int N) {
+    if (w == nullptr || x == nullptr || out == nullptr || M <= 0 || K <= 0 || N <= 0
+        || (K % F::QK) != 0 || (K % RSL_GT_K) != 0)
+        throw std::runtime_error("tiled gemm: bad shape or null pointer");
+    const std::uintptr_t amask = (F::BYTES % 4 == 0) ? 3 : 1;
+    if ((reinterpret_cast<std::uintptr_t>(w) & amask) != 0)
+        throw std::runtime_error("tiled gemm: weight base misaligned");
+    const uint8_t* wb = static_cast<const uint8_t*>(w);
+    sycl::event ev;
+    if (N <= 16)
+        ev = rsl_gemm_tiled_submit<F, 1>(q, wb, x, out, M, K, N);
+    else if (N <= 32)
+        ev = rsl_gemm_tiled_submit<F, 2>(q, wb, x, out, M, K, N);
+    else
+        ev = rsl_gemm_tiled_submit<F, 4>(q, wb, x, out, M, K, N);
+    ev.wait();
+}
+
 template <std::size_t LWS_T>
 inline void matvec_q8_0_packed_f32_usm_impl(
     sycl::queue& q,
@@ -3342,38 +3908,8 @@ inline void matvec_q8_0_packed_f32_usm_impl(
     // Feature 1a: see `matvec_q4_k_packed_f32_usm_impl` — `false` drops the
     // trailing `.wait()` so the op chains on the shared in-order queue.
     bool wait_after = true) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 34;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    auto ev = q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 34;
-                    uint16_t scale_bits =
-                        static_cast<uint16_t>(blk[0]) |
-                        (static_cast<uint16_t>(blk[1]) << 8);
-                    const float scale = bits_to_f32(scale_bits);
-                    const int x_off = b * 32;
-                    float block_dot = 0.0f;
-                    for (int d = 0; d < 32; ++d) {
-                        const int8_t w_i8 = static_cast<int8_t>(blk[2 + d]);
-                        block_dot += static_cast<float>(w_i8) * x_usm[x_off + d];
-                    }
-                    acc += scale * block_dot;
-                }
-                out_usm[m] = acc;
-            });
-    });
-    if (wait_after) ev.wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqQ80>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, wait_after);
 }
 
 extern "C" {
@@ -3416,47 +3952,9 @@ inline void matvec_q8_0_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 34;
-    const uint8_t* g_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* u_bytes = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = g_bytes + m * bytes_per_row;
-                const uint8_t* u_row = u_bytes + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * 34;
-                    const uint8_t* u_blk = u_row + b * 34;
-                    const float g_scale = bits_to_f32(
-                        static_cast<uint16_t>(g_blk[0])
-                        | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float u_scale = bits_to_f32(
-                        static_cast<uint16_t>(u_blk[0])
-                        | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const int x_off = b * 32;
-                    float g_block_dot = 0.0f;
-                    float u_block_dot = 0.0f;
-                    for (int d = 0; d < 32; ++d) {
-                        const float xv = x_usm[x_off + d];
-                        g_block_dot += static_cast<float>(static_cast<int8_t>(g_blk[2 + d])) * xv;
-                        u_block_dot += static_cast<float>(static_cast<int8_t>(u_blk[2 + d])) * xv;
-                    }
-                    gate_acc += g_scale * g_block_dot;
-                    up_acc += u_scale * u_block_dot;
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqQ80>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M,
+                      K, true);
 }
 extern "C" {
 
@@ -3500,16 +3998,11 @@ void rsl_matvec_q8_0_gate_up_fused_usm(rsl_stream* s,
 // compiled SPIR-V binary. The dispatcher below switches on the
 // runtime value. Adding a candidate = add a `case` here.
 //
-// All instantiations are byte-identical except for the `LWS`
-// constexpr baked into the `nd_range`'s local size; the kernel
-// body is unchanged, so they produce bit-identical outputs (gated
-// by `matvec_q4_k_packed_f32_usm_lws_parity` test).
-//
-// Mirrors the CPU scalar reference exactly: each super-block of
-// 256 weights carries a (d, dmin) f16 pair, 12 bytes of packed
-// 6-bit (sc, mn) pairs for 8 sub-blocks, and 128 bytes of 4-bit
-// packed weights. Pairs of sub-blocks share a 32-byte qs chunk
-// (low/high nibble). One work-item per output row.
+// Every instantiation now runs the same sub-group kernel
+// (`RslMmvqQ4K` above — the CUDA MMVQ layout; the one-work-item-per-
+// row kernel this replaced is gone), so LWS no longer changes the
+// launch and the outputs are bit-identical across it (gated by the
+// `matvec_q4_k_packed_f32_usm_lws_parity` test).
 // Close the outer extern "C" block (opened at the top of the SYCL
 // implementation section) so we can define a C++ template here.
 // Templates can't live inside extern "C" — the language forbids
@@ -3538,63 +4031,8 @@ inline void matvec_q4_k_packed_f32_usm_impl(
     // ONCE at the end. Defaults to `true` so every existing single-op caller
     // (the `rsl_matvec_q4_k_packed_f32_usm` switch arms) keeps its wait.
     bool wait_after = true) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 144;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    auto ev = q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 144;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    uint16_t dmin_bits = static_cast<uint16_t>(blk[2])
-                                         | (static_cast<uint16_t>(blk[3]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const float dmin = bits_to_f32(dmin_bits);
-                    const uint8_t* sb = blk + 4;
-                    uint8_t sc[8];
-                    uint8_t mn[8];
-                    for (int j = 0; j < 8; ++j) {
-                        if (j < 4) {
-                            sc[j] = sb[j] & 0x3F;
-                            mn[j] = sb[j + 4] & 0x3F;
-                        } else {
-                            sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4);
-                            mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4);
-                        }
-                    }
-                    const uint8_t* qs = blk + 16;
-                    const int x_base = b * 256;
-                    for (int group = 0; group < 4; ++group) {
-                        const uint8_t* qc = qs + group * 32;
-                        const float d_lo = d * static_cast<float>(sc[group * 2]);
-                        const float m_lo = dmin * static_cast<float>(mn[group * 2]);
-                        const float d_hi = d * static_cast<float>(sc[group * 2 + 1]);
-                        const float m_hi = dmin * static_cast<float>(mn[group * 2 + 1]);
-                        const int x_lo_off = x_base + group * 64;
-                        const int x_hi_off = x_lo_off + 32;
-                        for (int l = 0; l < 32; ++l) {
-                            const uint8_t qb = qc[l];
-                            const float q_lo = static_cast<float>(qb & 0x0F);
-                            const float q_hi = static_cast<float>(qb >> 4);
-                            acc += (d_lo * q_lo - m_lo) * x_usm[x_lo_off + l];
-                            acc += (d_hi * q_hi - m_hi) * x_usm[x_hi_off + l];
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    });
-    if (wait_after) ev.wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqQ4K>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, wait_after);
 }
 
 // Reopen extern "C" so the dispatcher's linkage matches the
@@ -3645,13 +4083,9 @@ void rsl_matvec_q4_k_packed_f32_usm(rsl_stream* s,
     }
 })
 
-// H4: Q4_K gate+up FUSED matvec. Same per-block math as the
-// single-row Q4_K matvec, but each work-item dispatches TWO dot
-// products (against `w_gate` and `w_up`) for the same input row
-// `x_usm`. Wins over two separate dispatches on three axes:
-//   1. Activation cache: x is loaded once, used for both matvecs.
-//   2. Dispatch: one kernel launch instead of two.
-//   3. Q-dequant reuse: gate and up share decode-loop overhead.
+// H4: Q4_K gate+up FUSED matvec — the sub-group kernel with R rows
+// of gate and the same R rows of up a work-group: each activation a
+// lane loads serves both matrices, one launch instead of two.
 //
 // Both `gate_w_bytes_usm` and `up_w_bytes_usm` must point to Q4_K-
 // formatted USM buffers (M × blocks_per_row × 144 bytes each); gate
@@ -3667,96 +4101,9 @@ inline void matvec_q4_k_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 144;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* gate_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* up_row   = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    // Unpack gate block.
-                    const uint8_t* g_blk = gate_row + b * 144;
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[0])
-                                                  | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float g_dmin = bits_to_f32(static_cast<uint16_t>(g_blk[2])
-                                                     | (static_cast<uint16_t>(g_blk[3]) << 8));
-                    uint8_t g_sc[8], g_mn[8];
-                    {
-                        const uint8_t* sb = g_blk + 4;
-                        for (int j = 0; j < 8; ++j) {
-                            if (j < 4) {
-                                g_sc[j] = sb[j] & 0x3F;
-                                g_mn[j] = sb[j + 4] & 0x3F;
-                            } else {
-                                g_sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4);
-                                g_mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4);
-                            }
-                        }
-                    }
-                    const uint8_t* g_qs = g_blk + 16;
-                    // Unpack up block (same layout).
-                    const uint8_t* u_blk = up_row + b * 144;
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[0])
-                                                  | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const float u_dmin = bits_to_f32(static_cast<uint16_t>(u_blk[2])
-                                                     | (static_cast<uint16_t>(u_blk[3]) << 8));
-                    uint8_t u_sc[8], u_mn[8];
-                    {
-                        const uint8_t* sb = u_blk + 4;
-                        for (int j = 0; j < 8; ++j) {
-                            if (j < 4) {
-                                u_sc[j] = sb[j] & 0x3F;
-                                u_mn[j] = sb[j + 4] & 0x3F;
-                            } else {
-                                u_sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4);
-                                u_mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4);
-                            }
-                        }
-                    }
-                    const uint8_t* u_qs = u_blk + 16;
-                    const int x_base = b * 256;
-                    // Per-group loop. Loads x_usm once per element +
-                    // accumulates into both gate and up.
-                    for (int group = 0; group < 4; ++group) {
-                        const float g_d_lo = g_d * static_cast<float>(g_sc[group * 2]);
-                        const float g_m_lo = g_dmin * static_cast<float>(g_mn[group * 2]);
-                        const float g_d_hi = g_d * static_cast<float>(g_sc[group * 2 + 1]);
-                        const float g_m_hi = g_dmin * static_cast<float>(g_mn[group * 2 + 1]);
-                        const float u_d_lo = u_d * static_cast<float>(u_sc[group * 2]);
-                        const float u_m_lo = u_dmin * static_cast<float>(u_mn[group * 2]);
-                        const float u_d_hi = u_d * static_cast<float>(u_sc[group * 2 + 1]);
-                        const float u_m_hi = u_dmin * static_cast<float>(u_mn[group * 2 + 1]);
-                        const uint8_t* g_qc = g_qs + group * 32;
-                        const uint8_t* u_qc = u_qs + group * 32;
-                        const int x_lo_off = x_base + group * 64;
-                        const int x_hi_off = x_lo_off + 32;
-                        for (int l = 0; l < 32; ++l) {
-                            const float x_lo = x_usm[x_lo_off + l];
-                            const float x_hi = x_usm[x_hi_off + l];
-                            const uint8_t gqb = g_qc[l];
-                            gate_acc += (g_d_lo * static_cast<float>(gqb & 0x0F) - g_m_lo) * x_lo;
-                            gate_acc += (g_d_hi * static_cast<float>(gqb >> 4)   - g_m_hi) * x_hi;
-                            const uint8_t uqb = u_qc[l];
-                            up_acc += (u_d_lo * static_cast<float>(uqb & 0x0F) - u_m_lo) * x_lo;
-                            up_acc += (u_d_hi * static_cast<float>(uqb >> 4)   - u_m_hi) * x_hi;
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqQ4K>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M,
+                      K, true);
 }
 extern "C" {
 
@@ -4040,8 +4387,7 @@ void rsl_matvec_q5_k_gate_up_fused_usm(rsl_stream* s,
 // Each 6-bit weight is reconstructed as
 //   `((ql_nibble | (qh_bits << 4)) - 32)`  (signed [-32, 31]).
 // The 8 sub-block scales sit in `scales[]` indexed by `is = l/16 +
-// n*8`. The inner loop pattern mirrors the CPU scalar reference
-// exactly so parity holds.
+// n*8`. Runs the sub-group kernel (`RslMmvqQ6K` above).
 }  // extern "C" — temporary close for the Q6_K template
 
 template <std::size_t LWS_T>
@@ -4051,56 +4397,8 @@ inline void matvec_q6_k_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 210;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 210;
-                    const uint8_t* ql = blk;
-                    const uint8_t* qh = blk + 128;
-                    const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
-                    uint16_t d_bits = static_cast<uint16_t>(blk[208])
-                                      | (static_cast<uint16_t>(blk[209]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const int x_base = b * 256;
-                    for (int n = 0; n < 2; ++n) {
-                        for (int l = 0; l < 32; ++l) {
-                            const int is = l / 16 + n * 8;
-                            const int qh_byte = qh[32 * n + l];
-                            const int q1 = (static_cast<int>(ql[64 * n + l] & 0x0F)
-                                | ((qh_byte >> 0) & 0x03) << 4) - 32;
-                            const int q2 = (static_cast<int>(ql[64 * n + l + 32] & 0x0F)
-                                | ((qh_byte >> 2) & 0x03) << 4) - 32;
-                            const int q3 = (static_cast<int>(ql[64 * n + l] >> 4)
-                                | ((qh_byte >> 4) & 0x03) << 4) - 32;
-                            const int q4 = (static_cast<int>(ql[64 * n + l + 32] >> 4)
-                                | ((qh_byte >> 6) & 0x03) << 4) - 32;
-                            const float s0 = static_cast<float>(scales[is]);
-                            const float s1 = static_cast<float>(scales[is + 2]);
-                            const float s2 = static_cast<float>(scales[is + 4]);
-                            const float s3 = static_cast<float>(scales[is + 6]);
-                            const int base = n * 128 + l;
-                            acc += d * s0 * static_cast<float>(q1) * x_usm[x_base + base];
-                            acc += d * s1 * static_cast<float>(q2) * x_usm[x_base + base + 32];
-                            acc += d * s2 * static_cast<float>(q3) * x_usm[x_base + base + 64];
-                            acc += d * s3 * static_cast<float>(q4) * x_usm[x_base + base + 96];
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqQ6K>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -4134,9 +4432,7 @@ void rsl_matvec_q6_k_packed_f32_usm(rsl_stream* s,
 }  // extern "C" — close for the Q6_K gate+up fused template
 
 // H4: Q6_K gate + up fused matvec — see q4_k_gate_up_fused for the
-// fusion pattern. Per-block dequant arithmetic mirrors
-// matvec_q6_k_packed_f32_usm_impl exactly; x loads are shared
-// between gate and up accumulators per element.
+// fusion pattern (the same sub-group kernel, 2·R rows a work-group).
 template <std::size_t LWS_T>
 inline void matvec_q6_k_gate_up_fused_usm_impl(
     sycl::queue& q,
@@ -4146,86 +4442,9 @@ inline void matvec_q6_k_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 210;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * 210;
-                    const uint8_t* u_blk = u_row + b * 210;
-                    const uint8_t* g_ql = g_blk;
-                    const uint8_t* g_qh = g_blk + 128;
-                    const int8_t* g_scales = reinterpret_cast<const int8_t*>(g_blk + 192);
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[208])
-                                                  | (static_cast<uint16_t>(g_blk[209]) << 8));
-                    const uint8_t* u_ql = u_blk;
-                    const uint8_t* u_qh = u_blk + 128;
-                    const int8_t* u_scales = reinterpret_cast<const int8_t*>(u_blk + 192);
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[208])
-                                                  | (static_cast<uint16_t>(u_blk[209]) << 8));
-                    const int x_base = b * 256;
-                    for (int n = 0; n < 2; ++n) {
-                        for (int l = 0; l < 32; ++l) {
-                            const int is = l / 16 + n * 8;
-                            const int g_qh_byte = g_qh[32 * n + l];
-                            const int u_qh_byte = u_qh[32 * n + l];
-                            const int g_q1 = (static_cast<int>(g_ql[64 * n + l] & 0x0F)
-                                | ((g_qh_byte >> 0) & 0x03) << 4) - 32;
-                            const int g_q2 = (static_cast<int>(g_ql[64 * n + l + 32] & 0x0F)
-                                | ((g_qh_byte >> 2) & 0x03) << 4) - 32;
-                            const int g_q3 = (static_cast<int>(g_ql[64 * n + l] >> 4)
-                                | ((g_qh_byte >> 4) & 0x03) << 4) - 32;
-                            const int g_q4 = (static_cast<int>(g_ql[64 * n + l + 32] >> 4)
-                                | ((g_qh_byte >> 6) & 0x03) << 4) - 32;
-                            const int u_q1 = (static_cast<int>(u_ql[64 * n + l] & 0x0F)
-                                | ((u_qh_byte >> 0) & 0x03) << 4) - 32;
-                            const int u_q2 = (static_cast<int>(u_ql[64 * n + l + 32] & 0x0F)
-                                | ((u_qh_byte >> 2) & 0x03) << 4) - 32;
-                            const int u_q3 = (static_cast<int>(u_ql[64 * n + l] >> 4)
-                                | ((u_qh_byte >> 4) & 0x03) << 4) - 32;
-                            const int u_q4 = (static_cast<int>(u_ql[64 * n + l + 32] >> 4)
-                                | ((u_qh_byte >> 6) & 0x03) << 4) - 32;
-                            const float g_s0 = static_cast<float>(g_scales[is]);
-                            const float g_s1 = static_cast<float>(g_scales[is + 2]);
-                            const float g_s2 = static_cast<float>(g_scales[is + 4]);
-                            const float g_s3 = static_cast<float>(g_scales[is + 6]);
-                            const float u_s0 = static_cast<float>(u_scales[is]);
-                            const float u_s1 = static_cast<float>(u_scales[is + 2]);
-                            const float u_s2 = static_cast<float>(u_scales[is + 4]);
-                            const float u_s3 = static_cast<float>(u_scales[is + 6]);
-                            const int base = n * 128 + l;
-                            const float x0 = x_usm[x_base + base];
-                            const float x1 = x_usm[x_base + base + 32];
-                            const float x2 = x_usm[x_base + base + 64];
-                            const float x3 = x_usm[x_base + base + 96];
-                            gate_acc += g_d * g_s0 * static_cast<float>(g_q1) * x0;
-                            gate_acc += g_d * g_s1 * static_cast<float>(g_q2) * x1;
-                            gate_acc += g_d * g_s2 * static_cast<float>(g_q3) * x2;
-                            gate_acc += g_d * g_s3 * static_cast<float>(g_q4) * x3;
-                            up_acc   += u_d * u_s0 * static_cast<float>(u_q1) * x0;
-                            up_acc   += u_d * u_s1 * static_cast<float>(u_q2) * x1;
-                            up_acc   += u_d * u_s2 * static_cast<float>(u_q3) * x2;
-                            up_acc   += u_d * u_s3 * static_cast<float>(u_q4) * x3;
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqQ6K>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M,
+                      K, true);
 }
 extern "C" {
 
@@ -8902,9 +9121,8 @@ void rsl_iq_search_4elt_paired_signed(rsl_stream* s,
 // kernel launch covering all N rows. Inputs are contiguous row-major:
 //   x_usm:    [N, K] f32      (x[n,k] = x_usm[n*K + k])
 //   out_usm:  [N, M] f32      (out[n,m] = out_usm[n*M + m])
-// Output: out[n, m] = sum_k W[m, k] * x[n, k]. One work-item per
-// (n, m) pair. The big win over launching N times is amortizing the
-// fixed per-launch overhead; the per-work-item cost stays the same.
+// Output: out[n, m] = sum_k W[m, k] * x[n, k], on the tiled GEMM
+// (`rsl_gemm_tiled`, a work-group a 64-row x TN-token tile).
 }  // extern "C" — temporary close for the Q8_0 batched template
 
 template <std::size_t LWS_T>
@@ -8914,41 +9132,8 @@ inline void matvec_q8_0_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 34;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 34;
-                    uint16_t scale_bits =
-                        static_cast<uint16_t>(blk[0]) |
-                        (static_cast<uint16_t>(blk[1]) << 8);
-                    const float scale = bits_to_f32(scale_bits);
-                    const int x_off = b * 32;
-                    float block_dot = 0.0f;
-                    for (int d = 0; d < 32; ++d) {
-                        const int8_t w_i8 = static_cast<int8_t>(blk[2 + d]);
-                        block_dot += static_cast<float>(w_i8) * x_row[x_off + d];
-                    }
-                    acc += scale * block_dot;
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqQ80>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -8990,66 +9175,8 @@ inline void matvec_q4_k_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 144;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 144;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    uint16_t dmin_bits = static_cast<uint16_t>(blk[2])
-                                         | (static_cast<uint16_t>(blk[3]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const float dmin = bits_to_f32(dmin_bits);
-                    const uint8_t* sb = blk + 4;
-                    uint8_t sc[8];
-                    uint8_t mn[8];
-                    for (int j = 0; j < 8; ++j) {
-                        if (j < 4) {
-                            sc[j] = sb[j] & 0x3F;
-                            mn[j] = sb[j + 4] & 0x3F;
-                        } else {
-                            sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4);
-                            mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4);
-                        }
-                    }
-                    const uint8_t* qs = blk + 16;
-                    const int x_base = b * 256;
-                    for (int group = 0; group < 4; ++group) {
-                        const uint8_t* qc = qs + group * 32;
-                        const float d_lo = d * static_cast<float>(sc[group * 2]);
-                        const float m_lo = dmin * static_cast<float>(mn[group * 2]);
-                        const float d_hi = d * static_cast<float>(sc[group * 2 + 1]);
-                        const float m_hi = dmin * static_cast<float>(mn[group * 2 + 1]);
-                        const int x_lo_off = x_base + group * 64;
-                        const int x_hi_off = x_lo_off + 32;
-                        for (int l = 0; l < 32; ++l) {
-                            const uint8_t qb = qc[l];
-                            const float q_lo = static_cast<float>(qb & 0x0F);
-                            const float q_hi = static_cast<float>(qb >> 4);
-                            acc += (d_lo * q_lo - m_lo) * x_row[x_lo_off + l];
-                            acc += (d_hi * q_hi - m_hi) * x_row[x_hi_off + l];
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqQ4K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -9414,11 +9541,8 @@ inline void matvec_q4_0_packed_f32_usm_impl(
     }).wait();
 }
 
-// Q4_0 BATCHED (prefill) twin of matvec_q4_0_packed_f32_usm_impl — identical
-// 18B/32-block dequant (d*(nibble-8)) but a 2D (M, N) range computing
-// out[n*M + m] = sum_k dequant(W[m,k]) * X[n,k]. Closes the gap where Q4_0
-// weights fell to the CPU batched matvec on prefill (single-row decode already
-// used the GPU). Mirrors the iq4_nl batched kernel's shape.
+// Q4_0 BATCHED (prefill): out[n*M + m] = sum_k dequant(W[m,k]) * X[n,k] on the
+// tiled GEMM (`rsl_gemm_tiled<RslDeqQ40>`; 18B/32-block dequant d*(nibble-8)).
 template <std::size_t LWS_T>
 inline void matvec_q4_0_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -9426,40 +9550,8 @@ inline void matvec_q4_0_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 18;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + static_cast<std::size_t>(n) * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 18;
-                    const float d = bits_to_f32(static_cast<uint16_t>(blk[0])
-                                                | (static_cast<uint16_t>(blk[1]) << 8));
-                    const uint8_t* qs = blk + 2;
-                    const int x_off = b * 32;
-                    for (int j = 0; j < 16; ++j) {
-                        const int x0 = static_cast<int>(qs[j] & 0x0F) - 8;
-                        const int x1 = static_cast<int>(qs[j] >> 4) - 8;
-                        acc += d * static_cast<float>(x0) * x_row[x_off + j];
-                        acc += d * static_cast<float>(x1) * x_row[x_off + j + 16];
-                    }
-                }
-                out_usm[static_cast<std::size_t>(n) * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqQ40>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 // ---- Q5_0 (22 bytes / 32: f16 d + u32 qh + 16 nibble bytes) ----
@@ -11111,72 +11203,8 @@ inline void matvec_q5_k_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 176;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 176;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    uint16_t dmin_bits = static_cast<uint16_t>(blk[2])
-                                         | (static_cast<uint16_t>(blk[3]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const float dmin = bits_to_f32(dmin_bits);
-                    const uint8_t* sb = blk + 4;
-                    uint8_t sc[8];
-                    uint8_t mn[8];
-                    for (int j = 0; j < 8; ++j) {
-                        if (j < 4) {
-                            sc[j] = sb[j] & 0x3F;
-                            mn[j] = sb[j + 4] & 0x3F;
-                        } else {
-                            sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4);
-                            mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4);
-                        }
-                    }
-                    const uint8_t* qh = blk + 16;
-                    const uint8_t* qs = blk + 48;
-                    const int x_base = b * 256;
-                    for (int group = 0; group < 4; ++group) {
-                        const uint8_t* qc = qs + group * 32;
-                        const float d_lo = d * static_cast<float>(sc[group * 2]);
-                        const float m_lo = dmin * static_cast<float>(mn[group * 2]);
-                        const float d_hi = d * static_cast<float>(sc[group * 2 + 1]);
-                        const float m_hi = dmin * static_cast<float>(mn[group * 2 + 1]);
-                        const int bit_lo = group * 2;
-                        const int bit_hi = group * 2 + 1;
-                        const int x_lo_off = x_base + group * 64;
-                        const int x_hi_off = x_lo_off + 32;
-                        for (int l = 0; l < 32; ++l) {
-                            const uint8_t qb = qc[l];
-                            const uint8_t qhb = qh[l];
-                            const uint32_t lo = static_cast<uint32_t>(qb & 0x0F)
-                                | (static_cast<uint32_t>((qhb >> bit_lo) & 1) << 4);
-                            const uint32_t hi = static_cast<uint32_t>(qb >> 4)
-                                | (static_cast<uint32_t>((qhb >> bit_hi) & 1) << 4);
-                            acc += (d_lo * static_cast<float>(lo) - m_lo) * x_row[x_lo_off + l];
-                            acc += (d_hi * static_cast<float>(hi) - m_hi) * x_row[x_hi_off + l];
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqQ5K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -11218,60 +11246,8 @@ inline void matvec_q6_k_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 210;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * 210;
-                    const uint8_t* ql = blk;
-                    const uint8_t* qh = blk + 128;
-                    const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
-                    uint16_t d_bits = static_cast<uint16_t>(blk[208])
-                                      | (static_cast<uint16_t>(blk[209]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const int x_base = b * 256;
-                    for (int nh = 0; nh < 2; ++nh) {
-                        for (int l = 0; l < 32; ++l) {
-                            const int is = l / 16 + nh * 8;
-                            const int qh_byte = qh[32 * nh + l];
-                            const int q1 = (static_cast<int>(ql[64 * nh + l] & 0x0F)
-                                | ((qh_byte >> 0) & 0x03) << 4) - 32;
-                            const int q2 = (static_cast<int>(ql[64 * nh + l + 32] & 0x0F)
-                                | ((qh_byte >> 2) & 0x03) << 4) - 32;
-                            const int q3 = (static_cast<int>(ql[64 * nh + l] >> 4)
-                                | ((qh_byte >> 4) & 0x03) << 4) - 32;
-                            const int q4 = (static_cast<int>(ql[64 * nh + l + 32] >> 4)
-                                | ((qh_byte >> 6) & 0x03) << 4) - 32;
-                            const float s0 = static_cast<float>(scales[is]);
-                            const float s1 = static_cast<float>(scales[is + 2]);
-                            const float s2 = static_cast<float>(scales[is + 4]);
-                            const float s3 = static_cast<float>(scales[is + 6]);
-                            const int base = nh * 128 + l;
-                            acc += d * s0 * static_cast<float>(q1) * x_row[x_base + base];
-                            acc += d * s1 * static_cast<float>(q2) * x_row[x_base + base + 32];
-                            acc += d * s2 * static_cast<float>(q3) * x_row[x_base + base + 64];
-                            acc += d * s3 * static_cast<float>(q4) * x_row[x_base + base + 96];
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqQ6K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -13436,614 +13412,6 @@ void rsl_matvec_ptq1_0_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
     RSL_H6_WRAPPER_BODY(matvec_ptq1_0_add_rmsnorm_usm_impl)
 })
 
-}  // extern "C" — close before the H8 mixed-precision templates
-
-// =========================================================================
-// H8: F16-input mixed-precision matvec kernels (per packed-quant dtype)
-// =========================================================================
-//
-// Identical per-output-row topology + dequant arithmetic to the
-// `matvec_X_packed_f32_usm` kernels, but the activation vector is read
-// as F16 (`uint16_t` bits → `bits_to_f32`) instead of F32. Weights are
-// unchanged (still the packed-quant bytes); the accumulator + output
-// stay F32. Halves activation-vector memory traffic — meaningful on
-// Iris Xe's narrow memory bus where each output row re-reads the full
-// K-length activation.
-//
-// Per-dtype `matvec_f16in:<dtype>` verdict-gated at the call site (was
-// `RUSTLLAMA_MIXED_PRECISION_MATVEC`): F16 activations lose ~3 mantissa
-// bits, so the probe grades vs an f16-roundtrip ref AND perf-gates, and
-// the path auto-enables only where correct AND faster (Open Risk #7 —
-// F16 underflow on near-zero activations).
-#define RSL_H8_BEGIN(LWS) \
-    const std::size_t global = ((static_cast<std::size_t>(M) + (LWS) - 1) / (LWS)) * (LWS); \
-    q.submit([&](sycl::handler& h) { \
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)), \
-            [=](sycl::nd_item<1> it) { \
-                const int m = static_cast<int>(it.get_global_id(0)); \
-                if (m >= M) return; \
-                float dot = 0.0f;
-#define RSL_H8_END \
-                out_usm[m] = dot; \
-            }); \
-    }).wait();
-#define XLD(i) bits_to_f32(x_f16[(i)])
-
-// ---- Q8_0 ----
-template <std::size_t LWS_T>
-inline void matvec_q8_0_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 34;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int blk_i = 0; blk_i < blocks_per_row; ++blk_i) {
-            const uint8_t* blk = row + blk_i * 34;
-            const float scale = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const int x_off = blk_i * 32;
-            for (int dd = 0; dd < 32; ++dd)
-                dot += scale * static_cast<float>(static_cast<int8_t>(blk[2 + dd])) * XLD(x_off + dd);
-        }
-    RSL_H8_END
-}
-
-// ---- Q4_K ----
-template <std::size_t LWS_T>
-inline void matvec_q4_k_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 144;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 144;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const float dmin = bits_to_f32(static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8));
-            uint8_t sc[8], mn[8];
-            { const uint8_t* sb = blk + 4;
-              for (int j = 0; j < 8; ++j) {
-                  if (j < 4) { sc[j] = sb[j] & 0x3F; mn[j] = sb[j + 4] & 0x3F; }
-                  else { sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4); mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4); } } }
-            const uint8_t* qs = blk + 16;
-            const int x_base = b * 256;
-            for (int group = 0; group < 4; ++group) {
-                const float d_lo = d * static_cast<float>(sc[group * 2]);
-                const float m_lo = dmin * static_cast<float>(mn[group * 2]);
-                const float d_hi = d * static_cast<float>(sc[group * 2 + 1]);
-                const float m_hi = dmin * static_cast<float>(mn[group * 2 + 1]);
-                const uint8_t* qc = qs + group * 32;
-                const int x_lo_off = x_base + group * 64, x_hi_off = x_lo_off + 32;
-                for (int l = 0; l < 32; ++l) {
-                    const uint8_t qb = qc[l];
-                    dot += (d_lo * static_cast<float>(qb & 0x0F) - m_lo) * XLD(x_lo_off + l);
-                    dot += (d_hi * static_cast<float>(qb >> 4)   - m_hi) * XLD(x_hi_off + l);
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- Q5_K ----
-template <std::size_t LWS_T>
-inline void matvec_q5_k_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 176;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 176;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const float dmin = bits_to_f32(static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8));
-            const uint8_t* sb = blk + 4;
-            uint8_t sc[8], mn[8];
-            for (int j = 0; j < 8; ++j) {
-                if (j < 4) { sc[j] = sb[j] & 0x3F; mn[j] = sb[j + 4] & 0x3F; }
-                else { sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4); mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4); }
-            }
-            const uint8_t* qh = blk + 16;
-            const uint8_t* qs = blk + 48;
-            const int x_base = b * 256;
-            for (int group = 0; group < 4; ++group) {
-                const uint8_t* qc = qs + group * 32;
-                const float d_lo = d * static_cast<float>(sc[group * 2]);
-                const float m_lo = dmin * static_cast<float>(mn[group * 2]);
-                const float d_hi = d * static_cast<float>(sc[group * 2 + 1]);
-                const float m_hi = dmin * static_cast<float>(mn[group * 2 + 1]);
-                const int bit_lo = group * 2, bit_hi = group * 2 + 1;
-                const int x_lo_off = x_base + group * 64, x_hi_off = x_lo_off + 32;
-                for (int l = 0; l < 32; ++l) {
-                    const uint8_t qb = qc[l], qhb = qh[l];
-                    const uint32_t lo = static_cast<uint32_t>(qb & 0x0F) | (static_cast<uint32_t>((qhb >> bit_lo) & 1) << 4);
-                    const uint32_t hi = static_cast<uint32_t>(qb >> 4) | (static_cast<uint32_t>((qhb >> bit_hi) & 1) << 4);
-                    dot += (d_lo * static_cast<float>(lo) - m_lo) * XLD(x_lo_off + l);
-                    dot += (d_hi * static_cast<float>(hi) - m_hi) * XLD(x_hi_off + l);
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- Q6_K ----
-template <std::size_t LWS_T>
-inline void matvec_q6_k_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 210;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 210;
-            const uint8_t* ql = blk;
-            const uint8_t* qh = blk + 128;
-            const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8));
-            const int x_base = b * 256;
-            for (int n = 0; n < 2; ++n) {
-                for (int l = 0; l < 32; ++l) {
-                    const int is = l / 16 + n * 8;
-                    const int qhb = qh[32 * n + l];
-                    const int q1 = (static_cast<int>(ql[64 * n + l] & 0x0F) | ((qhb >> 0) & 0x03) << 4) - 32;
-                    const int q2 = (static_cast<int>(ql[64 * n + l + 32] & 0x0F) | ((qhb >> 2) & 0x03) << 4) - 32;
-                    const int q3 = (static_cast<int>(ql[64 * n + l] >> 4) | ((qhb >> 4) & 0x03) << 4) - 32;
-                    const int q4 = (static_cast<int>(ql[64 * n + l + 32] >> 4) | ((qhb >> 6) & 0x03) << 4) - 32;
-                    const int base = n * 128 + l;
-                    dot += d * static_cast<float>(scales[is])     * static_cast<float>(q1) * XLD(x_base + base);
-                    dot += d * static_cast<float>(scales[is + 2]) * static_cast<float>(q2) * XLD(x_base + base + 32);
-                    dot += d * static_cast<float>(scales[is + 4]) * static_cast<float>(q3) * XLD(x_base + base + 64);
-                    dot += d * static_cast<float>(scales[is + 6]) * static_cast<float>(q4) * XLD(x_base + base + 96);
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ4_NL ----
-template <std::size_t LWS_T>
-inline void matvec_iq4_nl_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 18;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 18;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const int x_base = b * 32;
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t qb = qs[j];
-                dot += d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb & 0x0F]) * XLD(x_base + j);
-                dot += d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb >> 4])   * XLD(x_base + j + 16);
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ4_XS ----
-template <std::size_t LWS_T>
-inline void matvec_iq4_xs_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 136;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 136;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint16_t scales_h = static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8);
-            const uint8_t* scales_l = blk + 4;
-            const uint8_t* qs = blk + 8;
-            const int x_base = b * 256;
-            for (int ib = 0; ib < 8; ++ib) {
-                const uint8_t lo_nibble = (ib % 2 == 0) ? (scales_l[ib / 2] & 0x0F) : (scales_l[ib / 2] >> 4);
-                const uint8_t hi_bits = static_cast<uint8_t>((scales_h >> (2 * ib)) & 0x03);
-                const int8_t ls = static_cast<int8_t>(static_cast<uint8_t>(lo_nibble | (hi_bits << 4))) - 32;
-                const float sub_d = d * static_cast<float>(ls);
-                const int q_off = ib * 16, x_off = ib * 32;
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t qb = qs[q_off + j];
-                    dot += sub_d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb & 0x0F]) * XLD(x_base + x_off + j);
-                    dot += sub_d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb >> 4])   * XLD(x_base + x_off + 16 + j);
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ1_S ----
-template <std::size_t LWS_T>
-inline void matvec_iq1_s_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 50;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 50;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const uint8_t* qh_bytes = blk + 34;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const uint16_t qh = static_cast<uint16_t>(qh_bytes[ib32 * 2]) | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
-                const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
-                const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
-                const int x_off = x_base + ib32 * 32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::uint32_t idx = static_cast<std::uint32_t>(qs[ib32 * 4 + l]) | ((static_cast<std::uint32_t>(qh >> (3 * l)) & 7u) << 8);
-                    const std::uint64_t grid_bits = rsl::IQ1S_GRID_SYCL[idx];
-                    for (int j = 0; j < 8; ++j) {
-                        const std::int8_t gi = static_cast<std::int8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        dot += dl * (static_cast<float>(gi) + delta) * XLD(x_off + l * 8 + j);
-                    }
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ1_M ----
-template <std::size_t LWS_T>
-inline void matvec_iq1_m_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 56;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 56;
-            const uint8_t* qs = blk;
-            const uint8_t* qh = blk + 32;
-            const uint8_t* sc_bytes = blk + 48;
-            std::uint16_t sc[4];
-            for (int ii = 0; ii < 4; ++ii)
-                sc[ii] = static_cast<std::uint16_t>(sc_bytes[ii * 2]) | (static_cast<std::uint16_t>(sc_bytes[ii * 2 + 1]) << 8);
-            const std::uint16_t d_bits = (std::uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-            const float d = bits_to_f32(d_bits);
-            const int x_base = b * 256;
-            int x_off = 0;
-            for (int ib = 0; ib < 8; ++ib) {
-                const std::uint16_t s_word = sc[ib / 2];
-                const int shift0 = 6 * (ib % 2), shift1 = 6 * (ib % 2) + 3;
-                const float dl1 = d * (2.0f * static_cast<float>((s_word >> shift0) & 0x7u) + 1.0f);
-                const float dl2 = d * (2.0f * static_cast<float>((s_word >> shift1) & 0x7u) + 1.0f);
-                const std::uint8_t qh0 = qh[ib * 2], qh1 = qh[ib * 2 + 1];
-                const float delta_l[4] = {
-                    (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA), };
-                const std::size_t idx_l[4] = {
-                    static_cast<std::size_t>(qs[ib * 4 + 0]) | (static_cast<std::size_t>(qh0 & 0x07u) << 8),
-                    static_cast<std::size_t>(qs[ib * 4 + 1]) | (static_cast<std::size_t>((qh0 >> 4) & 0x07u) << 8),
-                    static_cast<std::size_t>(qs[ib * 4 + 2]) | (static_cast<std::size_t>(qh1 & 0x07u) << 8),
-                    static_cast<std::size_t>(qs[ib * 4 + 3]) | (static_cast<std::size_t>((qh1 >> 4) & 0x07u) << 8), };
-                const float dl_l[4] = { dl1, dl1, dl2, dl2 };
-                for (int l = 0; l < 4; ++l) {
-                    const std::uint64_t grid_bits = rsl::IQ1S_GRID_SYCL[idx_l[l]];
-                    const float dl = dl_l[l];
-                    const float dl_delta = dl * delta_l[l];
-                    for (int j = 0; j < 8; ++j) {
-                        const std::int8_t gi = static_cast<std::int8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float val_w = dl * static_cast<float>(gi) + dl_delta;
-                        dot += val_w * XLD(x_base + x_off + 8 * l + j);
-                    }
-                }
-                x_off += 32;
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ2_XXS ----
-template <std::size_t LWS_T>
-inline void matvec_iq2_xxs_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 66;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 66;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint32_t aux0 = static_cast<std::uint32_t>(qs[8 * ib32]) | (static_cast<std::uint32_t>(qs[8 * ib32 + 1]) << 8) | (static_cast<std::uint32_t>(qs[8 * ib32 + 2]) << 16) | (static_cast<std::uint32_t>(qs[8 * ib32 + 3]) << 24);
-                const std::uint32_t aux1 = static_cast<std::uint32_t>(qs[8 * ib32 + 4]) | (static_cast<std::uint32_t>(qs[8 * ib32 + 5]) << 8) | (static_cast<std::uint32_t>(qs[8 * ib32 + 6]) << 16) | (static_cast<std::uint32_t>(qs[8 * ib32 + 7]) << 24);
-                const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t grid_idx = (aux0 >> (8 * l)) & 0xFFu;
-                    const std::uint64_t grid_bits = rsl::IQ2XXS_GRID_SYCL[grid_idx];
-                    const std::uint8_t signs = rsl::KSIGNS_IQ2XS_SYCL[(aux1 >> (7 * l)) & 127u];
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const std::uint8_t gi = static_cast<std::uint8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(gi) * s * XLD(x_off + j);
-                    }
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ2_XS ----
-template <std::size_t LWS_T>
-inline void matvec_iq2_xs_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 74;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 74;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const uint8_t* scales = blk + 2 + 64;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint8_t scale_byte = scales[ib32];
-                const float db_lo = d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                const float db_hi = d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                const int base = 8 * ib32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::uint16_t qd = static_cast<std::uint16_t>(qs[base + 2 * l]) | (static_cast<std::uint16_t>(qs[base + 2 * l + 1]) << 8);
-                    const std::size_t grid_idx = static_cast<std::size_t>(qd & 0x1FFu);
-                    const std::size_t sign_idx = static_cast<std::size_t>(qd >> 9);
-                    const std::uint64_t grid_bits = rsl::IQ2XS_GRID_SYCL[grid_idx];
-                    const std::uint8_t signs = rsl::KSIGNS_IQ2XS_SYCL[sign_idx];
-                    const float db = (l < 2) ? db_lo : db_hi;
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const std::uint8_t gi = static_cast<std::uint8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(gi) * s * XLD(x_off + j);
-                    }
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ2_S ----
-template <std::size_t LWS_T>
-inline void matvec_iq2_s_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 82;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 82;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs_lo = blk + 2;
-            const uint8_t* signs = blk + 2 + 32;
-            const uint8_t* qh = blk + 2 + 64;
-            const uint8_t* scales = blk + 2 + 64 + 8;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint8_t scale_byte = scales[ib32];
-                const float db_lo = d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                const float db_hi = d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                const int qs_off = ib32 * 4;
-                const std::uint8_t qh_byte = qh[ib32];
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t high_bits = (static_cast<std::size_t>(qh_byte) << (8 - 2 * l)) & 0x300u;
-                    const std::size_t grid_idx = static_cast<std::size_t>(qs_lo[qs_off + l]) | high_bits;
-                    const std::uint8_t sign_byte = signs[qs_off + l];
-                    const std::uint64_t grid_bits = rsl::IQ2S_GRID_SYCL[grid_idx];
-                    const float db = (l < 2) ? db_lo : db_hi;
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const std::uint8_t gi = static_cast<std::uint8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float s = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(gi) * s * XLD(x_off + j);
-                    }
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ3_XXS ----
-template <std::size_t LWS_T>
-inline void matvec_iq3_xxs_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 98;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 98;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs_grid = blk + 2;
-            const uint8_t* qs_sas = blk + 2 + 64;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint32_t aux32 = static_cast<std::uint32_t>(qs_sas[4 * ib32]) | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 1]) << 8) | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 2]) << 16) | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 3]) << 24);
-                const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-                const int qs_off = 8 * ib32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t g1_idx = static_cast<std::size_t>(qs_grid[qs_off + 2 * l]);
-                    const std::size_t g2_idx = static_cast<std::size_t>(qs_grid[qs_off + 2 * l + 1]);
-                    const std::uint32_t grid1 = rsl::IQ3XXS_GRID_SYCL[g1_idx];
-                    const std::uint32_t grid2 = rsl::IQ3XXS_GRID_SYCL[g2_idx];
-                    const std::uint8_t signs = rsl::KSIGNS_IQ2XS_SYCL[(aux32 >> (7 * l)) & 127u];
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 4; ++j) {
-                        const std::uint8_t g1 = static_cast<std::uint8_t>((grid1 >> (j * 8)) & 0xFFu);
-                        const std::uint8_t g2 = static_cast<std::uint8_t>((grid2 >> (j * 8)) & 0xFFu);
-                        const float s_lo = (signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        const float s_hi = (signs & rsl::KMASK_IQ2XS_SYCL[j + 4]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(g1) * s_lo * XLD(x_off + j);
-                        dot += db * static_cast<float>(g2) * s_hi * XLD(x_off + j + 4);
-                    }
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- IQ3_S ----
-template <std::size_t LWS_T>
-inline void matvec_iq3_s_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 110;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 110;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const uint8_t* qh = blk + 2 + 64;
-            const uint8_t* signs = blk + 2 + 64 + 8;
-            const uint8_t* scales = blk + 2 + 64 + 8 + 32;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const int pair = ib32 >> 1;
-                const std::uint8_t scale_byte = scales[pair];
-                const float db = (ib32 & 1)
-                    ? d * (1.0f + 2.0f * static_cast<float>(scale_byte >> 4))
-                    : d * (1.0f + 2.0f * static_cast<float>(scale_byte & 0x0Fu));
-                const int qs_off = ib32 * 8, signs_off = ib32 * 4;
-                const std::uint8_t qh_byte = qh[ib32];
-                const int x_off_block = ib32 * 32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t g1_idx = static_cast<std::size_t>(qs[qs_off + 2 * l]) | ((static_cast<std::size_t>(qh_byte) << (8 - 2 * l)) & 0x100u);
-                    const std::size_t g2_idx = static_cast<std::size_t>(qs[qs_off + 2 * l + 1]) | ((static_cast<std::size_t>(qh_byte) << (7 - 2 * l)) & 0x100u);
-                    const std::uint32_t grid1 = rsl::IQ3S_GRID_SYCL[g1_idx];
-                    const std::uint32_t grid2 = rsl::IQ3S_GRID_SYCL[g2_idx];
-                    const std::uint8_t sign_byte = signs[signs_off + l];
-                    const int x_off = x_base + x_off_block + l * 8;
-                    for (int j = 0; j < 4; ++j) {
-                        const std::uint8_t g1 = static_cast<std::uint8_t>((grid1 >> (j * 8)) & 0xFFu);
-                        const std::uint8_t g2 = static_cast<std::uint8_t>((grid2 >> (j * 8)) & 0xFFu);
-                        const float s_lo = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        const float s_hi = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j + 4]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(g1) * s_lo * XLD(x_off + j);
-                        dot += db * static_cast<float>(g2) * s_hi * XLD(x_off + j + 4);
-                    }
-                }
-            }
-        }
-    RSL_H8_END
-}
-
-// ---- PTQ1_0 ----
-// Same trit decode as the packed matvec; activation read as F16 via XLD.
-// The d scale folds per block into `dot`.
-template <std::size_t LWS_T>
-inline void matvec_ptq1_0_f16in_packed_f32_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 128;
-    const int bytes_per_row = blocks_per_row * 28;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H8_BEGIN(LWS)
-        const uint8_t pow3[5] = {1, 3, 9, 27, 81};
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 28;
-            const uint8_t* qs = blk;
-            const uint8_t* qh = blk + 24;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[26])
-                                        | (static_cast<uint16_t>(blk[27]) << 8));
-            const int x_base = b * 128;
-            float sum = 0.0f;
-            for (int n = 0; n < 5; ++n) {
-                const uint8_t p3 = pow3[n];
-                const int e0 = x_base + n * 16;
-                for (int mm = 0; mm < 16; ++mm) {
-                    const int trit = ((static_cast<int>(static_cast<uint8_t>(qs[mm] * p3)) * 3) >> 8) - 1;
-                    sum += static_cast<float>(trit) * XLD(e0 + mm);
-                }
-            }
-            for (int n = 0; n < 5; ++n) {
-                const uint8_t p3 = pow3[n];
-                const int e0 = x_base + 80 + n * 8;
-                for (int mm = 0; mm < 8; ++mm) {
-                    const int trit = ((static_cast<int>(static_cast<uint8_t>(qs[16 + mm] * p3)) * 3) >> 8) - 1;
-                    sum += static_cast<float>(trit) * XLD(e0 + mm);
-                }
-            }
-            for (int n = 0; n < 4; ++n) {
-                const uint8_t p3 = pow3[n];
-                const int e0 = x_base + 120 + n * 2;
-                for (int hh = 0; hh < 2; ++hh) {
-                    const int trit = ((static_cast<int>(static_cast<uint8_t>(qh[hh] * p3)) * 3) >> 8) - 1;
-                    sum += static_cast<float>(trit) * XLD(e0 + hh);
-                }
-            }
-            dot += d * sum;
-        }
-    RSL_H8_END
-}
-
-extern "C" {
-
-#define RSL_H8_WRAPPER(NAME, IMPL, ALIGN) \
-void NAME(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, \
-          float* out_usm, int M, int K, int lws) RSL_FFI_BODY_VOID(#NAME, { \
-    if (s == nullptr || w_bytes_usm == nullptr || x_f16 == nullptr || out_usm == nullptr) return; \
-    if (M <= 0 || K <= 0 || (K % (ALIGN)) != 0) return; \
-    auto& q = s->q; \
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws; \
-    switch (eff_lws) { \
-        case 16:  IMPL<16>(q, w_bytes_usm, x_f16, out_usm, M, K); break; \
-        case 32:  IMPL<32>(q, w_bytes_usm, x_f16, out_usm, M, K); break; \
-        case 64:  IMPL<64>(q, w_bytes_usm, x_f16, out_usm, M, K); break; \
-        case 128: IMPL<128>(q, w_bytes_usm, x_f16, out_usm, M, K); break; \
-        case 256: IMPL<256>(q, w_bytes_usm, x_f16, out_usm, M, K); break; \
-        default:  IMPL<64>(q, w_bytes_usm, x_f16, out_usm, M, K); break; \
-    } \
-})
-
-RSL_H8_WRAPPER(rsl_matvec_q8_0_f16in_packed_f32_usm,  matvec_q8_0_f16in_packed_f32_usm_impl,  32)
-RSL_H8_WRAPPER(rsl_matvec_q4_k_f16in_packed_f32_usm,  matvec_q4_k_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_q5_k_f16in_packed_f32_usm,  matvec_q5_k_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_q6_k_f16in_packed_f32_usm,  matvec_q6_k_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_iq4_nl_f16in_packed_f32_usm, matvec_iq4_nl_f16in_packed_f32_usm_impl, 32)
-RSL_H8_WRAPPER(rsl_matvec_iq4_xs_f16in_packed_f32_usm, matvec_iq4_xs_f16in_packed_f32_usm_impl, 256)
-RSL_H8_WRAPPER(rsl_matvec_iq1_s_f16in_packed_f32_usm,  matvec_iq1_s_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_iq1_m_f16in_packed_f32_usm,  matvec_iq1_m_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_iq2_xxs_f16in_packed_f32_usm, matvec_iq2_xxs_f16in_packed_f32_usm_impl, 256)
-RSL_H8_WRAPPER(rsl_matvec_iq2_xs_f16in_packed_f32_usm, matvec_iq2_xs_f16in_packed_f32_usm_impl, 256)
-RSL_H8_WRAPPER(rsl_matvec_iq2_s_f16in_packed_f32_usm,  matvec_iq2_s_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_iq3_xxs_f16in_packed_f32_usm, matvec_iq3_xxs_f16in_packed_f32_usm_impl, 256)
-RSL_H8_WRAPPER(rsl_matvec_iq3_s_f16in_packed_f32_usm,  matvec_iq3_s_f16in_packed_f32_usm_impl,  256)
-RSL_H8_WRAPPER(rsl_matvec_ptq1_0_f16in_packed_f32_usm, matvec_ptq1_0_f16in_packed_f32_usm_impl, 128)
-
 // Rotary positional embedding, half-split (neox / HF-converted-GGUF
 // convention): for each head, pair (qk[j], qk[j + head_dim/2]) gets
 // rotated by angle = pos * inv_freq[j]. In-place on qk. Work-item per
@@ -14715,30 +14083,44 @@ void rsl_dequant_q6_k_to_f32_usm(rsl_stream* s,
 // up to float reduction order. The ONLY lossy step is the KV MIRROR, which stays
 // f16 on purpose: it IS the `k_caches`/`v_caches` residency this block REUSES and
 // the next decode step reads, and its rounding already sits inside the parity
-// tolerance the per-op decode path carries. Qwen3 head-norm (q_norm/k_norm) has
-// no USM kernel, so the Rust caller declines those models before calling here.
+// tolerance the per-op decode path carries. The q/k/v biases (Qwen2) and the
+// per-head q/k RMSNorm (Qwen3) run in the block too, in the CPU reference's order:
+// projection, bias, head norm, RoPE.
 
 // --- f32, nowait twins of the split-precision USM primitives ---
 // Each submits on the shared in-order queue WITHOUT a trailing `.wait()` so the
 // whole chain FIFOs; the orchestrator calls `q.wait()` once at the end. The math
 // is identical to the shipped f16 kernels, minus the bits<->f32 round-trip.
 
-// RMSNorm, f32 I/O (decode is n_rows==1). Matches `rsl_rmsnorm_usm`.
-static inline sycl::event rsl_rmsnorm_f32_nowait(
-    sycl::queue& q, const float* x, const float* w, float* y,
+// RMSNorm over rows, f32 I/O, nowait: one work-group per row (the d_model row, or
+// each head's row for the q/k head norms), its work-items striding the row and the
+// sum of squares reduced over the group — the one-work-item-per-row form walked a
+// 4096-wide row on a single lane. With `branch`, x += branch first (the residual add)
+// and x is written back. In place (y == x) is fine: a work-item reads its elements
+// before the reduction and writes the same ones after it.
+static inline sycl::event rsl_rmsnorm_rows_f32_nowait(
+    sycl::queue& q, float* x, const float* branch, const float* w, float* y,
     int n_rows, int d, float eps) {
+    const int lw = d >= 1024 ? 256 : (d >= 256 ? 128 : 64);
     return q.submit([&](sycl::handler& h) {
         h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(round_up_to_lws(n_rows)),
-                              sycl::range<1>(RSL_LWS)),
+            sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(n_rows) * lw),
+                              sycl::range<1>(lw)),
             [=](sycl::nd_item<1> it) {
-            const int r = static_cast<int>(it.get_global_id(0));
-            if (r >= n_rows) return;
-            const int base = r * d;
-            float sum_sq = 0.0f;
-            for (int i = 0; i < d; ++i) { const float v = x[base + i]; sum_sq += v * v; }
-            const float scale = 1.0f / sycl::sqrt(sum_sq / static_cast<float>(d) + eps);
-            for (int i = 0; i < d; ++i) y[base + i] = x[base + i] * scale * w[i];
+            const std::size_t base = static_cast<std::size_t>(it.get_group(0)) * d;
+            const int t = static_cast<int>(it.get_local_id(0));
+            float ss = 0.0f;
+            for (int i = t; i < d; i += lw) {
+                float v = x[base + i];
+                if (branch != nullptr) {
+                    v += branch[base + i];
+                    x[base + i] = v;
+                }
+                ss += v * v;
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float scale = 1.0f / sycl::sqrt(ss / static_cast<float>(d) + eps);
+            for (int i = t; i < d; i += lw) y[base + i] = x[base + i] * scale * w[i];
         });
     });
 }
@@ -14795,80 +14177,134 @@ static inline sycl::event rsl_kv_write_f16_nowait(
     });
 }
 
-// FlashAttention decode: F32 query/out over the F16 KV MIRROR. Algorithmically
-// identical to the shipped `rsl_flash_attn_decode_usm` (online softmax, one
-// work-item per query head) — only the I/O precision differs: q/out stay f32
-// (fed straight from the f32 matvec+RoPE and into the f32 o-proj, no convert),
-// while K/V come from the f16 mirror via `bits_to_f32` (same as the f16 kernel).
-static inline sycl::event rsl_flash_decode_f32q_f16kv_nowait(
+// FlashAttention decode: F32 query/out over the F16 KV MIRROR (online softmax, the
+// SWA window and Gemma2 soft-cap of the shipped `rsl_flash_attn_decode_usm`). A
+// 16-lane sub-group per (head, split): each lane holds head_dim/16 contiguous dims of
+// q and of the output, a position's score is one sub-group reduction, and the window
+// is cut into splits of about RSL_FD_SPLIT_POS positions (at most RSL_FD_MAX_SPLIT)
+// so a decode step keeps more than n_heads sub-groups busy. Each split leaves (m, l,
+// acc[head_dim]) in `part`; a second pass merges them per head (one split writes the
+// output directly). The one-work-item-per-head form this replaced walked every
+// position and head_dim element serially, with the output in global memory.
+constexpr int RSL_FD_SPLIT_POS = 64;
+constexpr int RSL_FD_MAX_SPLIT = 64;
+
+template <int DPL>
+static inline sycl::event rsl_flash_decode_split_submit(
     sycl::queue& q, const float* q_in, const uint16_t* k_mir, const uint16_t* v_mir,
-    float* out, int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len,
-    int window, float softcap) {
-    const int n_gqa = n_heads / n_kv_heads;
-    const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_dim));
-    // SWA lower bound + Gemma2 soft-cap, same composition as the shipped
-    // `rsl_flash_attn_decode_usm` (window=0/softcap=0 ⇒ byte-identical).
-    const int t_start = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
+    float* out, float* part, int n_heads, int n_gqa, int head_dim, int max_ctx,
+    int t_start, int kv_len, int per, int n_split, float scale, float softcap) {
     return q.submit([&](sycl::handler& h) {
         h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(round_up_to_lws(n_heads)),
-                              sycl::range<1>(RSL_LWS)),
-            [=](sycl::nd_item<1> it) {
-            const int hh = static_cast<int>(it.get_global_id(0));
-            if (hh >= n_heads) return;
+            sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(n_heads) * n_split * 16),
+                              sycl::range<1>(16)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int g = static_cast<int>(it.get_group(0));
+            const int hh = g / n_split;
+            const int sp = g % n_split;
+            const int lane = static_cast<int>(it.get_local_id(0));
             const int kv_h = hh / n_gqa;
-            const int q_base = hh * head_dim;
-            const int out_base = hh * head_dim;
-            for (int i = 0; i < head_dim; ++i) out[out_base + i] = 0.0f;
+            const int d0 = lane * DPL;
+            float qv[DPL], acc[DPL];
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) {
+                qv[i] = q_in[hh * head_dim + d0 + i];
+                acc[i] = 0.0f;
+            }
+            const int t0 = t_start + sp * per;
+            const int t1 = (t0 + per < kv_len) ? (t0 + per) : kv_len;
             float m = -INFINITY;
             float l = 0.0f;
-            for (int t = t_start; t < kv_len; ++t) {
-                const int kv_off = (kv_h * max_ctx + t) * head_dim;
-                float s_dot = 0.0f;
-                for (int i = 0; i < head_dim; ++i)
-                    s_dot += q_in[q_base + i] * bits_to_f32(k_mir[kv_off + i]);
-                s_dot *= scale;
-                // Gemma2 attention-logit soft-cap (no-op at softcap==0).
+            for (int t = t0; t < t1; ++t) {
+                const std::size_t off =
+                    (static_cast<std::size_t>(kv_h) * max_ctx + t) * head_dim + d0;
+                float pdot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) pdot += qv[i] * bits_to_f32(k_mir[off + i]);
+                float s_dot = sycl::reduce_over_group(sg, pdot, sycl::plus<float>()) * scale;
                 if (softcap > 0.0f) s_dot = softcap * sycl::tanh(s_dot / softcap);
                 const float m_new = sycl::fmax(m, s_dot);
                 const float rescale = sycl::isfinite(m) ? sycl::exp(m - m_new) : 0.0f;
                 const float p = sycl::exp(s_dot - m_new);
                 l = l * rescale + p;
-                for (int i = 0; i < head_dim; ++i) {
-                    const float cur = out[out_base + i];
-                    out[out_base + i] = cur * rescale + p * bits_to_f32(v_mir[kv_off + i]);
-                }
+#pragma unroll
+                for (int i = 0; i < DPL; ++i)
+                    acc[i] = acc[i] * rescale + p * bits_to_f32(v_mir[off + i]);
                 m = m_new;
             }
-            const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
-            for (int i = 0; i < head_dim; ++i) out[out_base + i] *= inv_l;
+            if (n_split == 1) {
+                const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) out[hh * head_dim + d0 + i] = acc[i] * inv_l;
+            } else {
+                float* pp = part + (static_cast<std::size_t>(hh) * n_split + sp) * (head_dim + 2);
+                if (lane == 0) {
+                    pp[0] = m;
+                    pp[1] = l;
+                }
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) pp[2 + d0 + i] = acc[i];
+            }
         });
     });
 }
 
-// Fused residual-add + RMSNorm, f32 I/O, nowait. Same math as the shipped
-// `rsl_add_rmsnorm_f32_usm` (hidden += branch; y = rmsnorm(hidden)*w).
-static inline sycl::event rsl_add_rmsnorm_f32_nowait(
-    sycl::queue& q, float* hidden, const float* branch, const float* w,
-    float* y_norm, int n_rows, int d, float eps) {
-    return q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(round_up_to_lws(n_rows)),
-                              sycl::range<1>(RSL_LWS)),
-            [=](sycl::nd_item<1> it) {
-            const int r = static_cast<int>(it.get_global_id(0));
-            if (r >= n_rows) return;
-            const int base = r * d;
-            float sum_sq = 0.0f;
-            for (int i = 0; i < d; ++i) {
-                const float s_val = hidden[base + i] + branch[base + i];
-                hidden[base + i] = s_val;
-                sum_sq += s_val * s_val;
-            }
-            const float scale = 1.0f / sycl::sqrt(sum_sq / static_cast<float>(d) + eps);
-            for (int i = 0; i < d; ++i) y_norm[base + i] = hidden[base + i] * scale * w[i];
+// Returns false (nothing submitted) for a head_dim the sub-group layout does not take
+// (head_dim % 16 != 0 or > 256) — the caller then declines the block.
+static inline bool rsl_flash_decode_f32q_f16kv_nowait(
+    sycl::queue& q, const float* q_in, const uint16_t* k_mir, const uint16_t* v_mir,
+    float* out, float* part, int n_heads, int n_kv_heads, int head_dim, int max_ctx,
+    int kv_len, int window, float softcap) {
+    if (head_dim % 16 != 0 || head_dim > 256) return false;
+    const int n_gqa = n_heads / n_kv_heads;
+    const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_dim));
+    const int t_start = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
+    const int span = kv_len - t_start;
+    int n_split = (span + RSL_FD_SPLIT_POS - 1) / RSL_FD_SPLIT_POS;
+    if (n_split < 1) n_split = 1;
+    if (n_split > RSL_FD_MAX_SPLIT) n_split = RSL_FD_MAX_SPLIT;
+    const int per = (span + n_split - 1) / n_split;
+    n_split = (span + per - 1) / per;
+    switch (head_dim / 16) {
+#define RSL_FD_CASE(D)                                                                      \
+        case D:                                                                             \
+            rsl_flash_decode_split_submit<D>(q, q_in, k_mir, v_mir, out, part, n_heads,     \
+                                             n_gqa, head_dim, max_ctx, t_start, kv_len,     \
+                                             per, n_split, scale, softcap);                 \
+            break;
+        RSL_FD_CASE(4) RSL_FD_CASE(5) RSL_FD_CASE(6) RSL_FD_CASE(7) RSL_FD_CASE(8)
+        RSL_FD_CASE(16)
+#undef RSL_FD_CASE
+        default:
+            return false;
+    }
+    if (n_split > 1) {
+        const int total = n_heads * head_dim;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(round_up_to_lws(total)),
+                                  sycl::range<1>(RSL_LWS)),
+                [=](sycl::nd_item<1> it) {
+                const int flat = static_cast<int>(it.get_global_id(0));
+                if (flat >= total) return;
+                const int hh = flat / head_dim;
+                const int d = flat % head_dim;
+                const float* pp = part + static_cast<std::size_t>(hh) * n_split * (head_dim + 2);
+                float mx = -INFINITY;
+                for (int s2 = 0; s2 < n_split; ++s2) mx = sycl::fmax(mx, pp[s2 * (head_dim + 2)]);
+                float ls = 0.0f, o = 0.0f;
+                for (int s2 = 0; s2 < n_split; ++s2) {
+                    const float* ps = pp + s2 * (head_dim + 2);
+                    const float wgt = sycl::exp(ps[0] - mx);
+                    ls += ps[1] * wgt;
+                    o += ps[2 + d] * wgt;
+                }
+                out[flat] = (ls > 0.0f) ? o / ls : 0.0f;
+            });
         });
-    });
+    }
+    return true;
 }
 
 // SwiGLU activation, f32 I/O, nowait: act[i] = silu(gate[i]) * up[i], with
@@ -14910,18 +14346,89 @@ static inline sycl::event rsl_add_f32_nowait(
     });
 }
 
-// Dispatch one SUPPORTED decode-block matvec format WITHOUT waiting. 0 = Q4_K,
-// 1 = Q8_0 (the Rust caller declines any other format, so an unsupported code
-// never reaches here). Reuses the shipped single-row matvec impls at their
-// default LWS with `wait_after=false`. Returns false on an unknown code.
+// Dispatch one decode-block matvec WITHOUT waiting, on the sub-group (MMVQ) kernels:
+// 0 = Q4_K, 1 = Q8_0, 2 = Q6_K. With `w1` / `o1`, the gate+up pair as ONE launch (both
+// the same format and shape). Returns false on an unknown code (the Rust caller only
+// passes these three, so that never happens in practice).
 static inline bool rsl_block_matvec_nowait(
     sycl::queue& q, int kind, const void* w, const float* x, float* out,
-    int M, int K) {
+    int M, int K, const void* w1 = nullptr, float* o1 = nullptr, bool acc = false) {
     switch (kind) {
-        case 0: matvec_q4_k_packed_f32_usm_impl<64>(q, w, x, out, M, K, false); return true;
-        case 1: matvec_q8_0_packed_f32_usm_impl<64>(q, w, x, out, M, K, false); return true;
+        case 0: rsl_mmvq_run<RslMmvqQ4K>(q, w, w1, x, out, o1, M, K, false, acc); return true;
+        case 1: rsl_mmvq_run<RslMmvqQ80>(q, w, w1, x, out, o1, M, K, false, acc); return true;
+        case 2: rsl_mmvq_run<RslMmvqQ6K>(q, w, w1, x, out, o1, M, K, false, acc); return true;
         default: return false;
     }
+}
+
+// Between the q / k / v projections and attention, ONE launch (was up to nine: three
+// bias adds, two head norms, two RoPEs, two mirror writes): a work-group per head row —
+// q's heads, then k's, then v's — a work-item per rotation pair (j, j + head_dim/2). Each
+// row gets its bias, then (q / k) the per-head RMSNorm and RoPE, in the CPU reference's
+// order, and is written back; k and v rows also go to the f16 mirror at `pos`. The head
+// norm's sum of squares is reduced in another order than `rsl_rmsnorm_rows_f32_nowait`'s
+// (graded against the CPU reference like it). RUSTLLAMA_SYCL_QKV_POST=0 = the separate
+// launches.
+static inline sycl::event rsl_qkv_post_f32_nowait(
+    sycl::queue& q, float* pq, float* pk, float* pv, const float* bq, const float* bk,
+    const float* bv, const float* qn, const float* kn, const float* inv_freq,
+    uint16_t* k_mir, uint16_t* v_mir, int n_heads, int n_kv_heads, int head_dim, int pos,
+    int max_ctx, float eps) {
+    const int half = head_dim / 2;
+    const int rows = n_heads + 2 * n_kv_heads;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(rows) * half),
+                              sycl::range<1>(half)),
+            [=](sycl::nd_item<1> it) {
+            int r = static_cast<int>(it.get_group(0));
+            const int j = static_cast<int>(it.get_local_id(0));
+            // 0 = q, 1 = k, 2 = v
+            const int kind = r < n_heads ? 0 : (r < n_heads + n_kv_heads ? 1 : 2);
+            r -= kind == 0 ? 0 : (kind == 1 ? n_heads : n_heads + n_kv_heads);
+            float* row = (kind == 0 ? pq : (kind == 1 ? pk : pv)) + r * head_dim;
+            const float* b = kind == 0 ? bq : (kind == 1 ? bk : bv);
+            float x0 = row[j];
+            float x1 = row[j + half];
+            if (b != nullptr) {
+                x0 += b[r * head_dim + j];
+                x1 += b[r * head_dim + j + half];
+            }
+            if (kind != 2) {
+                const float* w = kind == 0 ? qn : kn;
+                if (w != nullptr) {
+                    const float ss = sycl::reduce_over_group(it.get_group(), x0 * x0 + x1 * x1,
+                                                             sycl::plus<float>());
+                    const float scale = 1.0f / sycl::sqrt(ss / static_cast<float>(head_dim) + eps);
+                    x0 = x0 * scale * w[j];
+                    x1 = x1 * scale * w[j + half];
+                }
+                const float angle = static_cast<float>(pos) * inv_freq[j];
+                const float c = sycl::cos(angle);
+                const float si = sycl::sin(angle);
+                const float y0 = x0 * c - x1 * si;
+                const float y1 = x0 * si + x1 * c;
+                x0 = y0;
+                x1 = y1;
+            }
+            row[j] = x0;
+            row[j + half] = x1;
+            if (kind != 0) {
+                uint16_t* m = (kind == 1 ? k_mir : v_mir)
+                              + (static_cast<std::size_t>(r) * max_ctx + pos) * head_dim;
+                m[j] = f32_to_bits(x0);
+                m[j + half] = f32_to_bits(x1);
+            }
+        });
+    });
+}
+
+static bool rsl_sycl_qkv_post_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RUSTLLAMA_SYCL_QKV_POST");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
 }
 
 extern "C" {
@@ -14944,16 +14451,21 @@ extern "C" {
 // host FFN exactly as for the CUDA attention-only path. The FFN leg stays f32 end
 // to end (same bit-exact chain as the attention legs). `ffn_ran` may be null
 // (treated as "don't report").
+//
+// Optional `q_norm` / `k_norm` (Qwen3 per-head RMSNorm weights, head_dim each) and
+// `b_q` / `b_k` / `b_v` (Qwen2 biases, d_q / d_kv / d_kv): HOST f32, staged into the
+// slab with the other small vectors; null = absent. Applied after the projections
+// in the CPU reference's order: bias, head norm, RoPE.
 int rsl_decode_attn_block_usm(
     rsl_stream* s,
     // q/k/v/o weights: USM-resident packed bytes + a format code each
-    // (0=Q4_K, 1=Q8_0). Caller uploaded + cached them.
+    // (0=Q4_K, 1=Q8_0, 2=Q6_K). Caller uploaded + cached them.
     const void* wq_usm, int kq,
     const void* wk_usm, int kk,
     const void* wv_usm, int kv_kind,
     const void* wo_usm, int ko,
     // Optional dense-FFN weights (gate/up/down): USM-resident packed bytes + a
-    // format code each (0=Q4_K, 1=Q8_0), plus `d_ff`. All-null + d_ff<=0 ⇒
+    // format code each (as above), plus `d_ff`. All-null + d_ff<=0 ⇒
     // attention-only. The caller only supplies these for a pure-dense layer whose
     // three FFN weights are all dispatchable; otherwise it passes nulls/0.
     const void* wg_usm, int kg,
@@ -14982,12 +14494,25 @@ int rsl_decode_attn_block_usm(
     // for THIS layer, threaded into the block's internal flash-decode so a
     // Mistral-SWA / Gemma2 layer runs device-resident correctly. Passthrough
     // no-ops at 0 (byte-identical to the pre-feature block).
-    int window, float softcap)
+    int window, float softcap,
+    // Optional Qwen3 per-head q/k RMSNorm weights + Qwen2 q/k/v biases (HOST f32,
+    // null = absent; see above).
+    const float* q_norm, const float* k_norm,
+    const float* b_q, const float* b_k, const float* b_v,
+    // CHAINING. `slot` (< `n_slots`, the layer index) picks this layer's K / V row +
+    // staging slot. flags bit 0 = the residual is already in the slab (the previous
+    // layer's block left it there): `hidden` is not read. Bit 1 = DEFER: submit the
+    // layer and return without a sync or any copy-out — `hidden` stays in the slab
+    // for the next layer and this layer's K / V row stays in its slot until
+    // `rsl_decode_block_drain` (only with the dense FFN, whose h_norm2 nobody reads).
+    // Without bit 1 the block syncs (which also completes every layer chained before
+    // it) and copies out as described above.
+    int slot, int n_slots, int flags)
     RSL_FFI_BODY_RET("rsl_decode_attn_block_usm", 0, {
     if (ffn_ran != nullptr) *ffn_ran = 0;
     if (s == nullptr) return 0;
     if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || d_model <= 0
-        || (head_dim % 2) != 0 || (n_heads % n_kv_heads) != 0
+        || (head_dim % 16) != 0 || head_dim > 256 || (n_heads % n_kv_heads) != 0
         || kv_len <= 0 || kv_len > max_ctx || pos < 0 || pos >= max_ctx) {
         return 0;
     }
@@ -15000,94 +14525,197 @@ int rsl_decode_attn_block_usm(
     const bool do_ffn = (d_ff > 0 && wg_usm != nullptr && wu_usm != nullptr
                          && wd_usm != nullptr);
     const int dff = do_ffn ? d_ff : 0;
+    const bool resident = (flags & 1) != 0;
+    const bool defer = (flags & 2) != 0;
+    // Everything that could decline is checked BEFORE anything is staged or
+    // submitted: with the residual chained in the slab, a block that gave up halfway
+    // would leave it half-updated.
+    const auto kind_ok = [](int k) { return k >= 0 && k <= 2; };
+    const int hd16 = head_dim / 16;
+    if (!kind_ok(kq) || !kind_ok(kk) || !kind_ok(kv_kind) || !kind_ok(ko)
+        || (do_ffn && (!kind_ok(kg) || !kind_ok(ku) || !kind_ok(kd)))
+        || !((hd16 >= 4 && hd16 <= 8) || hd16 == 16)
+        || slot < 0 || slot >= n_slots
+        || (resident && !s->blk_hidden_ok)
+        || (defer && !do_ffn)) {
+        return 0;
+    }
     auto& q = s->q;
-    // One shared-USM f32 slab for every intermediate activation + the tiny
-    // norm/inv_freq copies. malloc_shared is host-addressable so the host inputs
-    // stage in and the host outputs read back with plain memcpy (no explicit
-    // H2D/D2H). Single alloc + single free per call; the WIN is collapsing the
-    // ~10 submit+wait pairs into one FIFO + one wait, not avoiding this slab.
-    //   layout: hidden | hnorm | q | k | v | attn | o | hnorm2 | an | fn | if
-    //           [ | gate | up | act ]   (the bracketed FFN region only when
-    //           do_ffn; dff==0 collapses it to zero width otherwise). ffn_out
-    //           reuses `o` — free once the attention residual+norm has consumed
-    //           it — exactly like the CUDA block.
+    // Per-layer slot: k | v | an | fn | if | qn | kn | bq | bk | bv, 64-byte aligned.
+    const size_t lstride = ((4 * static_cast<size_t>(d_kv) + 2 * static_cast<size_t>(d_model)
+                             + half + 2 * static_cast<size_t>(head_dim) + d_q) + 15) & ~size_t(15);
+    const size_t lneed = lstride * static_cast<size_t>(n_slots);
+    if (s->blk_lslab_stride != lstride || s->blk_lslab_cap < lneed) {
+        // Chained layers' K / V rows live in the current slots: never move them.
+        if (s->blk_chain) return 0;
+        if (s->blk_lslab != nullptr) {
+            q.wait();
+            sycl::free(s->blk_lslab, q);
+            s->blk_lslab = nullptr;
+            s->blk_lslab_cap = 0;
+            s->blk_lslab_stride = 0;
+        }
+        s->blk_lslab = sycl::malloc_shared<float>(lneed, q);
+        if (s->blk_lslab == nullptr) return 0;
+        s->blk_lslab_cap = lneed;
+        s->blk_lslab_stride = lstride;
+    }
+    float* ls = s->blk_lslab + lstride * static_cast<size_t>(slot);
+    float* p_k  = ls;
+    float* p_v  = p_k  + d_kv;
+    float* p_an = p_v  + d_kv;
+    float* p_fn = p_an + d_model;
+    float* p_if = p_fn + d_model;
+    float* p_qn = p_if + half;
+    float* p_kn = p_qn + head_dim;
+    float* p_bq = p_kn + head_dim;
+    float* p_bk = p_bq + d_q;
+    float* p_bv = p_bk + d_kv;
+    // One shared-USM f32 slab, kept on the stream (grown on demand), for every
+    // intermediate activation + the small staged vectors. malloc_shared is
+    // host-addressable, so host inputs stage in and outputs read back with plain
+    // memcpy (no explicit H2D/D2H).
+    //   layout: hidden | hnorm | q | attn | o | hnorm2 | flash partials
+    //           [ | gate | up | act ]
+    //   (the FFN region only when do_ffn; k / v and the staged vectors are in the
+    //   layer's slot above). The FFN down projection adds straight into `hidden`.
+    //   `hidden` stays at offset 0 so a grown slab keeps a chained residual.
     const size_t off_hidden = 0;
     const size_t off_hnorm  = off_hidden + d_model;
     const size_t off_q      = off_hnorm  + d_model;
-    const size_t off_k      = off_q      + d_q;
-    const size_t off_v      = off_k      + d_kv;
-    const size_t off_attn   = off_v      + d_kv;
+    const size_t off_attn   = off_q      + d_q;
     const size_t off_o      = off_attn   + d_q;
     const size_t off_hnorm2 = off_o      + d_model;
-    const size_t off_an     = off_hnorm2 + d_model;
-    const size_t off_fn     = off_an     + d_model;
-    const size_t off_if     = off_fn     + d_model;
-    const size_t off_gate   = off_if     + half;
+    const size_t off_part   = off_hnorm2 + d_model;
+    const size_t off_gate   = off_part   + static_cast<size_t>(n_heads) * RSL_FD_MAX_SPLIT * (head_dim + 2);
     const size_t off_up     = off_gate   + dff;
     const size_t off_act    = off_up     + dff;
     const size_t slab_elems = off_act    + dff;
-    float* slab = sycl::malloc_shared<float>(slab_elems, q);
-    if (slab == nullptr) return 0;
+    if (s->blk_slab_cap < slab_elems) {
+        float* grown = sycl::malloc_shared<float>(slab_elems, q);
+        if (grown == nullptr) return 0;
+        if (s->blk_slab != nullptr) {
+            q.wait();
+            // A chained residual (offset 0) moves with the slab.
+            const size_t keep = s->blk_slab_cap < static_cast<size_t>(d_model)
+                                    ? s->blk_slab_cap : static_cast<size_t>(d_model);
+            if (s->blk_hidden_ok) std::memcpy(grown, s->blk_slab, keep * sizeof(float));
+            sycl::free(s->blk_slab, q);
+        }
+        s->blk_slab = grown;
+        s->blk_slab_cap = slab_elems;
+    }
+    float* slab = s->blk_slab;
     float* p_hidden = slab + off_hidden;
     float* p_hnorm  = slab + off_hnorm;
     float* p_q      = slab + off_q;
-    float* p_k      = slab + off_k;
-    float* p_v      = slab + off_v;
     float* p_attn   = slab + off_attn;
     float* p_o      = slab + off_o;
     float* p_hnorm2 = slab + off_hnorm2;
-    float* p_an     = slab + off_an;
-    float* p_fn     = slab + off_fn;
-    float* p_if     = slab + off_if;
+    float* p_part   = slab + off_part;
     // FFN slab pointers (valid only when do_ffn; unused otherwise).
     float* p_gate   = slab + off_gate;
     float* p_up     = slab + off_up;
     float* p_act    = slab + off_act;
     // Stage host inputs into the shared slab.
-    std::memcpy(p_hidden, hidden, static_cast<size_t>(d_model) * sizeof(float));
-    std::memcpy(p_an, attn_norm, static_cast<size_t>(d_model) * sizeof(float));
-    std::memcpy(p_fn, ffn_norm, static_cast<size_t>(d_model) * sizeof(float));
-    std::memcpy(p_if, inv_freq, static_cast<size_t>(half) * sizeof(float));
+    const auto stage = [](float* dst, const float* src, int n) {
+        if (src != nullptr) std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
+    };
+    // A chained residual is already in the slab (and a layer still queued may be
+    // reading it): the host copy is stale then and must not be staged.
+    // (A host residual over a still-running chain would race its kernels: finish
+    // them first. The caller drains before handing a host residual, so this is a
+    // guard, not a path.)
+    if (!resident) {
+        if (s->blk_chain) q.wait();
+        stage(p_hidden, hidden, d_model);
+    }
+    stage(p_an, attn_norm, d_model);
+    stage(p_fn, ffn_norm, d_model);
+    stage(p_if, inv_freq, half);
+    stage(p_qn, q_norm, head_dim);
+    stage(p_kn, k_norm, head_dim);
+    stage(p_bq, b_q, d_q);
+    stage(p_bk, b_k, d_kv);
+    stage(p_bv, b_v, d_kv);
     // --- the device-resident chain, all nowait on the in-order queue ---
     bool ok = true;
-    rsl_rmsnorm_f32_nowait(q, p_hidden, p_an, p_hnorm, 1, d_model, rms_eps);
-    ok = ok && rsl_block_matvec_nowait(q, kq, wq_usm, p_hnorm, p_q, d_q, d_model);
-    ok = ok && rsl_block_matvec_nowait(q, kk, wk_usm, p_hnorm, p_k, d_kv, d_model);
-    ok = ok && rsl_block_matvec_nowait(q, kv_kind, wv_usm, p_hnorm, p_v, d_kv, d_model);
-    if (ok) {
+    rsl_rmsnorm_rows_f32_nowait(q, p_hidden, nullptr, p_an, p_hnorm, 1, d_model, rms_eps);
+    // q / k / v of one format: one stacked launch (the same bits as three).
+    bool qkv3 = false;
+    if (kq == kk && kk == kv_kind) {
+        switch (kq) {
+            case 0: qkv3 = rsl_mmvq_run3<RslMmvqQ4K>(q, wq_usm, wk_usm, wv_usm, p_hnorm, p_q, p_k, p_v, d_q, d_kv, d_kv, d_model); break;
+            case 1: qkv3 = rsl_mmvq_run3<RslMmvqQ80>(q, wq_usm, wk_usm, wv_usm, p_hnorm, p_q, p_k, p_v, d_q, d_kv, d_kv, d_model); break;
+            case 2: qkv3 = rsl_mmvq_run3<RslMmvqQ6K>(q, wq_usm, wk_usm, wv_usm, p_hnorm, p_q, p_k, p_v, d_q, d_kv, d_kv, d_model); break;
+            default: break;
+        }
+    }
+    if (!qkv3) {
+        ok = ok && rsl_block_matvec_nowait(q, kq, wq_usm, p_hnorm, p_q, d_q, d_model);
+        ok = ok && rsl_block_matvec_nowait(q, kk, wk_usm, p_hnorm, p_k, d_kv, d_model);
+        ok = ok && rsl_block_matvec_nowait(q, kv_kind, wv_usm, p_hnorm, p_v, d_kv, d_model);
+    }
+    if (ok && rsl_sycl_qkv_post_on()) {
+        rsl_qkv_post_f32_nowait(q, p_q, p_k, p_v, b_q != nullptr ? p_bq : nullptr,
+                                b_k != nullptr ? p_bk : nullptr, b_v != nullptr ? p_bv : nullptr,
+                                q_norm != nullptr ? p_qn : nullptr,
+                                k_norm != nullptr ? p_kn : nullptr, p_if, k_mirror, v_mirror,
+                                n_heads, n_kv_heads, head_dim, pos, max_ctx, rms_eps);
+    } else if (ok) {
+        if (b_q != nullptr) rsl_add_f32_nowait(q, p_q, p_bq, d_q);
+        if (b_k != nullptr) rsl_add_f32_nowait(q, p_k, p_bk, d_kv);
+        if (b_v != nullptr) rsl_add_f32_nowait(q, p_v, p_bv, d_kv);
+        if (q_norm != nullptr)
+            rsl_rmsnorm_rows_f32_nowait(q, p_q, nullptr, p_qn, p_q, n_heads, head_dim, rms_eps);
+        if (k_norm != nullptr)
+            rsl_rmsnorm_rows_f32_nowait(q, p_k, nullptr, p_kn, p_k, n_kv_heads, head_dim, rms_eps);
         rsl_rope_f32_nowait(q, p_q, n_heads, head_dim, pos, p_if);
         rsl_rope_f32_nowait(q, p_k, n_kv_heads, head_dim, pos, p_if);
         rsl_kv_write_f16_nowait(q, p_k, k_mirror, n_kv_heads, head_dim, pos, max_ctx);
         rsl_kv_write_f16_nowait(q, p_v, v_mirror, n_kv_heads, head_dim, pos, max_ctx);
-        rsl_flash_decode_f32q_f16kv_nowait(q, p_q, k_mirror, v_mirror, p_attn,
-                                           n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
-                                           window, softcap);
-        ok = rsl_block_matvec_nowait(q, ko, wo_usm, p_attn, p_o, d_model, d_q);
+    }
+    if (ok) {
+        ok = rsl_flash_decode_f32q_f16kv_nowait(q, p_q, k_mirror, v_mirror, p_attn, p_part,
+                                                n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
+                                                window, softcap);
+        ok = ok && rsl_block_matvec_nowait(q, ko, wo_usm, p_attn, p_o, d_model, d_q);
         if (ok)
-            rsl_add_rmsnorm_f32_nowait(q, p_hidden, p_o, p_fn, p_hnorm2, 1, d_model, rms_eps);
+            rsl_rmsnorm_rows_f32_nowait(q, p_hidden, p_o, p_fn, p_hnorm2, 1, d_model, rms_eps);
     }
     // --- optional fused dense SwiGLU FFN, still device-resident on the SAME
-    //     in-order queue (no extra sync). gate/up = W·h_norm2 →
-    //     act = silu(gate)⊙up → ffn_out (reusing `p_o`, free after the residual
-    //     add above consumed it) = W_down·act → hidden += ffn_out. In-order FIFO
-    //     guarantees the ffn_out write to `p_o` happens strictly after
-    //     add_rmsnorm read it, so reusing `p_o` is hazard-free. Any unsupported
-    //     FFN matvec code fail-closes the whole block (→ caller host fallback).
+    //     in-order queue (no extra sync). gate/up = W·h_norm2 (ONE launch when
+    //     both are the same format) → act = silu(gate)⊙up → hidden += W_down·act
+    //     (the down matvec adds as it stores). In-order FIFO orders it after the
+    //     add+norm that read `hidden`.
     bool ffn_done = false;
     if (ok && do_ffn) {
-        ok = ok && rsl_block_matvec_nowait(q, kg, wg_usm, p_hnorm2, p_gate, dff, d_model);
-        ok = ok && rsl_block_matvec_nowait(q, ku, wu_usm, p_hnorm2, p_up, dff, d_model);
+        if (kg == ku) {
+            ok = rsl_block_matvec_nowait(q, kg, wg_usm, p_hnorm2, p_gate, dff, d_model,
+                                         wu_usm, p_up);
+        } else {
+            ok = rsl_block_matvec_nowait(q, kg, wg_usm, p_hnorm2, p_gate, dff, d_model);
+            ok = ok && rsl_block_matvec_nowait(q, ku, wu_usm, p_hnorm2, p_up, dff, d_model);
+        }
         if (ok) {
             rsl_silu_mul_f32_nowait(q, p_gate, p_up, p_act, dff);
-            ok = rsl_block_matvec_nowait(q, kd, wd_usm, p_act, p_o, d_model, dff);
-            if (ok) {
-                rsl_add_f32_nowait(q, p_hidden, p_o, d_model);
-                ffn_done = true;
-            }
+            // hidden += W_down·act, added as each row is stored (no ffn_out pass).
+            ok = rsl_block_matvec_nowait(q, kd, wd_usm, p_act, p_hidden, d_model, dff, nullptr,
+                                         nullptr, true);
+            if (ok) ffn_done = true;
         }
     }
-    // ONE sync for the whole layer's chain.
+    // Every decline was checked up front, so nothing above fails once submitted.
+    s->blk_hidden_ok = ok;
+    if (ok && defer) {
+        // Chained: no sync, no copy-out (see `flags`).
+        s->blk_chain = true;
+        if (ffn_ran != nullptr) *ffn_ran = 1;
+        return 1;
+    }
+    // ONE sync for the whole layer's chain (and every layer chained before it).
     q.wait();
+    s->blk_chain = false;
     if (ok) {
         // Shared slab is host-addressable; read results back out. When the device
         // FFN ran, `hidden` already carries the FFN residual and `h_norm2` is an
@@ -15100,8 +14728,30 @@ int rsl_decode_attn_block_usm(
         std::memcpy(v_row, p_v, static_cast<size_t>(d_kv) * sizeof(float));
         if (ffn_ran != nullptr) *ffn_ran = ffn_done ? 1 : 0;
     }
-    sycl::free(slab, q);
     return ok ? 1 : 0;
+})
+
+// Complete every layer the decode block chained (`flags` bit 1) since the last sync.
+// Copies the residual those layers left in the slab into `hidden` (when non-null)
+// and hands back the per-layer slots — layer `l`'s K row at `*kv_base + l *
+// *kv_stride`, its V row `n_kv_heads * head_dim` floats after — which stay valid
+// until the next block call. Returns 1, or 0 when `hidden` was asked for and no
+// block has left a residual.
+int rsl_decode_block_drain(rsl_stream* s, float* hidden, int d_model,
+                           const float** kv_base, long long* kv_stride)
+    RSL_FFI_BODY_RET("rsl_decode_block_drain", 0, {
+    if (s == nullptr) return 0;
+    s->q.wait();
+    s->blk_chain = false;
+    if (kv_base != nullptr) *kv_base = s->blk_lslab;
+    if (kv_stride != nullptr) *kv_stride = static_cast<long long>(s->blk_lslab_stride);
+    if (hidden == nullptr) return 1;
+    if (!s->blk_hidden_ok || s->blk_slab == nullptr || d_model <= 0
+        || s->blk_slab_cap < static_cast<size_t>(d_model)) {
+        return 0;
+    }
+    std::memcpy(hidden, s->blk_slab, static_cast<size_t>(d_model) * sizeof(float));
+    return 1;
 })
 
 }  // extern "C" — Feature 1a device-resident decode block

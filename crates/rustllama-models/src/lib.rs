@@ -10,6 +10,7 @@ pub mod apc;
 pub mod bert_arch;
 pub mod cacheblend;
 pub mod imatrix_collect;
+pub mod kernel_bench;
 pub mod kv_bias;
 pub mod kv_cold_tier;
 pub mod kv_disk_tier;

@@ -875,7 +875,7 @@ pub fn verdict_enabled(name: &str) -> bool {
 /// Canonical parity-probe dtype name for a packed `Dtype` (e.g. `Q4_KRaw` →
 /// `"q4_k"`), matching the SYCL `probe_names()` keys in `gpu_parity.rs`. `None`
 /// for a dtype with no packed-matvec probe. Used to build the per-dtype verdict
-/// keys (`fused:<name>`, `matvec_f16in:<name>`) the P5b gates read, so a
+/// keys (`fused:<name>`) the P5b gates read, so a
 /// per-dtype on-device verdict decides each path (fail-closed when the key is
 /// absent — e.g. the dtype has no such kernel, or it was never validated).
 fn dtype_probe_name(dtype: Dtype) -> Option<&'static str> {
@@ -961,25 +961,6 @@ fn moe_gate_up_fused_enabled(dtype: Dtype) -> bool {
 /// their own dispatchers.
 fn sycl_fused_backend_trustworthy() -> bool {
     matches!(sk::current_backend_name(0), Some("level_zero"))
-}
-
-/// Whether the per-dtype F16-activation (mixed-precision) matvec is
-/// verdict-enabled for `dtype`. P5b: reads `matvec_f16in:<dtype>` (banked by the
-/// SYCL `probe_matvec_f16in` probes — graded vs an f16-roundtrip reference AND
-/// perf-gated), fail-closed. Lossy, so ON only where correct AND faster.
-/// Replaces the removed `RUSTLLAMA_MIXED_PRECISION_MATVEC` env gate.
-fn mixed_precision_matvec_enabled(dtype: Dtype) -> bool {
-    if fusions_disabled() {
-        return false;
-    }
-    match dtype_probe_name(dtype) {
-        Some(name) => kernel_verdict(&format!(
-            "{}{}",
-            rustllama_tuner::VERDICT_MATVEC_F16IN_PREFIX,
-            name
-        )),
-        None => false,
-    }
 }
 
 /// Whether the Blackwell FP4 tensor-core GEMM path is enabled. **AUTOMATIC** —
@@ -1597,7 +1578,14 @@ const NPU_GEMM_MIN_BATCH: usize = 16;
 /// circuits. Mirrors [`cuda_cache`] / [`mlx_cache`].
 fn npu_executor() -> Option<&'static rustllama_npu::NpuExecutor> {
     static EX: OnceLock<Option<rustllama_npu::NpuExecutor>> = OnceLock::new();
-    EX.get_or_init(rustllama_npu::NpuExecutor::new).as_ref()
+    // `RUSTLLAMA_NPU_ENABLED=0` / `[inference].npu_enabled = false` sidelines the
+    // offload too, not only the enumeration.
+    EX.get_or_init(|| {
+        rustllama_npu::npu_enabled_env()
+            .then(rustllama_npu::NpuExecutor::new)
+            .flatten()
+    })
+    .as_ref()
 }
 
 /// Set true only for the brief window of [`npu_perf_probe`] while it times the
@@ -1618,6 +1606,11 @@ static NPU_PROBE_SUPPRESS: std::sync::atomic::AtomicBool =
 /// NPU hardware stamps both verdicts.
 fn npu_offload_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
+    static CORRECT: OnceLock<bool> = OnceLock::new();
+    if NPU_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return *CORRECT
+            .get_or_init(|| kernel_verdict("npu:matmul_f32") && npu_executor().is_some());
+    }
     *EN.get_or_init(|| {
         kernel_verdict("npu:matmul_f32")
             && kernel_verdict("npu:faster_than_gpu")
@@ -1625,12 +1618,41 @@ fn npu_offload_enabled() -> bool {
     })
 }
 
+/// `model bench --backend npu`: route the prefill GEMMs to the NPU wherever its
+/// CORRECTNESS verdict passed, whether or not it measured faster than the GPU/CPU (the
+/// speed verdict is what a benchmark of the NPU is there to find out). Still fail-closed
+/// on correctness. Set before the first matvec (the gates cache their answer).
+static NPU_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`NPU_FORCED`].
+pub fn set_npu_offload_forced(on: bool) {
+    NPU_FORCED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The NPU offload as this process will run it, for benchmark / diagnostics output:
+/// `(vendor, enabled)` for the NPU whose runtime + device are present, `None` when there
+/// is none. "Enabled" applies the same verdict gates as the dispatch.
+pub fn npu_offload_status() -> Option<(&'static str, bool)> {
+    if npu_executor().is_some() {
+        return Some(("intel", npu_offload_enabled()));
+    }
+    if amd_npu_executor().is_some() {
+        return Some(("amd", amd_npu_offload_enabled()));
+    }
+    None
+}
+
 /// The process-wide AMD NPU executor (ONNX Runtime + VitisAI EP), created once.
 /// `None` off Ryzen AI hardware / without ORT + the VitisAI EP. Intel and AMD
 /// NPUs are mutually exclusive in practice (a host has one), so one is inert.
 fn amd_npu_executor() -> Option<&'static rustllama_npu::AmdNpuExecutor> {
     static EX: OnceLock<Option<rustllama_npu::AmdNpuExecutor>> = OnceLock::new();
-    EX.get_or_init(rustllama_npu::AmdNpuExecutor::new).as_ref()
+    EX.get_or_init(|| {
+        rustllama_npu::npu_enabled_env()
+            .then(rustllama_npu::AmdNpuExecutor::new)
+            .flatten()
+    })
+    .as_ref()
 }
 
 /// Whether the AMD Ryzen AI NPU compute-offload path is enabled — the AMD analog
@@ -1639,6 +1661,11 @@ fn amd_npu_executor() -> Option<&'static rustllama_npu::AmdNpuExecutor> {
 /// FAIL-CLOSED; inert until a `--validate-kernels` pass on Ryzen AI hardware.
 fn amd_npu_offload_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
+    static CORRECT: OnceLock<bool> = OnceLock::new();
+    if NPU_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return *CORRECT
+            .get_or_init(|| kernel_verdict("npu:amd_matmul_f32") && amd_npu_executor().is_some());
+    }
     *EN.get_or_init(|| {
         kernel_verdict("npu:amd_matmul_f32")
             && kernel_verdict("npu:amd_faster_than_gpu")
@@ -4570,6 +4597,23 @@ pub fn cuda_sync_device() {
     }
 }
 
+/// True when the active GPU shares system RAM — an integrated SYCL GPU (Iris Xe: its USM
+/// K/V mirror and weight copy are host memory) or an Apple GPU (unified memory) — so the
+/// AUTO-context fit charges those copies to RAM. False on CUDA, a dedicated SYCL GPU, and
+/// with no GPU dispatch at all.
+pub fn unified_memory_gpu_active() -> bool {
+    if cuda_active() {
+        return false;
+    }
+    if mlx_active() {
+        return true;
+    }
+    usm_attn_enabled()
+        && first_enabled_sycl_device_index()
+            .and_then(|i| sk::device_info(i).ok())
+            .is_some_and(|d| d.is_integrated)
+}
+
 /// VRAM (bytes) of the first enabled DEDICATED (non-integrated) SYCL device, for
 /// the MoE tier auto-enable on a SYCL box with no NVIDIA GPU (Intel Arc/PVC).
 /// `None` on an integrated iGPU (Iris Xe — its "VRAM" is a shared-LPDDR aperture,
@@ -6703,24 +6747,29 @@ pub fn set_fusions_disabled(disabled: bool) {
     apply_cpu_w8a8_verdicts();
 }
 
-/// Turn the CPU int8-activation (W·A8) matvec / GEMM on for exactly the weight formats whose
-/// `cpu:w8a8:<fmt>` verdict passed on this host (correct vs the fair W8A8 reference AND faster
-/// than the f32 kernel — `tune --validate-kernels`); off for the rest, and for all while the
+/// Turn the CPU int8-activation (W·A8) matvec on for exactly the weight formats whose
+/// `cpu:w8a8:<fmt>` verdict passed on this host, and the W·A8 prefill GEMM for those whose
+/// `cpu:w8a8_gemm:<fmt>` did (each: correct vs the fair W8A8 reference AND faster than the
+/// f32 path it replaces — `tune --validate-kernels`); off for the rest, and for all while the
 /// fusions are disabled (imatrix collection wants the reference arithmetic).
-/// `RUSTLLAMA_CPU_W8A8=0|1` still overrides inside `q8act::enabled`. Runs at every model load.
+/// `RUSTLLAMA_CPU_W8A8=0|1` still overrides both inside `q8act`. Runs at every model load.
 fn apply_cpu_w8a8_verdicts() {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         use rustllama_kernels_cpu::q8act;
-        let mut mask = 0u32;
+        let (mut mask, mut gemm_mask) = (0u32, 0u32);
         if !fusions_disabled() {
             for f in q8act::Fmt::ALL {
                 if kernel_verdict(&format!("cpu:w8a8:{}", f.name())) {
                     mask |= f.bit();
                 }
+                if kernel_verdict(&format!("cpu:w8a8_gemm:{}", f.name())) {
+                    gemm_mask |= f.bit();
+                }
             }
         }
         q8act::set_formats(mask);
+        q8act::set_gemm_formats(gemm_mask);
     }
 }
 
@@ -8198,9 +8247,10 @@ struct UsmAttnConfig {
 /// out, which mirrors the host-pointer kernel API.
 struct UsmAttnContext {
     cfg: UsmAttnConfig,
-    stream: sk::SyclStream,
     // SAFETY note: the `'static` lifetime on these buffers is a
-    // lie — they actually borrow `self.stream` via shared ref.
+    // lie — they actually borrow `self.stream` via shared ref (it is
+    // boxed, so the address they hold survives the context's moves; see
+    // the field's note at the end of the struct).
     // We rebind through a custom Drop impl that frees them before
     // `stream` is dropped, and we never expose these buffers
     // outside the context. The lifetime sleight-of-hand is what
@@ -8301,6 +8351,12 @@ struct UsmAttnContext {
     stream_layer_last_used: HashMap<u32, u64>,
     stream_key_meta: HashMap<usize, (usize, bool)>,
     stream_tick: u64,
+    /// Layers the SYCL decode block CHAINED this token (submitted with no sync, the
+    /// residual left on the device): each one's K / V row still sits in its block
+    /// slot and has to reach the host cache — [`sycl_decode_chain_drain`] (the end of
+    /// the layer loop, a layer the chain cannot take, or [`DecodeKvDrainGuard`])
+    /// waits for the queue and writes them.
+    blk_pending: Vec<SyclBlkPending>,
     /// Per-call activation scratch for Q8_0 packed matvec. Sized to
     /// the largest K seen so far; reused across calls. Same
     /// lazy-grow semantics as `rmsnorm_x`.
@@ -8367,12 +8423,6 @@ struct UsmAttnContext {
     ffn_wnorm_key: Option<(usize, usize)>,
     ffn_signs_ff: Option<sk::SyclSharedBuffer<'static, f32>>,
     ffn_signs_ff_key: Option<(usize, usize)>,
-    /// H8: F16-packed activation scratch for the mixed-precision
-    /// matvec (`try_matvec_tensor_f16in_usm_f32`). Holds the input
-    /// vector converted F32→F16 (length K). Sized to the largest K
-    /// seen; reused across calls. Separate from `matvec_x_f32` so the
-    /// F32 path's upload-dedup cache key stays valid.
-    matvec_x_f16in: Option<sk::SyclSharedBuffer<'static, u16>>,
     /// Per-call activation scratch for F16 GEMM matvec (the
     /// non-quantized weight path through `try_matvec_f16_usm_f32`).
     /// Sized to the largest K seen so far. F16 layout (`u16`)
@@ -8466,6 +8516,13 @@ struct UsmAttnContext {
     /// computes at a time. Sized `n_heads * head_dim`.
     q_scratch_f32: Option<sk::SyclSharedBuffer<'static, f32>>,
     out_scratch_f32: Option<sk::SyclSharedBuffer<'static, f32>>,
+    /// The queue every buffer above was allocated on (and is freed through). BOXED: a
+    /// buffer keeps a pointer to the stream, and `try_new` allocates the K/V caches before
+    /// the context moves into its thread-local — an inline stream left those pointers at
+    /// the old stack slot, and freeing the caches (at thread exit, or on a context
+    /// rebuild) read a dead queue (0xC0000005 in `sycl::free`). LAST field: fields drop in
+    /// declaration order after `Drop::drop`, so the queue outlives every buffer.
+    stream: Box<sk::SyclStream>,
 }
 
 impl UsmAttnContext {
@@ -8499,7 +8556,7 @@ impl UsmAttnContext {
         );
         let mut ctx = UsmAttnContext {
             cfg,
-            stream,
+            stream: Box::new(stream),
             k_caches: Vec::with_capacity(cfg.n_layers as usize),
             v_caches: Vec::with_capacity(cfg.n_layers as usize),
             kv_valid_len: vec![0; cfg.n_layers as usize],
@@ -8524,6 +8581,7 @@ impl UsmAttnContext {
             stream_layer_last_used: HashMap::new(),
             stream_key_meta: HashMap::new(),
             stream_tick: 0,
+            blk_pending: Vec::new(),
             matvec_x_f32: None,
             matvec_out_f32: None,
             matvec_out2_f32: None,
@@ -8545,7 +8603,6 @@ impl UsmAttnContext {
             ffn_wnorm_key: None,
             ffn_signs_ff: None,
             ffn_signs_ff_key: None,
-            matvec_x_f16in: None,
             matvec_f16_x: None,
             matvec_f16_out: None,
             prefill_q_f32: None,
@@ -8990,7 +9047,6 @@ impl Drop for UsmAttnContext {
         self.ffn_wnorm_key = None;
         self.ffn_signs_ff = None;
         self.ffn_signs_ff_key = None;
-        self.matvec_x_f16in = None;
         self.matvec_f16_x = None;
         self.matvec_f16_out = None;
         // F32 prefill flash-attention scratch — same Drop-before-
@@ -11016,7 +11072,7 @@ fn try_flash_attn_decode_usm_quant(
         // borrows across struct fields. All pointers reference live USM
         // on `stream`; the kernel `.wait()`s before returning, so the
         // read-back below doesn't race the device.
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let q_ptr = ctx.q_scratch_f32.as_ref().unwrap().as_ptr();
         let k_ptr = ctx.q_k_packed[layer_idx].as_ref().unwrap().as_ptr();
         let v_ptr = ctx.q_v_packed[layer_idx].as_ref().unwrap().as_ptr();
@@ -13483,6 +13539,9 @@ pub struct DecodeKvDrainGuard;
 impl Drop for DecodeKvDrainGuard {
     fn drop(&mut self) {
         cuda_join_decode_drains();
+        // A forward that left the layer loop early with SYCL layers still chained:
+        // their K / V rows reach the host cache here (the residual is dropped).
+        sycl_decode_chain_drain(None);
     }
 }
 
@@ -13727,15 +13786,16 @@ pub fn dev_attn_capable() -> bool {
 }
 
 /// Feature-1a weight-format support gate: map a packed quant `Dtype` to the C++
-/// orchestrator's weight format code (0 = Q4_K, 1 = Q8_0) + its K alignment.
-/// `None` = a format the device-resident block doesn't dispatch (the caller then
-/// declines → the per-op SYCL/CPU ladder runs). Curated-small on purpose: these
-/// two cover the overwhelming majority of real models, and every other weight
-/// format fail-closes to the proven per-op path.
+/// orchestrator's weight format code (0 = Q4_K, 1 = Q8_0, 2 = Q6_K — the formats
+/// with a sub-group matvec) + its K alignment. `None` = a format the
+/// device-resident block doesn't dispatch (the caller then declines → the per-op
+/// SYCL/CPU ladder runs). Q4_K_M models mix Q4_K and Q6_K, Q8_0 models are Q8_0
+/// throughout.
 fn sycl_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
     match dtype {
         Dtype::Q4_KRaw => Some((0, 256)),
         Dtype::Q8_0Raw => Some((1, 32)),
+        Dtype::Q6_KRaw => Some((2, 256)),
         _ => None,
     }
 }
@@ -13768,10 +13828,11 @@ fn resolve_block_weight_usm(ctx: &mut UsmAttnContext, w: &Tensor) -> Option<*con
 /// KV cache is appended + coherent, and the device f16 KV mirror + `kv_valid_len`
 /// advanced — so the whole host attention path is skipped. Returns `false` (caller
 /// runs the per-op SYCL/CPU ladder, host buffers untouched) unless: the perf
-/// verdict is on, USM/SYCL is active, there are no qkv biases, there is no Qwen3
-/// q/k head-norm (no USM `qk_head_norm` kernel — correctness-first decline), and
-/// q/k/v/o are all Q4_K or Q8_0. F32 KV only. `k_cache`/`v_cache` are the layer's
-/// host KV slabs (head-major), used to seed the mirror's prefill history.
+/// verdict is on, USM/SYCL is active, head_dim is a multiple of 16 up to 256 (the
+/// sub-group flash-decode), and q/k/v/o are all Q4_K, Q8_0 or Q6_K. The q/k/v
+/// biases (Qwen2) and the per-head q/k RMSNorm (Qwen3) run inside the block. F32 KV
+/// only. `k_cache`/`v_cache` are the layer's host KV slabs (head-major), used to
+/// seed the mirror's prefill history.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 pub fn try_decode_attn_block_sycl_f32(
@@ -13783,7 +13844,8 @@ pub fn try_decode_attn_block_sycl_f32(
     post_norm: &[f32],
     q_norm: Option<&[f32]>,
     k_norm: Option<&[f32]>,
-    has_qkv_bias: bool,
+    // q/k/v biases (Qwen2), each optional.
+    qkv_bias: (Option<&[f32]>, Option<&[f32]>, Option<&[f32]>),
     inv_freq: &[f32],
     hidden: &mut [f32],
     h_norm2: &mut [f32],
@@ -13810,21 +13872,44 @@ pub fn try_decode_attn_block_sycl_f32(
     // at 0 so a non-SWA / non-Gemma2 layer is byte-identical.
     window: u32,
     softcap: f32,
-) -> (bool, bool) {
-    // Gates (correctness-first): perf verdict/force, USM+SYCL active, no qkv bias,
-    // and no Qwen3 head-norm (there is no USM `qk_head_norm` kernel, so a head-norm
-    // model MUST take the per-op path that applies it on the host).
+    // CHAINING. `hidden_resident`: the previous layer's block left the residual on
+    // the device (this call returned `chained`), so `hidden` is stale and not read —
+    // on a decline the caller must [`sycl_decode_chain_drain`] it back first.
+    // `chain`: let this layer chain too when its FFN runs on the device — submitted
+    // with no host sync, the residual left there for the next layer, `hidden` and
+    // the host K/V row written only by the drain.
+    hidden_resident: bool,
+    chain: bool,
+) -> (bool, bool, bool) {
+    // Gates: perf verdict/force, USM+SYCL active, a head_dim the sub-group
+    // flash-decode takes.
     if !dev_attn_sycl_enabled()
         || !usm_attn_enabled()
         || !gpu_active_for_current_layer()
-        || has_qkv_bias
-        || q_norm.is_some()
-        || k_norm.is_some()
+        || head_dim % 16 != 0
+        || head_dim > 256
     {
-        return (false, false);
+        return (false, false, false);
     }
     let d_q = n_heads * head_dim;
     let d_kv = n_kv_heads * head_dim;
+    let (b_q, b_k, b_v) = qkv_bias;
+    if q_norm.is_some_and(|w| w.len() != head_dim)
+        || k_norm.is_some_and(|w| w.len() != head_dim)
+        || b_q.is_some_and(|b| b.len() != d_q)
+        || b_k.is_some_and(|b| b.len() != d_kv)
+        || b_v.is_some_and(|b| b.len() != d_kv)
+    {
+        return (false, false, false);
+    }
+    let ptr = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+    let extras = sk::DecodeBlockExtras {
+        q_norm: ptr(q_norm),
+        k_norm: ptr(k_norm),
+        b_q: ptr(b_q),
+        b_k: ptr(b_k),
+        b_v: ptr(b_v),
+    };
     if hidden.len() != d_model
         || h_norm2.len() != d_model
         || k_buf.len() != d_kv
@@ -13840,7 +13925,7 @@ pub fn try_decode_attn_block_sycl_f32(
         || k_cache.len() < d_kv * max_ctx
         || v_cache.len() < d_kv * max_ctx
     {
-        return (false, false);
+        return (false, false, false);
     }
     // Weight-format gate: all four must be a supported code AND K-aligned. q/k/v
     // consume K = d_model; o consumes K = d_q.
@@ -13850,10 +13935,10 @@ pub fn try_decode_attn_block_sycl_f32(
         sycl_block_weight_kind(w_v.dtype),
         sycl_block_weight_kind(w_o.dtype),
     ) else {
-        return (false, false);
+        return (false, false, false);
     };
     if d_model % aq != 0 || d_model % ak != 0 || d_model % av != 0 || d_q % ao != 0 {
-        return (false, false);
+        return (false, false, false);
     }
     // Dense-FFN format gate (mirrors the CUDA path: only build the device-FFN arg
     // when the caller asked AND all three FFN weights are a supported code AND
@@ -13902,7 +13987,7 @@ pub fn try_decode_attn_block_sycl_f32(
     // Returns `(ran, ffn_ran)`: `ran` = the device block handled this layer's
     // attention; `ffn_ran` = the fused dense FFN also ran on device (so the host
     // FFN must be skipped). `(false, _)` ⇒ decline to the per-op/CPU ladder.
-    let (ran, ffn_ran) = USM_ATTN.with(|cell| {
+    let (ran, ffn_ran, chained) = USM_ATTN.with(|cell| {
         let mut slot = cell.borrow_mut();
         let needs_rebuild = match slot.as_ref() {
             Some(ctx) => ctx.cfg != cfg,
@@ -13911,7 +13996,7 @@ pub fn try_decode_attn_block_sycl_f32(
         if needs_rebuild {
             *slot = UsmAttnContext::try_new(cfg);
             if slot.is_none() {
-                return (false, false);
+                return (false, false, false);
             }
         }
         let ctx = slot.as_mut().expect("usm ctx just built");
@@ -13928,23 +14013,23 @@ pub fn try_decode_attn_block_sycl_f32(
         }
         let valid = ctx.kv_valid_len[layer_idx];
         if pos as u32 > valid {
-            return (false, false);
+            return (false, false, false);
         }
         // Resolve the four weights to USM pointers (preloaded or cached upload).
         // Sequential (not a tuple) because each borrows `ctx` mutably to upload;
         // the returned `*const u8` points at the STABLE USM allocation, not into
         // the cache map, so a later insert's rehash can't invalidate it.
         let Some(wq_ptr) = resolve_block_weight_usm(ctx, w_q) else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(wk_ptr) = resolve_block_weight_usm(ctx, w_k) else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(wv_ptr) = resolve_block_weight_usm(ctx, w_v) else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(wo_ptr) = resolve_block_weight_usm(ctx, w_o) else {
-            return (false, false);
+            return (false, false, false);
         };
         // Resolve the dense-FFN weights the same way (only when the format gate
         // above accepted them). SEQUENTIAL `let`s (not one tuple expression) so
@@ -13975,8 +14060,10 @@ pub fn try_decode_attn_block_sycl_f32(
         } else {
             None
         };
+        // Chain only a layer whose FFN runs here too (nobody then reads `h_norm2`).
+        let defer = chain && dense_ffn_raw.is_some();
         // Extract the remaining raw pointers (raw ptrs don't hold the borrow).
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let kmir = ctx.k_caches[layer_idx].as_mut_ptr();
         let vmir = ctx.v_caches[layer_idx].as_mut_ptr();
         // SAFETY: weight USM pointers are live (cached on this ctx's stream or
@@ -14016,6 +14103,13 @@ pub fn try_decode_attn_block_sycl_f32(
                 rms_eps,
                 window,
                 softcap,
+                extras,
+                sk::DecodeBlockChain {
+                    slot: layer_idx as u32,
+                    n_slots: n_layers as u32,
+                    hidden_resident,
+                    defer,
+                },
             )
         };
         match res {
@@ -14026,45 +14120,148 @@ pub fn try_decode_attn_block_sycl_f32(
                     ctx.kv_valid_len[layer_idx] = pos as u32 + 1;
                 }
                 note_sycl_success();
-                (true, ffn)
+                if defer {
+                    // This layer's K / V row stays in its block slot until the drain.
+                    ctx.blk_pending.push(SyclBlkPending {
+                        layer: layer_idx,
+                        k_cache: k_cache.as_mut_ptr(),
+                        v_cache: v_cache.as_mut_ptr(),
+                        pos,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                    });
+                } else if !ctx.blk_pending.is_empty() {
+                    // This block synced the queue, so the layers chained before it
+                    // are complete: their rows go to the host caches now.
+                    sycl_blk_scatter_pending(ctx, None);
+                }
+                (true, ffn, defer)
             }
-            Ok((false, _)) => (false, false),
+            Ok((false, _)) => (false, false, false),
             Err(_) => {
                 note_sycl_failure();
-                (false, false)
+                (false, false, false)
             }
         }
     });
-    if ran {
+    if ran && !chained {
         // Append this token's post-RoPE K / plain V (just written into k_buf/v_buf
         // by the block) into the host KV cache at `pos` (head-major), so the host
-        // cache stays coherent for a later CPU fallback / the next mirror seed.
+        // cache stays coherent for a later CPU fallback / the next mirror seed. (A
+        // chained layer's row is written by the drain.)
         for h in 0..n_kv_heads {
             let dst = (h * max_ctx + pos) * head_dim;
             let src = h * head_dim;
             k_cache[dst..dst + head_dim].copy_from_slice(&k_buf[src..src + head_dim]);
             v_cache[dst..dst + head_dim].copy_from_slice(&v_buf[src..src + head_dim]);
         }
-        if DEV_ATTN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            if ffn_ran {
-                tracing::info!(
-                    "Feature 1a SYCL on-device activation-residency ENGAGED — the \
-                     whole DENSE layer (attention + SwiGLU FFN) runs USM-resident on \
-                     one in-order submit-chain (perf-gated verdict \
-                     attn:dev_resident_block_sycl) (logged once)"
+    }
+    // Chained or not, the block ran this layer (`tune --dev-attn` reads this count to
+    // know its ON arm engaged).
+    if ran && DEV_ATTN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        if ffn_ran {
+            tracing::info!(
+                "Feature 1a SYCL on-device activation-residency ENGAGED — the \
+                 whole DENSE layer (attention + SwiGLU FFN) runs USM-resident on \
+                 one in-order submit-chain (perf-gated verdict \
+                 attn:dev_resident_block_sycl) (logged once)"
+            );
+        } else {
+            tracing::info!(
+                "Feature 1a SYCL on-device activation-residency attention ENGAGED \
+                 — the whole decode attention block runs USM-resident on one \
+                 in-order submit-chain (perf-gated verdict \
+                 attn:dev_resident_block_sycl) (logged once)"
+            );
+        }
+    }
+    // (attention ran on device, dense FFN ran on device, the layer is chained)
+    (ran, ffn_ran, chained)
+}
+
+/// Whether consecutive dense layers may CHAIN on the SYCL decode block (submitted with no
+/// host sync between them; see [`try_decode_attn_block_sycl_f32`]'s `chain`). Default on;
+/// `RUSTLLAMA_SYCL_BLOCK_CHAIN=0` syncs every layer again. The same kernels either way —
+/// `doctor --sycl-parity` checks two chained layers bit-identical to two unchained ones.
+pub fn sycl_block_chain_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_SYCL_BLOCK_CHAIN").map_or(true, |v| v != "0"))
+}
+
+/// A layer the SYCL decode block chained: where its K / V row (in the block's slot
+/// `layer`) goes in the host caches once the queue has run it.
+struct SyclBlkPending {
+    layer: usize,
+    k_cache: *mut f32,
+    v_cache: *mut f32,
+    pos: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+}
+
+/// Complete the layers the SYCL decode block chained this token: wait for the queue,
+/// copy the residual they left on the device into `hidden` (when given) and write
+/// each chained layer's K / V row into its host cache. A no-op (returning `true`)
+/// with nothing chained and no `hidden` asked for. `false` = the residual could not
+/// be read back (an FFI error) — the host `hidden` is then stale.
+pub fn sycl_decode_chain_drain(hidden: Option<&mut [f32]>) -> bool {
+    USM_ATTN.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return hidden.is_none();
+        };
+        let Some(ctx) = slot.as_mut() else {
+            return hidden.is_none();
+        };
+        if ctx.blk_pending.is_empty() && hidden.is_none() {
+            return true;
+        }
+        sycl_blk_scatter_pending(ctx, hidden)
+    })
+}
+
+/// [`sycl_decode_chain_drain`] on a borrowed context.
+fn sycl_blk_scatter_pending(ctx: &mut UsmAttnContext, hidden: Option<&mut [f32]>) -> bool {
+    let want_hidden = hidden.is_some();
+    // SAFETY: the stream is this context's; the slots are read below, before any
+    // other block call.
+    let res = unsafe { sk::decode_block_drain(&ctx.stream, hidden) };
+    let pending = std::mem::take(&mut ctx.blk_pending);
+    let (base, stride) = match res {
+        Ok(Some(slots)) => slots,
+        Ok(None) | Err(_) => {
+            note_sycl_failure();
+            if !pending.is_empty() {
+                tracing::warn!(
+                    "SYCL decode chain drain failed: {} layers' K/V rows did not reach the \
+                     host cache",
+                    pending.len()
                 );
-            } else {
-                tracing::info!(
-                    "Feature 1a SYCL on-device activation-residency attention ENGAGED \
-                     — the whole decode attention block runs USM-resident on one \
-                     in-order submit-chain (perf-gated verdict \
-                     attn:dev_resident_block_sycl) (logged once)"
-                );
+            }
+            return !want_hidden;
+        }
+    };
+    for p in &pending {
+        let d_kv = p.n_kv_heads * p.head_dim;
+        // SAFETY: the drain synced the queue, so slot `p.layer` holds that layer's
+        // K row then V row (2·d_kv floats at `layer · stride`), valid until the next
+        // block call. `k_cache` / `v_cache` are that layer's host caches (sized
+        // `d_kv · max_ctx`, checked when the layer was chained); the forward that
+        // chained it is still running (it drains before returning).
+        unsafe {
+            let src = std::slice::from_raw_parts(base.add(p.layer * stride), 2 * d_kv);
+            let kc = std::slice::from_raw_parts_mut(p.k_cache, d_kv * p.max_ctx);
+            let vc = std::slice::from_raw_parts_mut(p.v_cache, d_kv * p.max_ctx);
+            for h in 0..p.n_kv_heads {
+                let dst = (h * p.max_ctx + p.pos) * p.head_dim;
+                let s = h * p.head_dim;
+                kc[dst..dst + p.head_dim].copy_from_slice(&src[s..s + p.head_dim]);
+                vc[dst..dst + p.head_dim].copy_from_slice(&src[d_kv + s..d_kv + s + p.head_dim]);
             }
         }
     }
-    // (attention ran on device, dense FFN ran on device)
-    (ran, ffn_ran)
+    true
 }
 
 /// Whether the Feature-1c Apple-Metal/MLX device-resident DECODE attention block
@@ -17559,7 +17756,7 @@ pub fn try_rmsnorm_usm_f32(x: &[f32], w: &[f32], y: &mut [f32], d: usize, eps: f
         // Run the kernel via the raw FFI entry — the safe wrapper
         // would require simultaneous &mut borrows the borrow
         // checker won't accept across struct fields.
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let x_ptr = ctx.rmsnorm_x.as_ref().unwrap().as_ptr();
         let w_ptr = ctx.rmsnorm_w.as_ref().unwrap().as_ptr();
         let y_ptr = ctx.rmsnorm_y.as_mut().unwrap().as_mut_ptr();
@@ -17653,7 +17850,7 @@ pub fn try_add_rmsnorm_usm_f32(
         // Dispatch the fused F32 kernel via the raw FFI (the safe wrapper
         // would require overlapping &mut borrows the borrow checker
         // refuses; same pattern as `try_rmsnorm_usm_f32`).
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let hidden_ptr = ctx.rmsnorm_x.as_mut().unwrap().as_mut_ptr();
         let branch_ptr = ctx.rmsnorm_branch.as_ref().unwrap().as_ptr();
         let w_ptr = ctx.rmsnorm_w.as_ref().unwrap().as_ptr();
@@ -17722,7 +17919,7 @@ pub fn try_silu_mul_usm_f32(x: &[f32], y: &[f32], out: &mut [f32]) -> bool {
             let y_buf = ctx.silu_y.as_mut().unwrap();
             y_buf.as_mut_slice()[..n].copy_from_slice(y);
         }
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let x_ptr = ctx.silu_x.as_ref().unwrap().as_ptr();
         let y_ptr = ctx.silu_y.as_ref().unwrap().as_ptr();
         let out_ptr = ctx.silu_out.as_mut().unwrap().as_mut_ptr();
@@ -17918,7 +18115,7 @@ pub fn try_folded_qkv_rmsfold_usm_f32(
         // Raw stream handle: the FFI entries below take `&stream` while we also
         // hold `&mut` borrows of the scratch fields (same pattern as
         // `try_rmsnorm_usm_f32`). The kernels `.wait()` before returning.
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         // Stage 1 — GPU RMSNorm: hidden → hnorm.
         {
             let x_ptr = ctx.rmsfold_hidden.as_ref().unwrap().as_ptr();
@@ -18101,7 +18298,7 @@ pub fn try_folded_ffn_rmsfold_smfold_usm_f32(
         // then uploads a rotated activation per projection).
         ctx.rmsfold_hidden.as_mut().unwrap().as_mut_slice()[..d].copy_from_slice(&hidden[..d]);
 
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         // Stage 1 — GPU RMSNorm: hidden → hnorm (d).
         {
             let x = ctx.rmsfold_hidden.as_ref().unwrap().as_ptr();
@@ -18813,7 +19010,7 @@ pub fn try_rope_usm_f32(
             let qk_buf = ctx.rope_qk.as_mut().unwrap();
             rustllama_kernels_cpu::f32_to_f16_bits(qk, &mut qk_buf.as_mut_slice()[..total]);
         }
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let qk_ptr = ctx.rope_qk.as_mut().unwrap().as_mut_ptr();
         let inv_ptr = ctx.rope_inv_freq.as_ref().unwrap().as_ptr();
         let ok =
@@ -19521,7 +19718,7 @@ pub fn try_matvec_tensor_usm_f32(
         // corruption lived HERE. The unconditional copy costs ~2 µs
         // on shared LPDDR; the bug class is not worth it.
         ctx.matvec_x_f32.as_mut().unwrap().as_mut_slice()[..k].copy_from_slice(x);
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         // Pick the weight pointer: preloaded USM if storage is
         // already SyclUsm; otherwise the cached-upload's pointer.
         let w_ptr = match preloaded_usm {
@@ -20144,7 +20341,7 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
         // lived here fed kernels stale activations; see the comment
         // in `try_matvec_tensor_usm_f32`.
         ctx.matvec_x_f32.as_mut().unwrap().as_mut_slice()[..k].copy_from_slice(x);
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let g_ptr = match g_preloaded {
             Some(p) => p,
             None => ctx.packed_weight_cache[&g_key].as_ptr(),
@@ -20541,7 +20738,7 @@ pub fn try_matvec_out_proj_add_rmsnorm_usm_f32(
         // Upload hidden into its dedicated scratch and w_norm.
         ctx.matvec_hidden_f32.as_mut().unwrap().as_mut_slice()[..m].copy_from_slice(hidden);
         ctx.matvec_wnorm_f32.as_mut().unwrap().as_mut_slice()[..m].copy_from_slice(&w_norm[..m]);
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let w_ptr = match preloaded_usm {
             Some(p) => p,
             None => ctx.packed_weight_cache[&weight_key].as_ptr(),
@@ -20666,189 +20863,6 @@ pub fn try_matvec_out_proj_add_rmsnorm_usm_f32(
     })
 }
 
-/// H8: F16-input mixed-precision packed matvec. Same arithmetic as
-/// [`try_matvec_tensor_usm_f32`] but the activation vector is uploaded
-/// as F16 (halving its memory traffic on the GPU's per-output-row
-/// re-read). Weights stay packed; output stays F32.
-///
-/// P5b: per-dtype verdict-gated by `mixed_precision_matvec_enabled(w.dtype)` →
-/// `matvec_f16in:<dtype>` (banked by the SYCL probe, graded vs an f16-roundtrip
-/// reference AND perf-gated — F16 activations drop ~3 mantissa bits, so this
-/// lossy path auto-enables ONLY where correct AND faster than the f32 matvec).
-/// The `RUSTLLAMA_MIXED_PRECISION_MATVEC` env gate was removed. Returns `false`
-/// when off, the dtype has no F16-input kernel, the layer is CPU-resident, or
-/// any shape check fails — caller falls through to the F32 USM path then CPU.
-pub fn try_matvec_tensor_f16in_usm_f32(
-    w: &Tensor,
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-) -> bool {
-    if !mixed_precision_matvec_enabled(w.dtype) {
-        return false;
-    }
-    if !usm_attn_enabled() {
-        return false;
-    }
-    if tensor_forced_to_cpu(&w.name) {
-        return false;
-    }
-    if !gpu_active_for_current_layer() {
-        return false;
-    }
-    if m == 0 || k == 0 || x.len() != k || out.len() != m {
-        return false;
-    }
-    if !matvec_above_min_flops(2u64 * m as u64 * k as u64) {
-        return false;
-    }
-    let kind = match w.dtype {
-        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
-        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
-        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
-        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
-        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
-        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
-        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
-        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
-        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
-        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
-        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
-        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
-        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
-        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        _ => return false,
-    };
-    if packed_kind_disabled(kind) {
-        return false;
-    }
-    if k % kind.k_alignment() != 0 {
-        return false;
-    }
-    let w_bytes = as_bytes(w);
-    let expected = m * kind.row_bytes(k);
-    if w_bytes.len() < expected {
-        return false;
-    }
-    let preloaded_usm: Option<*const u8> = w.storage.sycl_usm_ptr();
-    let weight_key = w_bytes.as_ptr() as usize;
-    USM_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let Some(ctx) = slot.as_mut() else {
-            return false;
-        };
-        if !ensure_scratch(&ctx.stream, &mut ctx.matvec_x_f16in, k) {
-            return false;
-        }
-        if !ensure_scratch_f32(&ctx.stream, &mut ctx.matvec_out_f32, m) {
-            return false;
-        }
-        if preloaded_usm.is_none()
-            && !ctx.cache_packed_weight(
-                weight_key,
-                expected,
-                w_bytes,
-                w.storage.mmap_borrowed_ptr_len().is_some(),
-            )
-        {
-            return false;
-        }
-        // Convert activations F32 → F16 bits into the dedicated u16
-        // scratch (this is the bandwidth-saving step — the kernel
-        // then reads half the bytes per output-row re-read).
-        {
-            let xf16 = ctx.matvec_x_f16in.as_mut().unwrap();
-            rustllama_kernels_cpu::f32_to_f16_bits(x, &mut xf16.as_mut_slice()[..k]);
-        }
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
-        let w_ptr = match preloaded_usm {
-            Some(p) => p,
-            None => ctx.packed_weight_cache[&weight_key].as_ptr(),
-        };
-        let x_ptr = ctx.matvec_x_f16in.as_ref().unwrap().as_ptr();
-        let out_ptr = ctx.matvec_out_f32.as_mut().unwrap().as_mut_ptr();
-        macro_rules! h8_call {
-            ($f:path, $kc:expr) => {
-                unsafe {
-                    let lws = tuned_lws_for($kc, m, k);
-                    $f(&*stream_raw, w_ptr, x_ptr, out_ptr, m as u32, k as u32, lws)
-                }
-                .is_ok()
-            };
-        }
-        let ok = match kind {
-            PackedMatvecKind::Q8_0 => h8_call!(
-                sk::matvec_q8_0_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q8_0_PACKED_USM
-            ),
-            PackedMatvecKind::Q4_K => h8_call!(
-                sk::matvec_q4_k_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q4K_PACKED_USM
-            ),
-            PackedMatvecKind::Q5_K => h8_call!(
-                sk::matvec_q5_k_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q5K_PACKED_USM
-            ),
-            PackedMatvecKind::Q6_K => h8_call!(
-                sk::matvec_q6_k_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q6K_PACKED_USM
-            ),
-            PackedMatvecKind::IQ4_NL => h8_call!(
-                sk::matvec_iq4_nl_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM
-            ),
-            PackedMatvecKind::IQ4_XS => h8_call!(
-                sk::matvec_iq4_xs_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ1_S => h8_call!(
-                sk::matvec_iq1_s_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ1_S_PACKED_USM
-            ),
-            PackedMatvecKind::IQ1_M => h8_call!(
-                sk::matvec_iq1_m_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ1_M_PACKED_USM
-            ),
-            PackedMatvecKind::IQ2_XXS => h8_call!(
-                sk::matvec_iq2_xxs_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ2_XS => h8_call!(
-                sk::matvec_iq2_xs_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ2_S => h8_call!(
-                sk::matvec_iq2_s_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ2_S_PACKED_USM
-            ),
-            PackedMatvecKind::IQ3_XXS => h8_call!(
-                sk::matvec_iq3_xxs_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ3_S => h8_call!(
-                sk::matvec_iq3_s_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ3_S_PACKED_USM
-            ),
-            // PTQ1_0 f16-in packed matvec — mirrors the Q8_0/Q4_K arms
-            // (same guards, same tuner-const LWS source).
-            PackedMatvecKind::PTQ1_0 => h8_call!(
-                sk::matvec_ptq1_0_f16in_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM
-            ),
-            // The 8 CPU-parity packed formats have no f16-in H8 kernel —
-            // miss to the F32-in path.
-            _ => return false,
-        };
-        note_packed_kind_result(kind, ok);
-        if !ok {
-            return false;
-        }
-        out.copy_from_slice(&ctx.matvec_out_f32.as_ref().unwrap().as_slice()[..m]);
-        true
-    })
-}
-
 /// Non-quantized analogue of [`try_matvec_tensor_usm_f32`] for F16
 /// weights. The packed-matvec path matches only `Q*Raw` dtypes;
 /// this path picks up `Dtype::F16` tensors and dispatches via the
@@ -20931,7 +20945,7 @@ pub fn upload_bytes_to_usm(bytes: &[u8]) -> Option<rustllama_tensor::Storage> {
         // `Send + Sync`. The closure runs on the last Arc drop —
         // typically thread-local context teardown, on the same
         // thread that owns the stream.
-        let stream_addr = &ctx.stream as *const sk::SyclStream as usize;
+        let stream_addr = &*ctx.stream as *const sk::SyclStream as usize;
         let free_fn: Box<dyn FnOnce(*mut u8) + Send + Sync> = Box::new(move |p| {
             // SAFETY: `stream_addr` points to a `SyclStream` that
             // the engine's `UsmAttnContext` owns and that outlives
@@ -20979,7 +20993,7 @@ pub fn upload_bytes_to_sycl_device(bytes: &[u8]) -> Option<rustllama_tensor::Sto
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw as *mut u8, n);
         }
         // Same stream-lifetime contract as `upload_bytes_to_usm`'s free closure.
-        let stream_addr = &ctx.stream as *const sk::SyclStream as usize;
+        let stream_addr = &*ctx.stream as *const sk::SyclStream as usize;
         let free_fn: Box<dyn FnOnce(*mut u8) + Send + Sync> = Box::new(move |p| {
             // SAFETY: `stream_addr` points to the engine's `UsmAttnContext`
             // stream, which outlives any promotion it produced.
@@ -21118,7 +21132,7 @@ pub fn try_embedding_lookup_usm_f32(
                 log_matvec_skip_once("embedding_lookup: output scratch alloc failed");
                 return false;
             }
-            let stream_raw: *const sk::SyclStream = &ctx.stream;
+            let stream_raw: *const sk::SyclStream = &*ctx.stream;
             let out_ptr = ctx.matvec_f16_out.as_mut().unwrap().as_mut_ptr();
             // SAFETY: usm_ptr is a USM allocation on this same
             // stream (the engine's preload path bound them together
@@ -21215,7 +21229,7 @@ pub fn try_embedding_lookup_usm_f32(
             log_matvec_skip_once("embedding_lookup: output scratch alloc failed");
             return false;
         }
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let table_ptr = ctx.packed_weight_cache[&table_key].as_ptr() as *const u16;
         let out_ptr = ctx.matvec_f16_out.as_mut().unwrap().as_mut_ptr();
         // SAFETY: USM pointers on `stream`; shape validated; ctx
@@ -21398,7 +21412,7 @@ pub fn try_matvec_f16_usm_f32(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, 
             let slice = x_buf.as_mut_slice();
             rustllama_kernels_cpu::f32_to_f16_bits(x, &mut slice[..x.len()]);
         }
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let w_ptr = match preloaded_usm {
             Some(p) => p as *const u16,
             None => ctx.packed_weight_cache[&weight_key].as_ptr() as *const u16,
@@ -22028,7 +22042,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
         // dedup that lived here fed kernels stale activations; see
         // the comment in `try_matvec_tensor_usm_f32`.
         ctx.matvec_x_f32.as_mut().unwrap().as_mut_slice()[..n * k].copy_from_slice(x);
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let w_ptr = match preloaded_usm {
             Some(p) => p,
             None => ctx.packed_weight_cache[&weight_key].as_ptr(),
@@ -22501,25 +22515,36 @@ pub fn try_flash_attn_prefill_usm_f32(
             return false;
         }
         // Re-upload Q / K / V on every call. K/V residency across
-        // calls is a follow-up optimization (see fn doc).
+        // calls is a follow-up optimization (see fn doc). Only each kv
+        // head's live rows go up — the kernels read keys [0, kv_len_base +
+        // n_new) and nothing past them; the whole max_ctx slab was 2 x 16 MB
+        // a layer for Qwen3-0.6B at a 4K context, whatever the prompt.
         ctx.prefill_q_f32.as_mut().unwrap().as_mut_slice()[..need_q].copy_from_slice(q);
-        ctx.prefill_k_f32.as_mut().unwrap().as_mut_slice()[..need_kv].copy_from_slice(k_cache);
-        ctx.prefill_v_f32.as_mut().unwrap().as_mut_slice()[..need_kv].copy_from_slice(v_cache);
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let live = (kv_len_base + n_new) * head_dim;
+        let head_stride = max_ctx * head_dim;
+        for (dst, src) in [
+            (ctx.prefill_k_f32.as_mut().unwrap(), k_cache),
+            (ctx.prefill_v_f32.as_mut().unwrap(), v_cache),
+        ] {
+            let d = dst.as_mut_slice();
+            for h in 0..n_kv_heads {
+                let o = h * head_stride;
+                d[o..o + live].copy_from_slice(&src[o..o + live]);
+            }
+        }
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let q_ptr = ctx.prefill_q_f32.as_ref().unwrap().as_ptr();
         let k_ptr = ctx.prefill_k_f32.as_ref().unwrap().as_ptr();
         let v_ptr = ctx.prefill_v_f32.as_ref().unwrap().as_ptr();
         let out_ptr = ctx.prefill_out_f32.as_mut().unwrap().as_mut_ptr();
-        // FlashAttention dispatch chain: v3 → v2 → v1 (see the
-        // decode-side comment in `try_flash_attn_decode_usm_f32` for
-        // env-var contract).
+        // FlashAttention prefill: v3 (key tiles, one reduction a tile) for every
+        // head_dim % 16 == 0 up to 256, else v1. The per-key v2 prefill was removed
+        // (1.5x slower than v3 at 512 tokens). `RUSTLLAMA_FA_V3=0` still forces v1.
         // SAFETY for all calls below: USM pointers come from
         // `ctx.stream`'s allocator; sizes validated by
         // ensure_scratch_f32 above; the kernel `.wait()`s before
         // returning.
-        let want_v3 = fa_v3_enabled();
-        let want_v2 = fa_v2_enabled();
-        let v3_ok = want_v3
+        let v3_ok = fa_v3_enabled()
             && unsafe {
                 sk::flash_attn_prefill_v3_usm_raw(
                     &*stream_raw,
@@ -22538,27 +22563,7 @@ pub fn try_flash_attn_prefill_usm_f32(
                 )
             }
             .is_ok();
-        let v2_ok = !v3_ok
-            && want_v2
-            && unsafe {
-                sk::flash_attn_prefill_v2_usm_raw(
-                    &*stream_raw,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as u32,
-                    n_kv_heads as u32,
-                    head_dim as u32,
-                    max_ctx as u32,
-                    kv_len_base as u32,
-                    n_new as u32,
-                    window,
-                    softcap,
-                )
-            }
-            .is_ok();
-        if !v3_ok && !v2_ok {
+        if !v3_ok {
             let result = unsafe {
                 sk::flash_attn_prefill_usm_raw(
                     &*stream_raw,
@@ -22741,7 +22746,7 @@ fn try_flash_attn_prefill_usm_quant(
         // fields — the same pattern the F32 prefill helper uses. SAFETY:
         // all USM pointers come from `ctx.stream`'s allocator, sized by the
         // ensure_* calls above; the kernel `.wait()`s before returning.
-        let stream_raw: *const sk::SyclStream = &ctx.stream;
+        let stream_raw: *const sk::SyclStream = &*ctx.stream;
         let q_ptr = ctx.prefill_q_f32.as_ref().unwrap().as_ptr();
         let k_ptr = ctx.prefill_k_packed.as_ref().unwrap().as_ptr();
         let v_ptr = ctx.prefill_v_packed.as_ref().unwrap().as_ptr();

@@ -1430,6 +1430,14 @@ fn encode_from_f32_imatrix(target_dtype: GgmlType, src: &[f32], dst: &mut [u8], 
     }
 }
 
+/// Encode `src` (a whole number of `target_dtype` blocks) into `dst`
+/// (`target_dtype.byte_size(src.len())` bytes) with the quantizer's default encoder —
+/// what `quantize` writes for a tensor without an imatrix. Used to synthesize weights of
+/// any format (`doctor --kernel-bench`).
+pub fn encode_tensor_from_f32(target_dtype: GgmlType, src: &[f32], dst: &mut [u8]) {
+    encode_from_f32(target_dtype, src, dst)
+}
+
 fn encode_from_f32(target_dtype: GgmlType, src: &[f32], dst: &mut [u8]) {
     match target_dtype {
         GgmlType::F32 => {

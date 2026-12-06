@@ -328,22 +328,6 @@ void rsl_flash_attn_prefill_usm(rsl_stream* s,
                                 int kv_len_base, int n_new,
                                 int window, float softcap);
 
-/* FA-v2 prefill (sub-group cooperation). Same shape/semantics as the
- * v1 entry above, but each (head, q_pos) is processed by a 16-WI
- * sub-group instead of a single WI. Caller must guarantee
- * `head_dim % 16 == 0` and `head_dim <= 256`; the kernel rejects
- * other shapes by returning early. Output is numerically equivalent
- * (not bit-identical) to v1. */
-void rsl_flash_attn_prefill_v2_usm(rsl_stream* s,
-                                   const float* q_usm,
-                                   const float* k_cache_usm,
-                                   const float* v_cache_usm,
-                                   float* out_usm,
-                                   int n_heads, int n_kv_heads,
-                                   int head_dim, int max_ctx,
-                                   int kv_len_base, int n_new,
-                                   int window, float softcap);
-
 /* FA-v3 prefill (SLM K/V tiling + sub-group cooperation). Same shape
  * constraints as v2. Per-q causal mask drives a per-row tile bound
  * so q_pos rows only walk kv positions they're allowed to see. */
@@ -1344,25 +1328,6 @@ void rsl_matvec_iq3_xxs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, 
 void rsl_matvec_iq3_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
 void rsl_matvec_ptq1_0_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
 
-/* H8: F16-input mixed-precision matvec. `x_f16` is the activation vector
- * as F16 bits; weights stay packed, accumulator + output stay F32.
- * Per-dtype `matvec_f16in:<dtype>` verdict-gated at the call site (was
- * RUSTLLAMA_MIXED_PRECISION_MATVEC). */
-void rsl_matvec_q8_0_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_q4_k_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_q5_k_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_q6_k_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq4_nl_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq4_xs_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq1_s_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq1_m_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq2_xxs_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq2_xs_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq2_s_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq3_xxs_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_iq3_s_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-void rsl_matvec_ptq1_0_f16in_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm, const uint16_t* x_f16, float* out_usm, int M, int K, int lws);
-
 /* G5: K-quant → F32 dequant kernels (USM-in / USM-out). One work-item
  * per 256-element super-block. `bytes_usm` and `out_usm` are caller-
  * managed USM pointers; the kernel just dispatches and waits.
@@ -1389,7 +1354,7 @@ void rsl_dequant_q6_k_to_f32_usm(rsl_stream* s,
  * -> flash-decode -> o matvec -> residual+norm) as ONE in-order FIFO and syncs
  * once, instead of a per-op flood of submit+wait. Activations run f32 end-to-end;
  * the reused f16 KV mirror (`k_caches`/`v_caches`) is the only lossy step.
- * `kq/kk/kv_kind/ko` are weight format codes (0=Q4_K, 1=Q8_0). `k_mirror`/
+ * `kq/kk/kv_kind/ko` are weight format codes (0=Q4_K, 1=Q8_0, 2=Q6_K). `k_mirror`/
  * `v_mirror` are the layer's persistent f16 USM KV buffers, pre-seeded with
  * rows [0,pos). Returns 1 on success (hidden/h_norm2/k_row/v_row written),
  * 0 on bad shape / alloc / unsupported code (caller falls back to the per-op
@@ -1419,7 +1384,23 @@ int rsl_decode_attn_block_usm(rsl_stream* s,
                               /* per-layer SWA window (0=full) + Gemma2
                                  attention-logit soft-cap (0=off); passthrough
                                  no-ops at 0. */
-                              int window, float softcap);
+                              int window, float softcap,
+                              /* optional Qwen3 per-head q/k RMSNorm weights
+                                 (head_dim each) + Qwen2 q/k/v biases; host
+                                 f32, null = absent. */
+                              const float* q_norm, const float* k_norm,
+                              const float* b_q, const float* b_k,
+                              const float* b_v,
+                              /* chaining: the layer's K/V + staging slot, the
+                                 slot count, flags (bit 0 = residual already in
+                                 the slab, bit 1 = defer the sync + copy-out). */
+                              int slot, int n_slots, int flags);
+
+/* Complete every chained decode-block layer: sync, copy the residual into
+ * `hidden` (non-null), return the per-layer K/V slots (layer l's K row at
+ * *kv_base + l * *kv_stride, V right after it). */
+int rsl_decode_block_drain(rsl_stream* s, float* hidden, int d_model,
+                           const float** kv_base, long long* kv_stride);
 
 #ifdef __cplusplus
 }

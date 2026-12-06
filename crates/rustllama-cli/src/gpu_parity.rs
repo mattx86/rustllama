@@ -319,46 +319,6 @@ fn gpu_matvec_for(name: &str) -> GpuMatvecRaw {
     }
 }
 
-/// F16-activation (mixed-precision) packed matvec: same as [`GpuMatvecRaw`] but
-/// the activation vector `x` is `*const u16` (f16 bits), halving its
-/// per-output-row re-read bandwidth. `out[m] = W[m,:]·x16`.
-type GpuMatvecF16inRaw =
-    unsafe fn(&sk::SyclStream, *const u8, *const u16, *mut f32, u32, u32, u32) -> sk::Result<()>;
-
-/// The f16-activation matvec kernel for `name`, or `None` for a format with no
-/// f16-in kernel (the mixed-precision path then stays on the f32 matvec). Drives
-/// the `matvec_f16in:` probes (P5b: graded vs an f16-activation-roundtrip
-/// reference AND perf-gated). Mirrors the dtype coverage of the `h8_call!` table
-/// in `accel::try_matvec_tensor_f16in_usm_f32`.
-fn gpu_matvec_f16in_for(name: &str) -> Option<GpuMatvecF16inRaw> {
-    Some(match name {
-        "q8_0" => sk::matvec_q8_0_f16in_packed_f32_usm_raw,
-        "q4_k" => sk::matvec_q4_k_f16in_packed_f32_usm_raw,
-        "q5_k" => sk::matvec_q5_k_f16in_packed_f32_usm_raw,
-        "q6_k" => sk::matvec_q6_k_f16in_packed_f32_usm_raw,
-        "iq4_nl" => sk::matvec_iq4_nl_f16in_packed_f32_usm_raw,
-        "iq4_xs" => sk::matvec_iq4_xs_f16in_packed_f32_usm_raw,
-        "iq1_s" => sk::matvec_iq1_s_f16in_packed_f32_usm_raw,
-        "iq1_m" => sk::matvec_iq1_m_f16in_packed_f32_usm_raw,
-        "iq2_xxs" => sk::matvec_iq2_xxs_f16in_packed_f32_usm_raw,
-        "iq2_xs" => sk::matvec_iq2_xs_f16in_packed_f32_usm_raw,
-        "iq2_s" => sk::matvec_iq2_s_f16in_packed_f32_usm_raw,
-        "iq3_xxs" => sk::matvec_iq3_xxs_f16in_packed_f32_usm_raw,
-        "iq3_s" => sk::matvec_iq3_s_f16in_packed_f32_usm_raw,
-        "ptq1_0" => sk::matvec_ptq1_0_f16in_packed_f32_usm_raw,
-        _ => return None,
-    })
-}
-
-/// Per-element f16 round-trip of activations (f32 → f16 → f32). The FAIR
-/// reference for an f16-activation kernel (the analogue of [`int8_act_roundtrip`]
-/// for the int8 kernels): dequantizing x back to f32 and running the normal
-/// f32-activation matvec reproduces what the kernel computes up to accumulation
-/// order, so the probe grades KERNEL correctness — not the inherent f16 loss.
-fn f16_act_roundtrip(x: &[f32]) -> Vec<f32> {
-    x.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect()
-}
-
 /// The batched (prefill) packed-matvec kernel for `name`, or `None` for a
 /// format that has only the single-row kernel (so the batched prefill path
 /// falls to CPU). Drives the `matvecb:` probes — the ONLY parity coverage of
@@ -423,7 +383,6 @@ fn probe_names() -> Vec<String> {
         "attn:decode_v2".to_string(),
         "attn:decode_v3".to_string(),
         "attn:prefill_v1".to_string(),
-        "attn:prefill_v2".to_string(),
         "attn:prefill_v3".to_string(),
     ];
     // Quantized-KV FlashAttention: the MXFP4/6/8 + NVFP4 flash decode +
@@ -509,14 +468,6 @@ fn probe_names() -> Vec<String> {
     for l in LAYOUTS {
         if gpu_fused_for(l.name).is_some() {
             v.push(format!("moe:gate_up_coherent:{}", l.name));
-        }
-    }
-    // P5b: F16-activation (mixed-precision) matvecs — only the formats with an
-    // f16-in kernel (`gpu_matvec_f16in_for`). Graded vs an f16-roundtrip ref AND
-    // perf-gated; back `accel::mixed_precision_matvec_enabled` per dtype.
-    for l in LAYOUTS {
-        if gpu_matvec_f16in_for(l.name).is_some() {
-            v.push(format!("matvec_f16in:{}", l.name));
         }
     }
     // XMX/DPAS bf16 tensor-core GEMM (Arc Xe-HPG / PVC Xe-HPC). SKIPs unless
@@ -779,39 +730,57 @@ pub fn collect_metal_verdicts() -> anyhow::Result<Vec<(String, Option<bool>)>> {
 }
 
 /// The CPU W·A8 probes (`k::q8act::validate`), printed as they run: per format, correct vs
-/// the fair W8A8 reference and the decode-shaped matvec timed against the f32 kernel.
+/// the fair W8A8 reference, the decode-shaped matvec and the prefill-shaped GEMM each timed
+/// against the f32 path. Returns the format's name with its verdict.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn cpu_w8a8_probes() -> Vec<(String, Option<k::q8act::Verdict>)> {
+fn cpu_w8a8_probes() -> Vec<(&'static str, Option<k::q8act::Verdict>)> {
     k::q8act::Fmt::ALL
         .iter()
         .map(|&f| {
             let name = format!("cpu:w8a8:{}", f.name());
             let v = k::q8act::validate(f);
+            let off = |pass: bool| if pass { "" } else { "  -> stays off" };
             match v {
                 None => println!("  {name:<24} SKIP        no int8-dot ISA on this CPU"),
-                Some(v) => println!(
-                    "  {name:<24} {:<11} w8a8 {:.0} us vs f32 {:.0} us ({:.2}x){}",
-                    if v.correct { "OK" } else { "MISCOMPUTE" },
-                    v.w8a8_us,
-                    v.f32_us,
-                    v.f32_us / v.w8a8_us.max(1e-9),
-                    if v.pass() { "" } else { "  -> stays off" }
-                ),
+                Some(v) => {
+                    println!(
+                        "  {name:<24} {:<11} matvec: w8a8 {:.0} us vs f32 {:.0} us ({:.2}x){}",
+                        if v.correct { "OK" } else { "MISCOMPUTE" },
+                        v.w8a8_us,
+                        v.f32_us,
+                        v.f32_us / v.w8a8_us.max(1e-9),
+                        off(v.pass())
+                    );
+                    println!(
+                        "  {:<24} {:<11} gemm:   w8a8 {:.0} us vs f32 {:.0} us ({:.2}x){}",
+                        format!("cpu:w8a8_gemm:{}", f.name()),
+                        "",
+                        v.gemm_w8a8_us,
+                        v.gemm_f32_us,
+                        v.gemm_f32_us / v.gemm_w8a8_us.max(1e-9),
+                        off(v.gemm_pass())
+                    );
+                }
             }
-            (name, v)
+            (f.name(), v)
         })
         .collect()
 }
 
-/// `cpu:w8a8:<fmt>` verdicts for `tune --validate-kernels`: ON only where the int8 kernel
-/// matches the fair W8A8 reference AND beat the f32 kernel on this CPU; SKIP (no verdict,
-/// off) where the ISA is absent.
+/// `cpu:w8a8:<fmt>` (matvec) and `cpu:w8a8_gemm:<fmt>` (prefill GEMM) verdicts for `tune
+/// --validate-kernels`: each ON only where the int8 kernel matches the fair W8A8 reference
+/// AND beat the f32 path on this CPU; SKIP (no verdict, off) where the ISA is absent.
 pub fn collect_cpu_verdicts() -> Vec<(String, Option<bool>)> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         cpu_w8a8_probes()
             .into_iter()
-            .map(|(n, v)| (n, v.map(|v| v.pass())))
+            .flat_map(|(n, v)| {
+                [
+                    (format!("cpu:w8a8:{n}"), v.map(|v| v.pass())),
+                    (format!("cpu:w8a8_gemm:{n}"), v.map(|v| v.gemm_pass())),
+                ]
+            })
             .collect()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1142,7 +1111,6 @@ pub fn run_probe(name: &str) -> anyhow::Result<()> {
     match kind {
         "matvec" => probe_matvec(&stream, name, rest, started),
         "matvecb" => probe_matvec_batched(&stream, name, rest, started),
-        "matvec_f16in" => probe_matvec_f16in(&stream, name, rest, started),
         "fused" => probe_fused(&stream, name, rest, started),
         // C-A: `moe:gate_up_coherent:<dtype>` — real-MoE-forward coherence.
         "moe" => match rest.strip_prefix("gate_up_coherent:") {
@@ -1469,165 +1437,6 @@ fn probe_matvec(stream: &sk::SyclStream, name: &str, dtype: &str, started: Insta
                 &format!("cos={cos:.6} max_rel={max_rel:.4} ms={ms}"),
             );
         }
-    }
-}
-
-/// P5b — F16-activation (mixed-precision) matvec probe: grades the f16-in kernel
-/// vs the FAIR f16-activation-roundtrip reference (so it checks kernel
-/// correctness, not the inherent f16 loss) AND perf-gates it (the path is LOSSY,
-/// so it auto-enables only where it is also FASTER than the f32-activation
-/// matvec). Verdict key `matvec_f16in:<dtype>`. A `MISCOMPUTE` here on this Iris
-/// Xe is EXPECTED+correct for an affected dtype — it keeps the lossy path OFF.
-fn probe_matvec_f16in(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
-    let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
-    let Some(gpu_f16) = gpu_matvec_f16in_for(dtype) else {
-        emit(name, "SKIP", "no-f16in-kernel");
-        return;
-    };
-    let gpu_f32 = gpu_matvec_for(dtype);
-    let cpu = cpu_matvec_for(dtype);
-    let x = gen_x(MV_K, 42);
-    // Pick a weight whose f32 CPU output is finite (same picker as the f32 probe).
-    let Some((w, _)) = finite_ref(layout, cpu, &x) else {
-        emit(name, "SKIP", "no-finite-reference");
-        return;
-    };
-    // Fair reference: the f32 matvec run on f16-roundtripped activations.
-    let xr = f16_act_roundtrip(&x);
-    let mut cpu_out = vec![0f32; MV_M];
-    cpu(&w, &xr, &mut cpu_out, MV_M, MV_K);
-    if !cpu_out.iter().all(|v| v.is_finite()) {
-        emit(name, "SKIP", "no-finite-reference");
-        return;
-    }
-    let x16: Vec<u16> = x
-        .iter()
-        .map(|&v| half::f16::from_f32(v).to_bits())
-        .collect();
-    let (mut wb, mut xb16, mut xbf32, mut ob) = match (
-        sk::SyclSharedBuffer::<u8>::alloc(stream, w.len()),
-        sk::SyclSharedBuffer::<u16>::alloc(stream, MV_K),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, MV_K),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, MV_M),
-    ) {
-        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
-        _ => {
-            emit(name, "KERNEL_ERR", "usm-alloc-failed");
-            return;
-        }
-    };
-    wb.as_mut_slice().copy_from_slice(&w);
-    xb16.as_mut_slice().copy_from_slice(&x16);
-    xbf32.as_mut_slice().copy_from_slice(&x);
-    ob.as_mut_slice().fill(f32::NAN);
-    // Correctness: run the f16-in kernel once, grade vs the fair reference.
-    // SAFETY: live USM allocations on `stream` sized (M,K)/(K)/(M); the kernel
-    // derives extents from (m,k) and waits before returning.
-    if let Err(e) = unsafe {
-        gpu_f16(
-            stream,
-            wb.as_ptr(),
-            xb16.as_ptr(),
-            ob.as_mut_ptr(),
-            MV_M as u32,
-            MV_K as u32,
-            0,
-        )
-    } {
-        emit(name, "KERNEL_ERR", &format!("{e}"));
-        return;
-    }
-    let (cos, max_rel) = compare(ob.as_slice(), &cpu_out);
-    if !(cos > 0.999 && max_rel < 0.02) {
-        emit(
-            name,
-            "MISCOMPUTE",
-            &format!("cos={cos:.6} max_rel={max_rel:.4}"),
-        );
-        return;
-    }
-    // Perf gate: the f16-in path is lossy, so enable it ONLY when it also beats
-    // the f32-activation matvec. Warm once, then time ITERS dispatches of each.
-    const ITERS: u32 = 40;
-    let _ = unsafe {
-        gpu_f16(
-            stream,
-            wb.as_ptr(),
-            xb16.as_ptr(),
-            ob.as_mut_ptr(),
-            MV_M as u32,
-            MV_K as u32,
-            0,
-        )
-    };
-    let t0 = Instant::now();
-    for _ in 0..ITERS {
-        let _ = unsafe {
-            gpu_f16(
-                stream,
-                wb.as_ptr(),
-                xb16.as_ptr(),
-                ob.as_mut_ptr(),
-                MV_M as u32,
-                MV_K as u32,
-                0,
-            )
-        };
-    }
-    let t_f16 = t0.elapsed().as_secs_f64();
-    let _ = unsafe {
-        gpu_f32(
-            stream,
-            wb.as_ptr(),
-            xbf32.as_ptr(),
-            ob.as_mut_ptr(),
-            MV_M as u32,
-            MV_K as u32,
-            0,
-        )
-    };
-    let t1 = Instant::now();
-    for _ in 0..ITERS {
-        let _ = unsafe {
-            gpu_f32(
-                stream,
-                wb.as_ptr(),
-                xbf32.as_ptr(),
-                ob.as_mut_ptr(),
-                MV_M as u32,
-                MV_K as u32,
-                0,
-            )
-        };
-    }
-    let t_f32 = t1.elapsed().as_secs_f64();
-    let ms = started.elapsed().as_millis();
-    // C-B: the f16-activation path is LOSSY, so require a CONSERVATIVE ≥10%
-    // speedup (`t_f16 < 0.9·t_f32`), not the strict `t_f16 < t_f32` that flipped
-    // ON/off run-to-run on ~2% near-ties. A borderline-faster lossy path is not
-    // worth the quality hit, and the margin keeps the verdict stable across
-    // noisy micro-bench runs. Fail-closed on a tie → SLOW → off.
-    const F16_MARGIN: f64 = 0.9;
-    if t_f16 < F16_MARGIN * t_f32 {
-        emit(
-            name,
-            "OK",
-            &format!(
-                "cos={cos:.6} max_rel={max_rel:.4} f16={:.2}ms f32={:.2}ms (≥10% faster) ms={ms}",
-                t_f16 * 1e3,
-                t_f32 * 1e3
-            ),
-        );
-    } else {
-        emit(
-            name,
-            "SLOW",
-            &format!(
-                "correct but not ≥10% faster: f16={:.2}ms f32={:.2}ms ms={ms}",
-                t_f16 * 1e3,
-                t_f32 * 1e3
-            ),
-        );
     }
 }
 
@@ -2997,6 +2806,10 @@ const TQ_PROBE_BITS: u8 = 2;
 /// runs, `h_norm2` is an unread intermediate, so it is not graded — the device
 /// doesn't copy it back.) The attention-only path is covered by production decode
 /// + is the fallback; this validates the bigger per-layer win.
+///
+/// It also passes q/k/v biases (Qwen2) and per-head q/k RMSNorm weights (Qwen3), so
+/// the reference applies them in the forward's order — projection, bias, head
+/// norm, RoPE — and the block's handling of both is graded with everything else.
 fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     use std::ffi::c_void;
     const HEAD_DIM: usize = 128;
@@ -3051,6 +2864,11 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
             }
         }
     }
+    let b_q: Vec<f32> = (0..d_q).map(|_| rng.f32_pm(0.3)).collect();
+    let b_k: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+    let b_v: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+    let q_norm: Vec<f32> = (0..HEAD_DIM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let k_norm: Vec<f32> = (0..HEAD_DIM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
 
     // ---- CPU reference (identical op sequence) ----
     let rope = |qk: &mut [f32], nh: usize| {
@@ -3074,6 +2892,23 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     cpu_mv(&wq, &hnorm, &mut q_ref, d_q, D_MODEL);
     cpu_mv(&wk, &hnorm, &mut k_ref, d_kv, D_MODEL);
     cpu_mv(&wv, &hnorm, &mut v_ref, d_kv, D_MODEL);
+    for (x, b) in q_ref.iter_mut().zip(&b_q) {
+        *x += b;
+    }
+    for (x, b) in k_ref.iter_mut().zip(&b_k) {
+        *x += b;
+    }
+    for (x, b) in v_ref.iter_mut().zip(&b_v) {
+        *x += b;
+    }
+    let head_norm = |x: &mut [f32], w: &[f32]| {
+        for row in x.chunks_exact_mut(HEAD_DIM) {
+            let src = row.to_vec();
+            k::rmsnorm_f32_row(&src, w, row, EPS);
+        }
+    };
+    head_norm(&mut q_ref, &q_norm);
+    head_norm(&mut k_ref, &k_norm);
     rope(&mut q_ref, N_HEADS);
     rope(&mut k_ref, N_KV);
     // Build the full f32 KV cache the reference flash reads: the f16-rounded
@@ -3142,6 +2977,77 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     // case here would MISCOMPUTE on that pre-fix path.
     const DEV_WINDOW: usize = 3;
     let cases: [(u32, f32); 3] = [(0, 0.0), (DEV_WINDOW as u32, 0.0), (0, 50.0)];
+    // One block call on the probe's layer. Raw mirror pointers so the mirrors can be
+    // re-seeded between calls.
+    let (kmir_p, vmir_p) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
+    let solo = |slot: u32, n_slots: u32| sk::DecodeBlockChain {
+        slot,
+        n_slots,
+        hidden_resident: false,
+        defer: false,
+    };
+    let call = |hidden: &mut [f32],
+                hnorm2: &mut [f32],
+                k_row: &mut [f32],
+                v_row: &mut [f32],
+                window: u32,
+                softcap: f32,
+                chain: sk::DecodeBlockChain| {
+        // SAFETY: all USM buffers (weights, FFN weights, mirrors) live on `stream`;
+        // the norm / hidden / inv_freq / out slices are host-sized to the dims; an
+        // unchained block syncs before returning (a chained one is completed by
+        // `decode_block_drain` before anything is read). kq/kk/kv/ko + FFN codes =
+        // 0 (Q4_K). Passing the dense-FFN tuple exercises the FFN-inclusive path.
+        unsafe {
+            sk::decode_attn_block_usm_raw(
+                stream,
+                wqb.as_ptr() as *const c_void,
+                0,
+                wkb.as_ptr() as *const c_void,
+                0,
+                wvb.as_ptr() as *const c_void,
+                0,
+                wob.as_ptr() as *const c_void,
+                0,
+                Some((
+                    wgb.as_ptr() as *const c_void,
+                    0,
+                    wub.as_ptr() as *const c_void,
+                    0,
+                    wdb.as_ptr() as *const c_void,
+                    0,
+                    D_FF as u32,
+                )),
+                attn_norm.as_ptr(),
+                ffn_norm.as_ptr(),
+                inv_freq.as_ptr(),
+                hidden.as_mut_ptr(),
+                hnorm2.as_mut_ptr(),
+                k_row.as_mut_ptr(),
+                v_row.as_mut_ptr(),
+                kmir_p,
+                vmir_p,
+                N_HEADS as u32,
+                N_KV as u32,
+                HEAD_DIM as u32,
+                D_MODEL as u32,
+                POS as u32,
+                MAX_CTX as u32,
+                kv_len as u32,
+                EPS,
+                window,
+                softcap,
+                sk::DecodeBlockExtras {
+                    q_norm: q_norm.as_ptr(),
+                    k_norm: k_norm.as_ptr(),
+                    b_q: b_q.as_ptr(),
+                    b_k: b_k.as_ptr(),
+                    b_v: b_v.as_ptr(),
+                },
+                chain,
+            )
+        }
+    };
     let mut ok_all = true;
     let mut worst_cos = 1.0f64;
     let mut worst_rel = 0.0f64;
@@ -3199,52 +3105,16 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
         let mut hnorm2_dev = vec![0f32; D_MODEL];
         let mut k_row_dev = vec![0f32; d_kv];
         let mut v_row_dev = vec![0f32; d_kv];
-        // SAFETY: all USM buffers (weights, FFN weights, mirrors) live on `stream`;
-        // the norm / hidden / inv_freq / out slices are host-sized to the dims; the
-        // block syncs before returning. kq/kk/kv/ko + FFN codes = 0 (Q4_K). Passing
-        // the dense-FFN tuple exercises the FFN-inclusive path. `window`/`softcap`
-        // are this case's SWA / Gemma2 uniforms.
-        let res = unsafe {
-            sk::decode_attn_block_usm_raw(
-                stream,
-                wqb.as_ptr() as *const c_void,
-                0,
-                wkb.as_ptr() as *const c_void,
-                0,
-                wvb.as_ptr() as *const c_void,
-                0,
-                wob.as_ptr() as *const c_void,
-                0,
-                Some((
-                    wgb.as_ptr() as *const c_void,
-                    0,
-                    wub.as_ptr() as *const c_void,
-                    0,
-                    wdb.as_ptr() as *const c_void,
-                    0,
-                    D_FF as u32,
-                )),
-                attn_norm.as_ptr(),
-                ffn_norm.as_ptr(),
-                inv_freq.as_ptr(),
-                hidden_dev.as_mut_ptr(),
-                hnorm2_dev.as_mut_ptr(),
-                k_row_dev.as_mut_ptr(),
-                v_row_dev.as_mut_ptr(),
-                kmir.as_mut_ptr(),
-                vmir.as_mut_ptr(),
-                N_HEADS as u32,
-                N_KV as u32,
-                HEAD_DIM as u32,
-                D_MODEL as u32,
-                POS as u32,
-                MAX_CTX as u32,
-                kv_len as u32,
-                EPS,
-                window,
-                softcap,
-            )
-        };
+        // `window`/`softcap` are this case's SWA / Gemma2 uniforms.
+        let res = call(
+            &mut hidden_dev,
+            &mut hnorm2_dev,
+            &mut k_row_dev,
+            &mut v_row_dev,
+            window,
+            softcap,
+            solo(0, 1),
+        );
         match res {
             // `ffn_ran` must be true — the probe always supplies dispatchable Q4_K
             // FFN weights, so the device FFN leg ran. Grade the per-layer residual
@@ -3284,19 +3154,99 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
             }
         }
     }
+    // CHAINING: two layers back to back with no host sync between them — the
+    // residual left on the device, each layer's K / V row in its slot until the
+    // drain — must be BIT-IDENTICAL to the same two layers run one at a time.
+    let mut chain_exact = true;
+    if kernel_err.is_none() && !any_decline {
+        let rows = || (vec![0f32; D_MODEL], vec![0f32; d_kv], vec![0f32; d_kv]);
+        let chained = |h: &mut Vec<f32>| -> sk::Result<Option<Vec<f32>>> {
+            let (mut hn, mut k, mut v) = rows();
+            let mut flow = sk::DecodeBlockChain {
+                slot: 0,
+                n_slots: 2,
+                hidden_resident: false,
+                defer: true,
+            };
+            if call(h, &mut hn, &mut k, &mut v, 0, 0.0, flow)? != (true, true) {
+                return Ok(None);
+            }
+            flow.slot = 1;
+            flow.hidden_resident = true;
+            if call(h, &mut hn, &mut k, &mut v, 0, 0.0, flow)? != (true, true) {
+                return Ok(None);
+            }
+            // SAFETY: both layers ran on `stream`; the slots are read before the
+            // next block call.
+            let Some((base, stride)) =
+                (unsafe { sk::decode_block_drain(stream, Some(h.as_mut_slice())) })?
+            else {
+                return Ok(None);
+            };
+            let mut kv = Vec::with_capacity(4 * d_kv);
+            for slot in 0..2 {
+                // SAFETY: slot `slot`'s K and V rows, 2·d_kv floats at slot·stride.
+                kv.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(base.add(slot * stride), 2 * d_kv)
+                });
+            }
+            Ok(Some(kv))
+        };
+        kmir.as_mut_slice().copy_from_slice(&k_hist_f16);
+        vmir.as_mut_slice().copy_from_slice(&v_hist_f16);
+        let mut h_solo = hidden0.clone();
+        let mut kv_solo = Vec::with_capacity(4 * d_kv);
+        let mut solo_ok = true;
+        for slot in 0..2 {
+            let (mut hn, mut k, mut v) = rows();
+            match call(&mut h_solo, &mut hn, &mut k, &mut v, 0, 0.0, solo(slot, 2)) {
+                Ok((true, true)) => {
+                    kv_solo.extend_from_slice(&k);
+                    kv_solo.extend_from_slice(&v);
+                }
+                Ok(_) => solo_ok = false,
+                Err(e) => {
+                    kernel_err = Some(format!("{e}"));
+                    solo_ok = false;
+                }
+            }
+        }
+        if solo_ok {
+            kmir.as_mut_slice().copy_from_slice(&k_hist_f16);
+            vmir.as_mut_slice().copy_from_slice(&v_hist_f16);
+            let mut h_chain = hidden0.clone();
+            match chained(&mut h_chain) {
+                Ok(Some(kv_chain)) => {
+                    let bits = |a: &[f32], b: &[f32]| {
+                        a.len() == b.len()
+                            && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+                    };
+                    chain_exact = bits(&h_chain, &h_solo) && bits(&kv_chain, &kv_solo);
+                }
+                Ok(None) => any_decline = true,
+                Err(e) => kernel_err = Some(format!("{e}")),
+            }
+        } else if kernel_err.is_none() {
+            any_decline = true;
+        }
+    }
     let ms = started.elapsed().as_millis();
     if let Some(e) = kernel_err {
         emit(name, "KERNEL_ERR", &format!("{e} ms={ms}"));
     } else if any_decline {
         emit(name, "SKIP", &format!("block-declined ms={ms}"));
     } else {
-        let verdict = if ok_all { "OK" } else { "MISCOMPUTE" };
+        let verdict = if ok_all && chain_exact {
+            "OK"
+        } else {
+            "MISCOMPUTE"
+        };
         emit(
             name,
             verdict,
             &format!(
                 "cos={worst_cos:.6} max_rel={worst_rel:.4} ffn_ran={ffn_ran_all} \
-                 (pass+swa{DEV_WINDOW}+cap50) ms={ms}"
+                 chain_exact={chain_exact} (pass+swa{DEV_WINDOW}+cap50) ms={ms}"
             ),
         );
     }
@@ -3678,21 +3628,6 @@ fn probe_attn(stream: &sk::SyclStream, name: &str, variant: &str, started: Insta
             let res = unsafe {
                 match v {
                     "v1" => sk::flash_attn_prefill_usm_raw(
-                        stream,
-                        qb.as_ptr(),
-                        kb.as_ptr(),
-                        vb.as_ptr(),
-                        ob.as_mut_ptr(),
-                        AT_HEADS as u32,
-                        AT_KV_HEADS as u32,
-                        AT_HEAD_DIM as u32,
-                        AT_MAX_CTX as u32,
-                        AT_PREFILL_BASE as u32,
-                        AT_PREFILL_NEW as u32,
-                        window,
-                        softcap,
-                    ),
-                    "v2" => sk::flash_attn_prefill_v2_usm_raw(
                         stream,
                         qb.as_ptr(),
                         kb.as_ptr(),
@@ -4818,8 +4753,8 @@ pub fn run_parent() -> anyhow::Result<()> {
 /// fail-closed; `probe_status_to_verdict` leaves those `None`, so they are forced
 /// here), everything else through [`probe_status_to_verdict`] (`OK` ⇒
 /// `Some(true)`; `MISCOMPUTE` / `KERNEL_ERR` / `SLOW` ⇒ `Some(false)`). This is
-/// what finally banks the SYCL `fused:*` / `matvec:*` / `matvecb:*` / `attn:*` /
-/// `matvec_f16in:*` verdicts — previously the SYCL harness printed them but
+/// what finally banks the SYCL `fused:*` / `matvec:*` / `matvecb:*` / `attn:*`
+/// verdicts — previously the SYCL harness printed them but
 /// nothing persisted them. `xmx:gemm` is intentionally skipped: it is banked by
 /// the dedicated in-process [`collect_xmx_verdict`], so excluding it here keeps a
 /// single source of truth for that key.

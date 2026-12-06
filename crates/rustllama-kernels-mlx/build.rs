@@ -638,12 +638,17 @@ fn command_ok(cmd: &str) -> bool {
 /// can resolve it at runtime (Windows' DLL search + Unix's `$ORIGIN` /
 /// `@loader_path` rpath all start from the executable's directory).
 ///
-/// OUT_DIR ≈ `<workspace>/target/{profile}/build/<crate>-<hash>/out`, so
-/// the profile directory is OUT_DIR's 3rd ancestor (`out` → `<hash>` →
-/// `build` → `{profile}`).
+/// The profile directory is the parent of the `build` directory OUT_DIR sits under:
+/// `target/{profile}/build/<crate>-<hash>/out` in cargo's classic layout,
+/// `target/{profile}/build/<crate>/<hash>/out` in the newer one — a fixed ancestor
+/// count picked `build/` itself there, and the binary kept loading a stale library.
 fn copy_shared_lib_next_to_binaries(out_path: &std::path::Path, name: &str) {
     let src = out_path.join(name);
-    if let Some(profile_dir) = out_path.ancestors().nth(3) {
+    let profile_dir = out_path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|b| b.parent());
+    if let Some(profile_dir) = profile_dir {
         for sub in &["", "examples", "deps"] {
             let dest_dir = profile_dir.join(sub);
             if !dest_dir.exists() {

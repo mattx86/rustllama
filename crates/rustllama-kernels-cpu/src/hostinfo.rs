@@ -34,6 +34,11 @@ impl HostCpu {
     }
 }
 
+/// Worker threads in the CPU kernels' (rayon) pool.
+pub fn pool_threads() -> usize {
+    rayon::current_num_threads()
+}
+
 /// Probe the host (cheap; no caching needed).
 pub fn detect() -> HostCpu {
     let logical = std::thread::available_parallelism()
@@ -217,6 +222,8 @@ fn os_cores() -> (Option<usize>, Option<usize>) {
         // each core has exactly one distinct thread-siblings list (SMT siblings share it)
         let mut lists = std::collections::HashSet::new();
         let mut capacity: Vec<(String, u32)> = Vec::new();
+        // Arm: each core's type from its MIDR (implementer, part number)
+        let mut midr: Vec<(String, Option<u32>)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir("/sys/devices/system/cpu") {
             for e in rd.flatten() {
                 let n = e.file_name();
@@ -236,18 +243,37 @@ fn os_cores() -> (Option<usize>, Option<usize>) {
                         capacity.push((sib.clone(), c));
                     }
                 }
+                if let Ok(m) = std::fs::read_to_string(p.join("regs/identification/midr_el1")) {
+                    let m = u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok();
+                    midr.push((sib.clone(), m.and_then(|m| arm_core_rank(m as u32))));
+                }
                 lists.insert(sib);
             }
         }
         let physical = (!lists.is_empty()).then_some(lists.len());
-        let perf = capacity.iter().map(|c| c.1).max().and_then(|top| {
-            let big: std::collections::HashSet<&String> = capacity
-                .iter()
-                .filter(|c| c.1 == top)
-                .map(|c| &c.0)
-                .collect();
+        // cores of the top class, if not every core is in it
+        let top_class = |cls: &[(String, u32)]| {
+            let top = cls.iter().map(|c| c.1).max()?;
+            let big: std::collections::HashSet<&String> =
+                cls.iter().filter(|c| c.1 == top).map(|c| &c.0).collect();
             (big.len() < lists.len()).then_some(big.len())
-        });
+        };
+        // The core type first: a DGX Spark's GB10 (10 Cortex-X925 + 10 Cortex-A725) may
+        // report every core at the same capacity under ACPI, or the X925s at two capacities
+        // (per-cluster clocks) — either way not "10 big cores". Only when every core's
+        // type is known.
+        let by_type: Option<Vec<(String, u32)>> = (!midr.is_empty() && midr.len() == lists.len())
+            .then(|| {
+                midr.iter()
+                    .map(|(s, r)| r.map(|r| (s.clone(), r)))
+                    .collect()
+            })
+            .flatten();
+        let perf = by_type
+            .as_deref()
+            .and_then(top_class)
+            .or_else(|| top_class(&capacity))
+            .or_else(|| intel_hybrid_p_cores(lists.len()));
         (physical, perf)
     }
     #[cfg(windows)]
@@ -264,6 +290,52 @@ fn os_cores() -> (Option<usize>, Option<usize>) {
     {
         (None, None)
     }
+}
+
+/// An Arm core's performance class from its MIDR_EL1 (Arm Ltd. designs only; `None` for
+/// any other part, so a host with an unknown core type is not classified): 3 = the X
+/// series, 2 = the A7x "big" cores and the Neoverse server cores, 1 = the A5x "little" ones.
+#[cfg(target_os = "linux")]
+fn arm_core_rank(midr: u32) -> Option<u32> {
+    let (imp, part) = (midr >> 24, (midr >> 4) & 0xfff);
+    if imp != 0x41 {
+        return None;
+    }
+    match part {
+        // Cortex-X1, X1C, X2, X3, X4, X925
+        0xd44 | 0xd4c | 0xd48 | 0xd4e | 0xd82 | 0xd85 => Some(3),
+        // Cortex-A75, A76, A77, A78, A78C, A710, A715, A720, A725; Neoverse N1, V1, N2, V2
+        0xd0a | 0xd0b | 0xd0d | 0xd41 | 0xd4b | 0xd47 | 0xd4d | 0xd81 | 0xd87 | 0xd0c | 0xd40
+        | 0xd49 | 0xd4f => Some(2),
+        // Cortex-A53, A55, A510, A520
+        0xd03 | 0xd05 | 0xd46 | 0xd80 => Some(1),
+        _ => None,
+    }
+}
+
+/// P-cores of an Intel hybrid part on Linux: the `cpu_core` PMU lists the P-cores' logical
+/// CPUs (`cpu_atom` the E-cores'); SMT siblings collapse to one core. `None` elsewhere.
+#[cfg(target_os = "linux")]
+fn intel_hybrid_p_cores(physical: usize) -> Option<usize> {
+    let list = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok()?;
+    let mut cores = std::collections::HashSet::new();
+    for part in list.trim().split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?),
+            None => {
+                let a = part.parse::<usize>().ok()?;
+                (a, a)
+            }
+        };
+        for cpu in a..=b {
+            let sib = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+            ))
+            .ok()?;
+            cores.insert(sib.trim().to_string());
+        }
+    }
+    (!cores.is_empty() && cores.len() < physical).then_some(cores.len())
 }
 
 #[cfg(windows)]

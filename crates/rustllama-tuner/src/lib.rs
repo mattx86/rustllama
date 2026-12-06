@@ -573,13 +573,6 @@ pub const VERDICT_FUSED_GATE_UP_PREFIX: &str = "fused:";
 /// regardless of any verdict (fail-closed by construction on the incident
 /// conditions). Fail-closed: a missing key ⇒ OFF.
 pub const VERDICT_MOE_GATE_UP_COHERENT_PREFIX: &str = "moe:gate_up_coherent:";
-/// Per-dtype F16-activation (mixed-precision) packed matvec. Keys are
-/// `matvec_f16in:<dtype>`, banked by the SYCL `probe_matvec_f16in` probes —
-/// graded vs an f16-activation-roundtrip reference (so the probe grades kernel
-/// correctness, not the inherent f16 loss) AND perf-gated (`SLOW` ⇒ fail). Backs
-/// `accel::mixed_precision_matvec_enabled`. Lossy, so it auto-enables ONLY where
-/// correct AND faster than the f32-activation matvec.
-pub const VERDICT_MATVEC_F16IN_PREFIX: &str = "matvec_f16in:";
 /// GPU-resident sampler pipeline (penalty → temp+softmax → top-k → draw). A
 /// correctness-AND-perf verdict banked by `collect_sampler_gpu_verdict`: ON only
 /// where the GPU chain matches the CPU sampler AND is faster. Backs

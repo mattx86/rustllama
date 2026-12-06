@@ -205,7 +205,9 @@ commands in the chat REPL/TUI mirror this verb set):
 - `generate` / `embed` — one-shot `/v1/completions` / `/v1/embeddings`.
 - `model` — `list|pull|rm|use|inspect|load|unload|default|bench`. `use` sets the
   config default; `load`/`unload`/`default` manage the *running server's* loaded
-  set (can't `unload` the current default). `bench` = synthetic prefill+decode.
+  set (can't `unload` the current default). `bench` = synthetic prefill+decode;
+  `--backend auto|cpu|cuda|sycl|metal|npu` measures ONE backend (the others' dispatch
+  switched off; fails rather than measuring another device), `--threads` the CPU pool.
 - `config` — manage the on-disk config.
 - `tune` — autotuner. `tune --all` runs every sweep (coordinate-descent),
   including the `--validate-kernels` stage (Stage 1c): it runs the GPU kernel
@@ -235,6 +237,10 @@ commands in the chat REPL/TUI mirror this verb set):
   `npu:amd_{matmul_f32,faster_than_gpu}` for AMD, set by `tune
   --validate-kernels`) — no hardcoded CUDA-first gate, fail-closed off NPU HW.
   Also reports per-device `xmx_capable` (Intel XMX/DPAS capability).
+  `--kernel-bench` is the builtin kernel benchmark for every arch / backend: each
+  weight format's decode matvec and `--tokens` prefill GEMM on synthetic 4096x4096
+  weights through the forward pass's own dispatch, plus the CPU attention kernels
+  (µs, GB/s, GOPS); `--backend` / `--formats` / `--threads` select.
 - `gui` — launch the native egui GUI. `lsp` — LSP bridge over stdio. `version`.
 
 ## Config & server
@@ -477,10 +483,58 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   Q4_K / Q6_K a per-256 one with the sub-block scales inside the integer dot (int32 across
   the super-block). The batched matvec runs as one GEMM over the chunk (row blocks across
   the pool, token tiles of 4). Qwen3-0.6B Q8_0 on a 10-core Broadwell: pp512 12.0 -> 2.16 s.
+  Twelve formats: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL (per-32 activation scale), Q4_K,
+  Q5_K, Q6_K, Q3_K, Q2_K, IQ4_XS (per-256). The matvec and the prefill GEMM are graded
+  apart (`cpu:w8a8:<fmt>` / `cpu:w8a8_gemm:<fmt>`): a format can win one and lose the
+  other. x86 runs a four-row matvec form (one activation load serves four rows;
+  `RUSTLLAMA_CPU_ROWS4=0` = one row at a time, only float summation order differs). On x86
+  IQ4_XS takes its activation in a PAIR16 layout (`Fmt::act_pair16`: each 64 codes'
+  middle 16-byte groups swapped, so a 32-byte load lines up with the low / high nibbles of
+  one 16-byte weight load — no shuffle a pair; the scales come pre-split even / odd), a
+  third activation slot beside the per-32 and per-256 ones (`Q8Act::fits` checks the
+  layout): IQ4_XS one thread 8.4 -> 11.7 G weights/s. q/k/v and gate/up run as ONE
+  multi-matrix call over one quantized activation (`matvec_tensors_multi`, up to 4).
+  LOADER RULE: where these kernels run (`q8act::cpu_ok()`), Q5_0 / Q4_1 / Q5_1 / Q2_K /
+  Q3_K / IQ4_XS / IQ4_NL tensors stay raw at every size — the "fits in L3 → dequantize to
+  F16" rule read 4-6x the bytes per decode and spent ~40 s dequantizing a 4B model.
+  Broadwell 10C, Qwen3-4B decode vs llama.cpp: Q2_K 17.7 / 14.4, Q3_K_M 14.2 / 12.7,
+  IQ4_XS 13.3 / 10.8, Q4_K_M 12.1 / 12.0, Q4_0 12.5 / 13.6; 0.6B Q8_0 43.8 / 41.6.
+- `RUSTLLAMA_CPU_SPIN_POOL=0` — the CPU decode matvecs back on rayon (default:
+  `spin_pool.rs`, a persistent pool whose workers spin ~500 us then park, joining an
+  epoch per call — rayon's wake-up and join cost ~10 us a call, ~3 calls a layer).
+  Broadwell 10C decode: 0.6B 36.9 -> 43.9 tok/s, 4B Q4_K_M 11.2 -> 12.1. One caller at a
+  time (a second request, a nested call or a rayon worker takes rayon — same tasks, same
+  bits). `RUSTLLAMA_CPU_SPIN_THREADS=<n>` sizes it; default the rayon pool's size capped
+  at the PERFORMANCE cores on a hybrid CPU (`hostinfo::detect().performance`): Windows
+  from `EfficiencyClass`, Linux from the Intel hybrid `cpu_core` PMU's cpulist, Arm big /
+  LITTLE from each core's MIDR (X-series > A7x / Neoverse > A5x — so a DGX Spark's 10
+  X925 + 10 A725 decode on the X925s) or `cpu_capacity`. A one-token matvec ends with its
+  slowest task: 6P + 8E laptop, Qwen3-0.6B decode 33.4 tok/s on six threads, 29.4 on all
+  twenty. Prefill's GEMMs stay on rayon, every core.
 - `RUSTLLAMA_CPU_ATTN_TILED=0` — CPU GQA attention back on the per-head flash kernels
   (default where head_dim % 32 == 0: `attn_tiled.rs` — the KV group's query rows share each
   64-key tile, two rows a pass, scores / softmax / P·V in registers; decode splits the window
   across threads; AVX2 + NEON; within 1e-5 of the scalar reference).
+- `RUSTLLAMA_SYCL_BLOCK_CHAIN=0` — sync the host once per layer in the SYCL decode block
+  again (default: consecutive DENSE layers CHAIN — each block is only submitted, the
+  residual stays in the block's slab for the next layer (`hidden_on_sycl` in the forward),
+  each layer's K / V row stays in its per-layer slot, and `accel::sycl_decode_chain_drain`
+  — after the layer loop, before a layer the chain cannot take, or in
+  `DecodeKvDrainGuard` on an early exit — waits ONCE and writes the residual and every
+  chained layer's host K/V row). The per-layer `q.wait()` + host round trip left the Iris
+  Xe idle ~13 of ~42 ms a token. `doctor --sycl-parity`'s block probe checks two chained
+  layers bit-identical to two unchained ones (`chain_exact`). Qwen3-0.6B Q8_0 decode on an
+  Iris Xe: 24.7 -> 29.4 tok/s. The block's verdict (`attn:dev_resident_block_sycl`) is
+  PERF-gated by `tune --dev-attn` and build-stamped: after a rebuild run it (and
+  `--validate-kernels`) before benching, or the block is off.
+- `RUSTLLAMA_SYCL_MMVQ_ROWS=1|2|4` (rows a work-group, default 2) /
+  `RUSTLLAMA_SYCL_MMVQ_NW=1|2|4` (sub-groups a work-group; default 4 for rows of >= 32
+  sub-group passes, else 2 — the fixed 4 spent short rows on the barrier + combine) — the
+  SYCL MMVQ decode matvecs (Q4_K / Q8_0 / Q6_K). The decode block runs a one-format q/k/v
+  as ONE stacked launch (`rsl_mmvq_run3`, the same bits as three), the FFN down
+  projection adds straight into the residual (no add pass), and
+  `RUSTLLAMA_SYCL_QKV_POST=0` puts the q/k/v bias + head norm + RoPE + mirror writes back
+  on up to nine launches (default: one, a work-group per head row).
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.
