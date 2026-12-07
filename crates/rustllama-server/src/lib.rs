@@ -40,12 +40,16 @@ pub mod history;
 // The data-URI / image_url decoder, now live via `chat.rs`
 // (`decode_image_url` + `ImageUrlError` on the OpenAI multimodal path).
 mod image_url;
+mod mcp;
+mod model_life;
 mod ollama;
 mod rag;
 pub mod reasoning;
 mod rerank;
+mod responses;
 mod result_cache;
 // Byte budget of the embedding / rerank result caches (`[server].result_cache_mb`).
+pub use model_life::{keep_alive_from_json, ModelLoadRequest, ModelLoader, ResolveError};
 pub use result_cache::set_budget_mb as set_result_cache_mb;
 
 /// OpenAI `usage` field — emitted on every non-streaming response and in
@@ -798,6 +802,13 @@ struct Registry {
     /// Monotonic counter used to stamp `ServingModel::last_used` on
     /// each resolve. Always incremented; never reset.
     use_counter: u64,
+    /// Where every model loaded this session came from, by id: what an unloaded one
+    /// (the default included — `default_id` keeps naming it) is loaded again from.
+    sources: HashMap<String, std::path::PathBuf>,
+    /// Keep-alive state per loaded model (see [`model_life`]).
+    life: HashMap<String, model_life::ModelLife>,
+    /// The server's keep-alive (`[server].keep_alive`), for requests without their own.
+    keep_alive: rustllama_config::KeepAlive,
 }
 
 /// Default cap on simultaneously warm-loaded models. Picks a value
@@ -880,6 +891,16 @@ pub struct AppState {
     /// `0` means "never had a request"; the task waits for at least
     /// one before considering refine.
     pub last_request_secs: Arc<std::sync::atomic::AtomicU64>,
+    /// On-demand model loader (the `serve` startup load; see [`ModelLoader`]). `None`
+    /// in test fixtures: requests then resolve loaded models only.
+    loader: Option<ModelLoader>,
+    /// One model load (or device-memory reclaim) at a time.
+    load_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `/v1/responses` objects kept for `previous_response_id` and GET (bounded).
+    responses: Arc<std::sync::Mutex<responses::ResponseStore>>,
+    /// MCP servers for `mcp` tools on `/v1/responses` (`[[mcp_servers]]`) and their
+    /// live connections. Empty unless `serve` configures it.
+    mcp: Arc<mcp::McpRegistry>,
 }
 
 /// Bundled embedding-model + tokenizer cached in [`AppState::embedding_model`].
@@ -1368,6 +1389,9 @@ impl AppState {
                 default_id,
                 max_loaded,
                 use_counter: 0,
+                sources: HashMap::new(),
+                life: HashMap::new(),
+                keep_alive: rustllama_config::KeepAlive::Forever,
             })),
             cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1381,6 +1405,10 @@ impl AppState {
             reranker_model: None,
             rag_index: Arc::new(tokio::sync::RwLock::new(None)),
             last_request_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            loader: None,
+            load_lock: Arc::new(tokio::sync::Mutex::new(())),
+            responses: Arc::default(),
+            mcp: Arc::default(),
         }
     }
 
@@ -1400,6 +1428,9 @@ impl AppState {
                 default_id: String::new(),
                 max_loaded,
                 use_counter: 0,
+                sources: HashMap::new(),
+                life: HashMap::new(),
+                keep_alive: rustllama_config::KeepAlive::Forever,
             })),
             cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1413,6 +1444,10 @@ impl AppState {
             reranker_model: None,
             rag_index: Arc::new(tokio::sync::RwLock::new(None)),
             last_request_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            loader: None,
+            load_lock: Arc::new(tokio::sync::Mutex::new(())),
+            responses: Arc::default(),
+            mcp: Arc::default(),
         }
     }
 
@@ -1421,6 +1456,18 @@ impl AppState {
     /// with the resolved `--config` flag; tests leave it unset.
     pub fn with_config_path(mut self, path: std::path::PathBuf) -> Self {
         self.config_path = Some(Arc::new(path));
+        self
+    }
+
+    /// The MCP servers `mcp` tools on `/v1/responses` may name: `[[mcp_servers]]`
+    /// (enabled ones), plus a request's own `server_url` where `allow_request_urls`
+    /// (`[server].mcp_request_urls`). Connections open on first use.
+    pub fn with_mcp_servers(
+        mut self,
+        servers: &[rustllama_config::McpServerConfig],
+        allow_request_urls: bool,
+    ) -> Self {
+        self.mcp = Arc::new(mcp::McpRegistry::new(servers, allow_request_urls));
         self
     }
 
@@ -1484,7 +1531,9 @@ impl AppState {
         let mut g = self.inner.write().await;
         g.max_loaded = n;
         if n > 0 {
-            evict_to_fit(&mut g, n);
+            let evicted = evict_to_fit(&mut g, n);
+            drop(g);
+            self.release_models(evicted);
         }
     }
 
@@ -1523,31 +1572,6 @@ impl AppState {
         g.use_counter = g.use_counter.wrapping_add(1);
         model.last_used.store(g.use_counter, Ordering::Release);
         Some(model)
-    }
-
-    /// P11 — resolve a request's `model` string into a serving model plus an
-    /// optional LoRA adapter selection via the OpenAI `"<base>:<adapter>"`
-    /// convention. The WHOLE string is tried as a model name first, so a real
-    /// model named with a `:` still resolves; only on a miss is the string split
-    /// at the LAST `:` into `(base, adapter)` — and that is accepted ONLY when
-    /// `base` resolves AND has `adapter` resident. A `base:adapter` where the
-    /// base is known but the adapter is not returns `None`, so the caller 404s
-    /// on the combined string (never a silent base serve). The explicit request
-    /// `lora` field (handled by the caller) takes precedence over this.
-    pub async fn resolve_with_lora(
-        &self,
-        model_id: Option<&str>,
-    ) -> Option<(ServingModel, Option<String>)> {
-        if let Some(sm) = self.resolve(model_id).await {
-            return Some((sm, None));
-        }
-        let (base, adapter) = model_id?.rsplit_once(':')?;
-        let sm = self.resolve(Some(base)).await?;
-        if sm.engine.has_lora_adapter(adapter) {
-            Some((sm, Some(adapter.to_string())))
-        } else {
-            None
-        }
     }
 
     /// Convenience: snapshot of the current default model. Kept for
@@ -1594,14 +1618,23 @@ impl AppState {
         // get evicted before it's had a chance to handle any request.
         g.use_counter = g.use_counter.wrapping_add(1);
         model.last_used.store(g.use_counter, Ordering::Release);
+        if let Some(cpu) = model.cpu_engine.as_ref() {
+            g.sources
+                .insert(id.clone(), cpu.source_path().to_path_buf());
+        }
+        model_life::touch(&mut g, &id, None);
         let prev = g.models.insert(id.clone(), model);
         if was_empty {
             g.default_id = id;
         }
         let cap = g.max_loaded;
-        if cap > 0 {
-            evict_to_fit(&mut g, cap);
-        }
+        let evicted = if cap > 0 {
+            evict_to_fit(&mut g, cap)
+        } else {
+            Vec::new()
+        };
+        drop(g);
+        self.release_models(evicted);
         prev
     }
 
@@ -1624,6 +1657,7 @@ impl AppState {
                         model first, or stop the server");
         }
         let removed = g.models.remove(model_id);
+        g.life.remove(model_id);
         // If the default was removed (and others remain), promote the next
         // id so a valid default always exists.
         if g.default_id == model_id {
@@ -1698,7 +1732,8 @@ impl AppState {
 /// `resolve()` / `current()` before any potential eviction), so the
 /// engine keeps serving requests that already started against an
 /// evicted entry; only future resolves miss.
-fn evict_to_fit(g: &mut Registry, cap: usize) {
+fn evict_to_fit(g: &mut Registry, cap: usize) -> Vec<ServingModel> {
+    let mut evicted = Vec::new();
     while g.models.len() > cap {
         // Find the LRU non-default entry. The default is pinned
         // because promoting the next-LRU to default mid-eviction would
@@ -1718,8 +1753,10 @@ fn evict_to_fit(g: &mut Registry, cap: usize) {
             // Only the default model remains — nothing more to evict.
             break;
         };
-        g.models.remove(&victim_id);
+        g.life.remove(&victim_id);
+        evicted.extend(g.models.remove(&victim_id));
     }
+    evicted
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1853,6 +1890,13 @@ pub fn router_with_cors(state: AppState, cors_origins: &[String]) -> Router {
         .route("/v1/score", post(decide::sequence_score))
         // Anthropic Messages API — Claude Code, anthropic-sdk-* clients.
         .route("/v1/messages", post(anthropic::messages))
+        // OpenAI Responses API, translated onto the chat path.
+        .route("/v1/responses", post(responses::create))
+        .route(
+            "/v1/responses/:id",
+            get(responses::get).delete(responses::delete),
+        )
+        .route("/v1/responses/:id/input_items", get(responses::input_items))
         // Ollama-compatibility surface. Editors that target localhost:11434
         // (Continue.dev, ZED, llama-vscode, Cline, ...) speak this shape.
         .route("/api/tags", get(ollama::tags))
@@ -2562,6 +2606,35 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
         }
     }
 
+    // The server's own loader (`cli::serve` installs it) is the startup load, so a model
+    // loaded here gets what the config gives one at startup — `[inference].ctx_size` and
+    // the auto-context VRAM fit (this path took the model's whole trained window: a 4B
+    // model asked for 32K and 7 GB of an 8 GB card), the KV type, mmproj / kv-bias, the
+    // engine choice — with the request's overrides on top. What follows is the
+    // loader-less fallback (test fixtures).
+    if state.has_model_loader() {
+        let load = ModelLoadRequest {
+            path: path.clone(),
+            ctx_size: req.ctx_size,
+            batch_size: req.batch_size,
+            kv_dtype: req.kv_dtype.clone().filter(|s| !s.is_empty()),
+        };
+        let serving = match state.load_with_loader(load).await {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("load model {}: {e}", path.display()),
+                )
+                    .into_response();
+            }
+        };
+        let model_id = serving.model_id.clone();
+        state.note_source(&model_id, path.clone()).await;
+        let prev = state.upsert(serving).await;
+        return load_model_response(&state, model_id, prev).await;
+    }
+
     // Model-card-driven ctx_size: an explicit non-zero `ctx_size` is honored
     // as-is; otherwise (unset, or the `0` AUTO sentinel) derive the window from
     // what the model was trained for, capped by the engine's auto resolver
@@ -3142,6 +3215,16 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     // start) so the displaced entry's `Arc`s stay alive until those
     // requests drain.
     let prev = state.upsert(new_serving).await;
+    load_model_response(&state, model_id, prev).await
+}
+
+/// `POST /v1/models/load`'s reply once `model_id` is in the registry (`prev`: the entry
+/// it replaced).
+async fn load_model_response(
+    state: &AppState,
+    model_id: String,
+    prev: Option<ServingModel>,
+) -> Response {
     // After upsert, current always has SOMETHING — even if the
     // registry was empty before, `upsert` promotes the new model to
     // default automatically.
@@ -3161,6 +3244,8 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
     } else {
         tracing::info!(model = %model_id, "model loaded");
     }
+    // The entry this load replaced: its memory goes back once its requests finish.
+    state.release_models(prev.into_iter().collect());
     Json(LoadModelResponse {
         model_id,
         previous_model_id,
@@ -4502,11 +4587,9 @@ async fn unload_model(State(state): State<AppState>, Json(req): Json<UnloadReque
             // clone alive until they finish, then drop it off this path too.
             // Then sweep the tensor-dedup table: its weak entries for the dropped
             // weights would otherwise keep their (owned) allocations resident.
-            tokio::task::spawn_blocking(move || {
-                drop(removed);
-                rustllama_engine::dedup_sweep();
-                rustllama_engine::trim_host_heap();
-            });
+            // Once its last request is done: the dedup sweep, its device weight copies
+            // (VRAM stayed held until the next load before), the heap trim.
+            state.release_models(vec![removed]);
             Json(UnloadResponse {
                 unloaded: req.model,
             })
@@ -6039,6 +6122,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<CapabilitiesRespons
             "/v1/rerank",
             "/v1/models",
             "/v1/messages",
+            "/v1/responses",
             "/v1/metrics",
             "/v1/lan_info",
             "/v1/capabilities",

@@ -191,10 +191,8 @@ impl ToolCallStreamGrammar {
         match body.step(b) {
             BodyStep::Accept => Step::Accept,
             BodyStep::Done => {
-                // Body's closing `}` was just consumed. Now we need
-                // exactly `</tool_call>` to follow (whitespace not
-                // allowed between body and the close marker — the
-                // standard templates don't emit any).
+                // Body's closing `}` was just consumed. Now
+                // `</tool_call>` must follow, after optional whitespace.
                 self.state = State::AfterBody;
                 self.marker_buf.clear();
                 self.completed = self.completed.saturating_add(1);
@@ -208,10 +206,15 @@ impl ToolCallStreamGrammar {
     }
 
     fn step_after_body(&mut self, b: u8) -> Step {
-        // Strict prefix match against CLOSE: only the next-expected byte
-        // is acceptable. (Standard chat templates emit the close marker
-        // immediately after the body's `}`; we don't allow whitespace
-        // between them, matching what the templates produce.)
+        // Whitespace between the body's `}` and the close marker: Qwen2.5 /
+        // Qwen3's templates render `}\n</tool_call>`, and their vocab has
+        // `"}}\n` as ONE token — refusing the newline refused the token the
+        // model wanted at the end of every call's arguments.
+        if self.marker_buf.is_empty() && is_ws(b) {
+            return Step::Accept;
+        }
+        // Then a strict prefix match against CLOSE: only the next-expected
+        // byte is acceptable.
         let pos = self.marker_buf.len();
         if pos >= CLOSE.len() {
             self.state = State::Invalid;
@@ -563,16 +566,39 @@ mod tests {
     }
 
     #[test]
+    fn accepts_whitespace_before_close_marker() {
+        // Qwen's template form: a newline between the body and the marker.
+        let mut g = ToolCallStreamGrammar::new(one_tool());
+        assert!(drive(
+            &mut g,
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n</tool_call>"
+        ));
+        assert!(g.can_terminate_now());
+        // Not inside the marker, though.
+        let mut g = ToolCallStreamGrammar::new(one_tool());
+        assert!(!drive(
+            &mut g,
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}</tool _call>"
+        ));
+    }
+
+    #[test]
     fn rejects_extra_chars_after_close_marker() {
-        // After the body's `}`, only the exact bytes of `</tool_call>`
-        // are accepted. A space between the body and the marker breaks
-        // the strict template shape and rejects.
+        // After the body's `}`, only whitespace and then the exact bytes of
+        // `</tool_call>` are accepted (whitespace: see
+        // `accepts_whitespace_before_close_marker`). Anything else rejects.
         let mut g = ToolCallStreamGrammar::new(one_tool());
         let ok = drive(
             &mut g,
-            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"P\"}} </tool_call>",
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"P\"}} x</tool_call>",
         );
         assert!(!ok);
+        let mut g = ToolCallStreamGrammar::new(one_tool());
+        let ok = drive(
+            &mut g,
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"P\"}}</tool_call>>",
+        );
+        assert!(ok, "text after the call is outside it again");
     }
 
     #[test]

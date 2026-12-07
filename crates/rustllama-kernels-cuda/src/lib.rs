@@ -10323,6 +10323,37 @@ impl CudaMatvecCache {
         self.d_pos = None;
     }
 
+    /// Free everything this cache holds on the device but its streams: the weights (as
+    /// [`Self::clear`]), the per-layer K/V mirrors, and the activation / staging / table
+    /// slabs. For when no model is loaded any more (a server's last model unloaded or
+    /// idle-expired): `clear` keeps the mirrors and scratch for the next model — sized
+    /// for the old one, a 32K-context mirror is gigabytes. Every buffer comes back on
+    /// demand. Rows a lazy host cache still lacks are written back first (`clear`, then
+    /// the mirror rebuild); a dropped host cache has already given up its slots.
+    pub fn release_all(&mut self) {
+        self.clear();
+        self.rebuild_attn_mirrors((0, 0, 0, 0), 0);
+        self.attn_kv_ident = Vec::new();
+        self.attn_lazy = Vec::new();
+        self.attn_act = None;
+        self.attn_norms = None;
+        self.step_norms_resident = false;
+        self.x_scratch = None;
+        self.out_scratch = None;
+        self.pinned_out = None;
+        self.ff_scratch = None;
+        self.ptr_scratch = None;
+        self.wt_scratch = None;
+        self.step_kv_stage = None;
+        self.step_kv_table = None;
+        self.step_moe_table = None;
+        self.moe_pf_slab = None;
+        self.moe_pf_tabs.clear();
+        self.prefill_act = None;
+        self.prefill_kv_stage = [None, None];
+        self.prefill_norms = None;
+    }
+
     #[track_caller]
     fn ensure_scratch(
         slot: &mut Option<RawDevBuf>,

@@ -4384,6 +4384,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "qrcode",
+ "reqwest",
  "rusqlite",
  "rustllama-config",
  "rustllama-engine",

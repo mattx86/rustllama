@@ -69,7 +69,7 @@ use rustllama_engine::{ChatMessage, SamplingParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{model_not_found, AppState, ServingModel};
+use crate::{AppState, ServingModel};
 
 // ----- request --------------------------------------------------------------
 
@@ -565,10 +565,11 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
     // unknown `base:adapter` resolves to None here → a clean `model_not_found`
     // 404 (the same error envelope this adapter already uses), never a silent
     // base serve.
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req_model.as_deref()).await
-    else {
-        return model_not_found(req_model.as_deref());
-    };
+    let (serving, lora_model_adapter) =
+        match state.resolve_with_lora(req_model.as_deref(), None).await {
+            Ok(v) => v,
+            Err(e) => return e.into_openai(req_model.as_deref()),
+        };
     // Defense in depth, mirroring `chat::finalize_lora`: re-validate residency
     // before scoping (a 404 on an unknown adapter rather than a base serve).
     if let Some(name) = lora_model_adapter.as_deref() {

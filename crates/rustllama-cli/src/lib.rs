@@ -3932,8 +3932,6 @@ async fn serve(
     vram_only: bool,
     profile: Option<&str>,
 ) -> anyhow::Result<()> {
-    use rustllama_engine::paged_batch::PagedBatchEngine;
-    use rustllama_engine::{ContiguousEngine, Engine};
     use rustllama_server::{AppState, ServingModel};
     use std::net::SocketAddr;
 
@@ -4051,7 +4049,7 @@ async fn serve(
     // the startup log rather than inferred from performance.
     log_backend_selection();
 
-    let bind_addr = ip.unwrap_or(cfg.server.bind_addr);
+    let bind_addr = ip.unwrap_or_else(|| cfg.server.bind_addr.clone());
     let port = port.unwrap_or(cfg.server.port);
     let addr: SocketAddr = format!("{}:{}", authority_host(&bind_addr), port)
         .parse()
@@ -4199,9 +4197,16 @@ async fn serve(
     // P10b: the `[model].eagle_head` / `--eagle-head` companion attaches to the
     // FIRST (default) startup model only. Cloned out of `cfg` like the LoRA path.
     let startup_eagle_path = cfg.model.eagle_head.clone();
+    // Everything the per-model load reads besides the model: kept by the server's
+    // on-demand loader (below), so a model loaded later comes back as at startup.
+    let load_env = ServeLoadEnv {
+        cfg: cfg.clone(),
+        use_fused_decode,
+        concurrency,
+        fork_concurrency,
+        max_pending,
+    };
     for (model_idx, path) in startup_models.iter().enumerate() {
-        // This model's own tuner winners (over the system-wide ones).
-        let tuned_key = rustllama_tuner::model_key(path);
         let startup_lora: Option<&std::path::Path> = if model_idx == 0 {
             startup_lora_path.as_deref()
         } else {
@@ -4212,739 +4217,7 @@ async fn serve(
         } else {
             None
         };
-        // A directory model has no GGUF to merge into (warn + skip below).
-        if startup_lora.is_some() && path.is_dir() {
-            tracing::warn!(
-                model = %path.display(),
-                "--lora / [model].lora ignored: LoRA merge is GGUF-only (this is a model directory)"
-            );
-        }
-        // P10b — the EAGLE head attaches on the contiguous-KV ContiguousEngine only.
-        // Warn (then skip) when the first model routes through the fused-decode
-        // paged engine or is a model directory.
-        if startup_eagle.is_some() && (use_fused_decode || path.is_dir()) {
-            tracing::warn!(
-                model = %path.display(),
-                "--eagle-head / [model].eagle_head ignored: EAGLE speculation \
-                 attaches on the contiguous-KV engine (not the fused-decode paged \
-                 path / a model directory)"
-            );
-        }
-        // Mandatory first-load auto-tune for THIS model, before it loads.
-        // The tune subprocess loads via the GGUF path, so a model DIRECTORY
-        // (MLX / safetensors export) has no GGUF to tune — skip the sweep;
-        // it loads with engine defaults (F32 contiguous KV).
-        if !path.is_dir() {
-            let path = path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                rustllama_server::maybe_first_load_autotune(&path, true)
-            })
-            .await;
-        }
-        // GPU-residency setup for BOTH engines (contiguous + paged). Must run
-        // BEFORE either engine's `LlamaModel::load` (it sets process env read at
-        // load): force `keep_quant_raw` on when a GPU is present so quantized
-        // tensors stay PACKED (the USM/CUDA pre-upload only covers `*Raw`
-        // tensors, and packed matvec is the fast GPU kernel). Without it, sub-L3
-        // tensors dequant to F16 — which has NO CUDA kind — and fall to the CPU
-        // ladder: that was the paged (fused-decode) engine's "GPU idle / CPU-
-        // bound ~15 tok/s" bug (the contiguous branch set this, the paged one
-        // never did). CPU-only serving keeps the config default (F16 is faster
-        // on CPU). `promote_memory_env_from_config` applies the typed
-        // `LoadOptions` (zerocopy / lock-ram / prefill-batched(_hybrid) /
-        // memory-budget / kv-persist / moe-* / ssm) to the accel cells for both.
-        {
-            let gpu_present = rustllama_kernels_sycl::device_count()
-                .map(|n| n > 0)
-                .unwrap_or(false)
-                || rustllama_kernels_cuda::device_count() > 0;
-            if cfg.inference.keep_quant_raw || gpu_present {
-                std::env::set_var("RUSTLLAMA_KEEP_QUANT_RAW", "1");
-                tracing::info!(
-                    gpu_present,
-                    "keep_quant_raw enabled: quantized tensors stay in raw GGUF form \
-                     (packed USM pre-upload + packed GPU matvec; skips F16 dequant)"
-                );
-            }
-            promote_memory_env_from_config(&cfg.inference, &cfg.tuning, &tuned_key);
-        }
-        let loaded_one: (ServingModel, String) = if use_fused_decode {
-            let max_ctx = resolve_config_ctx(cfg.inference.ctx_size, path) as usize;
-            tracing::info!(
-                model = %path.display(),
-                max_ctx,
-                max_slots = concurrency,
-                "loading PagedBatchEngine (fused-decode CB mode)"
-            );
-            // Feature 3b: thread `[inference].max_num_batched_tokens` into the
-            // paged driver. `0` (default) keeps the inline-prefill + separate
-            // batched-decode path; a positive budget turns on the ragged mixed
-            // prefill+decode forward. `RUSTLLAMA_MAX_BATCHED_TOKENS` still wins
-            // (env-over-config) — resolved inside the engine.
-            // #1: honor the EXPLICIT placement config on the paged driver — the
-            // `[inference].n_gpu_layers` override (AUTO/999 ⇒ all-GPU `u32::MAX`;
-            // the MEASURED auto-heat placement is contiguous-engine-only) and the
-            // `[inference].placement.overrides` CPU-force patterns. These install
-            // on the driver thread at `driver_loop` start.
-            let paged_n_gpu_layers = cfg.inference.n_gpu_layers_override().unwrap_or(u32::MAX);
-            let paged_cpu_force: Vec<String> = cfg
-                .inference
-                .placement
-                .overrides
-                .iter()
-                .filter(|o| o.device.eq_ignore_ascii_case("cpu"))
-                .map(|o| o.pattern.clone())
-                .collect();
-            let paged = PagedBatchEngine::load_with_batched_tokens_and_lora(
-                path,
-                max_ctx,
-                concurrency as u32,
-                cfg.inference.max_num_batched_tokens as usize,
-                startup_lora.filter(|_| !path.is_dir()),
-                paged_n_gpu_layers,
-                paged_cpu_force,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("failed to load fused-decode model {}: {e}", path.display())
-            })?;
-            let model_id = paged.model_id().to_string();
-            let paged = Arc::new(paged);
-            let serving = ServingModel::new_fused_decode_paged(
-                paged,
-                model_id.clone(),
-                max_pending,
-                concurrency,
-            );
-            (serving, model_id)
-        } else {
-            let max_ctx = resolve_config_ctx(cfg.inference.ctx_size, path) as usize;
-            // Cap an AUTO context to what the single GPU (and host RAM) can hold. The
-            // decode KV mirror covers all layers and scales with ctx, so an uncapped 32K
-            // auto window OOMs an 8 GB GPU (the whole mirror lands on one device). Only
-            // bites when ctx_size is the AUTO sentinel (0) — an explicit ctx is
-            // honored as-is — and only on a single active CUDA GPU.
-            let max_ctx = if cfg.inference.ctx_size == 0 {
-                // Host K/V size for the RAM side of the fit, in bytes per 32 elements:
-                // f32 128, f16/bf16 64, Q8_0 33 (a byte per value + a 4-byte scale per
-                // 128-wide row), Q4_0 18 (one ggml block). Any other type is sized as
-                // f32 (conservative).
-                let host_kv_elem = {
-                    let dt =
-                        kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key)
-                            .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string());
-                    host_kv_bytes_per_32(&dt)
-                };
-                let (capped, note) = vram_capped_auto_ctx(max_ctx as u32, path, host_kv_elem);
-                if let Some(note) = note {
-                    tracing::warn!(model = %path.display(), "{note}");
-                }
-                capped as usize
-            } else {
-                max_ctx
-            };
-            tracing::info!(model = %path.display(), max_ctx, "loading CPU engine");
-            // (keep_quant_raw + promote_memory_env were hoisted above the engine
-            // branch so the paged engine gets them too — see the block before
-            // `let loaded_one`.)
-            // Export the autotuned flash-attn-v3 KV_TILE to the env var the
-            // SYCL kernel reads at dispatch time. KEPT as env (justified): the
-            // C++ kernel reads it via `std::getenv` (rsl_kernels.cpp), so it
-            // cannot be threaded through the typed `LoadOptions` without a
-            // kernel-signature change. Only set when the cache holds an entry
-            // AND the user hasn't already set it (user override wins). Missing
-            // cache → leave unset → kernel defaults to 32.
-            if std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none() {
-                if let Some(t) = flash_v3_kv_tile_from_cache_or_default(
-                    cfg.tuning.auto_apply_flash_v3_kv_tile,
-                    &tuned_key,
-                ) {
-                    tracing::info!(applied = t, "tuner cache: applied flash_v3_kv_tile winner");
-                    std::env::set_var("RUSTLLAMA_FLASH_V3_KV_TILE", t.to_string());
-                }
-            }
-            // P19: the ADAPTIVE per-kv_len-bucket KV_TILE winners are read via
-            // the accel globals (NOT the env var — the env carries one value;
-            // the per-bucket tiles are passed to the kernel as the `tile_size`
-            // param). `fa_v3_tile_for(kv_len)` returns the bucket's tile at
-            // dispatch; `[0,0,0]` / no cache ⇒ the kernel's built-in heuristic,
-            // byte-identical. A user-set env var still wins (tile_size 0 ⇒ env).
-            if std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none() {
-                if let Some(b) = flash_v3_kv_tile_by_bucket_from_cache(
-                    cfg.tuning.auto_apply_flash_v3_kv_tile,
-                    &tuned_key,
-                ) {
-                    tracing::info!(
-                        short = b[0],
-                        mid = b[1],
-                        long = b[2],
-                        "tuner cache: applied flash_v3_kv_tile_by_bucket winners"
-                    );
-                    rustllama_engine::set_flash_v3_kv_tiles(b[0], b[1], b[2]);
-                }
-            }
-            // Promote the typed `[inference].flash_attention_kv_min` to the
-            // env var the kernel-dispatch site reads. KEPT as env (justified):
-            // the reader (`llama_arch::flash_kv_len_min`) caches it in a
-            // `OnceLock`, and the tuner's flash-kv-min sweep toggles the env
-            // var per candidate; migrating it to a settable accel cell would
-            // change that measurement semantics, so it stays env for a
-            // behavior-preserving T3. Precedence:
-            //   1. User-set env var (lets the tuner sweep without
-            //      rewriting config).
-            //   2. Tuner cache winner (auto-apply via
-            //      `flash_kv_min_from_cache_or_default`).
-            //   3. The typed config value.
-            if std::env::var_os("RUSTLLAMA_FLASH_KV_LEN_MIN").is_none() {
-                let applied = flash_kv_min_from_cache_or_default(
-                    cfg.inference.flash_attention_kv_min,
-                    cfg.tuning.auto_apply_flash_kv_min,
-                    &tuned_key,
-                );
-                if applied != cfg.inference.flash_attention_kv_min {
-                    tracing::info!(
-                        configured = cfg.inference.flash_attention_kv_min,
-                        applied = applied,
-                        "tuner cache: applied flash_attention_kv_min winner"
-                    );
-                }
-                std::env::set_var("RUSTLLAMA_FLASH_KV_LEN_MIN", applied.to_string());
-            }
-            // Resolve the effective KV dtype from config. If
-            // [inference].k_dtype is set it overrides [inference].kv_dtype;
-            // otherwise it falls back to the homogeneous value. Engine
-            // storage today is a coupled `KvLayer` enum that pairs K and V
-            // into one variant per dtype, so this single dtype reaches the
-            // kernel for both.
-            let k_str = cfg.inference.resolved_kv_dtype();
-            // Tuner-cache override for kv_dtype + kv_cache_layout:
-            // when the user has the corresponding auto_apply flag
-            // on (default) AND a cached winner exists, use that
-            // instead of the config value. Both fall back to the
-            // config string on cache miss / no-SYCL builds, so
-            // fresh installs behave identically to the legacy path.
-            let configured_kv_dtype = k_str.to_string();
-            let cache_kv =
-                kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key);
-            let from_cache = cache_kv.is_some();
-            let applied_kv_dtype_str = cache_kv.unwrap_or_else(|| configured_kv_dtype.clone());
-            if applied_kv_dtype_str != configured_kv_dtype {
-                tracing::info!(
-                    configured = %configured_kv_dtype,
-                    applied = %applied_kv_dtype_str,
-                    "tuner cache: applied kv_dtype winner"
-                );
-            }
-            // Coherence guardrail (1d): auto-downgrade an aggressive
-            // quantized KV cache to f32 when the model isn't
-            // validated for it (no kvbias calibration sidecar) —
-            // prevents the Qwen 2.5 gibberish class silently. When the
-            // dtype came from the tuner CACHE, trust it (force=true): the
-            // tuner already validated the winner via its 0.90 coherence
-            // gate, so a coherent q4_0 winner isn't second-guessed back
-            // to f32. A user-CONFIGURED (non-cache) dtype keeps the strict
-            // guard (force only when RUSTLLAMA_FORCE_QUANT_KV is set).
-            let (safe_kv_dtype_str, kv_guard_warn) = rustllama_config::coherence_safe_kv_dtype(
-                &applied_kv_dtype_str,
-                path,
-                from_cache || rustllama_config::force_quant_kv_from_env(),
-            );
-            if let Some(w) = kv_guard_warn {
-                tracing::warn!("{w}");
-            }
-            // A tuner-cache kv_dtype winner is coherence-gated by the sweep —
-            // now including hybrids (the sweep measures the full grid on them).
-            // Signal the engine's load-time hybrid-KV coercion to honor the
-            // validated dtype verbatim, so the autotune — not a manual env var
-            // — is the authority on quant hybrid KV. Scoped to a non-f32 winner
-            // (nothing to lift otherwise); harmless on non-hybrids, where the
-            // coercion never fires.
-            if from_cache && !safe_kv_dtype_str.eq_ignore_ascii_case("f32") {
-                // T3: typed accel knob (was `set_var("RUSTLLAMA_HYBRID_KV_ANY")`);
-                // read in-process by the engine's load-time hybrid-KV coercion.
-                rustllama_engine::set_hybrid_kv_any(true);
-            }
-            let kv_dtype = parse_kv_dtype(&safe_kv_dtype_str)?;
-
-            let configured_layout = cfg.inference.kv_cache_layout.clone();
-            let applied_layout = kv_cache_layout_from_cache_or_default(
-                cfg.tuning.auto_apply_kv_cache_layout,
-                &tuned_key,
-            )
-            .unwrap_or_else(|| configured_layout.clone());
-            if applied_layout != configured_layout {
-                tracing::info!(
-                    configured = %configured_layout,
-                    applied = %applied_layout,
-                    "tuner cache: applied kv_cache_layout winner"
-                );
-            }
-
-            let applied_page_size = kv_page_size_from_cache_or_default(
-                cfg.inference.kv_page_size,
-                cfg.tuning.auto_apply_kv_page_size,
-                &tuned_key,
-            );
-            if applied_page_size != cfg.inference.kv_page_size {
-                tracing::info!(
-                    configured = cfg.inference.kv_page_size,
-                    applied = applied_page_size,
-                    "tuner cache: applied kv_page_size winner"
-                );
-            }
-            let mut cpu = if path.is_dir() {
-                // MLX / safetensors model DIRECTORY: route through the
-                // format-detecting loader (dequant-to-f16 for MLX). It fixes
-                // F32 contiguous KV, so the GGUF-oriented kv_dtype / layout /
-                // page-size winners resolved above don't apply here.
-                tracing::info!(
-                    model = %path.display(),
-                    "loading model directory via load_auto (MLX / safetensors)"
-                );
-                ContiguousEngine::load_auto(path, max_ctx)
-                    .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
-            } else {
-                ContiguousEngine::load_with_options_layout_page_size_and_lora(
-                    path,
-                    max_ctx,
-                    true,
-                    kv_dtype,
-                    &applied_layout,
-                    applied_page_size,
-                    startup_lora,
-                )
-                .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
-            };
-            // K-cache mean-centering bias sidecar (explicit path
-            // from config, else auto-discovery beside the model).
-            // A malformed / basis-mismatched sidecar fails the
-            // load loudly — a silent skip would quietly degrade
-            // quantized-KV quality instead.
-            cpu.attach_kv_bias(
-                cfg.inference
-                    .kv_bias_path
-                    .as_deref()
-                    .map(std::path::Path::new),
-            )
-            .map_err(|e| anyhow::anyhow!("kv-bias attach failed: {e}"))?;
-            // Vision tower ([model].mmproj): attach post-load so it
-            // composes with the real KV dtype/layout the serve path
-            // chose (the legacy load_with_mmproj entry hardcoded
-            // F32). Placeholder default is the Qwen-VL pad token;
-            // the engine derives the vision start/end wrapper from
-            // the mmproj's projector family.
-            if let Some(mmproj) = cfg.model.mmproj.as_ref() {
-                cpu.attach_mmproj(
-                    mmproj,
-                    "<|image_pad|>",
-                    rustllama_engine::PlaceholderMode::OnePerImage,
-                )
-                .map_err(|e| anyhow::anyhow!("mmproj attach failed: {e}"))?;
-            }
-            cpu.set_prefix_cache(cfg.inference.prefix_cache);
-            let applied_snapshots = prefix_snapshots_from_cache_or_default(
-                cfg.inference.prefix_cache_max_snapshots,
-                cfg.tuning.auto_apply_prefix_cache_max_snapshots,
-                &tuned_key,
-            );
-            if applied_snapshots != cfg.inference.prefix_cache_max_snapshots {
-                tracing::info!(
-                    configured = cfg.inference.prefix_cache_max_snapshots,
-                    applied = applied_snapshots,
-                    "tuner cache: applied prefix_cache_max_snapshots winner"
-                );
-            }
-            cpu.set_prefix_cache_max_snapshots(applied_snapshots as usize);
-            // Consumer-side hooks for the tuner cache: when
-            // `[tuning].auto_apply_*` is true (default) AND the
-            // cache holds an entry for this device + model, the
-            // cached winner overrides the config default. Both
-            // hooks fall back to the config value on cache miss
-            // or no-SYCL builds — backward compat for fresh
-            // installs and mock-mode tests.
-            let model_key = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown-model")
-                .to_string();
-            let applied_batch_size = batch_size_from_cache_or_default(
-                cfg.inference.batch_size,
-                cfg.tuning.auto_apply_batch_size,
-                &tuned_key,
-            );
-            if applied_batch_size != cfg.inference.batch_size {
-                tracing::info!(
-                    configured = cfg.inference.batch_size,
-                    applied = applied_batch_size,
-                    "tuner cache: applied batch_size winner"
-                );
-            }
-            cpu.set_prefill_chunk_size(applied_batch_size as usize);
-            cpu.set_max_tool_iterations(cfg.inference.max_tool_iterations);
-            // X1+D5: collect the speculative / CacheBlend winners and apply
-            // them through the ONE `TunerWinners::apply_to` (shared with the
-            // HTTP model-load path) rather than scattered `cpu.set_*` calls.
-            let mut spec_draft_winner: Option<(std::sync::Arc<dyn rustllama_engine::Engine>, u32)> =
-                None;
-            let mut spec_ngram_winner: Option<rustllama_engine::speculative::NgramDrafterConfig> =
-                None;
-            // F10 — lookahead (Jacobi n-gram-pool) spec winner (takes dispatch
-            // precedence over plain n-gram). Off unless the config enables it.
-            let spec_lookahead_winner: Option<
-                rustllama_engine::speculative::LookaheadDrafterConfig,
-            > = if cfg.inference.speculative_lookahead {
-                tracing::info!(
-                    ngram = cfg.inference.lookahead_ngram,
-                    window = cfg.inference.lookahead_window,
-                    "lookahead / Jacobi speculative decoding enabled (raw-softmax \
-                     sampling; grammar requests fall back to the classic sampler)"
-                );
-                Some(rustllama_engine::speculative::LookaheadDrafterConfig {
-                    ngram: cfg.inference.lookahead_ngram as usize,
-                    window: cfg.inference.lookahead_window as usize,
-                    ..Default::default()
-                })
-            } else {
-                None
-            };
-            if let Some(draft_path) = cfg.inference.speculative_draft_path.as_deref() {
-                // Two-model speculative decoding. The draft loads
-                // with F32 KV (it's small; exactness helps
-                // acceptance) and shares nothing with the target
-                // except the tokenizer — which is verified, not
-                // assumed: accept/reject compares token IDs.
-                let draft_path = std::path::Path::new(draft_path);
-                let draft = ContiguousEngine::load_with_options_and_layout(
-                    draft_path,
-                    max_ctx,
-                    true,
-                    rustllama_engine::KvDtype::F32,
-                    "contiguous",
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to load speculative draft model {}: {e}",
-                        draft_path.display()
-                    )
-                })?;
-                cpu.draft_compatible_with(&draft)
-                    .map_err(|e| anyhow::anyhow!("speculative draft model rejected: {e}"))?;
-                let k = cfg.inference.speculative_draft_k.max(1);
-                spec_draft_winner = Some((
-                    std::sync::Arc::new(draft) as std::sync::Arc<dyn rustllama_engine::Engine>,
-                    k,
-                ));
-                tracing::info!(
-                    draft = %draft_path.display(),
-                    k,
-                    "draft-model speculative decoding enabled (raw-softmax \
-                     sampling; grammar requests fall back to the classic sampler)"
-                );
-            }
-            if cfg.inference.speculative_ngram {
-                spec_ngram_winner = Some(rustllama_engine::speculative::NgramDrafterConfig {
-                    n_match: cfg.inference.ngram_n_match as usize,
-                    n_draft: cfg.inference.ngram_n_draft as usize,
-                    ..Default::default()
-                });
-                tracing::info!(
-                    n_match = cfg.inference.ngram_n_match,
-                    n_draft = cfg.inference.ngram_n_draft,
-                    "n-gram speculative decoding enabled (raw-softmax sampling; \
-                         grammar requests fall back to the classic sampler)"
-                );
-            }
-            // MTP / NextN self-speculation (hybrid + NextN-head models
-            // only; a silent no-op otherwise). Takes precedence over
-            // n-gram at dispatch time when both are enabled. Tuner-cache
-            // winner (gated by auto_apply_speculative_mtp) overrides the
-            // config default; falls back to config on cache miss.
-            let applied_mtp = speculative_mtp_from_cache_or_default(
-                cfg.tuning.auto_apply_speculative_mtp,
-                &tuned_key,
-            )
-            .unwrap_or(cfg.inference.speculative_mtp);
-            if applied_mtp != cfg.inference.speculative_mtp {
-                tracing::info!(
-                    configured = cfg.inference.speculative_mtp,
-                    applied = applied_mtp,
-                    "tuner cache: applied speculative_mtp winner"
-                );
-            }
-            if applied_mtp {
-                tracing::info!(
-                    "MTP / NextN self-speculative decoding enabled (raw-softmax \
-                         sampling; used only on hybrid models with a NextN head; \
-                         grammar requests fall back to the classic sampler)"
-                );
-            }
-            let applied_flash = flash_attention_from_cache_or_default(
-                cfg.tuning.auto_apply_flash_attention,
-                &tuned_key,
-            )
-            .unwrap_or(cfg.inference.flash_attention);
-            if applied_flash != cfg.inference.flash_attention {
-                tracing::info!(
-                    configured = cfg.inference.flash_attention,
-                    applied = applied_flash,
-                    "tuner cache: applied flash_attention winner"
-                );
-            }
-            cpu.set_flash_attention(applied_flash);
-            // CacheBlend recompute ratio for RAG `documents` requests. Tuner
-            // winner (gated by auto_apply_cacheblend) overrides the config
-            // fallback; a tuned 0.0 means the model was too sensitive → off.
-            let applied_cacheblend = cacheblend_ratio_from_cache_or_default(
-                cfg.tuning.auto_apply_cacheblend,
-                &model_key,
-            )
-            .unwrap_or(cfg.inference.cacheblend_recompute_ratio);
-            if applied_cacheblend > 0.0 {
-                tracing::info!(
-                    ratio = applied_cacheblend,
-                    "CacheBlend enabled (non-prefix RAG KV reuse on `documents` requests)"
-                );
-            }
-            // Tree-structured MTP speculation widths (resurrects
-            // `tree_widths_from_cache_or_default`): honor the `tune
-            // --tree-widths` winner (gated by auto_apply_tree_widths) over the
-            // config default. A model with no MTP head ignores it at dispatch.
-            let spec_tree_winner = if cfg.inference.speculative_tree {
-                Some(
-                    tree_widths_from_cache_or_default(
-                        cfg.tuning.auto_apply_tree_widths,
-                        &tuned_key,
-                    )
-                    .unwrap_or_else(|| cfg.inference.speculative_tree_widths.clone()),
-                )
-            } else {
-                None
-            };
-            // Per-model best-drafter winner (Magnitude parity): when the
-            // `tune --spec-strategy` sweep has run for THIS model (keyed by stem)
-            // and auto_apply_spec_strategy is on, it drives the mutual-exclusion
-            // apply (enable the winner, disable the other self-contained drafters).
-            // `None` ⇒ the legacy per-field behavior below is used unchanged.
-            let spec_strategy_winner = spec_strategy_from_cache_or_default(
-                cfg.tuning.auto_apply_spec_strategy,
-                &model_key,
-            );
-            // X1+D5: apply every speculative / CacheBlend winner through the one
-            // shared function. (flash_attention / n_gpu_layers / prefix_cache
-            // are NOT speculative winners and stay as their own direct calls.)
-            rustllama_engine::tuner_apply::TunerWinners {
-                draft: spec_draft_winner,
-                ngram: spec_ngram_winner,
-                lookahead: spec_lookahead_winner,
-                mtp: applied_mtp,
-                tree_widths: spec_tree_winner,
-                spec_strategy: spec_strategy_winner,
-                cacheblend_ratio: Some(applied_cacheblend),
-            }
-            .apply_to(&mut cpu);
-            // T5e — SuffixDecoding (head-free longest-suffix drafter), applied
-            // from the config flag. TODO(T5e follow-up): add SpecStrategy::Suffix
-            // + clear suffix_spec in TunerWinners mutual-exclusion so the per-model
-            // auto-selector can own it; until then it's an independent opt-in flag
-            // (default off), applied here after the winner set.
-            if cfg.inference.speculative_suffix {
-                cpu.set_suffix_speculative(Some(
-                    rustllama_engine::speculative::SuffixDrafterConfig {
-                        n_min_match: cfg.inference.suffix_n_min_match as usize,
-                        n_draft: cfg.inference.suffix_n_draft as usize,
-                        max_match: cfg.inference.suffix_max_match as usize,
-                        q: 0.5,
-                    },
-                ));
-            }
-            // T5d — self-speculative / early-exit (head-free, dense-only). Engages
-            // only on a plain dense model (the engine gates on supports_self_spec).
-            // TODO(T5d follow-up): SpecStrategy::SelfSpec + TunerWinners
-            // mutual-exclusion; hybrid/MLA early-exit.
-            if cfg.inference.speculative_self {
-                cpu.set_self_speculative(Some(rustllama_engine::speculative::SelfSpecConfig {
-                    exit_layer: cfg.inference.self_exit_layer as usize,
-                    n_draft: cfg.inference.self_n_draft as usize,
-                }));
-            }
-            // P10b — attach the EAGLE draft head (companion GGUF) to the FIRST
-            // startup model. Load-time validated against the base; a malformed
-            // head fails the load loudly (fail-closed). Takes precedence over
-            // MTP/NextN + n-gram at dispatch. GGUF-only (a model directory has
-            // no base to match), and gated to dense/MoE at dispatch time.
-            if let Some(ep) = startup_eagle {
-                cpu.attach_eagle_head(ep).map_err(|e| {
-                    anyhow::anyhow!("failed to attach EAGLE head {}: {e}", ep.display())
-                })?;
-                tracing::info!(
-                    eagle_head = %ep.display(),
-                    "EAGLE trained draft-head speculative decoding enabled \
-                     (eagle > MTP > n-gram; grammar requests fall back to the \
-                     classic sampler)"
-                );
-            }
-            // Pull CPU-force patterns from
-            // `[inference].placement.overrides` FIRST — the placement
-            // decision below (VRAM-fit planner + first-load probe)
-            // must exclude pinned tensors from its per-layer byte
-            // counts and its timing. V1 ignores any non-"cpu" device
-            // targets (multi-GPU routing is a later milestone).
-            let cpu_patterns: Vec<String> = cfg
-                .inference
-                .placement
-                .overrides
-                .iter()
-                .filter(|o| o.device.eq_ignore_ascii_case("cpu"))
-                .map(|o| o.pattern.clone())
-                .collect();
-            if !cpu_patterns.is_empty() {
-                tracing::info!(
-                    n_patterns = cpu_patterns.len(),
-                    "placement.overrides: pinning {} pattern(s) to CPU",
-                    cpu_patterns.len(),
-                );
-            }
-            cpu.set_cpu_force_patterns(cpu_patterns);
-            // CPU/GPU placement, chosen by precedence:
-            //   1. HARD device-tier guardrail (`cpu_enabled=false` /
-            //      `vram_only`): measured-perf heat placement (VRAM-fit
-            //      fallback pre-tune) that REFUSES the load on overflow;
-            //   2. else an explicit `[inference].n_gpu_layers` override
-            //      (any value other than the AUTO sentinel), honored only
-            //      when the GPU tier is enabled;
-            //   3. else a flat placement winner cached for this
-            //      (device, model) from `rustllama tune --placement`;
-            //   4. else AUTO: measured-perf heat placement, which subsumes
-            //      the flat layer cutoff + the MoE experts→CPU split and
-            //      falls back to the VRAM-fit planner before the tune has
-            //      measured this device.
-            let cached_placement = cfg
-                .tuning
-                .auto_apply_placement
-                .then(|| placement_cache_lookup(&model_key))
-                .flatten();
-            // An explicit user override is honored only while the GPU tier is
-            // enabled; `gpu_enabled=false` forces the all-CPU auto path.
-            let override_n = if cfg.inference.gpu_enabled {
-                cfg.inference.n_gpu_layers_override()
-            } else {
-                None
-            };
-            // Device-tier options for the placement planner. `cpu_enabled` /
-            // `gpu_enabled` / `vram_only` come from config (already overridden
-            // by the `serve --no-cpu` / `--no-gpu` / `--vram-only` flags above).
-            let placement_opts = rustllama_engine::placement_auto::AutoPlacementOpts {
-                cpu_enabled: cfg.inference.cpu_enabled,
-                gpu_enabled: cfg.inference.gpu_enabled,
-                vram_only: cfg.inference.vram_only,
-                ..Default::default()
-            };
-            // `cpu_enabled = false` (GPU-only) and `vram_only` are HARD
-            // device-tier constraints: run the planner and REFUSE the load
-            // when the model doesn't satisfy them, instead of silently
-            // spilling weights to the CPU / host RAM.
-            let force_gpu_fit = !cfg.inference.cpu_enabled || cfg.inference.vram_only;
-            let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline() {
-                // Phase B: pipeline parallelism explicitly requested. Run the heat
-                // planner, whose pp branch splits the layers (and their per-stage KV
-                // mirror) into contiguous per-GPU stages and installs the MultiGpuPlan.
-                // This takes PRECEDENCE over a cached per-tensor n_gpu_layers winner
-                // (which bypasses auto_place_heat and left the stage plan uninstalled —
-                // the bug that kept GPU1 idle): pp makes every layer GPU-resident across
-                // stages. On <2 GPUs the pp branch finds no stage plan and falls through
-                // inside auto_place_heat to the single-device planner, so this is a safe
-                // no-op on one GPU.
-                let decision = cpu.auto_place_heat(&placement_opts);
-                if let Some(err) = &decision.placement_error {
-                    anyhow::bail!("pipeline placement failed for {}: {err}", path.display());
-                }
-                tracing::info!(
-                    model = %model_key,
-                    n_gpu_layers = decision.n_gpu_layers,
-                    total_layers = decision.total_layers,
-                    pipeline = rustllama_models::accel::multi_gpu_plan_active(),
-                    reason = %decision.reason,
-                    "multi-GPU pipeline placement",
-                );
-                decision.n_gpu_layers
-            } else if force_gpu_fit {
-                let decision = cpu.auto_place_heat(&placement_opts);
-                if decision.vram_only_noop {
-                    tracing::warn!(
-                        "vram_only requested but this host has no separate dedicated VRAM \
-                         (unified-memory GPU / CPU-only) — vram_only is a no-op; weights use \
-                         the normal RAM/USM residency path"
-                    );
-                }
-                if let Some(err) = &decision.placement_error {
-                    anyhow::bail!("model placement failed for {}: {err}", path.display());
-                }
-                tracing::info!(
-                    n_gpu_layers = decision.n_gpu_layers,
-                    total_layers = decision.total_layers,
-                    cpu_enabled = cfg.inference.cpu_enabled,
-                    vram_only = cfg.inference.vram_only,
-                    reason = %decision.reason,
-                    "device-tier placement (cpu_enabled/vram_only guardrail)",
-                );
-                decision.n_gpu_layers
-            } else if let Some(n) = override_n {
-                tracing::info!(
-                    model = %model_key,
-                    applied = n,
-                    "explicit [inference].n_gpu_layers override (bypassing auto placement)"
-                );
-                n
-            } else if let Some(n) = cached_placement {
-                tracing::info!(
-                    model = %model_key,
-                    applied = n,
-                    "tuner cache: applied n_gpu_layers winner"
-                );
-                n
-            } else {
-                // AUTO (the zero-config default): measured-perf heat placement.
-                // Installs a per-tensor device plan when the tune has measured
-                // this device; otherwise falls back to the VRAM-fit planner
-                // (fit the model + KV cache into GPU VRAM, spill the coldest
-                // layers to CPU/RAM). GPU VRAM is real added capacity
-                // (integrated GPUs included).
-                let decision = cpu.auto_place_heat(&placement_opts);
-                tracing::info!(
-                    n_gpu_layers = decision.n_gpu_layers,
-                    total_layers = decision.total_layers,
-                    device_global_mem_bytes = decision.device_global_mem_bytes,
-                    effective_budget_bytes = decision.effective_budget_bytes,
-                    gpu_resident_bytes = decision.gpu_resident_bytes,
-                    reason = %decision.reason,
-                    "auto placement: measured-perf heat plan (VRAM-fit fallback pre-tune)",
-                );
-                decision.n_gpu_layers
-            };
-            cpu.set_n_gpu_layers(applied_n_gpu_layers);
-            let id = cpu.model_id().to_string();
-            let cpu = Arc::new(cpu);
-            // Pre-upload packed-quant weights to USM on a blocking-
-            // pool thread so the first chat doesn't pay the lazy
-            // weight-cache miss cost. No-op when SYCL is disabled or
-            // no GPU is visible — won't block startup on CPU-only.
-            cpu.warmup_for_sycl_async().await;
-            let serving = ServingModel {
-                engine: cpu.clone() as Arc<dyn Engine>,
-                cpu_engine: Some(cpu),
-                model_id: id.clone(),
-                gate: ServingModel::new_gate(),
-                scheduler: ServingModel::new_scheduler(),
-                pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                max_pending,
-                last_used: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                multi: None,
-            }
-            // P9: `fork_concurrency` (not the raw `concurrency`) — an automatic
-            // fallback to contiguous stays single-flight so the default-on flip
-            // never regresses the single user's memory.
-            .with_concurrency(fork_concurrency);
-            (serving, id)
-        };
+        let loaded_one = load_serve_model(&load_env, path, startup_lora, startup_eagle).await?;
         loaded_startup.push(loaded_one);
     }
     if startup_models.is_empty() {
@@ -4960,6 +4233,12 @@ async fn serve(
     // (0 keeps the "unlimited registry" semantics).
     // Byte budget of the embedding / rerank result caches (0 disables them).
     rustllama_server::set_result_cache_mb(cfg.server.result_cache_mb);
+    // Where each startup model came from: an idle-expired one is loaded from here again.
+    let startup_sources: Vec<(String, std::path::PathBuf)> = loaded_startup
+        .iter()
+        .zip(startup_models.iter())
+        .map(|((_, id), path)| (id.clone(), path.clone()))
+        .collect();
     let (state, model_id_for_record): (AppState, Option<String>) = if loaded_startup.is_empty() {
         (
             AppState::empty(
@@ -4989,6 +4268,32 @@ async fn serve(
         }
         (state, Some(record_id))
     };
+    let state = state.with_mcp_servers(&cfg.mcp_servers, cfg.server.mcp_request_urls);
+    for s in cfg.mcp_servers.iter().filter(|s| s.enabled) {
+        tracing::info!(
+            server = %s.label,
+            transport = if s.url.is_empty() { "stdio" } else { "http" },
+            require_approval = %s.require_approval,
+            "MCP server configured for /v1/responses mcp tools"
+        );
+    }
+    // On-demand loading and keep-alive (Ollama's `keep_alive`): a request naming a model
+    // that is not loaded — any cached one, or one the keep-alive unloaded, the default
+    // included — loads it through the startup load above; `[server].keep_alive` (default
+    // never) and each request's own unload idle models.
+    let state = state.with_model_loader(serve_model_loader(
+        load_env.clone(),
+        startup_models.first().cloned(),
+        startup_lora_path.clone(),
+        startup_eagle_path.clone(),
+    ));
+    for (id, path) in startup_sources {
+        state.note_source(&id, path).await;
+    }
+    if let Some(ka) = rustllama_config::parse_keep_alive(&cfg.server.keep_alive) {
+        state.set_default_keep_alive(ka).await;
+    }
+    state.spawn_keep_alive_reaper();
     // Open the sqlite-backed conversations store so `/api/conversations`
     // becomes functional and the CLI's `conv` subcommands have data to
     // read. Failures here are non-fatal — the server still serves chats
@@ -5240,6 +4545,808 @@ async fn serve(
 /// Format a host for use in a URL / socket authority: bracket a bare
 /// IPv6 literal (`::1` → `[::1]`), pass IPv4 / hostnames / already-
 /// bracketed forms through unchanged.
+/// What `serve`'s per-model load reads besides the model itself. The server's on-demand
+/// loader keeps a copy, so a model loaded after startup — by a request naming it, after
+/// the keep-alive unloaded it, or through `POST /v1/models/load` — is loaded exactly as a
+/// startup model is (that endpoint had its own load path, which took a model's whole
+/// trained window: 32K and 7 GB of an 8 GB card for a 4B model).
+#[derive(Clone)]
+struct ServeLoadEnv {
+    cfg: rustllama_config::Config,
+    use_fused_decode: bool,
+    concurrency: usize,
+    fork_concurrency: usize,
+    max_pending: usize,
+}
+
+/// Load one model the way `serve` does at startup: the first-load autotune, the
+/// GPU-residency env, then the paged or contiguous engine with every config and tuner
+/// knob applied. `startup_lora` / `startup_eagle`: the default model's merge-at-load
+/// adapter and EAGLE head.
+async fn load_serve_model(
+    env: &ServeLoadEnv,
+    path: &std::path::PathBuf,
+    startup_lora: Option<&std::path::Path>,
+    startup_eagle: Option<&std::path::Path>,
+) -> anyhow::Result<(rustllama_server::ServingModel, String)> {
+    use rustllama_engine::paged_batch::PagedBatchEngine;
+    use rustllama_engine::{ContiguousEngine, Engine};
+    use rustllama_server::ServingModel;
+    use std::sync::Arc;
+    let cfg = &env.cfg;
+    let (use_fused_decode, concurrency, fork_concurrency, max_pending) = (
+        env.use_fused_decode,
+        env.concurrency,
+        env.fork_concurrency,
+        env.max_pending,
+    );
+    // This model's own tuner winners (over the system-wide ones).
+    let tuned_key = rustllama_tuner::model_key(path);
+    // A directory model has no GGUF to merge into (warn + skip below).
+    if startup_lora.is_some() && path.is_dir() {
+        tracing::warn!(
+            model = %path.display(),
+            "--lora / [model].lora ignored: LoRA merge is GGUF-only (this is a model directory)"
+        );
+    }
+    // P10b — the EAGLE head attaches on the contiguous-KV ContiguousEngine only.
+    // Warn (then skip) when the first model routes through the fused-decode
+    // paged engine or is a model directory.
+    if startup_eagle.is_some() && (use_fused_decode || path.is_dir()) {
+        tracing::warn!(
+            model = %path.display(),
+            "--eagle-head / [model].eagle_head ignored: EAGLE speculation \
+             attaches on the contiguous-KV engine (not the fused-decode paged \
+             path / a model directory)"
+        );
+    }
+    // Mandatory first-load auto-tune for THIS model, before it loads.
+    // The tune subprocess loads via the GGUF path, so a model DIRECTORY
+    // (MLX / safetensors export) has no GGUF to tune — skip the sweep;
+    // it loads with engine defaults (F32 contiguous KV).
+    if !path.is_dir() {
+        let path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            rustllama_server::maybe_first_load_autotune(&path, true)
+        })
+        .await;
+    }
+    // GPU-residency setup for BOTH engines (contiguous + paged). Must run
+    // BEFORE either engine's `LlamaModel::load` (it sets process env read at
+    // load): force `keep_quant_raw` on when a GPU is present so quantized
+    // tensors stay PACKED (the USM/CUDA pre-upload only covers `*Raw`
+    // tensors, and packed matvec is the fast GPU kernel). Without it, sub-L3
+    // tensors dequant to F16 — which has NO CUDA kind — and fall to the CPU
+    // ladder: that was the paged (fused-decode) engine's "GPU idle / CPU-
+    // bound ~15 tok/s" bug (the contiguous branch set this, the paged one
+    // never did). CPU-only serving keeps the config default (F16 is faster
+    // on CPU). `promote_memory_env_from_config` applies the typed
+    // `LoadOptions` (zerocopy / lock-ram / prefill-batched(_hybrid) /
+    // memory-budget / kv-persist / moe-* / ssm) to the accel cells for both.
+    {
+        let gpu_present = rustllama_kernels_sycl::device_count()
+            .map(|n| n > 0)
+            .unwrap_or(false)
+            || rustllama_kernels_cuda::device_count() > 0;
+        if cfg.inference.keep_quant_raw || gpu_present {
+            std::env::set_var("RUSTLLAMA_KEEP_QUANT_RAW", "1");
+            tracing::info!(
+                gpu_present,
+                "keep_quant_raw enabled: quantized tensors stay in raw GGUF form \
+                 (packed USM pre-upload + packed GPU matvec; skips F16 dequant)"
+            );
+        }
+        promote_memory_env_from_config(&cfg.inference, &cfg.tuning, &tuned_key);
+    }
+    let loaded_one: (ServingModel, String) = if use_fused_decode {
+        let max_ctx = resolve_config_ctx(cfg.inference.ctx_size, path) as usize;
+        tracing::info!(
+            model = %path.display(),
+            max_ctx,
+            max_slots = concurrency,
+            "loading PagedBatchEngine (fused-decode CB mode)"
+        );
+        // Feature 3b: thread `[inference].max_num_batched_tokens` into the
+        // paged driver. `0` (default) keeps the inline-prefill + separate
+        // batched-decode path; a positive budget turns on the ragged mixed
+        // prefill+decode forward. `RUSTLLAMA_MAX_BATCHED_TOKENS` still wins
+        // (env-over-config) — resolved inside the engine.
+        // #1: honor the EXPLICIT placement config on the paged driver — the
+        // `[inference].n_gpu_layers` override (AUTO/999 ⇒ all-GPU `u32::MAX`;
+        // the MEASURED auto-heat placement is contiguous-engine-only) and the
+        // `[inference].placement.overrides` CPU-force patterns. These install
+        // on the driver thread at `driver_loop` start.
+        let paged_n_gpu_layers = cfg.inference.n_gpu_layers_override().unwrap_or(u32::MAX);
+        let paged_cpu_force: Vec<String> = cfg
+            .inference
+            .placement
+            .overrides
+            .iter()
+            .filter(|o| o.device.eq_ignore_ascii_case("cpu"))
+            .map(|o| o.pattern.clone())
+            .collect();
+        let paged = PagedBatchEngine::load_with_batched_tokens_and_lora(
+            path,
+            max_ctx,
+            concurrency as u32,
+            cfg.inference.max_num_batched_tokens as usize,
+            startup_lora.filter(|_| !path.is_dir()),
+            paged_n_gpu_layers,
+            paged_cpu_force,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("failed to load fused-decode model {}: {e}", path.display())
+        })?;
+        let model_id = paged.model_id().to_string();
+        let paged = Arc::new(paged);
+        let serving =
+            ServingModel::new_fused_decode_paged(paged, model_id.clone(), max_pending, concurrency);
+        (serving, model_id)
+    } else {
+        let max_ctx = resolve_config_ctx(cfg.inference.ctx_size, path) as usize;
+        // Cap an AUTO context to what the single GPU (and host RAM) can hold. The
+        // decode KV mirror covers all layers and scales with ctx, so an uncapped 32K
+        // auto window OOMs an 8 GB GPU (the whole mirror lands on one device). Only
+        // bites when ctx_size is the AUTO sentinel (0) — an explicit ctx is
+        // honored as-is — and only on a single active CUDA GPU.
+        let max_ctx = if cfg.inference.ctx_size == 0 {
+            // Host K/V size for the RAM side of the fit, in bytes per 32 elements:
+            // f32 128, f16/bf16 64, Q8_0 33 (a byte per value + a 4-byte scale per
+            // 128-wide row), Q4_0 18 (one ggml block). Any other type is sized as
+            // f32 (conservative).
+            let host_kv_elem = {
+                let dt = kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key)
+                    .unwrap_or_else(|| cfg.inference.resolved_kv_dtype().to_string());
+                host_kv_bytes_per_32(&dt)
+            };
+            let (capped, note) = vram_capped_auto_ctx(max_ctx as u32, path, host_kv_elem);
+            if let Some(note) = note {
+                tracing::warn!(model = %path.display(), "{note}");
+            }
+            capped as usize
+        } else {
+            max_ctx
+        };
+        tracing::info!(model = %path.display(), max_ctx, "loading CPU engine");
+        // (keep_quant_raw + promote_memory_env were hoisted above the engine
+        // branch so the paged engine gets them too — see the block before
+        // `let loaded_one`.)
+        // Export the autotuned flash-attn-v3 KV_TILE to the env var the
+        // SYCL kernel reads at dispatch time. KEPT as env (justified): the
+        // C++ kernel reads it via `std::getenv` (rsl_kernels.cpp), so it
+        // cannot be threaded through the typed `LoadOptions` without a
+        // kernel-signature change. Only set when the cache holds an entry
+        // AND the user hasn't already set it (user override wins). Missing
+        // cache → leave unset → kernel defaults to 32.
+        if std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none() {
+            if let Some(t) = flash_v3_kv_tile_from_cache_or_default(
+                cfg.tuning.auto_apply_flash_v3_kv_tile,
+                &tuned_key,
+            ) {
+                tracing::info!(applied = t, "tuner cache: applied flash_v3_kv_tile winner");
+                std::env::set_var("RUSTLLAMA_FLASH_V3_KV_TILE", t.to_string());
+            }
+        }
+        // P19: the ADAPTIVE per-kv_len-bucket KV_TILE winners are read via
+        // the accel globals (NOT the env var — the env carries one value;
+        // the per-bucket tiles are passed to the kernel as the `tile_size`
+        // param). `fa_v3_tile_for(kv_len)` returns the bucket's tile at
+        // dispatch; `[0,0,0]` / no cache ⇒ the kernel's built-in heuristic,
+        // byte-identical. A user-set env var still wins (tile_size 0 ⇒ env).
+        if std::env::var_os("RUSTLLAMA_FLASH_V3_KV_TILE").is_none() {
+            if let Some(b) = flash_v3_kv_tile_by_bucket_from_cache(
+                cfg.tuning.auto_apply_flash_v3_kv_tile,
+                &tuned_key,
+            ) {
+                tracing::info!(
+                    short = b[0],
+                    mid = b[1],
+                    long = b[2],
+                    "tuner cache: applied flash_v3_kv_tile_by_bucket winners"
+                );
+                rustllama_engine::set_flash_v3_kv_tiles(b[0], b[1], b[2]);
+            }
+        }
+        // Promote the typed `[inference].flash_attention_kv_min` to the
+        // env var the kernel-dispatch site reads. KEPT as env (justified):
+        // the reader (`llama_arch::flash_kv_len_min`) caches it in a
+        // `OnceLock`, and the tuner's flash-kv-min sweep toggles the env
+        // var per candidate; migrating it to a settable accel cell would
+        // change that measurement semantics, so it stays env for a
+        // behavior-preserving T3. Precedence:
+        //   1. User-set env var (lets the tuner sweep without
+        //      rewriting config).
+        //   2. Tuner cache winner (auto-apply via
+        //      `flash_kv_min_from_cache_or_default`).
+        //   3. The typed config value.
+        if std::env::var_os("RUSTLLAMA_FLASH_KV_LEN_MIN").is_none() {
+            let applied = flash_kv_min_from_cache_or_default(
+                cfg.inference.flash_attention_kv_min,
+                cfg.tuning.auto_apply_flash_kv_min,
+                &tuned_key,
+            );
+            if applied != cfg.inference.flash_attention_kv_min {
+                tracing::info!(
+                    configured = cfg.inference.flash_attention_kv_min,
+                    applied = applied,
+                    "tuner cache: applied flash_attention_kv_min winner"
+                );
+            }
+            std::env::set_var("RUSTLLAMA_FLASH_KV_LEN_MIN", applied.to_string());
+        }
+        // Resolve the effective KV dtype from config. If
+        // [inference].k_dtype is set it overrides [inference].kv_dtype;
+        // otherwise it falls back to the homogeneous value. Engine
+        // storage today is a coupled `KvLayer` enum that pairs K and V
+        // into one variant per dtype, so this single dtype reaches the
+        // kernel for both.
+        let k_str = cfg.inference.resolved_kv_dtype();
+        // Tuner-cache override for kv_dtype + kv_cache_layout:
+        // when the user has the corresponding auto_apply flag
+        // on (default) AND a cached winner exists, use that
+        // instead of the config value. Both fall back to the
+        // config string on cache miss / no-SYCL builds, so
+        // fresh installs behave identically to the legacy path.
+        let configured_kv_dtype = k_str.to_string();
+        let cache_kv = kv_dtype_from_cache_or_default(cfg.tuning.auto_apply_kv_dtype, &tuned_key);
+        let from_cache = cache_kv.is_some();
+        let applied_kv_dtype_str = cache_kv.unwrap_or_else(|| configured_kv_dtype.clone());
+        if applied_kv_dtype_str != configured_kv_dtype {
+            tracing::info!(
+                configured = %configured_kv_dtype,
+                applied = %applied_kv_dtype_str,
+                "tuner cache: applied kv_dtype winner"
+            );
+        }
+        // Coherence guardrail (1d): auto-downgrade an aggressive
+        // quantized KV cache to f32 when the model isn't
+        // validated for it (no kvbias calibration sidecar) —
+        // prevents the Qwen 2.5 gibberish class silently. When the
+        // dtype came from the tuner CACHE, trust it (force=true): the
+        // tuner already validated the winner via its 0.90 coherence
+        // gate, so a coherent q4_0 winner isn't second-guessed back
+        // to f32. A user-CONFIGURED (non-cache) dtype keeps the strict
+        // guard (force only when RUSTLLAMA_FORCE_QUANT_KV is set).
+        let (safe_kv_dtype_str, kv_guard_warn) = rustllama_config::coherence_safe_kv_dtype(
+            &applied_kv_dtype_str,
+            path,
+            from_cache || rustllama_config::force_quant_kv_from_env(),
+        );
+        if let Some(w) = kv_guard_warn {
+            tracing::warn!("{w}");
+        }
+        // A tuner-cache kv_dtype winner is coherence-gated by the sweep —
+        // now including hybrids (the sweep measures the full grid on them).
+        // Signal the engine's load-time hybrid-KV coercion to honor the
+        // validated dtype verbatim, so the autotune — not a manual env var
+        // — is the authority on quant hybrid KV. Scoped to a non-f32 winner
+        // (nothing to lift otherwise); harmless on non-hybrids, where the
+        // coercion never fires.
+        if from_cache && !safe_kv_dtype_str.eq_ignore_ascii_case("f32") {
+            // T3: typed accel knob (was `set_var("RUSTLLAMA_HYBRID_KV_ANY")`);
+            // read in-process by the engine's load-time hybrid-KV coercion.
+            rustllama_engine::set_hybrid_kv_any(true);
+        }
+        let kv_dtype = parse_kv_dtype(&safe_kv_dtype_str)?;
+
+        let configured_layout = cfg.inference.kv_cache_layout.clone();
+        let applied_layout = kv_cache_layout_from_cache_or_default(
+            cfg.tuning.auto_apply_kv_cache_layout,
+            &tuned_key,
+        )
+        .unwrap_or_else(|| configured_layout.clone());
+        if applied_layout != configured_layout {
+            tracing::info!(
+                configured = %configured_layout,
+                applied = %applied_layout,
+                "tuner cache: applied kv_cache_layout winner"
+            );
+        }
+
+        let applied_page_size = kv_page_size_from_cache_or_default(
+            cfg.inference.kv_page_size,
+            cfg.tuning.auto_apply_kv_page_size,
+            &tuned_key,
+        );
+        if applied_page_size != cfg.inference.kv_page_size {
+            tracing::info!(
+                configured = cfg.inference.kv_page_size,
+                applied = applied_page_size,
+                "tuner cache: applied kv_page_size winner"
+            );
+        }
+        let mut cpu = if path.is_dir() {
+            // MLX / safetensors model DIRECTORY: route through the
+            // format-detecting loader (dequant-to-f16 for MLX). It fixes
+            // F32 contiguous KV, so the GGUF-oriented kv_dtype / layout /
+            // page-size winners resolved above don't apply here.
+            tracing::info!(
+                model = %path.display(),
+                "loading model directory via load_auto (MLX / safetensors)"
+            );
+            ContiguousEngine::load_auto(path, max_ctx)
+                .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
+        } else {
+            ContiguousEngine::load_with_options_layout_page_size_and_lora(
+                path,
+                max_ctx,
+                true,
+                kv_dtype,
+                &applied_layout,
+                applied_page_size,
+                startup_lora,
+            )
+            .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
+        };
+        // K-cache mean-centering bias sidecar (explicit path
+        // from config, else auto-discovery beside the model).
+        // A malformed / basis-mismatched sidecar fails the
+        // load loudly — a silent skip would quietly degrade
+        // quantized-KV quality instead.
+        cpu.attach_kv_bias(
+            cfg.inference
+                .kv_bias_path
+                .as_deref()
+                .map(std::path::Path::new),
+        )
+        .map_err(|e| anyhow::anyhow!("kv-bias attach failed: {e}"))?;
+        // Vision tower ([model].mmproj): attach post-load so it
+        // composes with the real KV dtype/layout the serve path
+        // chose (the legacy load_with_mmproj entry hardcoded
+        // F32). Placeholder default is the Qwen-VL pad token;
+        // the engine derives the vision start/end wrapper from
+        // the mmproj's projector family.
+        if let Some(mmproj) = cfg.model.mmproj.as_ref() {
+            cpu.attach_mmproj(
+                mmproj,
+                "<|image_pad|>",
+                rustllama_engine::PlaceholderMode::OnePerImage,
+            )
+            .map_err(|e| anyhow::anyhow!("mmproj attach failed: {e}"))?;
+        }
+        cpu.set_prefix_cache(cfg.inference.prefix_cache);
+        let applied_snapshots = prefix_snapshots_from_cache_or_default(
+            cfg.inference.prefix_cache_max_snapshots,
+            cfg.tuning.auto_apply_prefix_cache_max_snapshots,
+            &tuned_key,
+        );
+        if applied_snapshots != cfg.inference.prefix_cache_max_snapshots {
+            tracing::info!(
+                configured = cfg.inference.prefix_cache_max_snapshots,
+                applied = applied_snapshots,
+                "tuner cache: applied prefix_cache_max_snapshots winner"
+            );
+        }
+        cpu.set_prefix_cache_max_snapshots(applied_snapshots as usize);
+        // Consumer-side hooks for the tuner cache: when
+        // `[tuning].auto_apply_*` is true (default) AND the
+        // cache holds an entry for this device + model, the
+        // cached winner overrides the config default. Both
+        // hooks fall back to the config value on cache miss
+        // or no-SYCL builds — backward compat for fresh
+        // installs and mock-mode tests.
+        let model_key = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown-model")
+            .to_string();
+        let applied_batch_size = batch_size_from_cache_or_default(
+            cfg.inference.batch_size,
+            cfg.tuning.auto_apply_batch_size,
+            &tuned_key,
+        );
+        if applied_batch_size != cfg.inference.batch_size {
+            tracing::info!(
+                configured = cfg.inference.batch_size,
+                applied = applied_batch_size,
+                "tuner cache: applied batch_size winner"
+            );
+        }
+        cpu.set_prefill_chunk_size(applied_batch_size as usize);
+        cpu.set_max_tool_iterations(cfg.inference.max_tool_iterations);
+        // X1+D5: collect the speculative / CacheBlend winners and apply
+        // them through the ONE `TunerWinners::apply_to` (shared with the
+        // HTTP model-load path) rather than scattered `cpu.set_*` calls.
+        let mut spec_draft_winner: Option<(std::sync::Arc<dyn rustllama_engine::Engine>, u32)> =
+            None;
+        let mut spec_ngram_winner: Option<rustllama_engine::speculative::NgramDrafterConfig> = None;
+        // F10 — lookahead (Jacobi n-gram-pool) spec winner (takes dispatch
+        // precedence over plain n-gram). Off unless the config enables it.
+        let spec_lookahead_winner: Option<rustllama_engine::speculative::LookaheadDrafterConfig> =
+            if cfg.inference.speculative_lookahead {
+                tracing::info!(
+                    ngram = cfg.inference.lookahead_ngram,
+                    window = cfg.inference.lookahead_window,
+                    "lookahead / Jacobi speculative decoding enabled (raw-softmax \
+                 sampling; grammar requests fall back to the classic sampler)"
+                );
+                Some(rustllama_engine::speculative::LookaheadDrafterConfig {
+                    ngram: cfg.inference.lookahead_ngram as usize,
+                    window: cfg.inference.lookahead_window as usize,
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+        if let Some(draft_path) = cfg.inference.speculative_draft_path.as_deref() {
+            // Two-model speculative decoding. The draft loads
+            // with F32 KV (it's small; exactness helps
+            // acceptance) and shares nothing with the target
+            // except the tokenizer — which is verified, not
+            // assumed: accept/reject compares token IDs.
+            let draft_path = std::path::Path::new(draft_path);
+            let draft = ContiguousEngine::load_with_options_and_layout(
+                draft_path,
+                max_ctx,
+                true,
+                rustllama_engine::KvDtype::F32,
+                "contiguous",
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to load speculative draft model {}: {e}",
+                    draft_path.display()
+                )
+            })?;
+            cpu.draft_compatible_with(&draft)
+                .map_err(|e| anyhow::anyhow!("speculative draft model rejected: {e}"))?;
+            let k = cfg.inference.speculative_draft_k.max(1);
+            spec_draft_winner = Some((
+                std::sync::Arc::new(draft) as std::sync::Arc<dyn rustllama_engine::Engine>,
+                k,
+            ));
+            tracing::info!(
+                draft = %draft_path.display(),
+                k,
+                "draft-model speculative decoding enabled (raw-softmax \
+                 sampling; grammar requests fall back to the classic sampler)"
+            );
+        }
+        if cfg.inference.speculative_ngram {
+            spec_ngram_winner = Some(rustllama_engine::speculative::NgramDrafterConfig {
+                n_match: cfg.inference.ngram_n_match as usize,
+                n_draft: cfg.inference.ngram_n_draft as usize,
+                ..Default::default()
+            });
+            tracing::info!(
+                n_match = cfg.inference.ngram_n_match,
+                n_draft = cfg.inference.ngram_n_draft,
+                "n-gram speculative decoding enabled (raw-softmax sampling; \
+                     grammar requests fall back to the classic sampler)"
+            );
+        }
+        // MTP / NextN self-speculation (hybrid + NextN-head models
+        // only; a silent no-op otherwise). Takes precedence over
+        // n-gram at dispatch time when both are enabled. Tuner-cache
+        // winner (gated by auto_apply_speculative_mtp) overrides the
+        // config default; falls back to config on cache miss.
+        let applied_mtp = speculative_mtp_from_cache_or_default(
+            cfg.tuning.auto_apply_speculative_mtp,
+            &tuned_key,
+        )
+        .unwrap_or(cfg.inference.speculative_mtp);
+        if applied_mtp != cfg.inference.speculative_mtp {
+            tracing::info!(
+                configured = cfg.inference.speculative_mtp,
+                applied = applied_mtp,
+                "tuner cache: applied speculative_mtp winner"
+            );
+        }
+        if applied_mtp {
+            tracing::info!(
+                "MTP / NextN self-speculative decoding enabled (raw-softmax \
+                     sampling; used only on hybrid models with a NextN head; \
+                     grammar requests fall back to the classic sampler)"
+            );
+        }
+        let applied_flash = flash_attention_from_cache_or_default(
+            cfg.tuning.auto_apply_flash_attention,
+            &tuned_key,
+        )
+        .unwrap_or(cfg.inference.flash_attention);
+        if applied_flash != cfg.inference.flash_attention {
+            tracing::info!(
+                configured = cfg.inference.flash_attention,
+                applied = applied_flash,
+                "tuner cache: applied flash_attention winner"
+            );
+        }
+        cpu.set_flash_attention(applied_flash);
+        // CacheBlend recompute ratio for RAG `documents` requests. Tuner
+        // winner (gated by auto_apply_cacheblend) overrides the config
+        // fallback; a tuned 0.0 means the model was too sensitive → off.
+        let applied_cacheblend =
+            cacheblend_ratio_from_cache_or_default(cfg.tuning.auto_apply_cacheblend, &model_key)
+                .unwrap_or(cfg.inference.cacheblend_recompute_ratio);
+        if applied_cacheblend > 0.0 {
+            tracing::info!(
+                ratio = applied_cacheblend,
+                "CacheBlend enabled (non-prefix RAG KV reuse on `documents` requests)"
+            );
+        }
+        // Tree-structured MTP speculation widths (resurrects
+        // `tree_widths_from_cache_or_default`): honor the `tune
+        // --tree-widths` winner (gated by auto_apply_tree_widths) over the
+        // config default. A model with no MTP head ignores it at dispatch.
+        let spec_tree_winner = if cfg.inference.speculative_tree {
+            Some(
+                tree_widths_from_cache_or_default(cfg.tuning.auto_apply_tree_widths, &tuned_key)
+                    .unwrap_or_else(|| cfg.inference.speculative_tree_widths.clone()),
+            )
+        } else {
+            None
+        };
+        // Per-model best-drafter winner (Magnitude parity): when the
+        // `tune --spec-strategy` sweep has run for THIS model (keyed by stem)
+        // and auto_apply_spec_strategy is on, it drives the mutual-exclusion
+        // apply (enable the winner, disable the other self-contained drafters).
+        // `None` ⇒ the legacy per-field behavior below is used unchanged.
+        let spec_strategy_winner =
+            spec_strategy_from_cache_or_default(cfg.tuning.auto_apply_spec_strategy, &model_key);
+        // X1+D5: apply every speculative / CacheBlend winner through the one
+        // shared function. (flash_attention / n_gpu_layers / prefix_cache
+        // are NOT speculative winners and stay as their own direct calls.)
+        rustllama_engine::tuner_apply::TunerWinners {
+            draft: spec_draft_winner,
+            ngram: spec_ngram_winner,
+            lookahead: spec_lookahead_winner,
+            mtp: applied_mtp,
+            tree_widths: spec_tree_winner,
+            spec_strategy: spec_strategy_winner,
+            cacheblend_ratio: Some(applied_cacheblend),
+        }
+        .apply_to(&mut cpu);
+        // T5e — SuffixDecoding (head-free longest-suffix drafter), applied
+        // from the config flag. TODO(T5e follow-up): add SpecStrategy::Suffix
+        // + clear suffix_spec in TunerWinners mutual-exclusion so the per-model
+        // auto-selector can own it; until then it's an independent opt-in flag
+        // (default off), applied here after the winner set.
+        if cfg.inference.speculative_suffix {
+            cpu.set_suffix_speculative(Some(rustllama_engine::speculative::SuffixDrafterConfig {
+                n_min_match: cfg.inference.suffix_n_min_match as usize,
+                n_draft: cfg.inference.suffix_n_draft as usize,
+                max_match: cfg.inference.suffix_max_match as usize,
+                q: 0.5,
+            }));
+        }
+        // T5d — self-speculative / early-exit (head-free, dense-only). Engages
+        // only on a plain dense model (the engine gates on supports_self_spec).
+        // TODO(T5d follow-up): SpecStrategy::SelfSpec + TunerWinners
+        // mutual-exclusion; hybrid/MLA early-exit.
+        if cfg.inference.speculative_self {
+            cpu.set_self_speculative(Some(rustllama_engine::speculative::SelfSpecConfig {
+                exit_layer: cfg.inference.self_exit_layer as usize,
+                n_draft: cfg.inference.self_n_draft as usize,
+            }));
+        }
+        // P10b — attach the EAGLE draft head (companion GGUF) to the FIRST
+        // startup model. Load-time validated against the base; a malformed
+        // head fails the load loudly (fail-closed). Takes precedence over
+        // MTP/NextN + n-gram at dispatch. GGUF-only (a model directory has
+        // no base to match), and gated to dense/MoE at dispatch time.
+        if let Some(ep) = startup_eagle {
+            cpu.attach_eagle_head(ep).map_err(|e| {
+                anyhow::anyhow!("failed to attach EAGLE head {}: {e}", ep.display())
+            })?;
+            tracing::info!(
+                eagle_head = %ep.display(),
+                "EAGLE trained draft-head speculative decoding enabled \
+                 (eagle > MTP > n-gram; grammar requests fall back to the \
+                 classic sampler)"
+            );
+        }
+        // Pull CPU-force patterns from
+        // `[inference].placement.overrides` FIRST — the placement
+        // decision below (VRAM-fit planner + first-load probe)
+        // must exclude pinned tensors from its per-layer byte
+        // counts and its timing. V1 ignores any non-"cpu" device
+        // targets (multi-GPU routing is a later milestone).
+        let cpu_patterns: Vec<String> = cfg
+            .inference
+            .placement
+            .overrides
+            .iter()
+            .filter(|o| o.device.eq_ignore_ascii_case("cpu"))
+            .map(|o| o.pattern.clone())
+            .collect();
+        if !cpu_patterns.is_empty() {
+            tracing::info!(
+                n_patterns = cpu_patterns.len(),
+                "placement.overrides: pinning {} pattern(s) to CPU",
+                cpu_patterns.len(),
+            );
+        }
+        cpu.set_cpu_force_patterns(cpu_patterns);
+        // CPU/GPU placement, chosen by precedence:
+        //   1. HARD device-tier guardrail (`cpu_enabled=false` /
+        //      `vram_only`): measured-perf heat placement (VRAM-fit
+        //      fallback pre-tune) that REFUSES the load on overflow;
+        //   2. else an explicit `[inference].n_gpu_layers` override
+        //      (any value other than the AUTO sentinel), honored only
+        //      when the GPU tier is enabled;
+        //   3. else a flat placement winner cached for this
+        //      (device, model) from `rustllama tune --placement`;
+        //   4. else AUTO: measured-perf heat placement, which subsumes
+        //      the flat layer cutoff + the MoE experts→CPU split and
+        //      falls back to the VRAM-fit planner before the tune has
+        //      measured this device.
+        let cached_placement = cfg
+            .tuning
+            .auto_apply_placement
+            .then(|| placement_cache_lookup(&model_key))
+            .flatten();
+        // An explicit user override is honored only while the GPU tier is
+        // enabled; `gpu_enabled=false` forces the all-CPU auto path.
+        let override_n = if cfg.inference.gpu_enabled {
+            cfg.inference.n_gpu_layers_override()
+        } else {
+            None
+        };
+        // Device-tier options for the placement planner. `cpu_enabled` /
+        // `gpu_enabled` / `vram_only` come from config (already overridden
+        // by the `serve --no-cpu` / `--no-gpu` / `--vram-only` flags above).
+        let placement_opts = rustllama_engine::placement_auto::AutoPlacementOpts {
+            cpu_enabled: cfg.inference.cpu_enabled,
+            gpu_enabled: cfg.inference.gpu_enabled,
+            vram_only: cfg.inference.vram_only,
+            ..Default::default()
+        };
+        // `cpu_enabled = false` (GPU-only) and `vram_only` are HARD
+        // device-tier constraints: run the planner and REFUSE the load
+        // when the model doesn't satisfy them, instead of silently
+        // spilling weights to the CPU / host RAM.
+        let force_gpu_fit = !cfg.inference.cpu_enabled || cfg.inference.vram_only;
+        let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline() {
+            // Phase B: pipeline parallelism explicitly requested. Run the heat
+            // planner, whose pp branch splits the layers (and their per-stage KV
+            // mirror) into contiguous per-GPU stages and installs the MultiGpuPlan.
+            // This takes PRECEDENCE over a cached per-tensor n_gpu_layers winner
+            // (which bypasses auto_place_heat and left the stage plan uninstalled —
+            // the bug that kept GPU1 idle): pp makes every layer GPU-resident across
+            // stages. On <2 GPUs the pp branch finds no stage plan and falls through
+            // inside auto_place_heat to the single-device planner, so this is a safe
+            // no-op on one GPU.
+            let decision = cpu.auto_place_heat(&placement_opts);
+            if let Some(err) = &decision.placement_error {
+                anyhow::bail!("pipeline placement failed for {}: {err}", path.display());
+            }
+            tracing::info!(
+                model = %model_key,
+                n_gpu_layers = decision.n_gpu_layers,
+                total_layers = decision.total_layers,
+                pipeline = rustllama_models::accel::multi_gpu_plan_active(),
+                reason = %decision.reason,
+                "multi-GPU pipeline placement",
+            );
+            decision.n_gpu_layers
+        } else if force_gpu_fit {
+            let decision = cpu.auto_place_heat(&placement_opts);
+            if decision.vram_only_noop {
+                tracing::warn!(
+                    "vram_only requested but this host has no separate dedicated VRAM \
+                     (unified-memory GPU / CPU-only) — vram_only is a no-op; weights use \
+                     the normal RAM/USM residency path"
+                );
+            }
+            if let Some(err) = &decision.placement_error {
+                anyhow::bail!("model placement failed for {}: {err}", path.display());
+            }
+            tracing::info!(
+                n_gpu_layers = decision.n_gpu_layers,
+                total_layers = decision.total_layers,
+                cpu_enabled = cfg.inference.cpu_enabled,
+                vram_only = cfg.inference.vram_only,
+                reason = %decision.reason,
+                "device-tier placement (cpu_enabled/vram_only guardrail)",
+            );
+            decision.n_gpu_layers
+        } else if let Some(n) = override_n {
+            tracing::info!(
+                model = %model_key,
+                applied = n,
+                "explicit [inference].n_gpu_layers override (bypassing auto placement)"
+            );
+            n
+        } else if let Some(n) = cached_placement {
+            tracing::info!(
+                model = %model_key,
+                applied = n,
+                "tuner cache: applied n_gpu_layers winner"
+            );
+            n
+        } else {
+            // AUTO (the zero-config default): measured-perf heat placement.
+            // Installs a per-tensor device plan when the tune has measured
+            // this device; otherwise falls back to the VRAM-fit planner
+            // (fit the model + KV cache into GPU VRAM, spill the coldest
+            // layers to CPU/RAM). GPU VRAM is real added capacity
+            // (integrated GPUs included).
+            let decision = cpu.auto_place_heat(&placement_opts);
+            tracing::info!(
+                n_gpu_layers = decision.n_gpu_layers,
+                total_layers = decision.total_layers,
+                device_global_mem_bytes = decision.device_global_mem_bytes,
+                effective_budget_bytes = decision.effective_budget_bytes,
+                gpu_resident_bytes = decision.gpu_resident_bytes,
+                reason = %decision.reason,
+                "auto placement: measured-perf heat plan (VRAM-fit fallback pre-tune)",
+            );
+            decision.n_gpu_layers
+        };
+        cpu.set_n_gpu_layers(applied_n_gpu_layers);
+        let id = cpu.model_id().to_string();
+        let cpu = Arc::new(cpu);
+        // Pre-upload packed-quant weights to USM on a blocking-
+        // pool thread so the first chat doesn't pay the lazy
+        // weight-cache miss cost. No-op when SYCL is disabled or
+        // no GPU is visible — won't block startup on CPU-only.
+        cpu.warmup_for_sycl_async().await;
+        let serving = ServingModel {
+            engine: cpu.clone() as Arc<dyn Engine>,
+            cpu_engine: Some(cpu),
+            model_id: id.clone(),
+            gate: ServingModel::new_gate(),
+            scheduler: ServingModel::new_scheduler(),
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_pending,
+            last_used: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            multi: None,
+        }
+        // P9: `fork_concurrency` (not the raw `concurrency`) — an automatic
+        // fallback to contiguous stays single-flight so the default-on flip
+        // never regresses the single user's memory.
+        .with_concurrency(fork_concurrency);
+        (serving, id)
+    };
+    Ok(loaded_one)
+}
+
+/// The server's on-demand loader over [`load_serve_model`]: `POST /v1/models/load`'s
+/// overrides go on top of the startup config (a request's `kv_dtype` / `batch_size` over
+/// the tuner winners too, as that endpoint always did), and the startup default model
+/// gets its LoRA / EAGLE head back when it is loaded again.
+fn serve_model_loader(
+    env: ServeLoadEnv,
+    default_path: Option<std::path::PathBuf>,
+    lora: Option<std::path::PathBuf>,
+    eagle: Option<std::path::PathBuf>,
+) -> rustllama_server::ModelLoader {
+    let env = std::sync::Arc::new(env);
+    let same_file = |a: &std::path::Path, b: &std::path::Path| {
+        a == b
+            || matches!(
+                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                (Ok(x), Ok(y)) if x == y
+            )
+    };
+    std::sync::Arc::new(move |req: rustllama_server::ModelLoadRequest| {
+        let mut env = (*env).clone();
+        if let Some(c) = req.ctx_size {
+            env.cfg.inference.ctx_size = c.min(u32::MAX as usize) as u32;
+        }
+        if let Some(b) = req.batch_size {
+            env.cfg.inference.batch_size = b;
+            env.cfg.tuning.auto_apply_batch_size = false;
+        }
+        if let Some(k) = req.kv_dtype.clone() {
+            env.cfg.inference.kv_dtype = k;
+            env.cfg.inference.k_dtype = None;
+            env.cfg.tuning.auto_apply_kv_dtype = false;
+        }
+        let is_default = default_path
+            .as_deref()
+            .is_some_and(|d| same_file(d, &req.path));
+        let lora = lora.clone().filter(|_| is_default);
+        let eagle = eagle.clone().filter(|_| is_default);
+        Box::pin(async move {
+            load_serve_model(&env, &req.path, lora.as_deref(), eagle.as_deref())
+                .await
+                .map(|(serving, _)| serving)
+                .map_err(|e| format!("{e:#}"))
+        })
+    })
+}
+
 fn authority_host(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")

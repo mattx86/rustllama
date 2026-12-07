@@ -442,6 +442,13 @@ impl Sampler {
             let inv_t = 1.0 / self.params.temperature;
             rustllama_kernels_cpu::fused_temp_softmax_inplace(logits, inv_t);
         }
+        // Under a grammar, the distribution before truncation: if every candidate
+        // the truncation keeps is rejected, the fallback picks the most probable
+        // ACCEPTED token from it. (Truncation zeroes everything it drops, so an
+        // argmax over the truncated vector picked the lowest accepted token id —
+        // id 0, `!` in Qwen's vocab: a tool call whose only surviving candidate the
+        // grammar refused went on as `"Oslo!!!!!!…`.)
+        let untruncated: Option<Vec<f32>> = grammar.map(|_| logits.to_vec());
 
         // 5. Mirostat: when enabled, it OWNS truncation — bypass
         // top-k/top-p entirely (they would re-cut the distribution
@@ -529,7 +536,7 @@ impl Sampler {
                 // the full vocab. This treats a grammar-induced empty
                 // candidate set as "force-decode the next valid token"
                 // rather than failing.
-                return argmax_with_grammar(logits, grammar);
+                return argmax_with_grammar(untruncated.as_deref().unwrap_or(logits), grammar);
             }
         }
 
@@ -1477,6 +1484,27 @@ mod tests {
                 buckets
             );
         }
+    }
+
+    #[test]
+    fn grammar_fallback_takes_the_most_probable_accepted_token() {
+        // top-k 1 keeps only `x`, which a JSON grammar refuses at the start; the
+        // fallback must pick the likelier of the accepted `{` / `[` from the
+        // untruncated distribution — not the lowest accepted id.
+        let vocab = ["!", "x", "{", "["];
+        let g = crate::grammar::GrammarMask::new_json(vocab.len(), None, |id| {
+            vocab[id as usize].as_bytes().to_vec()
+        });
+        let mut s = Sampler::new(SamplingParams {
+            temperature: 0.7,
+            top_k: 1,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            seed: 3,
+            ..SamplingParams::default()
+        });
+        let mut logits = vec![-5.0, 10.0, 1.0, 3.0];
+        assert_eq!(s.sample_with_grammar(&mut logits, &[], Some(&g)), 3);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    lora_not_found, model_not_found, AppState, ReqSchedule, ServingModel, StreamOptions, Usage,
+    keep_alive_from_json, lora_not_found, AppState, ReqSchedule, ServingModel, StreamOptions, Usage,
 };
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +184,11 @@ pub struct ChatRequest {
     /// this long. Negative = unbounded.
     #[serde(default, alias = "reasoning_budget")]
     pub thinking_budget: Option<i64>,
+    /// How long the model stays loaded after this request (Ollama's `keep_alive`, an
+    /// extension here): seconds or a duration (`"10m"`), 0 = unload when done,
+    /// negative = never. Unset = `[server].keep_alive`.
+    #[serde(default)]
+    pub keep_alive: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -773,7 +778,7 @@ fn filter_tools_to_name(tools: &Value, name: &str) -> Value {
 /// place that special-cases it: a completed `ask_user` call is re-emitted as
 /// an `ask_user` SSE delta (finish_reason `"ask_user"`) rather than a
 /// `tool_calls` one, so clients render a chooser instead of trying to run it.
-const ASK_USER_TOOL_NAME: &str = "ask_user";
+pub(crate) const ASK_USER_TOOL_NAME: &str = "ask_user";
 
 /// The OpenAI-shape tool schema for [`ASK_USER_TOOL_NAME`].
 fn ask_user_tool_schema() -> Value {
@@ -871,9 +876,15 @@ fn wire_messages_to_json(messages: &[ChatMessageWire]) -> Vec<Value> {
 }
 
 async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) -> Response {
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await
-    else {
-        return model_not_found(req.model.as_deref());
+    let (serving, lora_model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_openai(req.model.as_deref()),
     };
     // Two-phase admission: tokenizer access + chat-template render +
     // prompt-token count all happen against the Arc-shared engine
@@ -1125,9 +1136,15 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
 /// chat template's `tools` branch, drives a token stream, and emits OpenAI-
 /// compatible `tool_calls` deltas as `<tool_call>` blocks complete.
 async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) -> Response {
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await
-    else {
-        return model_not_found(req.model.as_deref());
+    let (serving, lora_model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_openai(req.model.as_deref()),
     };
     // Two-phase admission — tokenization + chat-template render with
     // tools all happen pre-gate against the Arc-shared engine.
@@ -2782,9 +2799,15 @@ fn request_id() -> String {
 }
 
 async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) -> Response {
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await
-    else {
-        return model_not_found(req.model.as_deref());
+    let (serving, lora_model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_openai(req.model.as_deref()),
     };
     // Two-phase admission — see `chat_stream` for the rationale.
     // The prompt-token count runs against the Arc-shared CPU engine
@@ -3076,9 +3099,15 @@ fn make_token_logprob_out(
 }
 
 async fn chat_stream(state: AppState, req: ChatRequest, sched: ReqSchedule) -> Response {
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await
-    else {
-        return model_not_found(req.model.as_deref());
+    let (serving, lora_model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_openai(req.model.as_deref()),
     };
     // Two-phase admission: try_admit() runs the backpressure check
     // + scheduler slot reservation but does NOT block on the gate.

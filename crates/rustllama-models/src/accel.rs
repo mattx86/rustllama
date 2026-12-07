@@ -4944,6 +4944,44 @@ pub fn reset_device_caches_for_new_model() {
     tp_row_slice_cache_reset();
 }
 
+/// Give the device memory of an UNLOADED model back (a server unloaded or idle-expired
+/// it and its last request has finished). Device weight copies are keyed by host
+/// address and were only cleared by the next load: until then an unloaded model's
+/// weights — and, with nothing loaded, the K/V mirrors sized for it — kept their VRAM
+/// (Qwen3-4B at a 32K window: 7.2 GB on an 8 GB card, after the unload).
+///
+/// `others_loaded`: every CUDA / MLX weight cache is cleared — the models still served
+/// upload their weights again on their next request, as after any load — and the
+/// mirrors stay for them. The caller must hold those models' requests off while this
+/// runs (a captured graph or an in-flight kernel reads the weights it frees). With
+/// nothing loaded, everything goes: weights, mirrors, scratch, captured graphs, the
+/// paged / attention device state.
+pub fn release_device_memory(others_loaded: bool) {
+    let mut caches: Vec<&'static Mutex<ck::CudaMatvecCache>> = cuda_cache().into_iter().collect();
+    if let Some(map) = CUDA_CACHE_MAP.get() {
+        if let Ok(g) = map.lock() {
+            caches.extend(g.values().flatten().copied());
+        }
+    }
+    for cache in caches {
+        if let Ok(mut g) = cache.lock() {
+            if others_loaded {
+                g.clear();
+            } else {
+                g.release_all();
+            }
+        }
+    }
+    if let Some(cache) = mlx_cache() {
+        if let Ok(mut g) = cache.lock() {
+            g.clear();
+        }
+    }
+    if !others_loaded {
+        reset_device_caches_for_new_model();
+    }
+}
+
 // ===========================================================================
 // GPU paged attention — Phase A: device-resident mirror of the paged KV pool.
 //

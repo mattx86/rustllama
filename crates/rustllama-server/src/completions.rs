@@ -18,7 +18,7 @@ use axum::Json;
 use rustllama_engine::{SamplingParams, Token};
 use serde::{Deserialize, Serialize};
 
-use crate::{lora_not_found, model_not_found, AppState, ReqSchedule, Usage};
+use crate::{keep_alive_from_json, lora_not_found, AppState, ReqSchedule, Usage};
 
 #[derive(Debug, Deserialize)]
 pub struct CompletionRequest {
@@ -122,6 +122,11 @@ pub struct CompletionRequest {
     /// [`rustllama_engine::SamplingParams::lora_adapter`].
     #[serde(default)]
     pub lora: Option<String>,
+    /// How long the model stays loaded after this request (Ollama's `keep_alive`, an
+    /// extension here): seconds or a duration (`"10m"`), 0 = unload when done,
+    /// negative = never. Unset = `[server].keep_alive`.
+    #[serde(default)]
+    pub keep_alive: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -182,8 +187,15 @@ pub async fn completions(
     // convention; `model_adapter` is the adapter peeled from the model string
     // (if any). The explicit `lora` field (set in `build_sampling`) takes
     // precedence over it.
-    let Some((serving, model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await else {
-        return model_not_found(req.model.as_deref());
+    let (serving, model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_openai(req.model.as_deref()),
     };
     // P15: validate a supplied GBNF `grammar` up front so a malformed grammar
     // is a clean 400 instead of being silently dropped at the engine dispatch.

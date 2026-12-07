@@ -91,6 +91,9 @@ subtle = "2"
 # token sits in a `Vec<u8>` for ~microseconds during auth, but
 # zeroizing it costs nothing and removes one footgun.
 zeroize = { version = "1", features = ["derive"] }
+# MCP client (`mcp` tools on /v1/responses): Streamable-HTTP servers. Already in
+# the build through rustllama-hub / rustllama-client.
+reqwest.workspace = true
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

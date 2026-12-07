@@ -11,9 +11,14 @@
 //!   - `POST /api/pull`     → NDJSON progress stream while downloading from HF
 //!   - `DELETE /api/delete` → remove a model from cache (and registry if loaded)
 //!
+//! `keep_alive` works as in Ollama (see `model_life`): a number of seconds or a
+//! duration, 0 = unload once the request is done, negative = never; unset =
+//! `[server].keep_alive` (default never). A chat / generate with no messages / prompt
+//! loads the model (`done_reason: "load"`), or with `keep_alive: 0` unloads it
+//! (`"unload"`). A request naming an unloaded model loads it. `/api/ps` reports each
+//! model's `expires_at`.
+//!
 //! Differences from real Ollama:
-//!   - `keep_alive` is accepted but ignored — we hold one model per server.
-//!   - `images` (vision) is rejected — no VLM support yet.
 //!   - Duration fields are populated from wall-clock timing, in nanoseconds,
 //!     to match Ollama's units. Some sub-counters are best-effort estimates.
 //!   - `/api/pull` emits coarse-grained progress events (start / verifying /
@@ -56,7 +61,7 @@ use rustllama_tokenizer::reasoning::ReasoningSplitter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{AppState, ReqSchedule};
+use crate::{keep_alive_from_json, AppState, ReqSchedule};
 
 // ----- /api/version ----------------------------------------------------------
 
@@ -83,11 +88,9 @@ pub async fn version(State(state): State<AppState>) -> Json<VersionOut> {
 // the model is warm — hitting `/api/tags` would also include cold
 // cached entries that would 503 if the request landed first.
 //
-// rustllama doesn't time models out of the registry (the user
-// controls residency via `/v1/models/load` + `/v1/models/unload`),
-// so `expires_at` is reported as the far-future sentinel
-// `9999-12-31T23:59:59Z` to satisfy clients that parse it as a
-// chrono `DateTime`.
+// `expires_at` is when the model's keep-alive unloads it (`model_life`); a model
+// kept forever (the default) reports the far-future `9999-12-31T23:59:59Z`, which
+// clients parse as a date.
 
 #[derive(Serialize)]
 pub struct PsOut {
@@ -98,10 +101,9 @@ pub struct PsOut {
 pub struct PsModel {
     pub name: String,
     pub model: String,
-    /// RFC3339 timestamp — when the model would auto-expire from
-    /// the registry. rustllama doesn't auto-expire, so we always
-    /// report the maximum representable far-future value.
-    pub expires_at: &'static str,
+    /// RFC3339 timestamp — when the keep-alive unloads the model if no request comes
+    /// first; a far-future date for a model kept forever.
+    pub expires_at: String,
     /// Bytes the model would take in resident memory. For now we
     /// use the on-disk GGUF size; refining to RAM/VRAM split lands
     /// once Level Zero Sysman is wired (v1.x).
@@ -136,10 +138,14 @@ pub async fn ps(State(state): State<AppState>) -> Json<PsOut> {
         let size = std::fs::metadata(cpu.source_path())
             .map(|m| m.len())
             .unwrap_or(0);
+        let expires_at = match state.expires_in(id).await {
+            Some(left) => rfc3339_utc(std::time::SystemTime::now() + left),
+            None => FOREVER_RFC3339.to_string(),
+        };
         models.push(PsModel {
             name: id.clone(),
             model: id.clone(),
-            expires_at: "9999-12-31T23:59:59Z",
+            expires_at,
             size,
             // Best-effort: equals on-disk size when the engine
             // placed everything on GPU. The ContiguousEngine carries the
@@ -245,7 +251,18 @@ pub async fn tags(State(state): State<AppState>) -> Json<TagsOut> {
     // to fill in family / quant / parameter_size. Without this peek
     // the GUI Models page just shows "Unknown" for every cached row.
     if let Some(cache) = rustllama_hub::default_cache_dir() {
-        if let Ok(cached) = rustllama_hub::list_cached_models(&cache) {
+        if let Ok(mut cached) = rustllama_hub::list_cached_models(&cache) {
+            // And the models this server loaded from outside the cache that the
+            // keep-alive unloaded since: a request naming one loads it again.
+            for (name, path) in state.known_sources().await {
+                if !cached.iter().any(|c| c.name == name || c.path == path) && path.exists() {
+                    cached.push(rustllama_hub::CachedModel {
+                        is_dir: path.is_dir(),
+                        path,
+                        name,
+                    });
+                }
+            }
             for entry in cached {
                 let name = entry.name;
                 if models.iter().any(|m| m.name == name) {
@@ -259,10 +276,8 @@ pub async fn tags(State(state): State<AppState>) -> Json<TagsOut> {
                     let size = mlx_dir_weight_bytes(&entry.path);
                     let modified = std::fs::metadata(&entry.path)
                         .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| format!("epoch-{}", d.as_secs()))
-                        .unwrap_or_else(|| "unknown".into());
+                        .map(rfc3339_utc)
+                        .unwrap_or_else(|_| now_rfc3339());
                     models.push(TagModel {
                         name: name.clone(),
                         model: name,
@@ -284,10 +299,8 @@ pub async fn tags(State(state): State<AppState>) -> Json<TagsOut> {
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let modified = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| format!("epoch-{}", d.as_secs()))
-                    .unwrap_or_else(|| "unknown".into());
+                    .map(rfc3339_utc)
+                    .unwrap_or_else(|_| now_rfc3339());
                 let peek = peek_gguf_metadata_cached(&path);
                 models.push(TagModel {
                     name: name.clone(),
@@ -663,7 +676,7 @@ fn build_modelfile_block(
 /// `{"error":{...}}` envelope that `crate::model_not_found` produces), so
 /// the `/api/*` compat surface uses this to stay byte-shape-compatible
 /// with the real ollama server that clients like `ollama-python` expect.
-fn ollama_model_not_found(requested: Option<&str>) -> Response {
+pub(crate) fn ollama_model_not_found(requested: Option<&str>) -> Response {
     let msg = match requested {
         Some(s) if !s.is_empty() => {
             format!("model '{s}' not found, try loading it via POST /v1/models/load")
@@ -900,12 +913,15 @@ pub async fn embed(State(state): State<AppState>, Json(req): Json<OllamaEmbedReq
 pub struct OllamaChatRequest {
     #[allow(dead_code)]
     pub model: Option<String>,
+    /// Empty (or absent): load / unload only (see the module docs).
+    #[serde(default)]
     pub messages: Vec<OllamaMessage>,
     /// Ollama defaults `stream` to true (vs OpenAI's false). Honor that.
     #[serde(default = "default_true")]
     pub stream: bool,
     pub options: Option<OllamaOptions>,
-    #[allow(dead_code)]
+    /// Seconds or a duration the model stays loaded after this request (see the
+    /// module docs).
     pub keep_alive: Option<Value>,
     /// OpenAI-shaped tool definitions (`[{"type":"function","function":
     /// {...}}]`). When present, the tools path renders them into the
@@ -1057,15 +1073,24 @@ pub async fn chat(
     headers: HeaderMap,
     Json(req): Json<OllamaChatRequest>,
 ) -> Response {
+    if req.messages.is_empty() {
+        return load_or_unload(&state, req.model.as_deref(), req.keep_alive.as_ref(), true).await;
+    }
     // P14-http: parse the optional priority / deadline headers once.
     let sched = ReqSchedule::from_headers(&headers);
     // P11 (Ollama LoRA): resolve supports the `model: "<base>:<adapter>"`
     // convention (via `resolve_with_lora`); `lora_model_adapter` is the adapter
     // peeled from that string, finalized below (the explicit `options.lora`
     // field wins over it).
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await
-    else {
-        return ollama_model_not_found(req.model.as_deref());
+    let (serving, lora_model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_ollama(req.model.as_deref()),
     };
     // B3 vision: a vision-capable model decodes `messages[].images` (Ollama
     // base64) to bytes in the msgs build below. A text-only model still can't
@@ -1797,13 +1822,16 @@ fn stream_ndjson_chat(
 pub struct OllamaGenerateRequest {
     #[allow(dead_code)]
     pub model: Option<String>,
+    /// Empty (or absent): load / unload only (see the module docs).
+    #[serde(default)]
     pub prompt: String,
     #[serde(default)]
     pub system: Option<String>,
     #[serde(default = "default_true")]
     pub stream: bool,
     pub options: Option<OllamaOptions>,
-    #[allow(dead_code)]
+    /// Seconds or a duration the model stays loaded after this request (see the
+    /// module docs).
     pub keep_alive: Option<Value>,
     #[serde(default)]
     pub raw: bool,
@@ -1823,13 +1851,22 @@ pub async fn generate(
     headers: HeaderMap,
     Json(req): Json<OllamaGenerateRequest>,
 ) -> Response {
+    if req.prompt.is_empty() {
+        return load_or_unload(&state, req.model.as_deref(), req.keep_alive.as_ref(), false).await;
+    }
     // P14-http: parse the optional priority / deadline headers once.
     let sched = ReqSchedule::from_headers(&headers);
     // P11 (Ollama LoRA): `resolve_with_lora` supports the `model:adapter`
     // convention; `lora_model_adapter` is finalized below.
-    let Some((serving, lora_model_adapter)) = state.resolve_with_lora(req.model.as_deref()).await
-    else {
-        return ollama_model_not_found(req.model.as_deref());
+    let (serving, lora_model_adapter) = match state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_ollama(req.model.as_deref()),
     };
     let mut sampling = sampling_from_options(req.options.as_ref());
     // P11 (Ollama LoRA): validate the per-request adapter selection; unknown ⇒
@@ -2325,14 +2362,83 @@ fn grammar_from_ollama_format(format: Option<&Value>) -> Option<rustllama_engine
 }
 
 fn now_rfc3339() -> String {
-    // Best-effort epoch-encoded timestamp. Real RFC3339 would require
-    // pulling in `chrono` just for formatting; the existing endpoints all
-    // use this same `epoch-{secs}` shape and Ollama clients accept it.
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("epoch-{secs}")
+    rfc3339_utc(std::time::SystemTime::now())
+}
+
+/// `expires_at` of a model the keep-alive never unloads.
+const FOREVER_RFC3339: &str = "9999-12-31T23:59:59Z";
+
+/// `t` as RFC 3339 in UTC with nanoseconds (`2026-12-07T09:41:05.123456789Z`), the
+/// shape Ollama's timestamps have: its Go client reads them as `time.Time`, which
+/// refused the `epoch-<secs>` this returned before.
+fn rfc3339_utc(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        d.subsec_nanos()
+    )
+}
+
+/// A chat / generate with nothing to generate: load the model (`done_reason: "load"`),
+/// or with `keep_alive: 0` unload it (`"unload"`; one still serving a request goes
+/// when that finishes). One `done` object, streamed or not, as Ollama replies.
+async fn load_or_unload(
+    state: &AppState,
+    model: Option<&str>,
+    keep_alive: Option<&Value>,
+    chat: bool,
+) -> Response {
+    let keep_alive = keep_alive_from_json(keep_alive);
+    let unload = matches!(keep_alive, Some(rustllama_config::KeepAlive::For(d)) if d.is_zero());
+    let id = if unload {
+        let loaded = state.resolve(model).await.map(|sm| sm.model_id);
+        match loaded {
+            Some(id) => {
+                state.unload_when_idle(&id).await;
+                id
+            }
+            None => model.unwrap_or_default().to_string(),
+        }
+    } else {
+        match state.resolve_with_lora(model, keep_alive).await {
+            Ok((sm, _)) => sm.model_id,
+            Err(e) => return e.into_ollama(model),
+        }
+    };
+    let reason = if unload { "unload" } else { "load" };
+    let body = if chat {
+        json!({
+            "model": id,
+            "created_at": now_rfc3339(),
+            "message": { "role": "assistant", "content": "" },
+            "done_reason": reason,
+            "done": true,
+        })
+    } else {
+        json!({
+            "model": id,
+            "created_at": now_rfc3339(),
+            "response": "",
+            "done_reason": reason,
+            "done": true,
+        })
+    };
+    Json(body).into_response()
 }
 
 fn arch_family(cfg: &rustllama_models::llama_config::LlamaConfig) -> String {

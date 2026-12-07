@@ -61,6 +61,67 @@ pub struct Config {
     /// `/v1/rerank` returns 501.
     #[serde(default)]
     pub reranker: RerankerConfig,
+    /// MCP (Model Context Protocol) servers the HTTP server may call for the
+    /// `/v1/responses` `mcp` tool. A request names one by `server_label`; its tools
+    /// are offered to the model and the calls it makes run server-side.
+    ///
+    /// ```toml
+    /// [[mcp_servers]]
+    /// label = "docs"
+    /// command = "npx"            # stdio: a local process (npx.cmd on Windows)
+    /// args = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/docs"]
+    ///
+    /// [[mcp_servers]]
+    /// label = "search"
+    /// url = "https://mcp.example.com/mcp"   # Streamable HTTP
+    /// headers = { Authorization = "Bearer ..." }
+    /// allowed_tools = ["search"]
+    /// require_approval = "never"
+    /// ```
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+/// One `[[mcp_servers]]` entry: exactly one of `url` (Streamable HTTP) or `command`
+/// (a stdio process).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    /// The name a request uses (`server_label`).
+    pub label: String,
+    /// Streamable HTTP endpoint.
+    pub url: String,
+    /// Extra HTTP headers (e.g. `Authorization`).
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Program to run for a stdio server.
+    pub command: String,
+    pub args: Vec<String>,
+    /// Environment added to the stdio process.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Tools offered to the model; empty = every tool the server lists.
+    pub allowed_tools: Vec<String>,
+    /// `"always"` (default: each call comes back to the client as an
+    /// `mcp_approval_request`) or `"never"` (calls run without asking). A request's
+    /// own `require_approval` replaces it.
+    pub require_approval: String,
+    /// `false` keeps the entry in the file but unusable.
+    pub enabled: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            url: String::new(),
+            headers: Default::default(),
+            command: String::new(),
+            args: Vec::new(),
+            env: Default::default(),
+            allowed_tools: Vec::new(),
+            require_approval: "always".into(),
+            enabled: true,
+        }
+    }
 }
 
 /// Embedding-model configuration. Mirrors `[model]` for chat
@@ -1368,10 +1429,110 @@ pub struct ServerConfig {
     /// `reasoning_format` field overrides it.
     #[serde(default = "default_reasoning_format")]
     pub reasoning_format: String,
+    /// How long a model stays loaded after its last request finishes (Ollama's
+    /// `keep_alive`): a duration (`"5m"`, `"1h30m"`, `"90s"`, a number of seconds), `"0"`
+    /// = unload as soon as its requests finish, negative (`"-1"`, the default) = never.
+    /// An Ollama request's own `keep_alive` replaces it for that model. An unloaded model
+    /// (the default one too) is loaded again by the next request that names it.
+    /// `RUSTLLAMA_KEEP_ALIVE` overrides the config. See [`parse_keep_alive`].
+    #[serde(default = "default_keep_alive", deserialize_with = "de_keep_alive")]
+    pub keep_alive: String,
+    /// Let a `/v1/responses` request name an MCP server by `server_url` (one not in
+    /// `[[mcp_servers]]`). Off by default: it has the server open connections to
+    /// any URL a client sends. Stdio servers come from the config file only.
+    #[serde(default)]
+    pub mcp_request_urls: bool,
 }
 
 fn default_reasoning_format() -> String {
     "auto".to_string()
+}
+
+fn default_keep_alive() -> String {
+    "-1".to_string()
+}
+
+/// `keep_alive` as TOML writes it: a string, or a bare number of seconds.
+fn de_keep_alive<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        S(String),
+        I(i64),
+        F(f64),
+    }
+    Ok(match Raw::deserialize(d)? {
+        Raw::S(s) => s,
+        Raw::I(i) => i.to_string(),
+        Raw::F(f) => f.to_string(),
+    })
+}
+
+/// How long a model stays loaded after its last request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAlive {
+    /// Never unloaded for being idle.
+    Forever,
+    /// Unloaded once idle this long (zero: as soon as its requests finish).
+    For(std::time::Duration),
+}
+
+/// Parse a keep-alive the way Ollama does: a number is seconds; otherwise a Go duration
+/// — an optional sign, then `<number><unit>` pairs, units `ns`, `us` / `µs`, `ms`, `s`,
+/// `m`, `h` (`"5m"`, `"1h30m"`, `"1.5h"`, `"-1m"`). Any negative value is forever.
+/// `None` when it is neither.
+pub fn parse_keep_alive(s: &str) -> Option<KeepAlive> {
+    let s = s.trim();
+    if let Ok(v) = s.parse::<f64>() {
+        return keep_alive_secs(v);
+    }
+    let (neg, mut rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0f64;
+    while !rest.is_empty() {
+        let n = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if n == 0 {
+            return None;
+        }
+        let v: f64 = rest[..n].parse().ok()?;
+        rest = &rest[n..];
+        let u = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = match &rest[..u] {
+            "ns" => 1e-9,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += v * unit;
+        rest = &rest[u..];
+    }
+    keep_alive_secs(if neg { -total } else { total })
+}
+
+/// A keep-alive of `secs` seconds: negative is forever, NaN is not a keep-alive.
+pub fn keep_alive_secs(secs: f64) -> Option<KeepAlive> {
+    if secs.is_nan() {
+        None
+    } else if secs < 0.0 {
+        Some(KeepAlive::Forever)
+    } else {
+        // Past ~30 000 years it may as well be forever (and stays a valid Duration).
+        Some(KeepAlive::For(std::time::Duration::from_secs_f64(
+            secs.min(1e12),
+        )))
+    }
 }
 
 impl ServerConfig {
@@ -1429,6 +1590,8 @@ impl Default for ServerConfig {
             tool_environment_hint: true,
             require_auth_loopback: false,
             reasoning_format: default_reasoning_format(),
+            keep_alive: default_keep_alive(),
+            mcp_request_urls: false,
         }
     }
 }
@@ -1643,6 +1806,7 @@ impl Default for Config {
             system_prompts: Vec::new(),
             embeddings: EmbeddingsConfig::default(),
             reranker: RerankerConfig::default(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -1694,6 +1858,12 @@ fn apply_env_overrides(cfg: &mut Config) {
             cfg.server.api_key = key;
         }
     }
+    // `RUSTLLAMA_KEEP_ALIVE`: `[server].keep_alive` (Ollama's OLLAMA_KEEP_ALIVE).
+    if let Ok(ka) = std::env::var("RUSTLLAMA_KEEP_ALIVE") {
+        if !ka.trim().is_empty() {
+            cfg.server.keep_alive = ka;
+        }
+    }
 }
 
 /// Load the config and apply the named profile in one step. If
@@ -1724,6 +1894,28 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
 }
 
 pub fn validate(cfg: &Config) -> Result<()> {
+    let mut labels = std::collections::BTreeSet::new();
+    for m in &cfg.mcp_servers {
+        let err = |msg: String| Err(ConfigError::Validation(format!("[[mcp_servers]] {msg}")));
+        if m.label.trim().is_empty() {
+            return err("every entry needs a `label`".into());
+        }
+        if !labels.insert(m.label.as_str()) {
+            return err(format!("label \"{}\" is used twice", m.label));
+        }
+        if m.url.is_empty() == m.command.is_empty() {
+            return err(format!(
+                "\"{}\": set exactly one of `url` (HTTP) or `command` (stdio)",
+                m.label
+            ));
+        }
+        if !matches!(m.require_approval.as_str(), "always" | "never") {
+            return err(format!(
+                "\"{}\": require_approval must be \"always\" or \"never\" (got \"{}\")",
+                m.label, m.require_approval
+            ));
+        }
+    }
     if let (Some(_), Some(_)) = (cfg.model.path.as_ref(), cfg.model.hub.as_ref()) {
         return Err(ConfigError::Validation(
             "[model] specify exactly one of `path` or `hub`, not both".into(),
@@ -1763,6 +1955,13 @@ pub fn validate(cfg: &Config) -> Result<()> {
             "[server].reasoning_format must be \"auto\", \"deepseek\", or \"none\" (got \"{rf}\")"
         )));
     }
+    if parse_keep_alive(&cfg.server.keep_alive).is_none() {
+        return Err(ConfigError::Validation(format!(
+            "[server].keep_alive must be a duration (\"5m\", \"1h30m\", \"90s\"), a number \
+             of seconds, \"0\" (unload when idle) or negative (never) (got \"{}\")",
+            cfg.server.keep_alive
+        )));
+    }
     // TP-5 — `[inference].multi_gpu`, when set, must be one of the known modes.
     if let Some(m) = cfg.inference.multi_gpu.as_ref() {
         let m = m.trim().to_ascii_lowercase();
@@ -1792,6 +1991,8 @@ pub struct ChangeSet {
     pub system_prompts: bool,
     /// The `[[profiles]]` list changed.
     pub profiles: bool,
+    /// The `[[mcp_servers]]` list changed.
+    pub mcp_servers: bool,
     /// The `[inference]` diff touches ONLY `moe_expert_cache_mb` —
     /// the one inference knob the server can hot-apply to a loaded
     /// engine at a request-safe point (elastic expert-cache budget,
@@ -1811,6 +2012,7 @@ impl ChangeSet {
             || self.reranker
             || self.system_prompts
             || self.profiles
+            || self.mcp_servers
     }
     pub fn diff(old: &Config, new: &Config) -> Self {
         let inference = old.inference != new.inference;
@@ -1829,6 +2031,7 @@ impl ChangeSet {
             reranker: old.reranker != new.reranker,
             system_prompts: old.system_prompts != new.system_prompts,
             profiles: old.profiles != new.profiles,
+            mcp_servers: old.mcp_servers != new.mcp_servers,
             inference_budget_only,
         }
     }
@@ -1840,7 +2043,7 @@ impl ChangeSet {
     }
     /// Whether the changes require restarting the HTTP server to take effect.
     pub fn requires_server_restart(&self) -> bool {
-        self.server
+        self.server || self.mcp_servers
     }
 }
 
@@ -2228,6 +2431,80 @@ mod tests {
         }
         c.server.reasoning_format = "raw".into();
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn mcp_servers_parse_and_validate() {
+        let c: Config = toml::from_str(
+            r#"
+            [server]
+            mcp_request_urls = true
+
+            [[mcp_servers]]
+            label = "docs"
+            command = "npx"
+            args = ["-y", "server-filesystem", "/srv"]
+            env = { DEBUG = "1" }
+
+            [[mcp_servers]]
+            label = "search"
+            url = "https://mcp.example.com/mcp"
+            headers = { Authorization = "Bearer t" }
+            allowed_tools = ["search"]
+            require_approval = "never"
+            "#,
+        )
+        .unwrap();
+        assert!(validate(&c).is_ok());
+        assert!(c.server.mcp_request_urls);
+        assert_eq!(c.mcp_servers.len(), 2);
+        assert_eq!(c.mcp_servers[0].require_approval, "always");
+        assert!(c.mcp_servers[0].enabled);
+        assert_eq!(c.mcp_servers[0].env["DEBUG"], "1");
+        assert_eq!(c.mcp_servers[1].headers["Authorization"], "Bearer t");
+        assert!(!Config::default().server.mcp_request_urls);
+
+        let mut bad = c.clone();
+        bad.mcp_servers[1].label = "docs".into();
+        assert!(validate(&bad).is_err(), "duplicate label");
+        let mut bad = c.clone();
+        bad.mcp_servers[0].url = "http://x".into();
+        assert!(validate(&bad).is_err(), "both url and command");
+        let mut bad = c.clone();
+        bad.mcp_servers[0].command.clear();
+        assert!(validate(&bad).is_err(), "neither url nor command");
+        let mut bad = c;
+        bad.mcp_servers[0].require_approval = "sometimes".into();
+        assert!(validate(&bad).is_err());
+    }
+
+    #[test]
+    fn keep_alive_parses_like_ollama() {
+        use std::time::Duration;
+        let d = |s: f64| Some(KeepAlive::For(Duration::from_secs_f64(s)));
+        assert_eq!(parse_keep_alive("5m"), d(300.0));
+        assert_eq!(parse_keep_alive("1h30m"), d(5400.0));
+        assert_eq!(parse_keep_alive("1.5h"), d(5400.0));
+        assert_eq!(parse_keep_alive("90s"), d(90.0));
+        assert_eq!(parse_keep_alive("250ms"), d(0.25));
+        assert_eq!(parse_keep_alive("300"), d(300.0));
+        assert_eq!(parse_keep_alive(" 0 "), d(0.0));
+        assert_eq!(parse_keep_alive("0s"), d(0.0));
+        assert_eq!(parse_keep_alive("-1"), Some(KeepAlive::Forever));
+        assert_eq!(parse_keep_alive("-1m"), Some(KeepAlive::Forever));
+        for bad in ["", "5x", "m", "5m3", "--1", "1h-5m", "five"] {
+            assert_eq!(parse_keep_alive(bad), None, "{bad:?}");
+        }
+        let mut c = Config::default();
+        assert_eq!(c.server.keep_alive, "-1");
+        assert!(validate(&c).is_ok());
+        c.server.keep_alive = "soon".into();
+        assert!(validate(&c).is_err());
+        // TOML takes a string or a bare number of seconds.
+        let c: Config = toml::from_str("[server]\nkeep_alive = 600\n").unwrap();
+        assert_eq!(c.server.keep_alive, "600");
+        let c: Config = toml::from_str("[server]\nkeep_alive = \"10m\"\n").unwrap();
+        assert_eq!(parse_keep_alive(&c.server.keep_alive), d(600.0));
     }
 
     #[test]

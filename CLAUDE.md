@@ -252,9 +252,9 @@ commands in the chat REPL/TUI mirror this verb set):
   moe_placement, lock_ram_mb, `[inference.placement]`), `[server]`
   (bind_addr, **port 11434** default, api_key, require_auth_loopback,
   max_loaded_models, `concurrency`, `max_pending_per_model`, `result_cache_mb`,
-  `reasoning_format`), `[ui]`,
+  `reasoning_format`, `keep_alive`, `mcp_request_urls`), `[ui]`,
   `[tuning]` (auto_apply_* flags, opportunistic_refine),
-  `[embeddings]`, `[reranker]`.
+  `[embeddings]`, `[reranker]`, `[[mcp_servers]]` (MCP servers for `/v1/responses`).
 - **Auto context size:** `[inference].ctx_size` defaults to `0` = **AUTO**
   (`CTX_SIZE_AUTO`): at load the engine opens the model's own trained window
   (GGUF `<arch>.context_length`), capped at `rustllama_engine::CTX_AUTO_CAP`
@@ -379,7 +379,29 @@ commands in the chat REPL/TUI mirror this verb set):
   (the parity check: Qwen3-4B / Llama-3.2-3B match the main path's greedy text);
   `RUSTLLAMA_GEN_TRACE=1` prints each layer's hidden RMS / range to stderr.
 - The server speaks the **OpenAI** API (`/v1/chat/completions`, `/v1/completions`,
-  `/v1/embeddings`, `/v1/models`), the **Anthropic Messages** API
+  `/v1/embeddings`, `/v1/models`, and the **Responses** API — `/v1/responses` + GET /
+  DELETE `/v1/responses/{id}` + `/input_items`: `rustllama-server/src/responses.rs`
+  translates the request onto the chat path, always streamed, and folds the chat chunks
+  into `reasoning` / `message` / `function_call` output items and the typed SSE events
+  (`response.created` … `response.completed`, `sequence_number`s); `store` keeps each
+  turn — its input and output as chat messages + a link to its predecessor — in a bounded
+  in-memory store (2048 responses / 64 MiB) for `previous_response_id`, and an evicted
+  ancestor is a 404, never a shortened conversation; hosted tools other than `mcp` are
+  skipped with a warning, `background` / `conversation` / `item_reference` / `file_id`
+  are 400s. **MCP** (`rustllama-server/src/mcp.rs`, an MCP CLIENT: JSON-RPC over
+  Streamable HTTP or a stdio subprocess, protocol 2025-06-18): an `mcp` tool names a
+  server by `server_label` — one of `[[mcp_servers]]` (`url` + `headers`, or `command` /
+  `args` / `env`; `allowed_tools`; `require_approval` `always` (default) | `never`), or
+  the request's own `server_url` only where `[server].mcp_request_urls = true` (off: a
+  request must not make the server open arbitrary URLs). Its `tools/list` is offered to
+  the model beside the function tools (an `mcp_list_tools` item the first time a
+  conversation sees the server); a call runs here (`mcp_call`, its `output` / `error`)
+  and generation continues with the result — a chat pass per round, every pass's items
+  in one response, `max_tool_calls` (default 32) bounding the calls — or, needing
+  approval, comes back as an `mcp_approval_request` that the next request answers with
+  an `mcp_approval_response` (approved: runs first; declined: the model is told). One
+  connection per server, reused across requests, reconnected once on a transport error),
+  the **Anthropic Messages** API
   (`/v1/messages`, for Claude Code), and the **Ollama** API (`/api/*`), plus
   `/healthz`, `/v1/capabilities`, `/v1/tuning_summary`, and model
   load/default/unload endpoints. Server tracing goes to **stdout**, not stderr.
@@ -408,6 +430,29 @@ commands in the chat REPL/TUI mirror this verb set):
   close at once (thinking off for a template with no switch). Budgeted requests skip the
   speculative paths. The client rewraps `reasoning_content` deltas as `<think>…</think>`
   in its content stream, so the REPL / TUI / GUI reasoning card read them as before.
+- **On-demand loading + keep-alive** (`rustllama-server/src/model_life.rs`): a
+  generation request naming a model that is not loaded — any cached GGUF / MLX dir /
+  pulled hub ref by the model-name rules, or one this server loaded before (its source is
+  remembered by id, the default's too) — loads it through the server's `ModelLoader`,
+  which `cli::serve` installs over its own startup load (`load_serve_model`): config ctx /
+  AUTO VRAM fit, KV type, engine choice, mmproj, the default model's LoRA / EAGLE head.
+  `POST /v1/models/load` goes through it too (its old body is the loader-less fallback;
+  it had taken a 4B model's whole 32K window). A request body never opens an arbitrary
+  path. `[server].keep_alive` (`RUSTLLAMA_KEEP_ALIVE`; Ollama's: `"5m"`, seconds, `0` =
+  unload when idle, negative = never — the default) and a request's own `keep_alive`
+  (Ollama chat / generate; an extension on OpenAI chat / completions) set how long a model
+  stays loaded after its last request; a 500 ms reaper unloads expired ones (the default
+  too — the next model-less request loads it again). A model is busy while anything holds
+  its `ServingModel` or permit (`Arc::strong_count(pending) > 1`). Ollama chat / generate
+  with no messages / prompt = load (`done_reason: "load"`), with `keep_alive: 0` = unload;
+  `/api/ps` `expires_at` is real; timestamps are RFC 3339 (were `epoch-<secs>`). Every
+  unload (explicit, LRU, keep-alive) RELEASES memory once its last request is done
+  (`release_models` → `reclaim_device_memory`): dedup sweep, heap trim, and
+  `accel::release_device_memory` — the CUDA / MLX weight caches are keyed by host address
+  and were only cleared by the next load (an unloaded 4B kept 7.2 GB of VRAM); with
+  nothing left loaded the K/V mirrors and scratch go too (`CudaMatvecCache::release_all`).
+  Other contiguous models' requests are held off (all their gate permits) while their
+  weights are cleared; they re-upload on their next request.
 - **Multi-LoRA (P11):** resident adapters attach at runtime via
   `POST /v1/lora/load` (UNMERGED) and list via `GET /v1/lora[?model=<id>]`. A
   request selects an adapter either with the explicit `lora` field or the
@@ -567,6 +612,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 ## Useful environment variables
 
 - `RUSTLLAMA_SYSTEM_DIRS` — use OS dirs instead of binary-relative paths.
+- `RUSTLLAMA_KEEP_ALIVE` — `[server].keep_alive` (env wins): how long an idle model
+  stays loaded (see On-demand loading + keep-alive).
 - `RUSTLLAMA_API_KEY` — bearer token for `[server].api_key` (env tier: flag >
   env > config). Non-empty ⇒ `Authorization: Bearer` required (loopback exempt
   unless `[server].require_auth_loopback`).
