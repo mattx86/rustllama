@@ -14,7 +14,7 @@
 //! reference.
 
 use std::collections::HashMap;
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 /// T4: FNV-1a-64 hash (hex) of this crate's kernel sources, computed by
 /// `build.rs` and injected via `cargo:rustc-env=RSL_CUDA_KERNEL_HASH`. Folded
@@ -59,6 +59,7 @@ extern "C" {
         uuid: *mut u8,
     ) -> c_int;
     fn rsl_cuda_mem_info(idx: c_int, free_b: *mut u64, total_b: *mut u64) -> c_int;
+    fn rsl_cuda_device_unified(idx: c_int) -> c_int;
     fn rsl_cuda_rmsnorm_f32(
         x: *const f32,
         w: *const f32,
@@ -666,6 +667,8 @@ extern "C" {
         k: c_int,
     ) -> c_int;
     fn rsl_cuda_gen_mmvq_on() -> c_int;
+    // The W8A8 bodies of that family (Q2_K / Q3_K / IQ3_S): bit `fmt` on = int8 activations.
+    fn rsl_cuda_set_gen_w8a8_mask(mask: c_uint);
     // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x, or ≤3
     // Q8_0 ones). Returns 0 = launched, 1 = not handled (caller runs separate matvecs).
     fn rsl_cuda_matvec_mmvq_multi_f32(
@@ -1289,6 +1292,21 @@ extern "C" {
         kmirror: *mut c_void,
         max_ctx: c_int,
     ) -> c_int;
+    // The decode step's q/k RoPE and K/V f16 mirror rows in one launch (no head norms).
+    fn rsl_cuda_qkv_rope_scatter_dpos(
+        s: *mut RslCudaStreamRaw,
+        q: *mut f32,
+        k: *mut f32,
+        v: *const f32,
+        inv_freq: *const f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        d_pos: *const c_int,
+        kmirror: *mut c_void,
+        vmirror: *mut c_void,
+        max_ctx: c_int,
+    ) -> c_int;
     // The decode step's q/k norm + RoPE and K/V f16 mirror rows in one launch.
     fn rsl_cuda_qkv_norm_rope_scatter_dpos(
         s: *mut RslCudaStreamRaw,
@@ -1632,6 +1650,8 @@ extern "C" {
     fn rsl_cuda_set_gemm_small_reg(v: c_int);
     // Force the warp-specialized GEMMs' stream-K tail (1 on / 0 whole tiles / -1 env default).
     fn rsl_cuda_set_gemm_ws_sk(v: c_int);
+    // Force the raw register-direct GEMM's stream-K form (1 on / 0 off / -1 env + size rule).
+    fn rsl_cuda_set_gemm_reg_sk(v: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
     fn rsl_cuda_gemm_q4_k_group(
         s: *mut RslCudaStreamRaw,
@@ -1661,6 +1681,29 @@ extern "C" {
     // one-matrix short-batch GEMM may leave its partials for the residual add to sum.
     fn rsl_cuda_gemm_arm_defer_reduce(s: *mut RslCudaStreamRaw);
     fn rsl_cuda_gemm_take_deferred(s: *mut RslCudaStreamRaw, part: *mut *const f32) -> c_int;
+    fn rsl_cuda_gemm_take_deferred_keep(s: *mut RslCudaStreamRaw, part: *mut *const f32) -> c_int;
+    // The prefill block's q / k / v K-split hand-off (rsl_cuda_gemm_defer_qkv in the .cu):
+    // while armed, their GEMMs leave their partials for the fused qkv-post kernel to sum.
+    fn rsl_cuda_gemm_defer_qkv(s: *mut RslCudaStreamRaw, on: c_int);
+    fn rsl_cuda_gemm_defer_flush(s: *mut RslCudaStreamRaw) -> c_int;
+    // The per-layer prefill graphs' validity inputs (see `prefill_layer_graph_run`): the
+    // device-memory free generation, the dispatch-override epoch, and the stream's issue
+    // state (an opaque fixed-size blob).
+    fn rsl_cuda_free_gen() -> u64;
+    fn rsl_cuda_cfg_epoch() -> u64;
+    fn rsl_cuda_issue_state_size() -> usize;
+    fn rsl_cuda_issue_state_get(s: *const RslCudaStreamRaw, out: *mut c_void);
+    fn rsl_cuda_issue_state_set(s: *mut RslCudaStreamRaw, inp: *const c_void);
+    // RMSNorm pre-quantization (rsl_cuda_arm_act_quant): the next norm launch also writes
+    // its output's int8 quantization, which the next quant hold adopts.
+    fn rsl_cuda_arm_act_quant(s: *mut RslCudaStreamRaw);
+    fn rsl_cuda_silu_mul_quant_f32(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        y: *const f32,
+        out: *mut f32,
+        n: c_int,
+    ) -> c_int;
     fn rsl_cuda_add_ks_f32(
         s: *mut RslCudaStreamRaw,
         hidden: *mut f32,
@@ -2385,9 +2428,20 @@ pub fn device_info(idx: u32) -> Result<CudaDeviceInfo, CudaError> {
     })
 }
 
+/// Whether CUDA device `idx` allocates from system RAM (no memory of its own): an
+/// integrated GPU (Jetson / Thor), or on an aarch64 host one whose memory matches the
+/// system's (DGX Spark's GB10). `false` when the query fails.
+pub fn device_is_unified(idx: u32) -> bool {
+    // SAFETY: FFI; reads device properties.
+    unsafe { rsl_cuda_device_unified(idx as c_int) == 1 }
+}
+
 /// Current FREE device memory (bytes) on CUDA device `idx`, or `None` if the query
 /// fails. Used by the decode step-graph VRAM-fit gate to decline (→ per-layer) before
-/// a near-full card would OOM the capture's scratch allocs.
+/// a near-full card would OOM the capture's scratch allocs. On a unified-memory device
+/// ([`device_is_unified`]) the larger of `cudaMemGetInfo`'s figure and `/proc/meminfo`'s
+/// MemAvailable — NVIDIA's DGX Spark guidance: `cudaMemGetInfo` understates what can be
+/// allocated there (it does not count reclaimable memory).
 pub fn device_free_bytes(idx: u32) -> Option<u64> {
     let mut free_b: u64 = 0;
     let mut total_b: u64 = 0;
@@ -3065,6 +3119,84 @@ fn prefill_nosync_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_NOSYNC").map_or(true, |v| v != "0"))
 }
 
+/// `RUSTLLAMA_PREFILL_RES_FOLD=0`: each prefill block adds its FFN output into the resident
+/// residual itself again (see `CudaMatvecCache::prefill_res_pending`).
+fn prefill_res_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_RES_FOLD").map_or(true, |v| v != "0"))
+}
+
+/// `RUSTLLAMA_PREFILL_GRAPH=0` issues every prefill layer's kernels one by one again
+/// (default: a layer whose launch sequence repeats is captured into a CUDA graph and
+/// replayed — see `CudaMatvecCache::prefill_layer_graph_run`). Read once.
+fn prefill_layer_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_GRAPH").map_or(true, |v| v != "0"))
+}
+
+/// `RUSTLLAMA_PREFILL_GRAPH_DIAG=1`: count the per-layer prefill graphs' replays, captures
+/// and eager issues, printed every 256 layers (stderr). Read once.
+fn prefill_layer_graph_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_GRAPH_DIAG").is_ok_and(|v| v == "1"))
+}
+
+/// The stream's issue state (see `RslIssueState` in the .cu) as bytes.
+fn issue_state_get(stream: &CudaStream) -> Vec<u8> {
+    // SAFETY: the blob is exactly rsl_cuda_issue_state_size() bytes; the stream is live.
+    unsafe {
+        let mut v = vec![0u8; rsl_cuda_issue_state_size()];
+        rsl_cuda_issue_state_get(stream.raw(), v.as_mut_ptr() as *mut c_void);
+        v
+    }
+}
+
+/// Restore a blob [`issue_state_get`] took on this stream.
+fn issue_state_set(stream: &CudaStream, st: &[u8]) {
+    // SAFETY: as above; `st` came from issue_state_get (same size).
+    unsafe {
+        debug_assert_eq!(st.len(), rsl_cuda_issue_state_size());
+        rsl_cuda_issue_state_set(stream.raw(), st.as_ptr() as *const c_void);
+    }
+}
+
+/// FNV-1a over a list of words — a per-layer prefill graph's key.
+fn fnv_words(words: &[u64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in words {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The prefill block's phase-profile accumulators (`RUSTLLAMA_PHASE_PROFILE`), passed
+/// to the closures that issue a layer's kernels: `[h2d, compute, attn, d2h]` ns, the
+/// current phase's start, and the GEMM / FFN sub-totals.
+struct PfProf {
+    pb: [u64; 4],
+    tmark: std::time::Instant,
+    gemm_ns: u64,
+    ffn_ns: u64,
+}
+
+/// One prefill layer's captured launch sequence (see
+/// `CudaMatvecCache::prefill_layer_graph_run`): what it was captured under and what it
+/// leaves behind.
+struct PrefillLayerGraph {
+    /// Every input the sequence bakes (pointers, shapes, flags, the pending residual add,
+    /// the free generation and the dispatch epoch), hashed.
+    key: u64,
+    /// The stream's issue state before / after the captured issue.
+    pre: Vec<u8>,
+    post: Vec<u8>,
+    /// `prefill_res_pending` after the captured issue.
+    pending_out: Option<(c_int, usize)>,
+    exec: CudaGraphExecHandle,
+}
+
 /// Identity of one layer's host norm slices (addresses + lengths, FNV-1a; never 0) —
 /// what a resident device copy of them is keyed on. The slices belong to a loaded
 /// model's weights, so they are stable until that model is dropped (and the device
@@ -3518,6 +3650,7 @@ impl KvDrainWorker {
                 // Exits when the cache (the only sender) is dropped.
                 let mut packed_stage: Vec<u16> = Vec::new();
                 let mut bounce: Option<PinnedBuf> = None;
+                let mut crew: Option<CopyCrew> = None;
                 while let Ok(j) = rx.recv() {
                     if let Some(sc) = j.scatter {
                         // SAFETY: the cache keeps the staging and the caller the slabs
@@ -3574,7 +3707,14 @@ impl KvDrainWorker {
                         if let Some(pb) = PinnedBuf::ensure(&mut bounce, 2 * half) {
                             // SAFETY: as below; `pb` holds K then V, each copy waited on
                             // (its slot's event) before its bytes are read.
-                            let ok = unsafe { drain_via_bounce(&j, pb as *mut u8, half) };
+                            if crew.is_none()
+                                && half >= CopyCrew::MIN_BYTES
+                                && prefill_kv_drain_threads() > 0
+                            {
+                                crew = CopyCrew::spawn(prefill_kv_drain_threads());
+                            }
+                            let ok =
+                                unsafe { drain_via_bounce(&j, pb as *mut u8, half, crew.as_ref()) };
                             let (m, cv) = &*slot;
                             *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
                             cv.notify_all();
@@ -3636,6 +3776,19 @@ fn prefill_kv_drain_defer() -> bool {
     *ON.get_or_init(|| std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_DEFER").map_or(true, |v| v != "0"))
 }
 
+/// `RUSTLLAMA_PREFILL_KV_DRAIN_THREADS=<n>` — the drain worker's copy helpers
+/// ([`CopyCrew`]) besides itself (default 3; 0 = the worker copies alone).
+fn prefill_kv_drain_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("RUSTLLAMA_PREFILL_KV_DRAIN_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3)
+            .min(15)
+    })
+}
+
 /// `RUSTLLAMA_PREFILL_KV_DRAIN_PINNED=0` lets the prefill K/V drain copy straight into the
 /// (pageable) host slabs again (default: through a page-locked bounce buffer, see
 /// [`drain_via_bounce`]).
@@ -3649,7 +3802,8 @@ fn prefill_kv_drain_pinned() -> bool {
 /// A plain-slab prefill K/V drain through the worker's page-locked bounce buffer `pb`
 /// (`2 * half` bytes): the staging's K and V halves (head-major, `row` bytes a head) come
 /// over as two DMA copies on the side stream at the link's speed, and each head's row is
-/// then copied into the slab on the host — K's while V's copy is still running. Straight
+/// then copied into the slab on the host — K's while V's copy is still running, a large
+/// half split across the worker's [`CopyCrew`]. Straight
 /// into the pageable slab the driver did that host copy itself, behind its own staging:
 /// ~3 GB/s, 680 us a layer of Qwen3-0.6B at 512 tokens — longer than the layer's
 /// kernels, so the next layer waited on it (6 ms of a 24 ms prefill with the GPU idle).
@@ -3659,7 +3813,12 @@ fn prefill_kv_drain_pinned() -> bool {
 /// # Safety
 /// `pb` holds `2 * half` bytes; the job's staging and slabs are alive and untouched by
 /// anyone else until the job is joined.
-unsafe fn drain_via_bounce(j: &KvDrainJob, pb: *mut u8, half: usize) -> bool {
+unsafe fn drain_via_bounce(
+    j: &KvDrainJob,
+    pb: *mut u8,
+    half: usize,
+    crew: Option<&CopyCrew>,
+) -> bool {
     let raw = j.raw as *mut RslCudaStreamRaw;
     let (row, heads, pitch) = (j.row as usize, j.heads as usize, j.pitch as usize);
     unsafe {
@@ -3680,22 +3839,141 @@ unsafe fn drain_via_bounce(j: &KvDrainJob, pb: *mut u8, half: usize) -> bool {
             ) == 0;
         // Every issued copy is waited on, failed or not: it writes `pb`.
         let k_ok = k_iss && rsl_cuda_side_wait_slot(raw, 6) == 0;
+        let rows = |src: *const u8, dst: usize| RowCopy {
+            src: src as usize,
+            dst,
+            pitch,
+            row,
+            heads,
+            b0: 0,
+            b1: row,
+        };
         if k_ok && v_iss {
-            for h in 0..heads {
-                std::ptr::copy_nonoverlapping(pb.add(h * row), (j.kp + h * pitch) as *mut u8, row);
-            }
+            CopyCrew::copy(crew, rows(pb, j.kp));
         }
         let v_ok = v_iss && rsl_cuda_side_wait_slot(raw, 7) == 0;
         if k_ok && v_ok {
-            for h in 0..heads {
+            CopyCrew::copy(crew, rows(pb.add(half), j.vp));
+        }
+        k_ok && v_ok
+    }
+}
+
+/// One slice of a bounce-to-slab copy: bytes `[b0, b1)` of each of `heads` rows, the rows
+/// `row` bytes apart in `src` (the bounce buffer) and `pitch` bytes apart in `dst` (the
+/// host slab).
+#[derive(Clone, Copy)]
+struct RowCopy {
+    src: usize,
+    dst: usize,
+    pitch: usize,
+    row: usize,
+    heads: usize,
+    b0: usize,
+    b1: usize,
+}
+
+impl RowCopy {
+    /// # Safety
+    /// `src` / `dst` hold the bytes named above, and nothing else touches them meanwhile.
+    unsafe fn run(self) {
+        if self.b1 <= self.b0 {
+            return;
+        }
+        for h in 0..self.heads {
+            unsafe {
                 std::ptr::copy_nonoverlapping(
-                    pb.add(half + h * row),
-                    (j.vp + h * pitch) as *mut u8,
-                    row,
+                    (self.src + h * self.row + self.b0) as *const u8,
+                    (self.dst + h * self.pitch + self.b0) as *mut u8,
+                    self.b1 - self.b0,
                 );
             }
         }
-        k_ok && v_ok
+    }
+}
+
+/// The drain worker's copy helpers. Its bounce-to-slab row copies ran on the worker alone,
+/// ~5 GB/s into pageable memory on the 1.8 GHz Broadwell box: at 512 tokens of Qwen3-0.6B a
+/// layer's 2 MB K/V drain outlasted the layer's kernels, and the next layer, which joins it
+/// before it is let go, left the GPU idle ~114 us a layer (3.2 ms of an 18.9 ms prefill).
+/// A large copy is cut by byte range across every row, so it splits whatever the head
+/// count. Threads of its own, not rayon's: the drain is joined by a forward that may itself
+/// run on a rayon worker, and a full pool would never pick the copies up.
+struct CopyCrew {
+    tx: Vec<std::sync::mpsc::Sender<RowCopy>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl CopyCrew {
+    /// Copies below this (per K or V half) stay on the worker: waking the crew costs more.
+    const MIN_BYTES: usize = 256 << 10;
+
+    fn spawn(n: usize) -> Option<Self> {
+        let (dtx, done) = std::sync::mpsc::channel::<()>();
+        let mut tx = Vec::with_capacity(n);
+        for i in 0..n {
+            let (t, r) = std::sync::mpsc::channel::<RowCopy>();
+            let d = dtx.clone();
+            std::thread::Builder::new()
+                .name(format!("rsl-kv-copy{i}"))
+                .spawn(move || {
+                    // Exits when the worker (the only sender) is dropped.
+                    while let Ok(c) = r.recv() {
+                        // SAFETY: the worker waits for this slice before the job is done.
+                        unsafe { c.run() };
+                        if d.send(()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            tx.push(t);
+        }
+        Some(Self { tx, done })
+    }
+
+    /// Run `c` (all of its bytes), split across the crew and the calling thread when it is
+    /// large enough and there is a crew; returns once every slice has landed.
+    ///
+    /// # Safety
+    /// As [`RowCopy::run`].
+    unsafe fn copy(crew: Option<&Self>, c: RowCopy) {
+        let Some(crew) = crew.filter(|_| c.heads * (c.b1 - c.b0) >= Self::MIN_BYTES) else {
+            unsafe { c.run() };
+            return;
+        };
+        let parts = crew.tx.len() + 1;
+        // Slice bounds on 64-byte lines: no line is written by two threads.
+        let per = ((c.b1 - c.b0).div_ceil(parts) + 63) & !63;
+        let mut sent = 0usize;
+        let mut b = c.b0 + per; // the caller takes the first slice
+        for t in &crew.tx {
+            if b >= c.b1 {
+                break;
+            }
+            let s = RowCopy {
+                b0: b,
+                b1: (b + per).min(c.b1),
+                ..c
+            };
+            match t.send(s) {
+                Ok(()) => sent += 1,
+                Err(e) => unsafe { e.0.run() },
+            }
+            b = s.b1;
+        }
+        unsafe {
+            RowCopy {
+                b1: (c.b0 + per).min(c.b1),
+                ..c
+            }
+            .run()
+        };
+        for _ in 0..sent {
+            // A crew thread only stops once the worker drops the crew (nothing in a slice
+            // can panic), so every slice sent reports back.
+            let _ = crew.done.recv();
+        }
     }
 }
 
@@ -3887,6 +4165,24 @@ fn matvec_chunked_d2h_enabled() -> bool {
 fn stream_sync(stream: &CudaStream) -> bool {
     // SAFETY: FFI; the stream handle is live for the call.
     unsafe { rsl_cuda_stream_sync(stream.raw()) == 0 }
+}
+
+/// Seconds for `iters` calls of `launch` queued back to back on `stream` — no per-launch
+/// device sync (as the forward's graphs and nosync blocks run them), one stream sync at
+/// the end; one untimed call first. For the tuner's perf probes of short kernels: a sync
+/// after every launch adds its own latency to each and keeps the clocks from ramping (a
+/// 27 us matvec timed 39 us that way). `None` if a sync failed.
+pub fn time_queued(stream: &CudaStream, iters: usize, mut launch: impl FnMut()) -> Option<f64> {
+    let _ns = NoSyncGuard::new();
+    launch();
+    if !stream_sync(stream) {
+        return None;
+    }
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        launch();
+    }
+    stream_sync(stream).then(|| t.elapsed().as_secs_f64())
 }
 
 /// Free a captured graph handle (the exec is independent once instantiated /
@@ -4273,6 +4569,24 @@ pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
 /// Whether the generic MMVQ family is on (`RUSTLLAMA_QX_MMVQ`, default on).
 pub fn gen_mmvq_on() -> bool {
     unsafe { rsl_cuda_gen_mmvq_on() != 0 }
+}
+
+static GEN_W8A8_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Which formats of the generic MMVQ family decode with int8 activations (bit
+/// [`gen_mmvq_fmt`]; Q2_K / Q3_K / IQ3_S have the W8A8 body — LOSSY, so the dispatch sets
+/// this from their `matvec:gen_w8a8:<fmt>` verdicts). Process-wide: every stream's
+/// standalone, accumulating and fused launches of those formats. `RUSTLLAMA_QX_W8A8=0|1`
+/// overrides it inside the kernels.
+pub fn set_gen_w8a8_mask(mask: u32) {
+    GEN_W8A8_MASK.store(mask, std::sync::atomic::Ordering::Relaxed);
+    unsafe { rsl_cuda_set_gen_w8a8_mask(mask as c_uint) };
+}
+
+/// The mask last set by [`set_gen_w8a8_mask`] (the graph paths pre-size the int8
+/// activation scratch before capture where it is non-zero).
+pub fn gen_w8a8_mask() -> u32 {
+    GEN_W8A8_MASK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Fused multi-matrix MMVQ decode matvec of a one-format group of the generic family
@@ -6128,6 +6442,49 @@ pub unsafe fn qk_norm_rope_f32(
 /// # Safety
 /// `buf`/`w`/`inv_freq`/`d_pos` are live device pointers on `stream` sized for a
 /// decode row of `(n_heads, head_dim)`; `head_dim` even and ≤ 2048.
+/// [`qkv_norm_rope_scatter_dpos`] for a model WITHOUT q / k head norms (Llama, Mistral,
+/// Qwen2): [`rope_f32_dpos`] over the q heads, the same over the k heads writing each
+/// post-RoPE row into the f16 K mirror at `d_pos[0]`, and the v rows into the f16 V mirror
+/// there — the values of those two RoPE and two [`kv_scatter_rows_f16_dpos`] launches.
+///
+/// # Safety
+/// As [`qkv_norm_rope_scatter_dpos`], without the norm weights.
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+pub unsafe fn qkv_rope_scatter_dpos(
+    stream: &CudaStream,
+    q: *mut f32,
+    k: *mut f32,
+    v: *const f32,
+    inv_freq: *const f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_pos: *const c_int,
+    kmirror: *mut c_void,
+    vmirror: *mut c_void,
+    max_ctx: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_qkv_rope_scatter_dpos(
+        stream.raw(),
+        q,
+        k,
+        v,
+        inv_freq,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        d_pos,
+        kmirror,
+        vmirror,
+        max_ctx as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 /// The decode step's q/k/v post-projection step in one launch: [`qk_norm_rope_f32_dpos`]
 /// over the q heads, the same over the k heads writing each post-RoPE row into the f16 K
 /// mirror at `d_pos[0]`, and the v rows into the f16 V mirror there
@@ -6223,6 +6580,66 @@ pub unsafe fn silu_mul_f32(
     n: usize,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_silu_mul_f32(stream.raw(), x, y, out, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// [`silu_mul_f32`] for a down projection under the activation-quant hold: the product
+/// and its int8 quantization in one pass, registered with the hold so the down GEMM does
+/// not quantize it again (same product, same codes). Outside a hold — or where the fused
+/// kernel does not apply — exactly [`silu_mul_f32`].
+///
+/// SAFETY: as [`silu_mul_f32`].
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn silu_mul_quant_f32(
+    stream: &CudaStream,
+    x: *const f32,
+    y: *const f32,
+    out: *mut f32,
+    n: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_silu_mul_quant_f32(stream.raw(), x, y, out, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Offer the next RMSNorm or GQA flash-prefill launch on `stream` the producer-side
+/// quantization: it also writes the int8 quantization of its output, and the next quant
+/// hold armed on the stream adopts it — the GEMMs under that hold (which must read exactly
+/// that output) skip their own quantization pass. One-shot (spent by that launch); arm it
+/// right before the producer. `RUSTLLAMA_PREQUANT=0` never arms.
+///
+/// SAFETY: `stream` is a live stream; FFI flag set only.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn arm_act_quant(stream: &CudaStream) {
+    rsl_cuda_arm_act_quant(stream.raw());
+}
+
+/// Arm (`true`) or end (`false`) the q / k / v K-split hand-off around the prefill block's
+/// three projections: each GEMM that splits K leaves its partials for [`qkv_post_f32`],
+/// which sums them as it loads each row (or reduces them into the outputs where it has no
+/// fused form). Between the end and [`qkv_post_f32`] the three outputs hold NO values;
+/// call [`gemm_defer_flush`] on any path that reads them without it.
+///
+/// SAFETY: `stream` is a live stream; FFI flag set (arming may launch the reduces an
+/// abandoned block left).
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_defer_qkv(stream: &CudaStream, on: bool) {
+    rsl_cuda_gemm_defer_qkv(stream.raw(), on as c_int);
+}
+
+/// Reduce every pending q / k / v hand-off into its output (no-op where none is pending).
+///
+/// SAFETY: `stream` is a live stream.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn gemm_defer_flush(stream: &CudaStream) -> Result<(), CudaError> {
+    let rc = rsl_cuda_gemm_defer_flush(stream.raw());
     if rc == 0 {
         Ok(())
     } else {
@@ -6768,6 +7185,20 @@ pub fn set_gemm_ws_sk(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_gemm_ws_sk(v) }
+}
+
+/// Force the raw-block register-direct prefill GEMM's stream-K form (Q3_K / Q2_K at 9..24
+/// tokens, IQ3_S at 8..24: the warps share the tiles' K-loops evenly) on at every shape or off (`None` =
+/// the env default: on where a matrix has at least six 256-weight units a warp). Process-global;
+/// the parity harness uses it to grade the split tiles at its own (smaller) shapes.
+pub fn set_gemm_reg_sk(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_gemm_reg_sk(v) }
 }
 
 /// Override the Q4_K MMVQ decode rows-per-block body. `Some(4)` forces the 4-row
@@ -9055,6 +9486,28 @@ pub struct CudaMatvecCache {
     /// cost a full N-layer norm re-upload on the first decode step of every request.
     prefill_norms: Option<RawDevBuf>,
     prefill_norm_ident: Vec<u64>,
+    /// The resident prefill residual's last FFN add, not yet applied: the block that
+    /// leaves `hidden` on the device for the next layer hands its down projection's output
+    /// — `(ks, p)`: K-split partials kept by `rsl_cuda_gemm_take_deferred_keep` (`ks` > 1,
+    /// at `p`) or the plain output (`ks` 0, the slab's o region at `p`) — to the next
+    /// block's attention norm, which adds it as it normalizes (one add + RMSNorm launch
+    /// where the add and the norm were two; the same bits). Whatever else reads the
+    /// resident `hidden` applies it first (`apply_prefill_res_pending`); an upload of a
+    /// fresh `hidden` drops it.
+    prefill_res_pending: Option<(c_int, usize)>,
+    /// Per-layer prefill graphs (`prefill_layer_graph_run`), two parts a layer (slot
+    /// `2 * layer + part`), up to two graphs a slot; and per slot the signatures of the
+    /// last two launch sequences issued eagerly (one is captured when it comes round
+    /// again). Two, because a layer's issue state alternates between forwards: each layer
+    /// but the last swaps the K-split keep buffer, an odd count in a 36-layer model.
+    prefill_layer_graphs: Vec<Vec<PrefillLayerGraph>>,
+    prefill_layer_seen: Vec<[u64; 2]>,
+    /// Layer parts replayed, captured and issued eagerly (`prefill_layer_graph_stats`,
+    /// `RUSTLLAMA_PREFILL_GRAPH_DIAG`).
+    prefill_graph_stats: [u64; 3],
+    /// Per-layer prefill graphs allowed (`set_prefill_layer_graph`; default on, the
+    /// `RUSTLLAMA_PREFILL_GRAPH` env switch applies as well).
+    prefill_graph_on: bool,
     /// The prefill block's K/V drain helper (parked thread; started on first use).
     prefill_drain_worker: Option<KvDrainWorker>,
     // AirLLM-style layer streaming: a bounded VRAM window that cycles whole
@@ -9411,6 +9864,11 @@ impl CudaMatvecCache {
             prefill_kv_stage: [None, None],
             prefill_norms: None,
             prefill_norm_ident: Vec::new(),
+            prefill_res_pending: None,
+            prefill_layer_graphs: Vec::new(),
+            prefill_layer_seen: Vec::new(),
+            prefill_graph_stats: [0; 3],
+            prefill_graph_on: true,
             prefill_drain_worker: None,
             stream_window_layers: 0,
             current_layer_tag: 0,
@@ -9618,6 +10076,11 @@ impl CudaMatvecCache {
         self.attn_kv_ident = Vec::new();
         // The next model's norm slices may reuse these host addresses.
         self.prefill_norm_ident = Vec::new();
+        // Nor does an add left pending for the old model's residual carry over.
+        self.prefill_res_pending = None;
+        // Nor any captured prefill layer (its weights / mirrors are going).
+        self.prefill_layer_graphs = Vec::new();
+        self.prefill_layer_seen = Vec::new();
         // T2: drop the cached whole-step graph exec for the same reason.
         self.step_graph_exec = None;
         self.step_graph_key = None;
@@ -10898,6 +11361,22 @@ impl CudaMatvecCache {
         self.decode_drain.is_some() || self.prefill_drain.is_some()
     }
 
+    /// Allow / forbid the per-layer prefill graphs (`prefill_layer_graph_run`) — the parity
+    /// probe's A/B; forbidding drops the captured ones.
+    pub fn set_prefill_layer_graph(&mut self, on: bool) {
+        self.prefill_graph_on = on;
+        if !on {
+            self.prefill_layer_graphs = Vec::new();
+            self.prefill_layer_seen = Vec::new();
+        }
+    }
+
+    /// The per-layer prefill graphs' counters so far: layer parts replayed, captured, and
+    /// issued eagerly where a graph could have run.
+    pub fn prefill_layer_graph_stats(&self) -> [u64; 3] {
+        self.prefill_graph_stats
+    }
+
     /// Wait for the last decode step's K/V scatter and the last prefill block's K/V
     /// drain (no-op when neither is running): every write into the host slabs that
     /// the drain helper still has in flight.
@@ -11248,7 +11727,9 @@ impl CudaMatvecCache {
             }
             fused
         };
-        fused || silu_mul_f32(&self.stream, gate_out, act, act, n * d_ff).is_ok()
+        // Under the caller's hold the product is quantized for the down projection in the
+        // same pass (silu_mul_quant_f32; plain silu_mul outside one).
+        fused || silu_mul_quant_f32(&self.stream, gate_out, act, act, n * d_ff).is_ok()
     }
 
     /// Batched device-I/O GEMM — the N-row analogue of
@@ -12013,6 +12494,151 @@ impl CudaMatvecCache {
         consume_error_count() == 0
     }
 
+    /// Per-layer prefill CUDA graph (`RUSTLLAMA_PREFILL_GRAPH`). A prefill layer's kernels
+    /// went to the GPU one `cudaLaunchKernel` at a time, and the GPU sat ~0.65 us idle
+    /// between each pair (nsys, a 24-token prefill of a 36-layer model: ~720 launches,
+    /// 0.45 ms idle of 9.6 ms); kernels replayed from a graph start ~0.06 us apart. So a
+    /// layer whose launch sequence repeats — the same chunk length, buffers, `kv_len_base`
+    /// and pending residual add, as every repetition of a benchmark, or a prompt of a length
+    /// seen before, has — is captured the SECOND time it is issued and replayed from then
+    /// on. The first sight is issued eagerly (a capture costs the host as much as issuing,
+    /// and a one-off prompt's prefill is host-bound: run through a patched executable
+    /// instead, 44 one-off prompts measured the same or slower). A layer
+    /// is two graphs (`slot` = 2 * layer + part), split where its K/V drain starts, and a
+    /// slot remembers two sequences: the issue state alternates between forwards (see
+    /// `prefill_layer_seen`).
+    ///
+    /// `issue` queues the layer's kernels — the very code the eager block runs; it may not
+    /// sync, allocate, free or read anything back (the .cu refuses allocations and frees
+    /// while this thread captures, so such a capture fails instead). `key` hashes every input
+    /// the kernels bake; the stream's issue state (`RslIssueState` in the .cu: which scratch
+    /// holds which quantization, where the K-split buffers are) must also be what it was at
+    /// the capture, and a replay leaves it — and `prefill_res_pending` — exactly as the
+    /// captured issue did. Returns `Some(ok)` where the layer ran as a graph, `None` where
+    /// the caller must issue it eagerly (first sight without the update path, or a capture
+    /// that failed: nothing of it ran and the state is put back).
+    unsafe fn prefill_layer_graph_run(
+        &mut self,
+        slot: usize,
+        n_slots: usize,
+        key: u64,
+        issue: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> Option<bool> {
+        if self.prefill_layer_graphs.len() != n_slots {
+            self.prefill_layer_graphs = (0..n_slots).map(|_| Vec::new()).collect();
+            self.prefill_layer_seen = vec![[0; 2]; n_slots];
+        }
+        let st = issue_state_get(&self.stream);
+        let res = 'run: {
+            if let Some(g) = self.prefill_layer_graphs[slot]
+                .iter()
+                .find(|g| g.key == key && g.pre == st)
+            {
+                if !unsafe { graph_launch(&g.exec, &self.stream) } {
+                    break 'run Some(false);
+                }
+                issue_state_set(&self.stream, &g.post);
+                self.prefill_res_pending = g.pending_out;
+                self.prefill_graph_stats[0] += 1;
+                break 'run Some(true);
+            }
+            // First sight of this sequence (in this state): remember it, issue it eagerly.
+            let words: Vec<u64> = st
+                .chunks(8)
+                .map(|c| c.iter().rev().fold(0u64, |w, &b| w << 8 | b as u64))
+                .collect();
+            // Bit 0 set: never the empty slot's 0. Bit 1 flipped (`sig ^ 2`) marks a sequence
+            // whose capture failed — it stays eager until something about it changes.
+            let sig = fnv_words(&[key, fnv_words(&words)]) | 1;
+            let seen = &mut self.prefill_layer_seen[slot];
+            if seen.contains(&(sig ^ 2)) {
+                self.prefill_graph_stats[2] += 1;
+                break 'run None;
+            }
+            let Some(at) = seen.iter().position(|&s| s == sig) else {
+                *seen = [sig, seen[0]];
+                self.prefill_graph_stats[2] += 1;
+                break 'run None;
+            };
+            // Second sight: capture it. An error latched before this point is the block's to
+            // report (it fails like its end-of-block check would).
+            if consume_error_count() != 0 {
+                break 'run Some(false);
+            }
+            seen[at] = sig ^ 2; // until the capture succeeds
+            let pin = self.prefill_res_pending;
+            let exec = unsafe { self.prefill_layer_capture(&st, issue) }.and_then(|g| {
+                let e = unsafe { graph_instantiate(g) };
+                unsafe { graph_destroy(g) };
+                e
+            });
+            let Some(exec) = exec else {
+                issue_state_set(&self.stream, &st);
+                self.prefill_res_pending = pin;
+                self.prefill_graph_stats[2] += 1;
+                break 'run None;
+            };
+            let post = issue_state_get(&self.stream);
+            let pending_out = self.prefill_res_pending;
+            let launched = unsafe { graph_launch(&exec, &self.stream) };
+            let graphs = &mut self.prefill_layer_graphs[slot];
+            graphs.insert(
+                0,
+                PrefillLayerGraph {
+                    key,
+                    pre: st,
+                    post,
+                    pending_out,
+                    exec,
+                },
+            );
+            graphs.truncate(2);
+            self.prefill_layer_seen[slot][at] = sig;
+            self.prefill_graph_stats[1] += 1;
+            Some(launched)
+        };
+        if prefill_layer_graph_diag() {
+            let t = &self.prefill_graph_stats;
+            if (t[0] + t[1] + t[2]).is_multiple_of(256) {
+                eprintln!(
+                    "[prefill-graph] layer parts replayed {} captured {} eager {}",
+                    t[0], t[1], t[2]
+                );
+            }
+        }
+        res
+    }
+
+    /// Capture `issue` into a graph (the stream is in issue state `st`). `None` where the
+    /// capture failed — the issue allocated or freed, latched an error or could not be
+    /// captured: nothing of it ran, and the issue state and `prefill_res_pending` are put
+    /// back. On success the state is what the issue left (as an eager issue would).
+    /// The caller checks `consume_error_count()` first.
+    unsafe fn prefill_layer_capture(
+        &mut self,
+        st: &[u8],
+        issue: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> Option<*mut c_void> {
+        let pin = self.prefill_res_pending;
+        let gen0 = unsafe { rsl_cuda_free_gen() };
+        if graph_begin_capture(&self.stream) {
+            let ok = issue(self);
+            let graph = graph_end_capture(&self.stream);
+            // Whatever the failed capture latched never ran.
+            let clean = consume_error_count() == 0;
+            match graph {
+                Some(g) if ok && clean && unsafe { rsl_cuda_free_gen() } == gen0 => {
+                    return Some(g);
+                }
+                Some(g) => unsafe { graph_destroy(g) },
+                None => {}
+            }
+        }
+        issue_state_set(&self.stream, st);
+        self.prefill_res_pending = pin;
+        None
+    }
+
     /// On-device activation-residency PREFILL block — the batched (n_new-row)
     /// twin of [`Self::decode_attn_block_f32`]. Runs a whole dense layer
     /// (attention + optional SwiGLU FFN) for `n_new` prefill tokens on THIS
@@ -12256,14 +12882,17 @@ impl CudaMatvecCache {
         // helper starts (5b, already explicit) and before step 9's downloads. The
         // profiler keeps the per-launch syncs (its buckets are host timers).
         let nosync = (!prof && prefill_nosync_enabled()).then(NoSyncGuard::new);
-        if upload_hidden
-            && !self
+        if upload_hidden {
+            // A fresh residual: any add left pending for the old one is moot.
+            self.prefill_res_pending = None;
+            if !self
                 .prefill_act
                 .as_mut()
                 .unwrap()
                 .upload_at(o_hidden * 4, fb(hidden))
-        {
-            return false;
+            {
+                return false;
+            }
         }
         // This layer's norms: uploaded once, then resident (see `prefill_norms`).
         let nid = norm_slices_ident(attn_norm, post_norm, inv_freq, q_norm, k_norm);
@@ -12319,156 +12948,192 @@ impl CudaMatvecCache {
                 n.f32_ptr_at(no_if),
             )
         };
-        // 1. attn RMSNorm over n_new rows; 2. q/k/v batched device-I/O GEMMs.
-        unsafe {
-            if rmsnorm_dev_f32(&self.stream, ph, pan, phn, n_new, d_model, rms_eps).is_err() {
+        // The layer's kernels, in two parts around the start of its K/V drain (5b): `issue_a`
+        // up to the staging the drain reads, `issue_b` the rest. Issued eagerly, the drain
+        // starts between them and overlaps the attention and FFN. As graphs
+        // (`prefill_layer_graph_run`) each part is one, and the drain still starts between.
+        let kv_row = n_new * head_dim * helem; // one head, all new columns (bytes)
+        let kv_pitch = max_ctx * head_dim * helem; // host head stride (bytes)
+        let kv_col0 = kv_len_base * head_dim * helem;
+        let issue_a = |this: &mut Self, ps: &mut PfProf| -> bool {
+            // 1. attn RMSNorm over n_new rows — writing the q/k/v GEMMs' int8 input as well
+            // (arm_act_quant; their hold adopts it); 2. q/k/v batched device-I/O GEMMs.
+            // The previous layer's FFN output, where it left it pending, is added into the
+            // residual by the same launch (see `prefill_res_pending`).
+            unsafe {
+                arm_act_quant(&this.stream);
+                let rc = match this.prefill_res_pending.take() {
+                    Some((ks, part)) if ks > 1 => rsl_cuda_add_rmsnorm_ks_f32(
+                        this.stream.raw(),
+                        ph,
+                        part as *const f32,
+                        ks,
+                        po,
+                        pan,
+                        phn,
+                        n_new as c_int,
+                        d_model as c_int,
+                        rms_eps,
+                    ),
+                    Some((_, branch)) => rsl_cuda_add_rmsnorm_f32(
+                        this.stream.raw(),
+                        ph,
+                        branch as *const f32,
+                        pan,
+                        phn,
+                        n_new as c_int,
+                        d_model as c_int,
+                        rms_eps,
+                    ),
+                    None => {
+                        match rmsnorm_dev_f32(&this.stream, ph, pan, phn, n_new, d_model, rms_eps) {
+                            Ok(()) => 0,
+                            Err(_) => -1,
+                        }
+                    }
+                };
+                if rc != 0 {
+                    return false;
+                }
+            }
+            let g_qkv = if prof {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            // q, k and v read the same `phn` (one quantization; the Q4_K ones in one launch).
+            // A K-split projection leaves its partials to the fused post step below.
+            unsafe { gemm_defer_qkv(&this.stream, true) };
+            let qkv_ok =
+                unsafe { this.qkv_proj(wq, wk, wv, phn, pq, pk, pv, d_q, d_kv, d_model, n_new) };
+            unsafe { gemm_defer_qkv(&this.stream, false) };
+            if !qkv_ok {
+                let _ = unsafe { gemm_defer_flush(&this.stream) };
                 return false;
             }
-        }
-        let g_qkv = if prof {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        // q, k and v read the same `phn` (one quantization; the Q4_K ones in one launch).
-        let qkv_ok =
-            unsafe { self.qkv_proj(wq, wk, wv, phn, pq, pk, pv, d_q, d_kv, d_model, n_new) };
-        if !qkv_ok {
-            return false;
-        }
-        // 2b. q/k/v biases (resident like the weights, keyed by their host address), added
-        // by the fused post step below as it loads each row, or on their own where it has
-        // no form.
-        let mut bias_dev = [std::ptr::null::<f32>(); 3];
-        if let Some((bq, bk, bv)) = qkv_bias {
-            for (i, b) in [bq, bk, bv].into_iter().enumerate() {
-                let key = b.as_ptr() as usize;
-                if !self.ensure_weight(key, fb(b)) {
-                    return false;
-                }
-                bias_dev[i] = self.weights[&key].ptr as *const f32;
-            }
-        }
-        let bias_opt = qkv_bias.map(|_| (bias_dev[0], bias_dev[1], bias_dev[2]));
-        if let Some(t) = g_qkv {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            gemm_ns += t.elapsed().as_nanos() as u64;
-        }
-        // 3-5 below in ONE launch where the fused kernel has a form (head_dim 128): q/k
-        // norm + RoPE, and K/V into the mirror and the drain staging — six launches (each
-        // a 1-2 us kernel plus a launch gap at a handful of tokens) down to one, the same
-        // values in every buffer.
-        let fused_post = {
-            let km = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
-            let vm = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
-            let sk = self.prefill_kv_stage[si].as_ref().unwrap().ptr as usize;
-            let sv = sk + n_new * d_kv * helem;
-            match unsafe {
-                qkv_post_f32(
-                    &self.stream,
-                    pq,
-                    pk,
-                    pv,
-                    q_norm.map(|_| pqn as *const f32),
-                    k_norm.map(|_| pkn as *const f32),
-                    bias_opt,
-                    pif,
-                    km as *mut c_void,
-                    vm as *mut c_void,
-                    self.kv_mirror_f16,
-                    sk as *mut c_void,
-                    sv as *mut c_void,
-                    host_f16,
-                    n_new,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    rms_eps,
-                )
-            } {
-                Ok(f) => f,
-                Err(_) => return false,
-            }
-        };
-        // No fused form: the biases on their own, before the norm / RoPE below.
-        if !fused_post && qkv_bias.is_some() {
-            for (bp, p, w) in [
-                (bias_dev[0], pq, d_q),
-                (bias_dev[1], pk, d_kv),
-                (bias_dev[2], pv, d_kv),
-            ] {
-                if unsafe { add_bias_rows_f32(&self.stream, p, bp, n_new, w) }.is_err() {
-                    return false;
+            // 2b. q/k/v biases (resident like the weights, keyed by their host address), added
+            // by the fused post step below as it loads each row, or on their own where it has
+            // no form.
+            let mut bias_dev = [std::ptr::null::<f32>(); 3];
+            if let Some((bq, bk, bv)) = qkv_bias {
+                for (i, b) in [bq, bk, bv].into_iter().enumerate() {
+                    let key = b.as_ptr() as usize;
+                    if !this.ensure_weight(key, fb(b)) {
+                        let _ = unsafe { gemm_defer_flush(&this.stream) };
+                        return false;
+                    }
+                    bias_dev[i] = this.weights[&key].ptr as *const f32;
                 }
             }
-        }
-        // 3. Qwen3 per-head q/k RMSNorm over all n_new*heads rows (shared weight);
-        // 4. batched RoPE (each row at kv_len_base+row).
-        unsafe {
-            if !fused_post
-                && (qk_norm_rope_rows_f32(
-                    &self.stream,
-                    pq,
-                    q_norm.map(|_| pqn as *const f32),
-                    n_new,
-                    n_heads,
-                    head_dim,
-                    kv_len_base,
-                    pif,
-                    rms_eps,
-                )
-                .is_err()
-                    || qk_norm_rope_rows_f32(
-                        &self.stream,
+            let bias_opt = qkv_bias.map(|_| (bias_dev[0], bias_dev[1], bias_dev[2]));
+            if let Some(t) = g_qkv {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                ps.gemm_ns += t.elapsed().as_nanos() as u64;
+            }
+            // 3-5 below in ONE launch where the fused kernel has a form (head_dim 128): q/k
+            // norm + RoPE, and K/V into the mirror and the drain staging — six launches (each
+            // a 1-2 us kernel plus a launch gap at a handful of tokens) down to one, the same
+            // values in every buffer.
+            let fused_post = {
+                let km = this.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
+                let vm = this.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
+                let sk = this.prefill_kv_stage[si].as_ref().unwrap().ptr as usize;
+                let sv = sk + n_new * d_kv * helem;
+                match unsafe {
+                    qkv_post_f32(
+                        &this.stream,
+                        pq,
                         pk,
+                        pv,
+                        q_norm.map(|_| pqn as *const f32),
                         k_norm.map(|_| pkn as *const f32),
+                        bias_opt,
+                        pif,
+                        km as *mut c_void,
+                        vm as *mut c_void,
+                        this.kv_mirror_f16,
+                        sk as *mut c_void,
+                        sv as *mut c_void,
+                        host_f16,
                         n_new,
+                        n_heads,
                         n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len_base,
+                        rms_eps,
+                    )
+                } {
+                    Ok(f) => f,
+                    Err(_) => return false,
+                }
+            };
+            // No fused form: the biases on their own, before the norm / RoPE below.
+            if !fused_post && qkv_bias.is_some() {
+                for (bp, p, w) in [
+                    (bias_dev[0], pq, d_q),
+                    (bias_dev[1], pk, d_kv),
+                    (bias_dev[2], pv, d_kv),
+                ] {
+                    if unsafe { add_bias_rows_f32(&this.stream, p, bp, n_new, w) }.is_err() {
+                        return false;
+                    }
+                }
+            }
+            // 3. Qwen3 per-head q/k RMSNorm over all n_new*heads rows (shared weight);
+            // 4. batched RoPE (each row at kv_len_base+row).
+            unsafe {
+                if !fused_post
+                    && (qk_norm_rope_rows_f32(
+                        &this.stream,
+                        pq,
+                        q_norm.map(|_| pqn as *const f32),
+                        n_new,
+                        n_heads,
                         head_dim,
                         kv_len_base,
                         pif,
                         rms_eps,
                     )
-                    .is_err())
-            {
-                return false;
+                    .is_err()
+                        || qk_norm_rope_rows_f32(
+                            &this.stream,
+                            pk,
+                            k_norm.map(|_| pkn as *const f32),
+                            n_new,
+                            n_kv_heads,
+                            head_dim,
+                            kv_len_base,
+                            pif,
+                            rms_eps,
+                        )
+                        .is_err())
+                {
+                    return false;
+                }
             }
-        }
-        if prof {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            pb[1] += tmark.elapsed().as_nanos() as u64; // compute (pre-attn)
-            tmark = std::time::Instant::now();
-        }
-        // 5. Scatter the post-RoPE device K/V into the head-major mirror at col
-        //    kv_len_base (device→device, one launch) and advance valid_len. P1c:
-        //    the host-cache K/V download is DEFERRED to step 9 (after the FFN) so
-        //    the whole attention+FFN chain runs as one async stream segment with no
-        //    mid-layer D2H sync; it reads the head-major staging filled here.
-        if !fused_post {
-            let km = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
-            let vm = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
-            // Whole-mirror f16 KV: scatter the post-RoPE f32 K/V into the f16 mirror
-            // (convert on store). Else the byte-identical f32 device→device scatter.
-            let scatter_ok = if self.kv_mirror_f16 {
-                unsafe {
-                    kv_scatter_rows_f16(
-                        &self.stream,
-                        km as *mut u16,
-                        pk,
-                        n_new,
-                        n_kv_heads,
-                        head_dim,
-                        max_ctx,
-                        kv_len_base,
-                    )
-                    .is_ok()
-                        && kv_scatter_rows_f16(
-                            &self.stream,
-                            vm as *mut u16,
-                            pv,
+            if prof {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                ps.pb[1] += ps.tmark.elapsed().as_nanos() as u64; // compute (pre-attn)
+                ps.tmark = std::time::Instant::now();
+            }
+            // 5. Scatter the post-RoPE device K/V into the head-major mirror at col
+            //    kv_len_base (device→device, one launch) and advance valid_len. P1c:
+            //    the host-cache K/V download is DEFERRED to step 9 (after the FFN) so
+            //    the whole attention+FFN chain runs as one async stream segment with no
+            //    mid-layer D2H sync; it reads the head-major staging filled here.
+            if !fused_post {
+                let km = this.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
+                let vm = this.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
+                // Whole-mirror f16 KV: scatter the post-RoPE f32 K/V into the f16 mirror
+                // (convert on store). Else the byte-identical f32 device→device scatter.
+                let scatter_ok = if this.kv_mirror_f16 {
+                    unsafe {
+                        kv_scatter_rows_f16(
+                            &this.stream,
+                            km as *mut u16,
+                            pk,
                             n_new,
                             n_kv_heads,
                             head_dim,
@@ -12476,83 +13141,60 @@ impl CudaMatvecCache {
                             kv_len_base,
                         )
                         .is_ok()
-                }
-            } else {
-                unsafe {
-                    kv_scatter_rows_f32(
-                        &self.stream,
-                        km as *mut f32,
-                        pk,
-                        n_new,
-                        n_kv_heads,
-                        head_dim,
-                        max_ctx,
-                        kv_len_base,
-                    )
-                    .is_ok()
-                        && kv_scatter_rows_f32(
-                            &self.stream,
-                            vm as *mut f32,
-                            pv,
-                            n_new,
-                            n_kv_heads,
-                            head_dim,
-                            max_ctx,
-                            kv_len_base,
-                        )
-                        .is_ok()
-                }
-            };
-            if !scatter_ok {
-                return false;
-            }
-            // Same transpose into the chunk-sized staging (pitch n_new, column 0) for
-            // the host-cache drain in step 9, in the HOST slab's element type whatever
-            // the mirror's is: an f32 host cache keeps full-precision K/V, an f16 one
-            // gets the conversion done here on the device and half the bytes to copy.
-            let st = self.prefill_kv_stage[si].as_ref().unwrap();
-            let sk = st.ptr as usize;
-            let sv = sk + n_new * d_kv * helem;
-            let stage_ok = unsafe {
-                if host_f16 {
-                    kv_scatter_rows_f16(
-                        &self.stream,
-                        sk as *mut u16,
-                        pk,
-                        n_new,
-                        n_kv_heads,
-                        head_dim,
-                        n_new,
-                        0,
-                    )
-                    .is_ok()
-                        && kv_scatter_rows_f16(
-                            &self.stream,
-                            sv as *mut u16,
-                            pv,
-                            n_new,
-                            n_kv_heads,
-                            head_dim,
-                            n_new,
-                            0,
-                        )
-                        .is_ok()
+                            && kv_scatter_rows_f16(
+                                &this.stream,
+                                vm as *mut u16,
+                                pv,
+                                n_new,
+                                n_kv_heads,
+                                head_dim,
+                                max_ctx,
+                                kv_len_base,
+                            )
+                            .is_ok()
+                    }
                 } else {
-                    kv_scatter_rows_f32(
-                        &self.stream,
-                        sk as *mut f32,
-                        pk,
-                        n_new,
-                        n_kv_heads,
-                        head_dim,
-                        n_new,
-                        0,
-                    )
-                    .is_ok()
-                        && kv_scatter_rows_f32(
-                            &self.stream,
-                            sv as *mut f32,
-                            pv,
+                    unsafe {
+                        kv_scatter_rows_f32(
+                            &this.stream,
+                            km as *mut f32,
+                            pk,
+                            n_new,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            kv_len_base,
+                        )
+                        .is_ok()
+                            && kv_scatter_rows_f32(
+                                &this.stream,
+                                vm as *mut f32,
+                                pv,
+                                n_new,
+                                n_kv_heads,
+                                head_dim,
+                                max_ctx,
+                                kv_len_base,
+                            )
+                            .is_ok()
+                    }
+                };
+                if !scatter_ok {
+                    return false;
+                }
+                // Same transpose into the chunk-sized staging (pitch n_new, column 0) for
+                // the host-cache drain in step 9, in the HOST slab's element type whatever
+                // the mirror's is: an f32 host cache keeps full-precision K/V, an f16 one
+                // gets the conversion done here on the device and half the bytes to copy.
+                let st = this.prefill_kv_stage[si].as_ref().unwrap();
+                let sk = st.ptr as usize;
+                let sv = sk + n_new * d_kv * helem;
+                let stage_ok = unsafe {
+                    if host_f16 {
+                        kv_scatter_rows_f16(
+                            &this.stream,
+                            sk as *mut u16,
+                            pk,
                             n_new,
                             n_kv_heads,
                             head_dim,
@@ -12560,218 +13202,431 @@ impl CudaMatvecCache {
                             0,
                         )
                         .is_ok()
+                            && kv_scatter_rows_f16(
+                                &this.stream,
+                                sv as *mut u16,
+                                pv,
+                                n_new,
+                                n_kv_heads,
+                                head_dim,
+                                n_new,
+                                0,
+                            )
+                            .is_ok()
+                    } else {
+                        kv_scatter_rows_f32(
+                            &this.stream,
+                            sk as *mut f32,
+                            pk,
+                            n_new,
+                            n_kv_heads,
+                            head_dim,
+                            n_new,
+                            0,
+                        )
+                        .is_ok()
+                            && kv_scatter_rows_f32(
+                                &this.stream,
+                                sv as *mut f32,
+                                pv,
+                                n_new,
+                                n_kv_heads,
+                                head_dim,
+                                n_new,
+                                0,
+                            )
+                            .is_ok()
+                    }
+                };
+                if !stage_ok {
+                    return false;
                 }
-            };
-            if !stage_ok {
-                return false;
             }
-        }
-        // 5b. Start draining that staging into the host KV cache NOW, on a helper
-        //     thread + the side stream: the 2 x n_new*d_kv*4-byte pageable D2H (70 ms
-        //     of a 701 ms pp2048 prefill on Qwen3-4B when it ran in-line at layer end,
-        //     with the GPU idle) then overlaps the attention / o-proj / FFN kernels
-        //     below — and past the block: it is left running into the next layer's
-        //     (see prefill_kv_drain_defer), which writes the other staging slot. Tiny
-        //     chunks keep the in-line copy (see prefill_kv_drain_min_bytes).
-        let kv_row = n_new * head_dim * helem; // one head, all new columns (bytes)
-        let kv_pitch = max_ctx * head_dim * helem; // host head stride (bytes)
-        let kv_col0 = kv_len_base * head_dim * helem;
-        //     The staging must be final before the side-stream copy reads it. That
-        //     used to be a host sync of the main stream here, and a second one at layer
-        //     end: two round trips per layer during which the GPU had nothing queued
-        //     (~3 ms of an 11 ms 8-token prefill of a 36-layer model was GPU idle).
-        //     Now the side stream waits on an EVENT recorded on the main stream after
-        //     the staging kernels, and the host goes straight on to queue the rest of
-        //     the layer; step 9 then only joins the helper.
-        let mut drain_async = false;
-        let mut drain_evented = false;
-        if stage_bytes >= prefill_kv_drain_min_bytes()
-            && prefill_kv_drain_async()
-            && unsafe { rsl_cuda_side_stream_ensure(self.stream.raw()) } == 0
-            && {
-                drain_evented = !prof
-                    && prefill_kv_drain_event()
-                    && unsafe { rsl_cuda_side_after_main(self.stream.raw()) } == 0;
-                drain_evented || stream_sync(&self.stream)
-            }
-        {
-            // In bounds: k/v_cache hold at least d_kv*max_ctx floats and
-            // kv_len_base + n_new <= max_ctx (checked above).
-            if self.prefill_drain_worker.is_none() {
-                self.prefill_drain_worker = KvDrainWorker::spawn();
-            }
-            let sk = self.prefill_kv_stage[si].as_ref().unwrap().ptr as usize;
-            let job = KvDrainJob {
-                raw: self.stream.raw() as usize,
-                sk,
-                sv: sk + n_new * d_kv * helem,
-                kp: k_cache.addr() + kv_col0,
-                vp: v_cache.addr() + kv_col0,
-                pitch: kv_pitch as u64,
-                row: kv_row as u64,
-                heads: n_kv_heads as u64,
-                codec: k_cache.codec_ptr().zip(v_cache.codec_ptr()),
-                at0: kv_len_base * head_dim,
-                at_pitch: max_ctx * head_dim,
-                scatter: None,
-            };
-            // The helper takes one job at a time: the previous layer's drain ends here
-            // (it had this layer's norm and q/k/v projections to overlap).
-            if let Some(mut j) = self.decode_drain.take() {
-                j.finish();
-            }
-            if !self.join_prefill_drain() {
-                return false;
-            }
-            if let Some(j) = self
-                .prefill_drain_worker
-                .as_ref()
-                .and_then(|w| w.submit(job))
-            {
-                self.prefill_drain = Some((j, si, k_cache.addr()));
-                drain_async = true;
-            }
-        }
-        if (self.attn_valid_len[layer_idx] as usize) < kv_len_base + n_new {
-            self.attn_valid_len[layer_idx] = (kv_len_base + n_new) as u32;
-        }
-        // 6. Flash-prefill: n_new causal queries over the mirror [0, kv_len_base+n_new).
-        let km_ptr = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr as *const f32;
-        let vm_ptr = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr as *const f32;
-        // FP16 tensor-core flash-attn when the verdict enabled it (accel set
-        // `prefill_flash_tc`) AND head_dim is 16-aligned; scalar f32 otherwise. The
-        // TC kernel is lossy (fp16) but graded vs the CPU ref (attn:prefill_tc).
-        let use_flash_tc = self.prefill_flash_tc && head_dim % 16 == 0;
-        unsafe {
-            let flash_res = if use_flash_tc {
-                flash_attn_prefill_f16_tc(
-                    &self.stream,
-                    pq,
-                    km_ptr,
-                    vm_ptr,
-                    pat,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window,
-                    softcap,
-                    // Whole-mirror f16 KV: the mirror this reads is f16 iff the cache
-                    // flag is set (accel only sets it when use_flash_tc holds, so the
-                    // scalar else-branch never sees an f16 mirror).
-                    self.kv_mirror_f16,
-                )
-            } else {
-                flash_attn_prefill_f32(
-                    &self.stream,
-                    pq,
-                    km_ptr,
-                    vm_ptr,
-                    pat,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window,
-                    softcap,
-                )
-            };
-            if flash_res.is_err() {
-                return false;
-            }
-        }
-        if prof {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            pb[2] += tmark.elapsed().as_nanos() as u64; // attention (scatter + flash)
-            tmark = std::time::Instant::now();
-        }
-        // 7. o projection (batched device-I/O); 8. fused residual + post-attn RMSNorm.
-        let g_o = if prof {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            Some(std::time::Instant::now())
-        } else {
-            None
+            true
         };
-        // A K-split o projection leaves its partials to the add + RMSNorm below.
-        unsafe { gemm_arm_defer_reduce(&self.stream) };
-        if !unsafe {
-            self.matvec_packed_batched_dev_io(wo.0, wo.1, wo.2, pat, po, d_model, d_q, n_new)
-        } {
-            unsafe { gemm_disarm_defer_reduce(&self.stream) };
-            return false;
-        }
-        if let Some(t) = g_o {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            gemm_ns += t.elapsed().as_nanos() as u64;
-        }
-        unsafe {
-            if add_rmsnorm_f32_after_gemm(&self.stream, ph, po, ppn, phn2, n_new, d_model, rms_eps)
-                .is_err()
+        let mut start_drain = |this: &mut Self| -> Option<(bool, bool)> {
+            // 5b. Start draining that staging into the host KV cache NOW, on a helper
+            //     thread + the side stream: the 2 x n_new*d_kv*4-byte pageable D2H (70 ms
+            //     of a 701 ms pp2048 prefill on Qwen3-4B when it ran in-line at layer end,
+            //     with the GPU idle) then overlaps the attention / o-proj / FFN kernels
+            //     below — and past the block: it is left running into the next layer's
+            //     (see prefill_kv_drain_defer), which writes the other staging slot. Tiny
+            //     chunks keep the in-line copy (see prefill_kv_drain_min_bytes).
+            //     The staging must be final before the side-stream copy reads it. That
+            //     used to be a host sync of the main stream here, and a second one at layer
+            //     end: two round trips per layer during which the GPU had nothing queued
+            //     (~3 ms of an 11 ms 8-token prefill of a 36-layer model was GPU idle).
+            //     Now the side stream waits on an EVENT recorded on the main stream after
+            //     the staging kernels, and the host goes straight on to queue the rest of
+            //     the layer; step 9 then only joins the helper.
+            let mut drain_async = false;
+            let mut drain_evented = false;
+            if stage_bytes >= prefill_kv_drain_min_bytes()
+                && prefill_kv_drain_async()
+                && unsafe { rsl_cuda_side_stream_ensure(this.stream.raw()) } == 0
+                && {
+                    // The helper takes one job at a time: the previous layer's drain ends
+                    // here (it had this layer's norm and q/k/v projections to overlap) —
+                    // BEFORE the side stream is told to wait for this layer's staging. The
+                    // helper queues a job's copies when it picks the job up, so a wait
+                    // queued first would hold them behind this layer's kernels, and the
+                    // join would then hold the host until those had run: the GPU idled for
+                    // a whole copy every layer. Issuing a layer's ~20 kernels kept the host
+                    // slower than the helper; a layer replayed as two graphs did not (Qwen3-4B
+                    // pp512 76 -> 82-84 ms).
+                    if let Some(mut j) = this.decode_drain.take() {
+                        j.finish();
+                    }
+                    if !this.join_prefill_drain() {
+                        return None;
+                    }
+                    drain_evented = !prof
+                        && prefill_kv_drain_event()
+                        && unsafe { rsl_cuda_side_after_main(this.stream.raw()) } == 0;
+                    drain_evented || stream_sync(&this.stream)
+                }
             {
-                return false;
+                // In bounds: k/v_cache hold at least d_kv*max_ctx floats and
+                // kv_len_base + n_new <= max_ctx (checked above).
+                if this.prefill_drain_worker.is_none() {
+                    this.prefill_drain_worker = KvDrainWorker::spawn();
+                }
+                let sk = this.prefill_kv_stage[si].as_ref().unwrap().ptr as usize;
+                let job = KvDrainJob {
+                    raw: this.stream.raw() as usize,
+                    sk,
+                    sv: sk + n_new * d_kv * helem,
+                    kp: k_cache.addr() + kv_col0,
+                    vp: v_cache.addr() + kv_col0,
+                    pitch: kv_pitch as u64,
+                    row: kv_row as u64,
+                    heads: n_kv_heads as u64,
+                    codec: k_cache.codec_ptr().zip(v_cache.codec_ptr()),
+                    at0: kv_len_base * head_dim,
+                    at_pitch: max_ctx * head_dim,
+                    scatter: None,
+                };
+                if let Some(j) = this
+                    .prefill_drain_worker
+                    .as_ref()
+                    .and_then(|w| w.submit(job))
+                {
+                    this.prefill_drain = Some((j, si, k_cache.addr()));
+                    drain_async = true;
+                }
             }
-        }
-        // 8b. Optional dense SwiGLU FFN, device-resident.
-        if let Some((wg, wu, wd, _)) = dense_ffn {
-            let g_ffn = if prof {
-                unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
+            Some((drain_async, drain_evented))
+        };
+        let issue_b = |this: &mut Self, ps: &mut PfProf| -> bool {
+            // 6. Flash-prefill: n_new causal queries over the mirror [0, kv_len_base+n_new).
+            let km_ptr = this.attn_k_mirror[layer_idx].as_ref().unwrap().ptr as *const f32;
+            let vm_ptr = this.attn_v_mirror[layer_idx].as_ref().unwrap().ptr as *const f32;
+            // FP16 tensor-core flash-attn when the verdict enabled it (accel set
+            // `prefill_flash_tc`) AND head_dim is 16-aligned; scalar f32 otherwise. The
+            // TC kernel is lossy (fp16) but graded vs the CPU ref (attn:prefill_tc).
+            let use_flash_tc = this.prefill_flash_tc && head_dim % 16 == 0;
+            unsafe {
+                let flash_res = if use_flash_tc {
+                    // The o projection quantizes `pat` under its hold below: the GQA kernel
+                    // writes that quantization as it stores the output (arm_act_quant).
+                    arm_act_quant(&this.stream);
+                    flash_attn_prefill_f16_tc(
+                        &this.stream,
+                        pq,
+                        km_ptr,
+                        vm_ptr,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len_base,
+                        n_new,
+                        window,
+                        softcap,
+                        // Whole-mirror f16 KV: the mirror this reads is f16 iff the cache
+                        // flag is set (accel only sets it when use_flash_tc holds, so the
+                        // scalar else-branch never sees an f16 mirror).
+                        this.kv_mirror_f16,
+                    )
+                } else {
+                    flash_attn_prefill_f32(
+                        &this.stream,
+                        pq,
+                        km_ptr,
+                        vm_ptr,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len_base,
+                        n_new,
+                        window,
+                        softcap,
+                    )
+                };
+                if flash_res.is_err() {
+                    return false;
+                }
+            }
+            if prof {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                ps.pb[2] += ps.tmark.elapsed().as_nanos() as u64; // attention (scatter + flash)
+                ps.tmark = std::time::Instant::now();
+            }
+            // 7. o projection (batched device-I/O); 8. fused residual + post-attn RMSNorm.
+            let g_o = if prof {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
                 Some(std::time::Instant::now())
             } else {
                 None
             };
-            unsafe {
-                // One hold over gate/up AND down: gate and up share the quantization of
-                // `phn2`, and the down projection finds `p_act` already quantized where
-                // the grouped SwiGLU kernel did it.
-                let ffn_ok = {
-                    let _hold = QuantHold::arm(&self.stream);
-                    self.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new) && {
-                        // A K-split down projection leaves its partials to the residual add.
-                        gemm_arm_defer_reduce(&self.stream);
-                        self.matvec_packed_batched_dev_io(
-                            wd.0, wd.1, wd.2, p_act, po, d_model, d_ff, n_new,
-                        )
-                    }
-                };
-                if !ffn_ok {
-                    gemm_disarm_defer_reduce(&self.stream);
-                    return false;
-                }
-                if add_f32_after_gemm(&self.stream, ph, po, n_new * d_model).is_err() {
-                    return false;
-                }
-            }
-            // FFN GEMM time (gate/up/down; the tiny silu/add are lumped in). Counts
-            // toward both the FFN-specific slice and the whole-GEMM slice.
-            if let Some(t) = g_ffn {
-                unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-                let e = t.elapsed().as_nanos() as u64;
-                ffn_ns += e;
-                gemm_ns += e;
-            }
-        }
-        // 8c. Or a MoE layer's routed + shared experts, added into `hidden`.
-        if let Some(m) = moe {
-            let g_ffn = prof.then(std::time::Instant::now);
-            if !unsafe { self.moe_ffn_prefill_resident(m, phn2, ph, n_new, d_model) } {
+            // A K-split o projection leaves its partials to the add + RMSNorm below; under a
+            // hold it finds `pat` already quantized where the attention kernel did it.
+            unsafe { gemm_arm_defer_reduce(&this.stream) };
+            if !unsafe {
+                let _hold = QuantHold::arm(&this.stream);
+                this.matvec_packed_batched_dev_io(wo.0, wo.1, wo.2, pat, po, d_model, d_q, n_new)
+            } {
+                unsafe { gemm_disarm_defer_reduce(&this.stream) };
                 return false;
             }
-            if let Some(t) = g_ffn {
-                unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-                let e = t.elapsed().as_nanos() as u64;
-                ffn_ns += e;
-                gemm_ns += e;
+            if let Some(t) = g_o {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                ps.gemm_ns += t.elapsed().as_nanos() as u64;
+            }
+            unsafe {
+                // A dense FFN's gate / up quantize `phn2` under their hold: the norm writes
+                // that quantization too (arm_act_quant).
+                if dense_ffn.is_some() {
+                    arm_act_quant(&this.stream);
+                }
+                if add_rmsnorm_f32_after_gemm(
+                    &this.stream,
+                    ph,
+                    po,
+                    ppn,
+                    phn2,
+                    n_new,
+                    d_model,
+                    rms_eps,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+            // 8b. Optional dense SwiGLU FFN, device-resident.
+            if let Some((wg, wu, wd, _)) = dense_ffn {
+                let g_ffn = if prof {
+                    unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                unsafe {
+                    // One hold over gate/up AND down: gate and up share the quantization of
+                    // `phn2`, and the down projection finds `p_act` already quantized where
+                    // the grouped SwiGLU kernel did it.
+                    let ffn_ok = {
+                        let _hold = QuantHold::arm(&this.stream);
+                        this.ffn_gate_up_act(wg, wu, phn2, p_gate, p_act, d_ff, d_model, n_new) && {
+                            // A K-split down projection leaves its partials to the residual add.
+                            gemm_arm_defer_reduce(&this.stream);
+                            this.matvec_packed_batched_dev_io(
+                                wd.0, wd.1, wd.2, p_act, po, d_model, d_ff, n_new,
+                            )
+                        }
+                    };
+                    if !ffn_ok {
+                        gemm_disarm_defer_reduce(&this.stream);
+                        return false;
+                    }
+                    if !download_hidden && prefill_res_fold_enabled() {
+                        // `hidden` stays on the device for the next layer: its attention norm
+                        // does this add (prefill_res_pending).
+                        let mut part: *const f32 = std::ptr::null();
+                        let ks = rsl_cuda_gemm_take_deferred_keep(this.stream.raw(), &mut part);
+                        this.prefill_res_pending = Some(if ks > 1 && !part.is_null() {
+                            (ks, part as usize)
+                        } else {
+                            (0, po as usize)
+                        });
+                    } else if add_f32_after_gemm(&this.stream, ph, po, n_new * d_model).is_err() {
+                        return false;
+                    }
+                }
+                // FFN GEMM time (gate/up/down; the tiny silu/add are lumped in). Counts
+                // toward both the FFN-specific slice and the whole-GEMM slice.
+                if let Some(t) = g_ffn {
+                    unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                    let e = t.elapsed().as_nanos() as u64;
+                    ps.ffn_ns += e;
+                    ps.gemm_ns += e;
+                }
+            }
+            // 8c. Or a MoE layer's routed + shared experts, added into `hidden`.
+            if let Some(m) = moe {
+                let g_ffn = prof.then(std::time::Instant::now);
+                if !unsafe { this.moe_ffn_prefill_resident(m, phn2, ph, n_new, d_model) } {
+                    return false;
+                }
+                if let Some(t) = g_ffn {
+                    unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                    let e = t.elapsed().as_nanos() as u64;
+                    ps.ffn_ns += e;
+                    ps.gemm_ns += e;
+                }
+            }
+            if prof {
+                unsafe { rsl_cuda_stream_sync(this.stream.raw()) };
+                ps.pb[1] += ps.tmark.elapsed().as_nanos() as u64; // compute (post-attn: o + FFN)
+                ps.tmark = std::time::Instant::now();
+            }
+            true
+        };
+        let mut ps = PfProf {
+            pb,
+            tmark,
+            gemm_ns,
+            ffn_ns,
+        };
+        // A dense layer queued without per-launch syncs (and no AirLLM window, whose
+        // evictions would dangle a captured weight) can run as a graph. The key covers
+        // every input the kernels bake: buffers, weights, shapes, the dispatch flags, the
+        // residual add left pending, and the allocator / dispatch generations.
+        let gkey = (prefill_layer_graph_enabled()
+            && self.prefill_graph_on
+            && !prof
+            && nosync.is_some()
+            && moe.is_none()
+            && dense_ffn.is_some()
+            && self.stream_window_layers == 0)
+            .then(|| {
+                let bp = |b: &Option<RawDevBuf>| b.as_ref().map_or(0, |b| b.ptr as u64);
+                let mut v: Vec<u64> = vec![
+                    layer_idx as u64,
+                    n_layers as u64,
+                    n_new as u64,
+                    kv_len_base as u64,
+                    max_ctx as u64,
+                    d_model as u64,
+                    n_heads as u64,
+                    n_kv_heads as u64,
+                    head_dim as u64,
+                    d_ff as u64,
+                    rms_eps.to_bits() as u64,
+                    window as i64 as u64,
+                    softcap.to_bits() as u64,
+                    download_hidden as u64,
+                    si as u64,
+                    helem as u64,
+                    nid,
+                    q_norm.is_some() as u64 | (k_norm.is_some() as u64) << 1,
+                    bp(&self.prefill_act),
+                    bp(&self.prefill_norms),
+                    bp(&self.prefill_kv_stage[si]),
+                    bp(&self.attn_k_mirror[layer_idx]),
+                    bp(&self.attn_v_mirror[layer_idx]),
+                    self.weights_epoch,
+                    [
+                        self.kv_mirror_f16,
+                        self.prefill_flash_tc,
+                        self.prefill_q8_0_w8a8_tc,
+                        self.prefill_q8_0_f32,
+                        self.prefill_q4_k_w8a8_tc,
+                        self.prefill_q4_k_f32,
+                        self.prefill_q6_k_via_q8_0,
+                        self.prefill_q5_0_f32,
+                        self.prefill_q5_k_w8a8_tc,
+                        self.prefill_raw_w8a8,
+                        prefill_res_fold_enabled(),
+                    ]
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |m, (i, &f)| m | (f as u64) << i),
+                    self.prefill_res_pending
+                        .map_or(u64::MAX, |(ks, _)| ks as u64),
+                    self.prefill_res_pending.map_or(0, |(_, p)| p as u64),
+                    unsafe { rsl_cuda_free_gen() },
+                    unsafe { rsl_cuda_cfg_epoch() },
+                ];
+                let ffn = dense_ffn.map(|(g, u, d, _)| [g, u, d]);
+                for t in [wq, wk, wv, wo].iter().chain(ffn.iter().flatten()) {
+                    v.extend([
+                        t.0 as u64,
+                        t.1 as u64,
+                        t.2.as_ptr() as u64,
+                        t.2.len() as u64,
+                    ]);
+                }
+                if let Some((bq, bk, bv)) = qkv_bias {
+                    v.extend([bq.as_ptr() as u64, bk.as_ptr() as u64, bv.as_ptr() as u64]);
+                }
+                fnv_words(&v)
+            });
+        // Two graphs a layer, split where the eager block starts its K/V drain: the drain's
+        // event has to follow the staging kernels, not the whole layer — recorded after one
+        // graph of the layer, the drain lost its overlap with attention + FFN and the next
+        // layer's join waited for all of it (Qwen3-4B pp512 73 -> 89 ms).
+        let graphed_a = match gkey {
+            Some(key) => unsafe {
+                self.prefill_layer_graph_run(2 * layer_idx, 2 * n_layers, key, &mut |this| {
+                    issue_a(this, &mut ps)
+                })
+            },
+            None => None,
+        };
+        match graphed_a {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                if !issue_a(self, &mut ps) {
+                    return false;
+                }
             }
         }
-        if prof {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-            pb[1] += tmark.elapsed().as_nanos() as u64; // compute (post-attn: o + FFN)
-            tmark = std::time::Instant::now();
+        let Some((drain_async, drain_evented)) = start_drain(self) else {
+            return false;
+        };
+        if (self.attn_valid_len[layer_idx] as usize) < kv_len_base + n_new {
+            self.attn_valid_len[layer_idx] = (kv_len_base + n_new) as u32;
         }
+        // Part B's key: the layer's, plus what part A left behind (the pending residual
+        // add, any allocator / dispatch change since the key was taken).
+        let gkey_b = gkey.map(|key| {
+            fnv_words(&[
+                key,
+                0xB,
+                self.prefill_res_pending
+                    .map_or(u64::MAX, |(ks, _)| ks as u64),
+                self.prefill_res_pending.map_or(0, |(_, p)| p as u64),
+                unsafe { rsl_cuda_free_gen() },
+                unsafe { rsl_cuda_cfg_epoch() },
+            ])
+        });
+        let graphed_b = match gkey_b {
+            Some(key) => unsafe {
+                self.prefill_layer_graph_run(2 * layer_idx + 1, 2 * n_layers, key, &mut |this| {
+                    issue_b(this, &mut ps)
+                })
+            },
+            None => None,
+        };
+        match graphed_b {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                if !issue_b(self, &mut ps) {
+                    return false;
+                }
+            }
+        }
+        pb = ps.pb;
+        tmark = ps.tmark;
+        gemm_ns = ps.gemm_ns;
+        ffn_ns = ps.ffn_ns;
         // 9. K/V host-cache drain: join the helper started in 5b, or (small chunk /
         //    no helper) copy in-line: one strided 2-D D2H per K/V from the head-major
         //    staging (rows = heads, pitch n_new) straight into the host cache columns
@@ -13038,7 +13893,9 @@ impl CudaMatvecCache {
         );
         // Activation-slab offsets (each region is n_new rows wide).
         let o_hidden = 0;
-        // H2D hidden (BOTH paths — it changes every call) into the shared slab.
+        // H2D hidden (BOTH paths — it changes every call) into the shared slab; an add left
+        // pending for the old residual is moot.
+        self.prefill_res_pending = None;
         if !self
             .prefill_act
             .as_mut()
@@ -13692,7 +14549,7 @@ impl CudaMatvecCache {
         }
         // Likewise the W4A8 int8-activation scratch (largest K this layer quantizes);
         // short ⇒ the captured W4A8 entries degrade to the f32 MMVQ, never malloc.
-        if self.q4k_w4a8 {
+        if self.q4k_w4a8 || gen_w8a8_mask() != 0 {
             let max_k = d_model.max(d_q).max(d_ff);
             unsafe { rsl_cuda_ensure_q4k_act_scratch(self.stream.raw(), max_k as c_int) };
         }
@@ -14175,7 +15032,7 @@ impl CudaMatvecCache {
             // there), and prefill no longer reliably hits its own prealloc. Best-effort:
             // on failure the dpos split branch simply falls through to the pipe kernel.
             rsl_cuda_ensure_fd_scratch(self.stream.raw(), n_heads as c_int, head_dim as c_int);
-            if self.q4k_w4a8 {
+            if self.q4k_w4a8 || gen_w8a8_mask() != 0 {
                 let max_k = d_model.max(d_q).max(d_ff);
                 rsl_cuda_ensure_q4k_act_scratch(self.stream.raw(), max_k as c_int);
             }
@@ -15218,7 +16075,33 @@ impl CudaMatvecCache {
         // With the K scatter folded, the V scatter joins too: q / k norm-RoPE and both
         // mirror rows in one launch.
         let fuse_qkv_post = fuse_kscatter && decode_fuse_qkv_post_enabled();
-        if fuse_qkv_post {
+        // No head norms (Llama, Mistral, Qwen2): q / k RoPE and both mirror rows in one
+        // launch instead of four (two RoPE, two scatters). Any q|k|v bias was added above.
+        let fuse_rope_post = !has_q_norm
+            && !has_k_norm
+            && self.kv_mirror_f16
+            && decode_fuse_kscatter_enabled()
+            && decode_fuse_qkv_post_enabled();
+        if fuse_rope_post {
+            chain_ok = chain_ok
+                && unsafe {
+                    qkv_rope_scatter_dpos(
+                        &self.stream,
+                        pq,
+                        pk,
+                        pv,
+                        pif,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        d_pos,
+                        km_base as *mut c_void,
+                        vm_base as *mut c_void,
+                        max_ctx,
+                    )
+                    .is_ok()
+                };
+        } else if fuse_qkv_post {
             chain_ok = chain_ok
                 && unsafe {
                     qkv_norm_rope_scatter_dpos(
@@ -15302,6 +16185,7 @@ impl CudaMatvecCache {
         if kv_f16 {
             chain_ok = chain_ok
                 && (fuse_kscatter
+                    || fuse_rope_post
                     || unsafe {
                         kv_scatter_rows_f16_dpos(
                             &self.stream,
@@ -15316,6 +16200,7 @@ impl CudaMatvecCache {
                     });
             chain_ok = chain_ok
                 && (fuse_qkv_post
+                    || fuse_rope_post
                     || unsafe {
                         kv_scatter_rows_f16_dpos(
                             &self.stream,
@@ -16416,12 +17301,15 @@ impl CudaMatvecCache {
     /// device-resident prefill run ends (before the final norm / LM head) or must
     /// fall back to the host layer body (so the stale host `hidden` is refreshed).
     pub fn download_prefill_resident_hidden_f32(
-        &self,
+        &mut self,
         hidden: &mut [f32],
         n_new: usize,
         d_model: usize,
     ) -> bool {
         if hidden.len() != n_new * d_model || n_new == 0 {
+            return false;
+        }
+        if !self.apply_prefill_res_pending(n_new, d_model) {
             return false;
         }
         let Some(a) = self.prefill_act.as_ref() else {
@@ -16431,6 +17319,30 @@ impl CudaMatvecCache {
             std::slice::from_raw_parts_mut(hidden.as_mut_ptr() as *mut u8, n_new * d_model * 4)
         };
         a.download_at(0, hb) && consume_error_count() == 0
+    }
+
+    /// Apply an FFN add the last prefill block left pending (`prefill_res_pending`) to the
+    /// resident residual, and wait for it — before anything but the next block reads it.
+    /// True when nothing was pending.
+    fn apply_prefill_res_pending(&mut self, n_new: usize, d_model: usize) -> bool {
+        let Some((ks, part)) = self.prefill_res_pending.take() else {
+            return true;
+        };
+        let Some(a) = self.prefill_act.as_ref() else {
+            return false;
+        };
+        let ph = a.f32_ptr_at(0); // `hidden` heads the slab
+        let n = (n_new * d_model) as c_int;
+        // SAFETY: the slab holds `hidden` and the pending branch for this n_new; kept
+        // partials are in the stream's keep buffer.
+        let rc = unsafe {
+            if ks > 1 {
+                rsl_cuda_add_ks_f32(self.stream.raw(), ph, part as *const f32, ks, n)
+            } else {
+                rsl_cuda_add_f32(self.stream.raw(), ph, part as *const f32, n)
+            }
+        };
+        rc == 0 && stream_sync(&self.stream)
     }
 
     /// Seed the on-device KV mirror for `layer_idx` with the host cache's prefill

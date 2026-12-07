@@ -4515,6 +4515,8 @@ pub struct DevPrefillReport {
     pub on_tps: Option<f64>,
     pub winner: Option<bool>,
     pub error: Option<String>,
+    /// The A/B drove the SYCL block (no CUDA GPU): the CLI banks its own verdict key.
+    pub is_sycl: bool,
 }
 
 /// A/B the device-resident PREFILL block (the prefill twin of [`measure_dev_attn`])
@@ -4535,16 +4537,17 @@ pub fn measure_dev_prefill(
     cfg: &MeasurementConfig,
     repeats: usize,
 ) -> Result<DevPrefillReport, String> {
-    // The device-resident prefill block dispatches only on an active NVIDIA GPU
-    // (`accel::dev_prefill_enabled` is ANDed with `cuda_active()`), so there is
-    // nothing to measure on any other host — return BEFORE loading the model.
-    if !rustllama_models::accel::cuda_active() {
+    // The device-resident prefill block runs on an active NVIDIA GPU (the CUDA block)
+    // or a USM SYCL GPU (the SYCL block, `accel::try_prefill_block_sycl_f32`) — on any
+    // other host there is nothing to measure, so return BEFORE loading the model.
+    if !rustllama_models::accel::dev_prefill_capable() {
         return Ok(DevPrefillReport {
             capable: false,
-            error: Some("no active NVIDIA GPU — device-resident prefill cannot run".into()),
+            error: Some("no CUDA or SYCL GPU — device-resident prefill cannot run".into()),
             ..Default::default()
         });
     }
+    let is_sycl = rustllama_models::accel::dev_prefill_is_sycl();
     // The block is ~flat on a tiny-prefill / CPU-tail config and wins where the
     // per-op host↔device round-trips it elides dominate, so require ON to beat OFF
     // by >3% to clear same-process back-to-back noise. Fail-closed otherwise.
@@ -4660,6 +4663,7 @@ pub fn measure_dev_prefill(
                  or unsupported shape) — verdict left unset"
                     .into(),
             ),
+            is_sycl,
         });
     }
 
@@ -4673,6 +4677,7 @@ pub fn measure_dev_prefill(
         on_tps,
         winner,
         error: off_err.or(on_err),
+        is_sycl,
     })
 }
 

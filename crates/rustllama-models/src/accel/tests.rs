@@ -138,6 +138,7 @@ fn rope_scaled_table_is_identity_without_extension() {
             beta_slow: 1.0,
             low_freq_factor: 1.0,
             high_freq_factor: 4.0,
+            freq_factors: None,
         };
         let scaled = rope_inv_freq_table_scaled(head_dim, theta, Some(&s));
         assert_eq!(scaled.len(), base.len(), "{kind:?} len");
@@ -162,7 +163,20 @@ fn rope_scaled_table_extends_at_factor_gt_one() {
         beta_slow: 1.0,
         low_freq_factor: 1.0,
         high_freq_factor: 4.0,
+        freq_factors: None,
     };
+    // A rope_freqs divisor table replaces the kind's formula: base_i / f_i, and no
+    // attention mscale.
+    let ff: Vec<f32> = (0..head_dim / 2).map(|i| 1.0 + i as f32).collect();
+    let fs = RopeScaling {
+        freq_factors: Some(ff.clone()),
+        ..mk(RopeScalingKind::None)
+    };
+    let t = rope_inv_freq_table_scaled(head_dim, theta, Some(&fs));
+    for ((&a, &b), &f) in t.iter().zip(base.iter()).zip(ff.iter()) {
+        assert_eq!(a, b / f, "freq factors = base / factor");
+    }
+    assert_eq!(rope_yarn_mscale(Some(&fs)), 1.0);
     // Linear: every frequency divided by the factor (slower rotation).
     let t = rope_inv_freq_table_scaled(head_dim, theta, Some(&mk(RopeScalingKind::Linear)));
     for (&a, &b) in t.iter().zip(base.iter()) {

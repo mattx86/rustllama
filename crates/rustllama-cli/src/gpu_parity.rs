@@ -409,6 +409,25 @@ fn probe_names() -> Vec<String> {
     // norm) as one in-order submit-chain, vs the CPU reference end to end. The one
     // orchestration probe that isn't covered by the per-op kernels above.
     v.push("attn:dev_resident_block_sycl".to_string());
+    // The device-resident PREFILL layer block (tiled GEMMs, batched qkv post into the
+    // f16 mirror, flash prefill over it, SwiGLU FFN) over a chunk with a seeded history,
+    // vs the CPU reference; two layers with the residual kept on the device must be
+    // bit-identical to two with a host round trip. Backs
+    // `accel::sycl_prefill_block_enabled` (with the `tune --dev-prefill` perf verdict).
+    v.push("attn:dev_prefill_block_sycl".to_string());
+    // The same block with its GEMMs in W8A8 (int8 activations, dp4a): graded against the
+    // reference fed the same int8 round-tripped activations, and SLOW unless it beats the
+    // f32 GEMMs at a 128-token chunk. Backs `accel::sycl_prefill_w8a8_enabled`.
+    v.push("attn:dev_prefill_block_w8a8_sycl".to_string());
+    // The prefill block's int8 GEMM for each other format with an int8 form (Q4_0 ..
+    // Q3_K): graded per format, so a format takes int8 in the block only where its own
+    // GEMM matched the fair W8A8 reference AND beat the f32 tiled GEMM. Backs
+    // `accel::sycl_prefill_w8a8_codes`.
+    for l in LAYOUTS {
+        if sycl_block_w8_code(l.name).is_some() {
+            v.push(format!("gemm:w8a8_sycl:{}", l.name));
+        }
+    }
     // GPU paged attention (Phase E): the SYCL block-table flash-decode against a
     // whole-pool USM mirror via a SCATTERED block table, graded vs the CPU gather
     // + flash-decode reference. Backs `accel::dev_attn_paged_sycl_enabled`.
@@ -589,6 +608,28 @@ fn compare(gpu: &[f32], cpu: &[f32]) -> (f64, f64) {
         dot / (ng.sqrt() * nc.sqrt())
     };
     (cos, max_rel)
+}
+
+/// Worst absolute error relative to the reference's largest magnitude:
+/// `max |g-c| / max |c|` (0 when both are all-zero). For outputs whose elements
+/// span orders of magnitude, where `compare`'s per-element relative error is
+/// dominated by near-zero references.
+fn scale_err(gpu: &[f32], cpu: &[f32]) -> f64 {
+    let mut worst = 0f64;
+    let mut scale = 0f64;
+    for (&g, &c) in gpu.iter().zip(cpu.iter()) {
+        worst = worst.max((g - c).abs() as f64);
+        scale = scale.max(c.abs() as f64);
+    }
+    if scale == 0.0 {
+        if worst == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        worst / scale
+    }
 }
 
 /// Absolute-error floor for the whole-layer / whole-block CUDA-graph grade.
@@ -1111,6 +1152,10 @@ pub fn run_probe(name: &str) -> anyhow::Result<()> {
     match kind {
         "matvec" => probe_matvec(&stream, name, rest, started),
         "matvecb" => probe_matvec_batched(&stream, name, rest, started),
+        "gemm" => match rest.strip_prefix("w8a8_sycl:") {
+            Some(dt) => probe_block_gemm_w8a8(&stream, name, dt, started),
+            None => emit(name, "SKIP", "unknown-gemm-probe"),
+        },
         "fused" => probe_fused(&stream, name, rest, started),
         // C-A: `moe:gate_up_coherent:<dtype>` — real-MoE-forward coherence.
         "moe" => match rest.strip_prefix("gate_up_coherent:") {
@@ -1225,14 +1270,20 @@ fn coh_gen_finite(
 /// matvec reproduces the kernel's `d·sc·Σ(q·xq) − dmin·mn·Σxq` identity up to f32
 /// accumulation order, so the probe grades kernel correctness — not quant loss.
 fn int8_act_roundtrip(x: &[f32]) -> Vec<f32> {
+    int8_act_roundtrip_by(x, 32)
+}
+
+/// [`int8_act_roundtrip`] with one scale a `group` elements (the generic-format W8A8
+/// decode matvecs quantize per 128).
+fn int8_act_roundtrip_by(x: &[f32], group: usize) -> Vec<f32> {
     let mut xr = vec![0f32; x.len()];
-    for (bi, blk) in x.chunks(32).enumerate() {
+    for (bi, blk) in x.chunks(group).enumerate() {
         let amax = blk.iter().fold(0f32, |a, &v| a.max(v.abs()));
         let scale = amax / 127.0;
         let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
         for (j, &v) in blk.iter().enumerate() {
             let q = (v * inv).round().clamp(-127.0, 127.0);
-            xr[bi * 32 + j] = q * scale;
+            xr[bi * group + j] = q * scale;
         }
     }
     xr
@@ -1449,6 +1500,144 @@ const MV_N: usize = 16;
 /// activation rows in one launch, graded against the CPU matvec run per-row.
 /// The single-row `probe_matvec` never touches the batched kernels, so this is
 /// their only parity check.
+/// The SYCL prefill / decode blocks' weight code (`accel::sycl_block_weight_kind`) of a
+/// format whose int8 prefill GEMM is graded per format — every block format past Q4_K /
+/// Q8_0 / Q6_K.
+fn sycl_block_w8_code(dtype: &str) -> Option<i32> {
+    Some(match dtype {
+        "q4_0" => 3,
+        "q4_1" => 4,
+        "q5_0" => 5,
+        "q5_1" => 6,
+        "iq4_nl" => 7,
+        "iq4_xs" => 8,
+        "q5_k" => 9,
+        "q3_k" => 10,
+        "q2_k" => 11,
+        "iq3_s" => 12,
+        _ => return None,
+    })
+}
+
+/// `gemm:w8a8_sycl:<fmt>` — the SYCL prefill block's int8 GEMM for one format: the
+/// activations quantized per 32, dp4a dots over the format's int8 codes
+/// (`rsl_block_gemm_probe_usm`, the block's own launch). LOSSY, so graded against the
+/// CPU matvec over the int8 round-tripped activations (the fair W8A8 reference) at a
+/// 16-token and a 128-token chunk, then timed against the f32 tiled GEMM at 128 tokens:
+/// SLOW (verdict off) unless it is faster.
+fn probe_block_gemm_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
+    const N: usize = 128;
+    let (Some(code), Some(layout)) = (
+        sycl_block_w8_code(dtype),
+        LAYOUTS.iter().find(|l| l.name == dtype),
+    ) else {
+        emit(name, "SKIP", "no-int8-form");
+        return;
+    };
+    let cpu = cpu_matvec_for(dtype);
+    let x = gen_x(N * MV_K, 43);
+    let xr = int8_act_roundtrip(&x);
+    let Some((w, _)) = finite_ref(layout, cpu, &xr[0..MV_K]) else {
+        emit(name, "SKIP", "no-finite-reference");
+        return;
+    };
+    let mut cpu_out = vec![0f32; N * MV_M];
+    for n in 0..N {
+        let xn = &xr[n * MV_K..(n + 1) * MV_K];
+        cpu(&w, xn, &mut cpu_out[n * MV_M..(n + 1) * MV_M], MV_M, MV_K);
+    }
+    if !cpu_out.iter().all(|v| v.is_finite()) {
+        emit(name, "SKIP", "no-finite-reference");
+        return;
+    }
+    let (mut wb, mut xb, mut ob) = match (
+        sk::SyclSharedBuffer::<u8>::alloc(stream, w.len()),
+        sk::SyclSharedBuffer::<f32>::alloc(stream, N * MV_K),
+        sk::SyclSharedBuffer::<f32>::alloc(stream, N * MV_M),
+    ) {
+        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+        _ => {
+            emit(name, "KERNEL_ERR", "usm-alloc-failed");
+            return;
+        }
+    };
+    wb.as_mut_slice().copy_from_slice(&w);
+    xb.as_mut_slice().copy_from_slice(&x);
+    // SAFETY (every call below): three live USM allocations on `stream` sized (M,K) /
+    // (N,K) / (N,M); the call derives its extents from (m, k, n <= N) and waits.
+    let run = |ob: &mut sk::SyclSharedBuffer<f32>, n: usize, w8a8: bool, iters: u32| unsafe {
+        sk::block_gemm_probe_usm_raw(
+            stream,
+            code,
+            wb.as_ptr(),
+            xb.as_ptr(),
+            ob.as_mut_ptr(),
+            MV_M as u32,
+            MV_K as u32,
+            n as u32,
+            w8a8,
+            iters,
+        )
+    };
+    let mut worst_cos = 1f64;
+    let mut worst_nerr = 0f64;
+    for n in [16usize, N] {
+        ob.as_mut_slice().fill(f32::NAN);
+        match run(&mut ob, n, true, 1) {
+            Ok(true) => {}
+            Ok(false) => {
+                emit(name, "KERNEL_ERR", &format!("declined n={n}"));
+                return;
+            }
+            Err(e) => {
+                emit(name, "KERNEL_ERR", &format!("{e} n={n}"));
+                return;
+            }
+        }
+        let (g, c) = (&ob.as_slice()[..n * MV_M], &cpu_out[..n * MV_M]);
+        let (cos, _) = compare(g, c);
+        worst_cos = worst_cos.min(cos);
+        worst_nerr = worst_nerr.max(scale_err(g, c));
+    }
+    // A rounding tie can land one activation code apart from the reference's
+    // (1/d vs 127/max), so the grade is near-exact, not bit-exact.
+    let correct = worst_cos > 0.99999 && worst_nerr < 2e-3;
+    // perf: best of 3 rounds of 8 back-to-back runs each (the int8 side includes its
+    // activation quantization, as in the block)
+    let time = |ob: &mut sk::SyclSharedBuffer<f32>, w8a8: bool| -> Option<f64> {
+        let _ = run(ob, N, w8a8, 1).ok()?;
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            if !run(ob, N, w8a8, 8).ok()? {
+                return None;
+            }
+            best = best.min(t.elapsed().as_secs_f64() * 1e3 / 8.0);
+        }
+        Some(best)
+    };
+    let (f32_ms, w8_ms) = (time(&mut ob, false), time(&mut ob, true));
+    let ms = started.elapsed().as_millis();
+    let (Some(f32_ms), Some(w8_ms)) = (f32_ms, w8_ms) else {
+        emit(name, "KERNEL_ERR", &format!("timing run failed ms={ms}"));
+        return;
+    };
+    let verdict = if !correct {
+        "MISCOMPUTE"
+    } else if w8_ms < f32_ms {
+        "OK"
+    } else {
+        "SLOW"
+    };
+    emit(
+        name,
+        verdict,
+        &format!(
+            "cos={worst_cos:.6} scale_err={worst_nerr:.2e} f32_ms={f32_ms:.3}              w8a8_ms={w8_ms:.3} n={N} ms={ms}"
+        ),
+    );
+}
+
 fn probe_matvec_batched(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
     let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
     let Some(gpu) = gpu_matvec_batched_for(dtype) else {
@@ -3252,6 +3441,436 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     }
 }
 
+/// The device-resident PREFILL layer block (`rsl_prefill_block_usm`) vs a CPU reference
+/// of the same dense layer over the same chunk: rmsnorm, q/k/v (+ bias, head norm, RoPE
+/// at `base + t`), causal flash prefill over a seeded f16 history plus the chunk's own
+/// f16-rounded K/V (what the mirror holds), o, residual + norm, SwiGLU FFN, residual.
+/// The seven weights mix Q4_K / Q8_0 / Q6_K so all three GEMM decoders run, and the
+/// cases cover the GEMM's 16 / 32 / 64-token tiles, a chunk at position 0, the SWA
+/// window and the Gemma2 soft-cap. Graded on the layer's residual DELTA (cos > 0.995,
+/// max_rel < 0.10, as the decode block) and on the K / V rows written into the host
+/// caches (post-RoPE K, biased V — head-major at `base..`). Then two layers with the
+/// residual KEPT on the device in between must be bit-identical to two with it read
+/// back and handed in again.
+fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8a8: bool) {
+    use std::ffi::c_void;
+    const HEAD_DIM: usize = 128;
+    const N_HEADS: usize = 8;
+    const N_KV: usize = 2;
+    const D_MODEL: usize = 1024;
+    const D_FF: usize = 2048;
+    // room for the W8A8 timing chunk (128 tokens at position 0)
+    const MAX_CTX: usize = 128;
+    const EPS: f32 = 1e-5;
+    const THETA: f32 = 10000.0;
+    let d_q = N_HEADS * HEAD_DIM;
+    let d_kv = N_KV * HEAD_DIM;
+    let half = HEAD_DIM / 2;
+    let layout = |n: &str| LAYOUTS.iter().find(|l| l.name == n).expect("probe layout");
+    let code = |n: &str| match n {
+        "q4_k" => 0,
+        "q8_0" => 1,
+        _ => 2,
+    };
+    // (format, rows, K, seed) of q, k, v, o, gate, up, down.
+    let specs: [(&str, usize, usize, u32); 7] = [
+        ("q4_k", d_q, D_MODEL, 0x1111),
+        ("q8_0", d_kv, D_MODEL, 0x2222),
+        ("q6_k", d_kv, D_MODEL, 0x3333),
+        ("q6_k", D_MODEL, d_q, 0x4444),
+        ("q4_k", D_FF, D_MODEL, 0x5555),
+        ("q8_0", D_FF, D_MODEL, 0x6666),
+        ("q6_k", D_MODEL, D_FF, 0x7777),
+    ];
+    let wbytes: Vec<Vec<u8>> = specs
+        .iter()
+        .map(|&(f, m, kd, seed)| gen_quant_bytes(layout(f), m, kd, seed))
+        .collect();
+    // The W8A8 path's activation rounding, for its fair reference: each 32-block as
+    // round(x / d)·d, d = max|x| / 127 (the device quantizer's arithmetic).
+    let rt8 = |x: &[f32]| -> Vec<f32> {
+        let mut y = x.to_vec();
+        for b in y.chunks_exact_mut(32) {
+            let amax = b.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            for v in b.iter_mut() {
+                *v = (*v * id).round() * d;
+            }
+        }
+        y
+    };
+    // out[t·M + m] = W[m,:]·x[t,:] on the CPU reference matvec of the weight's format
+    // (over the int8 round-tripped activations when grading W8A8).
+    let mv = |i: usize, x: &[f32], n: usize| -> Vec<f32> {
+        let rx;
+        let x = if w8a8 {
+            rx = rt8(x);
+            &rx[..]
+        } else {
+            x
+        };
+        let (f, m, kd, _) = specs[i];
+        let f_mv = cpu_matvec_for(f);
+        let mut out = vec![0f32; n * m];
+        for t in 0..n {
+            f_mv(
+                &wbytes[i],
+                &x[t * kd..(t + 1) * kd],
+                &mut out[t * m..(t + 1) * m],
+                m,
+                kd,
+            );
+        }
+        out
+    };
+    let mut rng = XorShift(0x9E37_79B9);
+    let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let inv_freq: Vec<f32> = (0..half)
+        .map(|j| 1.0f32 / THETA.powf(2.0 * j as f32 / HEAD_DIM as f32))
+        .collect();
+    let b_q: Vec<f32> = (0..d_q).map(|_| rng.f32_pm(0.3)).collect();
+    let b_k: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+    let b_v: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+    let q_norm: Vec<f32> = (0..HEAD_DIM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let k_norm: Vec<f32> = (0..HEAD_DIM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let hist_elems = N_KV * MAX_CTX * HEAD_DIM;
+    // The seeded history (f16 values, as the mirror holds them) for rows [0, base).
+    let mut k_hist = vec![0u16; hist_elems];
+    let mut v_hist = vec![0u16; hist_elems];
+    for i in 0..hist_elems {
+        k_hist[i] = half::f16::from_f32(rng.f32_pm(0.6)).to_bits();
+        v_hist[i] = half::f16::from_f32(rng.f32_pm(0.6)).to_bits();
+    }
+    let f16r = |x: f32| half::f16::from_f32(x).to_f32();
+    // The CPU reference layer over `n` tokens at `base`: (output residual, K rows, V
+    // rows), K / V token-major, post-RoPE / biased.
+    let reference = |hidden0: &[f32], base: usize, n: usize, window: usize, softcap: f32| {
+        let mut hn = vec![0f32; n * D_MODEL];
+        for t in 0..n {
+            let r = t * D_MODEL..(t + 1) * D_MODEL;
+            k::rmsnorm_f32_row(&hidden0[r.clone()], &attn_norm, &mut hn[r], EPS);
+        }
+        let mut q = mv(0, &hn, n);
+        let mut kk = mv(1, &hn, n);
+        let mut vv = mv(2, &hn, n);
+        let post = |x: &mut [f32], b: &[f32], w: Option<&[f32]>, width: usize| {
+            for t in 0..n {
+                let row = &mut x[t * width..(t + 1) * width];
+                for (e, bb) in row.iter_mut().zip(b) {
+                    *e += bb;
+                }
+                let Some(w) = w else { continue };
+                for hrow in row.chunks_exact_mut(HEAD_DIM) {
+                    let src = hrow.to_vec();
+                    k::rmsnorm_f32_row(&src, w, hrow, EPS);
+                    for j in 0..half {
+                        let (s, c) = ((base + t) as f32 * inv_freq[j]).sin_cos();
+                        let (x0, x1) = (hrow[j], hrow[j + half]);
+                        hrow[j] = x0 * c - x1 * s;
+                        hrow[j + half] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        };
+        post(&mut q, &b_q, Some(&q_norm), d_q);
+        post(&mut kk, &b_k, Some(&k_norm), d_kv);
+        post(&mut vv, &b_v, None, d_kv);
+        let mut kc = vec![0f32; hist_elems];
+        let mut vc = vec![0f32; hist_elems];
+        for h in 0..N_KV {
+            for p in 0..base {
+                for e in 0..HEAD_DIM {
+                    let i = (h * MAX_CTX + p) * HEAD_DIM + e;
+                    kc[i] = half::f16::from_bits(k_hist[i]).to_f32();
+                    vc[i] = half::f16::from_bits(v_hist[i]).to_f32();
+                }
+            }
+            for t in 0..n {
+                for e in 0..HEAD_DIM {
+                    let i = (h * MAX_CTX + base + t) * HEAD_DIM + e;
+                    kc[i] = f16r(kk[t * d_kv + h * HEAD_DIM + e]);
+                    vc[i] = f16r(vv[t * d_kv + h * HEAD_DIM + e]);
+                }
+            }
+        }
+        let mut attn = vec![0f32; n * d_q];
+        k::gqa_attention_flash_prefill_capped_windowed(
+            &q, &kc, &vc, &mut attn, N_HEADS, N_KV, HEAD_DIM, MAX_CTX, base, n, window, softcap,
+        );
+        let o = mv(3, &attn, n);
+        let mut h = hidden0.to_vec();
+        let mut hn2 = vec![0f32; n * D_MODEL];
+        for t in 0..n {
+            let r = t * D_MODEL..(t + 1) * D_MODEL;
+            for (x, y) in h[r.clone()].iter_mut().zip(&o[r.clone()]) {
+                *x += y;
+            }
+            k::rmsnorm_f32_row(&h[r.clone()], &ffn_norm, &mut hn2[r], EPS);
+        }
+        let g = mv(4, &hn2, n);
+        let u = mv(5, &hn2, n);
+        let mut act = vec![0f32; n * D_FF];
+        k::silu_mul_f32(&g, &u, &mut act);
+        let dn = mv(6, &act, n);
+        for (x, y) in h.iter_mut().zip(&dn) {
+            *x += y;
+        }
+        (h, kk, vv)
+    };
+    // ---- device: weights + mirrors once ----
+    let alloc = (|| -> sk::Result<_> {
+        let mut bufs = Vec::with_capacity(7);
+        for wb in &wbytes {
+            let mut b = sk::SyclSharedBuffer::<u8>::alloc(stream, wb.len())?;
+            b.as_mut_slice().copy_from_slice(wb);
+            bufs.push(b);
+        }
+        let kmir = sk::SyclSharedBuffer::<u16>::alloc(stream, hist_elems)?;
+        let vmir = sk::SyclSharedBuffer::<u16>::alloc(stream, hist_elems)?;
+        Ok((bufs, kmir, vmir))
+    })();
+    let (bufs, mut kmir, mut vmir) = match alloc {
+        Ok(t) => t,
+        Err(_) => {
+            emit(name, "KERNEL_ERR", "usm-alloc-failed");
+            return;
+        }
+    };
+    let bw = |i: usize| sk::BlockWeight {
+        ptr: bufs[i].as_ptr() as *const c_void,
+        kind: code(specs[i].0),
+    };
+    let weights = sk::PrefillBlockWeights {
+        q: bw(0),
+        k: bw(1),
+        v: bw(2),
+        o: bw(3),
+        gate: bw(4),
+        up: bw(5),
+        down: bw(6),
+        d_ff: D_FF as u32,
+    };
+    let extras = sk::DecodeBlockExtras {
+        q_norm: q_norm.as_ptr(),
+        k_norm: k_norm.as_ptr(),
+        b_q: b_q.as_ptr(),
+        b_k: b_k.as_ptr(),
+        b_v: b_v.as_ptr(),
+    };
+    let (kmir_p, vmir_p) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
+    // (chunk, flags): `(base, n, window, softcap)` + (residual resident, keep it).
+    type Chunk = (usize, usize, u32, f32);
+    let call = |hidden: &mut [f32],
+                kc: &mut [f32],
+                vc: &mut [f32],
+                (base, n, window, softcap): Chunk,
+                (resident, keep): (bool, bool),
+                w8: bool| {
+        // SAFETY: the weights and mirrors are USM on `stream`, sized to the shapes;
+        // norms / inv_freq / extras / `hidden` (n·D_MODEL) / caches (N_KV·MAX_CTX·
+        // HEAD_DIM) are host slices of their sizes; the call waits before returning.
+        unsafe {
+            sk::prefill_block_usm_raw(
+                stream,
+                &weights,
+                attn_norm.as_ptr(),
+                ffn_norm.as_ptr(),
+                inv_freq.as_ptr(),
+                extras,
+                hidden.as_mut_ptr(),
+                kc.as_mut_ptr(),
+                vc.as_mut_ptr(),
+                kmir_p,
+                vmir_p,
+                sk::PrefillBlockShape {
+                    n_heads: N_HEADS as u32,
+                    n_kv_heads: N_KV as u32,
+                    head_dim: HEAD_DIM as u32,
+                    d_model: D_MODEL as u32,
+                    kv_len_base: base as u32,
+                    n_new: n as u32,
+                    max_ctx: MAX_CTX as u32,
+                    rms_eps: EPS,
+                    window,
+                    softcap,
+                },
+                resident,
+                keep,
+                if w8 { 0x1FFF } else { 0 },
+            )
+        }
+    };
+    // The 64-token tile with a partial tile, a chunk at position 0 on the 32-token tile,
+    // the SWA window, and the soft-cap on the 16-token tile.
+    let cases: [Chunk; 4] = [
+        (5, 37, 0, 0.0),
+        (0, 20, 0, 0.0),
+        (5, 37, 7, 0.0),
+        (5, 9, 0, 50.0),
+    ];
+    let mut ok_all = true;
+    let mut worst_cos = 1.0f64;
+    let mut worst_rel = 0.0f64;
+    let mut worst_nerr = 0.0f64;
+    let mut kv_cos = 1.0f64;
+    let mut kv_rel = 0.0f64;
+    let mut any_decline = false;
+    let mut kernel_err: Option<String> = None;
+    for case in cases {
+        let (base, n, window, softcap) = case;
+        let mut hrng = XorShift(0xDEC0DE ^ (n as u32 * 977 + base as u32));
+        let hidden0: Vec<f32> = (0..n * D_MODEL).map(|_| hrng.f32_pm(0.6)).collect();
+        let (h_ref, k_ref, v_ref) = reference(&hidden0, base, n, window as usize, softcap);
+        if !h_ref.iter().all(|v| v.is_finite()) {
+            emit(name, "SKIP", "cpu-reference-nonfinite");
+            return;
+        }
+        kmir.as_mut_slice().copy_from_slice(&k_hist);
+        vmir.as_mut_slice().copy_from_slice(&v_hist);
+        let mut h_dev = hidden0.clone();
+        let mut kc = vec![0f32; hist_elems];
+        let mut vc = vec![0f32; hist_elems];
+        match call(&mut h_dev, &mut kc, &mut vc, case, (false, false), w8a8) {
+            Ok(true) => {
+                let delta = |h: &[f32]| -> Vec<f32> {
+                    h.iter().zip(&hidden0).map(|(a, b)| a - b).collect()
+                };
+                let (gd, cd) = (delta(&h_dev), delta(&h_ref));
+                let (cos, rel) = compare(&gd, &cd);
+                // Graded on the error against the delta's own scale: the delta is a
+                // ~1e3-magnitude sum, so `compare`'s per-element `|c| + 1e-3` relative
+                // error flags float-reordering noise on its near-zero elements
+                // (max_rel 6.6 at cos 1.000000 on an Iris Xe) — reported, not graded.
+                let nerr = scale_err(&gd, &cd);
+                // The host-cache rows the block wrote, back in token-major order.
+                let mut k_dev = vec![0f32; n * d_kv];
+                let mut v_dev = vec![0f32; n * d_kv];
+                for t in 0..n {
+                    for h in 0..N_KV {
+                        let src = (h * MAX_CTX + base + t) * HEAD_DIM;
+                        let dst = t * d_kv + h * HEAD_DIM;
+                        k_dev[dst..dst + HEAD_DIM].copy_from_slice(&kc[src..src + HEAD_DIM]);
+                        v_dev[dst..dst + HEAD_DIM].copy_from_slice(&vc[src..src + HEAD_DIM]);
+                    }
+                }
+                let (kcs, krel) = compare(&k_dev, &k_ref);
+                let (vcs, vrel) = compare(&v_dev, &v_ref);
+                // W8A8: the int8 GEMMs alone match the fair reference to ~3e-7, but over a
+                // whole layer a code that rounds the other way (an activation a hair from a
+                // .5 step, the device's rmsnorm / silu differing in the last ulp) moves that
+                // GEMM's output by a full int8 step, and the next GEMM re-quantizes it: the
+                // layer lands ~1e-2 of its largest output off at cos 0.99999. A real fault
+                // (wrong row, block, scale) is O(1) and drops cos well below this.
+                let (cos_min, nerr_max) = if w8a8 { (0.9999, 2e-2) } else { (0.995, 2e-3) };
+                if !(cos > cos_min && nerr < nerr_max && kcs > 0.9999 && vcs > 0.9999) {
+                    ok_all = false;
+                }
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(rel);
+                worst_nerr = worst_nerr.max(nerr);
+                kv_cos = kv_cos.min(kcs.min(vcs));
+                kv_rel = kv_rel.max(krel.max(vrel));
+            }
+            Ok(false) => any_decline = true,
+            Err(e) => {
+                kernel_err = Some(format!("{e}"));
+                break;
+            }
+        }
+    }
+    // Residency: layer A then layer B with the residual kept on the device, vs the same
+    // two layers with it read back and handed in again — bit-identical.
+    let mut resident_exact = true;
+    if kernel_err.is_none() && !any_decline {
+        let chunk: Chunk = (5, 37, 0, 0.0);
+        let mut hrng = XorShift(0x00C0_FFEE);
+        let hidden0: Vec<f32> = (0..chunk.1 * D_MODEL).map(|_| hrng.f32_pm(0.6)).collect();
+        let mut run = |kept: bool| -> sk::Result<Option<Vec<f32>>> {
+            kmir.as_mut_slice().copy_from_slice(&k_hist);
+            vmir.as_mut_slice().copy_from_slice(&v_hist);
+            let mut h = hidden0.clone();
+            let mut kc = vec![0f32; hist_elems];
+            let mut vc = vec![0f32; hist_elems];
+            if !call(&mut h, &mut kc, &mut vc, chunk, (false, kept), w8a8)? {
+                return Ok(None);
+            }
+            if !call(&mut h, &mut kc, &mut vc, chunk, (kept, false), w8a8)? {
+                return Ok(None);
+            }
+            h.extend_from_slice(&kc);
+            h.extend_from_slice(&vc);
+            Ok(Some(h))
+        };
+        let a = run(false);
+        let b = run(true);
+        match (a, b) {
+            (Ok(Some(a)), Ok(Some(b))) => {
+                resident_exact =
+                    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits());
+            }
+            (Err(e), _) | (_, Err(e)) => kernel_err = Some(format!("{e}")),
+            _ => any_decline = true,
+        }
+    }
+    // W8A8 perf: a 128-token chunk at position 0, the f32 GEMMs vs W8A8, alternating,
+    // best of five each (the call's host staging and wait are the same in both).
+    let mut speed = String::new();
+    let mut faster = true;
+    if w8a8 && kernel_err.is_none() && !any_decline && ok_all {
+        let chunk: Chunk = (0, 128, 0, 0.0);
+        let mut hrng = XorShift(0x5EED);
+        let hidden0: Vec<f32> = (0..chunk.1 * D_MODEL).map(|_| hrng.f32_pm(0.6)).collect();
+        let mut best = [f64::INFINITY; 2];
+        'timing: for _ in 0..5 {
+            for (slot, w8) in [(0usize, false), (1, true)] {
+                let mut h = hidden0.clone();
+                let mut kc = vec![0f32; hist_elems];
+                let mut vc = vec![0f32; hist_elems];
+                let t0 = Instant::now();
+                match call(&mut h, &mut kc, &mut vc, chunk, (false, false), w8) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        any_decline = true;
+                        break 'timing;
+                    }
+                    Err(e) => {
+                        kernel_err = Some(format!("{e}"));
+                        break 'timing;
+                    }
+                }
+                best[slot] = best[slot].min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        faster = best[1] < best[0];
+        speed = format!(" f32_ms={:.2} w8a8_ms={:.2}", best[0], best[1]);
+    }
+    let ms = started.elapsed().as_millis();
+    if let Some(e) = kernel_err {
+        emit(name, "KERNEL_ERR", &format!("{e} ms={ms}"));
+    } else if any_decline {
+        emit(name, "SKIP", &format!("block-declined ms={ms}"));
+    } else {
+        let verdict = if !(ok_all && resident_exact) {
+            "MISCOMPUTE"
+        } else if !faster {
+            "SLOW"
+        } else {
+            "OK"
+        };
+        emit(
+            name,
+            verdict,
+            &format!(
+                "cos={worst_cos:.6} scale_err={worst_nerr:.2e} max_rel={worst_rel:.4} \
+                 kv_cos={kv_cos:.6} kv_rel={kv_rel:.4} resident_exact={resident_exact} \
+                 (n37+n20@0+swa7+cap50@n9){speed} ms={ms}"
+            ),
+        );
+    }
+}
+
 /// GPU paged attention (Phase E — SYCL): the block-table flash-decode graded vs
 /// the SAME CPU reference as the CUDA twin, with a SCATTERED block table so the
 /// page indirection is genuinely exercised. The synthetic paged pool stores
@@ -3384,6 +4003,14 @@ fn probe_attn(stream: &sk::SyclStream, name: &str, variant: &str, started: Insta
     // its own probe (routed before the block-format check, which would miss it).
     if variant == "dev_resident_block_sycl" {
         probe_decode_block(stream, name, started);
+        return;
+    }
+    if variant == "dev_prefill_block_sycl" {
+        probe_prefill_block(stream, name, started, false);
+        return;
+    }
+    if variant == "dev_prefill_block_w8a8_sycl" {
+        probe_prefill_block(stream, name, started, true);
         return;
     }
     if variant == "paged_decode_sycl" {
@@ -4841,6 +5468,314 @@ fn mk_download_f32(buf: &mk::MlxDeviceBuffer<'_>, n: usize) -> Vec<f32> {
         unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
     let _ = buf.copy_to_host(bytes);
     out
+}
+
+/// The separate decode matvec (`out = W·x`) of a generic-family format or Q4_K.
+///
+/// # Safety
+/// As the `ck::matvec_*_packed_f32` wrappers: `w` a live (m, k) device matrix of `kind`,
+/// `x` k f32, `out` m f32, all on `stream`'s device.
+unsafe fn gen_sep_matvec(
+    stream: &ck::CudaStream,
+    kind: ck::CudaPackedKind,
+    w: *const std::ffi::c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+) -> Result<(), ck::CudaError> {
+    unsafe {
+        match kind {
+            ck::CudaPackedKind::Q3_K => ck::matvec_q3_k_packed_f32(stream, w, x, out, m, k),
+            ck::CudaPackedKind::Iq3_S => ck::matvec_iq3_s_packed_f32(stream, w, x, out, m, k),
+            ck::CudaPackedKind::Q4_K => ck::matvec_q4_k_packed_f32(stream, w, x, out, m, k),
+            _ => ck::matvec_q2_k_packed_f32(stream, w, x, out, m, k),
+        }
+    }
+}
+
+/// One format of the `matvec:gen_w8a8:<fmt>` probe → (verdict, detail). Sets the backend's
+/// generic W8A8 mask as it goes; the caller restores it.
+///
+/// (1) With the format's bit set, at K = 2560, 4096 and 9728 (Q3_K: both thread layouts):
+/// the separate matvecs graded vs the FAIR reference — x round-tripped through int8 per 128,
+/// then the CPU f32 matvec (the integer dot is exact; only rounding ties and f32 order
+/// differ) — the fused one-format group and `out += W·x` bit-identical to them, and the
+/// mixed q/k + Q4_K v group bit-identical to its separate launches. (2) A Qwen3-4B layer's
+/// decode shapes of these
+/// models — q/k + a Q4_K v (one mixed launch), gate/up (fused), o (K 4096) and down (K 9728,
+/// accumulating) — timed queued, W8 vs f32, interleaved, min of 3: OK only where the sum is
+/// at least 3% faster and no shape more than 2% slower, else SLOW.
+fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static str, String) {
+    use std::ffi::c_void;
+    let kind = match dt {
+        "q3_k" => ck::CudaPackedKind::Q3_K,
+        "iq3_s" => ck::CudaPackedKind::Iq3_S,
+        _ => ck::CudaPackedKind::Q2_K,
+    };
+    let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
+        return ("SKIP", "no generic MMVQ format".into());
+    };
+    let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+    let q4k = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
+    let w8 = |on: bool| ck::set_gen_w8a8_mask(if on { 1 << fmt_bit } else { 0 });
+
+    // ---- (1) correctness, W8 on ----
+    w8(true);
+    let mut worst = (1f64, 0f64);
+    for &fk in &[2560usize, 4096, 9728] {
+        const SHAPES: [usize; 3] = [193, 64, 96];
+        const VM: usize = 97;
+        let total: usize = SHAPES.iter().sum();
+        let x = gen_x(fk, 6161);
+        let xr = int8_act_roundtrip_by(&x, 128);
+        let mut ws = Vec::new();
+        let mut cpu_all = Vec::new();
+        for (si, &m) in SHAPES.iter().enumerate() {
+            let w = gen_quant_bytes(layout, m, fk, 0xA8A8 ^ (si as u32 * 7919));
+            let mut r = vec![0f32; m];
+            cpu_matvec_for(dt)(&w, &xr, &mut r, m, fk);
+            cpu_all.extend_from_slice(&r);
+            ws.push(w);
+        }
+        if !cpu_all.iter().all(|v| v.is_finite()) {
+            return ("SKIP", format!("nonfinite reference @{fk}"));
+        }
+        let wv = gen_quant_bytes(q4k, VM, fk, 0xA8A9);
+        let base = gen_x(SHAPES[0], 6162);
+        let bufs: Option<Vec<_>> = ws
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(stream, w))
+            .collect();
+        let (Some(bufs), Some(vb), Some(xb), Some(mut fo), Some(mut so), Some(mut ab)) = (
+            bufs,
+            ck::CudaDeviceBuffer::from_host(stream, &wv),
+            cu_upload_f32(stream, &x),
+            ck::CudaDeviceBuffer::alloc(stream, (total + VM) * 4),
+            ck::CudaDeviceBuffer::alloc(stream, (total + VM) * 4),
+            cu_upload_f32(stream, &base),
+        ) else {
+            return ("KERNEL_ERR", "device-alloc-failed".into());
+        };
+        let (Some(mut mo), Some(mut vo)) = (
+            ck::CudaDeviceBuffer::alloc(stream, (SHAPES[0] + SHAPES[1] + VM) * 4),
+            ck::CudaDeviceBuffer::alloc(stream, VM * 4),
+        ) else {
+            return ("KERNEL_ERR", "device-alloc-failed".into());
+        };
+        let xp = xb.as_ptr() as *const f32;
+        let fp = fo.as_mut_ptr() as *mut f32;
+        let sp = so.as_mut_ptr() as *mut f32;
+        let mp = mo.as_mut_ptr() as *mut f32;
+        let w0 = bufs[0].as_ptr();
+        let w1 = bufs[1].as_ptr();
+        // SAFETY: every weight buffer is (m, fk) of its kind; fo / so hold total + VM f32s,
+        // ab SHAPES[0], mo SHAPES[0] + SHAPES[1] + VM, vo VM; all live on `stream`. The
+        // launches write disjoint row ranges.
+        let res = unsafe {
+            let mut mats = Vec::new();
+            let mut off = 0usize;
+            let mut r: Result<(), ck::CudaError> = Ok(());
+            for (si, &m) in SHAPES.iter().enumerate() {
+                let wp = bufs[si].as_ptr();
+                mats.push((wp, fp.add(off), m));
+                if r.is_ok() {
+                    r = gen_sep_matvec(stream, kind, wp, xp, sp.add(off), m, fk);
+                }
+                off += m;
+            }
+            r.and_then(|()| {
+                gen_sep_matvec(
+                    stream,
+                    ck::CudaPackedKind::Q4_K,
+                    vb.as_ptr(),
+                    xp,
+                    vo.as_mut_ptr() as *mut f32,
+                    VM,
+                    fk,
+                )
+            })
+            .and_then(|()| {
+                let f = ck::matvec_gen_multi_f32(stream, fmt, &mats, xp, fk)?;
+                let a = ck::matvec_gen_accum_f32(
+                    stream,
+                    fmt,
+                    w0,
+                    xp,
+                    ab.as_mut_ptr() as *mut f32,
+                    SHAPES[0],
+                    fk,
+                )?;
+                let mixed: [(ck::CudaPackedKind, *const c_void, *mut f32, usize); 3] = [
+                    (kind, w0, mp, SHAPES[0]),
+                    (kind, w1, mp.add(SHAPES[0]), SHAPES[1]),
+                    (
+                        ck::CudaPackedKind::Q4_K,
+                        vb.as_ptr(),
+                        mp.add(SHAPES[0] + SHAPES[1]),
+                        VM,
+                    ),
+                ];
+                let x3 = ck::matvec_gen_mixed_multi_f32(stream, &mixed, xp, fk)?;
+                Ok((f, a, x3))
+            })
+        };
+        let (fused_on, accum_on, mixed_on) = match res {
+            Err(e) => return ("KERNEL_ERR", format!("{e} @{fk}")),
+            Ok(t) => t,
+        };
+        if !fused_on || !accum_on {
+            return (
+                "SKIP",
+                format!("fusion off / not applicable @{fk} (RUSTLLAMA_MMVQ_FUSE=0)"),
+            );
+        }
+        let sep = cu_download_f32(&so, total);
+        let fused = cu_download_f32(&fo, total);
+        let acc = cu_download_f32(&ab, SHAPES[0]);
+        let ndiff = fused
+            .iter()
+            .zip(&sep)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let adiff = acc
+            .iter()
+            .zip(base.iter().zip(&sep))
+            .filter(|(a, (b, s))| a.to_bits() != (*b + *s).to_bits())
+            .count();
+        let mdiff = if mixed_on {
+            let mixed = cu_download_f32(&mo, SHAPES[0] + SHAPES[1] + VM);
+            let vsep = cu_download_f32(&vo, VM);
+            mixed
+                .iter()
+                .zip(sep[..SHAPES[0] + SHAPES[1]].iter().chain(vsep.iter()))
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+        } else {
+            0
+        };
+        if ndiff != 0 || adiff != 0 || mdiff != 0 {
+            return (
+                "MISCOMPUTE",
+                format!(
+                    "@{fk}: {ndiff}/{total} fused, {adiff}/{} accum, {mdiff} mixed rows differ \
+                     from the separate matvecs",
+                    SHAPES[0]
+                ),
+            );
+        }
+        let (cos, max_rel) = compare(&sep, &cpu_all);
+        if !(cos > 0.999 && max_rel < 0.05) {
+            return (
+                "MISCOMPUTE",
+                format!("@{fk} vs the per-128 W8A8 reference: cos={cos:.6} max_rel={max_rel:.4}"),
+            );
+        }
+        worst = (worst.0.min(cos), worst.1.max(max_rel));
+    }
+
+    // ---- (2) perf: a Qwen3-4B layer's decode shapes, W8 vs f32 ----
+    const D: usize = 2560;
+    const ITERS: usize = 200;
+    let up = |l: &QuantLayout, m: usize, k: usize, seed: u32| {
+        ck::CudaDeviceBuffer::from_host(stream, &gen_quant_bytes(l, m, k, seed))
+    };
+    let (Some(wq), Some(wk), Some(wv), Some(wg), Some(wu), Some(wo), Some(wd)) = (
+        up(layout, 4096, D, 0x5101),
+        up(layout, 1024, D, 0x5102),
+        up(q4k, 1024, D, 0x5103),
+        up(layout, 9728, D, 0x5104),
+        up(layout, 9728, D, 0x5105),
+        up(layout, D, 4096, 0x5106),
+        up(layout, D, 9728, 0x5107),
+    ) else {
+        return ("SLOW", "perf-shape device alloc failed".into());
+    };
+    let (Some(xd), Some(xo), Some(xf), Some(mut ob)) = (
+        cu_upload_f32(stream, &gen_x(D, 0x5111)),
+        cu_upload_f32(stream, &gen_x(4096, 0x5112)),
+        cu_upload_f32(stream, &gen_x(9728, 0x5113)),
+        ck::CudaDeviceBuffer::alloc(stream, 2 * 9728 * 4),
+    ) else {
+        return ("SLOW", "perf-shape device alloc failed".into());
+    };
+    let op = ob.as_mut_ptr() as *mut f32;
+    let (xdp, xop, xfp) = (
+        xd.as_ptr() as *const f32,
+        xo.as_ptr() as *const f32,
+        xf.as_ptr() as *const f32,
+    );
+    // Shape i's launch; Ok(false) = not applicable (nothing launched).
+    // SAFETY (each call): the buffers above are live on `stream`, sized for the shape; `ob`
+    // holds 2 x 9728 f32, enough for every shape's rows.
+    let launch = |i: usize| -> Result<bool, ck::CudaError> {
+        unsafe {
+            match i {
+                0 => ck::matvec_gen_mixed_multi_f32(
+                    stream,
+                    &[
+                        (kind, wq.as_ptr(), op, 4096),
+                        (kind, wk.as_ptr(), op.add(4096), 1024),
+                        (ck::CudaPackedKind::Q4_K, wv.as_ptr(), op.add(5120), 1024),
+                    ],
+                    xdp,
+                    D,
+                ),
+                1 => ck::matvec_gen_multi_f32(
+                    stream,
+                    fmt,
+                    &[(wg.as_ptr(), op, 9728), (wu.as_ptr(), op.add(9728), 9728)],
+                    xdp,
+                    D,
+                ),
+                2 => gen_sep_matvec(stream, kind, wo.as_ptr(), xop, op, D, 4096).map(|()| true),
+                _ => ck::matvec_gen_accum_f32(stream, fmt, wd.as_ptr(), xfp, op, D, 9728),
+            }
+        }
+    };
+    const LABELS: [&str; 4] = ["qkv", "gate/up", "o", "down"];
+    let mut best = [[f64::INFINITY; 2]; 4];
+    for (i, (b, label)) in best.iter_mut().zip(LABELS).enumerate() {
+        w8(false);
+        match launch(i) {
+            Err(e) => return ("KERNEL_ERR", format!("{label} perf launch: {e}")),
+            Ok(false) => continue,
+            Ok(true) => {}
+        }
+        for _round in 0..3 {
+            for (mode, on) in [(0usize, false), (1, true)] {
+                w8(on);
+                let t = ck::time_queued(stream, ITERS, || {
+                    let _ = launch(i);
+                });
+                match t {
+                    Some(t) => b[mode] = b[mode].min(t * 1e6 / ITERS as f64),
+                    None => return ("KERNEL_ERR", format!("{label} perf sync failed")),
+                }
+            }
+        }
+    }
+    let (mut sf, mut sw) = (0f64, 0f64);
+    let mut worse = false;
+    let mut detail = format!(
+        "vs per-128 ref cos>={:.6} max_rel<={:.4}; us f32/w8:",
+        worst.0, worst.1
+    );
+    for (&[f, w], label) in best.iter().zip(LABELS) {
+        if !f.is_finite() {
+            continue;
+        }
+        sf += f;
+        sw += w;
+        worse |= w > f * 1.02;
+        detail.push_str(&format!(" {label} {f:.1}/{w:.1}"));
+    }
+    detail.push_str(&format!(" sum {sf:.1}/{sw:.1}"));
+    if sf > 0.0 && sw <= sf * 0.97 && !worse {
+        ("OK", detail)
+    } else {
+        ("SLOW", detail)
+    }
 }
 
 fn cu_emit(name: &str, verdict: &str, detail: &str) {
@@ -7164,6 +8099,32 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
+    // ---- Generic-format W8A8 decode matvecs (verdict matvec:gen_w8a8:<fmt>, LOSSY +
+    // perf-gated) ----
+    // Q3_K / Q2_K / IQ3_S decode matvecs over int8 activations, one scale a 128 (each lane's 16
+    // weights of a super-block lie in one 128-half, so a row's super-block is one integer dot).
+    // Graded and timed per format with only its bit of the backend mask set
+    // (`gen_w8a8_probe`); the mask the dispatch pushed is restored after each.
+    {
+        let saved_mask = ck::gen_w8a8_mask();
+        for &(dt, fmt_bit) in &[("q3_k", 6u32), ("q2_k", 7), ("iq3_s", 8)] {
+            let name = format!("{}{dt}", rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX);
+            if !ck::gen_mmvq_on() || std::env::var_os("RUSTLLAMA_QX_W8A8").is_some() {
+                cu_emit(
+                    &name,
+                    "SKIP",
+                    "generic MMVQ off or RUSTLLAMA_QX_W8A8 pinned",
+                );
+                *counts.entry("SKIP").or_default() += 1;
+                continue;
+            }
+            let (verdict, detail) = gen_w8a8_probe(&stream, dt, fmt_bit);
+            ck::set_gen_w8a8_mask(saved_mask);
+            *counts.entry(verdict).or_default() += 1;
+            cu_emit(&name, verdict, &detail);
+        }
+    }
+
     // ---- Q8_0 MMVQ: fused multi launch + the residual-accumulating form ----
     // Q8_0 models' q/k/v run as ONE launch of the Q8_0 MMVQ body (matvec_q80_multi_f32):
     // it must be BIT-IDENTICAL to the separate Q8_0 matvecs (same per-row body and rows a
@@ -9054,6 +10015,501 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         *counts.entry(status).or_default() += 1;
     }
 
+    // fused:qkv_defer_quant — three launch-saving fusions around the prefill block's GEMMs,
+    // each against the launches it replaces, every bit: (1) a producer writing its output's
+    // int8 quantization (arm_act_quant) that the GEMMs' hold adopts, vs the GEMMs
+    // quantizing it themselves — the attention norm, the GQA flash prefill before o, and the
+    // FFN's add + RMSNorm (graded against the add and then the norm, as the next layer's
+    // attention norm now takes the previous FFN's add); (2) the q / k / v GEMMs leaving their K-split partials
+    // (gemm_defer_qkv) for qkv_post to sum, vs their own reduces — the Q4_K group launch,
+    // and raw Q3_K q / k with a Q4_K v;
+    // (3) silu_mul_quant (the SwiGLU product quantized for the down projection under the
+    // hold) vs silu_mul and the down GEMM's own quantization. The fused run's k output
+    // starts as NaN, so the detail says whether the hand-off took its place.
+    {
+        let name = "fused:qkv_defer_quant";
+        const D: usize = 2560;
+        const NH: usize = 32;
+        const NKV: usize = 8;
+        const HD: usize = 128;
+        const MC: usize = 64;
+        const DFF: usize = 9728;
+        let (dq, dkv) = (NH * HD, NKV * HD);
+        let mut detail: Vec<String> = Vec::new();
+        let mut fail: Option<(&str, String)> = None;
+        let l4 = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
+        let l3 = LAYOUTS.iter().find(|l| l.name == "q3_k").expect("layout");
+        let ws = [
+            gen_quant_bytes(l4, dq, D, 0x9A01),
+            gen_quant_bytes(l4, dkv, D, 0x9A02),
+            gen_quant_bytes(l4, dkv, D, 0x9A03),
+            gen_quant_bytes(l3, dq, D, 0x9A04),
+            gen_quant_bytes(l3, dkv, D, 0x9A05),
+            gen_quant_bytes(l3, DFF, D, 0x9A06),
+            gen_quant_bytes(l3, DFF, D, 0x9A07),
+            gen_quant_bytes(l4, D, DFF, 0x9A08),
+            gen_quant_bytes(l4, D, dq, 0x9A0C),
+        ];
+        let wb: Vec<Option<ck::CudaDeviceBuffer>> = ws
+            .iter()
+            .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
+            .collect();
+        let nw = gen_x(D, 0x9A09);
+        let (qw, kw) = (gen_x(HD, 0x9A0A), gen_x(HD, 0x9A0B));
+        let invf: Vec<f32> = (0..HD / 2)
+            .map(|i| 1.0 / 1_000_000f32.powf(2.0 * i as f32 / HD as f32))
+            .collect();
+        let consts = [
+            cu_upload_f32(&stream, &nw),
+            cu_upload_f32(&stream, &qw),
+            cu_upload_f32(&stream, &kw),
+            cu_upload_f32(&stream, &invf),
+        ];
+        if wb.iter().any(|b| b.is_none()) || consts.iter().any(|b| b.is_none()) {
+            fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+        }
+        let wp: Vec<*const std::ffi::c_void> = wb
+            .iter()
+            .map(|b| b.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()))
+            .collect();
+        let cp: Vec<*const f32> = consts
+            .iter()
+            .map(|b| {
+                b.as_ref()
+                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32)
+            })
+            .collect();
+        let (nwp, qwp, kwp, ifp) = (cp[0], cp[1], cp[2], cp[3]);
+        let cases: [(usize, bool); 4] = [(8, false), (20, false), (8, true), (24, true)];
+        'case: for &(n, raw) in &cases {
+            if fail.is_some() {
+                break;
+            }
+            let h0 = gen_x(n * D, 0x9B00 + n as u32);
+            let br = gen_x(n * D, 0x9C00 + n as u32);
+            let nan_q = vec![f32::NAN; n * dq];
+            let nan_kv = vec![f32::NAN; n * dkv];
+            let mzero = vec![0f32; NKV * MC * HD / 2]; // f16 mirrors
+            let mut runs: Vec<Vec<Vec<f32>>> = Vec::new();
+            let mut deferred = false;
+            for fused in [false, true] {
+                let (
+                    Some(mut hb),
+                    Some(bb),
+                    Some(mut yb),
+                    Some(mut qb),
+                    Some(mut kb),
+                    Some(mut vb),
+                    Some(mut kmb),
+                    Some(mut vmb),
+                    Some(mut ksb),
+                    Some(mut vsb),
+                    Some(mut gb),
+                    Some(mut ab),
+                    Some(mut ob),
+                    Some(mut atb),
+                    Some(mut pob),
+                ) = (
+                    cu_upload_f32(&stream, &h0),
+                    cu_upload_f32(&stream, &br),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * D * 4),
+                    cu_upload_f32(&stream, &nan_q),
+                    cu_upload_f32(&stream, &nan_kv),
+                    cu_upload_f32(&stream, &nan_kv),
+                    cu_upload_f32(&stream, &mzero),
+                    cu_upload_f32(&stream, &mzero),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * dkv * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * dkv * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * DFF * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * DFF * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * D * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * dq * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * D * 4),
+                )
+                else {
+                    fail = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                    break 'case;
+                };
+                let p = |b: &mut ck::CudaDeviceBuffer| b.as_mut_ptr() as *mut f32;
+                let (hp, yp, qp, kp, vp) =
+                    (p(&mut hb), p(&mut yb), p(&mut qb), p(&mut kb), p(&mut vb));
+                let (gp, ap, op) = (p(&mut gb), p(&mut ab), p(&mut ob));
+                let (atp, pop) = (p(&mut atb), p(&mut pob));
+                let brp = bb.as_ptr() as *const f32;
+                let (kmp, vmp, ksp, vsp) = (
+                    kmb.as_mut_ptr(),
+                    vmb.as_mut_ptr(),
+                    ksb.as_mut_ptr(),
+                    vsb.as_mut_ptr(),
+                );
+                let yc = yp as *const f32;
+                // SAFETY: device buffers sized above on `stream`; n <= MC.
+                let res = (|| -> Result<Option<bool>, ck::CudaError> {
+                    unsafe {
+                        if fused {
+                            ck::arm_act_quant(&stream);
+                        }
+                        ck::rmsnorm_dev_f32(&stream, hp, nwp, yp, n, D, 1e-6)?;
+                        ck::gemm_quant_hold(&stream, true);
+                        if fused {
+                            ck::gemm_defer_qkv(&stream, true);
+                        }
+                        let g = (|| -> Result<bool, ck::CudaError> {
+                            if raw {
+                                let q3 = ck::CudaPackedKind::Q3_K;
+                                Ok(ck::gemm_raw_w8a8(&stream, q3, wp[3], yc, qp, dq, D, n)?
+                                    && ck::gemm_raw_w8a8(&stream, q3, wp[4], yc, kp, dkv, D, n)?
+                                    && {
+                                        ck::gemm_q4_k_w8a8_tc(&stream, wp[2], yc, vp, dkv, D, n)?;
+                                        true
+                                    })
+                            } else {
+                                ck::gemm_q4_k_group(
+                                    &stream,
+                                    &wp[0..3],
+                                    &[qp, kp, vp],
+                                    &[dq, dkv, dkv],
+                                    yc,
+                                    D,
+                                    n,
+                                    false,
+                                )
+                            }
+                        })();
+                        if fused {
+                            ck::gemm_defer_qkv(&stream, false);
+                        }
+                        ck::gemm_quant_hold(&stream, false);
+                        let handled = match g {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = ck::gemm_defer_flush(&stream);
+                                return Err(e);
+                            }
+                        };
+                        if !handled {
+                            let _ = ck::gemm_defer_flush(&stream);
+                            return Ok(None);
+                        }
+                        let d = fused && cu_download_f32(&kb, n * dkv).iter().all(|v| v.is_nan());
+                        if !ck::qkv_post_f32(
+                            &stream,
+                            qp,
+                            kp,
+                            vp,
+                            Some(qwp),
+                            Some(kwp),
+                            None,
+                            ifp,
+                            kmp,
+                            vmp,
+                            true,
+                            ksp,
+                            vsp,
+                            false,
+                            n,
+                            NH,
+                            NKV,
+                            HD,
+                            MC,
+                            0,
+                            1e-6,
+                        )? {
+                            return Ok(None);
+                        }
+                        // Attention over the f16 mirrors (the GQA kernel), then o.
+                        if fused {
+                            ck::arm_act_quant(&stream);
+                        }
+                        ck::flash_attn_prefill_f16_tc(
+                            &stream,
+                            qp,
+                            kmp as *const f32,
+                            vmp as *const f32,
+                            atp,
+                            NH,
+                            NKV,
+                            HD,
+                            MC,
+                            0,
+                            n,
+                            0,
+                            0.0,
+                            true,
+                        )?;
+                        ck::gemm_quant_hold(&stream, true);
+                        let og = ck::gemm_q4_k_w8a8_tc(&stream, wp[8], atp, pop, D, dq, n);
+                        ck::gemm_quant_hold(&stream, false);
+                        og?;
+                        // The FFN's norm: the residual add + RMSNorm in one launch with the
+                        // quantization (fused; as the next layer's attention norm takes the
+                        // FFN add left pending) vs the add, then the norm.
+                        if fused {
+                            ck::arm_act_quant(&stream);
+                            ck::add_rmsnorm_f32(&stream, hp, brp, nwp, yp, n, D, 1e-6)?;
+                        } else {
+                            ck::add_f32(&stream, hp, brp, n * D)?;
+                            ck::rmsnorm_dev_f32(&stream, hp, nwp, yp, n, D, 1e-6)?;
+                        }
+                        ck::gemm_quant_hold(&stream, true);
+                        let q3 = ck::CudaPackedKind::Q3_K;
+                        let f = (|| -> Result<bool, ck::CudaError> {
+                            if !(ck::gemm_raw_w8a8(&stream, q3, wp[5], yc, gp, DFF, D, n)?
+                                && ck::gemm_raw_w8a8(&stream, q3, wp[6], yc, ap, DFF, D, n)?)
+                            {
+                                return Ok(false);
+                            }
+                            if fused {
+                                ck::silu_mul_quant_f32(&stream, gp, ap, ap, n * DFF)?;
+                            } else {
+                                ck::silu_mul_f32(&stream, gp, ap, ap, n * DFF)?;
+                            }
+                            ck::gemm_q4_k_w8a8_tc(&stream, wp[7], ap, op, D, DFF, n)?;
+                            Ok(true)
+                        })();
+                        ck::gemm_quant_hold(&stream, false);
+                        if !f? {
+                            return Ok(None);
+                        }
+                        Ok(Some(d))
+                    }
+                })();
+                match res {
+                    Ok(Some(d)) => deferred |= d,
+                    Ok(None) => {
+                        fail = Some((
+                            "SKIP",
+                            format!("n={n} raw={raw}: a launch has no form here"),
+                        ));
+                        break 'case;
+                    }
+                    Err(e) => {
+                        fail = Some(("KERNEL_ERR", format!("n={n} raw={raw} fused={fused} {e}")));
+                        break 'case;
+                    }
+                }
+                runs.push(vec![
+                    cu_download_f32(&qb, n * dq),
+                    cu_download_f32(&kmb, mzero.len()),
+                    cu_download_f32(&vmb, mzero.len()),
+                    cu_download_f32(&ksb, n * dkv),
+                    cu_download_f32(&vsb, n * dkv),
+                    cu_download_f32(&ab, n * DFF),
+                    cu_download_f32(&ob, n * D),
+                    cu_download_f32(&atb, n * dq),
+                    cu_download_f32(&pob, n * D),
+                    cu_download_f32(&hb, n * D),
+                ]);
+            }
+            let diff: Vec<usize> = (0..runs[0].len())
+                .map(|i| {
+                    runs[0][i]
+                        .iter()
+                        .zip(&runs[1][i])
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count()
+                })
+                .collect();
+            if diff.iter().any(|&d| d != 0) {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!(
+                        "n={n} raw={raw}: words differing q/kmirror/vmirror/kstage/vstage/act/down/attn/o/hidden \
+                         = {diff:?}"
+                    ),
+                ));
+                break;
+            }
+            detail.push(format!(
+                "n={n} {} ({})",
+                if raw {
+                    "q3_k q/k + q4_k v"
+                } else {
+                    "q4_k group"
+                },
+                if deferred { "deferred" } else { "not deferred" }
+            ));
+        }
+        let (status, detail) = match fail {
+            None => ("OK", format!("bit-identical: {}", detail.join(", "))),
+            Some((st, d)) => (st, d),
+        };
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    }
+
+    // prefill:layer_graph — the per-layer prefill CUDA graphs (CudaMatvecCache::
+    // prefill_layer_graph_run): a stack of dense layers through the eager prefill block
+    // with the graphs forbidden, then six times with them allowed — issued eagerly (first
+    // sight), captured, replayed; a layer's issue state alternates between runs, so each of
+    // its two states is seen, captured and replayed on every other run — each run's output
+    // hidden state and host K/V caches against the first, every bit. The real path's flags (int8 GEMMs, raw Q3_K q / k
+    // leaving K-split partials to qkv_post, the f16 mirror + TC flash, the residual fold
+    // across layers), an f16 host cache, and two chunk lengths (8: the in-line K/V drain,
+    // 24: the helper thread's). The detail counts the replays — a run that never replayed
+    // graded nothing.
+    {
+        let name = "prefill:layer_graph";
+        const D: usize = 1024;
+        const NH: usize = 8;
+        const NKV: usize = 2;
+        const HD: usize = 128;
+        const DFF: usize = 1536;
+        const MC: usize = 64;
+        const NL: usize = 4;
+        const EPS: f32 = 1e-6;
+        let (dq, dkv) = (NH * HD, NKV * HD);
+        let l4 = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
+        let l3 = LAYOUTS.iter().find(|l| l.name == "q3_k").expect("layout");
+        struct Lw {
+            w: [Vec<u8>; 7],
+            norms: [Vec<f32>; 4],
+        }
+        let lws: Vec<Lw> = (0..NL as u32)
+            .map(|l| {
+                let s = 0xB100 + 16 * l;
+                let nrm = |n: usize, sd: u32| -> Vec<f32> {
+                    gen_x(n, sd).iter().map(|x| 0.5 + 0.2 * x).collect()
+                };
+                Lw {
+                    w: [
+                        gen_quant_bytes(l3, dq, D, s),
+                        gen_quant_bytes(l3, dkv, D, s + 1),
+                        gen_quant_bytes(l4, dkv, D, s + 2),
+                        gen_quant_bytes(l4, D, dq, s + 3),
+                        gen_quant_bytes(l4, DFF, D, s + 4),
+                        gen_quant_bytes(l4, DFF, D, s + 5),
+                        gen_quant_bytes(l4, D, DFF, s + 6),
+                    ],
+                    norms: [
+                        nrm(D, s + 7),
+                        nrm(D, s + 8),
+                        nrm(HD, s + 9),
+                        nrm(HD, s + 10),
+                    ],
+                }
+            })
+            .collect();
+        let invf: Vec<f32> = (0..HD / 2)
+            .map(|i| 1.0 / 1_000_000f32.powf(2.0 * i as f32 / HD as f32))
+            .collect();
+        type Out = (Vec<f32>, Vec<Vec<u16>>, Vec<Vec<u16>>);
+        let run = |cache: &mut ck::CudaMatvecCache, n: usize, h0: &[f32]| -> Option<Out> {
+            use ck::CudaPackedKind::{Q3_K, Q4_K};
+            let mut hidden = h0.to_vec();
+            let mut hn2 = vec![0f32; n * D];
+            let mut kc: Vec<Vec<u16>> = (0..NL).map(|_| vec![0u16; NKV * MC * HD]).collect();
+            let mut vc: Vec<Vec<u16>> = (0..NL).map(|_| vec![0u16; NKV * MC * HD]).collect();
+            for (l, lw) in lws.iter().enumerate() {
+                let w =
+                    |i: usize, k: ck::CudaPackedKind| (k, lw.w[i].as_ptr() as usize, &lw.w[i][..]);
+                // SAFETY: weights / norms outlive the call; host caches are NKV*MC*HD; n <= MC.
+                let ok = unsafe {
+                    cache.prefill_attn_block_f32(
+                        w(0, Q3_K),
+                        w(1, Q3_K),
+                        w(2, Q4_K),
+                        w(3, Q4_K),
+                        &lw.norms[0],
+                        &lw.norms[1],
+                        Some(&lw.norms[2]),
+                        Some(&lw.norms[3]),
+                        None,
+                        &invf,
+                        &mut hidden,
+                        &mut hn2,
+                        ck::HostKv::F16(kc[l].as_mut_slice()),
+                        ck::HostKv::F16(vc[l].as_mut_slice()),
+                        Some((w(4, Q4_K), w(5, Q4_K), w(6, Q4_K), DFF)),
+                        None,
+                        NH,
+                        NKV,
+                        HD,
+                        D,
+                        0,
+                        n,
+                        MC,
+                        NL,
+                        l,
+                        EPS,
+                        0,
+                        0.0,
+                        l == 0,
+                        l == NL - 1,
+                    )
+                };
+                if !ok {
+                    return None;
+                }
+            }
+            cache.join_decode_drain();
+            Some((hidden, kc, vc))
+        };
+        let mut detail: Vec<String> = Vec::new();
+        let mut fail: Option<(&str, String)> = None;
+        match ck::CudaMatvecCache::new(0, 64 << 20) {
+            None => fail = Some(("KERNEL_ERR", "cache-create-failed".to_string())),
+            Some(mut cache) => {
+                cache.set_prefill_gemm(false, false, true, true);
+                cache.set_prefill_raw_w8a8(true);
+                cache.set_prefill_flash_tc(true);
+                cache.set_kv_mirror_f16(true);
+                'case: for &n in &[8usize, 24] {
+                    let h0 = gen_x(n * D, 0xB200 + n as u32);
+                    cache.set_prefill_layer_graph(false);
+                    let Some(r0) = run(&mut cache, n, &h0) else {
+                        fail = Some(("KERNEL_ERR", format!("n={n}: eager block failed")));
+                        break 'case;
+                    };
+                    cache.set_prefill_layer_graph(true);
+                    let s0 = cache.prefill_layer_graph_stats();
+                    for rep in 0..6 {
+                        let Some(r) = run(&mut cache, n, &h0) else {
+                            fail = Some(("KERNEL_ERR", format!("n={n} run {rep}: block failed")));
+                            break 'case;
+                        };
+                        let hb = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        let diff = if hb(&r.0) != hb(&r0.0) {
+                            Some("hidden")
+                        } else if r.1 != r0.1 {
+                            Some("k cache")
+                        } else if r.2 != r0.2 {
+                            Some("v cache")
+                        } else {
+                            None
+                        };
+                        if let Some(what) = diff {
+                            fail = Some(("MISCOMPUTE", format!("n={n} run {rep}: {what} differs")));
+                            break 'case;
+                        }
+                    }
+                    let s1 = cache.prefill_layer_graph_stats();
+                    let (rp, cp) = (s1[0] - s0[0], s1[1] - s0[1]);
+                    // Two graphs a layer (split where the K/V drain starts).
+                    if rp < 2 * NL as u64 || cp < 2 * NL as u64 {
+                        fail = Some((
+                            "MISCOMPUTE",
+                            format!("n={n}: replayed {rp} / captured {cp} layer parts, want >= {0} / {0}", 2 * NL),
+                        ));
+                        break 'case;
+                    }
+                    detail.push(format!(
+                        "n={n}: {NL} layers, {cp} parts captured, {rp} replayed"
+                    ));
+                }
+            }
+        }
+        let (key, d) = match fail {
+            Some((k, d)) => (k, d),
+            None => (
+                "OK",
+                format!("bit-identical to eager: {}", detail.join(", ")),
+            ),
+        };
+        cu_emit(name, key, &d);
+        *counts.entry(key).or_default() += 1;
+    }
+
     // step:moe — the decode step graph's MoE FFN: the device router + top-k
     // (moe_route_topk) and the picked experts' gate/up and down matvecs read through
     // per-expert device pointer tables (moe_step_gate_up / moe_step_down), against the
@@ -9768,8 +11224,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
     // add their block minimum times the activation sum in the fold). Per format: (1) every
     // batch-size class — the register-direct kernel's one, two and three token fragments and
-    // its 16- / 24-token chunks, the warp-specialized kernel with partial and full token
-    // tiles, forced onto the short batches and with its tail tiles stream-K split — at a full
+    // its 16- / 24-token chunks and its stream-K form (forced; Q3_K / Q2_K / IQ3_S), the
+    // warp-specialized kernel with partial and full token tiles, forced onto the short batches
+    // and with its tail tiles stream-K split — at a full
     // and a ragged (200-row) shape, within the fair W8A8 reference's tolerance
     // (int8-round-tripped activations through the format's CPU matvec); (2) faster than the
     // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the nine formats.
@@ -9861,15 +11318,28 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
                         break 'fmt;
                     };
-                    // (force to the warp-specialized kernel, force stream-K, tag)
-                    let runs: &[(Option<bool>, Option<bool>, &str)] = if tc_n <= 48 {
-                        &[(None, None, "reg"), (Some(false), None, "ws")]
+                    // (force to the warp-specialized kernel, force its stream-K tail, force the
+                    // register-direct kernel's stream-K form — Q3_K / Q2_K at 9..24 tokens,
+                    // IQ3_S at 8..24; it engages on its own only past these shapes — tag)
+                    type Run = (Option<bool>, Option<bool>, Option<bool>, &'static str);
+                    let runs: &[Run] = if tc_n <= 24 {
+                        &[
+                            (None, None, None, "reg"),
+                            (None, None, Some(true), "reg+sk"),
+                            (Some(false), None, None, "ws"),
+                        ]
+                    } else if tc_n <= 48 {
+                        &[(None, None, None, "reg"), (Some(false), None, None, "ws")]
                     } else {
-                        &[(None, Some(false), "ws"), (None, Some(true), "ws+sk")]
+                        &[
+                            (None, Some(false), None, "ws"),
+                            (None, Some(true), None, "ws+sk"),
+                        ]
                     };
-                    for &(small, split, tag) in runs {
+                    for &(small, split, reg_sk, tag) in runs {
                         ck::set_gemm_small_reg(small);
                         ck::set_gemm_ws_sk(split);
+                        ck::set_gemm_reg_sk(reg_sk);
                         // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
                         let res = unsafe {
                             ck::gemm_raw_w8a8(
@@ -9885,6 +11355,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         };
                         ck::set_gemm_small_reg(None);
                         ck::set_gemm_ws_sk(None);
+                        ck::set_gemm_reg_sk(None);
                         match res {
                             Err(e) => {
                                 failed = Some(("KERNEL_ERR", format!("{dt} n={tc_n} {tag} {e}")));
@@ -15394,6 +16865,172 @@ fn mlx_kind_for(name: &str) -> Option<mk::MlxPackedKind> {
     })
 }
 
+/// The fast Metal kernels (`mlx/rsl_mlx_fast.metal`): per format, the decode matvec
+/// (`matvec:mlx_fast:<fmt>`) and the simdgroup prefill GEMM (`gemm:mlx_simd:<fmt>`), each
+/// graded against the CPU reference over shapes with ragged edges (M not a multiple of the
+/// row tile, a super-block count not a multiple of the lanes' stride, token counts on and
+/// off the 32-token tile), then timed against the base kernel on a model-sized shape — OK
+/// (the verdict that turns it on) only where correct AND faster, SLOW otherwise. SKIP where
+/// the fast library is absent (`rsl_mlx_fast.metal` did not compile on this toolchain) or
+/// the kernel's pipeline did not build. The caller's mask is restored after.
+fn probe_metal_fast(
+    cache: &mut mk::MlxMatvecCache,
+    counts: &mut std::collections::BTreeMap<&'static str, usize>,
+) {
+    let saved = mk::fast_mask();
+    let avail = cache.fast_available();
+    let mut emit = |name: &str, status: &'static str, detail: String| {
+        cu_emit(name, status, &detail);
+        *counts.entry(status).or_default() += 1;
+    };
+    // Synthetic cache keys: every probe weight gets its own (a freed Vec's address can be
+    // reused, and the cache keys weights by key).
+    let mut next_key = 0x7a57_0000usize;
+    let mut key = || {
+        next_key += 1;
+        next_key
+    };
+    for (fi, &(fname, kind)) in mk::FAST_FORMATS.iter().enumerate() {
+        let Some(layout) = LAYOUTS.iter().find(|l| l.name == fname) else {
+            continue;
+        };
+        let cpu = cpu_matvec_for(fname);
+        for gemm in [false, true] {
+            let name = if gemm {
+                format!("gemm:mlx_simd:{fname}")
+            } else {
+                format!("matvec:mlx_fast:{fname}")
+            };
+            let bit = if gemm {
+                mk::fast_gemm_bit(fi)
+            } else {
+                mk::fast_decode_bit(fi)
+            };
+            if avail & bit == 0 {
+                let why = if avail == 0 {
+                    "fast-kernel library not built / not loaded"
+                } else {
+                    "pipeline did not build"
+                };
+                emit(&name, "SKIP", why.into());
+                continue;
+            }
+            // Correctness: (M, K, N) with ragged edges; N = 1 for the decode kernel.
+            let shapes: &[(usize, usize, usize)] = if gemm {
+                &[
+                    (200, 2560, 2),
+                    (200, 2560, 7),
+                    (130, 1024, 33),
+                    (64, 512, 70),
+                ]
+            } else {
+                &[(512, 2048, 1), (1001, 2560, 1), (6, 512, 1)]
+            };
+            let mut worst = (1.0f64, 0.0f64);
+            let mut failed: Option<(&'static str, String)> = None;
+            for (si, &(m, k, n)) in shapes.iter().enumerate() {
+                let x = gen_x(n * k, 0x5EED_F000 ^ si as u32);
+                let Some((w, _)) = coh_gen_finite(layout, cpu, m, k, &x[..k], 0xFA57 + si as u32)
+                else {
+                    failed = Some(("SKIP", "no-finite-reference".into()));
+                    break;
+                };
+                let mut refv = vec![0f32; n * m];
+                for t in 0..n {
+                    cpu(
+                        &w,
+                        &x[t * k..(t + 1) * k],
+                        &mut refv[t * m..(t + 1) * m],
+                        m,
+                        k,
+                    );
+                }
+                if !refv.iter().all(|v| v.is_finite()) {
+                    failed = Some(("SKIP", "no-finite-reference".into()));
+                    break;
+                }
+                let mut out = vec![0f32; n * m];
+                mk::set_fast_mask(bit);
+                let wk = key();
+                let ok = if gemm {
+                    cache.matvec_packed_batched(kind, wk, &w, &x, &mut out, m, k, n)
+                } else {
+                    cache.matvec_packed(kind, wk, &w, &x, &mut out, m, k)
+                };
+                mk::set_fast_mask(saved);
+                if !ok {
+                    failed = Some(("KERNEL_ERR", format!("m={m} k={k} n={n}: dispatch failed")));
+                    break;
+                }
+                let (cos, rel) = compare(&out, &refv);
+                worst = (worst.0.min(cos), worst.1.max(rel));
+                if !(cos > 0.999 && rel < 0.02) {
+                    failed = Some((
+                        "MISCOMPUTE",
+                        format!("m={m} k={k} n={n}: cos={cos:.6} max_rel={rel:.4}"),
+                    ));
+                    break;
+                }
+            }
+            if let Some((st, d)) = failed {
+                emit(&name, st, d);
+                continue;
+            }
+            // Speed vs the base kernel on a model-sized shape, the same call path both ways
+            // (upload of x, dispatch, download of out).
+            let (m, k, n, iters) = if gemm {
+                (2048usize, 2048usize, 128usize, 3usize)
+            } else {
+                (4096, 4096, 1, 20)
+            };
+            let x = gen_x(n * k, 0x7173);
+            let w = gen_quant_bytes(layout, m, k, 0x7174);
+            let wk = key();
+            let mut out = vec![0f32; n * m];
+            let mut time = |mask: u32, out: &mut Vec<f32>| -> Option<f64> {
+                mk::set_fast_mask(mask);
+                let mut run = || {
+                    if gemm {
+                        cache.matvec_packed_batched(kind, wk, &w, &x, out, m, k, n)
+                    } else {
+                        cache.matvec_packed(kind, wk, &w, &x, out, m, k)
+                    }
+                };
+                let r = if run() {
+                    let t0 = Instant::now();
+                    let mut ok = true;
+                    for _ in 0..iters {
+                        ok &= run();
+                    }
+                    ok.then(|| t0.elapsed().as_secs_f64() * 1e6 / iters as f64)
+                } else {
+                    None
+                };
+                mk::set_fast_mask(saved);
+                r
+            };
+            let (Some(base_us), Some(fast_us)) = (time(0, &mut out), time(bit, &mut out)) else {
+                emit(&name, "KERNEL_ERR", "timing dispatch failed".into());
+                continue;
+            };
+            let faster = fast_us < base_us;
+            emit(
+                &name,
+                if faster { "OK" } else { "SLOW" },
+                format!(
+                    "cos>={:.6} max_rel<={:.4}; {m}x{k} n={n}: fast {fast_us:.0} us vs base \
+                     {base_us:.0} us ({:.2}x){}",
+                    worst.0,
+                    worst.1,
+                    base_us / fast_us.max(1e-9),
+                    if faster { "" } else { "  -> stays off" }
+                ),
+            );
+        }
+    }
+    mk::set_fast_mask(saved);
+}
+
 pub fn run_metal_parity() -> anyhow::Result<()> {
     println!("Metal (MLX) kernel parity harness (Apple GPU backend, in-process)");
     let n_dev = mk::device_count();
@@ -15496,6 +17133,9 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             *counts.entry("KERNEL_ERR").or_default() += 1;
         }
     }
+
+    // ---- Fast kernels (mlx/rsl_mlx_fast.metal) ----
+    probe_metal_fast(&mut cache, &mut counts);
 
     // ---- Fused gate+up matvec (decode) ----
     // MLX twin of the CUDA/SYCL fused probe: one dispatch computes gate+up,
@@ -17059,262 +18699,342 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             let d_kv = N_KV * HEAD_DIM;
             let half = HEAD_DIM / 2;
             let kv_len = POS + 1;
-            // Q4_K weights (M x K packed bytes): Wq [d_q x D_MODEL], Wk/Wv
-            // [d_kv x D_MODEL], Wo [D_MODEL x d_q] — same synthesis + CPU matvec
-            // the matvec probes use, so the per-row dequant matches the kernel.
-            // The dense-FFN weights: Wgate/Wup [D_FF x D_MODEL], Wdown [D_MODEL x D_FF].
-            let layout = LAYOUTS
-                .iter()
-                .find(|l| l.name == "q4_k")
-                .expect("q4_k layout");
-            let cpu_mv = cpu_matvec_for("q4_k");
-            let wq = gen_quant_bytes(layout, d_q, D_MODEL, 0x1111);
-            let wk = gen_quant_bytes(layout, d_kv, D_MODEL, 0x2222);
-            let wv = gen_quant_bytes(layout, d_kv, D_MODEL, 0x3333);
-            let wo = gen_quant_bytes(layout, D_MODEL, d_q, 0x4444);
-            let wgate = gen_quant_bytes(layout, D_FF, D_MODEL, 0x5555);
-            let wup = gen_quant_bytes(layout, D_FF, D_MODEL, 0x6666);
-            let wdown = gen_quant_bytes(layout, D_MODEL, D_FF, 0x7777);
-            let mut rng = XorShift(0xDEC0DE);
-            let hidden0: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
-            let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
-            let ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
-            let inv_freq: Vec<f32> = (0..half)
-                .map(|j| 1.0f32 / THETA.powf(2.0 * j as f32 / HEAD_DIM as f32))
-                .collect();
-            // F32 KV history [0,POS) per kv-head (head-major) — exact, no
-            // rounding (the MLX mirror is f32). Rows >= POS stay zero; the block
-            // writes row POS itself.
-            let mirror_elems = N_KV * MAX_CTX * HEAD_DIM;
-            let mut k_hist = vec![0f32; mirror_elems];
-            let mut v_hist = vec![0f32; mirror_elems];
-            for h in 0..N_KV {
-                for t in 0..POS {
+            const MLX_DEV_WINDOW: usize = 3;
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            // Set on the FIRST non-OK outcome, which ends both loops.
+            let mut early: Option<(&'static str, String)> = None;
+            let saved_mask = mk::fast_mask();
+            // Two variants drive the ONE verdict: 0 = Llama-style (Q4_K everywhere, no
+            // head norm, no bias); 1 = Qwen-style — the Qwen3 per-head q / k RMSNorm,
+            // q / k / v biases (Qwen1.5 / 2), and the formats a Q4_K_M / legacy model
+            // mixes in (k Q4_0, v and down Q6_K, up Q8_0), each through the block's
+            // format-code table (`mlx_block_matvec_kernel`).
+            for variant in 0..2u32 {
+                if early.is_some() {
+                    break;
+                }
+                let qwen = variant == 1;
+                // (format, block code) of q, k, v, o, gate, up, down — the same synthesis +
+                // CPU matvec the matvec probes use, so the per-row dequant matches the kernel.
+                // Wq [d_q x D_MODEL], Wk/Wv [d_kv x D_MODEL], Wo [D_MODEL x d_q],
+                // Wgate/Wup [D_FF x D_MODEL], Wdown [D_MODEL x D_FF].
+                let fmts: [(&str, i32); 7] = if qwen {
+                    [
+                        ("q4_k", 0),
+                        ("q4_0", 3),
+                        ("q6_k", 2),
+                        ("q4_k", 0),
+                        ("q4_k", 0),
+                        ("q8_0", 1),
+                        ("q6_k", 2),
+                    ]
+                } else {
+                    [("q4_k", 0); 7]
+                };
+                let lay = |i: usize| {
+                    LAYOUTS
+                        .iter()
+                        .find(|l| l.name == fmts[i].0)
+                        .expect("block probe layout")
+                };
+                let mv = |i: usize| cpu_matvec_for(fmts[i].0);
+                let sd = variant << 16;
+                let wq = gen_quant_bytes(lay(0), d_q, D_MODEL, 0x1111 ^ sd);
+                let wk = gen_quant_bytes(lay(1), d_kv, D_MODEL, 0x2222 ^ sd);
+                let wv = gen_quant_bytes(lay(2), d_kv, D_MODEL, 0x3333 ^ sd);
+                let wo = gen_quant_bytes(lay(3), D_MODEL, d_q, 0x4444 ^ sd);
+                let wgate = gen_quant_bytes(lay(4), D_FF, D_MODEL, 0x5555 ^ sd);
+                let wup = gen_quant_bytes(lay(5), D_FF, D_MODEL, 0x6666 ^ sd);
+                let wdown = gen_quant_bytes(lay(6), D_MODEL, D_FF, 0x7777 ^ sd);
+                let mut rng = XorShift(0xDEC0DE);
+                let hidden0: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
+                let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+                let ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+                let inv_freq: Vec<f32> = (0..half)
+                    .map(|j| 1.0f32 / THETA.powf(2.0 * j as f32 / HEAD_DIM as f32))
+                    .collect();
+                let q_hn: Vec<f32> = (0..HEAD_DIM).map(|_| 0.8 + rng.f32_pm(0.3)).collect();
+                let k_hn: Vec<f32> = (0..HEAD_DIM).map(|_| 0.8 + rng.f32_pm(0.3)).collect();
+                let b_q: Vec<f32> = (0..d_q).map(|_| rng.f32_pm(0.3)).collect();
+                let b_k: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+                let b_v: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+                // F32 KV history [0,POS) per kv-head (head-major) — exact, no
+                // rounding (the MLX mirror is f32). Rows >= POS stay zero; the block
+                // writes row POS itself.
+                let mirror_elems = N_KV * MAX_CTX * HEAD_DIM;
+                let mut k_hist = vec![0f32; mirror_elems];
+                let mut v_hist = vec![0f32; mirror_elems];
+                for h in 0..N_KV {
+                    for t in 0..POS {
+                        for d in 0..HEAD_DIM {
+                            let idx = (h * MAX_CTX + t) * HEAD_DIM + d;
+                            k_hist[idx] = rng.f32_pm(0.6);
+                            v_hist[idx] = rng.f32_pm(0.6);
+                        }
+                    }
+                }
+                // ---- CPU reference (identical op sequence, all f32) ----
+                let rope = |qk: &mut [f32], nh: usize| {
+                    for hh in 0..nh {
+                        let base = hh * HEAD_DIM;
+                        for j in 0..half {
+                            let angle = POS as f32 * inv_freq[j];
+                            let (s, c) = angle.sin_cos();
+                            let x0 = qk[base + j];
+                            let x1 = qk[base + j + half];
+                            qk[base + j] = x0 * c - x1 * s;
+                            qk[base + j + half] = x0 * s + x1 * c;
+                        }
+                    }
+                };
+                let mut hnorm = vec![0f32; D_MODEL];
+                k::rmsnorm_f32_row(&hidden0, &attn_norm, &mut hnorm, EPS);
+                let mut q_ref = vec![0f32; d_q];
+                let mut k_ref = vec![0f32; d_kv];
+                let mut v_ref = vec![0f32; d_kv];
+                mv(0)(&wq, &hnorm, &mut q_ref, d_q, D_MODEL);
+                mv(1)(&wk, &hnorm, &mut k_ref, d_kv, D_MODEL);
+                mv(2)(&wv, &hnorm, &mut v_ref, d_kv, D_MODEL);
+                if qwen {
+                    for (row, b) in [(&mut q_ref, &b_q), (&mut k_ref, &b_k), (&mut v_ref, &b_v)] {
+                        for (x, y) in row.iter_mut().zip(b.iter()) {
+                            *x += y;
+                        }
+                    }
+                    let mut tmp = vec![0f32; HEAD_DIM];
+                    for (row, w, nh) in [(&mut q_ref, &q_hn, N_HEADS), (&mut k_ref, &k_hn, N_KV)] {
+                        for h in 0..nh {
+                            let s = &mut row[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                            k::rmsnorm_f32_row(s, w, &mut tmp, EPS);
+                            s.copy_from_slice(&tmp);
+                        }
+                    }
+                }
+                rope(&mut q_ref, N_HEADS);
+                rope(&mut k_ref, N_KV);
+                // The full f32 KV cache the reference flash reads: history [0,POS) +
+                // the new (post-RoPE K / plain V) at POS — matching exactly what the
+                // device mirror holds after the block's KV-write.
+                let mut kcache = k_hist.clone();
+                let mut vcache = v_hist.clone();
+                for h in 0..N_KV {
                     for d in 0..HEAD_DIM {
-                        let idx = (h * MAX_CTX + t) * HEAD_DIM + d;
-                        k_hist[idx] = rng.f32_pm(0.6);
-                        v_hist[idx] = rng.f32_pm(0.6);
+                        let idx = (h * MAX_CTX + POS) * HEAD_DIM + d;
+                        kcache[idx] = k_ref[h * HEAD_DIM + d];
+                        vcache[idx] = v_ref[h * HEAD_DIM + d];
                     }
                 }
-            }
-            // ---- CPU reference (identical op sequence, all f32) ----
-            let rope = |qk: &mut [f32], nh: usize| {
-                for hh in 0..nh {
-                    let base = hh * HEAD_DIM;
-                    for j in 0..half {
-                        let angle = POS as f32 * inv_freq[j];
-                        let (s, c) = angle.sin_cos();
-                        let x0 = qk[base + j];
-                        let x1 = qk[base + j + half];
-                        qk[base + j] = x0 * c - x1 * s;
-                        qk[base + j + half] = x0 * s + x1 * c;
-                    }
-                }
-            };
-            let mut hnorm = vec![0f32; D_MODEL];
-            k::rmsnorm_f32_row(&hidden0, &attn_norm, &mut hnorm, EPS);
-            let mut q_ref = vec![0f32; d_q];
-            let mut k_ref = vec![0f32; d_kv];
-            let mut v_ref = vec![0f32; d_kv];
-            cpu_mv(&wq, &hnorm, &mut q_ref, d_q, D_MODEL);
-            cpu_mv(&wk, &hnorm, &mut k_ref, d_kv, D_MODEL);
-            cpu_mv(&wv, &hnorm, &mut v_ref, d_kv, D_MODEL);
-            rope(&mut q_ref, N_HEADS);
-            rope(&mut k_ref, N_KV);
-            // The full f32 KV cache the reference flash reads: history [0,POS) +
-            // the new (post-RoPE K / plain V) at POS — matching exactly what the
-            // device mirror holds after the block's KV-write.
-            let mut kcache = k_hist.clone();
-            let mut vcache = v_hist.clone();
-            for h in 0..N_KV {
-                for d in 0..HEAD_DIM {
-                    let idx = (h * MAX_CTX + POS) * HEAD_DIM + d;
-                    kcache[idx] = k_ref[h * HEAD_DIM + d];
-                    vcache[idx] = v_ref[h * HEAD_DIM + d];
-                }
-            }
-            // Allocate device weights + the F32 KV mirror ONCE. q_ref/k_ref/v_ref/
-            // kcache/vcache above are case-independent; the per-case loop only
-            // recomputes the attention + downstream reference and resets
-            // `hidden_dev`. The mirror history [0,POS) is uploaded once and the
-            // block only overwrites row POS (deterministic from the reset hidden),
-            // so no re-seed is needed between cases.
-            if let (
-                Some(bwq),
-                Some(bwk),
-                Some(bwv),
-                Some(bwo),
-                Some(bwg),
-                Some(bwu),
-                Some(bwd),
-                Some(mut kmir),
-                Some(mut vmir),
-            ) = (
-                mk::MlxDeviceBuffer::from_host(&fs, &wq),
-                mk::MlxDeviceBuffer::from_host(&fs, &wk),
-                mk::MlxDeviceBuffer::from_host(&fs, &wv),
-                mk::MlxDeviceBuffer::from_host(&fs, &wo),
-                mk::MlxDeviceBuffer::from_host(&fs, &wgate),
-                mk::MlxDeviceBuffer::from_host(&fs, &wup),
-                mk::MlxDeviceBuffer::from_host(&fs, &wdown),
-                mk_upload_f32(&fs, &k_hist),
-                mk_upload_f32(&fs, &v_hist),
-            ) {
-                // Three cases drive the ONE `attn:dev_resident_block_mlx` verdict:
-                //   (0, 0.0)            passthrough — must stay bit-identical.
-                //   (MLX_DEV_WINDOW, 0.0) SWA — kv_len=6, so window=3 trims.
-                //   (0, 50.0)           Gemma2 attention-logit softcap (real value).
-                // The CPU reference applies the same via `gqa_attention_one_step_
-                // capped_windowed`; grade the residual DELTA so the shared input
-                // residual can't mask a window/cap miscompute. WRITE-BLIND (Metal
-                // is Apple-only) — validated on-device later via `--metal-parity`.
-                const MLX_DEV_WINDOW: usize = 3;
-                let cases: [(u32, f32); 3] = [(0, 0.0), (MLX_DEV_WINDOW as u32, 0.0), (0, 50.0)];
-                let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
-                // Set on the FIRST non-OK outcome, which breaks the loop.
-                let mut early: Option<(&'static str, String)> = None;
-                for (window, softcap) in cases {
-                    // CPU reference attention + o-proj + residual + post-norm + FFN.
-                    let mut attn_ref = vec![0f32; d_q];
-                    k::gqa_attention_one_step_capped_windowed(
-                        &q_ref,
-                        &kcache,
-                        &vcache,
-                        &mut attn_ref,
-                        N_HEADS,
-                        N_KV,
-                        HEAD_DIM,
-                        MAX_CTX,
-                        kv_len,
-                        window as usize,
-                        softcap,
-                    );
-                    let mut o_ref = vec![0f32; D_MODEL];
-                    cpu_mv(&wo, &attn_ref, &mut o_ref, D_MODEL, d_q);
-                    let mut hidden_ref = hidden0.clone();
-                    for i in 0..D_MODEL {
-                        hidden_ref[i] += o_ref[i];
-                    }
-                    let mut hnorm2_ref = vec![0f32; D_MODEL];
-                    k::rmsnorm_f32_row(&hidden_ref, &ffn_norm, &mut hnorm2_ref, EPS);
-                    let mut gate_ref = vec![0f32; D_FF];
-                    let mut up_ref = vec![0f32; D_FF];
-                    cpu_mv(&wgate, &hnorm2_ref, &mut gate_ref, D_FF, D_MODEL);
-                    cpu_mv(&wup, &hnorm2_ref, &mut up_ref, D_FF, D_MODEL);
-                    let mut act_ref = vec![0f32; D_FF];
-                    k::silu_mul_f32(&gate_ref, &up_ref, &mut act_ref);
-                    let mut ffn_out_ref = vec![0f32; D_MODEL];
-                    cpu_mv(&wdown, &act_ref, &mut ffn_out_ref, D_MODEL, D_FF);
-                    for i in 0..D_MODEL {
-                        hidden_ref[i] += ffn_out_ref[i];
-                    }
-                    if !hidden_ref.iter().all(|v| v.is_finite()) {
-                        early = Some(("SKIP", "cpu-reference-nonfinite".to_string()));
-                        break;
-                    }
-                    let mut hidden_dev = hidden0.clone();
-                    let mut hnorm2_dev = vec![0f32; D_MODEL];
-                    let mut k_row_dev = vec![0f32; d_kv];
-                    let mut v_row_dev = vec![0f32; d_kv];
-                    // SAFETY: weights/FFN weights/mirror are live device buffers on
-                    // `fs`; the host slices are sized to the dims; kq/kk/kv/ko + FFN
-                    // codes = 0 (Q4_K); the block syncs before returning. The dense-FFN
-                    // tuple exercises the FFN path. window/softcap = this case.
-                    let res = unsafe {
-                        mk::decode_attn_block_f32(
-                            &fs,
-                            bwq.as_ptr(),
-                            0,
-                            bwk.as_ptr(),
-                            0,
-                            bwv.as_ptr(),
-                            0,
-                            bwo.as_ptr(),
-                            0,
-                            Some((
-                                bwg.as_ptr(),
-                                0,
-                                bwu.as_ptr(),
-                                0,
-                                bwd.as_ptr(),
-                                0,
-                                D_FF as u32,
-                            )),
-                            attn_norm.as_ptr(),
-                            ffn_norm.as_ptr(),
-                            inv_freq.as_ptr(),
-                            hidden_dev.as_mut_ptr(),
-                            hnorm2_dev.as_mut_ptr(),
-                            k_row_dev.as_mut_ptr(),
-                            v_row_dev.as_mut_ptr(),
-                            kmir.as_mut_ptr(),
-                            vmir.as_mut_ptr(),
-                            N_HEADS as u32,
-                            N_KV as u32,
-                            HEAD_DIM as u32,
-                            D_MODEL as u32,
-                            POS as u32,
-                            MAX_CTX as u32,
-                            kv_len as u32,
-                            EPS,
-                            window as i32,
+                // Allocate device weights + the F32 KV mirror ONCE. q_ref/k_ref/v_ref/
+                // kcache/vcache above are case-independent; the per-case loop only
+                // recomputes the attention + downstream reference and resets
+                // `hidden_dev`. The mirror history [0,POS) is uploaded once and the
+                // block only overwrites row POS (deterministic from the reset hidden),
+                // so no re-seed is needed between cases.
+                if let (
+                    Some(bwq),
+                    Some(bwk),
+                    Some(bwv),
+                    Some(bwo),
+                    Some(bwg),
+                    Some(bwu),
+                    Some(bwd),
+                    Some(mut kmir),
+                    Some(mut vmir),
+                ) = (
+                    mk::MlxDeviceBuffer::from_host(&fs, &wq),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wk),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wv),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wo),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wgate),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wup),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wdown),
+                    mk_upload_f32(&fs, &k_hist),
+                    mk_upload_f32(&fs, &v_hist),
+                ) {
+                    // Three cases drive the ONE `attn:dev_resident_block_mlx` verdict:
+                    //   (0, 0.0)            passthrough — must stay bit-identical.
+                    //   (MLX_DEV_WINDOW, 0.0) SWA — kv_len=6, so window=3 trims.
+                    //   (0, 50.0)           Gemma2 attention-logit softcap (real value).
+                    // The CPU reference applies the same via `gqa_attention_one_step_
+                    // capped_windowed`; grade the residual DELTA so the shared input
+                    // residual can't mask a window/cap miscompute. WRITE-BLIND (Metal
+                    // is Apple-only) — validated on-device later via `--metal-parity`.
+                    let cases: [(u32, f32); 3] =
+                        [(0, 0.0), (MLX_DEV_WINDOW as u32, 0.0), (0, 50.0)];
+                    // Every case twice: on the base matvecs, then with the fast decode
+                    // matvecs allowed (`rsl_mlx_fast.metal`; the block takes them through
+                    // `mlx_block_mv` wherever their pipeline built) — one verdict covers the
+                    // block whichever the forward pass's mask picks.
+                    let fast_decode =
+                        (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_decode_bit(i));
+                    let runs = [0u32, fast_decode]
+                        .into_iter()
+                        .flat_map(|m| cases.map(|c| (m, c)));
+                    for (mask, (window, softcap)) in runs {
+                        // CPU reference attention + o-proj + residual + post-norm + FFN.
+                        let mut attn_ref = vec![0f32; d_q];
+                        k::gqa_attention_one_step_capped_windowed(
+                            &q_ref,
+                            &kcache,
+                            &vcache,
+                            &mut attn_ref,
+                            N_HEADS,
+                            N_KV,
+                            HEAD_DIM,
+                            MAX_CTX,
+                            kv_len,
+                            window as usize,
                             softcap,
-                        )
-                    };
-                    match res {
-                        // `ffn_ran` must be true — dispatchable Q4_K FFN weights are
-                        // supplied. Grade the residual DELTA so the shared input
-                        // residual can't mask a miscompute.
-                        Ok((true, ffn_ran)) => {
-                            if !ffn_ran {
-                                early = Some(("MISCOMPUTE", "ffn-leg-did-not-run".to_string()));
+                        );
+                        let mut o_ref = vec![0f32; D_MODEL];
+                        mv(3)(&wo, &attn_ref, &mut o_ref, D_MODEL, d_q);
+                        let mut hidden_ref = hidden0.clone();
+                        for i in 0..D_MODEL {
+                            hidden_ref[i] += o_ref[i];
+                        }
+                        let mut hnorm2_ref = vec![0f32; D_MODEL];
+                        k::rmsnorm_f32_row(&hidden_ref, &ffn_norm, &mut hnorm2_ref, EPS);
+                        let mut gate_ref = vec![0f32; D_FF];
+                        let mut up_ref = vec![0f32; D_FF];
+                        mv(4)(&wgate, &hnorm2_ref, &mut gate_ref, D_FF, D_MODEL);
+                        mv(5)(&wup, &hnorm2_ref, &mut up_ref, D_FF, D_MODEL);
+                        let mut act_ref = vec![0f32; D_FF];
+                        k::silu_mul_f32(&gate_ref, &up_ref, &mut act_ref);
+                        let mut ffn_out_ref = vec![0f32; D_MODEL];
+                        mv(6)(&wdown, &act_ref, &mut ffn_out_ref, D_MODEL, D_FF);
+                        for i in 0..D_MODEL {
+                            hidden_ref[i] += ffn_out_ref[i];
+                        }
+                        if !hidden_ref.iter().all(|v| v.is_finite()) {
+                            early = Some(("SKIP", "cpu-reference-nonfinite".to_string()));
+                            break;
+                        }
+                        let mut hidden_dev = hidden0.clone();
+                        let mut hnorm2_dev = vec![0f32; D_MODEL];
+                        let mut k_row_dev = vec![0f32; d_kv];
+                        let mut v_row_dev = vec![0f32; d_kv];
+                        // SAFETY: weights/FFN weights/mirror are live device buffers on
+                        // `fs`; the host slices are sized to the dims; kq/kk/kv/ko + FFN
+                        // codes = this variant's formats; the head norms / biases are
+                        // head_dim / d_q / d_kv long; the block syncs before returning. The
+                        // dense-FFN tuple exercises the FFN path. window/softcap = this case.
+                        mk::set_fast_mask(mask);
+                        let res = unsafe {
+                            mk::decode_attn_block_f32(
+                                &fs,
+                                bwq.as_ptr(),
+                                fmts[0].1,
+                                bwk.as_ptr(),
+                                fmts[1].1,
+                                bwv.as_ptr(),
+                                fmts[2].1,
+                                bwo.as_ptr(),
+                                fmts[3].1,
+                                Some((
+                                    bwg.as_ptr(),
+                                    fmts[4].1,
+                                    bwu.as_ptr(),
+                                    fmts[5].1,
+                                    bwd.as_ptr(),
+                                    fmts[6].1,
+                                    D_FF as u32,
+                                )),
+                                attn_norm.as_ptr(),
+                                ffn_norm.as_ptr(),
+                                inv_freq.as_ptr(),
+                                if qwen {
+                                    q_hn.as_ptr()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                if qwen {
+                                    k_hn.as_ptr()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                if qwen {
+                                    [b_q.as_ptr(), b_k.as_ptr(), b_v.as_ptr()]
+                                } else {
+                                    [std::ptr::null(); 3]
+                                },
+                                hidden_dev.as_mut_ptr(),
+                                hnorm2_dev.as_mut_ptr(),
+                                k_row_dev.as_mut_ptr(),
+                                v_row_dev.as_mut_ptr(),
+                                kmir.as_mut_ptr(),
+                                vmir.as_mut_ptr(),
+                                N_HEADS as u32,
+                                N_KV as u32,
+                                HEAD_DIM as u32,
+                                D_MODEL as u32,
+                                POS as u32,
+                                MAX_CTX as u32,
+                                kv_len as u32,
+                                EPS,
+                                window as i32,
+                                softcap,
+                            )
+                        };
+                        mk::set_fast_mask(saved_mask);
+                        match res {
+                            // `ffn_ran` must be true — dispatchable Q4_K FFN weights are
+                            // supplied. Grade the residual DELTA so the shared input
+                            // residual can't mask a miscompute.
+                            Ok((true, ffn_ran)) => {
+                                if !ffn_ran {
+                                    early = Some(("MISCOMPUTE", "ffn-leg-did-not-run".to_string()));
+                                    break;
+                                }
+                                let gpu_delta: Vec<f32> = hidden_dev
+                                    .iter()
+                                    .zip(&hidden0)
+                                    .map(|(h, h0)| h - h0)
+                                    .collect();
+                                let cpu_delta: Vec<f32> = hidden_ref
+                                    .iter()
+                                    .zip(&hidden0)
+                                    .map(|(h, h0)| h - h0)
+                                    .collect();
+                                let (cos, max_rel) = compare(&gpu_delta, &cpu_delta);
+                                worst_cos = worst_cos.min(cos);
+                                worst_rel = worst_rel.max(max_rel);
+                            }
+                            Ok((false, _)) => {
+                                early = Some(("SKIP", "block-declined".to_string()));
                                 break;
                             }
-                            let gpu_delta: Vec<f32> = hidden_dev
-                                .iter()
-                                .zip(&hidden0)
-                                .map(|(h, h0)| h - h0)
-                                .collect();
-                            let cpu_delta: Vec<f32> = hidden_ref
-                                .iter()
-                                .zip(&hidden0)
-                                .map(|(h, h0)| h - h0)
-                                .collect();
-                            let (cos, max_rel) = compare(&gpu_delta, &cpu_delta);
-                            worst_cos = worst_cos.min(cos);
-                            worst_rel = worst_rel.max(max_rel);
-                        }
-                        Ok((false, _)) => {
-                            early = Some(("SKIP", "block-declined".to_string()));
-                            break;
-                        }
-                        Err(e) => {
-                            early = Some(("KERNEL_ERR", format!("{e:?}")));
-                            break;
+                            Err(e) => {
+                                early = Some(("KERNEL_ERR", format!("{e:?}")));
+                                break;
+                            }
                         }
                     }
+                } else {
+                    early = Some(("SKIP", "device-alloc-failed".to_string()));
                 }
-                match early {
-                    Some((verdict, detail)) => {
-                        cu_emit(name, verdict, &detail);
-                        *counts.entry(verdict).or_default() += 1;
-                    }
-                    None => {
-                        let key: &'static str = if worst_cos > 0.995 && worst_rel < 0.10 {
-                            "OK"
-                        } else {
-                            "MISCOMPUTE"
-                        };
-                        *counts.entry(key).or_default() += 1;
-                        cu_emit(
-                            name,
-                            key,
-                            &format!(
-                                "cos={worst_cos:.6} max_rel={worst_rel:.4} \
-                                 (pass+swa{MLX_DEV_WINDOW}+cap50)"
-                            ),
-                        );
-                    }
+            }
+            mk::set_fast_mask(saved_mask);
+            match early {
+                Some((verdict, detail)) => {
+                    cu_emit(name, verdict, &detail);
+                    *counts.entry(verdict).or_default() += 1;
+                }
+                None => {
+                    let key: &'static str = if worst_cos > 0.995 && worst_rel < 0.10 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        name,
+                        key,
+                        &format!(
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} \
+                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama/qwen variants, base + \
+                                 fast matvecs)"
+                        ),
+                    );
                 }
             }
         }

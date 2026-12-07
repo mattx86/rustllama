@@ -1060,6 +1060,12 @@ pub enum ModelCmd {
         /// one per logical processor).
         #[arg(long)]
         threads: Option<usize>,
+        /// Time the prefill as llama-bench's ppN does: no LM head for the last
+        /// prompt token (its logits come back zero and the decode starts from
+        /// token 0). By default the prefill includes it — serving samples the first
+        /// completion token from that row.
+        #[arg(long)]
+        no_head: bool,
     },
 }
 
@@ -1483,7 +1489,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             repeats,
             backend,
             threads,
+            no_head,
         }) => {
+            rustllama_models::accel::set_bench_prefill_no_head(no_head);
             // `bench` drives synthetic decode — don't let it train the MoE
             // routed-expert usage sidecar (see the `tune` arm) — and, like llama-bench's
             // tg, decodes all `decode_tokens` whatever the model samples.
@@ -2160,11 +2168,9 @@ fn cmd_quantize(
         None => None,
     };
 
-    if !no_passthrough {
-        // The pipeline's `is_quantizable_tensor` already handles
-        // "1D norm / bias" classification (anything whose dequant
-        // would be a no-op stays raw). Nothing extra to wire here.
-    }
+    // 1-D tensors (norms, biases) stay at their source dtype unless
+    // `--no-passthrough` asks for them too.
+    plan.keep_1d = !no_passthrough;
     if keep_output {
         plan.passthrough_prefixes.push("output.".into());
         plan.passthrough_prefixes.push("lm_head.".into());
@@ -7136,8 +7142,11 @@ fn cmd_tune_dev_attn(
 /// persist the PERF verdict `prefill:dev_resident_block`, which
 /// `accel::dev_prefill_enabled` reads to auto-enable the block only where it beats
 /// the host prefill path on this device+model. The block is bit-exact (coherence
-/// validated separately), so this gates on SPEED, not correctness. CUDA-only; on
-/// any other host `measure_dev_prefill` returns BEFORE loading, so it prints
+/// validated separately), so this gates on SPEED, not correctness. On a SYCL GPU with
+/// no CUDA it A/Bs the SYCL prefill block instead and banks
+/// `prefill:dev_resident_block_sycl` (its dispatch also needs the
+/// `attn:dev_prefill_block_sycl` parity verdict). On any other host
+/// `measure_dev_prefill` returns BEFORE loading, so it prints
 /// "skipped" and persists nothing — the path stays off (fail-closed). Before this
 /// stage existed the verdict had NO writer, so device-resident prefill defaulted
 /// off on every box unless `RUSTLLAMA_DEV_PREFILL=1` was set by hand.
@@ -7184,7 +7193,12 @@ fn cmd_tune_dev_prefill(
                     "keep host path — device-resident prefill is not a win here"
                 }
             );
-            let name = rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK;
+            // The CUDA block or, with no CUDA GPU, the SYCL one — each its own key.
+            let name = if report.is_sycl {
+                rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL
+            } else {
+                rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK
+            };
             persist_kernel_verdicts(&[(name.to_string(), win)])?;
             println!("  → persisted verdict {name} = {win}");
         }
@@ -10021,8 +10035,10 @@ fn cmd_tune_all(
     let has_dev_prefill = cached
         .as_ref()
         .map(|t| {
-            t.kernel_verdicts
+            (t.kernel_verdicts
                 .contains_key(rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK)
+                || t.kernel_verdicts
+                    .contains_key(rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL))
                 && t.kernel_build_id == build_id
         })
         .unwrap_or(false);
@@ -13088,6 +13104,9 @@ fn bench(
         println!("  {label:<14}: min {min:>8.2} {unit}  median {median:>8.2} {unit}  max {max:>8.2} {unit}");
     }
     println!();
+    if rustllama_models::accel::bench_prefill_no_head() {
+        println!("  (--no-head: prefill without the last token's LM head, as llama-bench's ppN)");
+    }
     stats("prefill", prefill_ms, "ms");
     stats("decode", decode_tps, "tok/s");
     stats("wall", wall_ms, "ms");
@@ -13831,7 +13850,12 @@ fn vram_capped_auto_ctx(
     // full trained window fits — the single-GPU cap would wrongly shrink it. The
     // MODE check matters because this runs at engine-load, BEFORE placement installs
     // the plan (so `multi_gpu_plan_active()` is not yet true here on the pp path).
-    if !rustllama_models::accel::cuda_active() {
+    // Off CUDA — and on a CUDA GPU that allocates from system RAM (DGX Spark's GB10,
+    // Jetson / Thor), where the device mirror and weights share RAM with the host cache —
+    // the one-pool fit.
+    if !rustllama_models::accel::cuda_active()
+        || rustllama_models::accel::unified_memory_gpu_active()
+    {
         return host_memory_capped_auto_ctx(resolved_ctx, model_path, host_kv_bytes_per_32);
     }
     if rustllama_models::accel::multi_gpu_mode_is_pipeline()

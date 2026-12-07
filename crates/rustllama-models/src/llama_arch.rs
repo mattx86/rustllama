@@ -1966,6 +1966,8 @@ impl LlamaWeights {
     }
 
     pub fn from_gguf(gguf: &Gguf, cfg: &LlamaConfig) -> Result<Self, LlamaLoadError> {
+        // Interleaved-RoPE families: q / k rows reordered half-split as they load.
+        let _qk = QkUnpermuteScope::set(qk_unpermute_head_dim(cfg).unwrap_or(0));
         let token_embd = load_weight(gguf, "token_embd.weight")?;
 
         let output = if cfg.tie_word_embeddings {
@@ -2932,10 +2934,106 @@ fn load_optional_weight(gguf: &Gguf, name: &str) -> Option<Tensor> {
     }
 }
 
+thread_local! {
+    /// The head width whose attn_q / attn_k rows [`load_weight`] and
+    /// [`load_optional_norm`] reorder from the interleaved RoPE order to the
+    /// half-split one while a [`LlamaWeights`] loads ([`qk_unpermute_head_dim`]);
+    /// 0 = load every tensor as stored.
+    static QK_UNPERMUTE_HD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets [`QK_UNPERMUTE_HD`] for one [`LlamaWeights::from_gguf`] and restores the
+/// previous value on drop (an early `?` return included).
+struct QkUnpermuteScope(usize);
+
+impl QkUnpermuteScope {
+    fn set(hd: usize) -> Self {
+        Self(QK_UNPERMUTE_HD.with(|c| c.replace(hd)))
+    }
+}
+
+impl Drop for QkUnpermuteScope {
+    fn drop(&mut self) {
+        QK_UNPERMUTE_HD.with(|c| c.set(self.0));
+    }
+}
+
+/// GGUF architectures whose attention Q / K rows are stored for INTERLEAVED RoPE —
+/// a head's dims (2i, 2i+1) rotated together at frequency i. Their converters store
+/// q / k in that order (Llama's HF checkpoints are permuted back to Meta's original
+/// interleaved layout), and the format reads them with that rotation. Every RoPE
+/// kernel here — CPU, CUDA, SYCL, Metal, the fused device blocks and step graphs —
+/// rotates HALF-SPLIT (dims i and i + head_dim/2), so the loader reorders each head's
+/// rows to that order instead: row j·half + i takes row 2i + j. q and k move alike,
+/// so q·k is exactly the interleaved rotation's and nothing past the scores changes
+/// (V and O are untouched). Ran unreordered, these models were rotated in the wrong
+/// pairs: Llama-3.2-3B's greedy output was incoherent on every backend. Qwen, Gemma,
+/// Phi, Mistral-NeMo-as-`llama`... the half-split families are stored half-split.
+/// (The safetensors loader builds from HF checkpoints, already half-split.)
+const INTERLEAVED_ROPE_ARCHES: &[&str] = &[
+    "llama",
+    "granite",
+    "granitemoe",
+    "deci",
+    "minicpm",
+    "baichuan",
+    "internlm2",
+    "xverse",
+    "smollm3",
+    "arcee",
+    "deepseek",
+];
+
+/// The head width to reorder q / k rows by for `cfg`'s architecture
+/// ([`INTERLEAVED_ROPE_ARCHES`]), or `None`: a half-split family, a partial rotation
+/// (`rope_dim < head_dim`), MLA, a hybrid, or `RUSTLLAMA_ROPE_INTERLEAVED` set (the
+/// host forward then rotates the stored rows interleaved itself).
+pub fn qk_unpermute_head_dim(cfg: &LlamaConfig) -> Option<usize> {
+    let hd = cfg.head_dim;
+    (INTERLEAVED_ROPE_ARCHES.contains(&cfg.arch.as_str())
+        && !rope_interleaved_enabled()
+        && cfg.mla.is_none()
+        && cfg.hybrid.is_none()
+        && hd >= 2
+        && hd.is_multiple_of(2)
+        && cfg.rope_dim == hd)
+        .then_some(hd)
+}
+
+/// `perm[n]` = the stored row that becomes row `n` of a `rows`-row q / k projection
+/// (or element `n` of its bias / norm vector) reordered interleaved → half-split by
+/// heads of `hd`: within a head, `j·half + i` ← `2i + j`.
+pub fn qk_half_split_perm(rows: usize, hd: usize) -> Vec<usize> {
+    let half = hd / 2;
+    (0..rows)
+        .map(|n| {
+            let (h, r) = (n / hd, n % hd);
+            h * hd + 2 * (r % half) + r / half
+        })
+        .collect()
+}
+
+/// `name` is a per-head q / k ROPE input: the projection weight, its bias or its
+/// per-dim head norm.
+fn is_qk_rope_tensor(name: &str) -> bool {
+    [
+        ".attn_q.weight",
+        ".attn_k.weight",
+        ".attn_q.bias",
+        ".attn_k.bias",
+        ".attn_q_norm.weight",
+        ".attn_k_norm.weight",
+    ]
+    .iter()
+    .any(|s| name.ends_with(s))
+}
+
 fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
     let info = gguf
         .tensor(name)
         .ok_or_else(|| LlamaLoadError::NotF32(name.into()))?;
+    let qk_hd = QK_UNPERMUTE_HD.with(|c| c.get());
+    let qk_unpermute = qk_hd != 0 && is_qk_rope_tensor(name);
 
     // Estimate the tensor's F16-equivalent size; for a format whose CPU kernels
     // still take f32 activations, a tensor that would fit in L3 runs faster
@@ -2993,7 +3091,7 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
         GgmlType::PTQ1_0 => Dtype::PTQ1_0Raw,
         // Q4_0 / Q4_K / Q5_K / Q6_K: int8-activation CPU kernels — raw at every size
         // (see above). The other formats with such kernels (Q5_0 / Q4_1 / Q5_1 / Q2_K /
-        // Q3_K / IQ4_XS / IQ4_NL) are raw wherever those kernels run (`w8a8_cpu`); on a
+        // Q3_K / IQ4_XS / IQ4_NL / IQ3_S) are raw wherever those kernels run (`w8a8_cpu`); on a
         // CPU without them, their f32-activation kernels' per-block bit extraction loses
         // to the F16 matvec below the L3 threshold.
         GgmlType::Q4_0 => Dtype::Q4_0Raw,
@@ -3025,9 +3123,10 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
         // raw for the memory win.
         GgmlType::IQ4_XS if w8a8_cpu || !fits_in_l3 => Dtype::IQ4_XSRaw,
         GgmlType::IQ4_NL if w8a8_cpu || !fits_in_l3 => Dtype::IQ4_NLRaw,
-        // IQ3_S uses a 9-bit codebook + per-element sign bits. Raw matvec
-        // is scalar-only for now but still beats a full F16 dequant copy.
-        GgmlType::IQ3_S if !fits_in_l3 => Dtype::IQ3_SRaw,
+        // IQ3_S: a 9-bit codebook index + a sign bit per weight. Its int8-activation
+        // kernel (one grid gather a 32 weights) keeps it raw wherever that runs, as above;
+        // without it, F16 below the threshold.
+        GgmlType::IQ3_S if w8a8_cpu || !fits_in_l3 => Dtype::IQ3_SRaw,
         // IQ3_XXS (3.0625 bpw): 256-entry × 4-i8 codebook + packed
         // scale+sign u32 per sub-block. Same L3 heuristic — raw
         // matvec is scalar-only for v1 (same SIMD-gather concern as
@@ -3103,7 +3202,10 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
     // of the source dtype, borrow the bytes straight from the GGUF mmap
     // (clean + file-backed → never pagefiled, no owned-heap duplicate)
     // instead of copying. Transformed targets (F16) always copy.
-    let t = if zerocopy_weights_enabled()
+    // A q / k projection reordered for RoPE ([`qk_unpermute_head_dim`]) is a new
+    // owned copy, so it is never borrowed from the mapping.
+    let t = if !qk_unpermute
+        && zerocopy_weights_enabled()
         && rustllama_tensor::raw_passthrough_source(target).is_some()
     {
         let bytes = gguf.tensor(name).map(|i| i.byte_size).unwrap_or(0);
@@ -3113,6 +3215,21 @@ fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
     } else {
         Tensor::from_gguf(gguf, name, target)?
     };
+    if qk_unpermute {
+        let rows = t.out_dim();
+        if !rows.is_multiple_of(qk_hd) {
+            return Err(LlamaLoadError::Config(ConfigError::Missing(
+                "attn_q / attn_k rows a multiple of head_dim (RoPE reorder)",
+            )));
+        }
+        return t
+            .permute_rows(&qk_half_split_perm(rows, qk_hd))
+            .ok_or_else(|| {
+                LlamaLoadError::Config(ConfigError::Missing(
+                    "attn_q / attn_k rows of equal byte size (RoPE reorder)",
+                ))
+            });
+    }
     Ok(t)
 }
 
@@ -3149,7 +3266,10 @@ fn zerocopy_weights_enabled() -> bool {
 
 fn load_norm(gguf: &Gguf, name: &str) -> Result<Vec<f32>, LlamaLoadError> {
     let t = Tensor::from_gguf(gguf, name, Dtype::F32)?;
-    Ok(rustllama_tensor::as_slice_f32(&t).to_vec())
+    Ok(qk_unpermute_vec(
+        name,
+        rustllama_tensor::as_slice_f32(&t).to_vec(),
+    ))
 }
 
 /// H3: concat F32 `w_q` / `w_k` / `w_v` into one
@@ -3201,7 +3321,23 @@ fn load_optional_norm(gguf: &Gguf, name: &str) -> Option<Vec<f32>> {
         return None;
     }
     let t = Tensor::from_gguf(gguf, name, Dtype::F32).ok()?;
-    Some(rustllama_tensor::as_slice_f32(&t).to_vec())
+    Some(qk_unpermute_vec(
+        name,
+        rustllama_tensor::as_slice_f32(&t).to_vec(),
+    ))
+}
+
+/// A q / k bias or head-norm vector reordered with its projection's rows
+/// ([`QK_UNPERMUTE_HD`]); any other vector as loaded.
+fn qk_unpermute_vec(name: &str, v: Vec<f32>) -> Vec<f32> {
+    let hd = QK_UNPERMUTE_HD.with(|c| c.get());
+    if hd == 0 || !is_qk_rope_tensor(name) || !v.len().is_multiple_of(hd) {
+        return v;
+    }
+    qk_half_split_perm(v.len(), hd)
+        .into_iter()
+        .map(|p| v[p])
+        .collect()
 }
 
 /// Per-DeltaNet-layer recurrent state for `qwen35moe`-family hybrid
@@ -5889,6 +6025,219 @@ pub struct LlamaModel {
     /// YaRN attention `mscale` (`1.0` off YaRN); multiplies the query after RoPE
     /// so attention scores carry the YaRN temperature.
     pub yarn_mscale: f32,
+    /// Per-position RoPE `(cos, sin)` slabs for the host RoPE (see [`RopeCsCache`]).
+    rope_cs: RopeCsCache,
+}
+
+/// Rows from which the batched prefill's per-token stages (norms, bias + q/k norm + RoPE,
+/// SwiGLU, residual adds) fan out across the rayon pool — below it the fork-join costs
+/// more than the few microseconds a row.
+const PREFILL_ROW_PAR_MIN: usize = 8;
+
+/// The batched prefills' per-token stages, each row independent: from
+/// [`PREFILL_ROW_PAR_MIN`] rows they fan out across the rayon pool, every row computed
+/// exactly as serially (same bits). Serial, they were ~5-8% of a CPU prefill — one core
+/// working between GEMMs that use them all. Every buffer is `rows x width`, row-major.
+fn prefill_rows_par(rows: usize) -> bool {
+    rows >= PREFILL_ROW_PAR_MIN
+}
+
+/// `out[r] = rmsnorm(x[r]) * w` over `d`-wide rows.
+fn prefill_rows_rmsnorm(x: &[f32], w: &[f32], out: &mut [f32], d: usize, eps: f32) {
+    use rayon::prelude::*;
+    let f = |(x, o): (&[f32], &mut [f32])| k::rmsnorm_f32_row(x, w, o, eps);
+    if prefill_rows_par(x.len() / d) {
+        x.par_chunks(d).zip(out.par_chunks_mut(d)).for_each(f);
+    } else {
+        x.chunks(d).zip(out.chunks_mut(d)).for_each(f);
+    }
+}
+
+/// `h[r] += add[r]` (skipped where `add` is `None`), then `out[r] = rmsnorm(h[r]) * w`.
+fn prefill_rows_add_rmsnorm(
+    add: Option<&[f32]>,
+    h: &mut [f32],
+    w: &[f32],
+    out: &mut [f32],
+    d: usize,
+    eps: f32,
+) {
+    use rayon::prelude::*;
+    let f = |(r, (h_row, o_row)): (usize, (&mut [f32], &mut [f32]))| {
+        if let Some(a) = add {
+            k::add_inplace_f32(h_row, &a[r * d..(r + 1) * d]);
+        }
+        k::rmsnorm_f32_row(h_row, w, o_row, eps);
+    };
+    if prefill_rows_par(h.len() / d) {
+        h.par_chunks_mut(d)
+            .zip(out.par_chunks_mut(d))
+            .enumerate()
+            .for_each(f);
+    } else {
+        h.chunks_mut(d)
+            .zip(out.chunks_mut(d))
+            .enumerate()
+            .for_each(f);
+    }
+}
+
+/// `out[r] = silu(g[r]) * u[r]` over `w`-wide rows.
+fn prefill_rows_silu_mul(g: &[f32], u: &[f32], out: &mut [f32], w: usize) {
+    use rayon::prelude::*;
+    let f = |((g, u), o): ((&[f32], &[f32]), &mut [f32])| k::silu_mul_f32(g, u, o);
+    if prefill_rows_par(g.len() / w) {
+        g.par_chunks(w)
+            .zip(u.par_chunks(w))
+            .zip(out.par_chunks_mut(w))
+            .for_each(f);
+    } else {
+        g.chunks(w)
+            .zip(u.chunks(w))
+            .zip(out.chunks_mut(w))
+            .for_each(f);
+    }
+}
+
+/// `h[r] += o[r]` over `d`-wide rows.
+fn prefill_rows_add(h: &mut [f32], o: &[f32], d: usize) {
+    use rayon::prelude::*;
+    let f = |(h, o): (&mut [f32], &[f32])| k::add_inplace_f32(h, o);
+    if prefill_rows_par(h.len() / d) {
+        h.par_chunks_mut(d).zip(o.par_chunks(d)).for_each(f);
+    } else {
+        h.chunks_mut(d).zip(o.chunks(d)).for_each(f);
+    }
+}
+
+/// The step between the q/k/v projections and attention, row `r` of each: the biases,
+/// Qwen3's per-head q/k RMSNorm, then `rope(q_row, k_row, r)` (the caller's positions).
+#[allow(clippy::too_many_arguments)]
+fn prefill_rows_qkv_post(
+    q: &mut [f32],
+    kk: &mut [f32],
+    v: &mut [f32],
+    bias: [Option<&[f32]>; 3],
+    qk_norm: (Option<&[f32]>, Option<&[f32]>),
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    rope: &(dyn Fn(&mut [f32], &mut [f32], usize) + Sync),
+) {
+    use rayon::prelude::*;
+    let (d_q, d_kv) = (n_heads * head_dim, n_kv_heads * head_dim);
+    type Row<'r> = (usize, ((&'r mut [f32], &'r mut [f32]), &'r mut [f32]));
+    let f = |(r, ((q_row, k_row), v_row)): Row<'_>| {
+        if let Some(b) = bias[0] {
+            k::add_inplace_f32(q_row, b);
+        }
+        if let Some(b) = bias[1] {
+            k::add_inplace_f32(k_row, b);
+        }
+        if let Some(b) = bias[2] {
+            k::add_inplace_f32(v_row, b);
+        }
+        // Qwen3 per-head Q/K RMSNorm, before RoPE. No-op (two Option checks) on every
+        // non-Qwen3 arch.
+        apply_qk_head_norm(
+            qk_norm.0, qk_norm.1, q_row, k_row, n_heads, n_kv_heads, head_dim, eps,
+        );
+        rope(q_row, k_row, r);
+    };
+    if prefill_rows_par(q.len() / d_q) {
+        q.par_chunks_mut(d_q)
+            .zip(kk.par_chunks_mut(d_kv))
+            .zip(v.par_chunks_mut(d_kv))
+            .enumerate()
+            .for_each(f);
+    } else {
+        q.chunks_mut(d_q)
+            .zip(kk.chunks_mut(d_kv))
+            .zip(v.chunks_mut(d_kv))
+            .enumerate()
+            .for_each(f);
+    }
+}
+
+/// Positions a [`RopeCsCache`] chunk holds (one fill computes them all).
+const ROPE_CS_CHUNK: usize = 256;
+/// Positions a [`RopeCsCache`] serves; past it the per-call trig runs as before.
+const ROPE_CS_MAX_POS: usize = 1 << 18;
+
+/// Per-position RoPE `(cos, sin)` slabs — the `[cos0, sin0, cos1, sin1, …]` row
+/// [`k::rope_apply_cs`] rotates by — computed a chunk of [`ROPE_CS_CHUNK`] positions at a
+/// time on first use and kept for the model's life (128 KB a chunk at head_dim 128). A
+/// position's slab is the same for every layer and for q and k, but the per-call kernels
+/// recomputed it on every call: `head_dim / 2` `powf` + `sin` + `cos`, two calls a layer,
+/// ~5 us a token-layer — and the batched prefill made those calls one token at a time
+/// between GEMMs that use every core. The slabs come from the per-call path's exact
+/// expressions, so a rotation is bit-identical; another `head_dim` (an MLA rope slice), a
+/// changed theta / scaling branch, or a position past [`ROPE_CS_MAX_POS`] falls back to it.
+struct RopeCsCache {
+    head_dim: usize,
+    theta_bits: u32,
+    /// The scaled inverse-frequency table where the forward takes the scaled branch
+    /// (`rope_scaling` set, a full-width table), else `None` = the scalar-theta formula.
+    inv_freq: Option<Vec<f32>>,
+    chunks: Box<[std::sync::OnceLock<Box<[f32]>>]>,
+}
+
+impl RopeCsCache {
+    fn new(cfg: &LlamaConfig, rope_inv_freq: &[f32]) -> Self {
+        let scaled = cfg.rope_scaling.is_some() && rope_inv_freq.len() * 2 == cfg.head_dim;
+        Self {
+            head_dim: cfg.head_dim,
+            theta_bits: cfg.rope_theta.to_bits(),
+            inv_freq: scaled.then(|| rope_inv_freq.to_vec()),
+            chunks: (0..ROPE_CS_MAX_POS / ROPE_CS_CHUNK)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// `pos`'s slab where this cache was built for the call's RoPE: the same `head_dim`,
+    /// theta and scaled / scalar branch (`scaled` = the caller's branch).
+    #[inline]
+    fn get(&self, head_dim: usize, theta: f32, scaled: bool, pos: u32) -> Option<&[f32]> {
+        let pos = pos as usize;
+        if head_dim != self.head_dim
+            || head_dim < 2
+            || theta.to_bits() != self.theta_bits
+            || scaled != self.inv_freq.is_some()
+            || pos >= ROPE_CS_MAX_POS
+        {
+            return None;
+        }
+        let row = self.head_dim; // 2 * half floats a position
+        let chunk = self.chunks[pos / ROPE_CS_CHUNK].get_or_init(|| self.fill(pos / ROPE_CS_CHUNK));
+        let j = pos % ROPE_CS_CHUNK;
+        Some(&chunk[j * row..(j + 1) * row])
+    }
+
+    /// Chunk `c`'s slabs, with [`k::rope_inplace_neox`]'s (scalar theta) or
+    /// [`k::rope_inplace_neox_invfreq`]'s (scaled table) expressions.
+    fn fill(&self, c: usize) -> Box<[f32]> {
+        let head_dim = self.head_dim;
+        let half = head_dim / 2;
+        let theta = f32::from_bits(self.theta_bits);
+        let freq: Vec<f32> = match &self.inv_freq {
+            Some(t) => t.clone(),
+            None => (0..half)
+                .map(|i| 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32))
+                .collect(),
+        };
+        let mut v = vec![0f32; ROPE_CS_CHUNK * 2 * half];
+        for (j, row) in v.chunks_exact_mut(2 * half).enumerate() {
+            let pos = (c * ROPE_CS_CHUNK + j) as u32;
+            for (i, &f) in freq.iter().enumerate() {
+                let p = pos as f32 * f;
+                row[2 * i] = p.cos();
+                row[2 * i + 1] = p.sin();
+            }
+        }
+        v.into_boxed_slice()
+    }
 }
 
 /// Build the scaled RoPE table + YaRN mscale from a config (see
@@ -5956,11 +6305,13 @@ impl LlamaModel {
             hadamard: None,
         };
         let (rope_inv_freq, yarn_mscale) = rope_tables_from_cfg(&lcfg);
+        let rope_cs = RopeCsCache::new(&lcfg, &rope_inv_freq);
         LlamaModel {
             cfg: lcfg,
             weights,
             rope_inv_freq,
             yarn_mscale,
+            rope_cs,
         }
     }
 }
@@ -7338,11 +7689,13 @@ impl LlamaModel {
     /// than the struct literal (which would silently skip the table precompute).
     pub fn from_parts(cfg: LlamaConfig, weights: LlamaWeights) -> Self {
         let (rope_inv_freq, yarn_mscale) = rope_tables_from_cfg(&cfg);
+        let rope_cs = RopeCsCache::new(&cfg, &rope_inv_freq);
         Self {
             cfg,
             weights,
             rope_inv_freq,
             yarn_mscale,
+            rope_cs,
         }
     }
 
@@ -7386,7 +7739,8 @@ impl LlamaModel {
     ) -> Result<(Self, crate::lora::MergeStats), crate::lora::LoraError> {
         let mut model = Self::load_allow_moe(base)
             .map_err(|e| crate::lora::LoraError::BaseLoad(e.to_string()))?;
-        let adapter = crate::lora::LoraAdapter::from_gguf(lora, "default")?;
+        let mut adapter = crate::lora::LoraAdapter::from_gguf(lora, "default")?;
+        adapter.align_to_base(&model.cfg);
         let stats = model.weights.merge_lora(&adapter);
         Ok((model, stats))
     }
@@ -7463,7 +7817,12 @@ impl LlamaModel {
         let cfg = &self.cfg;
         if rope_interleaved_enabled() {
             k::rope_inplace_interleaved(buf, n_heads, head_dim, pos, cfg.rope_theta);
-        } else if cfg.rope_scaling.is_some() && self.rope_inv_freq.len() * 2 == head_dim {
+            return;
+        }
+        let scaled = cfg.rope_scaling.is_some() && self.rope_inv_freq.len() * 2 == head_dim;
+        if let Some(cs) = self.rope_cs.get(head_dim, cfg.rope_theta, scaled, pos) {
+            k::rope_apply_cs(buf, n_heads, head_dim, head_dim / 2, cs);
+        } else if scaled {
             k::rope_inplace_neox_invfreq(buf, n_heads, head_dim, pos, &self.rope_inv_freq);
         } else {
             k::rope_inplace_neox(buf, n_heads, head_dim, pos, cfg.rope_theta);
@@ -13139,9 +13498,11 @@ impl LlamaModel {
                                 block.ffn_norm(),
                                 block.q_norm(),
                                 block.k_norm(),
-                                block.b_q().is_some()
-                                    || block.b_k().is_some()
-                                    || block.b_v().is_some(),
+                                [
+                                    block.b_q().map(|b| b.as_slice()),
+                                    block.b_k().map(|b| b.as_slice()),
+                                    block.b_v().map(|b| b.as_slice()),
+                                ],
                                 &self.rope_inv_freq,
                                 &mut hidden,
                                 &mut h_norm,
@@ -13327,7 +13688,9 @@ impl LlamaModel {
                         pos,
                         &rope_inv_freq,
                     ) {
-                        k::rope_inplace_neox(&mut q_buf, n_heads, head_dim, pos, cfg.rope_theta);
+                        // The model's cached slab (no rope_scaling on this branch, so
+                        // the same bits as `k::rope_inplace_neox`).
+                        self.rope_rotate_inplace(&mut q_buf, n_heads, head_dim, pos);
                     }
                     if !crate::accel::try_rope_usm_f32(
                         &mut k_buf,
@@ -13342,7 +13705,7 @@ impl LlamaModel {
                         pos,
                         &rope_inv_freq,
                     ) {
-                        k::rope_inplace_neox(&mut k_buf, n_kv_heads, head_dim, pos, cfg.rope_theta);
+                        self.rope_rotate_inplace(&mut k_buf, n_kv_heads, head_dim, pos);
                     }
                 }
 
@@ -17575,6 +17938,8 @@ impl LlamaModel {
         // before a host layer, on a block failure, or after the loop), mirroring
         // the decode `hidden_dev_resident` plumbing.
         let mut hidden_dev_resident = false;
+        // The same for the SYCL prefill block: its residual left in the block's slab.
+        let mut hidden_on_sycl = false;
 
         // T-prefill-graph — WHOLE-PREFILL-STEP CUDA graph: for a PURE-DENSE model on
         // the FIRST chunk (kv_len_base==0) with all preconditions met and the
@@ -17806,6 +18171,81 @@ impl LlamaModel {
                 hidden_dev_resident = true;
                 continue;
             }
+            // The SYCL device-resident prefill block (no CUDA GPU): a DENSE layer over
+            // the chunk on one in-order chain, the residual kept on the device across
+            // consecutive layers (`hidden_on_sycl`) and read back before a host layer
+            // and after the loop. Same RoPE / tree / F32-KV conditions as the CUDA
+            // block; no MoE / hybrid / MLA (their FFN or attention is not the block's).
+            let sycl_ran = 'sycl: {
+                if tree.is_some()
+                    || self.yarn_mscale != 1.0
+                    || rope_interleaved_enabled()
+                    || moe_cfg.is_some()
+                    || self.weights.moe_blocks.is_some()
+                    || self.weights.is_hybrid()
+                    || self.weights.is_mla()
+                    || skip_attn_enabled()
+                    || skip_ffn_enabled()
+                    || crate::accel::multi_gpu_mode_is_context()
+                    || !crate::accel::sycl_prefill_block_enabled()
+                    || crate::accel::cuda_active()
+                {
+                    break 'sycl false;
+                }
+                let Some(dense_block) = self.weights.blocks.get(layer_idx) else {
+                    break 'sycl false;
+                };
+                let KvLayer::F32 { k, v } = &mut kv.layers[layer_idx] else {
+                    break 'sycl false;
+                };
+                crate::accel::try_prefill_block_sycl_f32(
+                    block.w_q(),
+                    block.w_k(),
+                    block.w_v(),
+                    block.w_o(),
+                    block.attn_norm(),
+                    block.ffn_norm(),
+                    block.q_norm(),
+                    block.k_norm(),
+                    (
+                        block.b_q().map(|b| b.as_slice()),
+                        block.b_k().map(|b| b.as_slice()),
+                        block.b_v().map(|b| b.as_slice()),
+                    ),
+                    &self.rope_inv_freq,
+                    &mut hidden,
+                    k,
+                    v,
+                    (
+                        &dense_block.w_gate,
+                        &dense_block.w_up,
+                        &dense_block.w_down,
+                        d_ff,
+                    ),
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    d,
+                    kv_len_base,
+                    n_new,
+                    max_ctx,
+                    cfg.n_layers,
+                    layer_idx,
+                    cfg.rms_eps,
+                    cfg.swa_window(layer_idx) as u32,
+                    cfg.attn_logit_softcapping.unwrap_or(0.0),
+                    hidden_on_sycl,
+                    true,
+                )
+            };
+            if sycl_ran {
+                hidden_on_sycl = true;
+                continue;
+            }
+            if hidden_on_sycl {
+                crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
+                hidden_on_sycl = false;
+            }
             // This layer runs on the host path. If a prior layer left `hidden`
             // resident on device, drain it first so the host body sees it.
             if hidden_dev_resident {
@@ -17827,60 +18267,44 @@ impl LlamaModel {
             }
 
             // ---- attention ----
-            // Stage 1 (per-token): pre-attention rmsnorm. Cheap and
-            // hard to batch across tokens cleanly, so it stays serial.
-            for i in 0..n_new {
-                let h_row = &hidden[i * d..(i + 1) * d];
-                let n_row = &mut h_norm[i * d..(i + 1) * d];
-                k::rmsnorm_f32_row(h_row, block.attn_norm(), n_row, cfg.rms_eps);
-            }
+            // The per-token stages (1, 3, 5, 7, 9) fan out across rows (`prefill_rows_*`).
+            // Stage 1 (per-token): pre-attention rmsnorm.
+            prefill_rows_rmsnorm(&hidden, block.attn_norm(), &mut h_norm, d, cfg.rms_eps);
             // Stage 2 (batched): Q / K / V projections in one kernel
             // launch each, instead of N per projection.
             matvec_tensor_batched_dispatch(block.w_q(), &h_norm, &mut q_buf, d_q, d, n_new);
             matvec_tensor_batched_dispatch(block.w_k(), &h_norm, &mut k_buf, d_kv, d, n_new);
             matvec_tensor_batched_dispatch(block.w_v(), &h_norm, &mut v_buf, d_kv, d, n_new);
-            // Stage 3 (per-token): bias add + RoPE — both depend on
-            // per-token position, so they stay serial. q_buf/k_buf/v_buf
-            // are separate Vecs, so three mutable disjoint borrows
-            // (one per token slice) coexist without conflict.
-            for i in 0..n_new {
-                let q_row = &mut q_buf[i * d_q..(i + 1) * d_q];
-                let k_row = &mut k_buf[i * d_kv..(i + 1) * d_kv];
-                let v_row = &mut v_buf[i * d_kv..(i + 1) * d_kv];
-                if let Some(bq) = block.b_q() {
-                    k::add_inplace_f32(q_row, bq);
-                }
-                if let Some(bk) = block.b_k() {
-                    k::add_inplace_f32(k_row, bk);
-                }
-                if let Some(bv) = block.b_v() {
-                    k::add_inplace_f32(v_row, bv);
-                }
-                // Qwen3 per-head Q/K RMSNorm, before RoPE. No-op (two
-                // Option checks) on every non-Qwen3 arch.
-                apply_qk_head_norm(
-                    block.q_norm(),
-                    block.k_norm(),
-                    q_row,
-                    k_row,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    cfg.rms_eps,
-                );
-                // RoPE position: sequential for ordinary prefill; the tree
-                // node's DEPTH for tree verify (siblings share a position), so a
-                // chain tree (`depths[i] == i`) matches the sequential path.
-                let pos_i = match &tree {
+            // Stage 3 (per-token): bias add + q/k head norm + RoPE. RoPE position:
+            // sequential for ordinary prefill; the tree node's DEPTH for tree verify
+            // (siblings share a position), so a chain tree (`depths[i] == i`) matches the
+            // sequential path. Same neox/half-split convention as forward_one (scaled
+            // table applied for rope-scaled models, byte-identical theta otherwise).
+            let tree_ref = tree.as_ref();
+            let rope = |q_row: &mut [f32], k_row: &mut [f32], i: usize| {
+                let pos_i = match tree_ref {
                     Some(t) => kv_len_base as u32 + t.depths[i],
                     None => (kv_len_base + i) as u32,
                 };
-                // Same neox/half-split convention as forward_one; batched
-                // prefill stays on the CPU path (scaled table applied for
-                // rope-scaled models, byte-identical theta otherwise).
                 self.rope_inplace(q_row, n_heads, head_dim, pos_i);
                 self.rope_inplace(k_row, n_kv_heads, head_dim, pos_i);
-            }
+            };
+            prefill_rows_qkv_post(
+                &mut q_buf,
+                &mut k_buf,
+                &mut v_buf,
+                [
+                    block.b_q().map(|b| b.as_slice()),
+                    block.b_k().map(|b| b.as_slice()),
+                    block.b_v().map(|b| b.as_slice()),
+                ],
+                (block.q_norm(), block.k_norm()),
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                cfg.rms_eps,
+                &rope,
+            );
 
             // KV write + attention — delegated to the dtype's BatchedKv impl
             // (quantize-on-write + dequantize-on-attend). The D1b per-layer SWA
@@ -17912,15 +18336,14 @@ impl LlamaModel {
             // Stage 4 (batched): output projection in one kernel.
             matvec_tensor_batched_dispatch(block.w_o(), &attn_out, &mut attn_proj, d, d_q, n_new);
             // Stage 5 (per-token): residual add + post-attn rmsnorm.
-            for i in 0..n_new {
-                let proj_row = &attn_proj[i * d..(i + 1) * d];
-                let h_row = &mut hidden[i * d..(i + 1) * d];
-                if !skip_attn_enabled() {
-                    k::add_inplace_f32(h_row, proj_row);
-                }
-                let n_row = &mut h_norm[i * d..(i + 1) * d];
-                k::rmsnorm_f32_row(h_row, block.ffn_norm(), n_row, cfg.rms_eps);
-            }
+            prefill_rows_add_rmsnorm(
+                (!skip_attn_enabled()).then_some(attn_proj.as_slice()),
+                &mut hidden,
+                block.ffn_norm(),
+                &mut h_norm,
+                d,
+                cfg.rms_eps,
+            );
             // Stage 6-8: FFN. Dense path matvec-batches gate/up/down
             // across all `n_new` tokens; MoE path loops `moe_ffn_one_into`
             // per-token because each token routes to a different
@@ -17980,12 +18403,7 @@ impl LlamaModel {
                     n_new,
                 );
                 // Stage 7 (per-token): silu_mul element-wise op.
-                for i in 0..n_new {
-                    let g_row = &gate_buf[i * d_ff..(i + 1) * d_ff];
-                    let u_row = &up_buf[i * d_ff..(i + 1) * d_ff];
-                    let f_row = &mut ffn_buf[i * d_ff..(i + 1) * d_ff];
-                    k::silu_mul_f32(g_row, u_row, f_row);
-                }
+                prefill_rows_silu_mul(&gate_buf, &up_buf, &mut ffn_buf, d_ff);
                 // Stage 8 (batched): FFN down projection.
                 matvec_tensor_batched_dispatch(
                     &dense_block.w_down,
@@ -17998,11 +18416,7 @@ impl LlamaModel {
             }
             // Stage 9 (per-token): residual add for FFN output.
             if !skip_ffn_enabled() {
-                for i in 0..n_new {
-                    let h_row = &mut hidden[i * d..(i + 1) * d];
-                    let o_row = &ffn_out[i * d..(i + 1) * d];
-                    k::add_inplace_f32(h_row, o_row);
-                }
+                prefill_rows_add(&mut hidden, &ffn_out, d);
             }
 
             // Update kv.seq_len to reflect that this layer's K/V is
@@ -18016,6 +18430,9 @@ impl LlamaModel {
         // — drain it to host before the final norm / LM head read it.
         if hidden_dev_resident {
             crate::accel::fetch_resident_prefill_hidden_cuda_f32(&mut hidden, n_new, d);
+        }
+        if hidden_on_sycl {
+            crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
         }
         rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 4);
         kv.seq_len = kv.seq_len.max(kv_len_base + n_new);
@@ -18031,6 +18448,7 @@ impl LlamaModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match mode {
+            LmHeadMode::Last(out) if crate::accel::bench_prefill_no_head() => out.fill(0.0),
             LmHeadMode::Last(out) => {
                 let last_off = (n_new - 1) * d;
                 let last_hidden = &hidden[last_off..last_off + d];
@@ -18178,46 +18596,34 @@ impl LlamaModel {
             // path for layers past the `[inference].n_gpu_layers`
             // cutoff.
             crate::accel::set_current_layer_idx(layer_idx as u32);
-            // Stage 1 (per-token): pre-attention rmsnorm.
-            for i in 0..n_new {
-                let h_row = &hidden[i * d..(i + 1) * d];
-                let n_row = &mut h_norm[i * d..(i + 1) * d];
-                k::rmsnorm_f32_row(h_row, &block.attn_norm, n_row, cfg.rms_eps);
-            }
+            // Stage 1 (per-token): pre-attention rmsnorm (rows fan out, `prefill_rows_*`).
+            prefill_rows_rmsnorm(&hidden, &block.attn_norm, &mut h_norm, d, cfg.rms_eps);
             // Stage 2 (batched): Q / K / V projections.
             matvec_tensor_batched_dispatch(&block.w_q, &h_norm, &mut q_buf, d_q, d, n_new);
             matvec_tensor_batched_dispatch(&block.w_k, &h_norm, &mut k_buf, d_kv, d, n_new);
             matvec_tensor_batched_dispatch(&block.w_v, &h_norm, &mut v_buf, d_kv, d, n_new);
-            // Stage 3 (per-token): bias add + RoPE.
-            for i in 0..n_new {
-                let q_row = &mut q_buf[i * d_q..(i + 1) * d_q];
-                let k_row = &mut k_buf[i * d_kv..(i + 1) * d_kv];
-                let v_row = &mut v_buf[i * d_kv..(i + 1) * d_kv];
-                if let Some(bq) = &block.b_q {
-                    k::add_inplace_f32(q_row, bq);
-                }
-                if let Some(bk) = &block.b_k {
-                    k::add_inplace_f32(k_row, bk);
-                }
-                if let Some(bv) = &block.b_v {
-                    k::add_inplace_f32(v_row, bv);
-                }
-                // Qwen3 per-head Q/K RMSNorm, before RoPE. No-op on
-                // every non-Qwen3 arch (q_norm/k_norm are None).
-                apply_qk_head_norm(
-                    block.q_norm.as_deref(),
-                    block.k_norm.as_deref(),
-                    q_row,
-                    k_row,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    cfg.rms_eps,
-                );
+            // Stage 3 (per-token): bias add + q/k head norm + RoPE.
+            let rope = |q_row: &mut [f32], k_row: &mut [f32], i: usize| {
                 let pos_i = (kv_len_base + i) as u32;
                 self.rope_inplace(q_row, n_heads, head_dim, pos_i);
                 self.rope_inplace(k_row, n_kv_heads, head_dim, pos_i);
-            }
+            };
+            prefill_rows_qkv_post(
+                &mut q_buf,
+                &mut k_buf,
+                &mut v_buf,
+                [
+                    block.b_q.as_deref(),
+                    block.b_k.as_deref(),
+                    block.b_v.as_deref(),
+                ],
+                (block.q_norm.as_deref(), block.k_norm.as_deref()),
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                cfg.rms_eps,
+                &rope,
+            );
 
             // Paged write: append each new token's K/V row to the
             // cache through the page indirection. Cache bumps
@@ -18284,38 +18690,31 @@ impl LlamaModel {
             // Stage 4 (batched): output projection.
             matvec_tensor_batched_dispatch(&block.w_o, &attn_out, &mut attn_proj, d, d_q, n_new);
             // Stage 5 (per-token): residual add + post-attn rmsnorm.
-            for i in 0..n_new {
-                let proj_row = &attn_proj[i * d..(i + 1) * d];
-                let h_row = &mut hidden[i * d..(i + 1) * d];
-                if !skip_attn_enabled() {
-                    k::add_inplace_f32(h_row, proj_row);
-                }
-                let n_row = &mut h_norm[i * d..(i + 1) * d];
-                k::rmsnorm_f32_row(h_row, &block.ffn_norm, n_row, cfg.rms_eps);
-            }
+            prefill_rows_add_rmsnorm(
+                (!skip_attn_enabled()).then_some(attn_proj.as_slice()),
+                &mut hidden,
+                &block.ffn_norm,
+                &mut h_norm,
+                d,
+                cfg.rms_eps,
+            );
             // Stage 6 (batched): FFN gate + up.
             matvec_tensor_batched_dispatch(&block.w_gate, &h_norm, &mut gate_buf, d_ff, d, n_new);
             matvec_tensor_batched_dispatch(&block.w_up, &h_norm, &mut up_buf, d_ff, d, n_new);
             // Stage 7 (per-token): silu_mul.
-            for i in 0..n_new {
-                let g_row = &gate_buf[i * d_ff..(i + 1) * d_ff];
-                let u_row = &up_buf[i * d_ff..(i + 1) * d_ff];
-                let f_row = &mut ffn_buf[i * d_ff..(i + 1) * d_ff];
-                k::silu_mul_f32(g_row, u_row, f_row);
-            }
+            prefill_rows_silu_mul(&gate_buf, &up_buf, &mut ffn_buf, d_ff);
             // Stage 8 (batched): FFN down.
             matvec_tensor_batched_dispatch(&block.w_down, &ffn_buf, &mut ffn_out, d, d_ff, n_new);
             // Stage 9 (per-token): residual add for FFN output.
             if !skip_ffn_enabled() {
-                for i in 0..n_new {
-                    let h_row = &mut hidden[i * d..(i + 1) * d];
-                    let o_row = &ffn_out[i * d..(i + 1) * d];
-                    k::add_inplace_f32(h_row, o_row);
-                }
+                prefill_rows_add(&mut hidden, &ffn_out, d);
             }
         }
 
         // Final norm + LM head on the last token only.
+        if crate::accel::bench_prefill_no_head() {
+            return vec![0f32; cfg.vocab_size];
+        }
         let last_off = (n_new - 1) * d;
         let last_hidden = &hidden[last_off..last_off + d];
         let mut final_norm = vec![0f32; d];

@@ -56,6 +56,9 @@ EXPORTS
     rsl_add_rmsnorm_f32_usm
     rsl_decode_attn_block_usm
     rsl_decode_block_drain
+    rsl_prefill_block_usm
+    rsl_prefill_block_fetch_hidden
+    rsl_block_gemm_probe_usm
     rsl_flash_attn_decode_usm
     rsl_flash_attn_decode_paged_usm
     rsl_flash_attn_decode_v2_usm

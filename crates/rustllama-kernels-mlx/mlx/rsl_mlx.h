@@ -223,7 +223,8 @@ int rsl_mlx_embedding_lookup_f32(rsl_mlx_stream *s, const float *table,
 int rsl_mlx_flash_attn_decode_f32(rsl_mlx_stream *s, const float *q,
                                   const float *k, const float *v, float *out,
                                   int n_heads, int n_kv_heads, int head_dim,
-                                  int max_ctx, int kv_len);
+                                  int max_ctx, int kv_len,
+                                  int window, float softcap);
 
 /* GPU paged attention (Phase F): block-table flash-decode against the whole-pool
  * F32 device mirror. K/V read from `kv_pool` (byte-identical geometry to the host
@@ -245,7 +246,8 @@ int rsl_mlx_flash_attn_decode_paged_f32(rsl_mlx_stream *s, const float *q,
 int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
                                    const float *k, const float *v, float *out,
                                    int n_heads, int n_kv_heads, int head_dim,
-                                   int max_ctx, int kv_len_base, int n_new);
+                                   int max_ctx, int kv_len_base, int n_new,
+                                  int window, float softcap);
 
 /* Quantized-KV FlashAttention: F32 Q / F32 out, packed K/V dequantized on
  * the fly (byte-exact ports of the CPU reference kernels). Same shapes as
@@ -263,71 +265,85 @@ int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
 int rsl_mlx_flash_attn_decode_q4_0(rsl_mlx_stream *s, const float *q,
                                    const void *k_packed, const void *v_packed,
                                    float *out, int n_heads, int n_kv_heads,
-                                   int head_dim, int max_ctx, int kv_len);
+                                   int head_dim, int max_ctx, int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_q4_0(rsl_mlx_stream *s, const float *q,
                                     const void *k_packed, const void *v_packed,
                                     float *out, int n_heads, int n_kv_heads,
                                     int head_dim, int max_ctx,
-                                    int kv_len_base, int n_new);
+                                    int kv_len_base, int n_new,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_decode_nvfp4(rsl_mlx_stream *s, const float *q,
                                     const void *k_packed, const void *v_packed,
                                     float *out, int n_heads, int n_kv_heads,
-                                    int head_dim, int max_ctx, int kv_len);
+                                    int head_dim, int max_ctx, int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_nvfp4(rsl_mlx_stream *s, const float *q,
                                      const void *k_packed, const void *v_packed,
                                      float *out, int n_heads, int n_kv_heads,
                                      int head_dim, int max_ctx,
-                                     int kv_len_base, int n_new);
+                                     int kv_len_base, int n_new,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_decode_mxfp4(rsl_mlx_stream *s, const float *q,
                                     const void *k_packed, const void *v_packed,
                                     float *out, int n_heads, int n_kv_heads,
-                                    int head_dim, int max_ctx, int kv_len);
+                                    int head_dim, int max_ctx, int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_mxfp4(rsl_mlx_stream *s, const float *q,
                                      const void *k_packed, const void *v_packed,
                                      float *out, int n_heads, int n_kv_heads,
                                      int head_dim, int max_ctx,
-                                     int kv_len_base, int n_new);
+                                     int kv_len_base, int n_new,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_decode_mxfp6(rsl_mlx_stream *s, const float *q,
                                     const void *k_packed, const void *v_packed,
                                     float *out, int n_heads, int n_kv_heads,
-                                    int head_dim, int max_ctx, int kv_len);
+                                    int head_dim, int max_ctx, int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_mxfp6(rsl_mlx_stream *s, const float *q,
                                      const void *k_packed, const void *v_packed,
                                      float *out, int n_heads, int n_kv_heads,
                                      int head_dim, int max_ctx,
-                                     int kv_len_base, int n_new);
+                                     int kv_len_base, int n_new,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_decode_mxfp8(rsl_mlx_stream *s, const float *q,
                                     const void *k_packed, const void *v_packed,
                                     float *out, int n_heads, int n_kv_heads,
-                                    int head_dim, int max_ctx, int kv_len);
+                                    int head_dim, int max_ctx, int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_mxfp8(rsl_mlx_stream *s, const float *q,
                                      const void *k_packed, const void *v_packed,
                                      float *out, int n_heads, int n_kv_heads,
                                      int head_dim, int max_ctx,
-                                     int kv_len_base, int n_new);
+                                     int kv_len_base, int n_new,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_decode_tq(rsl_mlx_stream *s, const float *q,
                                  const void *k_packed, const void *v_packed,
                                  const float *k_scales, const float *v_scales,
                                  int bits, float *out, int n_heads,
                                  int n_kv_heads, int head_dim, int max_ctx,
-                                 int kv_len);
+                                 int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_tq(rsl_mlx_stream *s, const float *q,
                                   const void *k_packed, const void *v_packed,
                                   const float *k_scales, const float *v_scales,
                                   int bits, float *out, int n_heads,
                                   int n_kv_heads, int head_dim, int max_ctx,
-                                  int kv_len_base, int n_new);
+                                  int kv_len_base, int n_new,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_decode_q8_0(rsl_mlx_stream *s, const float *q,
                                    const void *k_packed, const void *v_packed,
                                    const float *k_scales, const float *v_scales,
                                    float *out, int n_heads, int n_kv_heads,
-                                   int head_dim, int max_ctx, int kv_len);
+                                   int head_dim, int max_ctx, int kv_len,
+                                  int window, float softcap);
 int rsl_mlx_flash_attn_prefill_q8_0(rsl_mlx_stream *s, const float *q,
                                     const void *k_packed, const void *v_packed,
                                     const float *k_scales, const float *v_scales,
                                     float *out, int n_heads, int n_kv_heads,
                                     int head_dim, int max_ctx,
-                                    int kv_len_base, int n_new);
+                                    int kv_len_base, int n_new,
+                                  int window, float softcap);
 
 /* Greedy argmax over `vocab` F32 logits; writes chosen index to out_idx[0]
  * (lowest index on ties). */
@@ -346,10 +362,14 @@ int rsl_mlx_argmax_f32(rsl_mlx_stream *s, const float *logits, int vocab,
  * Optional fused dense SwiGLU FFN (gate/up/down + d_ff): when supplied (non-null
  * + d_ff>0) the whole DENSE layer's decode runs in the ONE command buffer and
  * *ffn_ran is set to 1 (caller skips the host FFN); otherwise attention-only
- * (the caller runs the host FFN). F32 KV mirror only; no Qwen3 q/k head-norm (no
- * MLX kernel). wq/wk/wv/wo + wg/wu/wd + k_mirror/v_mirror are DEVICE pointers;
- * attn_norm/ffn_norm/inv_freq + hidden/h_norm2/k_row/v_row are HOST f32.
- * kq/kk/kv_kind/ko + kg/ku/kd are weight format codes (0=Q4_K, 1=Q8_0).
+ * (the caller runs the host FFN). F32 KV mirror only. q_norm/k_norm (Qwen3 per-head
+ * RMSNorm, head_dim each) and bq/bk/bv (q/k/v biases) are optional HOST f32 (null =
+ * absent), applied bias -> head norm -> RoPE. wq/wk/wv/wo + wg/wu/wd +
+ * k_mirror/v_mirror are DEVICE pointers; attn_norm/ffn_norm/inv_freq +
+ * hidden/h_norm2/k_row/v_row are HOST f32. kq/kk/kv_kind/ko + kg/ku/kd are weight
+ * format codes (mlx_block_matvec_kernel: 0 Q4_K, 1 Q8_0, 2 Q6_K, 3 Q4_0, 4 Q5_K, 5 Q5_0,
+ * 6 Q4_1, 7 Q5_1, 8 Q2_K, 9 Q3_K, 10 IQ4_NL, 11 IQ4_XS, 12 IQ3_S, 13 IQ3_XXS,
+ * 14 IQ2_XXS, 15 IQ2_XS, 16 IQ2_S, 17 IQ1_S, 18 IQ1_M).
  * k_mirror/v_mirror are the layer's persistent F32 KV buffers, seeded with rows
  * [0, pos). ffn_ran may be null. */
 int rsl_mlx_decode_attn_block_f32(rsl_mlx_stream *s,
@@ -362,17 +382,32 @@ int rsl_mlx_decode_attn_block_f32(rsl_mlx_stream *s,
                                   const void *wd_dev, int kd,
                                   int d_ff, int *ffn_ran,
                                   const float *attn_norm, const float *ffn_norm,
-                                  const float *inv_freq, float *hidden,
+                                  const float *inv_freq,
+                                  const float *q_norm, const float *k_norm,
+                                  const float *bq, const float *bk, const float *bv,
+                                  float *hidden,
                                   float *h_norm2, float *k_row, float *v_row,
                                   void *k_mirror, void *v_mirror,
                                   int n_heads, int n_kv_heads, int head_dim,
                                   int d_model, int pos, int max_ctx, int kv_len,
-                                  float rms_eps);
+                                  float rms_eps, int window, float softcap);
 
 /* Consume + reset this thread's kernel error latch (mirrors the CUDA/SYCL
  * crates' per-thread error tracking so the Rust wrapper can fall back to
  * CPU on a kernel failure). Returns the count since the last consume. */
 int rsl_mlx_consume_error_count(void);
+
+/* Fast kernels (mlx/rsl_mlx_fast.metal, an optional metallib of their own). The mask
+ * picks which run: bit f = the decode matvec of format f, bit 8 + f = the prefill GEMM;
+ * formats 0 Q4_K, 1 Q6_K, 2 Q8_0, 3 Q4_0. `available` = the pipelines that build on the
+ * stream's device, as a mask in the same layout. `matvec`: out[N, M] = W . x^T (N == 1 the decode
+ * kernel, N > 1 the simdgroup GEMM); 0 = ran, 1 = not taken (run the base kernel),
+ * -1 = GPU failure (latched). */
+void rsl_mlx_fast_set_mask(int mask);
+int rsl_mlx_fast_get_mask(void);
+int rsl_mlx_fast_available(rsl_mlx_stream *s);
+int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, const float *x,
+                        float *out, int M, int K, int N);
 
 #ifdef __cplusplus
 }

@@ -305,10 +305,20 @@ pub async fn completions(
     // The full context = documents prepended to the query. Every existing
     // generation arm uses this unchanged (documents become plain context); only
     // the CacheBlend arm splits it back into (chunks, query) to reuse chunk KV.
+    // A BOS the query got leads the whole context, ahead of the documents.
+    let lead_bos = tokenizer
+        .bos_token_id()
+        .filter(|b| tokenizer.add_bos_token() && query_ids.first() == Some(b));
+    let query_ids: Vec<u32> = if doc_chunks.is_empty() || lead_bos.is_none() {
+        query_ids
+    } else {
+        query_ids[1..].to_vec()
+    };
     let prompt_ids: Vec<u32> = if doc_chunks.is_empty() {
         query_ids.clone()
     } else {
-        let mut v: Vec<u32> = doc_chunks.iter().flatten().map(|&t| t as u32).collect();
+        let mut v: Vec<u32> = lead_bos.into_iter().collect();
+        v.extend(doc_chunks.iter().flatten().map(|&t| t as u32));
         v.extend_from_slice(&query_ids);
         v
     };
@@ -851,8 +861,17 @@ fn build_prompt_ids(
     prompt: &str,
     suffix: Option<&str>,
 ) -> Result<Vec<u32>, String> {
+    // BOS leads the prompt where the model's tokenizer asks for one
+    // (`tokenizer.ggml.add_bos_token` — Llama 3, Mistral, Gemma; not Qwen), as a
+    // llama.cpp server's completion does: without it a Llama completion continued a
+    // different text.
+    let bos = tokenizer
+        .bos_token_id()
+        .filter(|_| tokenizer.add_bos_token());
     match suffix {
-        None => tokenizer.encode(prompt, false).map_err(|e| e.to_string()),
+        None => tokenizer
+            .encode(prompt, tokenizer.add_bos_token())
+            .map_err(|e| e.to_string()),
         Some(suffix_text) => {
             let fim = tokenizer.fim_tokens().ok_or_else(|| {
                 "model tokenizer has no Fill-In-Middle special tokens; cannot honor `suffix`. \
@@ -863,7 +882,8 @@ fn build_prompt_ids(
             let suffix_ids = tokenizer
                 .encode(suffix_text, false)
                 .map_err(|e| e.to_string())?;
-            let mut ids = Vec::with_capacity(prefix_ids.len() + suffix_ids.len() + 3);
+            let mut ids = Vec::with_capacity(prefix_ids.len() + suffix_ids.len() + 4);
+            ids.extend(bos);
             ids.push(fim.prefix);
             ids.extend_from_slice(&prefix_ids);
             ids.push(fim.suffix);
@@ -1535,7 +1555,7 @@ mod tests {
         let (tok, path) = fim_tokenizer("plain");
         let prompt = "<tok_5> <tok_6>";
         let got = build_prompt_ids(&tok, prompt, None).expect("build");
-        let expected = tok.encode(prompt, false).expect("encode");
+        let expected = tok.encode(prompt, tok.add_bos_token()).expect("encode");
         assert_eq!(got, expected);
         let _ = std::fs::remove_file(&path);
     }

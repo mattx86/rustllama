@@ -287,6 +287,7 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
         Dtype::IQ4_XSRaw => Some(q8act::Fmt::IQ4XS),
         Dtype::Q3_KRaw => Some(q8act::Fmt::Q3K),
         Dtype::Q2_KRaw => Some(q8act::Fmt::Q2K),
+        Dtype::IQ3_SRaw => Some(q8act::Fmt::IQ3S),
         _ => None,
     }
 }
@@ -631,7 +632,7 @@ mod matvec_parallel_parity {
         let cases: [&[(Fmt, usize)]; 4] = [
             &[(Fmt::Q4K, 2048), (Fmt::Q4K, 1024), (Fmt::Q6K, 1022)],
             &[(Fmt::Q8_0, 37), (Fmt::Q4_0, 18)],
-            &[(Fmt::IQ4XS, 3000), (Fmt::Q2K, 3001)],
+            &[(Fmt::IQ4XS, 3000), (Fmt::Q2K, 3001), (Fmt::IQ3S, 37)],
             &[
                 (Fmt::Q8_0, 600),
                 (Fmt::Q4K, 260),
@@ -12827,8 +12828,12 @@ pub fn rope_shift_inplace(x: &mut [f32], n_heads: usize, head_dim: usize, shift:
 }
 
 /// Shared cos/sin → rotate dispatch for the NeoX RoPE variants (AVX2 → NEON →
-/// scalar). `cs` is the interleaved `[cos0,sin0,cos1,sin1,…]` slab.
-fn rope_apply_cs(x: &mut [f32], n_heads: usize, head_dim: usize, half: usize, cs: &[f32]) {
+/// scalar). `cs` is the interleaved `[cos0,sin0,cos1,sin1,…]` slab. Public so a caller
+/// holding a position's slab already (the model's per-position cache) rotates by it
+/// without recomputing the trig — the same bits as the variant that built the slab.
+pub fn rope_apply_cs(x: &mut [f32], n_heads: usize, head_dim: usize, half: usize, cs: &[f32]) {
+    debug_assert_eq!(x.len(), n_heads * head_dim);
+    debug_assert_eq!(cs.len(), 2 * half);
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {

@@ -683,13 +683,14 @@ impl PagedBatchEngine {
         // twin in `inference.rs`.
         if let Some(lora_path) = lora {
             let lgguf = Gguf::open(lora_path)?;
-            let adapter = rustllama_models::lora::LoraAdapter::from_gguf(&lgguf, "default")
+            let mut adapter = rustllama_models::lora::LoraAdapter::from_gguf(&lgguf, "default")
                 .map_err(|e| {
                     ContiguousEngineError::Other(format!(
                         "LoRA adapter load failed ({}): {e}",
                         lora_path.display()
                     ))
                 })?;
+            adapter.align_to_base(&model.cfg);
             let stats = model.weights.merge_lora(&adapter);
             tracing::info!(
                 adapter = %lora_path.display(),
@@ -1122,8 +1123,9 @@ impl PagedBatchEngine {
         path: &Path,
     ) -> Result<usize, ContiguousEngineError> {
         let g = Gguf::open(path)?;
-        let adapter = rustllama_models::lora::LoraAdapter::from_gguf(&g, name)
+        let mut adapter = rustllama_models::lora::LoraAdapter::from_gguf(&g, name)
             .map_err(|e| ContiguousEngineError::Other(format!("LoRA adapter load failed: {e}")))?;
+        adapter.align_to_base(&self.model.cfg);
         let n = adapter.len();
         let mut reg = self
             .lora

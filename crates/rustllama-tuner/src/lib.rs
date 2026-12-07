@@ -278,6 +278,13 @@ pub const VERDICT_GEMM_Q8_0_64X128_FASTER: &str = "gemm:q8_0_w8a8_tc_64x128_fast
 /// perf gate, so it auto-enables only where correct AND faster than the f32
 /// matvec. The decode twin of [`VERDICT_GEMM_Q4K_W8A8_TC`].
 pub const VERDICT_MATVEC_Q4K_W4A8: &str = "matvec:q4_k_w4a8";
+/// Generic-format W8A8 decode matvec, per format: `matvec:gen_w8a8:<fmt>` (`q3_k`,
+/// `q2_k`, `iq3_s`). The activation int8 with one scale a 128 elements (each lane's 16
+/// weights of a super-block lie in one 128-half, so a row's super-block is ONE integer
+/// dot by DP4A); LOSSY — passes where it matches the fair per-128 W8A8 reference, its
+/// fused / accumulating / mixed launches are bit-identical to the separate ones, AND it
+/// is faster than the f32 generic MMVQ.
+pub const VERDICT_MATVEC_GEN_W8A8_PREFIX: &str = "matvec:gen_w8a8:";
 /// Per-system decode choice: the 4-rows-per-block Q4_K MMVQ body (LOSSLESS — reuses
 /// each loaded f32 activation across 4 weight rows, bit-identical to the 2-row body but
 /// with half the L1 activation traffic per weight byte) vs the 2-row default. Perf-only
@@ -373,6 +380,25 @@ pub const VERDICT_ATTN_PAGED_DECODE_MLX: &str = "attn:paged_decode_mlx";
 /// the per-op SYCL path on THIS device+model (fail-closed off otherwise). Read by
 /// `accel::dev_attn_sycl_enabled`; f32-KV-only + no-Qwen3-head-norm at dispatch.
 pub const VERDICT_ATTN_DEV_RESIDENT_BLOCK_SYCL: &str = "attn:dev_resident_block_sycl";
+
+/// The SYCL device-resident PREFILL layer block (`rsl_prefill_block_usm`: a dense
+/// layer's tiled GEMMs, qkv post, flash prefill over the f16 mirror and SwiGLU FFN on
+/// one in-order chain, one wait a layer) — CORRECTNESS, banked by
+/// `tune --validate-kernels` from the `doctor --sycl-parity` probe of the same name
+/// (the residual delta of two layers over a chunk with a seeded history, vs the CPU
+/// reference; resident-across-layers bit-identical to host round trips).
+pub const VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL: &str = "attn:dev_prefill_block_sycl";
+
+/// The same block's PERF verdict: `tune --dev-prefill` on a SYCL GPU, set where the
+/// block's prefill beat the host prefill path by the clear-win margin. The dispatch
+/// (`accel::sycl_prefill_block_enabled`) needs both.
+pub const VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL: &str = "prefill:dev_resident_block_sycl";
+
+/// The same block with its GEMMs in W8A8 (activations int8 per 32, dp4a) — LOSSY, so
+/// graded by its probe against the f32 reference fed the same int8 round-tripped
+/// activations, and set only where it also ran faster than the f32 GEMMs at a
+/// 128-token chunk. `accel::sycl_prefill_w8a8_enabled` reads it (fail-closed).
+pub const VERDICT_ATTN_DEV_PREFILL_BLOCK_W8A8_SYCL: &str = "attn:dev_prefill_block_w8a8_sycl";
 /// CUDA-graph twin of [`VERDICT_ATTN_DEV_RESIDENT_BLOCK`] (Feature 1b) — the #2
 /// device-resident DECODE attention block captured into a `cudaGraph` and
 /// replayed as ONE launch, instead of the eager block's per-op kernel

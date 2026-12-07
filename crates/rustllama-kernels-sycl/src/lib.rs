@@ -385,6 +385,72 @@ mod imp {
             kv_stride: *mut i64,
         ) -> c_int;
 
+        // Device-resident PREFILL layer block (see `prefill_block_usm_raw`).
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn rsl_prefill_block_usm(
+            s: *mut rsl_stream,
+            wq_usm: *const std::ffi::c_void,
+            kq: c_int,
+            wk_usm: *const std::ffi::c_void,
+            kk: c_int,
+            wv_usm: *const std::ffi::c_void,
+            kv_kind: c_int,
+            wo_usm: *const std::ffi::c_void,
+            ko: c_int,
+            wg_usm: *const std::ffi::c_void,
+            kg: c_int,
+            wu_usm: *const std::ffi::c_void,
+            ku: c_int,
+            wd_usm: *const std::ffi::c_void,
+            kd: c_int,
+            d_ff: c_int,
+            attn_norm: *const f32,
+            ffn_norm: *const f32,
+            inv_freq: *const f32,
+            q_norm: *const f32,
+            k_norm: *const f32,
+            b_q: *const f32,
+            b_k: *const f32,
+            b_v: *const f32,
+            hidden: *mut f32,
+            k_cache: *mut f32,
+            v_cache: *mut f32,
+            k_mirror: *mut u16,
+            v_mirror: *mut u16,
+            n_heads: c_int,
+            n_kv_heads: c_int,
+            head_dim: c_int,
+            d_model: c_int,
+            kv_len_base: c_int,
+            n_new: c_int,
+            max_ctx: c_int,
+            rms_eps: f32,
+            window: c_int,
+            softcap: f32,
+            flags: c_int,
+        ) -> c_int;
+
+        // Read back the residual the prefill block kept (see `prefill_block_fetch_hidden`).
+        pub(super) fn rsl_prefill_block_fetch_hidden(
+            s: *mut rsl_stream,
+            hidden: *mut f32,
+            n_elems: i64,
+        ) -> c_int;
+
+        // One prefill-block GEMM for a weight code (see `block_gemm_probe_usm_raw`).
+        pub(super) fn rsl_block_gemm_probe_usm(
+            s: *mut rsl_stream,
+            kind: c_int,
+            w_usm: *const u8,
+            x_usm: *const f32,
+            out_usm: *mut f32,
+            m: c_int,
+            k: c_int,
+            n: c_int,
+            w8a8: c_int,
+            iters: c_int,
+        ) -> c_int;
+
         pub(super) fn rsl_flash_attn_decode_v2_usm(
             s: *mut rsl_stream,
             q_usm: *const u16,
@@ -7086,6 +7152,192 @@ pub unsafe fn decode_block_drain(
     let ok = imp::rsl_decode_block_drain(stream.raw, hp, d, &mut base, &mut stride);
     imp::consume_error()?;
     Ok((ok == 1).then_some((base, stride.max(0) as usize)))
+}
+
+/// One weight of a device-resident block: USM packed bytes + format code (0 = Q4_K,
+/// 1 = Q8_0, 2 = Q6_K).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockWeight {
+    pub ptr: *const std::ffi::c_void,
+    pub kind: i32,
+}
+
+/// A dense layer's weights for [`prefill_block_usm_raw`]: the attention projections,
+/// the SwiGLU FFN and its inner width.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillBlockWeights {
+    pub q: BlockWeight,
+    pub k: BlockWeight,
+    pub v: BlockWeight,
+    pub o: BlockWeight,
+    pub gate: BlockWeight,
+    pub up: BlockWeight,
+    pub down: BlockWeight,
+    pub d_ff: u32,
+}
+
+/// The shape of one [`prefill_block_usm_raw`] call: the attention geometry, the chunk
+/// (`n_new` tokens at positions `kv_len_base..`) and the caches' `max_ctx`.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillBlockShape {
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub d_model: u32,
+    pub kv_len_base: u32,
+    pub n_new: u32,
+    pub max_ctx: u32,
+    pub rms_eps: f32,
+    /// SWA window (0 = full causal) and Gemma2 attention-logit soft-cap (0 = off).
+    pub window: u32,
+    pub softcap: f32,
+}
+
+/// Run one DENSE layer (attention + SwiGLU FFN) over an `n_new`-token prefill chunk on
+/// the SYCL in-order queue with ONE wait (the C++ `rsl_prefill_block_usm`): rmsnorm, the
+/// q/k/v tiled GEMMs, bias / head norm / RoPE with the K / V rows written into the f16
+/// mirror, the tiled flash prefill over the mirror, the o GEMM, the residual add +
+/// norm, gate / up, SwiGLU and the down GEMM adding into the residual. The chunk's
+/// post-RoPE K and V rows go into the host caches at `kv_len_base..`. `Ok(false)` = the
+/// C++ side declined (a shape / format / alignment it does not take, an alloc failure)
+/// with nothing changed; `Err` = an FFI exception.
+///
+/// `hidden_resident`: the residual is the one the previous call KEPT on the device —
+/// `hidden` is not read. `keep_hidden`: leave the output residual on the device (not
+/// written to `hidden`) for the next layer; [`prefill_block_fetch_hidden`] reads it.
+/// `w8a8_codes`: bit `c` = run the GEMMs of the weights of block code `c` on int8
+/// activations (quantized per 32, dp4a) — LOSSY, for the caller's verdicts to allow
+/// (`attn:dev_prefill_block_w8a8_sycl` for Q4_K / Q8_0 / Q6_K, `gemm:w8a8_sycl:<fmt>`
+/// for the rest); a clear bit, or a format with no int8 form, runs the f32 GEMM.
+///
+/// # Safety
+///
+/// Every pointer must be live for the call: the weights USM packed bytes of their
+/// shapes (q `[n_heads·head_dim × d_model]`, k / v `[n_kv_heads·head_dim × d_model]`, o
+/// `[d_model × n_heads·head_dim]`, gate / up `[d_ff × d_model]`, down `[d_model × d_ff]`);
+/// `attn_norm` / `ffn_norm` `d_model`, `inv_freq` `head_dim/2` and the `extras` their
+/// sizes (host); `hidden` `n_new·d_model` (host); `k_cache` / `v_cache` the host
+/// head-major caches, `n_kv_heads·max_ctx·head_dim`; `k_mirror` / `v_mirror` the f16
+/// USM mirrors of the same size, rows `[0, kv_len_base)` seeded. The call waits before
+/// returning.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn prefill_block_usm_raw(
+    stream: &SyclStream,
+    w: &PrefillBlockWeights,
+    attn_norm: *const f32,
+    ffn_norm: *const f32,
+    inv_freq: *const f32,
+    extras: DecodeBlockExtras,
+    hidden: *mut f32,
+    k_cache: *mut f32,
+    v_cache: *mut f32,
+    k_mirror: *mut u16,
+    v_mirror: *mut u16,
+    shape: PrefillBlockShape,
+    hidden_resident: bool,
+    keep_hidden: bool,
+    w8a8_codes: u32,
+) -> Result<bool> {
+    use std::os::raw::c_int;
+    let ran = imp::rsl_prefill_block_usm(
+        stream.raw,
+        w.q.ptr,
+        w.q.kind as c_int,
+        w.k.ptr,
+        w.k.kind as c_int,
+        w.v.ptr,
+        w.v.kind as c_int,
+        w.o.ptr,
+        w.o.kind as c_int,
+        w.gate.ptr,
+        w.gate.kind as c_int,
+        w.up.ptr,
+        w.up.kind as c_int,
+        w.down.ptr,
+        w.down.kind as c_int,
+        w.d_ff as c_int,
+        attn_norm,
+        ffn_norm,
+        inv_freq,
+        extras.q_norm,
+        extras.k_norm,
+        extras.b_q,
+        extras.b_k,
+        extras.b_v,
+        hidden,
+        k_cache,
+        v_cache,
+        k_mirror,
+        v_mirror,
+        shape.n_heads as c_int,
+        shape.n_kv_heads as c_int,
+        shape.head_dim as c_int,
+        shape.d_model as c_int,
+        shape.kv_len_base as c_int,
+        shape.n_new as c_int,
+        shape.max_ctx as c_int,
+        shape.rms_eps,
+        shape.window as c_int,
+        shape.softcap,
+        (hidden_resident as c_int)
+            | ((keep_hidden as c_int) << 1)
+            | (((w8a8_codes & 0x1FFF) as c_int) << 8),
+    );
+    imp::consume_error()?;
+    Ok(ran == 1)
+}
+
+/// One prefill-block GEMM for block weight code `kind` (`sycl_block_weight_kind`'s codes),
+/// exactly as [`prefill_block_usm_raw`] runs it — for the parity / perf probes:
+/// `out[n·m + r] = Σ_j W[r, j]·x[n·k + j]` on the tiled f32 GEMM, or (`w8a8`) with `x`
+/// quantized per 32 and the int8 GEMM. `iters` runs back to back, then one wait.
+/// `Ok(false)` = declined (a code / shape / alignment the block would not take, or
+/// `w8a8` for a format with no int8 form).
+///
+/// # Safety
+///
+/// `w` must be USM packed bytes of an `[m × k]` matrix of that format, `x` USM
+/// `n·k` floats and `out` USM `n·m` floats, all live on `stream` for the call.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn block_gemm_probe_usm_raw(
+    stream: &SyclStream,
+    kind: i32,
+    w: *const u8,
+    x: *const f32,
+    out: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    w8a8: bool,
+    iters: u32,
+) -> Result<bool> {
+    use std::os::raw::c_int;
+    let ran = imp::rsl_block_gemm_probe_usm(
+        stream.raw,
+        kind as c_int,
+        w,
+        x,
+        out,
+        m as c_int,
+        k as c_int,
+        n as c_int,
+        w8a8 as c_int,
+        iters.max(1) as c_int,
+    );
+    imp::consume_error()?;
+    Ok(ran == 1)
+}
+
+/// Copy the residual the last [`prefill_block_usm_raw`] call kept on the device into
+/// `hidden` (its `n_new·d_model` floats). `Ok(false)` = no kept residual of that size.
+pub fn prefill_block_fetch_hidden(stream: &SyclStream, hidden: &mut [f32]) -> Result<bool> {
+    // SAFETY: `hidden` is a live host slice of the length passed; the call waits for
+    // the queue before copying.
+    let ok = unsafe {
+        imp::rsl_prefill_block_fetch_hidden(stream.raw, hidden.as_mut_ptr(), hidden.len() as i64)
+    };
+    imp::consume_error()?;
+    Ok(ok == 1)
 }
 
 /// The optional per-layer vectors of [`decode_attn_block_usm_raw`]: Qwen3 per-head

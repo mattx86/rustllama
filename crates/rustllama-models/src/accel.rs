@@ -97,9 +97,33 @@ fn cuda_cache() -> Option<&'static Mutex<ck::CudaMatvecCache>> {
             if budget == 0 {
                 return None;
             }
+            push_gen_w8a8_mask();
             ck::CudaMatvecCache::new(0, budget).map(Mutex::new)
         })
         .as_ref()
+}
+
+/// Push the generic-format W8A8 decode matvecs' per-format gate into the CUDA backend
+/// once, before any matvec runs or a step graph is captured: bit `fmt` (the generic
+/// family's format code — Q3_K 6, Q2_K 7, IQ3_S 8) where `matvec:gen_w8a8:<fmt>` passed
+/// (int8 activations, one scale a 128 — LOSSY, graded vs the fair per-128 W8A8 reference
+/// AND faster than the f32 MMVQ). Fail-closed; `RUSTLLAMA_QX_W8A8=0|1` overrides in the
+/// backend. Reads the tuner cache only (no `cuda_active()`: this runs inside the cache's
+/// own init).
+fn push_gen_w8a8_mask() {
+    static PUSHED: OnceLock<()> = OnceLock::new();
+    PUSHED.get_or_init(|| {
+        let mut mask = 0u32;
+        for (fmt, name) in [(6u32, "q3_k"), (7, "q2_k"), (8, "iq3_s")] {
+            if kernel_verdict(&format!(
+                "{}{name}",
+                rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX
+            )) {
+                mask |= 1 << fmt;
+            }
+        }
+        ck::set_gen_w8a8_mask(mask);
+    });
 }
 
 // ===========================================================================
@@ -1957,9 +1981,36 @@ fn mlx_cache() -> Option<&'static Mutex<mk::MlxMatvecCache>> {
             if budget == 0 {
                 return None;
             }
-            mk::MlxMatvecCache::new(0, budget).map(Mutex::new)
+            let cache = mk::MlxMatvecCache::new(0, budget)?;
+            mk::set_fast_mask(mlx_fast_mask());
+            Some(Mutex::new(cache))
         })
         .as_ref()
+}
+
+/// Which of the fast Metal kernels (`mlx/rsl_mlx_fast.metal`: the MMVQ-layout decode
+/// matvecs and the `simdgroup_float8x8` prefill GEMMs of Q4_K / Q6_K / Q8_0 / Q4_0) the
+/// forward pass runs: per format and kernel, its on-device verdict
+/// (`matvec:mlx_fast:<fmt>` / `gemm:mlx_simd:<fmt>`, `doctor --metal-parity` /
+/// `tune --validate-kernels`: matched the CPU reference AND measured faster than the base
+/// kernel; fail-closed). `RUSTLLAMA_MLX_FAST=0|1` turns every one off / on (on still only
+/// where its pipeline built).
+fn mlx_fast_mask() -> u32 {
+    let force = match std::env::var("RUSTLLAMA_MLX_FAST").ok().as_deref() {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    };
+    let mut mask = 0u32;
+    for (i, (name, _)) in mk::FAST_FORMATS.iter().enumerate() {
+        if force.unwrap_or_else(|| kernel_verdict(&format!("matvec:mlx_fast:{name}"))) {
+            mask |= mk::fast_decode_bit(i);
+        }
+        if force.unwrap_or_else(|| kernel_verdict(&format!("gemm:mlx_simd:{name}"))) {
+            mask |= mk::fast_gemm_bit(i);
+        }
+    }
+    mask
 }
 
 /// Map a weight [`Dtype`] to the MLX cache's packed kind, or `None` for
@@ -2474,6 +2525,7 @@ fn build_cuda_cache(device_index: u32) -> Option<&'static Mutex<ck::CudaMatvecCa
     if budget == 0 {
         return None;
     }
+    push_gen_w8a8_mask();
     let cache = ck::CudaMatvecCache::new(device_index, budget)?;
     // Leak once (process-lifetime), exactly like the default path's OnceLock —
     // one cache per physical device, reclaimed at process exit.
@@ -4022,6 +4074,22 @@ pub fn set_prefill_batched(enabled: bool) {
     prefill_batched_cell().store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `model bench --no-head`: the batched prefill skips the LM head of its last row (the
+/// logits come back zero), so its time is the layers' alone — what llama-bench's ppN
+/// measures (its prompt runs compute no logits; ours, serving, take the first token
+/// from that row, ~0.57 ms on Qwen3-4B's 151936-row Q6_K head on an RTX 3070 Ti).
+/// Benchmark-only: nothing else sets it.
+static BENCH_PREFILL_NO_HEAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn bench_prefill_no_head() -> bool {
+    BENCH_PREFILL_NO_HEAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_bench_prefill_no_head(on: bool) {
+    BENCH_PREFILL_NO_HEAD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `RUSTLLAMA_PREFILL_BATCHED_HYBRID` — hybrid chunk prefill with
 /// grouped-expert execution. Same truthiness as `prefill_batched`.
 fn prefill_batched_hybrid_cell() -> &'static std::sync::atomic::AtomicBool {
@@ -4603,7 +4671,10 @@ pub fn cuda_sync_device() {
 /// with no GPU dispatch at all.
 pub fn unified_memory_gpu_active() -> bool {
     if cuda_active() {
-        return false;
+        // A CUDA GPU without memory of its own (DGX Spark's GB10, Jetson / Thor): the
+        // device mirror and the device copy of the weights come out of system RAM too.
+        static UMA: OnceLock<bool> = OnceLock::new();
+        return *UMA.get_or_init(|| ck::device_is_unified(0));
     }
     if mlx_active() {
         return true;
@@ -8061,6 +8132,14 @@ pub fn rope_inv_freq_table_scaled(
     let Some(s) = scaling else {
         return base;
     };
+    // A per-frequency divisor table (GGUF `rope_freqs.weight`) is the scaling itself:
+    // it replaces the formula of `s.kind` (a Llama-3.1+ file's is the llama3
+    // smoothing, precomputed).
+    if let Some(ff) = s.freq_factors.as_deref() {
+        if ff.len() == base.len() {
+            return base.iter().zip(ff).map(|(&b, &f)| b / f).collect();
+        }
+    }
     let factor = s.factor;
     // `factor <= 1.0` (or NaN) is "no context extension" for every scheme, so
     // return the base table verbatim — both correct AND bit-identical to the
@@ -13785,19 +13864,80 @@ pub fn dev_attn_capable() -> bool {
     cuda_active() || usm_attn_enabled() || mlx_active()
 }
 
-/// Feature-1a weight-format support gate: map a packed quant `Dtype` to the C++
-/// orchestrator's weight format code (0 = Q4_K, 1 = Q8_0, 2 = Q6_K — the formats
-/// with a sub-group matvec) + its K alignment. `None` = a format the
-/// device-resident block doesn't dispatch (the caller then declines → the per-op
-/// SYCL/CPU ladder runs). Q4_K_M models mix Q4_K and Q6_K, Q8_0 models are Q8_0
-/// throughout.
+/// The SYCL blocks' weight format codes past Q4_K / Q8_0 / Q6_K (0..2), with their
+/// parity-probe names: these run the generic sub-group matvec (`RslMmvqGen`) and tiled
+/// GEMM (`rsl_gemm_tiled<RslDeq*>`), graded per format by the `matvec:<fmt>` /
+/// `matvecb:<fmt>` probes (the same kernels the single-row / batched FFIs run).
+const SYCL_BLOCK_GEN_FORMATS: [(&str, i32); 10] = [
+    ("q4_0", 3),
+    ("q4_1", 4),
+    ("q5_0", 5),
+    ("q5_1", 6),
+    ("iq4_nl", 7),
+    ("iq4_xs", 8),
+    ("q5_k", 9),
+    ("q3_k", 10),
+    ("q2_k", 11),
+    ("iq3_s", 12),
+];
+
+/// The C++ blocks' weight format code of a packed quant `Dtype` + its block length (the
+/// K alignment), before any verdict: 0 Q4_K, 1 Q8_0, 2 Q6_K, then
+/// [`SYCL_BLOCK_GEN_FORMATS`]. Must match `rsl_block_kind_mmvq` / `_deq` in C++.
+fn sycl_block_weight_code(dtype: Dtype) -> Option<(i32, usize)> {
+    Some(match dtype {
+        Dtype::Q4_KRaw => (0, 256),
+        Dtype::Q8_0Raw => (1, 32),
+        Dtype::Q6_KRaw => (2, 256),
+        Dtype::Q4_0Raw => (3, 32),
+        Dtype::Q4_1Raw => (4, 32),
+        Dtype::Q5_0Raw => (5, 32),
+        Dtype::Q5_1Raw => (6, 32),
+        Dtype::IQ4_NLRaw => (7, 32),
+        Dtype::IQ4_XSRaw => (8, 256),
+        Dtype::Q5_KRaw => (9, 256),
+        Dtype::Q3_KRaw => (10, 256),
+        Dtype::Q2_KRaw => (11, 256),
+        Dtype::IQ3_SRaw => (12, 256),
+        _ => return None,
+    })
+}
+
+/// Bit `c` = block code `c` may run in the SYCL decode block (`prefill == false`: its
+/// sub-group matvec passed `matvec:<fmt>`) or prefill block (its tiled GEMM passed
+/// `matvecb:<fmt>`). Q4_K / Q8_0 / Q6_K are graded by the blocks' own probes. Fail-closed.
+fn sycl_block_codes_ok(prefill: bool) -> u32 {
+    static DEC: OnceLock<u32> = OnceLock::new();
+    static PF: OnceLock<u32> = OnceLock::new();
+    let (cell, probe) = if prefill {
+        (&PF, "matvecb")
+    } else {
+        (&DEC, "matvec")
+    };
+    *cell.get_or_init(|| {
+        SYCL_BLOCK_GEN_FORMATS
+            .iter()
+            .fold(0b111, |m, &(name, code)| {
+                if kernel_verdict(&format!("{probe}:{name}")) {
+                    m | (1 << code)
+                } else {
+                    m
+                }
+            })
+    })
+}
+
+/// Feature-1a weight-format support gate: the decode block's format code + K alignment
+/// of a weight (`sycl_block_weight_code`, where its matvec is verdict-enabled). `None` =
+/// a format the device-resident block doesn't dispatch (the caller then declines → the
+/// per-op SYCL/CPU ladder runs).
 fn sycl_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
-    match dtype {
-        Dtype::Q4_KRaw => Some((0, 256)),
-        Dtype::Q8_0Raw => Some((1, 32)),
-        Dtype::Q6_KRaw => Some((2, 256)),
-        _ => None,
-    }
+    sycl_block_weight_code(dtype).filter(|&(c, _)| sycl_block_codes_ok(false) & (1 << c) != 0)
+}
+
+/// The prefill block's twin of [`sycl_block_weight_kind`] (its tiled GEMM's verdict).
+fn sycl_prefill_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
+    sycl_block_weight_code(dtype).filter(|&(c, _)| sycl_block_codes_ok(true) & (1 << c) != 0)
 }
 
 /// Resolve a weight tensor to a live USM pointer for the device-resident block:
@@ -14264,6 +14404,358 @@ fn sycl_blk_scatter_pending(ctx: &mut UsmAttnContext, hidden: Option<&mut [f32]>
     true
 }
 
+/// Whether the SYCL device-resident PREFILL block ([`try_prefill_block_sycl_f32`]) runs:
+/// its parity verdict [`VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL`] (`tune --validate-kernels`)
+/// AND its perf verdict [`VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL`] (`tune
+/// --dev-prefill`). The tuner's A/B force (`set_dev_prefill_force`, shared with the CUDA
+/// block) wins; `RUSTLLAMA_SYCL_PREFILL_BLOCK=0|1` overrides the verdicts. Fail-closed.
+///
+/// [`VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL`]: rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL
+/// [`VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL`]: rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL
+pub fn sycl_prefill_block_enabled() -> bool {
+    if pipeline_active() {
+        return false;
+    }
+    match DEV_PREFILL_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("RUSTLLAMA_SYCL_PREFILL_BLOCK")
+            .ok()
+            .as_deref()
+        {
+            Some("1") => true,
+            Some("0") => false,
+            _ => {
+                kernel_verdict(rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL)
+                    && kernel_verdict(rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL)
+            }
+        }
+    })
+}
+
+/// Whether the SYCL prefill block runs its Q4_K / Q8_0 / Q6_K GEMMs in W8A8 — int8
+/// activations quantized per 32, dp4a dots (`rsl_gemm_w8a8_submit`). LOSSY: on where the
+/// [`VERDICT_ATTN_DEV_PREFILL_BLOCK_W8A8_SYCL`] probe found it matching the f32 path fed
+/// the same int8 round-tripped activations AND faster; `RUSTLLAMA_SYCL_W8A8=0|1`
+/// overrides. Fail-closed.
+///
+/// [`VERDICT_ATTN_DEV_PREFILL_BLOCK_W8A8_SYCL`]: rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_W8A8_SYCL
+pub fn sycl_prefill_w8a8_enabled() -> bool {
+    sycl_prefill_w8a8_codes() & 0b111 != 0
+}
+
+/// The SYCL prefill block's W8A8 codes: bit `c` = the GEMMs of block code `c` on int8
+/// activations. Q4_K / Q8_0 / Q6_K (bits 0..2) from the block's own W8A8 verdict (see
+/// [`sycl_prefill_w8a8_enabled`]); every other format with an int8 form from its own
+/// `gemm:w8a8_sycl:<fmt>` verdict — its GEMM matched the fair W8A8 reference AND beat the
+/// f32 tiled GEMM. `RUSTLLAMA_SYCL_W8A8=1` = every format, `=0` = none. Fail-closed.
+pub fn sycl_prefill_w8a8_codes() -> u32 {
+    static CODES: OnceLock<u32> = OnceLock::new();
+    *CODES.get_or_init(
+        || match std::env::var("RUSTLLAMA_SYCL_W8A8").ok().as_deref() {
+            Some("1") => 0x1FFF,
+            Some("0") => 0,
+            _ => {
+                let base =
+                    if kernel_verdict(rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_W8A8_SYCL) {
+                        0b111
+                    } else {
+                        0
+                    };
+                SYCL_BLOCK_GEN_FORMATS
+                    .iter()
+                    .fold(base, |m, &(name, code)| {
+                        if kernel_verdict(&format!("gemm:w8a8_sycl:{name}")) {
+                            m | (1 << code)
+                        } else {
+                            m
+                        }
+                    })
+            }
+        },
+    )
+}
+
+/// Whether a device-resident PREFILL block can run on this host at all — the CUDA block
+/// on an NVIDIA GPU, else the SYCL block on a USM GPU. Read by `tune --dev-prefill` to
+/// decide whether to load the model for the A/B.
+pub fn dev_prefill_capable() -> bool {
+    cuda_active() || usm_attn_enabled()
+}
+
+/// Whether the device-resident prefill block on this host is the SYCL one (no CUDA GPU).
+pub fn dev_prefill_is_sycl() -> bool {
+    !cuda_active() && usm_attn_enabled()
+}
+
+/// Run one DENSE layer (attention + SwiGLU FFN) over an `n_new`-token prefill chunk on
+/// the SYCL in-order queue — the prefill twin of [`try_decode_attn_block_sycl_f32`] and
+/// the SYCL sibling of [`try_prefill_attn_block_cuda_f32`] (C++ `rsl_prefill_block_usm`:
+/// the tiled GEMMs, the batched qkv post writing the f16 K/V mirror, the tiled flash
+/// prefill over the mirror, one wait). On success `hidden` is the layer's output
+/// residual (or, with `keep_hidden`, it stays on the device for the next layer — read
+/// it back with [`fetch_resident_prefill_hidden_sycl_f32`]), the chunk's post-RoPE K / V
+/// rows are in the host caches at `kv_len_base..`, and the mirror is valid through
+/// `kv_len_base + n_new`. `false` = declined, host buffers unchanged (but with
+/// `hidden_resident` the caller must fetch the residual back before the host path).
+///
+/// The host path ran each GEMM as its own staged call and its attention over an f32
+/// K/V copy uploaded every layer. F32 KV, no tree, Q4_K / Q8_0 / Q6_K weights only.
+#[allow(clippy::too_many_arguments)]
+pub fn try_prefill_block_sycl_f32(
+    w_q: &Tensor,
+    w_k: &Tensor,
+    w_v: &Tensor,
+    w_o: &Tensor,
+    attn_norm: &[f32],
+    post_norm: &[f32],
+    q_norm: Option<&[f32]>,
+    k_norm: Option<&[f32]>,
+    qkv_bias: (Option<&[f32]>, Option<&[f32]>, Option<&[f32]>),
+    inv_freq: &[f32],
+    hidden: &mut [f32],
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+    dense_ffn: (&Tensor, &Tensor, &Tensor, usize),
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_model: usize,
+    kv_len_base: usize,
+    n_new: usize,
+    max_ctx: usize,
+    n_layers: usize,
+    layer_idx: usize,
+    rms_eps: f32,
+    window: u32,
+    softcap: f32,
+    hidden_resident: bool,
+    keep_hidden: bool,
+) -> bool {
+    if !sycl_prefill_block_enabled()
+        || cuda_active()
+        || !usm_attn_enabled()
+        || !gpu_active_for_current_layer()
+        || head_dim % 16 != 0
+        || head_dim > 256
+        || n_new == 0
+    {
+        return false;
+    }
+    let d_q = n_heads * head_dim;
+    let d_kv = n_kv_heads * head_dim;
+    let (b_q, b_k, b_v) = qkv_bias;
+    let (wg, wu, wd, d_ff) = dense_ffn;
+    if q_norm.is_some_and(|w| w.len() != head_dim)
+        || k_norm.is_some_and(|w| w.len() != head_dim)
+        || b_q.is_some_and(|b| b.len() != d_q)
+        || b_k.is_some_and(|b| b.len() != d_kv)
+        || b_v.is_some_and(|b| b.len() != d_kv)
+        || hidden.len() != n_new * d_model
+        || attn_norm.len() != d_model
+        || post_norm.len() != d_model
+        || inv_freq.len() != head_dim / 2
+        || n_kv_heads == 0
+        || n_heads % n_kv_heads != 0
+        || layer_idx >= n_layers
+        || kv_len_base + n_new > max_ctx
+        || k_cache.len() < d_kv * max_ctx
+        || v_cache.len() < d_kv * max_ctx
+        || d_ff == 0
+    {
+        return false;
+    }
+    // Weight formats: q/k/v/gate/up consume K = d_model, o K = d_q, down K = d_ff.
+    let kind =
+        |t: &Tensor, k: usize| sycl_prefill_weight_kind(t.dtype).filter(|&(_, a)| k % a == 0);
+    let (Some((kq, _)), Some((kk, _)), Some((kv_c, _)), Some((ko, _))) = (
+        kind(w_q, d_model),
+        kind(w_k, d_model),
+        kind(w_v, d_model),
+        kind(w_o, d_q),
+    ) else {
+        return false;
+    };
+    let (Some((kg, _)), Some((ku, _)), Some((kd, _))) =
+        (kind(wg, d_model), kind(wu, d_model), kind(wd, d_ff))
+    else {
+        return false;
+    };
+    let cfg = UsmAttnConfig {
+        n_layers: n_layers as u32,
+        n_heads: n_heads as u32,
+        n_kv_heads: n_kv_heads as u32,
+        head_dim: head_dim as u32,
+        max_ctx: max_ctx as u32,
+        d: 0,
+        d_ff: 0,
+    };
+    // Mirror rows [valid, kv_len_base) from the host cache (a no-op once resident) —
+    // before borrowing the context: the seed borrows it itself.
+    usm_decode_seed_kv_f32(
+        k_cache,
+        v_cache,
+        layer_idx,
+        kv_len_base as u32,
+        n_heads as u32,
+        n_kv_heads as u32,
+        head_dim as u32,
+        max_ctx as u32,
+        n_layers as u32,
+    );
+    let ptr = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+    let extras = sk::DecodeBlockExtras {
+        q_norm: ptr(q_norm),
+        k_norm: ptr(k_norm),
+        b_q: ptr(b_q),
+        b_k: ptr(b_k),
+        b_v: ptr(b_v),
+    };
+    let ran = USM_ATTN.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        // A rebuilt context would be a new stream (and lose a resident residual):
+        // only the seed above builds it.
+        let Some(ctx) = slot.as_mut().filter(|c| c.cfg == cfg) else {
+            return false;
+        };
+        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        if ctx.kv_epoch != epoch {
+            for v in ctx.kv_valid_len.iter_mut() {
+                *v = 0;
+            }
+            ctx.kv_epoch = epoch;
+        }
+        // The attention reads mirror rows [0, kv_len_base + n_new): the history must be
+        // there (the seed fills it; a gap means it could not).
+        let valid = ctx.kv_valid_len[layer_idx] as usize;
+        if kv_len_base > valid {
+            return false;
+        }
+        let mut res = |t: &Tensor, kind: i32| {
+            resolve_block_weight_usm(ctx, t).map(|p| sk::BlockWeight {
+                ptr: p as *const std::ffi::c_void,
+                kind,
+            })
+        };
+        let (Some(q), Some(k), Some(v), Some(o), Some(gate), Some(up), Some(down)) = (
+            res(w_q, kq),
+            res(w_k, kk),
+            res(w_v, kv_c),
+            res(w_o, ko),
+            res(wg, kg),
+            res(wu, ku),
+            res(wd, kd),
+        ) else {
+            return false;
+        };
+        let weights = sk::PrefillBlockWeights {
+            q,
+            k,
+            v,
+            o,
+            gate,
+            up,
+            down,
+            d_ff: d_ff as u32,
+        };
+        let shape = sk::PrefillBlockShape {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            d_model: d_model as u32,
+            kv_len_base: kv_len_base as u32,
+            n_new: n_new as u32,
+            max_ctx: max_ctx as u32,
+            rms_eps,
+            window,
+            softcap,
+        };
+        let kmir = ctx.k_caches[layer_idx].as_mut_ptr();
+        let vmir = ctx.v_caches[layer_idx].as_mut_ptr();
+        let w8a8 = sycl_prefill_w8a8_codes();
+        // SAFETY: the weight pointers are this context's USM uploads (or preloaded USM
+        // tensors) of the validated shapes; the norms / inv_freq / extras / `hidden` are
+        // host slices sized above; `k_cache` / `v_cache` hold `d_kv · max_ctx` floats;
+        // the mirrors are this context's layer `layer_idx` f16 caches (same geometry),
+        // seeded through `kv_len_base`. The call waits before returning.
+        let r = unsafe {
+            sk::prefill_block_usm_raw(
+                &ctx.stream,
+                &weights,
+                attn_norm.as_ptr(),
+                post_norm.as_ptr(),
+                inv_freq.as_ptr(),
+                extras,
+                hidden.as_mut_ptr(),
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
+                kmir,
+                vmir,
+                shape,
+                hidden_resident,
+                keep_hidden,
+                w8a8,
+            )
+        };
+        match r {
+            Ok(true) => {
+                let end = (kv_len_base + n_new) as u32;
+                if end > ctx.kv_valid_len[layer_idx] {
+                    ctx.kv_valid_len[layer_idx] = end;
+                }
+                note_sycl_success();
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                note_sycl_failure();
+                false
+            }
+        }
+    });
+    if ran && DEV_PREFILL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "SYCL device-resident PREFILL block ENGAGED — each dense layer's prefill \
+             chunk runs on one in-order chain (tiled GEMMs, flash prefill over the f16 \
+             mirror, SwiGLU FFN), one wait a layer (verdicts attn:dev_prefill_block_sycl \
+             + prefill:dev_resident_block_sycl); W8A8 GEMMs {} (logged once)",
+            if sycl_prefill_w8a8_enabled() {
+                "ON"
+            } else {
+                "off"
+            }
+        );
+    }
+    ran
+}
+
+/// Read back the residual [`try_prefill_block_sycl_f32`] kept on the device
+/// (`keep_hidden`) into `hidden` (`n_new · d_model`). `false` = it could not be read (an
+/// FFI error, or no kept residual of that size) — the host `hidden` is then stale.
+pub fn fetch_resident_prefill_hidden_sycl_f32(hidden: &mut [f32]) -> bool {
+    let ok = USM_ATTN.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_ref() else {
+            return false;
+        };
+        matches!(
+            sk::prefill_block_fetch_hidden(&ctx.stream, hidden),
+            Ok(true)
+        )
+    });
+    if !ok {
+        note_sycl_failure();
+        tracing::warn!("SYCL prefill block: the device-resident residual could not be read back");
+    }
+    ok
+}
+
 /// Whether the Feature-1c Apple-Metal/MLX device-resident DECODE attention block
 /// is enabled. The MLX twin of [`dev_attn_enabled`] / [`dev_attn_sycl_enabled`]:
 /// **AUTOMATIC, no env var** — perf-gated on verdict
@@ -14296,11 +14788,30 @@ fn dev_attn_mlx_enabled() -> bool {
 /// cover the overwhelming majority of real models, and every other weight format
 /// fail-closes to the proven per-op path.
 fn mlx_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
-    match dtype {
-        Dtype::Q4_KRaw => Some((0, 256)),
-        Dtype::Q8_0Raw => Some((1, 32)),
-        _ => None,
-    }
+    // Mirrors `mlx_block_matvec_kernel` in rsl_mlx.mm (code -> base packed matvec + K
+    // alignment); every base packed matvec shares the block's bindings and dispatch.
+    Some(match dtype {
+        Dtype::Q4_KRaw => (0, 256),
+        Dtype::Q8_0Raw => (1, 32),
+        Dtype::Q6_KRaw => (2, 256),
+        Dtype::Q4_0Raw => (3, 32),
+        Dtype::Q5_KRaw => (4, 256),
+        Dtype::Q5_0Raw => (5, 32),
+        Dtype::Q4_1Raw => (6, 32),
+        Dtype::Q5_1Raw => (7, 32),
+        Dtype::Q2_KRaw => (8, 256),
+        Dtype::Q3_KRaw => (9, 256),
+        Dtype::IQ4_NLRaw => (10, 32),
+        Dtype::IQ4_XSRaw => (11, 256),
+        Dtype::IQ3_SRaw => (12, 256),
+        Dtype::IQ3_XXSRaw => (13, 256),
+        Dtype::IQ2_XXSRaw => (14, 256),
+        Dtype::IQ2_XSRaw => (15, 256),
+        Dtype::IQ2_SRaw => (16, 256),
+        Dtype::IQ1_SRaw => (17, 256),
+        Dtype::IQ1_MRaw => (18, 256),
+        _ => return None,
+    })
 }
 
 /// Resolve a weight tensor to a live MLX device pointer for the device-resident
@@ -14349,10 +14860,10 @@ fn resolve_block_weight_mlx(
 /// post-attn RMSNorm (the FFN input), the host KV cache is appended + coherent,
 /// and the device F32 KV mirror + `kv_valid_len_f32` advanced — so the whole host
 /// attention path is skipped. Returns `false` (caller runs the per-op MLX/CPU
-/// ladder, host buffers untouched) unless: the perf verdict is on, MLX is active,
-/// there are no qkv biases, there is no Qwen3 q/k head-norm (no MLX `qk_head_norm`
-/// kernel — correctness-first decline), and q/k/v/o are all Q4_K or Q8_0. F32 KV
-/// only. `k_cache`/`v_cache` are the layer's host KV slabs (head-major), used to
+/// ladder, host buffers untouched) unless the perf verdict is on, MLX is active and
+/// q/k/v/o are block formats the Metal block has a matvec for (`mlx_block_weight_kind`:
+/// every GGUF block format). q/k/v biases and the Qwen3 q/k head RMSNorm run in the
+/// block (bias, head norm, RoPE — the host order). F32 KV only. `k_cache`/`v_cache` are the layer's host KV slabs (head-major), used to
 /// seed the mirror's prefill history. Optional fused dense SwiGLU FFN (`dense_ffn
 /// = Some((w_gate, w_up, w_down, d_ff))`) runs the whole dense layer in the one
 /// command buffer, matching the CUDA/SYCL blocks; `None` ⇒ attention-only (MoE /
@@ -14368,7 +14879,7 @@ pub fn try_decode_attn_block_mlx_f32(
     post_norm: &[f32],
     q_norm: Option<&[f32]>,
     k_norm: Option<&[f32]>,
-    has_qkv_bias: bool,
+    qkv_bias: [Option<&[f32]>; 3],
     inv_freq: &[f32],
     hidden: &mut [f32],
     h_norm2: &mut [f32],
@@ -14394,20 +14905,22 @@ pub fn try_decode_attn_block_mlx_f32(
     window: u32,
     softcap: f32,
 ) -> (bool, bool) {
-    // Gates (correctness-first): perf verdict/force, MLX active for this layer,
-    // no qkv bias, and no Qwen3 head-norm (there is no MLX `qk_head_norm` kernel,
-    // so a head-norm model MUST take the per-op path that applies it on the host).
-    if !dev_attn_mlx_enabled()
-        || !mlx_active()
-        || !gpu_active_for_current_layer()
-        || has_qkv_bias
-        || q_norm.is_some()
-        || k_norm.is_some()
-    {
+    // Gates: perf verdict/force, MLX active for this layer.
+    if !dev_attn_mlx_enabled() || !mlx_active() || !gpu_active_for_current_layer() {
         return (false, false);
     }
     let d_q = n_heads * head_dim;
     let d_kv = n_kv_heads * head_dim;
+    // The optional head norms / biases must be the sizes the block stages.
+    if q_norm.is_some_and(|w| w.len() != head_dim)
+        || k_norm.is_some_and(|w| w.len() != head_dim)
+        || qkv_bias
+            .iter()
+            .zip([d_q, d_kv, d_kv])
+            .any(|(b, n)| b.is_some_and(|b| b.len() != n))
+    {
+        return (false, false);
+    }
     if hidden.len() != d_model
         || h_norm2.len() != d_model
         || k_buf.len() != d_kv
@@ -14578,6 +15091,9 @@ pub fn try_decode_attn_block_mlx_f32(
                 attn_norm.as_ptr(),
                 post_norm.as_ptr(),
                 inv_freq.as_ptr(),
+                q_norm.map_or(std::ptr::null(), |w| w.as_ptr()),
+                k_norm.map_or(std::ptr::null(), |w| w.as_ptr()),
+                qkv_bias.map(|b| b.map_or(std::ptr::null(), |b| b.as_ptr())),
                 hidden.as_mut_ptr(),
                 h_norm2.as_mut_ptr(),
                 k_buf.as_mut_ptr(),
@@ -14680,7 +15196,7 @@ pub fn fetch_resident_prefill_hidden_cuda_f32(
     let Some(cache) = cuda_cache_for(dev) else {
         return false;
     };
-    let Ok(g) = cache.lock() else {
+    let Ok(mut g) = cache.lock() else {
         return false;
     };
     g.download_prefill_resident_hidden_f32(hidden, n_new, d_model)

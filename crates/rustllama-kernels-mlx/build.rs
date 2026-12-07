@@ -43,6 +43,7 @@ fn main() {
     println!("cargo:rerun-if-changed=mlx/rsl_mlx.h");
     println!("cargo:rerun-if-changed=mlx/rsl_mlx.mm");
     println!("cargo:rerun-if-changed=mlx/rsl_mlx.metal");
+    println!("cargo:rerun-if-changed=mlx/rsl_mlx_fast.metal");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=MLX_INCLUDE_DIR");
@@ -342,9 +343,9 @@ fn iq_emit_u8_array(out: &mut String, name: &str, values: &[u8]) {
 /// `.mm` file is the localized place Phase 1 fills in.
 ///
 /// Phase-1 TODO (all marked in `mlx/rsl_mlx.mm` / `.metal` too):
-///   1. Compile the Metal shader library:
-///        xcrun -sdk macosx metal   -c mlx/rsl_mlx.metal -o $OUT/rsl_mlx.air
-///        xcrun -sdk macosx metallib   $OUT/rsl_mlx.air   -o $OUT/rsl_mlx.metallib
+///   1. Compile the Metal shader library
+///      (`xcrun -sdk macosx metal -c mlx/rsl_mlx.metal -o $OUT/rsl_mlx.air`, then
+///      `xcrun -sdk macosx metallib $OUT/rsl_mlx.air -o $OUT/rsl_mlx.metallib`)
 ///      and either embed it (bin2c / `-sectcreate`) or load it at runtime
 ///      via `newLibraryWithURL:`. Then `#define RSL_MLX_HAVE_METAL 1` for
 ///      the `.mm` compile so the real kernel bodies replace the no-ops.
@@ -501,7 +502,57 @@ fn build_metallib_header(out_path: &std::path::Path) {
     h.push_str(" * .metallib and embedded here so librsl_mlx.dylib is\n");
     h.push_str(" * self-contained (no runtime .metallib path lookup). The .mm\n");
     h.push_str(" * loads it via dispatch_data_create + [dev newLibraryWithData:]. */\n");
-    h.push_str("static const unsigned char rsl_mlx_metallib[] = {\n");
+    push_c_array(&mut h, "rsl_mlx_metallib", &bytes);
+
+    // The fast kernels (rsl_mlx_fast.metal) go in a library of their own, and a failure
+    // to compile them is NOT fatal: they were written without a Mac, and the base
+    // kernels above cover every format. The header then carries an empty library, the
+    // .mm finds no fast pipeline, and every dispatch runs the base kernel.
+    let fast_air = out_path.join("rsl_mlx_fast.air");
+    let fast_lib = out_path.join("rsl_mlx_fast.metallib");
+    let fast_ok = try_xcrun(&[
+        "-sdk",
+        "macosx",
+        "metal",
+        &inc,
+        "-c",
+        "mlx/rsl_mlx_fast.metal",
+        "-o",
+        fast_air.to_str().expect("OUT_DIR path is valid UTF-8"),
+    ]) && try_xcrun(&[
+        "-sdk",
+        "macosx",
+        "metallib",
+        fast_air.to_str().expect("OUT_DIR path is valid UTF-8"),
+        "-o",
+        fast_lib.to_str().expect("OUT_DIR path is valid UTF-8"),
+    ]);
+    let fast_bytes = if fast_ok {
+        std::fs::read(&fast_lib).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if fast_bytes.is_empty() {
+        println!(
+            "cargo:warning=rustllama-kernels-mlx: mlx/rsl_mlx_fast.metal did not compile; \
+             building without the fast Metal kernels (the base kernels run every format; \
+             please report the compiler output above)"
+        );
+    }
+    push_c_array(&mut h, "rsl_mlx_fast_metallib", &fast_bytes);
+    let hdr = out_path.join("rsl_mlx_metallib.h");
+    std::fs::write(&hdr, h).unwrap_or_else(|e| {
+        panic!(
+            "rustllama-kernels-mlx build.rs: write {}: {e}",
+            hdr.display()
+        )
+    });
+}
+
+/// `static const unsigned char <name>[] = {..}; static const unsigned long <name>_len`
+/// (an empty input still emits one byte, so the array is legal C, with length 0).
+fn push_c_array(h: &mut String, name: &str, bytes: &[u8]) {
+    h.push_str(&format!("static const unsigned char {name}[] = {{\n"));
     for (i, b) in bytes.iter().enumerate() {
         if i % 16 == 0 {
             h.push_str("    ");
@@ -511,18 +562,24 @@ fn build_metallib_header(out_path: &std::path::Path) {
             h.push('\n');
         }
     }
+    if bytes.is_empty() {
+        h.push_str("    0x00,");
+    }
     h.push_str("\n};\n");
     h.push_str(&format!(
-        "static const unsigned long rsl_mlx_metallib_len = {};\n",
+        "static const unsigned long {name}_len = {};\n",
         bytes.len()
     ));
-    let hdr = out_path.join("rsl_mlx_metallib.h");
-    std::fs::write(&hdr, h).unwrap_or_else(|e| {
-        panic!(
-            "rustllama-kernels-mlx build.rs: write {}: {e}",
-            hdr.display()
-        )
-    });
+}
+
+/// Run `xcrun <args>`; false (after the tool's own diagnostics) where it could not be
+/// run or failed. For the optional fast-kernel library.
+fn try_xcrun(args: &[&str]) -> bool {
+    Command::new("xcrun")
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Run `xcrun <args>`, panicking with actionable guidance on failure. The

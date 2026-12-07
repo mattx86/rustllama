@@ -90,9 +90,12 @@ pub enum QuantizeError {
 ///      re-quantization (keep source dtype).
 ///   2. **Exact-name overrides** — for legacy callers that built
 ///      plans before recipes shipped.
-///   3. **Rule list** — glob-pattern recipes (from `recipe::parse_*`
+///   3. **1-D tensors** (norms, biases, SSM scalars) stay at source
+///      dtype while [`QuantizePlan::keep_1d`] is set — before the
+///      rules, so a broad glob (`*`, `*attn_*`) cannot catch a norm.
+///   4. **Rule list** — glob-pattern recipes (from `recipe::parse_*`
 ///      or `apex::build_apex_rules`); walked in order.
-///   4. **`is_quantizable_tensor`** — fall through to `default_target`
+///   5. **`is_quantizable_tensor`** — fall through to `default_target`
 ///      for quantizable tensors, source dtype for the rest.
 #[derive(Debug, Clone)]
 pub struct QuantizePlan {
@@ -113,6 +116,12 @@ pub struct QuantizePlan {
     /// [`crate::recipe::parse_recipe_file`]) or an APEX profile
     /// (via [`crate::apex::build_apex_rules`]).
     pub rules: Vec<RecipeRule>,
+    /// Keep tensors declared with fewer than two dims at their source
+    /// dtype (llama.cpp's "quantize only 2-D+ tensors" rule). Default
+    /// on; `quantize --no-passthrough` clears it. Without it every F32
+    /// / F16 norm went to the target dtype (Q4_K norms off an F16
+    /// source).
+    pub keep_1d: bool,
 }
 
 impl QuantizePlan {
@@ -122,6 +131,7 @@ impl QuantizePlan {
             overrides: Vec::new(),
             passthrough_prefixes: Vec::new(),
             rules: Vec::new(),
+            keep_1d: true,
         }
     }
 
@@ -133,9 +143,10 @@ impl QuantizePlan {
         self.rules.extend(more);
     }
 
-    /// Resolve the target dtype for a given source tensor. Returns
-    /// `None` when the tensor should be passed through verbatim.
-    pub fn target_for(&self, name: &str, src_dtype: GgmlType, n_elements: u64) -> Option<GgmlType> {
+    /// Resolve the target dtype for a given source tensor (`dims` as
+    /// declared in the GGUF). Returns `None` when the tensor should be
+    /// passed through verbatim.
+    pub fn target_for(&self, name: &str, src_dtype: GgmlType, dims: &[u64]) -> Option<GgmlType> {
         // Passthrough by prefix.
         for prefix in &self.passthrough_prefixes {
             if name.starts_with(prefix) {
@@ -148,11 +159,15 @@ impl QuantizePlan {
                 return Some(*v);
             }
         }
+        if self.keep_1d && dims.len() < 2 {
+            return None;
+        }
         // Recipe-rule glob match.
         if let Some(target) = resolve_first_match(name, &self.rules) {
             return Some(target);
         }
         // Non-quantizable tensors flow through at source dtype.
+        let n_elements = dims.iter().product();
         if !is_quantizable_tensor(name, src_dtype, n_elements) {
             return None;
         }
@@ -165,10 +180,8 @@ impl QuantizePlan {
 /// (norms, biases, single-row vocab metadata) return `false` here
 /// so the pipeline copies them through unchanged.
 ///
-/// Mirrors llama.cpp's `llama_model_quantize_internal`
-/// "should I quantize this tensor" heuristic: keep <=1D tensors
-/// raw (norms / biases / scales); keep the token embedding raw
-/// unless the user opted in; everything else is fair game.
+/// Classifies by SOURCE dtype only; the "keep 1-D tensors raw" half of
+/// llama.cpp's heuristic is [`QuantizePlan::keep_1d`], which runs first.
 pub fn is_quantizable_tensor(_name: &str, src_dtype: GgmlType, _n_elements: u64) -> bool {
     // Already a small dtype → no benefit to re-encode.
     if matches!(src_dtype, GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1) {
@@ -254,6 +267,10 @@ pub fn quantize_gguf<W: Write + Seek>(
         if key == "general.alignment" {
             continue;
         }
+        // Restated from the tensors this run writes (`write_file_type`).
+        if key == FILE_TYPE_KEY {
+            continue;
+        }
         // Skip if writer already has this key (caller pre-populated).
         if dst_has_metadata(dst, key) {
             continue;
@@ -267,7 +284,7 @@ pub fn quantize_gguf<W: Write + Seek>(
     let n_tensors = src.tensors().len();
     let mut resolved: Vec<ResolvedTensor> = Vec::with_capacity(n_tensors);
     for t in src.tensors() {
-        let mut target = match plan.target_for(&t.name, t.dtype, t.element_count()) {
+        let mut target = match plan.target_for(&t.name, t.dtype, &t.dims) {
             Some(target) => target,
             None => t.dtype, // passthrough
         };
@@ -336,6 +353,9 @@ pub fn quantize_gguf<W: Write + Seek>(
         });
     }
 
+    if let Some(v) = file_type_value(src, &resolved) {
+        dst.add_metadata(FILE_TYPE_KEY, v)?;
+    }
     dst.finish_header()?;
 
     // Stage 3: stream tensor data.
@@ -497,6 +517,10 @@ pub fn quantize_gguf_to_path_with_imatrix<P: AsRef<std::path::Path>>(
         if key == "general.alignment" {
             continue;
         }
+        // Restated from the tensors this run writes (`write_file_type`).
+        if key == FILE_TYPE_KEY {
+            continue;
+        }
         dst.add_metadata(key.clone(), value.clone())?;
     }
 
@@ -506,7 +530,7 @@ pub fn quantize_gguf_to_path_with_imatrix<P: AsRef<std::path::Path>>(
     let n_tensors = src.tensors().len();
     let mut resolved: Vec<ResolvedTensor> = Vec::with_capacity(n_tensors);
     for t in src.tensors() {
-        let mut target = match plan.target_for(&t.name, t.dtype, t.element_count()) {
+        let mut target = match plan.target_for(&t.name, t.dtype, &t.dims) {
             Some(target) => target,
             None => t.dtype,
         };
@@ -555,6 +579,9 @@ pub fn quantize_gguf_to_path_with_imatrix<P: AsRef<std::path::Path>>(
         });
     }
 
+    if let Some(v) = file_type_value(src, &resolved) {
+        dst.add_metadata(FILE_TYPE_KEY, v)?;
+    }
     dst.finish_header()?;
 
     let mut stats = QuantizeStats {
@@ -737,13 +764,17 @@ pub fn quantize_gguf_to_path_with_encoder_imatrix<P: AsRef<std::path::Path>>(
         if key == "general.alignment" {
             continue;
         }
+        // Restated from the tensors this run writes (`write_file_type`).
+        if key == FILE_TYPE_KEY {
+            continue;
+        }
         dst.add_metadata(key.clone(), value.clone())?;
     }
 
     let n_tensors = src.tensors().len();
     let mut resolved: Vec<ResolvedTensor> = Vec::with_capacity(n_tensors);
     for t in src.tensors() {
-        let mut target = match plan.target_for(&t.name, t.dtype, t.element_count()) {
+        let mut target = match plan.target_for(&t.name, t.dtype, &t.dims) {
             Some(target) => target,
             None => t.dtype,
         };
@@ -792,6 +823,9 @@ pub fn quantize_gguf_to_path_with_encoder_imatrix<P: AsRef<std::path::Path>>(
         });
     }
 
+    if let Some(v) = file_type_value(src, &resolved) {
+        dst.add_metadata(FILE_TYPE_KEY, v)?;
+    }
     dst.finish_header()?;
 
     // Stage 3: take ALL tensor regions in one mutable borrow so the
@@ -1644,6 +1678,79 @@ fn encode_fp8_tensor(
     Ok(())
 }
 
+const FILE_TYPE_KEY: &str = "general.file_type";
+
+/// `general.file_type` (the GGUF `LLAMA_FTYPE_MOSTLY_*` enum) for the tensors a run
+/// writes: the quantized type holding the most 2-D weight elements — a K-quant as its
+/// `_M` mix when another quantized type sits beside it, `_S` when it is alone. Copying
+/// the source's value labelled a Q8_0 → Q4_0 requantization "Q8_0" (the server's
+/// `/api/show` + `/api/tags` and llama.cpp's tools read it). `None` = no quantized 2-D
+/// weight, or a type the enum has no name for.
+fn file_type_for(resolved: &[ResolvedTensor]) -> Option<u32> {
+    let float = |t: GgmlType| matches!(t, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16);
+    let mut by_type: Vec<(GgmlType, u64)> = Vec::new();
+    for r in resolved.iter().filter(|r| r.dims.len() >= 2) {
+        match by_type.iter_mut().find(|(t, _)| *t == r.target_dtype) {
+            Some((_, n)) => *n += r.n_elements,
+            None => by_type.push((r.target_dtype, r.n_elements)),
+        }
+    }
+    let quant: Vec<(GgmlType, u64)> = by_type.into_iter().filter(|&(t, _)| !float(t)).collect();
+    let &(main, _) = quant.iter().max_by_key(|&&(_, n)| n)?;
+    let mixed = quant.len() > 1;
+    Some(match main {
+        GgmlType::Q4_0 => 2,
+        GgmlType::Q4_1 => 3,
+        GgmlType::Q8_0 => 7,
+        GgmlType::Q5_0 => 8,
+        GgmlType::Q5_1 => 9,
+        GgmlType::Q2_K => 10,
+        GgmlType::Q3_K => {
+            if mixed {
+                12
+            } else {
+                11
+            }
+        }
+        GgmlType::Q4_K => {
+            if mixed {
+                15
+            } else {
+                14
+            }
+        }
+        GgmlType::Q5_K => {
+            if mixed {
+                17
+            } else {
+                16
+            }
+        }
+        GgmlType::Q6_K => 18,
+        GgmlType::IQ2_XXS => 19,
+        GgmlType::IQ2_XS => 20,
+        GgmlType::IQ3_XXS => 23,
+        GgmlType::IQ1_S => 24,
+        GgmlType::IQ4_NL => 25,
+        GgmlType::IQ3_S => 26,
+        GgmlType::IQ2_S => 28,
+        GgmlType::IQ4_XS => 30,
+        GgmlType::IQ1_M => 31,
+        GgmlType::TQ1_0 => 36,
+        GgmlType::TQ2_0 => 37,
+        _ => return None,
+    })
+}
+
+/// The `general.file_type` to declare for this run's tensors ([`file_type_for`]); where
+/// that has no answer, the source's value as it was. Declared before `finish_header`.
+fn file_type_value(src: &Gguf, resolved: &[ResolvedTensor]) -> Option<MetadataValue> {
+    match file_type_for(resolved) {
+        Some(ft) => Some(MetadataValue::U32(ft)),
+        None => src.metadata_get(FILE_TYPE_KEY).cloned(),
+    }
+}
+
 /// Probe the writer for an existing metadata key. The `GgufWriter`
 /// public API doesn't expose iteration; we work around by attempting
 /// an `add_metadata` and rolling back on `DuplicateMetadata`. The
@@ -1689,10 +1796,10 @@ mod tests {
         let row_a: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) / 64.0).collect();
         let row_b: Vec<f32> = (0..256).map(|i| ((i * 7) as f32 % 13.0) - 6.0).collect();
         src_buf
-            .declare_tensor("a.weight", vec![256], GgmlType::F32)
+            .declare_tensor("a.weight", vec![256, 1], GgmlType::F32)
             .unwrap();
         src_buf
-            .declare_tensor("b.weight", vec![256], GgmlType::F32)
+            .declare_tensor("b.weight", vec![256, 1], GgmlType::F32)
             .unwrap();
         src_buf.finish_header().unwrap();
         let bytes_a: Vec<u8> = row_a.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1766,7 +1873,7 @@ mod tests {
             )
             .unwrap();
         src_buf
-            .declare_tensor("a.weight", vec![n as u64], GgmlType::F32)
+            .declare_tensor("a.weight", vec![n as u64, 1], GgmlType::F32)
             .unwrap();
         src_buf.finish_header().unwrap();
         let bytes_a: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1873,6 +1980,80 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_dst);
     }
 
+    /// 1-D tensors (norms) keep their source dtype by default — also
+    /// against a catch-all recipe rule — while a 2-D weight beside them
+    /// is re-encoded; `keep_1d = false` (`--no-passthrough`) lets the
+    /// rule reach the norm.
+    #[test]
+    fn file_type_names_the_dominant_quant() {
+        let t = |dtype: GgmlType, dims: Vec<u64>| ResolvedTensor {
+            name: String::new(),
+            src_dtype: GgmlType::Q8_0,
+            target_dtype: dtype,
+            n_elements: dims.iter().product(),
+            dims,
+            passthrough: false,
+            fp8_scale: None,
+        };
+        // a Q8_0 source requantized to Q4_0 weights, Q8_0 embeddings, F32 norms
+        let r = vec![
+            t(GgmlType::Q8_0, vec![1024, 1000]),
+            t(GgmlType::Q4_0, vec![1024, 3000]),
+            t(GgmlType::F32, vec![1024]),
+        ];
+        assert_eq!(file_type_for(&r), Some(2));
+        // K-quants: alone = _S, mixed = _M; 1-D tensors never count
+        assert_eq!(file_type_for(&[t(GgmlType::Q4_K, vec![256, 8])]), Some(14));
+        assert_eq!(
+            file_type_for(&[
+                t(GgmlType::Q4_K, vec![256, 8]),
+                t(GgmlType::Q6_K, vec![256, 2])
+            ]),
+            Some(15)
+        );
+        assert_eq!(
+            file_type_for(&[
+                t(GgmlType::Q3_K, vec![256, 8]),
+                t(GgmlType::Q6_K, vec![256])
+            ]),
+            Some(11)
+        );
+        // nothing quantized, or no name for it
+        assert_eq!(file_type_for(&[t(GgmlType::F16, vec![256, 8])]), None);
+        assert_eq!(file_type_for(&[t(GgmlType::Fp8, vec![256, 8])]), None);
+    }
+
+    #[test]
+    fn plan_keeps_1d_tensors_raw_unless_disabled() {
+        let mut plan = QuantizePlan::uniform(GgmlType::Q4_0);
+        plan.add_rules([RecipeRule {
+            pattern: "*".into(),
+            target: GgmlType::Q4_0,
+        }]);
+        assert_eq!(
+            plan.target_for("blk.0.attn_norm.weight", GgmlType::F32, &[1024]),
+            None
+        );
+        assert_eq!(
+            plan.target_for("blk.0.attn_q.weight", GgmlType::F32, &[1024, 2048]),
+            Some(GgmlType::Q4_0)
+        );
+        let plain = QuantizePlan::uniform(GgmlType::Q4_K);
+        assert_eq!(
+            plain.target_for("output_norm.weight", GgmlType::F16, &[1024]),
+            None
+        );
+        assert_eq!(
+            plain.target_for("blk.0.ffn_up.weight", GgmlType::F16, &[1024, 3072]),
+            Some(GgmlType::Q4_K)
+        );
+        plan.keep_1d = false;
+        assert_eq!(
+            plan.target_for("blk.0.attn_norm.weight", GgmlType::F32, &[1024]),
+            Some(GgmlType::Q4_0)
+        );
+    }
+
     /// mmap-path round-trip: same tensor, same plan, same output
     /// bytes as the Vec-backed `quantize_gguf`. The mmap path is
     /// a perf alternative — it must produce **byte-identical**
@@ -1919,13 +2100,13 @@ mod tests {
             )
             .unwrap();
         src_w
-            .declare_tensor("a.weight", vec![n_small as u64], GgmlType::F32)
+            .declare_tensor("a.weight", vec![n_small as u64, 1], GgmlType::F32)
             .unwrap();
         src_w
-            .declare_tensor("b.weight", vec![n_medium as u64], GgmlType::F32)
+            .declare_tensor("b.weight", vec![n_medium as u64, 1], GgmlType::F32)
             .unwrap();
         src_w
-            .declare_tensor("c.weight", vec![n_large as u64], GgmlType::F32)
+            .declare_tensor("c.weight", vec![n_large as u64, 1], GgmlType::F32)
             .unwrap();
         src_w.finish_header().unwrap();
         let bytes_a: Vec<u8> = row_a.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2010,7 +2191,7 @@ mod tests {
             )
             .unwrap();
         src_w
-            .declare_tensor("w.weight", vec![n as u64], GgmlType::F32)
+            .declare_tensor("w.weight", vec![n as u64, 1], GgmlType::F32)
             .unwrap();
         src_w.finish_header().unwrap();
         let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2076,7 +2257,7 @@ mod tests {
             )
             .unwrap();
         src_w
-            .declare_tensor("w.weight", vec![n as u64], GgmlType::F32)
+            .declare_tensor("w.weight", vec![n as u64, 1], GgmlType::F32)
             .unwrap();
         src_w.finish_header().unwrap();
         let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2148,7 +2329,7 @@ mod tests {
         let mut src_w = GgufWriter::new(Cursor::new(Vec::<u8>::new()));
         src_w.add_metadata("k", MetadataValue::U32(0)).unwrap();
         src_w
-            .declare_tensor("big.weight", vec![n as u64], GgmlType::F32)
+            .declare_tensor("big.weight", vec![n as u64, 1], GgmlType::F32)
             .unwrap();
         src_w.finish_header().unwrap();
         let src_bytes: Vec<u8> = src_row.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2218,7 +2399,7 @@ mod tests {
 
         let mut src_w = GgufWriter::new(Cursor::new(Vec::<u8>::new()));
         src_w
-            .declare_tensor("t.weight", vec![n as u64], GgmlType::F32)
+            .declare_tensor("t.weight", vec![n as u64, 1], GgmlType::F32)
             .unwrap();
         src_w.finish_header().unwrap();
         let src_bytes: Vec<u8> = src_row.iter().flat_map(|v| v.to_le_bytes()).collect();

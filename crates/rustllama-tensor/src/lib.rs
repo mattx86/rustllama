@@ -1208,6 +1208,40 @@ impl Tensor {
         }
     }
 
+    /// This weight with its OUTPUT rows reordered: row `n` of the result is row
+    /// `perm[n]` of `self`, every row's bytes moved whole, so any dtype works — a
+    /// block-quantized row included (a row is `bytes / out_dim` bytes; blocks never
+    /// straddle rows). The result is owned CPU storage, interned like a loaded tensor
+    /// (two loads of the same model share it). `None` where `perm` is not a
+    /// permutation of `0..out_dim`, or the bytes do not split into `out_dim` equal rows.
+    pub fn permute_rows(&self, perm: &[usize]) -> Option<Tensor> {
+        let rows = self.out_dim();
+        if rows == 0 || perm.len() != rows {
+            return None;
+        }
+        let src = self.storage.as_bytes();
+        if !src.len().is_multiple_of(rows) {
+            return None;
+        }
+        let rb = src.len() / rows;
+        let mut seen = vec![false; rows];
+        for &p in perm {
+            if p >= rows || std::mem::replace(&mut seen[p], true) {
+                return None;
+            }
+        }
+        let mut bytes = Vec::with_capacity(src.len());
+        for &p in perm {
+            bytes.extend_from_slice(&src[p * rb..(p + 1) * rb]);
+        }
+        let tag = dedup_tag(&(std::mem::discriminant(&self.dtype), &self.shape, "rows"));
+        Some(Tensor {
+            device: Device::Cpu,
+            storage: intern_owned(tag, bytes),
+            ..self.clone()
+        })
+    }
+
     /// Allocate a zero-initialized owned CPU tensor of unquantized dtype.
     pub fn zeros_cpu(dtype: Dtype, shape: Shape) -> Self {
         let n = shape.iter().copied().product::<u64>() as usize;
@@ -1894,6 +1928,27 @@ pub fn as_slice_f16(t: &Tensor) -> &[f16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permute_rows_moves_whole_rows() {
+        // RowMajor [out = 4, in = 3] f32: row r holds r*10 + c.
+        let v: Vec<f32> = (0..4)
+            .flat_map(|r| (0..3).map(move |c| (r * 10 + c) as f32))
+            .collect();
+        let t = Tensor::from_vec_f32("w", vec![4, 3], v);
+        let p = t.permute_rows(&[2, 0, 3, 1]).expect("permutation");
+        let got = as_slice_f32(&p);
+        let want: Vec<f32> = [2, 0, 3, 1]
+            .iter()
+            .flat_map(|&r| (0..3).map(move |c| (r * 10 + c) as f32))
+            .collect();
+        assert_eq!(got, &want[..]);
+        assert_eq!(p.shape, t.shape);
+        // Not a permutation / wrong length.
+        assert!(t.permute_rows(&[0, 0, 1, 2]).is_none());
+        assert!(t.permute_rows(&[0, 1, 2]).is_none());
+        assert!(t.permute_rows(&[0, 1, 2, 4]).is_none());
+    }
 
     #[test]
     fn sycl_usm_storage_round_trip() {

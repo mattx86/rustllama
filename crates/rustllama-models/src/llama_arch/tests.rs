@@ -2783,3 +2783,119 @@ fn synth_model_without_mtp_metadata_has_no_mtp_heads() {
         "models without MTP metadata must load with mtp_heads = None"
     );
 }
+
+/// The per-position RoPE cache rotates bit-for-bit as the per-call kernels it replaces:
+/// scalar theta (`rope_inplace_neox`) and a scaled table (`rope_inplace_neox_invfreq`),
+/// across chunk boundaries, with fallbacks for another head_dim / theta / branch.
+#[test]
+fn rope_cs_cache_matches_per_call_rope_bit_for_bit() {
+    use crate::llama_config::{RopeScaling, RopeScalingKind};
+    let head_dim = 128;
+    let n_heads = 3;
+    let row = |seed: u32| -> Vec<f32> {
+        (0..n_heads * head_dim)
+            .map(|i| ((i as u32 * 2654435761u32 ^ seed) % 2001) as f32 / 1000.0 - 1.0)
+            .collect()
+    };
+    let positions = [0u32, 1, 7, 255, 256, 257, 4095, 70_000];
+
+    let cfg = LlamaConfig {
+        head_dim,
+        rope_theta: 1_000_000.0,
+        ..LlamaConfig::default()
+    };
+    let inv = crate::accel::rope_inv_freq_table(head_dim, cfg.rope_theta);
+    let cache = RopeCsCache::new(&cfg, &inv);
+    for &pos in &positions {
+        let cs = cache
+            .get(head_dim, cfg.rope_theta, false, pos)
+            .expect("cached");
+        let (mut a, mut b) = (row(pos), row(pos));
+        k::rope_apply_cs(&mut a, n_heads, head_dim, head_dim / 2, cs);
+        k::rope_inplace_neox(&mut b, n_heads, head_dim, pos, cfg.rope_theta);
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "scalar theta, pos {pos}"
+        );
+    }
+    // Not this cache's RoPE: another head_dim, theta or branch, or past the table.
+    assert!(cache.get(64, cfg.rope_theta, false, 3).is_none());
+    assert!(cache.get(head_dim, 10_000.0, false, 3).is_none());
+    assert!(cache.get(head_dim, cfg.rope_theta, true, 3).is_none());
+    assert!(cache
+        .get(head_dim, cfg.rope_theta, false, ROPE_CS_MAX_POS as u32)
+        .is_none());
+
+    let scaling = RopeScaling {
+        kind: RopeScalingKind::Yarn,
+        factor: 4.0,
+        orig_ctx: 4096,
+        attn_factor: 1.0,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        freq_factors: None,
+    };
+    let scfg = LlamaConfig {
+        rope_scaling: Some(scaling),
+        ..cfg.clone()
+    };
+    let (sinv, _) = rope_tables_from_cfg(&scfg);
+    let scache = RopeCsCache::new(&scfg, &sinv);
+    for &pos in &positions {
+        let cs = scache
+            .get(head_dim, scfg.rope_theta, true, pos)
+            .expect("cached");
+        let (mut a, mut b) = (row(pos), row(pos));
+        k::rope_apply_cs(&mut a, n_heads, head_dim, head_dim / 2, cs);
+        k::rope_inplace_neox_invfreq(&mut b, n_heads, head_dim, pos, &sinv);
+        assert!(
+            a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "scaled table, pos {pos}"
+        );
+    }
+}
+
+/// The load-time q / k reorder for interleaved-RoPE families: the half-split
+/// (NeoX) rotation of the reordered rows is the interleaved rotation of the stored
+/// ones, reordered — so q·k over a head is unchanged. Also: the permutation inverts
+/// the converters' half-split → interleaved row order (row 2i + j ← j·half + i).
+#[test]
+fn qk_half_split_reorder_turns_interleaved_rope_into_neox() {
+    let (n_heads, hd) = (3usize, 8usize);
+    let n = n_heads * hd;
+    let perm = qk_half_split_perm(n, hd);
+    let half = hd / 2;
+    for h in 0..n_heads {
+        for j in 0..2 {
+            for i in 0..half {
+                assert_eq!(perm[h * hd + j * half + i], h * hd + 2 * i + j);
+            }
+        }
+    }
+    let q: Vec<f32> = (0..n).map(|i| ((i * 37 % 11) as f32) - 5.0).collect();
+    let kv: Vec<f32> = (0..n).map(|i| ((i * 13 % 7) as f32) - 3.0).collect();
+    for pos in [0u32, 1, 7, 300] {
+        let (mut qi, mut ki) = (q.clone(), kv.clone());
+        k::rope_inplace_interleaved(&mut qi, n_heads, hd, pos, 10_000.0);
+        k::rope_inplace_interleaved(&mut ki, n_heads, hd, pos + 3, 10_000.0);
+        let mut qn: Vec<f32> = perm.iter().map(|&p| q[p]).collect();
+        let mut kn: Vec<f32> = perm.iter().map(|&p| kv[p]).collect();
+        k::rope_inplace_neox(&mut qn, n_heads, hd, pos, 10_000.0);
+        k::rope_inplace_neox(&mut kn, n_heads, hd, pos + 3, 10_000.0);
+        for (a, b) in perm.iter().map(|&p| qi[p]).zip(&qn) {
+            assert!((a - b).abs() < 1e-5, "pos {pos}: {a} vs {b}");
+        }
+        for h in 0..n_heads {
+            let r = h * hd..(h + 1) * hd;
+            let si: f32 = qi[r.clone()]
+                .iter()
+                .zip(&ki[r.clone()])
+                .map(|(a, b)| a * b)
+                .sum();
+            let sn: f32 = qn[r.clone()].iter().zip(&kn[r]).map(|(a, b)| a * b).sum();
+            assert!((si - sn).abs() < 1e-3, "head {h} score {si} vs {sn}");
+        }
+    }
+}

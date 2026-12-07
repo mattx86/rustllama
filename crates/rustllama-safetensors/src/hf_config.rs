@@ -303,6 +303,7 @@ fn map_rope_scaling(j: &RopeScalingJson) -> Option<RopeScaling> {
         beta_slow: j.beta_slow.unwrap_or(1.0),
         low_freq_factor: j.low_freq_factor.unwrap_or(1.0),
         high_freq_factor: j.high_freq_factor.unwrap_or(4.0),
+        freq_factors: None,
     })
 }
 

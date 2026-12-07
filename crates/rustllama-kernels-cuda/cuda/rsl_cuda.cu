@@ -61,6 +61,56 @@ static thread_local int g_rsl_cuda_capturing = 0;
 static thread_local int g_rsl_cuda_nosync = 0;
 extern "C" void rsl_cuda_set_nosync(int v) { g_rsl_cuda_nosync = v; }
 
+// Device-memory FREE generation and dispatch-config epoch. A captured CUDA graph bakes
+// device addresses and the kernels the dispatch picked; the prefill block's per-layer
+// graphs (CudaMatvecCache::prefill_layer_graph) replay only while neither has moved — a
+// freed buffer's address can come back as another one, and a forced GEMM path changes
+// which kernels a layer launches. Every cudaFree / cudaFreeHost below goes through
+// rsl_counted_free (the macros after these definitions), every dispatch override setter
+// bumps the epoch.
+//
+// While THIS thread is capturing, an allocation or a free is refused: nothing in a capture
+// may allocate (the graph would bake a buffer the eager pass never made), and a free could
+// release a buffer that eagerly queued work still reads (no stream sync is legal there).
+// The capture then fails closed — the caller discards it and issues the layer eagerly.
+#include <atomic>
+static std::atomic<unsigned long long> g_rsl_free_gen{0};
+static std::atomic<unsigned long long> g_rsl_cfg_epoch{0};
+static inline void rsl_cfg_bump() { g_rsl_cfg_epoch.fetch_add(1, std::memory_order_relaxed); }
+// A dispatch override setter: bumps the epoch only on a CHANGE (accel re-applies the same
+// verdict-derived overrides before every prefill block; that must not void its graphs).
+template <class T, class U> static inline void rsl_cfg_set(T &g, U v) {
+    if (g != (T)v) {
+        g = (T)v;
+        rsl_cfg_bump();
+    }
+}
+extern "C" unsigned long long rsl_cuda_free_gen() {
+    return g_rsl_free_gen.load(std::memory_order_relaxed);
+}
+extern "C" unsigned long long rsl_cuda_cfg_epoch() {
+    return g_rsl_cfg_epoch.load(std::memory_order_relaxed);
+}
+static inline cudaError_t rsl_counted_free(void *p) {
+    if (!p) return cudaSuccess;
+    if (g_rsl_cuda_capturing) return cudaErrorStreamCaptureUnsupported;
+    g_rsl_free_gen.fetch_add(1, std::memory_order_relaxed);
+    return cudaFree(p);
+}
+static inline cudaError_t rsl_counted_free_host(void *p) {
+    if (!p) return cudaSuccess;
+    if (g_rsl_cuda_capturing) return cudaErrorStreamCaptureUnsupported;
+    g_rsl_free_gen.fetch_add(1, std::memory_order_relaxed);
+    return cudaFreeHost(p);
+}
+static inline cudaError_t rsl_counted_malloc(void **p, size_t n) {
+    if (g_rsl_cuda_capturing) return cudaErrorStreamCaptureUnsupported;
+    return cudaMalloc(p, n);
+}
+#define cudaFree(p) rsl_counted_free((void *)(p))
+#define cudaFreeHost(p) rsl_counted_free_host((void *)(p))
+#define cudaMalloc(p, n) rsl_counted_malloc((void **)(p), (n))
+
 static int rsl_cuda_check(const char *fn) {
     cudaError_t e = cudaGetLastError();
     if (!g_rsl_cuda_capturing && !g_rsl_cuda_nosync && e == cudaSuccess)
@@ -120,14 +170,83 @@ extern "C" int rsl_cuda_device_info(int idx, char *name, int name_cap,
     return 0;
 }
 
+// ---- Unified-memory (UMA) devices: DGX Spark's GB10, Jetson / Thor ----------------
+// Such a GPU has no memory of its own: a device allocation comes out of system RAM. There
+// cudaMemGetInfo understates what can be allocated (NVIDIA's DGX Spark known issues: it does
+// not count memory the kernel could reclaim), and after an mmap'd model load has filled the
+// page cache it can read a fraction of what is really available — which would decline the
+// decode step graph, shrink the prefill chunk and under-place layers. NVIDIA's guidance is
+// /proc/meminfo: MemAvailable, or the free hugetlbfs pages where those are configured (they
+// are not swappable). Swap is NOT counted: weights paged out to swap would stall every token.
+// Mirrored by `rustllama_runtime::gpu_detect` for the dlopen'd driver path.
+
+// MemAvailable (or HugePages_Free x Hugepagesize when HugePages_Total > 0) and MemTotal from
+// /proc/meminfo, in bytes; false off Linux or when a field is missing.
+static bool rsl_meminfo(unsigned long long *avail, unsigned long long *total) {
+#if defined(__linux__)
+    FILE *f = std::fopen("/proc/meminfo", "r");
+    if (f == nullptr) return false;
+    char line[256];
+    unsigned long long mem_avail = 0, mem_total = 0, hp_total = 0, hp_free = 0, hp_kb = 0;
+    bool have_avail = false;
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long v = 0;
+        if (std::sscanf(line, "MemAvailable: %llu", &v) == 1) { mem_avail = v; have_avail = true; }
+        else if (std::sscanf(line, "MemTotal: %llu", &v) == 1) mem_total = v;
+        else if (std::sscanf(line, "HugePages_Total: %llu", &v) == 1) hp_total = v;
+        else if (std::sscanf(line, "HugePages_Free: %llu", &v) == 1) hp_free = v;
+        else if (std::sscanf(line, "Hugepagesize: %llu", &v) == 1) hp_kb = v;
+    }
+    std::fclose(f);
+    if (!have_avail || mem_total == 0) return false;
+    *avail = (hp_total > 0 ? hp_free * hp_kb : mem_avail) * 1024ull;
+    *total = mem_total * 1024ull;
+    return true;
+#else
+    (void)avail; (void)total;
+    return false;
+#endif
+}
+
+// 1 where device `idx` allocates from system RAM: cudaDeviceProp.integrated (Jetson / Thor),
+// or, on an aarch64 host, a device whose memory is within 10% of the system's (GB10 —
+// NVIDIA's DGX Spark docs do not say what it reports as integrated; a Grace Hopper GPU's HBM
+// is far smaller than its Grace host's RAM, so it stays dedicated). Cached per device.
+extern "C" int rsl_cuda_device_unified(int idx) {
+    static std::atomic<int> cache[64];  // 0 unknown, 1 dedicated, 2 unified
+    if (idx < 0 || idx >= 64) return 0;
+    const int c = cache[idx].load(std::memory_order_relaxed);
+    if (c != 0) return c == 2;
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, idx) != cudaSuccess) return 0;
+    bool uma = p.integrated != 0;
+#if defined(__aarch64__)
+    if (!uma) {
+        unsigned long long avail = 0, total = 0;
+        if (rsl_meminfo(&avail, &total) && total > 0) {
+            const double r = (double)p.totalGlobalMem / (double)total;
+            uma = r > 0.9 && r < 1.1;
+        }
+    }
+#endif
+    cache[idx].store(uma ? 2 : 1, std::memory_order_relaxed);
+    return uma ? 1 : 0;
+}
+
 // Current free / total device memory (bytes). Used by the decode step-graph VRAM-fit
 // gate to decline (→ per-layer) BEFORE the capture's scratch allocs would OOM on a
-// near-full card, instead of spamming per-op out-of-memory failures.
+// near-full card, instead of spamming per-op out-of-memory failures, and by the prefill
+// chunk sizing. On a unified-memory device the free figure is the larger of
+// cudaMemGetInfo's and /proc/meminfo's (see above).
 extern "C" int rsl_cuda_mem_info(int idx, unsigned long long *free_b,
                                  unsigned long long *total_b) {
     if (cudaSetDevice(idx) != cudaSuccess) return -1;
     size_t f = 0, t = 0;
     if (cudaMemGetInfo(&f, &t) != cudaSuccess) return -1;
+    if (rsl_cuda_device_unified(idx)) {
+        unsigned long long avail = 0, total = 0;
+        if (rsl_meminfo(&avail, &total) && avail > (unsigned long long)f) f = (size_t)avail;
+    }
     if (free_b) *free_b = (unsigned long long)f;
     if (total_b) *total_b = (unsigned long long)t;
     return 0;
@@ -199,8 +318,43 @@ __device__ __forceinline__ float rsl_block_sum(float v, float *sh) {
     return sh[0];
 }
 
+// The int8 activation quantization of a lane's four consecutive values `v` (element
+// offset `o` of the [rows][K] activations), the 32-element group being eight consecutive
+// lanes from a multiple of 8: q4k_quant_act_kernel's arithmetic — the max-abs is a max and
+// the sum an integer sum, neither order-dependent, and each code the same expression — so
+// the same codes, scale and sum. Every lane of the warp calls it (shuffles); `on` false for
+// a lane past the data, whose whole group is then off too (groups are 8-lane aligned).
+__device__ __forceinline__ void rsl_quant_act4(float4 v, bool on, size_t o, signed char *xq,
+                                               float *xs, int *xsum) {
+    float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+    const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;
+    const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+    const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+    const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+    const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+    int ss = q0 + q1 + q2 + q3;
+    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 4);
+    if (!on) return;
+    *reinterpret_cast<unsigned int *>(xq + o) =
+        (unsigned int)(q0 & 0xFF) | ((unsigned int)(q1 & 0xFF) << 8) |
+        ((unsigned int)(q2 & 0xFF) << 16) | ((unsigned int)(q3 & 0xFF) << 24);
+    if ((threadIdx.x & 7) == 0) {
+        xsum[o >> 5] = ss;
+        xs[o >> 5] = a * (1.0f / 127.0f);
+    }
+}
+
+// QZ: also the int8 quantization of y for the GEMMs that read it (rsl_cuda_arm_act_quant;
+// d % 32 == 0). The y values are the same either way.
+template <bool QZ>
 __global__ void rmsnorm_v4_kernel(const float *x, const float *w, float *y,
-                                  int d, float eps) {
+                                  int d, float eps, signed char *xq = nullptr,
+                                  float *xs = nullptr, int *xsum = nullptr) {
     const int row = blockIdx.x;
     const float4 *xr = reinterpret_cast<const float4 *>(x + (size_t)row * d);
     const float4 *wr = reinterpret_cast<const float4 *>(w);
@@ -213,11 +367,28 @@ __global__ void rmsnorm_v4_kernel(const float *x, const float *w, float *y,
         local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
-    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
-        const float4 v = xr[i];
-        const float4 g = wr[i];
-        yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
-                            v.w * inv * g.w);
+    if constexpr (!QZ) {
+        for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = xr[i];
+            const float4 g = wr[i];
+            yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+        }
+    } else {
+        // Every lane runs every pass (the quantization shuffles), predicated past d4.
+        for (int i0 = 0; i0 < d4; i0 += blockDim.x) {
+            const int i = i0 + (int)threadIdx.x;
+            const bool on = i < d4;
+            float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (on) {
+                const float4 v = xr[i];
+                const float4 g = wr[i];
+                o = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+                yr[i] = o;
+            }
+            rsl_quant_act4(o, on, (size_t)row * d + (size_t)i * 4, xq, xs, xsum);
+        }
     }
 }
 
@@ -562,6 +733,34 @@ struct rsl_cuda_stream {
     // the split count it left there.
     bool gemm_defer_armed = false;
     int gemm_deferred_ks = 0;
+    // The prefill block's q / k / v K-split hand-off (rsl_cuda_gemm_defer_qkv): while armed,
+    // each short-batch GEMM that splits K leaves its partials in a buffer of its own — slot
+    // `defq_slot`'s, swapped in for q4k_kpart while it is that GEMM's turn — and the fused
+    // qkv-post kernel sums them as it loads each row (rsl_cuda_qkv_post_f32). Pending
+    // entries: an output and where, in how many splits `defq_split` floats apart, its
+    // partials are.
+    // A K-split hand-off kept past its GEMM (rsl_cuda_gemm_take_deferred_keep): the
+    // partials moved out of q4k_kpart into this buffer (the two trade places), so later
+    // GEMMs cannot overwrite them before their consumer — the next prefill layer's
+    // add + RMSNorm — runs.
+    float *keep_buf = nullptr;
+    size_t keep_cap = 0;
+    bool defq_armed = false;
+    int defq_slot = 3; // 3 = no slot buffer swapped in
+    float *defq_buf[3] = {nullptr, nullptr, nullptr};
+    size_t defq_cap[3] = {0, 0, 0};
+    int defq_n = 0;
+    float *defq_out[3] = {nullptr, nullptr, nullptr};
+    const float *defq_part[3] = {nullptr, nullptr, nullptr};
+    int defq_ks[3] = {0, 0, 0};
+    size_t defq_split[3] = {0, 0, 0};
+    // RMSNorm pre-quantization (rsl_cuda_arm_act_quant): the next float4 norm launch also
+    // writes the int8 quantization of its output into the activation scratch above and
+    // names it here; the next hold arm adopts it (the GEMMs under that hold read exactly
+    // that output). Any other write of the scratch clears it.
+    bool act_quant_armed = false;
+    const float *q4k_pre_x = nullptr;
+    size_t q4k_pre_ne = 0;
     // Cached int4-vectorizable repack of Q8_0 prefill-GEMM weights. The packed
     // 34-byte Q8_0 blocks (2-byte f16 scale + 32 int8) aren't 16-aligned, so the
     // W8A8 TC GEMM has to byte-stage the weights (the dominant cost once the
@@ -655,6 +854,9 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     if (s->q4k_act2_xs) cudaFree(s->q4k_act2_xs);
     if (s->q4k_xsum2) cudaFree(s->q4k_xsum2);
     if (s->q4k_kpart) cudaFree(s->q4k_kpart);
+    for (float *b : s->defq_buf)
+        if (b) cudaFree(b);
+    if (s->keep_buf) cudaFree(s->keep_buf);
     if (s->ws_sk_part) cudaFree(s->ws_sk_part);
     if (s->ws_sk_cnt) cudaFree(s->ws_sk_cnt);
     for (auto &e : s->q80_repack) {
@@ -887,6 +1089,89 @@ extern "C" int rsl_cuda_side_after_main(rsl_cuda_stream *s) {
     }
     if (cudaEventRecord(s->side_ev, s->stream) != cudaSuccess) return -1;
     return cudaStreamWaitEvent(s->side, s->side_ev, 0) == cudaSuccess ? 0 : -1;
+}
+
+// The host-side state a prefill layer's launch sequence reads and leaves behind: which
+// scratch buffer holds which activation quantization (the SwiGLU pair trades the two
+// scratches), the K-split buffers the hand-offs trade (q4k_kpart / keep_buf / the q/k/v
+// slots), the stream-K workspace, and the one-shot arms. A replay of a captured layer
+// (CudaMatvecCache::prefill_layer_graph) stands in for its eager issue only where this is
+// byte-for-byte what it was at the capture, and must leave what the issue left: the caller
+// compares it before a replay and restores the post-capture copy after. Fixed layout,
+// zeroed first, so two snapshots compare as bytes.
+struct RslIssueState {
+    void *xq, *xs, *xsum, *xq2, *xs2, *xsum2;
+    size_t xq_cap, xs_cap, xsum_cap, xq2_cap, xs2_cap, xsum2_cap;
+    const void *hold_x;
+    size_t hold_ne;
+    const void *silu_gate;
+    void *kpart, *keep, *ws_sk_part, *ws_sk_cnt;
+    size_t kpart_cap, keep_cap, ws_sk_part_cap;
+    long long ws_sk_cnt_cap;
+    void *defq_buf[3];
+    size_t defq_cap[3];
+    void *defq_out[3];
+    const void *defq_part[3];
+    size_t defq_split[3];
+    const void *pre_x;
+    size_t pre_ne;
+    int defq_ks[3];
+    int deferred_ks, defq_slot, defq_n;
+    unsigned char hold_armed, silu_done, defer_armed, defq_armed, act_quant_armed;
+};
+extern "C" size_t rsl_cuda_issue_state_size() { return sizeof(RslIssueState); }
+extern "C" void rsl_cuda_issue_state_get(const rsl_cuda_stream *s, void *out) {
+    RslIssueState t;
+    memset(&t, 0, sizeof t);
+    t.xq = s->q4k_act_xq; t.xs = s->q4k_act_xs; t.xsum = s->q4k_xsum;
+    t.xq2 = s->q4k_act2_xq; t.xs2 = s->q4k_act2_xs; t.xsum2 = s->q4k_xsum2;
+    t.xq_cap = s->q4k_act_xq_cap; t.xs_cap = s->q4k_act_xs_cap; t.xsum_cap = s->q4k_xsum_cap;
+    t.xq2_cap = s->q4k_act2_xq_cap; t.xs2_cap = s->q4k_act2_xs_cap;
+    t.xsum2_cap = s->q4k_xsum2_cap;
+    t.hold_x = s->q4k_hold_x; t.hold_ne = s->q4k_hold_ne;
+    t.silu_gate = s->gemm_silu_gate;
+    t.kpart = s->q4k_kpart; t.keep = s->keep_buf;
+    t.ws_sk_part = s->ws_sk_part; t.ws_sk_cnt = s->ws_sk_cnt;
+    t.kpart_cap = s->q4k_kpart_cap; t.keep_cap = s->keep_cap;
+    t.ws_sk_part_cap = s->ws_sk_part_cap; t.ws_sk_cnt_cap = s->ws_sk_cnt_cap;
+    for (int i = 0; i < 3; ++i) {
+        t.defq_buf[i] = s->defq_buf[i]; t.defq_cap[i] = s->defq_cap[i];
+        t.defq_out[i] = s->defq_out[i]; t.defq_part[i] = s->defq_part[i];
+        t.defq_split[i] = s->defq_split[i]; t.defq_ks[i] = s->defq_ks[i];
+    }
+    t.pre_x = s->q4k_pre_x; t.pre_ne = s->q4k_pre_ne;
+    t.deferred_ks = s->gemm_deferred_ks; t.defq_slot = s->defq_slot; t.defq_n = s->defq_n;
+    t.hold_armed = s->q4k_hold_armed; t.silu_done = s->gemm_silu_done;
+    t.defer_armed = s->gemm_defer_armed; t.defq_armed = s->defq_armed;
+    t.act_quant_armed = s->act_quant_armed;
+    memcpy(out, &t, sizeof t);
+}
+extern "C" void rsl_cuda_issue_state_set(rsl_cuda_stream *s, const void *in) {
+    RslIssueState t;
+    memcpy(&t, in, sizeof t);
+    s->q4k_act_xq = (signed char *)t.xq; s->q4k_act_xs = (float *)t.xs;
+    s->q4k_xsum = (int *)t.xsum;
+    s->q4k_act2_xq = (signed char *)t.xq2; s->q4k_act2_xs = (float *)t.xs2;
+    s->q4k_xsum2 = (int *)t.xsum2;
+    s->q4k_act_xq_cap = t.xq_cap; s->q4k_act_xs_cap = t.xs_cap; s->q4k_xsum_cap = t.xsum_cap;
+    s->q4k_act2_xq_cap = t.xq2_cap; s->q4k_act2_xs_cap = t.xs2_cap;
+    s->q4k_xsum2_cap = t.xsum2_cap;
+    s->q4k_hold_x = (const float *)t.hold_x; s->q4k_hold_ne = t.hold_ne;
+    s->gemm_silu_gate = (const float *)t.silu_gate;
+    s->q4k_kpart = (float *)t.kpart; s->keep_buf = (float *)t.keep;
+    s->ws_sk_part = (float *)t.ws_sk_part; s->ws_sk_cnt = (int *)t.ws_sk_cnt;
+    s->q4k_kpart_cap = t.kpart_cap; s->keep_cap = t.keep_cap;
+    s->ws_sk_part_cap = t.ws_sk_part_cap; s->ws_sk_cnt_cap = (int)t.ws_sk_cnt_cap;
+    for (int i = 0; i < 3; ++i) {
+        s->defq_buf[i] = (float *)t.defq_buf[i]; s->defq_cap[i] = t.defq_cap[i];
+        s->defq_out[i] = (float *)t.defq_out[i]; s->defq_part[i] = (const float *)t.defq_part[i];
+        s->defq_split[i] = t.defq_split[i]; s->defq_ks[i] = t.defq_ks[i];
+    }
+    s->q4k_pre_x = (const float *)t.pre_x; s->q4k_pre_ne = t.pre_ne;
+    s->gemm_deferred_ks = t.deferred_ks; s->defq_slot = t.defq_slot; s->defq_n = t.defq_n;
+    s->q4k_hold_armed = t.hold_armed; s->gemm_silu_done = t.silu_done;
+    s->gemm_defer_armed = t.defer_armed; s->defq_armed = t.defq_armed;
+    s->act_quant_armed = t.act_quant_armed;
 }
 // Chunked download of a large result (the LM head's logits) overlapped with the kernels
 // still producing the rest: the owner launches a chunk's kernel on `stream`, orders the
@@ -1681,7 +1966,7 @@ static bool rsl_q4k_atomic_red_on() {
 // a win only where the extra registers don't cost too much occupancy — hence per-system.
 static int g_q4k_rows_override = -1; // {1,2,4} = forced by accel's verdict push; else unset
 extern "C" void rsl_cuda_set_q4k_rows(int v) {
-    g_q4k_rows_override = (v == 1 || v == 2 || v == 4) ? v : -1;
+    rsl_cfg_set(g_q4k_rows_override, (v == 1 || v == 2 || v == 4) ? v : -1);
 }
 static int rsl_q4k_rows_env() {
     static int env_r = -2; // -2 = unread; 0 = env unset
@@ -2461,6 +2746,9 @@ static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const 
 #define RSL_GEN_Q2_K 7
 #define RSL_GEN_IQ3_S 8
 #define RSL_GEN_NFMT 9
+// Q5_K as a raw-block format of the int8 GEMMs' register-direct kernel only (RslW8Raw's K5;
+// rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format.
+#define RSL_W8_Q5K 20
 #define RSL_MMVQ_KIND_GEN0 16 // + RSL_GEN_*: an all-one-format group (rsl_gen_multi)
 template <int FMT> struct RslGen {
     static constexpr int QK = FMT <= RSL_GEN_IQ4_NL ? 32 : 256;
@@ -2887,6 +3175,305 @@ __device__ __forceinline__ void rsl_gen_rows(const unsigned char *wbase, size_t 
         rsl_gen_rows_q2k<R>(wbase, rstride, nrows, x, K / 256, tid, 2 * nw, acc);
 }
 
+// ---- W8A8 twins of the Q2_K / Q3_K / IQ3_S bodies ----
+// The f32 bodies spend ~4.5 instructions a weight (PRMT + FFMA a weight, the scale and
+// code unpacking around them): Qwen3-4B Q2_K on an RTX 3070 Ti ran its 2560x9728 Q3_K FFN
+// down at 31.8 us a layer, ~330 GB/s. These take the activation as int8 with ONE scale per
+// 128 elements (rsl_gen_q128_kernel) — a thread's 16 elements of a super-block all lie in
+// one 128-element half (n of the Q2_K / Q3_K map, ib >> 2 of IQ3_S's), so its whole share
+// of the super-block is one INTEGER dot: DP4A over the codes as bytes, the sub-block scales
+// inside the integer sum, one float fold a row a super-block. LOSSY (int8 activations):
+// verdict matvec:gen_w8a8:<fmt>, graded against the fair W8A8 reference (the activation
+// round-tripped per 128) AND faster than the f32 body; fail-closed.
+// int8 activations for those bodies: one warp a 128 elements, a lane four (float4); the
+// scale max-abs / 127, codes round-to-nearest-even clamped to +-127 (q4k_quant_act_kernel's
+// arithmetic, per 128). K % 128 == 0.
+__global__ void __launch_bounds__(256)
+rsl_gen_q128_kernel(const float *__restrict__ x, signed char *__restrict__ xq,
+                    float *__restrict__ xs, int K) {
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (g * 128 >= K) return; // warp-uniform
+    const float4 v = *reinterpret_cast<const float4 *>(x + g * 128 + lane * 4);
+    float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+    const float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;
+    const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+    const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+    const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+    const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+    *reinterpret_cast<unsigned int *>(xq + g * 128 + lane * 4) =
+        ((unsigned int)q0 & 0xFFu) | (((unsigned int)q1 & 0xFFu) << 8) |
+        (((unsigned int)q2 & 0xFFu) << 16) | ((unsigned int)q3 << 24);
+    if (lane == 0) xs[g] = a * (1.0f / 127.0f);
+}
+
+// Q3_K: the f32 body's map and scale unpacking; plane j's codes (value + 4, 0..7) as bytes
+// — the 2-bit pairs, the hmask bit into bit 2 — DP4A'd with the int8 activations and
+// -4 * Σxq (one DP4A against -4 bytes a plane, shared by the rows), each plane's sum times
+// its 6-bit scale (IMAD), the -32 of every scale folded once: Σ_j (s_j - 32) c_j. Every
+// row's weight words are requested before any of them is used (their latency was exposed a
+// row at a time), as ALIGNED words funnel-shifted by the block's 2-byte phase: 8 loads a
+// row where the 16-bit pairs were 11.
+template <int R>
+__device__ __forceinline__ void rsl_gen_rows_q3k_w8(const unsigned char *wbase, size_t rstride,
+                                                    int nrows, const signed char *xq,
+                                                    const float *xs, int bpr, int tid, int step,
+                                                    float (&acc)[R]) {
+    const int t = tid & 15, n = t >> 3, h = (t >> 2) & 1, l = t & 3;
+    const unsigned int lsel = h ? 0x7531u : 0x6420u;
+    const unsigned int hsel = h ? 0x3131u : 0x2020u;
+    const int qw = 8 + 8 * n + 4 * h + l, hw0 = 4 * h + l;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int sb = tid >> 4; sb < bpr; sb += step) {
+        unsigned int wq0[R], wq1[R], wh0[R], wh1[R], ws[R][4], sh[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const size_t ad = reinterpret_cast<size_t>(wbase + (size_t)rr * rstride + (size_t)sb * 110);
+            const unsigned int *wp = reinterpret_cast<const unsigned int *>(ad & ~(size_t)3);
+            sh[r] = (unsigned int)(ad & 2) * 8;
+            wq0[r] = wp[qw];
+            wq1[r] = wp[qw + 1];
+            wh0[r] = wp[hw0];
+            wh1[r] = wp[hw0 + 1];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ws[r][i] = wp[24 + i];
+        }
+        const signed char *xb = xq + sb * 256 + n * 128 + h * 16 + l * 4;
+        int xw[4], n4[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            xw[j] = *reinterpret_cast<const int *>(xb + 32 * j);
+            n4[j] = __dp4a(xw[j], (int)0xFCFCFCFCu, 0); // -4 Σxq of the plane's four
+        }
+        const float xsc = xs[sb * 2 + n];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const unsigned int q = __funnelshift_r(wq0[r], wq1[r], sh[r]);
+            const unsigned int hm = __funnelshift_r(wh0[r], wh1[r], sh[r]) >> (4 * n);
+            const unsigned int s0 = __funnelshift_r(ws[r][0], ws[r][1], sh[r]),
+                               s1 = __funnelshift_r(ws[r][1], ws[r][2], sh[r]),
+                               s2 = __funnelshift_r(ws[r][2], ws[r][3], sh[r]);
+            const float d = rsl_f16_bits_to_f32(
+                (unsigned short)(__funnelshift_r(ws[r][3], ws[r][3], sh[r]) & 0xFFFFu));
+            const unsigned int lo = (rsl_prmt(s0, s1, lsel) >> (4 * n)) & 0x0F0F0F0Fu;
+            const unsigned int hwd = rsl_prmt(s2, 0u, hsel) >> (4 * n);
+            const unsigned int sc6 = lo | (((hwd & 0x00000303u) | ((hwd >> 2) & 0x03030000u)) << 4);
+            int I = 0, C = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned int hb = (j < 3 ? (hm << (2 - j)) : (hm >> 1)) & 0x04040404u;
+                const int c = __dp4a((int)(((q >> (2 * j)) & 0x03030303u) | hb), xw[j], n4[j]);
+                I += (int)rsl_prmt(sc6, 0u, 0x4440u + (unsigned)j) * c;
+                C += c;
+            }
+            acc[r] = fmaf(d * xsc, (float)(I - 32 * C), acc[r]);
+        }
+    }
+}
+
+// The 8-thread layout (T8, from 16 super-blocks a row — rsl_gen_w8_t8): 8 threads a
+// super-block, each 32 weights — l in 8g..8g+8 of half n, all four planes — so a warp takes 4
+// super-blocks a pass and the scale unpacking serves twice the weights; 10 loads a row for 32
+// weights (16 took 8). 2560x9728 27.0 -> 25.3 us, 2560x4096 14.8 -> 12.9 (RTX 3070 Ti).
+template <int R>
+__device__ __forceinline__ void rsl_gen_rows_q3k_w8_t8(const unsigned char *wbase,
+                                                       size_t rstride, int nrows,
+                                                       const signed char *xq, const float *xs,
+                                                       int bpr, int tid, int step,
+                                                       float (&acc)[R]) {
+    const int t = tid & 7, n = t >> 2, g = t & 3, h = g >> 1;
+    const unsigned int lsel = h ? 0x7531u : 0x6420u;
+    const unsigned int hsel = h ? 0x3131u : 0x2020u;
+    const int qw = 8 + 8 * n + 2 * g, hw0 = 2 * g;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int sb = tid >> 3; sb < bpr; sb += step) {
+        unsigned int wq[R][3], wh[R][3], ws[R][4], sh[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const size_t ad = reinterpret_cast<size_t>(wbase + (size_t)rr * rstride + (size_t)sb * 110);
+            const unsigned int *wp = reinterpret_cast<const unsigned int *>(ad & ~(size_t)3);
+            sh[r] = (unsigned int)(ad & 2) * 8;
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                wq[r][i] = wp[qw + i];
+                wh[r][i] = wp[hw0 + i];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ws[r][i] = wp[24 + i];
+        }
+        const signed char *xb = xq + sb * 256 + n * 128 + g * 8;
+        int2 xw[4];
+        int n4[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            xw[j] = *reinterpret_cast<const int2 *>(xb + 32 * j);
+            n4[j] = __dp4a(xw[j].x, (int)0xFCFCFCFCu, __dp4a(xw[j].y, (int)0xFCFCFCFCu, 0));
+        }
+        const float xsc = xs[sb * 2 + n];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const unsigned int s = sh[r];
+            const unsigned int q0 = __funnelshift_r(wq[r][0], wq[r][1], s);
+            const unsigned int q1 = __funnelshift_r(wq[r][1], wq[r][2], s);
+            const unsigned int hm0 = __funnelshift_r(wh[r][0], wh[r][1], s) >> (4 * n);
+            const unsigned int hm1 = __funnelshift_r(wh[r][1], wh[r][2], s) >> (4 * n);
+            const unsigned int s0 = __funnelshift_r(ws[r][0], ws[r][1], s),
+                               s1 = __funnelshift_r(ws[r][1], ws[r][2], s),
+                               s2 = __funnelshift_r(ws[r][2], ws[r][3], s);
+            const float d = rsl_f16_bits_to_f32(
+                (unsigned short)(__funnelshift_r(ws[r][3], ws[r][3], s) & 0xFFFFu));
+            const unsigned int lo = (rsl_prmt(s0, s1, lsel) >> (4 * n)) & 0x0F0F0F0Fu;
+            const unsigned int hwd = rsl_prmt(s2, 0u, hsel) >> (4 * n);
+            const unsigned int sc6 = lo | (((hwd & 0x00000303u) | ((hwd >> 2) & 0x03030000u)) << 4);
+            int I = 0, C = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned int hb0 = (j < 3 ? (hm0 << (2 - j)) : (hm0 >> 1)) & 0x04040404u;
+                const unsigned int hb1 = (j < 3 ? (hm1 << (2 - j)) : (hm1 >> 1)) & 0x04040404u;
+                const int c = __dp4a((int)(((q0 >> (2 * j)) & 0x03030303u) | hb0), xw[j].x,
+                                     __dp4a((int)(((q1 >> (2 * j)) & 0x03030303u) | hb1),
+                                            xw[j].y, n4[j]));
+                I += (int)rsl_prmt(sc6, 0u, 0x4440u + (unsigned)j) * c;
+                C += c;
+            }
+            acc[r] = fmaf(d * xsc, (float)(I - 32 * C), acc[r]);
+        }
+    }
+}
+
+// Q2_K: each plane's 2-bit codes times its 4-bit scale in the packed word (bytes <= 45, no
+// carries) DP4A'd into ONE sum; the minimums against the plane sums of xq (int16 pairs,
+// shared by the rows) by two DP2As. Every row's words requested before any is used.
+template <int R>
+__device__ __forceinline__ void rsl_gen_rows_q2k_w8(const unsigned char *wbase, size_t rstride,
+                                                    int nrows, const signed char *xq,
+                                                    const float *xs, int bpr, int tid, int step,
+                                                    float (&acc)[R]) {
+    const int t = tid & 15, n = t >> 3, h = (t >> 2) & 1, l = t & 3;
+    const unsigned int ssel = h ? 0x7531u : 0x6420u;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int sb = tid >> 4; sb < bpr; sb += step) {
+        unsigned int wq[R], w0[R], w1[R], wdm[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned int *wp = reinterpret_cast<const unsigned int *>(
+                wbase + (size_t)rr * rstride + (size_t)sb * 84);
+            wq[r] = wp[4 + 8 * n + 4 * h + l];
+            w0[r] = wp[2 * n];
+            w1[r] = wp[2 * n + 1];
+            wdm[r] = wp[20];
+        }
+        const signed char *xb = xq + sb * 256 + n * 128 + h * 16 + l * 4;
+        int xw[4], sj[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            xw[j] = *reinterpret_cast<const int *>(xb + 32 * j);
+            sj[j] = __dp4a(xw[j], 0x01010101, 0);
+        }
+        const int s01 = (sj[0] & 0xFFFF) | (sj[1] << 16), s23 = (sj[2] & 0xFFFF) | (sj[3] << 16);
+        const float xsc = xs[sb * 2 + n];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const unsigned int sw = rsl_prmt(w0[r], w1[r], ssel); // byte j: plane j's scale / min
+            const unsigned int sc = sw & 0x0F0F0F0Fu, mn = (sw >> 4) & 0x0F0F0F0Fu;
+            int I = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                I = __dp4a((int)(((wq[r] >> (2 * j)) & 0x03030303u) *
+                                 rsl_prmt(sc, 0u, 0x4440u + (unsigned)j)),
+                           xw[j], I);
+            const int Mn = __dp2a_lo(s01, (int)mn, __dp2a_hi(s23, (int)mn, 0));
+            const float d = rsl_f16_bits_to_f32((unsigned short)(wdm[r] & 0xFFFFu));
+            const float dmin = rsl_f16_bits_to_f32((unsigned short)(wdm[r] >> 16));
+            acc[r] = fmaf(xsc, fmaf(d, (float)I, -dmin * (float)Mn), acc[r]);
+        }
+    }
+}
+
+// IQ3_S: the grid staged as is (odd magnitudes 1..15 as bytes), a negative value's byte
+// XOR 0xFE (-v for odd v: rsl_sign_fe), DP4A'd with the int8 activations into one sum.
+// Every row's fields requested before any is used.
+template <int R>
+__device__ __forceinline__ void rsl_gen_rows_iq3s_w8(const unsigned char *wbase, size_t rstride,
+                                                     int nrows, const signed char *xq,
+                                                     const float *xs, int bpr, int tid, int step,
+                                                     float (&acc)[R], const unsigned int *g3) {
+    const int t = tid & 15, ib = t >> 1, h = t & 1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int sb = tid >> 4; sb < bpr; sb += step) {
+        unsigned int dh[R], q[R], qh[R], sg[R], sc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = wbase + (size_t)rr * rstride + (size_t)sb * 110;
+            dh[r] = *reinterpret_cast<const unsigned short *>(blk);
+            q[r] = rsl_ld_u32_a2(blk + 2 + ib * 8 + h * 4);
+            qh[r] = blk[66 + ib];
+            sg[r] = *reinterpret_cast<const unsigned short *>(blk + 74 + ib * 4 + h * 2);
+            sc[r] = blk[106 + (ib >> 1)];
+        }
+        const int4 xv = *reinterpret_cast<const int4 *>(xq + sb * 256 + ib * 32 + h * 16);
+        const int xw[4] = {xv.x, xv.y, xv.z, xv.w};
+        const float xsc = xs[sb * 2 + (ib >> 2)];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const unsigned int qhr = qh[r] >> (4 * h);
+            int I = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const unsigned int v = g3[((q[r] >> (8 * k)) & 0xFFu) | (((qhr >> k) & 1u) << 8)] ^
+                                       rsl_sign_fe(sg[r], k);
+                I = __dp4a((int)v, xw[k], I);
+            }
+            const unsigned int s4 = (sc[r] >> (4 * (ib & 1))) & 0xFu;
+            acc[r] = fmaf(rsl_f16_bits_to_f32((unsigned short)dh[r]) * (float)(1u + 2u * s4) * xsc,
+                          (float)I, acc[r]);
+        }
+    }
+}
+
+template <int FMT, int R, bool T8 = false>
+__device__ __forceinline__ void rsl_gen_rows_w8(const unsigned char *wbase, size_t rstride,
+                                                int nrows, const signed char *xq, const float *xs,
+                                                int K, int tid, int nw, float (&acc)[R],
+                                                const unsigned int *g3) {
+    if constexpr (FMT == RSL_GEN_Q3_K) {
+        if constexpr (T8)
+            rsl_gen_rows_q3k_w8_t8<R>(wbase, rstride, nrows, xq, xs, K / 256, tid, 4 * nw, acc);
+        else
+            rsl_gen_rows_q3k_w8<R>(wbase, rstride, nrows, xq, xs, K / 256, tid, 2 * nw, acc);
+    }
+    else if constexpr (FMT == RSL_GEN_IQ3_S)
+        rsl_gen_rows_iq3s_w8<R>(wbase, rstride, nrows, xq, xs, K / 256, tid, 2 * nw, acc, g3);
+    else
+        rsl_gen_rows_q2k_w8<R>(wbase, rstride, nrows, xq, xs, K / 256, tid, 2 * nw, acc);
+}
+// The IQ3_S grid as is (the W8A8 body's bytes), every load issued before the first store
+// as in rsl_iq3s_grid_stage_b7.
+__device__ __forceinline__ void rsl_iq3s_grid_stage_raw(unsigned int *g, int tid, int nthr) {
+    unsigned int v[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int i = tid + nthr * u;
+        v[u] = i < 512 ? __ldg(&rsl::IQ3S_GRID_CUDA[i]) : 0u;
+    }
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int i = tid + nthr * u;
+        if (i < 512) g[i] = v[u];
+    }
+    __syncthreads();
+}
+
 // The block combine of these kernels: their warp count is the launch's (blockDim.y, 2..8 —
 // rsl_gen_nw); per-row warp shfl-reduce → part[r][warp], threads 0..R-1 sum their row's
 // slots in warp order (deterministic) and store valid rows.
@@ -2925,6 +3512,25 @@ matvec_gen_mmvq_kernel(const unsigned char *w, const float *x, float *out, int M
     rsl_gen_rows<FMT, R>(w + (size_t)row0 * rstride, rstride, nrows, x, K, tid, nw, acc, g3);
     rsl_gen_reduce_store<R>(acc, part, out + row0, nrows, tid, nw, accum);
 }
+// The W8A8 twin (Q2_K / Q3_K / IQ3_S): xq / xs from rsl_gen_q128_kernel; T8 = Q3_K's
+// 8-thread layout.
+template <int FMT, int R, bool T8>
+__global__ void __launch_bounds__(256)
+matvec_gen_w8_kernel(const unsigned char *w, const signed char *xq, const float *xs, float *out,
+                     int M, int K, int accum) {
+    __shared__ float part[R * 8];
+    __shared__ unsigned int g3[FMT == RSL_GEN_IQ3_S ? 512 : 1];
+    const int row0 = blockIdx.x * R;
+    const int nrows = min(R, M - row0);
+    const int nw = blockDim.y;
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    if constexpr (FMT == RSL_GEN_IQ3_S) rsl_iq3s_grid_stage_raw(g3, tid, 32 * nw);
+    const size_t rstride = (size_t)(K / 256) * RslGen<FMT>::BB;
+    float acc[R];
+    rsl_gen_rows_w8<FMT, R, T8>(w + (size_t)row0 * rstride, rstride, nrows, xq, xs, K, tid, nw,
+                                acc, g3);
+    rsl_gen_reduce_store<R>(acc, part, out + row0, nrows, tid, nw, accum);
+}
 
 // The fused multi launch of a group (q/k/v, gate/up of these models): the segments' rows in
 // one grid, the standalone kernel's per-row body — bit-identical to it. MIX = 1 / 2: one
@@ -2933,9 +3539,11 @@ matvec_gen_mmvq_kernel(const unsigned char *w, const float *x, float *out, int M
 // warps 0..3, its thread map, rows and stride — while the other warps add exact zeros to the
 // combine, so its rows are that kernel's bits too. Apart, v was its own launch, ramping and
 // draining the GPU for 1024 rows (Qwen3-4B Q2_K: q / k / v 12.8 / 4.7 / 5.5 us).
-template <int FMT, int R, int MIX = 0>
+// W8: 0 the f32 body, 1 the W8A8 body, 2 its 8-thread layout (Q3_K).
+template <int FMT, int R, int MIX = 0, int W8 = 0>
 __global__ void __launch_bounds__(256)
-matvec_gen_multi_kernel(RslMmvqMulti p, const float *x, int K) {
+matvec_gen_multi_kernel(RslMmvqMulti p, const float *x, int K, const signed char *xq,
+                        const float *xs) {
     __shared__ float part[(R > 2 ? R : 2) * 8];
     int lb = blockIdx.x;
     const unsigned char *w = p.w[0];
@@ -2975,12 +3583,21 @@ matvec_gen_multi_kernel(RslMmvqMulti p, const float *x, int K) {
         }
     }
     __shared__ unsigned int g3[FMT == RSL_GEN_IQ3_S ? 512 : 1];
-    if constexpr (FMT == RSL_GEN_IQ3_S) rsl_iq3s_grid_stage_b7(g3, tid, 32 * nw);
+    if constexpr (FMT == RSL_GEN_IQ3_S) {
+        if constexpr (W8 != 0)
+            rsl_iq3s_grid_stage_raw(g3, tid, 32 * nw);
+        else
+            rsl_iq3s_grid_stage_b7(g3, tid, 32 * nw);
+    }
     const size_t rstride = (size_t)(K / RslGen<FMT>::QK) * RslGen<FMT>::BB;
     const int row0 = lb * R;
     const int nrows = min(R, m - row0);
     float acc[R];
-    rsl_gen_rows<FMT, R>(w + (size_t)row0 * rstride, rstride, nrows, x, K, tid, nw, acc, g3);
+    if constexpr (W8 != 0)
+        rsl_gen_rows_w8<FMT, R, W8 == 2>(w + (size_t)row0 * rstride, rstride, nrows, xq, xs, K,
+                                         tid, nw, acc, g3);
+    else
+        rsl_gen_rows<FMT, R>(w + (size_t)row0 * rstride, rstride, nrows, x, K, tid, nw, acc, g3);
     rsl_gen_reduce_store<R>(acc, part, out + row0, nrows, tid, nw, 0);
 }
 
@@ -3013,14 +3630,17 @@ static int rsl_gen_rows_n() {
 // waited at the combine's barrier (its #1 stall). 5 warps take them in one. Ties keep 4
 // first. RUSTLLAMA_QX_MMVQ_NW=<2..8> pins it; the count depends on K alone, so a fused
 // group and its separate matvecs still give the same bits.
-static int rsl_gen_nw(int fmt, int K) {
+static int rsl_gen_nw_pin() {
     static int pin = -1;
     if (pin < 0) {
         const char *e = std::getenv("RUSTLLAMA_QX_MMVQ_NW");
         const int v = e ? std::atoi(e) : 0;
         pin = (v >= 2 && v <= 8) ? v : 0;
     }
-    if (pin) return pin;
+    return pin;
+}
+static int rsl_gen_nw(int fmt, int K) {
+    if (const int pin = rsl_gen_nw_pin()) return pin;
     const bool b32 = fmt <= RSL_GEN_IQ4_NL;
     const int nb = b32 ? K / 32 : K / 256, per = b32 ? 16 : 2;
     static const int order[] = {4, 5, 6, 7, 8, 3, 2};
@@ -3043,12 +3663,119 @@ static bool rsl_gen_ok(int fmt, const void *w, const float *x, int M, int K) {
     const int km = fmt <= RSL_GEN_IQ4_NL ? 64 : 256;
     return (K % km) == 0 && ((size_t)w & 7) == 0 && ((size_t)x & 15) == 0;
 }
+// The W8A8 bodies' gate: the verdict mask from the dispatch (bit RSL_GEN_*;
+// rsl_cuda_set_gen_w8a8_mask), or RUSTLLAMA_QX_W8A8=0|1 (off / every format they cover).
+// RUSTLLAMA_QX_W8A8_ROWS=1|2|4: the standalone launch's rows a block (default: the f32
+// kernels'; every count the same bits).
+static unsigned int g_rsl_gen_w8_mask = 0u;
+extern "C" void rsl_cuda_set_gen_w8a8_mask(unsigned int m) { rsl_cfg_set(g_rsl_gen_w8_mask, m); }
+static bool rsl_gen_w8(int fmt) {
+    static int ov = -2;
+    if (ov == -2) {
+        const char *e = std::getenv("RUSTLLAMA_QX_W8A8");
+        ov = e ? (e[0] == '0' ? 0 : 1) : -1;
+    }
+    if (fmt != RSL_GEN_Q2_K && fmt != RSL_GEN_Q3_K && fmt != RSL_GEN_IQ3_S) return false;
+    return ov >= 0 ? ov == 1 : ((g_rsl_gen_w8_mask >> fmt) & 1u) != 0u;
+}
+// Q3_K's W8A8 body takes the 8-thread layout from 16 super-blocks a row: below that a 4-warp
+// pass of 4 super-blocks a warp leaves threads idle (K = 2560: 10 of 16 slots). K alone
+// decides it, so a fused group and its separate matvecs give the same bits.
+static bool rsl_gen_w8_t8(int fmt, int K) { return fmt == RSL_GEN_Q3_K && K / 256 >= 16; }
+// Warps a block of the W8A8 launches: the f32 kernels' count, or for the 8-thread layout the
+// count of 4..8 (the mixed launch's Q4_K / Q5_K body runs on warps 0..3) whose passes leave
+// the fewest super-block slots idle — K = 9728's 38 in 2 passes of 5 warps.
+static int rsl_gen_w8_nw(int fmt, int K) {
+    if (!rsl_gen_w8_t8(fmt, K)) return rsl_gen_nw(fmt, K);
+    if (const int pin = rsl_gen_nw_pin()) return pin;
+    const int nb = K / 256;
+    int best = 4, bw = 1 << 30;
+    for (int nw = 4; nw <= 8; ++nw) {
+        const int cap = 4 * nw, waste = (nb + cap - 1) / cap * cap - nb;
+        if (waste < bw) {
+            bw = waste;
+            best = nw;
+        }
+    }
+    return best;
+}
+// Rows a block of the standalone W8A8 launch: RUSTLLAMA_QX_W8A8_ROWS, else 2 for the 8-thread
+// layout (4 rows: 25.5 -> 26.7 us at 2560x9728), else the f32 kernels' count.
+static int rsl_gen_w8_rows(bool t8) {
+    static int r = -1;
+    if (r < 0) {
+        const char *e = std::getenv("RUSTLLAMA_QX_W8A8_ROWS");
+        const int v = e ? std::atoi(e) : 0;
+        r = (v == 1 || v == 2 || v == 4) ? v : 0;
+    }
+    return r ? r : (t8 ? 2 : rsl_gen_rows_n());
+}
+static bool rsl_q4k_act_scratch(rsl_cuda_stream *s, int K);
+// The int8 activations of x into the stream's int8 scratch (shared with the Q4_K W4A8 /
+// W8A8 paths: whatever quantization a hold referred to is gone). false = the scratch is
+// short mid-capture (never allocated there): the caller runs the f32 body.
+static bool rsl_gen_w8_quant(rsl_cuda_stream *s, const float *x, int K) {
+    if ((K % 256) != 0 || !rsl_q4k_act_scratch(s, K)) return false;
+    rsl_gen_q128_kernel<<<(unsigned)((K / 128 + 7) / 8), 256, 0, s->stream>>>(
+        x, s->q4k_act_xq, s->q4k_act_xs, K);
+    s->q4k_hold_x = nullptr;
+    s->q4k_pre_x = nullptr;
+    return true;
+}
+// The standalone W8A8 launch (after rsl_gen_w8_quant).
+template <int FMT, bool T8>
+static void rsl_gen_w8_launch(rsl_cuda_stream *s, const unsigned char *w, float *out, int M,
+                              int K, int accum) {
+    const dim3 b(32, (unsigned)rsl_gen_w8_nw(FMT, K));
+    const int RW = rsl_gen_w8_rows(T8);
+    const unsigned g = (unsigned)((M + RW - 1) / RW);
+    const signed char *xq = s->q4k_act_xq;
+    const float *xs = s->q4k_act_xs;
+    if (RW == 4)
+        matvec_gen_w8_kernel<FMT, 4, T8><<<g, b, 0, s->stream>>>(w, xq, xs, out, M, K, accum);
+    else if (RW == 1)
+        matvec_gen_w8_kernel<FMT, 1, T8><<<g, b, 0, s->stream>>>(w, xq, xs, out, M, K, accum);
+    else
+        matvec_gen_w8_kernel<FMT, 2, T8><<<g, b, 0, s->stream>>>(w, xq, xs, out, M, K, accum);
+}
+// The fused W8A8 launch (after rsl_gen_w8_quant); W8 as matvec_gen_multi_kernel's. `grid`
+// counts blocks of rsl_gen_rows_n() rows (4 for a mixed group), as the f32 launch's.
+template <int FMT, int W8>
+static void rsl_gen_w8_multi(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigned grid,
+                             const float *x, int K, int mix) {
+    const dim3 b(32, (unsigned)rsl_gen_w8_nw(FMT, K));
+    const int R = rsl_gen_rows_n();
+    const signed char *xq = s->q4k_act_xq;
+    const float *xs = s->q4k_act_xs;
+    if (mix == 1)
+        matvec_gen_multi_kernel<FMT, 4, 1, W8><<<grid, b, 0, s->stream>>>(p, x, K, xq, xs);
+    else if (mix == 2)
+        matvec_gen_multi_kernel<FMT, 4, 2, W8><<<grid, b, 0, s->stream>>>(p, x, K, xq, xs);
+    else if (R == 4)
+        matvec_gen_multi_kernel<FMT, 4, 0, W8><<<grid, b, 0, s->stream>>>(p, x, K, xq, xs);
+    else if (R == 1)
+        matvec_gen_multi_kernel<FMT, 1, 0, W8><<<grid, b, 0, s->stream>>>(p, x, K, xq, xs);
+    else
+        matvec_gen_multi_kernel<FMT, 2, 0, W8><<<grid, b, 0, s->stream>>>(p, x, K, xq, xs);
+}
 template <int FMT>
 static void rsl_gen_launch_fmt(rsl_cuda_stream *s, const unsigned char *w, const float *x,
                                float *out, int M, int K, int accum) {
+    const dim3 b(32, (unsigned)rsl_gen_nw(FMT, K));
+    if constexpr (FMT == RSL_GEN_Q2_K || FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S) {
+        if (rsl_gen_w8(FMT) && rsl_gen_w8_quant(s, x, K)) {
+            if constexpr (FMT == RSL_GEN_Q3_K) {
+                if (rsl_gen_w8_t8(FMT, K)) {
+                    rsl_gen_w8_launch<FMT, true>(s, w, out, M, K, accum);
+                    return;
+                }
+            }
+            rsl_gen_w8_launch<FMT, false>(s, w, out, M, K, accum);
+            return;
+        }
+    }
     const int R = rsl_gen_rows_n();
     const unsigned g = (unsigned)((M + R - 1) / R);
-    const dim3 b(32, (unsigned)rsl_gen_nw(FMT, K));
     if (R == 4)
         matvec_gen_mmvq_kernel<FMT, 4><<<g, b, 0, s->stream>>>(w, x, out, M, K, accum);
     else if (R == 1)
@@ -3061,16 +3788,28 @@ static void rsl_gen_multi_fmt(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigne
                               const float *x, int K, int mix) {
     const int R = rsl_gen_rows_n();
     const dim3 b(32, (unsigned)rsl_gen_nw(FMT, K));
+    if constexpr (FMT == RSL_GEN_Q2_K || FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S) {
+        if (rsl_gen_w8(FMT) && rsl_gen_w8_quant(s, x, K)) {
+            if constexpr (FMT == RSL_GEN_Q3_K) {
+                if (rsl_gen_w8_t8(FMT, K)) {
+                    rsl_gen_w8_multi<FMT, 2>(s, p, grid, x, K, mix);
+                    return;
+                }
+            }
+            rsl_gen_w8_multi<FMT, 1>(s, p, grid, x, K, mix);
+            return;
+        }
+    }
     if (mix == 1)
-        matvec_gen_multi_kernel<FMT, 4, 1><<<grid, b, 0, s->stream>>>(p, x, K);
+        matvec_gen_multi_kernel<FMT, 4, 1><<<grid, b, 0, s->stream>>>(p, x, K, nullptr, nullptr);
     else if (mix == 2)
-        matvec_gen_multi_kernel<FMT, 4, 2><<<grid, b, 0, s->stream>>>(p, x, K);
+        matvec_gen_multi_kernel<FMT, 4, 2><<<grid, b, 0, s->stream>>>(p, x, K, nullptr, nullptr);
     else if (R == 4)
-        matvec_gen_multi_kernel<FMT, 4><<<grid, b, 0, s->stream>>>(p, x, K);
+        matvec_gen_multi_kernel<FMT, 4><<<grid, b, 0, s->stream>>>(p, x, K, nullptr, nullptr);
     else if (R == 1)
-        matvec_gen_multi_kernel<FMT, 1><<<grid, b, 0, s->stream>>>(p, x, K);
+        matvec_gen_multi_kernel<FMT, 1><<<grid, b, 0, s->stream>>>(p, x, K, nullptr, nullptr);
     else
-        matvec_gen_multi_kernel<FMT, 2><<<grid, b, 0, s->stream>>>(p, x, K);
+        matvec_gen_multi_kernel<FMT, 2><<<grid, b, 0, s->stream>>>(p, x, K, nullptr, nullptr);
 }
 #define RSL_GEN_SWITCH(FMTV, CALL)                                                       \
     switch (FMTV) {                                                                        \
@@ -3362,6 +4101,11 @@ __global__ void __launch_bounds__(256)
 // keep the retained buffer out of any pool-trim path.
 static int rsl_q4k_ensure_scratch(rsl_cuda_stream *s, size_t need_xq, size_t need_xs,
                                   size_t need_xsum) {
+    // Under a capture nothing may be replaced (no sync is legal there): fail, the caller
+    // falls back and the capture is discarded.
+    if (g_rsl_cuda_capturing && (need_xq > s->q4k_act_xq_cap || need_xs > s->q4k_act_xs_cap ||
+                                 need_xsum > s->q4k_xsum_cap))
+        return -2;
     // Deferred-sync scope: a GEMM queued earlier in this chain may still be reading the
     // buffers about to be replaced — let the stream drain before freeing them.
     if (g_rsl_cuda_nosync && (need_xq > s->q4k_act_xq_cap || need_xs > s->q4k_act_xs_cap ||
@@ -3369,8 +4113,10 @@ static int rsl_q4k_ensure_scratch(rsl_cuda_stream *s, size_t need_xq, size_t nee
         cudaStreamSynchronize(s->stream);
     // A buffer about to be replaced may hold a quantization a hold refers to: drop it.
     if (need_xq > s->q4k_act_xq_cap || need_xs > s->q4k_act_xs_cap ||
-        need_xsum > s->q4k_xsum_cap)
+        need_xsum > s->q4k_xsum_cap) {
         s->q4k_hold_x = nullptr;
+        s->q4k_pre_x = nullptr;
+    }
     if (need_xq > s->q4k_act_xq_cap) {
         if (s->q4k_act_xq) cudaFree(s->q4k_act_xq);
         s->q4k_act_xq = nullptr;
@@ -3409,6 +4155,7 @@ static int rsl_q4k_ensure_scratch(rsl_cuda_stream *s, size_t need_xq, size_t nee
 static void rsl_q4k_quant(rsl_cuda_stream *s, const float *x, size_t ne, bool want_sum) {
     const bool armed = s->q4k_hold_armed;
     if (armed && s->q4k_hold_x == x && s->q4k_hold_ne == ne) return;
+    s->q4k_pre_x = nullptr; // the scratch is about to hold another quantization
     bool sum = want_sum;
     if (armed && !sum) sum = rsl_q4k_ensure_scratch(s, ne, ne / 32, ne / 32) == 0;
     dim3 qb(32, 8);
@@ -3428,8 +4175,21 @@ extern "C" void rsl_cuda_q4k_quant_hold(rsl_cuda_stream *s, int on) {
         enabled = (e && e[0] == '0') ? 0 : 1;
     }
     s->q4k_hold_armed = on != 0 && enabled != 0;
-    s->q4k_hold_x = nullptr;
-    s->q4k_hold_ne = 0;
+    // Arming adopts the quantization the RMSNorm just wrote (rsl_cuda_arm_act_quant): the
+    // norm's output is the input this hold's GEMMs are about to read.
+    const bool adopt = s->q4k_hold_armed && s->q4k_pre_x;
+    s->q4k_hold_x = adopt ? s->q4k_pre_x : nullptr;
+    s->q4k_hold_ne = adopt ? s->q4k_pre_ne : 0;
+    s->q4k_pre_x = nullptr;
+}
+// The hold's switch (RUSTLLAMA_QUANT_HOLD), for the producers that quantize ahead of it.
+static bool rsl_quant_hold_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = std::getenv("RUSTLLAMA_QUANT_HOLD");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    return enabled != 0;
 }
 
 // SwiGLU epilogue. The FFN computes silu(gate) * up from two GEMM outputs, which used to
@@ -3490,9 +4250,99 @@ extern "C" int rsl_cuda_gemm_take_deferred(rsl_cuda_stream *s, const float **par
     s->gemm_deferred_ks = 0;
     return ks;
 }
+// The q / k / v hand-off (rsl_cuda_gemm_defer_qkv). Slot i's buffer and the stream's
+// partial buffer trade places, so a GEMM finds its slot's buffer where it always looks
+// (q4k_kpart, grown there by rsl_gemm_ensure_kpart as usual).
+__global__ void q4k_ksplit_reduce_kernel(const float *__restrict__ part,
+                                         float *__restrict__ out, int n, int ks);
+static void rsl_defq_swap(rsl_cuda_stream *s, int slot) {
+    std::swap(s->q4k_kpart, s->defq_buf[slot]);
+    std::swap(s->q4k_kpart_cap, s->defq_cap[slot]);
+}
+// The reduces of every pending entry, into their outputs (q4k_ksplit_reduce_kernel: the
+// result a GEMM that had not deferred would have left there).
+static void rsl_defq_flush(rsl_cuda_stream *s) {
+    for (int i = 0; i < s->defq_n; ++i) {
+        const int nm = (int)s->defq_split[i];
+        q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
+            s->defq_part[i], s->defq_out[i], nm, s->defq_ks[i]);
+    }
+    s->defq_n = 0;
+}
+// A GEMM of `n` matrices (outputs outs[i], ms[i] rows each, partials [ks][N][ms[i]] one
+// after another in q4k_kpart — the grouped kernel's layout) that split K: true (entries
+// recorded, the next slot's buffer swapped in) when the armed q / k / v hand-off takes its
+// partials, false to reduce them as usual.
+static bool rsl_defq_take(rsl_cuda_stream *s, int ks, float *const *outs, const int *ms, int n,
+                          int N) {
+    if (!s->defq_armed || s->defq_slot >= 3 || ks <= 1 || s->defq_n + n > 3) return false;
+    const float *p = s->q4k_kpart;
+    size_t off = 0;
+    for (int i = 0; i < n; ++i) {
+        const int e = s->defq_n++;
+        s->defq_out[e] = outs[i];
+        s->defq_part[e] = p + (size_t)ks * N * off;
+        s->defq_ks[e] = ks;
+        s->defq_split[e] = (size_t)N * ms[i];
+        off += (size_t)ms[i];
+    }
+    rsl_defq_swap(s, s->defq_slot); // the slot keeps these partials ...
+    if (++s->defq_slot < 3) rsl_defq_swap(s, s->defq_slot); // ... the next GEMM its own
+    return true;
+}
+// Arm (on != 0) or end the q / k / v hand-off. Arming first reduces anything an abandoned
+// block left pending; ending puts the stream's own partial buffer back and leaves the
+// entries for rsl_cuda_qkv_post_f32 (which takes or reduces every one) or
+// rsl_cuda_gemm_defer_flush. RUSTLLAMA_GEMM_DEFER_QKV=0 never arms.
+extern "C" void rsl_cuda_gemm_defer_qkv(rsl_cuda_stream *s, int on) {
+    if (!s) return;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_DEFER_QKV");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (s->defq_armed) {
+        if (s->defq_slot < 3) rsl_defq_swap(s, s->defq_slot);
+        s->defq_armed = false;
+        s->defq_slot = 3;
+    }
+    if (!on) return;
+    if (s->defq_n > 0) {
+        cudaSetDevice(s->device);
+        rsl_defq_flush(s);
+    }
+    if (!enabled) return;
+    s->defq_armed = true;
+    s->defq_slot = 0;
+    rsl_defq_swap(s, 0);
+}
+extern "C" int rsl_cuda_gemm_defer_flush(rsl_cuda_stream *s) {
+    if (!s) return -1;
+    if (s->defq_n == 0) return 0;
+    cudaSetDevice(s->device);
+    rsl_defq_flush(s);
+    return rsl_cuda_check("rsl_cuda_gemm_defer_flush");
+}
+// rsl_cuda_gemm_take_deferred, the partials then kept in a buffer no GEMM writes (the
+// stream's partial buffer and the keep buffer trade places) until the caller's consumer
+// has read them — which must be queued before the next take_keep on this stream.
+extern "C" int rsl_cuda_gemm_take_deferred_keep(rsl_cuda_stream *s, const float **part) {
+    const int ks = rsl_cuda_gemm_take_deferred(s, part);
+    if (ks > 1) {
+        std::swap(s->q4k_kpart, s->keep_buf);
+        std::swap(s->q4k_kpart_cap, s->keep_cap);
+        if (part) *part = s->keep_buf;
+    }
+    return ks;
+}
 // Called where a one-matrix short-batch GEMM would launch its K-split reduce: true (and
 // the hand-off recorded, the arm spent) when the caller takes the partials instead.
-static bool rsl_gemm_defer_reduce(rsl_cuda_stream *s, int ks) {
+static bool rsl_gemm_defer_reduce(rsl_cuda_stream *s, int ks, float *out, int N, int M) {
+    if (s->defq_armed) {
+        float *o[1] = {out};
+        const int m[1] = {M};
+        return rsl_defq_take(s, ks, o, m, 1, N);
+    }
     if (!s->gemm_defer_armed || ks <= 1) return false;
     s->gemm_defer_armed = false;
     s->gemm_deferred_ks = ks;
@@ -5753,7 +6603,28 @@ __device__ __forceinline__ bool rsl_ws_sk_join(float (&acc)[RF][CF][4], const Rs
     }
     return true;
 }
-template <int MODE, bool SK, bool Q5 = false>
+// The warp-specialized producers' activation copies (gemm_q4_k_w8a8_mma_ws_kernel, gemm_q8_0_
+// w8a8_mma_ws_kernel): a pad token's 16-byte piece (or 8-byte scale / sum) in a batch's part
+// token tile is zero-filled — cp.async with src-size 0, no load — not clamped to the last
+// real token.
+// Clamped, every SM's pad copies of a round read the SAME 128-byte line, one L2 slice
+// serving them all, and the producers (who wait on their copies right after the decode)
+// stalled on it: the 9728x2560 gate at 40 tokens took more than at 64 (RTX 3070 Ti, us,
+// min of 3 interleaved: Q4_0 87.8 vs 73.1, IQ4_XS 104.0 vs 89.2). Zero-filled, 40 tokens:
+// Q4_0 71.8, IQ4_XS 81.5 (Q3_K 106.1 -> 96.4, Q2_K 114.3 -> 107.3, IQ3_S 99.4 -> 92.3, Q4_1
+// 93.4 -> 83.9; 6144x2560 Q4_0 55.7 -> 41.8). Pad tokens' outputs are never stored, and a
+// real token's are the same bits. The Q4_K kernel the same (us, 33 / 48 tokens: 9728x2560
+// 102.3 / 86.4 -> 79.7 / 79.3, 6144x2560 64.7 / 54.8 -> 44.6 / 47.2; Q5_K 9728x2560 108.2 /
+// 93.5 -> 88.9 / 89.5), and both producer loops scheduled better for it at full tiles too
+// (512 tokens: Q4_K 9728x2560 474.8 -> 457.3, 2560x4096 247.2 -> 231.7; the raw formats
+// summed over three shapes 7868 -> 7640). (A predicate-free loop for full tiles beside it
+// measured the same for the raw kernel and cost the Q4_K one's full tiles 6-13%.)
+__device__ __forceinline__ size_t rsl_ws_padz(int tok, int N, int bytes) {
+    return tok >= N ? (size_t)bytes : 0;
+}
+// CFT 3: a batch of at most 48 tokens, each consumer warp 3 token fragments (token groups
+// 0..23 and 24..47), not 4 — gemm_q8_0_w8a8_mma_ws_kernel's CFT; the same bits.
+template <int MODE, bool SK, bool Q5 = false, int CFT = 4>
 __global__ void __launch_bounds__(12 * 32, 1)
     gemm_q4_k_w8a8_mma_ws_kernel(const RslSbGroup g, const signed char *__restrict__ xq,
                                  const float *__restrict__ xs, const int *__restrict__ xsum,
@@ -5761,7 +6632,8 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                  signed char *__restrict__ qo, float *__restrict__ qs,
                                  int *__restrict__ qsum, const RslWsSk sk) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    constexpr int BM = 128, BN = 64, RF = 2, CF = 4, NST = RSL_WS_NST, NT = 12 * 32;
+    constexpr int BM = 128, BN = 64, RF = 2, CF = CFT, NST = RSL_WS_NST, NT = 12 * 32;
+    static_assert(CF == 4 || CF == 3, "4 token fragments a consumer warp, or 3 (<= 48 tokens)");
     // Barrier ids: 1..NST FULL[stage], NST+1..2*NST EMPTY[stage], 2*NST+1 consumers only
     // (0 is __syncthreads, unusable once the producers have returned).
     constexpr int BAR_CONS = 2 * NST + 1;
@@ -5841,14 +6713,15 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                         wrow_src(row) + (size_t)sb * BB + QO + h * 64 + pw * 16,
                                         16);
             }
-            // Activations: 64 tokens x 128 bytes = 512 pieces, 4 per thread.
+            // Activations: 64 tokens x 128 bytes = 512 pieces, 4 per thread (a part tile's pad
+            // tokens zero-filled: rsl_ws_padz).
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int e = pt + 128 * j, tok = e >> 3, pj = e & 7;
                 __pipeline_memcpy_async(
                     buf + RSL_WS_NB + ((pj >> 1) * BN + tok) * 32 + (pj & 1) * 16,
                     xq + (size_t)min(tokBase + tok, N - 1) * K + (size_t)sb * 256 + h * 128 + pj * 16,
-                    16);
+                    16, rsl_ws_padz(tokBase + tok, N, 16));
             }
             // Act scales / sums [kind][K-tile][token][2]: 256 8-byte copies, 2 per thread.
 #pragma unroll
@@ -5859,7 +6732,8 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                       (size_t)min(tokBase + tok, N - 1) * spr + sb * 8 + h * 4 +
                                       tl * 2;
                 __pipeline_memcpy_async(
-                    buf + RSL_WS_NB + RSL_WS_BS + ((kd * 2 + tl) * BN + tok) * 2 * 4, src, 8);
+                    buf + RSL_WS_NB + RSL_WS_BS + ((kd * 2 + tl) * BN + tok) * 2 * 4, src, 8,
+                    rsl_ws_padz(tokBase + tok, N, 8));
             }
             if (h == 0) {
                 __pipeline_memcpy_async(hdr + (sp * BM + pt) * 16, hrow + (size_t)sb * BB, 16);
@@ -5909,11 +6783,11 @@ __global__ void __launch_bounds__(12 * 32, 1)
         }
         return;
     }
-    // ---------------- consumers: 8 warps, 32 rows x 32 tokens each ----------------
+    // ---------------- consumers: 8 warps, 32 rows x CF * 8 tokens each ----------------
     const int ct = warpId * 32 + lane; // 0..255
     const int gid = lane >> 2, t4 = lane & 3;
     const int kg = warpId >> 1;        // row group 0..3
-    const int wrow0 = kg * 32, wtok0 = (warpId & 1) * 32;
+    const int wrow0 = kg * 32, wtok0 = (warpId & 1) * CF * 8;
     // Shared row of fragment rf's first row: MODE 2 pairs the gate row-fragment (rf 0) with
     // the up row-fragment of the same rows (rf 1).
     auto frow = [&](int rf) { return MODE == 2 ? rf * 64 + kg * 16 : wrow0 + rf * 16; };
@@ -6227,6 +7101,41 @@ template <int N> __device__ __forceinline__ void rsl_cp_async_wait() {
 // (13.2 vs 11.1 ms at 20): half the bytes in flight a warp, at the same 8 warps an SM. Same
 // int8 dot and the same per-sub-block fold expression as the staged kernels; graded by the
 // same gemm:q4_k_w8a8_tc probe, which runs every batch-size class. K-split (grid.y) as there.
+#ifndef RSL_Q4K_K32
+#define RSL_Q4K_K32 1
+#endif
+// Q5: qh TRANSPOSED in the slab (RSL_Q5_QHT, see the kernel's Q5 notes). The loader lane
+// turns its row's raw qh words into, per consumer lane t4 (8 elements: w0 = their bytes 0..3,
+// w1 = 4..7) and sub-block quad p (sub-blocks 4p..4p+3), ONE word whose byte b holds w0's
+// byte b bits 4p..4p+3 in its low nibble and w1's in its high nibble — slab bytes
+// [128 + p * 16 + t4 * 4, +4). An element's fifth bit for sub-block s = 4p + c is then bit
+// 4j + c of its byte.
+#ifndef RSL_Q5_QHT
+#define RSL_Q5_QHT 1
+#endif
+// RSL_Q5_QHT_PERRF=1 (A/B): the three-fragment form transposed too. It spills there (255
+// registers, 56-72 bytes of stack whether the words are read where used, held a pair, fenced
+// a pair or kept in program order by volatile asm — as the raw words do so ordered) and lost:
+// 9728x2560 at 24 tokens 71.1 -> 73.8-79.8 us.
+#ifndef RSL_Q5_QHT_PERRF
+#define RSL_Q5_QHT_PERRF 0
+#endif
+__device__ __forceinline__ uint2 rsl_q5t_pack(unsigned int w0, unsigned int w1) {
+    return make_uint2((w0 & 0x0F0F0F0Fu) | ((w1 << 4) & 0xF0F0F0F0u),
+                      ((w0 >> 4) & 0x0F0F0F0Fu) | (w1 & 0xF0F0F0F0u));
+}
+// Bit k of each byte of t at bit 4 (a byte's other bits, and a neighbour's, land elsewhere).
+__device__ __forceinline__ unsigned int rsl_q5t_bit4(unsigned int t, int k) {
+    return (k <= 4 ? (t << (4 - k)) : (t >> (k - 4))) & 0x10101010u;
+}
+// The fifth bits of the lane's word j (4 elements) of sub-block pp * 2 + sub at bit 4 of each
+// byte: v = the row's raw qh words (.x / .y = j 0 / 1), or with QHT its transposed words
+// (.x / .y = quad 0 / 1).
+template <bool QHT>
+__device__ __forceinline__ unsigned int rsl_q5_hbits(uint2 v, int j, int pp, int sub) {
+    if (QHT) return rsl_q5t_bit4((pp >> 1) ? v.y : v.x, 4 * j + 2 * (pp & 1) + sub);
+    return (((j ? v.y : v.x) >> (pp * 2 + sub)) & 0x01010101u) << 4;
+}
 template <int CF, bool ZS = false, bool MOE = false, bool SSC = false, bool FENCE = false,
           bool PAIR = false, bool Q5 = false>
 __global__ void __launch_bounds__(64)
@@ -6304,6 +7213,15 @@ __global__ void __launch_bounds__(64)
     // (176, 208) still takes the 2 wavefronts an operand load must.
     static_assert(!Q5 || !MOE, "Q5 is the dense form");
     constexpr bool QCP = Q5 && ZS;
+    // QHT (one / two fragments; not QCP: cp.async copies raw bytes): the qh pieces stored
+    // TRANSPOSED (see rsl_q5t_pack), so a lane's fifth bits of a sub-block quad of a row are
+    // one 4-byte read and each element's bit one shift + mask away. Same bits; microbench (RTX
+    // 3070 Ti, us, 9728x2560 / 2560x9728 / 6144x2560 / 2560x4096): 8 tokens 54.4 / 59.6 / 40.4
+    // / 32.2 -> 53.1 / 58.0 / 36.0 / 31.6, 16: 53.6 / 58.5 / 41.3 / 34.2 -> 52.3 / 57.4 / 37.7
+    // / 33.2. The three-fragment form keeps the raw layout (RSL_Q5_QHT_PERRF): there the qh
+    // reads, an 8-byte one a row and sub-block, are the top stall (mio throttle) but every
+    // transposed form spilled.
+    constexpr bool QHT = Q5 && !QCP && RSL_Q5_QHT && (CF <= 2 || RSL_Q5_QHT_PERRF);
     constexpr int SP = QCP ? 208 : Q5 ? 176 : 144;
     constexpr int BB = Q5 ? 176 : 144, QO = Q5 ? 48 : 16;
     // One slab of the warp's rows. Its size sets the SM's shared-memory carveout, and L1 is
@@ -6479,9 +7397,18 @@ __global__ void __launch_bounds__(64)
             *reinterpret_cast<uint4 *>(ws + (i * 4 + lr) * SP + lc * 16) = nx[i];
         if (Q5 && !QCP) {
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                *reinterpret_cast<uint4 *>(ws + (i * 16 + (lane >> 1)) * SP + 128 +
-                                           (lane & 1) * 16) = nh[i];
+            for (int i = 0; i < 2; ++i) {
+                unsigned char *qr = ws + (i * 16 + (lane >> 1)) * SP + 128;
+                if (QHT) {
+                    // This lane's 16 bytes are consumer lanes t4 = 2h, 2h + 1 (h = lane & 1).
+                    const uint2 a = rsl_q5t_pack(nh[i].x, nh[i].y);
+                    const uint2 b = rsl_q5t_pack(nh[i].z, nh[i].w);
+                    *reinterpret_cast<uint2 *>(qr + (lane & 1) * 8) = make_uint2(a.x, b.x);
+                    *reinterpret_cast<uint2 *>(qr + 16 + (lane & 1) * 8) = make_uint2(a.y, b.y);
+                } else {
+                    *reinterpret_cast<uint4 *>(qr + (lane & 1) * 16) = nh[i];
+                }
+            }
         }
         if (QCP) {
             // The next super-block's qh goes out (into the parity this one's predecessor
@@ -6557,6 +7484,22 @@ __global__ void __launch_bounds__(64)
                 hn[q] = STRM ? rsl_ldg_stream_u4(hq) : *reinterpret_cast<const uint4 *>(hq);
             }
         }
+        // Q5 at one / two fragments (QHL 2): the rows' qh words of the lane's elements read
+        // once a super-block — every pair's bits are in them — not once a pair (4 x the
+        // shared-memory loads): 32 tokens (two 16-token chunks; 9728x2560 / 2560x9728 /
+        // 6144x2560) 83.3 / 81.5 / 50.1 -> 78.8 / 79.2 / 49.2 us. PERRF (QHL 0) reads them per
+        // row fragment and sub-block where they are used: held a super-block, or a pair, at
+        // three fragments they spill (48 / 80 bytes; 24 tokens 71 -> 73 / 80 us).
+        constexpr int QHL = Q5 ? (PERRF ? 0 : 2) : 0;
+        uint2 qsb[QHL == 2 ? NR : 1];
+#pragma unroll
+        for (int q = 0; q < (QHL == 2 ? NR : 1); ++q) {
+            const unsigned char *qr = ws + (gid + q * 8) * SP + qho;
+            qsb[q] = QHL != 2 ? make_uint2(0u, 0u)
+                     : QHT    ? make_uint2(*reinterpret_cast<const unsigned int *>(qr + t4 * 4),
+                                           *reinterpret_cast<const unsigned int *>(qr + 16 + t4 * 4))
+                              : *reinterpret_cast<const uint2 *>(qr + t4 * 8);
+        }
 #pragma unroll
       for (int pp = 0; pp < 4; ++pp) {
         const int gt = sbi * 8 + pp * 2;
@@ -6574,9 +7517,10 @@ __global__ void __launch_bounds__(64)
         uint2 qhw[NR];
 #pragma unroll
         for (int q = 0; q < NR; ++q)
-            qhw[q] = (Q5 && !PERRF)
-                         ? *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * SP + qho + t4 * 8)
-                         : make_uint2(0u, 0u);
+            qhw[q] = QHL == 2   ? qsb[QHL == 2 ? q : 0]
+                     : QHL == 1 ? *reinterpret_cast<const uint2 *>(ws + (gid + q * 8) * SP + qho +
+                                                                   t4 * 8)
+                                : make_uint2(0u, 0u);
         const int sh = (so & 3) * 8; // bit offset of this tile's first sub-block scale byte
         float4 scv[NR]; // SSC: this pair's decoded scales of the lane's rows
 #pragma unroll
@@ -6651,21 +7595,55 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
                         for (int e = 0; e < 4; ++e) d[cf][e] = 0;
                     uint2 qf0 = make_uint2(0u, 0u), qf1 = make_uint2(0u, 0u);
-                    if (Q5) {
-                        qf0 = *reinterpret_cast<const uint2 *>(ws + (gid + rf * 16) * SP + qho +
-                                                               t4 * 8);
-                        qf1 = *reinterpret_cast<const uint2 *>(ws + (gid + rf * 16 + 8) * SP +
-                                                               qho + t4 * 8);
+                    if (Q5 && QHL > 0) {
+                        qf0 = qhw[rf * 2];
+                        qf1 = qhw[rf * 2 + 1];
+                    } else if (QHT) {
+                        // This quad's word in both halves: rsl_q5_hbits picks one by pp.
+                        const unsigned char *qr =
+                            ws + (gid + rf * 16) * SP + 128 + (pp >> 1) * 16 + t4 * 4;
+                        const unsigned int t0 = *reinterpret_cast<const unsigned int *>(qr);
+                        const unsigned int t1 = *reinterpret_cast<const unsigned int *>(qr + 8 * SP);
+                        qf0 = make_uint2(t0, t0);
+                        qf1 = make_uint2(t1, t1);
+                    } else if (Q5) {
+                        const unsigned char *qr = ws + (gid + rf * 16) * SP + qho + t4 * 8;
+                        qf0 = *reinterpret_cast<const uint2 *>(qr);
+                        qf1 = *reinterpret_cast<const uint2 *>(qr + 8 * SP);
                     }
+#if RSL_Q4K_K32
+                    // One m16n8k32 per fragment pair: the lane's 8 bytes of rows gid / gid + 8
+                    // are its A registers {j = 0 of each, j = 1 of each}, the token's 8 its B —
+                    // the k16 pair's operands, summed in one MMA (the same integer dot).
+                    int ak[4];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
+                        ak[j * 2] = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
+                        ak[j * 2 + 1] = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+                        if (Q5) {
+                            ak[j * 2] |= (int)rsl_q5_hbits<QHT>(qf0, j, pp, sub);
+                            ak[j * 2 + 1] |= (int)rsl_q5_hbits<QHT>(qf1, j, pp, sub);
+                        }
+                    }
+                    const int zr = 0;
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                            : "=r"(d[cf][0]), "=r"(d[cf][1]), "=r"(d[cf][2]), "=r"(d[cf][3])
+                            : "r"(ak[0]), "r"(ak[1]), "r"(ak[2]), "r"(ak[3]), "r"(bw[cf].x),
+                              "r"(bw[cf].y), "r"(zr));
+#else
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
                         int a0 = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
                         int a1 = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
                         if (Q5) {
-                            const int sbit = pp * 2 + sub;
-                            a0 |= (int)((((j ? qf0.y : qf0.x) >> sbit) & 0x01010101u) << 4);
-                            a1 |= (int)((((j ? qf1.y : qf1.x) >> sbit) & 0x01010101u) << 4);
+                            a0 |= (int)rsl_q5_hbits<QHT>(qf0, j, pp, sub);
+                            a1 |= (int)rsl_q5_hbits<QHT>(qf1, j, pp, sub);
                         }
 #pragma unroll
                         for (int cf = 0; cf < CF; ++cf) {
@@ -6678,6 +7656,7 @@ __global__ void __launch_bounds__(64)
                                   "r"(d[cf][2]), "r"(d[cf][3]));
                         }
                     }
+#endif
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
@@ -6709,6 +7688,35 @@ __global__ void __launch_bounds__(64)
                                  ? *reinterpret_cast<const uint2 *>(xqb + (size_t)(cf * 8) * K + koff)
                                  : make_uint2(0u, 0u);
             }
+#if RSL_Q4K_K32
+            {
+                int ak[RF][4]; // m16n8k32 A: {row gid j = 0, gid + 8 j = 0, gid j = 1, gid + 8 j = 1}
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const unsigned int q0 = nbw[rf * 2][j], q1 = nbw[rf * 2 + 1][j];
+                        ak[rf][j * 2] = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
+                        ak[rf][j * 2 + 1] = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
+                        if (Q5) {
+                            ak[rf][j * 2] |= (int)rsl_q5_hbits<QHT>(qhw[rf * 2], j, pp, sub);
+                            ak[rf][j * 2 + 1] |= (int)rsl_q5_hbits<QHT>(qhw[rf * 2 + 1], j, pp, sub);
+                        }
+                    }
+                const int zr = 0;
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf)
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                            : "=r"(d[rf][cf][0]), "=r"(d[rf][cf][1]), "=r"(d[rf][cf][2]),
+                              "=r"(d[rf][cf][3])
+                            : "r"(ak[rf][0]), "r"(ak[rf][1]), "r"(ak[rf][2]), "r"(ak[rf][3]),
+                              "r"(bw[cf].x), "r"(bw[cf].y), "r"(zr));
+            }
+#else
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 int a0[RF], a1[RF], b0[CF];
@@ -6718,11 +7726,8 @@ __global__ void __launch_bounds__(64)
                     a0[rf] = (int)((sub ? (q0 >> 4) : q0) & 0x0F0F0F0Fu);
                     a1[rf] = (int)((sub ? (q1 >> 4) : q1) & 0x0F0F0F0Fu);
                     if (Q5) {
-                        const int sbit = pp * 2 + sub;
-                        const unsigned int h0 = j ? qhw[rf * 2].y : qhw[rf * 2].x;
-                        const unsigned int h1 = j ? qhw[rf * 2 + 1].y : qhw[rf * 2 + 1].x;
-                        a0[rf] |= (int)(((h0 >> sbit) & 0x01010101u) << 4);
-                        a1[rf] |= (int)(((h1 >> sbit) & 0x01010101u) << 4);
+                        a0[rf] |= (int)rsl_q5_hbits<QHT>(qhw[rf * 2], j, pp, sub);
+                        a1[rf] |= (int)rsl_q5_hbits<QHT>(qhw[rf * 2 + 1], j, pp, sub);
                     }
                 }
 #pragma unroll
@@ -6743,6 +7748,7 @@ __global__ void __launch_bounds__(64)
                             : "r"(a0[rf]), "r"(a1[rf]), "r"(b0[cf]), "r"(d[rf][cf][0]),
                               "r"(d[rf][cf][1]), "r"(d[rf][cf][2]), "r"(d[rf][cf][3]));
             }
+#endif
 #endif
             // Per-row scales of this sub-block: get_scale_min_k4 on the packed bytes
             // (hy = bytes 0..3, hz = 4..7, hw = 8..11). Which half of it applies is the
@@ -6827,7 +7833,7 @@ __global__ void __launch_bounds__(64)
 // 1 on / 0 staged kernels / -1 the env defaults. The parity harness uses it to grade the
 // two kernels against each other on the same inputs.
 static int g_gemm_small_reg = -1;
-extern "C" void rsl_cuda_set_gemm_small_reg(int v) { g_gemm_small_reg = v; }
+extern "C" void rsl_cuda_set_gemm_small_reg(int v) { rsl_cfg_set(g_gemm_small_reg, v); }
 
 // Compute-capability major and SM count of `dev` (cached). The register-direct kernel
 // is raw sm_80+ mma.sync with no scalar form, so older parts keep the staged kernels; its
@@ -6890,6 +7896,43 @@ static int rsl_gemm_reg_max_n() {
     }
     return mx;
 }
+// The raw-block formats' (rsl_gemm_int8_raw: Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS /
+// Q3_K / IQ3_S / Q2_K) register-direct limit: 32 tokens. Their 33..48 form (two 24-token
+// chunks) lost to the warp-specialized kernel on every format measured (Qwen3-4B on an RTX
+// 3070 Ti, 48 tokens: Q4_0 19.0 -> 16.0 ms, IQ4_XS 17.9 -> 14.9, Q2_K 18.7 -> 16.3,
+// Q3_K_M 18.9 -> 16.6, IQ3_M 18.0 -> 15.9; 40 tokens alike). Q4_K / Q6_K keep 48 (their
+// chunks won there). RUSTLLAMA_GEMM_RAW_REG_MAX_N=<n> moves every format's limit, within
+// RUSTLLAMA_GEMM_REG_MAX_N's.
+static bool rsl_raw_cf4_on();
+static int rsl_raw_reg_max_n(int fmt) {
+    static int mx = -2;
+    if (mx == -2) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_RAW_REG_MAX_N");
+        mx = e ? std::atoi(e) : -1;
+        if (e && mx < 0) mx = 0;
+    }
+    // Without the 4-fragment pass Q4_1 / Q5_0 / Q5_1 stop at 24: their two 16-token chunks
+    // (each decoding every weight; the minimum fold / fifth bits make that dear) lost to the
+    // warp-specialized kernel (summed over the three Qwen3-4B shapes at 32 tokens: Q4_1 307
+    // vs 240 us, Q5_0 281 vs 236, Q5_1 310 vs 264).
+    const int def = (!rsl_raw_cf4_on() && (fmt == 1 || fmt == 2 || fmt == 3)) ? 24 : 32;
+    const int m = mx >= 0 ? mx : def;
+    return m < rsl_gemm_reg_max_n() ? m : rsl_gemm_reg_max_n();
+}
+// 25..32 tokens in ONE pass of four 8-token fragments a warp (no spill at 255 registers),
+// not two 16-token chunks that each decode every weight. Microbench (RTX 3070 Ti, 32 tokens,
+// one layer of Qwen3-4B: 2 x 9728x2560 + 2560x9728 + 6144x2560, us; chunks or, for Q4_1 /
+// Q5_0 / Q5_1, the warp-specialized kernel -> 4 fragments): Q4_0 276 -> 235, Q4_1 358 -> 300,
+// Q5_0 353 -> 258, Q5_1 387 -> 319, IQ4_NL 310 -> 241, IQ4_XS 294 -> 251, Q3_K 349 -> 269,
+// Q2_K 287 -> 275, IQ3_S 350 -> 278. RUSTLLAMA_GEMM_RAW_CF4=0: the chunks again.
+static bool rsl_raw_cf4_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_RAW_CF4");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
 // RUSTLLAMA_GEMM_REG_WIDE=0: 17..24 tokens as 16-token chunks again, not one 3-fragment pass.
 static bool rsl_gemm_reg_wide_on() {
     static int on = -1;
@@ -6925,13 +7968,47 @@ static int rsl_gemm_reg_shape(int N, int *cf) {
     *cf = 2;
     return (N + 15) / 16;
 }
+// The int8 warp-specialized kernels' 3-fragment consumers (CFT 3: gemm_q4_k_w8a8_mma_ws_kernel,
+// gemm_q8_0_w8a8_mma_ws_kernel) for a batch of at most 48 tokens on the 128 x 64 tile — no MMA
+// or fold past token 48. RUSTLLAMA_GEMM_WS_CF3=0 keeps the 4-fragment layout (the same bits).
+static bool rsl_ws_cf3_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_WS_CF3");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+static bool rsl_ws_cf3(int N) { return rsl_ws_cf3_on() && N <= 48; }
+static bool rsl_q4k_ws_on();
+static void rsl_q4k_sb_cfg(int *on, int *min_n);
+// The Q4_K register-direct kernel's limit: 32 tokens where the warp-specialized kernel, with
+// its 3-fragment consumers, takes 33..48 — one pass over the weights beat two 24-token
+// register-direct chunks there (Qwen3-4B Q4_K_M on an RTX 3070 Ti, --no-head, ms: 33 tokens
+// 11.23 -> 10.65, 40: 12.05 -> 10.84, 48: 12.99 -> 11.01; 9728x2560 alone at 48 tokens 91.1 ->
+// 71.7 us) — else 48. RUSTLLAMA_GEMM_Q4K_REG_MAX_N=<n> moves it, within
+// RUSTLLAMA_GEMM_REG_MAX_N's.
+static int rsl_q4k_reg_max_n() {
+    static int mx = -2;
+    if (mx == -2) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q4K_REG_MAX_N");
+        mx = e ? std::atoi(e) : -1;
+        if (e && mx < 0) mx = 0;
+        if (mx < 0) {
+            int sb_on = 0, sb_min_n = 30;
+            rsl_q4k_sb_cfg(&sb_on, &sb_min_n);
+            mx = (rsl_ws_cf3_on() && rsl_q4k_ws_on() && sb_on && sb_min_n <= 33) ? 32 : 48;
+        }
+    }
+    return mx < rsl_gemm_reg_max_n() ? mx : rsl_gemm_reg_max_n();
+}
 static bool rsl_q4k_reg_on(int N) {
     static int env = -1;
     if (env < 0) {
         const char *e = std::getenv("RUSTLLAMA_GEMM_Q4K_REG");
         env = (e && e[0] == '0') ? 0 : 1;
     }
-    return N <= rsl_gemm_reg_max_n() && (g_gemm_small_reg >= 0 ? g_gemm_small_reg != 0 : env != 0);
+    return N <= rsl_q4k_reg_max_n() && (g_gemm_small_reg >= 0 ? g_gemm_small_reg != 0 : env != 0);
 }
 
 // The register-direct Q4_K kernel's form per column-fragment count: SSC (the rows' scales
@@ -7047,11 +8124,13 @@ static void rsl_q4k_reg_launch(rsl_cuda_stream *s, const RslSbGroup &g, int n,
         rsl_q4k_reg_go<3, true, Q5>(v, grid, s->stream, g, xq, xs, xsum, part, K, N, kchunk, nz);
     if (ks > 1) {
         if (n == 1) {
-            if (rsl_gemm_defer_reduce(s, ks)) return; // the caller's add sums the partials
+            if (rsl_gemm_defer_reduce(s, ks, g.out[0], N, g.m[0]))
+                return; // the caller's add (or qkv-post) sums the partials
             const int nm = N * g.m[0];
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 part, g.out[0], nm, ks);
         } else {
+            if (rsl_defq_take(s, ks, g.out, g.m, n, N)) return; // qkv-post sums them
             dim3 gr((unsigned)((N * mmax + 255) / 256), (unsigned)n);
             q4k_ksplit_reduce_group_kernel<<<gr, 256, 0, s->stream>>>(part, g, N, ks);
         }
@@ -7097,7 +8176,7 @@ static bool rsl_q4k_ws_on() {
 // tile whole (A/B); rsl_cuda_set_gemm_ws_sk forces it either way (1 / 0; -1 the env), which
 // the parity probe uses to grade split tiles against whole ones.
 static int g_gemm_ws_sk = -1;
-extern "C" void rsl_cuda_set_gemm_ws_sk(int v) { g_gemm_ws_sk = v; }
+extern "C" void rsl_cuda_set_gemm_ws_sk(int v) { rsl_cfg_set(g_gemm_ws_sk, v); }
 // Blocks of a warp-specialized kernel resident at once on `dev` (-1: unknown).
 static int rsl_ws_resident(int dev, const void *kern, int smem) {
     int nb = 0, cc = 0, sms = 0;
@@ -7118,6 +8197,37 @@ static int rsl_ws_resident(int dev, const void *kern, int smem) {
 // 476 + 66 us) or lost (128 tokens, 40 of 48: prefill 22.24 -> 22.52 ms); a third full gains
 // (512 tokens, 16 of 48: 308 -> 240 + 37 us). Whole tiles only when P <= 0, past that, or
 // when the scratch cannot be had.
+// The stream-K scratch: `nf` floats of pieces, `t` arrival counters (zeroed once; each
+// launch's last pieces reset theirs). False when it cannot be had.
+static bool rsl_ws_sk_scratch(rsl_cuda_stream *s, size_t nf, int t) {
+    if (nf <= s->ws_sk_part_cap && t <= s->ws_sk_cnt_cap) return true;
+    // Replacing scratch a queued launch may still use: drain first (as
+    // rsl_gemm_ensure_kpart).
+    if (g_rsl_cuda_nosync) cudaStreamSynchronize(s->stream);
+    if (nf > s->ws_sk_part_cap) {
+        if (s->ws_sk_part) cudaFree(s->ws_sk_part);
+        s->ws_sk_part = nullptr;
+        s->ws_sk_part_cap = 0;
+        if (cudaMalloc((void **)&s->ws_sk_part, nf * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        s->ws_sk_part_cap = nf;
+    }
+    if (t > s->ws_sk_cnt_cap) {
+        const int nc = t > 1024 ? t : 1024;
+        if (s->ws_sk_cnt) cudaFree(s->ws_sk_cnt);
+        s->ws_sk_cnt = nullptr;
+        s->ws_sk_cnt_cap = 0;
+        if (cudaMalloc((void **)&s->ws_sk_cnt, nc * sizeof(int)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        cudaMemsetAsync(s->ws_sk_cnt, 0, nc * sizeof(int), s->stream);
+        s->ws_sk_cnt_cap = nc;
+    }
+    return true;
+}
 static RslWsSk rsl_ws_sk_plan(rsl_cuda_stream *s, int gx, int T, int units, int P) {
     RslWsSk sk = {gx, T, T, 0, nullptr, nullptr};
     static int env = -1, maxpct = 50;
@@ -7133,39 +8243,58 @@ static RslWsSk rsl_ws_sk_plan(rsl_cuda_stream *s, int gx, int T, int units, int 
     // (A forced run, the parity probe's, splits whatever the tail.)
     if (t == 0 || (g_gemm_ws_sk < 0 && t * 100 > P * maxpct)) return sk;
     const int U = t * units, S = U < P ? U : P;
-    const size_t nf = (size_t)S * 2 * 32 * 256;
-    if (nf > s->ws_sk_part_cap || t > s->ws_sk_cnt_cap) {
-        // Replacing scratch a queued launch may still use: drain first (as
-        // rsl_gemm_ensure_kpart).
-        if (g_rsl_cuda_nosync) cudaStreamSynchronize(s->stream);
-        if (nf > s->ws_sk_part_cap) {
-            if (s->ws_sk_part) cudaFree(s->ws_sk_part);
-            s->ws_sk_part = nullptr;
-            s->ws_sk_part_cap = 0;
-            if (cudaMalloc((void **)&s->ws_sk_part, nf * sizeof(float)) != cudaSuccess) {
-                cudaGetLastError();
-                return sk;
-            }
-            s->ws_sk_part_cap = nf;
-        }
-        if (t > s->ws_sk_cnt_cap) {
-            const int nc = t > 1024 ? t : 1024;
-            if (s->ws_sk_cnt) cudaFree(s->ws_sk_cnt);
-            s->ws_sk_cnt = nullptr;
-            s->ws_sk_cnt_cap = 0;
-            if (cudaMalloc((void **)&s->ws_sk_cnt, nc * sizeof(int)) != cudaSuccess) {
-                cudaGetLastError();
-                return sk;
-            }
-            cudaMemsetAsync(s->ws_sk_cnt, 0, nc * sizeof(int), s->stream);
-            s->ws_sk_cnt_cap = nc;
-        }
-    }
+    if (!rsl_ws_sk_scratch(s, (size_t)S * 2 * 32 * 256, t)) return sk;
     sk.D = T - t;
     sk.S = S;
     sk.part = s->ws_sk_part;
     sk.cnt = s->ws_sk_cnt;
     return sk;
+}
+// The warp-specialized Q4_K / Q5_K launch (CFT consumer fragments). False when the kernel's
+// shared-memory opt-in fails (nothing launched).
+template <int MODE, bool Q5, int CFT>
+static bool rsl_q4k_ws_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_tiles,
+                              const signed char *xq, const float *xs, const int *xsum, int K,
+                              int N, const float *gate, signed char *qo, float *qs, int *qsum) {
+    constexpr int WSM = Q5 ? RSL_WS_SMEM_Q5 : RSL_WS_SMEM;
+    static bool wattr[16] = {false};
+    const int dv = s->device;
+    if (dv < 0 || dv >= 16) return false;
+    if (!wattr[dv]) {
+        const bool ok =
+            cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5, CFT>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 WSM) == cudaSuccess &&
+            (MODE == 2 ||
+             cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, MODE != 2, Q5, CFT>,
+                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  WSM) == cudaSuccess);
+        if (!ok) {
+            cudaGetLastError();
+            return false;
+        }
+        wattr[dv] = true;
+    }
+    static int resident[16] = {0};
+    if (!resident[dv])
+        resident[dv] = rsl_ws_resident(
+            dv, (const void *)gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5, CFT>, WSM);
+    // SwiGLU (MODE 2) keeps its tiles whole: its epilogue quantizes across a tile's rows
+    // through the stage buffers.
+    const int gx = (N + 63) / 64;
+    const RslWsSk sk =
+        rsl_ws_sk_plan(s, gx, gx * row_tiles, K / 256, MODE == 2 ? 0 : resident[dv]);
+    if (sk.D > 0)
+        gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5, CFT>
+            <<<(unsigned)sk.D, dim3(32, 12), WSM, s->stream>>>(g, xq, xs, xsum, K, N, gate, qo,
+                                                              qs, qsum, sk);
+    if constexpr (MODE != 2) {
+        if (sk.S > 0)
+            gemm_q4_k_w8a8_mma_ws_kernel<MODE, true, Q5, CFT>
+                <<<(unsigned)sk.S, dim3(32, 12), WSM, s->stream>>>(g, xq, xs, xsum, K, N, gate,
+                                                                  qo, qs, qsum, sk);
+    }
+    return true;
 }
 // Q5: the Q5_K instantiations — warp-specialized only (there is no super-block-round Q5_K
 // kernel), so false where that cannot run.
@@ -7174,47 +8303,12 @@ static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_t
                               const signed char *xq, const float *xs, const int *xsum, int K,
                               int N, const float *gate, signed char *qo = nullptr,
                               float *qs = nullptr, int *qsum = nullptr) {
-    constexpr int WSM = Q5 ? RSL_WS_SMEM_Q5 : RSL_WS_SMEM;
-    if (Q5 || rsl_q4k_ws_on()) {
-        static bool wattr[16] = {false};
-        const int dv = s->device;
-        if (dv >= 0 && dv < 16) {
-            bool ok = wattr[dv];
-            if (!ok) {
-                ok = cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          WSM) == cudaSuccess &&
-                     (MODE == 2 ||
-                      cudaFuncSetAttribute(gemm_q4_k_w8a8_mma_ws_kernel<MODE, MODE != 2, Q5>,
-                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           WSM) == cudaSuccess);
-                if (ok) wattr[dv] = true;
-                else cudaGetLastError();
-            }
-            if (ok) {
-                static int resident[16] = {0};
-                if (!resident[dv])
-                    resident[dv] = rsl_ws_resident(
-                        dv, (const void *)gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5>, WSM);
-                // SwiGLU (MODE 2) keeps its tiles whole: its epilogue quantizes across a
-                // tile's rows through the stage buffers.
-                const int gx = (N + 63) / 64;
-                const RslWsSk sk = rsl_ws_sk_plan(s, gx, gx * row_tiles, K / 256,
-                                                  MODE == 2 ? 0 : resident[dv]);
-                if (sk.D > 0)
-                    gemm_q4_k_w8a8_mma_ws_kernel<MODE, false, Q5>
-                        <<<(unsigned)sk.D, dim3(32, 12), WSM, s->stream>>>(
-                            g, xq, xs, xsum, K, N, gate, qo, qs, qsum, sk);
-                if constexpr (MODE != 2) {
-                    if (sk.S > 0)
-                        gemm_q4_k_w8a8_mma_ws_kernel<MODE, true, Q5>
-                            <<<(unsigned)sk.S, dim3(32, 12), WSM, s->stream>>>(
-                                g, xq, xs, xsum, K, N, gate, qo, qs, qsum, sk);
-                }
-                return true;
-            }
-        }
-    }
+    if ((Q5 || rsl_q4k_ws_on()) &&
+        (rsl_ws_cf3(N) ? rsl_q4k_ws_launch<MODE, Q5, 3>(s, g, row_tiles, xq, xs, xsum, K, N,
+                                                        gate, qo, qs, qsum)
+                       : rsl_q4k_ws_launch<MODE, Q5, 4>(s, g, row_tiles, xq, xs, xsum, K, N,
+                                                        gate, qo, qs, qsum)))
+        return true;
     if (Q5) return false;
     // 76 KB of shared memory per block: more than the static limit, so the kernel takes
     // it dynamically (opted in once per device and instantiation).
@@ -7245,7 +8339,7 @@ static bool rsl_q4k_sb_launch(rsl_cuda_stream *s, const RslSbGroup &g, int row_t
 // falls back to the repack MMQ. Correctness rides the same gemm:q4_k_w8a8_tc verdict (same
 // int8 mma.sync + per-32 fold); a .cu edit bumps kernel_build_id => self-heal re-validates.
 static int g_q4k_direct = -1;
-extern "C" void rsl_cuda_set_q4k_direct(int v) { g_q4k_direct = v; }
+extern "C" void rsl_cuda_set_q4k_direct(int v) { rsl_cfg_set(g_q4k_direct, v); }
 static inline bool rsl_q4k_direct_on() {
     if (g_q4k_direct >= 0) return g_q4k_direct != 0;
     const char *e = getenv("RUSTLLAMA_GEMM_Q4K_DIRECT");
@@ -7258,7 +8352,7 @@ static inline bool rsl_q4k_direct_on() {
 // setter / `RUSTLLAMA_GEMM_Q4K_MMA=0` disables (A/B + fallback). Both kernels are
 // gated by the same `gemm:q4_k_w8a8_tc` parity verdict; this only picks the faster one.
 static int g_q4k_mma = -1;
-extern "C" void rsl_cuda_set_q4k_mma(int v) { g_q4k_mma = v; }
+extern "C" void rsl_cuda_set_q4k_mma(int v) { rsl_cfg_set(g_q4k_mma, v); }
 static inline bool rsl_q4k_mma_on() {
     if (g_q4k_mma >= 0) return g_q4k_mma != 0;
     const char *e = getenv("RUSTLLAMA_GEMM_Q4K_MMA");
@@ -7392,11 +8486,17 @@ extern "C" int rsl_cuda_gemm_q4_k_w8a8_tc(rsl_cuda_stream *s, const void *w,
         // RUSTLLAMA_GEMM_Q4K_FAST=0 falls back to the per-K-tile decode + sync loads (A/B).
         const int q4k_fast = rsl_q4k_fast_on() ? 1 : 0;
         // Short batch (one tile, at most half of it real tokens): the variant that skips
-        // the empty column fragments. Above that the plain kernel is faster.
+        // the empty column fragments. Above that the plain kernel is faster. To 48 tokens:
+        // past the register-direct kernel's batches (a single matrix — o, a Q4_K FFN down)
+        // the super-block / warp-specialized kernel beats it by a third (RTX 3070 Ti, us,
+        // 49 / 64 tokens: 2560x4096 68.4 / 73.6 -> 47.0 / 48.5, 2560x9728 125.9 / 135.6 ->
+        // 83.6 / 85.8, 9728x2560 121.9 / 130.7 -> 86.1 / 83.4); it is what a Q4_K group
+        // already ran there. Default: the register-direct kernel's limit (rsl_q4k_reg_max_n);
+        // RUSTLLAMA_GEMM_Q4K_PART_MAX_N=<n> (<= 64) moves it.
         static int q4k_part_max = -1;
         if (q4k_part_max < 0) {
             const char *pe = std::getenv("RUSTLLAMA_GEMM_Q4K_PART_MAX_N");
-            q4k_part_max = pe ? std::atoi(pe) : 64;
+            q4k_part_max = pe ? std::atoi(pe) : rsl_q4k_reg_max_n();
             if (q4k_part_max > 64) q4k_part_max = 64; // PART stages 64 columns
         }
         // Up to 48 tokens: the register-direct kernel (see it and rsl_q4k_reg_launch).
@@ -7505,10 +8605,43 @@ static bool rsl_q5k_gemm_ok(rsl_cuda_stream *s) {
     rsl_dev_caps(s->device, &cc, &sms);
     return env != 0 && cc >= 8;
 }
-// The register-direct kernel takes the batch, else the warp-specialized one. Q4_K's size
-// limit (RUSTLLAMA_GEMM_REG_MAX_N); the parity harness's force to the staged kernels sends a
-// short batch to the warp-specialized one instead.
-static bool rsl_q5k_reg_on(int N) { return N <= rsl_gemm_reg_max_n() && g_gemm_small_reg != 0; }
+// The register-direct kernel takes the batch, else the warp-specialized one. Q5_K's size
+// limit is 32 tokens, not Q4_K's 48: its 33..48 form (two 24-token chunks of three
+// fragments) spills — 12 bytes even with the qh pieces staged by cp.async, the extra qh
+// operand registers on top of Q4_K's 255 — and lost to the warp-specialized kernel there
+// (Qwen3-4B Q5_K_M, RTX 3070 Ti: 40 tokens 17.3 -> 14.6 ms, 48: 18.0 -> 14.2; llama.cpp
+// 14.3 / 15.4), while 25..32 (two 16-token chunks) still win (32: 12.8 vs 14.6).
+// RUSTLLAMA_GEMM_Q5K_REG_MAX_N=<n> moves it (up to RUSTLLAMA_GEMM_REG_MAX_N's limit); the
+// parity harness's force to the staged kernels sends a short batch to the warp-specialized
+// one instead.
+static bool rsl_q5k_reg_on(int N) {
+    static int mx = -1;
+    if (mx < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q5K_REG_MAX_N");
+        mx = e ? std::atoi(e) : 32;
+        if (mx < 0) mx = 0;
+    }
+    return N <= mx && N <= rsl_gemm_reg_max_n() && g_gemm_small_reg != 0;
+}
+// RUSTLLAMA_GEMM_Q5K_RAW=0: Q5_K's 17..24-token batches on the Q4_K kernel's Q5 form again
+// (default: the raw-block register-direct kernel, RSL_W8_Q5K — the weights decoded to int8 a
+// lane's octet at a time into the warp's slab, as Q3_K's, where they are 16-byte aligned).
+// Only at three token fragments, where the Q5 form is register-bound (255, the qh reads its
+// top stall); at one / two it is the faster by 10-30% and at four a wash. Microbench (RTX
+// 3070 Ti, us, 9728x2560 / 2560x9728 / 6144x2560 / 2560x4096): 20 tokens 68.7 / 75.4 / 49.2 /
+// 37.9 -> 65.1 / 72.0 / 48.3 / 36.9, 24: 70.9 / 78.6 / 50.1 / 39.2 -> 67.6 / 74.0 / 49.8 /
+// 38.3; 8 tokens 53.0 / 57.9 / 36.1 / 31.6 -> 64.3 / 68.1 / 45.2 / 34.2. Float order only
+// (the fold's): within 1e-6 of the outputs' range of the Q5 form, graded by the same probe.
+static bool rsl_q5k_raw_on(const void *w, int N) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q5K_RAW");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0 && N > 16 && N <= 24 && (((size_t)w) & 15) == 0;
+}
+template <int FMT>
+static int rsl_gemm_int8_raw(rsl_cuda_stream *s, const void *w, float *out, int M, int K, int N);
 extern "C" int rsl_cuda_gemm_q5_k_w8a8_tc(rsl_cuda_stream *s, const void *w, const float *x,
                                           float *out, int M, int K, int N) {
     if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) return -1;
@@ -7521,7 +8654,10 @@ extern "C" int rsl_cuda_gemm_q5_k_w8a8_tc(rsl_cuda_stream *s, const void *w, con
     g.w[0] = (const unsigned char *)w;
     g.out[0] = out;
     g.m[0] = M;
-    if (rsl_q5k_reg_on(N)) {
+    if (rsl_q5k_reg_on(N) && rsl_q5k_raw_on(w, N) &&
+        rsl_gemm_int8_raw<RSL_W8_Q5K>(s, w, out, M, K, N) == 0) {
+        // (launched)
+    } else if (rsl_q5k_reg_on(N)) {
         g.tiles[0] = (M + 31) / 32;
         rsl_q4k_reg_launch<true>(s, g, 1, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, K, N);
     } else {
@@ -7587,6 +8723,7 @@ static void rsl_swiglu_preq_done(rsl_cuda_stream *s, const float *product, size_
     std::swap(s->q4k_xsum_cap, s->q4k_xsum2_cap);
     s->q4k_hold_x = product;
     s->q4k_hold_ne = ne2;
+    s->q4k_pre_x = nullptr;
 }
 template <bool Q5>
 static int rsl_gemm_q4k_group_impl(rsl_cuda_stream *s, int n, const void *const *w,
@@ -7615,6 +8752,7 @@ static int rsl_gemm_q4k_group_impl(rsl_cuda_stream *s, int n, const void *const 
     const bool reg = Q5 ? rsl_q5k_gemm_ok(s) && rsl_q5k_reg_on(N)
                        : cc >= 8 && rsl_q4k_direct_on() && rsl_q4k_fast_on() && rsl_q4k_reg_on(N);
     if (swiglu && reg) return 1; // gate and up one by one on the register-direct kernel
+    if (Q5 && reg && rsl_q5k_raw_on(w[0], N)) return 1; // one by one on the raw-block kernel
     if (!swiglu && reg) {
         cudaSetDevice(s->device);
         const size_t ne = (size_t)N * K, nsub = (size_t)N * (K / 32);
@@ -7725,6 +8863,7 @@ extern "C" int rsl_cuda_moe_gemm_q4k_swiglu(rsl_cuda_stream *s, const void *cons
         q4k_quant_act_gather_kernel<<<(unsigned)((warps + 7) / 8), 256, 0, s->stream>>>(
             x, perm, K, rows, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum);
         s->q4k_hold_x = nullptr; // the scratch no longer holds any input a hold names
+        s->q4k_pre_x = nullptr;
     } else {
         rsl_q4k_quant(s, x, ne, true);
     }
@@ -8785,7 +9924,7 @@ __global__ void __launch_bounds__(32 * 32, 1) gemm_q8_0_w8a8_tc_128t_kernel(
 // override only). Mirrors `rsl_cuda_set_decode_attn_split_fused`.
 static int g_gemm_64x128_override = -1;
 extern "C" void rsl_cuda_set_gemm_64x128(int v) {
-    g_gemm_64x128_override = (v == 0 || v == 1) ? v : -1;
+    rsl_cfg_set(g_gemm_64x128_override, (v == 0 || v == 1) ? v : -1);
 }
 static inline int rsl_gemm_64x128_on() {
     if (g_gemm_64x128_override >= 0) return g_gemm_64x128_override;
@@ -8978,13 +10117,22 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
 // take a SECOND MMA a sub-block: A = each row's group minimum copied into every byte of its
 // group's operand registers, so its integer dot is sum(m * x) over the sub-block, folded with
 // -dmin. (A per-32 activation sum as AFF's does not cover two minimums a sub-block.)
+// Q5_K (K5: laid out as SPLIT, folded as AFF): w = d * sc * q - dmin * m per 32-weight
+// sub-block, q = nibble | qh bit << 4 in 0..31 — the int8 is q, and as Q3_K's an item is
+// octet p of each of a 128-weight chunk's four sub-blocks (the qh bytes 8p.. they share, the
+// qs bytes 8p.. of the chunk's two nibble pairs); the scale and the minimum stay per
+// sub-block (6 bits each: sc * d does not fit an int8 with q), so lane p of a row returns
+// sub-block p's d * sc and -dmin * m, folded as Q4_1's: the minimum times xs * (the sum of
+// the int8 activations).
 template <int FMT> struct RslW8Raw {
     static constexpr bool MM2 = FMT == RSL_GEN_Q2_K; // its per-16 minimums: a second MMA
-    static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2;
-    static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1;
+    static constexpr bool K5 = FMT == RSL_W8_Q5K;
+    static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5;
+    static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5;
     static constexpr bool G3 = FMT == RSL_GEN_IQ3_S; // reads the IQ3_S grid (shared memory)
     static constexpr int QK = (FMT == RSL_GEN_IQ4_XS || SPLIT || G3) ? 256 : 32;
-    static constexpr int BB = MM2                   ? 84
+    static constexpr int BB = K5                    ? 176
+                              : MM2                 ? 84
                               : FMT == RSL_GEN_IQ4_XS ? 136
                               : (SPLIT || G3)       ? 110
                               : FMT == RSL_GEN_Q5_1 ? 24
@@ -9013,22 +10161,132 @@ __host__ __device__ constexpr bool rsl_w8raw_aff(int f) {
 __host__ __device__ constexpr int rsl_w8raw_kmod(int f) {
     return (f == RSL_GEN_Q3_K || f == RSL_GEN_IQ3_S) ? 512 : 256;
 }
+// A/B builds of the register-direct GEMM's activation hoist (HS, gemm_q8_0_w8a8_mma_reg_kernel):
+// -DRSL_ACT_HOIST=<n> pins the raw formats' sub-block count, RSL_ACT_HOIST_REPACK the
+// repacked Q8_0 / Q6_K weights' (only with RSL_ACT_HOIST set).
+#ifndef RSL_ACT_HOIST_REPACK
+#define RSL_ACT_HOIST_REPACK 0
+#endif
+#ifndef RSL_FSC_PERRF
+#define RSL_FSC_PERRF 1
+#endif
+// -DRSL_RAW_CL=0 builds the register-direct GEMM with each lane loading its own raw blocks
+// everywhere again (A/B of the coalesced loader, CL in the kernel; rsl_w8raw_cl says where).
+#ifndef RSL_RAW_CL
+#define RSL_RAW_CL 1
+#endif
+#ifndef RSL_RAW_XP
+#define RSL_RAW_XP 0
+#endif
+// -DRSL_RAW_DPF=0 / -DRSL_RAW_DPFC=0: the next chunk's (step's) weights requested before the
+// chunk's MMAs everywhere again (A/B of DPF / DPFC in the kernel; rsl_w8raw_dpf says where).
+#ifndef RSL_RAW_DPF
+#define RSL_RAW_DPF 1
+#endif
+#ifndef RSL_RAW_DPFC
+#define RSL_RAW_DPFC 1
+#endif
+// -DRSL_RAW_CLA=0: the coalesced loader's pieces through registers again (A/B of CLA in the
+// kernel); -DRSL_RAW_CLX=1: the coalesced loader at every format and fragment count (A/B).
+#ifndef RSL_RAW_CLA
+#define RSL_RAW_CLA 1
+#endif
+#ifndef RSL_RAW_CLX
+#define RSL_RAW_CLX 0
+#endif
+// Where the register-direct GEMM takes its raw weights through the coalesced loader (CL), and
+// where CL's pieces come in by cp.async (CLA, rsl_w8raw_cla) rather than through registers.
+// Microbench, RTX 3070 Ti, us summed over 9728x2560 / 2560x9728 / 6144x2560 / 2560x4096. Each
+// lane's own loads -> CL through registers, at one fragment (8 tokens): Q4_0 175.4 -> 157.4,
+// Q4_1 193.6 -> 172.0, Q5_0 195.0 -> 176.2, Q5_1 208.6 -> 184.9, IQ4_NL 180.4 -> 159.2, Q2_K
+// 147.6 -> 143.4; two (16): Q4_0 188.7 -> 174.4, Q5_0 207.3 -> 196.8, Q5_1 227.3 -> 216.5,
+// IQ4_NL 191.6 -> 180.7. Then -> CLA (shipped loaders -> CLA): one fragment Q4_0 157.0 ->
+// 145.4, Q4_1 171.1 -> 152.9, Q5_0 175.6 -> 162.6, Q5_1 184.6 -> 171.1, IQ4_NL 158.5 -> 148.8,
+// Q2_K 142.6 -> 124.8 and IQ4_XS 164.0 -> 152.4 (its own loads, two chunks in flight, before);
+// two: Q4_0 174.0 -> 163.2, Q5_0 196.5 -> 177.5, Q5_1 216.5 -> 199.4, Q4_1 207.4 -> 177.6 and
+// Q2_K 167.7 -> 162.7 (own loads before); three: IQ4_NL 196.9 -> 191.1, Q2_K 192.9 -> 187.5.
+// IQ4_NL at two fragments keeps the register pieces, requested after the step's second chunk's
+// first MMAs (DPFC): 179.6 -> 167.9, CLA 175.8. NOT: four fragments (spills, 96-152 bytes:
+// Q4_1 249 -> 288), the others at three (Q4_0 188.3 -> 213.5), Q3_K / IQ3_S anywhere (the
+// 2560x4096 K-splits +15%: few steps, the first's wait exposed), IQ4_XS past one, Q5_K.
+__host__ __device__ constexpr bool rsl_w8raw_cl(int f, int cf) {
+    return cf == 1   ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
+                      f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_IQ4_XS ||
+                      f == RSL_GEN_Q2_K)
+           : cf == 2 ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
+                        f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K)
+           : cf == 3 ? (f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K)
+                     : false;
+}
+__host__ __device__ constexpr bool rsl_w8raw_cla(int f, int cf) {
+    return !(cf == 2 && f == RSL_GEN_IQ4_NL);
+}
+// Where the register-direct GEMM requests the next chunk's weights after the chunk's first MMAs
+// (DPF in the kernel) instead of before them. Bit-identical; it moves ptxas's register
+// allocation as much as the wait (Q5_1 three fragments 254 -> 186 registers, Q3_K two 128 ->
+// 162), so it is kept only where it measured faster: microbench, RTX 3070 Ti, us summed over
+// 9728x2560 / 2560x9728 / 6144x2560 / 2560x4096, before -> after. Three fragments (24 tokens):
+// the repacked Q8_0 / Q6_K 229.7 -> 216.1 (2560x9728 77.3 -> 68.1), Q5_K 229.2 -> 225.0, Q5_1
+// 237.2 -> 235.1. Four (32): Q2_K 225.4 -> 219.6, IQ4_XS 212.8 -> 209.3, Q5_1 267.3 -> 265.4.
+// Two (16): Q3_K 183.4 -> 179.6. Slower: one fragment (repack 223.4 -> 228.6, Q3_K 160.9 ->
+// 165.7), and at three Q4_0 / Q4_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K / IQ3_S (+1-3%).
+__host__ __device__ constexpr bool rsl_w8raw_dpf(int f, int cf) {
+    return f < 0                ? cf == 3 // the repacked Q8_0 / Q6_K
+           : f == RSL_W8_Q5K    ? cf == 3
+           : f == RSL_GEN_Q5_1  ? cf >= 3
+           : f == RSL_GEN_Q3_K  ? cf == 2
+           : (f == RSL_GEN_IQ4_XS || f == RSL_GEN_Q2_K) ? cf == 4
+                                : false;
+}
+// Plain loads. L1 eviction-priority hints here (weights evict_first, activations
+// evict_last) were a mixed bag: IQ4_XS 24 tokens 75 -> 57 us, Q2_K / IQ3_S 5-10% slower.
+__device__ __forceinline__ unsigned int rsl_ldw(const unsigned int *p) { return *p; }
+__device__ __forceinline__ uint2 rsl_ldw2(const unsigned char *p) {
+    return *reinterpret_cast<const uint2 *>(p);
+}
+__device__ __forceinline__ int2 rsl_ldx_i2(const signed char *p) {
+    return *reinterpret_cast<const int2 *>(p);
+}
+__device__ __forceinline__ float rsl_ldx_f(const float *p) { return *p; }
+__device__ __forceinline__ int rsl_ldx_s(const int *p) { return *p; }
 // The words of 32-weight (sub-)block `blk` of a row (`rw`: the row's first byte).
 template <int FMT>
 __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
                                                unsigned int (&v)[RslW8Raw<FMT>::NW]) {
-    if constexpr (RslW8Raw<FMT>::MM2) {
+    if constexpr (RslW8Raw<FMT>::K5) {
+        // Q5_K { d, dmin, scales[12], qh[32], qs[128] } (176 bytes: every super-block on 16):
+        // `blk` = chunk * 4 + octet p, chunk c half n = c & 1 of super-block c >> 1 (sub-blocks
+        // 4n..4n+3, the qs pairs 2n and 2n + 1) — the header (4), qh bytes 8p.. (2), qs bytes
+        // 64n + 8p.. (2: sub-blocks 4n / 4n + 1) and 64n + 32 + 8p.. (2: 4n + 2 / 4n + 3).
+        const int c = blk >> 2, p = blk & 3, n = c & 1;
+        const unsigned int *a =
+            reinterpret_cast<const unsigned int *>(rw + (size_t)(c >> 1) * 176);
+        const uint4 h = *reinterpret_cast<const uint4 *>(a);
+        const uint2 qh = *reinterpret_cast<const uint2 *>(a + 4 + 2 * p);
+        const uint2 q0 = *reinterpret_cast<const uint2 *>(a + 12 + 16 * n + 2 * p);
+        const uint2 q1 = *reinterpret_cast<const uint2 *>(a + 20 + 16 * n + 2 * p);
+        v[0] = h.x;
+        v[1] = h.y;
+        v[2] = h.z;
+        v[3] = h.w;
+        v[4] = qh.x;
+        v[5] = qh.y;
+        v[6] = q0.x;
+        v[7] = q0.y;
+        v[8] = q1.x;
+        v[9] = q1.y;
+    } else if constexpr (RslW8Raw<FMT>::MM2) {
         // Q2_K { scales[16], qs[64], d, dmin } (84 bytes: every super-block on a word): `blk`
         // = chunk * 4 + octet p, chunk c half n = c & 1 of super-block c >> 1 — the 8 qs
         // bytes 32n + 8p.. (2 words), the chunk's 8 scale bytes 8n.. (2), d and dmin (1).
         const int c = blk >> 2, p = blk & 3, n = c & 1;
         const unsigned int *a =
             reinterpret_cast<const unsigned int *>(rw + (size_t)(c >> 1) * 84);
-        v[0] = a[4 + 8 * n + 2 * p];
-        v[1] = a[5 + 8 * n + 2 * p];
-        v[2] = a[2 * n];
-        v[3] = a[2 * n + 1];
-        v[4] = a[20];
+        v[0] = rsl_ldw(a + (4 + 8 * n + 2 * p));
+        v[1] = rsl_ldw(a + (5 + 8 * n + 2 * p));
+        v[2] = rsl_ldw(a + (2 * n));
+        v[3] = rsl_ldw(a + (2 * n + 1));
+        v[4] = rsl_ldw(a + (20));
     } else if constexpr (RslW8Raw<FMT>::SPLIT) {
         // Q3_K { hmask[32], qs[64], scales[12], d }: `blk` = chunk * 4 + octet p; chunk c is
         // half n = c & 1 of super-block c >> 1. From the word at or before the super-block
@@ -9038,16 +10296,16 @@ __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
         const unsigned int *a = reinterpret_cast<const unsigned int *>(
             rw + (size_t)sb * 110 - 2 * (sb & 1));
         const int qo = (32 + 32 * n + 8 * p) >> 2, ho = (8 * p) >> 2;
-        v[0] = a[qo];
-        v[1] = a[qo + 1];
-        v[2] = a[qo + 2];
-        v[3] = a[ho];
-        v[4] = a[ho + 1];
-        v[5] = a[ho + 2];
-        v[6] = a[24];
-        v[7] = a[25];
-        v[8] = a[26];
-        v[9] = a[27];
+        v[0] = rsl_ldw(a + (qo));
+        v[1] = rsl_ldw(a + (qo + 1));
+        v[2] = rsl_ldw(a + (qo + 2));
+        v[3] = rsl_ldw(a + (ho));
+        v[4] = rsl_ldw(a + (ho + 1));
+        v[5] = rsl_ldw(a + (ho + 2));
+        v[6] = rsl_ldw(a + (24));
+        v[7] = rsl_ldw(a + (25));
+        v[8] = rsl_ldw(a + (26));
+        v[9] = rsl_ldw(a + (27));
     } else if constexpr (RslW8Raw<FMT>::G3) {
         // IQ3_S { d, qs[64], qh[8], signs[32], scales[4] }: sub-block ib = blk & 7 of
         // super-block sb, from the word at or before it (2 bytes before an odd one, so byte o
@@ -9057,20 +10315,20 @@ __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
         const int sb = blk >> 3, ib = blk & 7, odd = sb & 1;
         const unsigned int *a = reinterpret_cast<const unsigned int *>(
             rw + (size_t)sb * 110 - 2 * odd);
-        v[0] = a[0];
-        v[1] = a[2 * ib + odd];
-        v[2] = a[2 * ib + odd + 1];
-        v[3] = a[2 * ib + odd + 2];
-        v[4] = a[(66 + ib + 2 * odd) >> 2];
-        v[5] = a[18 + ib + odd];
-        v[6] = a[19 + ib + odd];
-        v[7] = a[(106 + (ib >> 1) + 2 * odd) >> 2];
+        v[0] = rsl_ldw(a + (0));
+        v[1] = rsl_ldw(a + (2 * ib + odd));
+        v[2] = rsl_ldw(a + (2 * ib + odd + 1));
+        v[3] = rsl_ldw(a + (2 * ib + odd + 2));
+        v[4] = rsl_ldw(a + ((66 + ib + 2 * odd) >> 2));
+        v[5] = rsl_ldw(a + (18 + ib + odd));
+        v[6] = rsl_ldw(a + (19 + ib + odd));
+        v[7] = rsl_ldw(a + ((106 + (ib >> 1) + 2 * odd) >> 2));
     } else if constexpr (FMT == RSL_GEN_IQ4_XS) {
         // { d, scales_h, scales_l[4] } of the super-block, then the sub-block's 16 qs bytes.
         const unsigned char *sb = rw + (size_t)(blk >> 3) * 136;
-        const uint2 h = *reinterpret_cast<const uint2 *>(sb);
-        const uint2 q0 = *reinterpret_cast<const uint2 *>(sb + 8 + (blk & 7) * 16);
-        const uint2 q1 = *reinterpret_cast<const uint2 *>(sb + 16 + (blk & 7) * 16);
+        const uint2 h = rsl_ldw2(sb);
+        const uint2 q0 = rsl_ldw2(sb + 8 + (blk & 7) * 16);
+        const uint2 q1 = rsl_ldw2(sb + 16 + (blk & 7) * 16);
         v[0] = h.x;
         v[1] = h.y;
         v[2] = q0.x;
@@ -9081,7 +10339,7 @@ __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
         const unsigned int *wp = reinterpret_cast<const unsigned int *>(
             rw + (((size_t)blk * RslW8Raw<FMT>::BB) & ~(size_t)3));
 #pragma unroll
-        for (int i = 0; i < RslW8Raw<FMT>::NW; ++i) v[i] = wp[i];
+        for (int i = 0; i < RslW8Raw<FMT>::NW; ++i) v[i] = rsl_ldw(wp + i);
     }
 }
 // Block `blk`'s 32 values (word m: elements 4m..4m+3) and its scale. `tab`: the IQ4 codebook
@@ -9092,7 +10350,24 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
                                                   int blk, unsigned int (&a)[8],
                                                   const RslIq4Tab &tab,
                                                   const unsigned int *g3 = nullptr) {
-    if constexpr (RslW8Raw<FMT>::G3) {
+    if constexpr (RslW8Raw<FMT>::K5) {
+        // Q5_K octet p of the chunk's four sub-blocks jj (sub-block 4n + jj): the nibble of
+        // its pair's qs bytes (low for even jj) | qh bit 4n + jj << 4, 0..31 a byte. Returns
+        // the lane's own sub-block's (4n + p) d * sc; rsl_w8raw_min its -dmin * m.
+        const int c = blk >> 2, p = blk & 3, n = c & 1;
+        const unsigned int h0 = v[4] >> (4 * n), h1 = v[5] >> (4 * n);
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj)
+#pragma unroll
+            for (int wi = 0; wi < 2; ++wi) {
+                const unsigned int qw = jj < 2 ? v[6 + wi] : v[8 + wi];
+                a[2 * jj + wi] = ((qw >> (4 * (jj & 1))) & 0x0F0F0F0Fu) |
+                                 ((((wi ? h1 : h0) >> jj) & 0x01010101u) << 4);
+            }
+        const unsigned int b0 = (v[1] >> (8 * p)) & 0xFFu, b2 = (v[3] >> (8 * p)) & 0xFFu;
+        const unsigned int sc = n ? ((b2 & 0xFu) | ((b0 >> 6) << 4)) : (b0 & 63u);
+        return rsl_f16_bits_to_f32((unsigned short)(v[0] & 0xFFFFu)) * (float)sc;
+    } else if constexpr (RslW8Raw<FMT>::G3) {
         // IQ3_S: word k = elements 4k..4k+3 — the grid entry of qs byte k with qh bit k as its
         // ninth index bit (four odd magnitudes 1..15), negated where sign bits 4k..4k+3 are set
         // (v ^ 0xFE = -v for odd v: one LOP3 with the mask) — every value an exact int8 in
@@ -9130,31 +10405,35 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
         // Q3_K octet p of the chunk's four sub-blocks jj (elements l' = 8p..8p+7 of each,
         // half h = p >> 1 of the 16-element scale groups): q = qs bits 2jj | the hmask bit
         // 4n + jj << 2 (u = q + 4 in 0..7), value S * (u - 4) with S = 32 - scale 8n + 2jj + h.
-        // The products go two to a word in 16-bit lanes — u * (S & 255) + (-4S & 255) stays
-        // below 2^11, its low byte S * (u - 4) mod 256 — and back to bytes by one permute.
+        // Four values a word by ONE multiply-add: 128 + S * (u - 4) is in [0, 252] for every
+        // S in [-31, 32] and u in 0..7, so u * S + (128 - 4S) * 0x01010101 — the packed u
+        // times S, negative S included (mod 2^32 it is the same sum of byte terms) — has each
+        // byte exactly, no carry or borrow between them, and XOR 0x80 takes each to
+        // S * (u - 4) mod 256. The bits of the earlier form (two 16-bit lanes a multiply and a
+        // byte permute: ~10 instructions a word, 5-6 now). The four groups' 6-bit scales
+        // come out a byte each from two permutes: low nibbles from bytes 2jj + h, high pairs
+        // from bytes 8 + (2jj + h) % 4 at bit 2 * (2n + jj / 2).
         const int c = blk >> 2, p = blk & 3, n = c & 1, h = p >> 1;
         const unsigned int sh = 16u * (unsigned int)((c >> 1) & 1);
         const unsigned int q0 = __funnelshift_r(v[0], v[1], sh), q1 = __funnelshift_r(v[1], v[2], sh);
-        const unsigned int m0 = __funnelshift_r(v[3], v[4], sh), m1 = __funnelshift_r(v[4], v[5], sh);
+        const unsigned int m0 = __funnelshift_r(v[3], v[4], sh) >> (4 * n),
+                           m1 = __funnelshift_r(v[4], v[5], sh) >> (4 * n);
         const unsigned int s0 = __funnelshift_r(v[6], v[7], sh), s1 = __funnelshift_r(v[7], v[8], sh),
                            s2 = __funnelshift_r(v[8], v[9], sh);
         const unsigned int db = __funnelshift_r(v[9], 0u, sh) & 0xFFFFu;
+        const unsigned int lo = (__byte_perm(s0, s1, h ? 0x7531u : 0x6420u) >> (4 * n)) & 0x0F0F0F0Fu;
+        const unsigned int hy = __byte_perm(s2, 0u, h ? 0x3131u : 0x2020u) >> (4 * n);
+        const unsigned int sc = lo | ((hy << 4) & 0x00003030u) | ((hy << 2) & 0x30300000u);
 #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
-            const unsigned int bsh = 8u * (unsigned int)((2 * jj + h) & 3);
-            const unsigned int lo4 = ((jj < 2 ? s0 : s1) >> (bsh + 4u * n)) & 0xFu;
-            const unsigned int hi2 = (s2 >> (bsh + 2u * (2 * n + (jj >> 1)))) & 3u;
-            const int S = 32 - (int)(lo4 | (hi2 << 4));
-            const unsigned int sp = (unsigned int)S & 0xFFu;
-            const unsigned int c2 = ((unsigned int)(-4 * S) & 0xFFu) * 0x00010001u;
+            const unsigned int S = 32u - ((sc >> (8 * jj)) & 0xFFu); // two's complement S
+            const unsigned int C = S * 0xFBFBFBFCu + 0x80808080u;     // (128 - 4S) a byte
 #pragma unroll
             for (int wi = 0; wi < 2; ++wi) {
                 const unsigned int qw = wi ? q1 : q0, mw = wi ? m1 : m0;
-                const unsigned int u = ((qw >> (2 * jj)) & 0x03030303u) |
-                                       (((mw >> (4 * n + jj)) & 0x01010101u) << 2);
-                const unsigned int re = (u & 0x00FF00FFu) * sp + c2;
-                const unsigned int ro = ((u >> 8) & 0x00FF00FFu) * sp + c2;
-                a[2 * jj + wi] = __byte_perm(re, ro, 0x6240u);
+                const unsigned int u =
+                    ((qw >> (2 * jj)) & 0x03030303u) | (((mw >> jj) & 0x01010101u) << 2);
+                a[2 * jj + wi] = (u * S + C) ^ 0x80808080u;
             }
         }
         return -rsl_f16_bits_to_f32((unsigned short)db);
@@ -9211,10 +10490,17 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
     }
 }
 
-// An AFF block's minimum (its words as rsl_w8raw_load fetched them); MM2 (Q2_K): -dmin,
-// the second MMA's fold scale.
+// An AFF block's minimum (its words as rsl_w8raw_load fetched them; K5: item `blk`'s lane
+// sub-block's -dmin * m); MM2 (Q2_K): -dmin, the second MMA's fold scale.
 template <int FMT>
-__device__ __forceinline__ float rsl_w8raw_min(const unsigned int (&v)[RslW8Raw<FMT>::NW]) {
+__device__ __forceinline__ float rsl_w8raw_min(const unsigned int (&v)[RslW8Raw<FMT>::NW],
+                                               int blk) {
+    if constexpr (RslW8Raw<FMT>::K5) {
+        const int p = blk & 3, n = (blk >> 2) & 1;
+        const unsigned int b1 = (v[2] >> (8 * p)) & 0xFFu, b2 = (v[3] >> (8 * p)) & 0xFFu;
+        const unsigned int m = n ? ((b2 >> 4) | ((b1 >> 6) << 4)) : (b1 & 63u);
+        return -rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16)) * (float)m;
+    }
     if constexpr (RslW8Raw<FMT>::MM2) return -rsl_f16_bits_to_f32((unsigned short)(v[4] >> 16));
     return rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16));
 }
@@ -9253,14 +10539,16 @@ __device__ __forceinline__ unsigned int rsl_mm2_bcast(unsigned int m, int jj) {
 // loader's stores over the banks), so a fragment is one LDS.128 straight into the MMA's operand
 // registers: the row-major slab's two 8-byte loads a fragment took 3..7 register moves an MMA
 // to pair up (and two m16n8k16 a sub-block, now one m16n8k32). Same integer dot, same bits.
-template <int CF, bool ZS = false, int FMT = -1>
+template <int CF, bool ZS = false, int FMT = -1, int WB = 2, bool SK = false>
 __global__ void __launch_bounds__(64)
     gemm_q8_0_w8a8_mma_reg_kernel(const signed char *__restrict__ wq,
                                   const unsigned short *__restrict__ wd,
                                   const signed char *__restrict__ xq,
                                   const float *__restrict__ xs, float *__restrict__ out, int M,
                                   int K, int Nt, int kchunk, int nz,
-                                  const int *__restrict__ xsum = nullptr) {
+                                  const int *__restrict__ xsum = nullptr,
+                                  float *__restrict__ skp = nullptr, int *__restrict__ skc = nullptr) {
+    static_assert(!(SK && ZS), "stream-K runs one token tile");
     constexpr int RF = 2;      // 16-row fragments: a warp owns 32 rows
     constexpr int NR = RF * 2; // this lane's rows: row0 + q*8, q = rf*2 + g
     constexpr bool PERRF = CF > 2; // as the Q4_K kernel: one row fragment's MMAs + fold at a time
@@ -9280,14 +10568,15 @@ __global__ void __launch_bounds__(64)
     // minimums stay in its registers), folded with -dmin.
     constexpr bool MM2 = RAW && RW::MM2;
     // The block's two warps' slabs: [fragment][sub-block][chunk gid*4 + (t4 ^ sub)][16 B].
-    __shared__ __align__(16) signed char Ws[2][RF * 4 * 512];
+    __shared__ __align__(16) signed char Ws[WB][RF * 4 * 512];
     // RAW: the slab rows' sub-block scales, decoded with the weights.
-    __shared__ __align__(16) float Ds[RAW ? 2 : 1][RAW ? RF * 16 : 1][4];
+    __shared__ __align__(16) float Ds[RAW ? WB : 1][RAW ? RF * 16 : 1][4];
     const int lane = threadIdx.x;
     const int gid = lane >> 2, t4 = lane & 3;
-    const int wrow0 = (bxl * (int)blockDim.y + (int)threadIdx.y) * (RF * 16);
-    const int row0 = wrow0 + gid;
-    signed char *ws = &Ws[threadIdx.y][0];
+    const int wy = WB > 1 ? (int)threadIdx.y : 0; // the block's warp
+    int wrow0 = (bxl * WB + wy) * (RF * 16);         // (SK: set per segment, below)
+    int row0 = wrow0 + gid;
+    signed char *ws = &Ws[wy][0];
     // Chunk t of fragment rf's sub-block `sub`, row group g (rows g and g + 8).
     auto wsa = [&](int rf, int sub, int g, int t) {
         return reinterpret_cast<uint4 *>(ws + rf * 2048 + sub * 512 + (g * 4 + (t ^ sub)) * 16);
@@ -9295,11 +10584,37 @@ __global__ void __launch_bounds__(64)
     [[maybe_unused]] const RslIq4Tab itab = rsl_iq4_tab_load();
     // IQ3_S: its grid, staged once a block (the one block barrier of this kernel).
     __shared__ unsigned int G3s[RW::G3 ? 512 : 1];
-    if constexpr (RW::G3) rsl_iq3s_grid_stage(G3s, 0u, (int)threadIdx.y * 32 + lane, 64);
-    float *dsw = &Ds[RAW ? threadIdx.y : 0][0][0];
+    if constexpr (RW::G3)
+        rsl_iq3s_grid_stage(G3s, 0u, wy * 32 + lane, WB * 32);
+    // STREAM-K (SK, rsl_reg_sk): the launch is W = gridDim.x * WB warps, about two per warp
+    // scheduler, and the 32-row tiles' K-loops — units of 256 weights, K / 256 a tile — are laid
+    // end to end and split evenly over them: warp w takes units [w U / W, (w + 1) U / W). The
+    // unsplit / K-split launch gave each warp a whole tile (or a fixed K slice), and with 304
+    // tiles (a 9728-row gate) on 192 schedulers some ran two warps and some one: the kernel took
+    // as long as the two-warp ones (us, RTX 3070 Ti, Q3_K at 24 tokens: 9728x2560 60.0, a
+    // 12288x2048 of the same work, two warps on every scheduler, 53.2). A warp's range is the
+    // end of one tile and / or the start of the next (whole tiles between, when a range holds
+    // more than one): each SEGMENT runs the body below as a launch of one tile and K range
+    // would, and a split tile's pieces join as the warp-specialized kernels' stream-K pieces do
+    // (rsl_ws_sk_join, per warp here). `skj`, the segment's first unit, is all the loop keeps
+    // live (the rest is recomputed from it): the three-fragment instantiations sit at ~250
+    // registers. The other instantiations never take the loop (SK = false: one pass, as before).
+    [[maybe_unused]] int skj = 0;
+    if constexpr (SK) {
+        const int skW = (int)gridDim.x * WB, skgw = (int)blockIdx.x * WB + wy;
+        const int skU = ((M + RF * 16 - 1) / (RF * 16)) * (K / 256);
+        skj = rsl_ws_start(skgw, skW, skU);
+        if (skj >= rsl_ws_start(skgw + 1, skW, skU)) return;
+    }
+rsl_reg_sk_seg:
+    if constexpr (SK) {
+        wrow0 = (skj / (K / 256)) * (RF * 16);
+        row0 = wrow0 + gid;
+    }
+    float *dsw = &Ds[RAW ? wy : 0][0][0];
     // AFF: the rows' block minimums.
-    __shared__ __align__(16) float Dm[AFF ? 2 : 1][AFF ? RF * 16 : 1][4];
-    float *dmw = &Dm[AFF ? threadIdx.y : 0][0][0];
+    __shared__ __align__(16) float Dm[AFF ? WB : 1][AFF ? RF * 16 : 1][4];
+    float *dmw = &Dm[AFF ? wy : 0][0][0];
     const size_t rbytes = RAW ? (size_t)(K / RW::QK) * RW::BB : 0;
     const unsigned char *rwb = reinterpret_cast<const unsigned char *>(wq) + (size_t)row0 * rbytes;
     // IQ4_XS at one or two token fragments: TWO chunks' words in flight, not one — rv and
@@ -9313,8 +10628,58 @@ __global__ void __launch_bounds__(64)
     // 16-token chunks): 13.81 -> 13.27. NOT at three fragments (24 tokens 11.79 -> 13.5, 48:
     // 17.85 -> 19.9) nor for the other formats (Q4_0 1-6% slower at 8..48 tokens, Q3_K_M
     // 32 tokens 15.13 -> 17.3): the registers cost more than the latency hidden. Same MMAs
-    // and fold: the same bits.
-    constexpr int PD = (RAW && FMT == RSL_GEN_IQ4_XS && CF <= 2) ? 2 : 1; // chunks in flight
+    // and fold: the same bits. (PD, below: not where the coalesced loader runs.)
+    //
+    // CL (where rsl_w8raw_cl picks it: the 32-weight-block formats and Q2_K at one / two token
+    // fragments, IQ4_XS at one, IQ4_NL / Q2_K at three): the weights come in through a
+    // COALESCED loader — a step is
+    // each of the warp's 32 rows' next 256 weights (8 blocks / one super-block: CLSTEP bytes),
+    // and the warp loads the bytes the lanes will read of it (CLWIN from the step's first
+    // word, w0) as whole 16-byte
+    // pieces from that window's 16-byte floor: piece i = j * 32 + lane of the warp's 32 * CLP
+    // (row i / CLP), stored whole into a raw slab (Rs, a row every 16 * CLP bytes, so a row's
+    // window sits at its global address's phase mod 16 — the formats' loaders read it as they
+    // read global memory: the same word alignment), the next step's requested before this
+    // one's two chunks are computed. Each lane then reads its blocks' words from the slab.
+    // Loaded by each lane from global memory, a block's NW word loads each touched its 8 rows'
+    // 3-4 sectors (~28 sectors for 128 useful bytes, again for every word: ncu, Q4_0 9728x2560
+    // at 8 tokens, 2.91M L1 sectors vs the Q4_K kernel's 0.92M for the same bytes, DRAM 55%
+    // busy vs 71%). Q3_K / IQ3_S read from the word 2 bytes before an odd super-block and up
+    // to 2 bytes past an even one: a 112-byte window. The phase: 0 where every row and step
+    // starts on 16 bytes (the 32-weight formats: rows of 8-block multiples; Q5_K's 176), else at
+    // most 8 (IQ4_XS's 136) or 12 (4-byte multiples). A piece is loaded only if it starts
+    // inside its row's window, so none reaches past the matrix's last 16-byte granule. The
+    // weight must be 16-byte aligned (the launcher's check). Same words decoded: the same bits.
+    constexpr bool CL = RAW && !ZS && RSL_RAW_CL && (RSL_RAW_CLX || rsl_w8raw_cl(FMT, CF));
+    // CLA: the pieces go straight into the raw slab by cp.async — the next step's issued once
+    // both of this step's chunks' words are out of the slab (into rv / rv2), and waited for at
+    // the next step's top. Through registers (pc, stored at the step's top) the step's first
+    // chunk's first MMA, waiting for its hoisted activations, also waited for the next step's
+    // pieces requested before it (ptxas: one dependency barrier for every global load); a
+    // cp.async is tracked apart. No pc registers either (rv2 holds the second chunk's words
+    // instead). Same words decoded: the same bits.
+    constexpr bool CLA = CL && RSL_RAW_CLA && (RSL_RAW_CLX || rsl_w8raw_cla(FMT, CF));
+    constexpr int CLSTEP = RW::QK == 32 ? 8 * RW::BB : RW::BB;
+    constexpr int CLLEAD = (FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S) ? 2 : 0;
+    constexpr int CLWIN = CLLEAD ? CLSTEP + 2 : CLSTEP;
+    constexpr int CLPH = (RW::QK == 32 || RW::K5) ? 0 : FMT == RSL_GEN_IQ4_XS ? 8 : 12;
+    constexpr int CLP = CL ? (CLPH + CLWIN + 15) / 16 : 1; // 16-byte pieces a row a step
+    __shared__ __align__(16) unsigned char Rs[CL ? WB : 1][CL ? 32 * 16 * CLP : 16];
+    [[maybe_unused]] unsigned char *rs = &Rs[CL ? wy : 0][0];
+    [[maybe_unused]] uint4 pc[CLP];
+    // Piece j: (its row's byte offset from the warp's first row) << 4 | its piece in the row;
+    // -1 past M.
+    [[maybe_unused]] int pk[CLP];
+    constexpr int PD = (RAW && FMT == RSL_GEN_IQ4_XS && CF <= 2 && !CL) ? 2 : 1; // chunks in flight
+    // FSC (the SPLIT formats, Q3_K / Q2_K, whose chunk has ONE fold scale a row): a chunk's
+    // sub-blocks fold into pacc as xscl * dot, and the row's scale (and Q2_K's -dmin) is
+    // applied once a chunk — 2.25 instructions an output element a sub-block, not 3 (I2FP,
+    // FMUL, FFMA). Float reassociation only: graded as before. Microbench (RTX 3070 Ti, us,
+    // 9728x2560 / 2560x9728 / 6144x2560): Q2_K 8 tokens 44.9 / 48.1 / 33.3 -> 42.9 / 46.1 /
+    // 32.0, 24: 60.9 / 64.6 / 42.5 -> 58.2 / 61.6 / 41.2; Q3_K within 2%. NOT Q2_K at two
+    // fragments: nvcc rescheduled that one (168 -> 142 registers) and it lost 14% (50.5 ->
+    // 57.6). RSL_FSC_PERRF=0 builds three fragments without it (A/B).
+    constexpr bool FSC = RAW && RW::SPLIT && !RW::AFF && !(MM2 && CF == 2) && (!PERRF || RSL_FSC_PERRF);
     unsigned int rv[RAW ? NR : 1][RW::NW];
     [[maybe_unused]] unsigned int rv2[RAW ? NR : 1][RW::NW];
     // Loader role: row lr of each 4, bytes lc*16 — lanes 0..3 / 4..7 of each 8 two rows' first
@@ -9322,9 +10687,15 @@ __global__ void __launch_bounds__(64)
     const int lr = ((lane >> 2) & 1) | ((lane >> 3) & 2), lc = (lane & 3) | ((lane >> 1) & 4);
     const int spr = K / 32;
     const int nTiles = spr / 2;
-    const int tb = min(nTiles, (int)blockIdx.y * kchunk);
-    const int te = min(nTiles, tb + kchunk);
-    float *dst = out + (size_t)blockIdx.y * Nt * M + (size_t)t0 * M;
+    // (SK: the segment's 64-weight tiles — the rest of its tile's units, or of the warp's range.)
+    const int tb = SK ? (skj - (skj / (K / 256)) * (K / 256)) * 4
+                      : min(nTiles, (int)blockIdx.y * kchunk);
+    const int te =
+        SK ? min(nTiles, tb + 4 * (rsl_ws_start((int)blockIdx.x * WB + wy + 1, (int)gridDim.x * WB,
+                                                ((M + RF * 16 - 1) / (RF * 16)) * (K / 256)) -
+                                   skj))
+           : min(nTiles, tb + kchunk);
+    float *dst = SK ? out : out + (size_t)blockIdx.y * Nt * M + (size_t)t0 * M;
     // Loader: row wrow0 + i*4 + lr, weights [c*128 + lc*16, +16) of chunk c.
     const signed char *lb = wq + (size_t)(wrow0 + lr) * K + lc * 16;
     const size_t lstr = (size_t)K * 4;
@@ -9341,7 +10712,37 @@ __global__ void __launch_bounds__(64)
 
     const int c0 = tb >> 1, c1 = te >> 1; // chunks of 128 weights (tb / te are even)
     uint4 nx[RAW ? 1 : RF * 4];
-    if constexpr (RAW) {
+    [[maybe_unused]] const unsigned char *wwb =
+        reinterpret_cast<const unsigned char *>(wq) + (size_t)wrow0 * rbytes;
+    // CL: step s's pieces (256 weights a row; c0 and c1 are even: kchunk is a multiple of 4).
+    // CL: step s's first byte a row (Q3_K / IQ3_S: the word before an odd super-block).
+    [[maybe_unused]] auto cl_w0 = [&](int s) { return s * CLSTEP - CLLEAD * (s & 1); };
+    // CL: step s's pieces (c0 and c1 are even: kchunk is a multiple of 4 tiles).
+    [[maybe_unused]] auto cl_load = [&](int s) {
+        const int w0 = cl_w0(s);
+#pragma unroll
+        for (int j = 0; j < CLP; ++j)
+            if (pk[j] >= 0) {
+                const int ro = (pk[j] >> 4) + w0, k16 = (pk[j] & 15) << 4;
+                if (CLPH == 0 || k16 < (ro & 15) + CLWIN) {
+                    const unsigned char *p = wwb + ((ro & ~15) + k16);
+                    if constexpr (CLA)
+                        rsl_cp_async_cg16(rs + (j * 32 + lane) * 16, p);
+                    else
+                        pc[j] = STRM ? rsl_ldg_stream_u4(p) : *reinterpret_cast<const uint4 *>(p);
+                }
+            }
+        if constexpr (CLA) rsl_cp_async_commit();
+    };
+    if constexpr (CL) {
+#pragma unroll
+        for (int j = 0; j < CLP; ++j) {
+            const int i = j * 32 + lane, r = i / CLP, k = i - r * CLP;
+            pk[j] = (wrow0 + r < M) ? ((r * (int)rbytes) << 4) | k : -1;
+            if constexpr (!CLA) pc[j] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (c0 < c1) cl_load(c0 >> 1);
+    } else if constexpr (RAW) {
 #pragma unroll
         for (int q = 0; q < NR; ++q) {
 #pragma unroll
@@ -9364,11 +10765,98 @@ __global__ void __launch_bounds__(64)
     }
     // One chunk: decode `rvc` (RAW: this chunk's words) into the slab, refill it with chunk
     // ch + PD's, then the chunk's MMAs and fold.
-    auto chunk_step = [&](int ch, unsigned int(&rvc)[RAW ? NR : 1][RW::NW]) {
+    // HS: the first HS sub-blocks' activation operands (B, the per-32 scales, AFF's sums)
+    // requested HERE, before the chunk's decode, so they land while it runs. Requested
+    // where they are used, every sub-block's first MMA waited on them (ncu, Q3_K
+    // 9728x2560 at 24 tokens: long_scoreboard on the IMMAs' B registers, half of all
+    // stall samples; 6 warps an SM, nothing else to issue) — and whether nvcc hoisted
+    // them itself swung with unrelated edits (Q4_0, same shape: 59 vs 69 us).
+    // Microbench, RTX 3070 Ti, summed over 9728x2560 / 2560x9728 / 6144x2560, 0 -> HS:
+    // 8 tokens Q3_K 182 -> 147 us, IQ4_XS 154 -> 139; 16 tokens Q3_K 191 -> 161, Q4_1
+    // 209 -> 180, IQ3_S 172 -> 164; 24 tokens Q3_K 210 -> 177, IQ4_XS 205 -> 162, IQ3_S
+    // 202 -> 180, Q4_1 211 -> 196, Q4_0 165 -> 159. Not Q2_K at two fragments (138 ->
+    // 156) nor the token-chunked form (25..32 tokens: Q3_K 253 -> 255, IQ4_XS 210 ->
+    // 235; Q4_0 222 -> 206 at 2). Same values: the same bits.
+    // The repacked Q8_0 / Q6_K weights (no decode, so a shorter window to hide them in):
+    // 4 at one and three fragments, 2 in the 24-token-chunk form (33..48 tokens: Q6_K
+    // 2560x9728 at 48 tokens 128.7 -> 107.3 us), none at two (32 tokens 71 -> 96 with 4).
+#ifdef RSL_ACT_HOIST
+    constexpr int HS = RAW ? RSL_ACT_HOIST : RSL_ACT_HOIST_REPACK;
+#else
+    constexpr int HS = !RAW ? (CF == 2 ? 0 : (CF == 3 && ZS) ? 2 : 4)
+                       : ZS ? (FMT == RSL_GEN_Q4_0 ? 2 : 0)
+                       : (CF == 2 && FMT == RSL_GEN_Q2_K) ? 0
+                                                           : 4;
+#endif
+    // XP: the next chunk's HS activation operands are requested WITH its raw words, right after
+    // this chunk's decode, into a second set of registers — not at the next chunk's top. ptxas
+    // puts every global load of this kernel on ONE dependency barrier (SB5) and waits for it to
+    // drain: the chunk's first MMA, needing the B operand loaded at the chunk top, also waited for
+    // the next chunk's raw words requested just before it — a full memory latency a chunk, with
+    // nothing in flight behind it (ncu, Q3_K 9728x2560 at 24 tokens: that one IMMA 20% of all
+    // stall samples). Now the decode's first read of the raw words waits for both, issued a whole
+    // MMA + fold phase earlier, and nothing in the MMA phase waits on memory. Same values. It
+    // LOST (RSL_RAW_XP, default 0): the stall halved, but the second buffer's registers cost +18%
+    // instructions (addresses rematerialized at 246 registers) and spilled the AFF formats at
+    // three fragments (Q3_K 24 tokens 9728x2560 60.0 -> 64.4 us). DPF / CLA do it instead.
+    constexpr bool XP = RSL_RAW_XP && !CL && PD == 1 && HS > 0;
+    struct XBuf {
+        int2 hb[HS > 0 ? HS : 1][CF];
+        float hs[HS > 0 ? HS : 1][CF][2];
+        int hm[(AFF && HS > 0) ? HS : 1][CF][2];
+    };
+    auto x_load = [&](XBuf &x, int ch) {
+#pragma unroll
+        for (int sub = 0; sub < HS; ++sub) {
+            const int g = ch * 4 + sub;
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf) {
+                x.hb[sub][cf] = (cf * 8 + gid < N)
+                                    ? rsl_ldx_i2(xqb + (size_t)(cf * 8) * K + (size_t)g * 32)
+                                    : make_int2(0, 0);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const bool ok = cf * 8 + t4 * 2 + j < N;
+                    x.hs[sub][cf][j] = ok ? rsl_ldx_f(xs + fx + (cf * 8 + j) * spr + g) : 0.0f;
+                    if constexpr (AFF)
+                        x.hm[sub][cf][j] = ok ? rsl_ldx_s(xsum + fx + (cf * 8 + j) * spr + g) : 0;
+                }
+            }
+        }
+    };
+    [[maybe_unused]] XBuf xa, xb;
+    // DPF: the next chunk's weight loads go out after this chunk's first MMAs, not before them
+    // (where its activations are all hoisted, HS = 4). See the sub-block loop.
+    constexpr bool DPF =
+        RSL_RAW_DPF && rsl_w8raw_dpf(FMT, CF) && !CL && PD == 1 && HS == 4 && !XP;
+    // DPFC: the coalesced loader's next step goes out after the step's second chunk's first
+    // MMAs (its pieces were stored to the slab at the step's top), not before the first's.
+    constexpr bool DPFC = RSL_RAW_DPFC && CL && !CLA && HS == 4;
+    [[maybe_unused]] int cl_next = -1; // DPFC: the step to request in this chunk, or -1
+    auto chunk_step = [&](int ch, unsigned int(&rvc)[RAW ? NR : 1][RW::NW], XBuf &xc, XBuf &xn) {
         uint2 sw[NR];
         float4 dq[NR], mq[NR];
         [[maybe_unused]] unsigned int mmw[NR]; // MM2: the rows' group minimums (rsl_w8raw_mm2)
         [[maybe_unused]] float mmn[NR];        // MM2: each row's -dmin
+        // FSC: the chunk's unscaled folds (and MM2's minimum dots').
+        [[maybe_unused]] float pacc[FSC ? RF : 1][FSC ? CF : 1][4];
+        [[maybe_unused]] float pacc2[(FSC && MM2) ? RF : 1][(FSC && MM2) ? CF : 1][4];
+        if constexpr (FSC) {
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        pacc[rf][cf][e] = 0.0f;
+                        if constexpr (MM2) pacc2[rf][cf][e] = 0.0f;
+                    }
+        }
+        // This chunk's hoisted activation operands: requested by the previous chunk (XP) or
+        // here, before the decode.
+        [[maybe_unused]] XBuf xl;
+        XBuf &xu = XP ? xc : xl;
+        if constexpr (!XP) x_load(xl, ch);
         if constexpr (RAW) {
             // Decode this chunk's block t4 of each of the lane's rows into the slab (rows gid
             // and gid + 8 of each fragment together: they share the A chunks)...
@@ -9392,25 +10880,29 @@ __global__ void __launch_bounds__(64)
                 dsw[(gid + rf * 16) * 4 + t4] = s0;
                 dsw[(gid + rf * 16 + 8) * 4 + t4] = s1;
                 if constexpr (AFF) {
-                    dmw[(gid + rf * 16) * 4 + t4] = rsl_w8raw_min<FMT>(rvc[rf * 2]);
-                    dmw[(gid + rf * 16 + 8) * 4 + t4] = rsl_w8raw_min<FMT>(rvc[rf * 2 + 1]);
+                    dmw[(gid + rf * 16) * 4 + t4] = rsl_w8raw_min<FMT>(rvc[rf * 2], ch * 4 + t4);
+                    dmw[(gid + rf * 16 + 8) * 4 + t4] =
+                        rsl_w8raw_min<FMT>(rvc[rf * 2 + 1], ch * 4 + t4);
                 }
             }
             if constexpr (MM2) {
 #pragma unroll
                 for (int q = 0; q < NR; ++q) {
                     mmw[q] = rsl_w8raw_mm2<FMT>(rvc[q], ch * 4 + t4);
-                    mmn[q] = rsl_w8raw_min<FMT>(rvc[q]);
+                    mmn[q] = rsl_w8raw_min<FMT>(rvc[q], ch * 4 + t4);
                 }
             }
             __syncwarp();
             // ...chunk ch + PD's words go out now (into the registers just decoded)...
-            if (ch + PD < c1) {
+            if (!CL && !DPF && ch + PD < c1) {
 #pragma unroll
                 for (int q = 0; q < NR; ++q)
                     if (row0 + q * 8 < M)
                         rsl_w8raw_load<FMT>(rwb + (size_t)q * 8 * rbytes, (ch + PD) * 4 + t4,
                                             rvc[q]);
+            }
+            if constexpr (XP) {
+                if (ch + 1 < c1) x_load(xn, ch + 1);
             }
             // ...and the four sub-block scales of each of this lane's rows.
 #pragma unroll
@@ -9432,12 +10924,15 @@ __global__ void __launch_bounds__(64)
             __syncwarp();
             // ...and the next one's loads go out now.
             if (ch + 1 < c1) {
+                if constexpr (!DPF) {
 #pragma unroll
-                for (int i = 0; i < RF * 4; ++i)
-                    if (wrow0 + i * 4 + lr < M)
-                        nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + (size_t)(ch + 1) * 128)
-                                     : *reinterpret_cast<const uint4 *>(lb + i * lstr +
-                                                                        (size_t)(ch + 1) * 128);
+                    for (int i = 0; i < RF * 4; ++i)
+                        if (wrow0 + i * 4 + lr < M)
+                            nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + (size_t)(ch + 1) * 128)
+                                         : *reinterpret_cast<const uint4 *>(lb + i * lstr +
+                                                                            (size_t)(ch + 1) * 128);
+                }
+                if constexpr (XP) x_load(xn, ch + 1);
             }
             // The four f16 sub-block scales of each of this lane's rows (8 aligned bytes).
 #pragma unroll
@@ -9448,10 +10943,77 @@ __global__ void __launch_bounds__(64)
                         *reinterpret_cast<const uint2 *>(wd + (size_t)(row0 + q * 8) * spr + ch * 4);
             }
         }
+        [[maybe_unused]] int dep0 = 0; // DPF: sub-block 0's first MMA result
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
             const int g = ch * 4 + sub; // 32-weight sub-block
-            const size_t koff = (size_t)g * 32;
+            // DPF: ptxas puts every global load of this kernel on one dependency barrier and
+            // waits for it to drain, so the first MMA — waiting for its activation operand —
+            // also waited for the next chunk's weights when they were requested before it: a
+            // full DRAM latency a chunk, nothing in flight behind it (ncu, Q3_K 9728x2560 at 24
+            // tokens: that one IMMA 20% of all stall samples). Requested here, after it, they
+            // have the other three sub-blocks to land; the first MMA waits only for the hoisted
+            // activations (cache hits). Predicated on its result (never INT_MIN: |dot| <= 2^19)
+            // so the scheduler cannot hoist them back above it. Same values.
+            if constexpr (DPFC) {
+                if (sub == 1 && cl_next >= 0 && dep0 != (int)0x80000000) cl_load(cl_next);
+            }
+            if constexpr (DPF) {
+                if (sub == 1 && ch + 1 < c1 && dep0 != (int)0x80000000) {
+                    if constexpr (RAW) {
+#pragma unroll
+                        for (int q = 0; q < NR; ++q)
+                            if (row0 + q * 8 < M)
+                                rsl_w8raw_load<FMT>(rwb + (size_t)q * 8 * rbytes, (ch + 1) * 4 + t4,
+                                                    rvc[q]);
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < RF * 4; ++i)
+                            if (wrow0 + i * 4 + lr < M)
+                                nx[i] = STRM ? rsl_ldg_stream_u4(lb + i * lstr + (size_t)(ch + 1) * 128)
+                                             : *reinterpret_cast<const uint4 *>(
+                                                   lb + i * lstr + (size_t)(ch + 1) * 128);
+                    }
+                }
+            }
+            // This sub-block's activation operands: B (token cf*8 + gid's bytes t4*8..+7, both
+            // k halves), the tokens' per-32 scales and (AFF) scale * code sum. Loaded at use: a
+            // one-sub-block-ahead prefetch into registers (+17..22 registers) lost — 32 tokens
+            // 83 -> 102 us (Q4_0 2560x9728), a wash at 16 / 24.
+            float xscl_t[CF][2], xsf_t[CF][2];
+            int2 bq[CF];
+            if (sub < HS) {
+                const int hsub = sub < HS ? sub : 0;
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf) {
+                    bq[cf] = xu.hb[hsub][cf];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        xscl_t[cf][j] = xu.hs[hsub][cf][j];
+                        if constexpr (AFF)
+                            xsf_t[cf][j] = xscl_t[cf][j] * (float)xu.hm[(AFF && HS > 0) ? hsub : 0][cf][j];
+                        else
+                            xsf_t[cf][j] = 0.0f;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf) {
+                    bq[cf] = (cf * 8 + gid < N)
+                                 ? rsl_ldx_i2(xqb + (size_t)(cf * 8) * K + (size_t)g * 32)
+                                 : make_int2(0, 0);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        xscl_t[cf][j] = (cf * 8 + t4 * 2 + j < N)
+                                            ? rsl_ldx_f(xs + fx + (cf * 8 + j) * spr + g)
+                                            : 0.0f;
+                        xsf_t[cf][j] = (AFF && cf * 8 + t4 * 2 + j < N)
+                                           ? xscl_t[cf][j] *
+                                                 (float)rsl_ldx_s(xsum + fx + (cf * 8 + j) * spr + g)
+                                           : 0.0f;
+                    }
+                }
+            }
             if (PERRF) {
                 float dw_g[NR], mw_g[NR];
 #pragma unroll
@@ -9466,29 +11028,7 @@ __global__ void __launch_bounds__(64)
                             (unsigned short)((sub & 1) ? (pair >> 16) : (pair & 0xFFFFu)));
                     }
                 }
-                float xscl_t[CF][2];
-#pragma unroll
-                for (int cf = 0; cf < CF; ++cf)
-#pragma unroll
-                    for (int j = 0; j < 2; ++j)
-                        xscl_t[cf][j] =
-                            (cf * 8 + t4 * 2 + j < N) ? xs[fx + (cf * 8 + j) * spr + g] : 0.0f;
-                float xsf_t[CF][2];
-#pragma unroll
-                for (int cf = 0; cf < CF; ++cf)
-#pragma unroll
-                    for (int j = 0; j < 2; ++j)
-                        xsf_t[cf][j] = (AFF && cf * 8 + t4 * 2 + j < N)
-                                           ? xscl_t[cf][j] * (float)xsum[fx + (cf * 8 + j) * spr + g]
-                                           : 0.0f;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-                // B: token cf*8 + gid's bytes t4*8..+7 of the sub-block (both k halves)
-                int2 bq[CF];
-#pragma unroll
-                for (int cf = 0; cf < CF; ++cf)
-                    bq[cf] = (cf * 8 + gid < N)
-                                 ? *reinterpret_cast<const int2 *>(xqb + (size_t)(cf * 8) * K + koff)
-                                 : make_int2(0, 0);
                 const int zr = 0;
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf) {
@@ -9502,12 +11042,17 @@ __global__ void __launch_bounds__(64)
                             : "=r"(d[cf][0]), "=r"(d[cf][1]), "=r"(d[cf][2]), "=r"(d[cf][3])
                             : "r"(af.x), "r"(af.y), "r"(af.z), "r"(af.w), "r"(bq[cf].x),
                               "r"(bq[cf].y), "r"(zr));
+                    if ((DPF || DPFC) && sub == 0 && rf == 0) dep0 = d[0][0];
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            cacc[rf][cf][e] +=
-                                xscl_t[cf][e & 1] * dw_g[rf * 2 + (e >> 1)] * (float)d[cf][e];
+                        for (int e = 0; e < 4; ++e) {
+                            if constexpr (FSC)
+                                pacc[rf][cf][e] += xscl_t[cf][e & 1] * (float)d[cf][e];
+                            else
+                                cacc[rf][cf][e] +=
+                                    xscl_t[cf][e & 1] * dw_g[rf * 2 + (e >> 1)] * (float)d[cf][e];
+                        }
                     if (AFF) {
 #pragma unroll
                         for (int cf = 0; cf < CF; ++cf)
@@ -9529,9 +11074,13 @@ __global__ void __launch_bounds__(64)
 #pragma unroll
                         for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
-                            for (int e = 0; e < 4; ++e)
-                                cacc[rf][cf][e] +=
-                                    xscl_t[cf][e & 1] * mmn[rf * 2 + (e >> 1)] * (float)d[cf][e];
+                            for (int e = 0; e < 4; ++e) {
+                                if constexpr (FSC)
+                                    pacc2[rf][cf][e] += xscl_t[cf][e & 1] * (float)d[cf][e];
+                                else
+                                    cacc[rf][cf][e] += xscl_t[cf][e & 1] * mmn[rf * 2 + (e >> 1)] *
+                                                       (float)d[cf][e];
+                            }
                     }
                 }
 #endif
@@ -9544,12 +11093,6 @@ __global__ void __launch_bounds__(64)
                 uint4 af[RF];
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf) af[rf] = *wsa(rf, sub, gid, t4);
-                int2 bq[CF];
-#pragma unroll
-                for (int cf = 0; cf < CF; ++cf)
-                    bq[cf] = (cf * 8 + gid < N)
-                                 ? *reinterpret_cast<const int2 *>(xqb + (size_t)(cf * 8) * K + koff)
-                                 : make_int2(0, 0);
                 const int zr = 0;
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf)
@@ -9590,6 +11133,7 @@ __global__ void __launch_bounds__(64)
                         if constexpr (MM2) d2[rf][cf][e] = 0;
                     }
 #endif
+            if ((DPF || DPFC) && sub == 0) dep0 = d[0][0][0];
             float dw_g[NR], mw_g[NR];
 #pragma unroll
             for (int q = 0; q < NR; ++q) {
@@ -9603,56 +11147,256 @@ __global__ void __launch_bounds__(64)
                         (unsigned short)((sub & 1) ? (pair >> 16) : (pair & 0xFFFFu)));
                 }
             }
-            float xscl_t[CF][2];
-#pragma unroll
-            for (int cf = 0; cf < CF; ++cf)
-#pragma unroll
-                for (int j = 0; j < 2; ++j)
-                    xscl_t[cf][j] =
-                        (cf * 8 + t4 * 2 + j < N) ? xs[fx + (cf * 8 + j) * spr + g] : 0.0f;
-            float xsf_t[CF][2];
-#pragma unroll
-            for (int cf = 0; cf < CF; ++cf)
-#pragma unroll
-                for (int j = 0; j < 2; ++j)
-                    xsf_t[cf][j] = (AFF && cf * 8 + t4 * 2 + j < N)
-                                       ? xscl_t[cf][j] * (float)xsum[fx + (cf * 8 + j) * spr + g]
-                                       : 0.0f;
 #pragma unroll
             for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        cacc[rf][cf][e] +=
-                            xscl_t[cf][e & 1] * dw_g[rf * 2 + (e >> 1)] * (float)d[rf][cf][e] +
-                            (AFF ? xsf_t[cf][e & 1] * mw_g[rf * 2 + (e >> 1)] : 0.0f);
-                        if constexpr (MM2)
+                        // (AFF's term is its own statement: written `+ (AFF ? t : 0.0f)` in one,
+                        // the 0.0f kept nvcc from contracting the product into cacc — an FFMA
+                        // with 0 and then an FADD, 6-7% of the kernel's executed instructions.)
+                        if constexpr (FSC) {
+                            pacc[rf][cf][e] += xscl_t[cf][e & 1] * (float)d[rf][cf][e];
+                            if constexpr (MM2)
+                                pacc2[rf][cf][e] += xscl_t[cf][e & 1] * (float)d2[rf][cf][e];
+                        } else {
                             cacc[rf][cf][e] +=
-                                xscl_t[cf][e & 1] * mmn[rf * 2 + (e >> 1)] * (float)d2[rf][cf][e];
+                                xscl_t[cf][e & 1] * dw_g[rf * 2 + (e >> 1)] * (float)d[rf][cf][e];
+                            if constexpr (AFF)
+                                cacc[rf][cf][e] += xsf_t[cf][e & 1] * mw_g[rf * 2 + (e >> 1)];
+                            if constexpr (MM2)
+                                cacc[rf][cf][e] += xscl_t[cf][e & 1] * mmn[rf * 2 + (e >> 1)] *
+                                                   (float)d2[rf][cf][e];
+                        }
+                    }
+        }
+        if constexpr (FSC) {
+            // The chunk's one fold scale (and MM2's -dmin) per row, once.
+#pragma unroll
+            for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        cacc[rf][cf][e] += pacc[rf][cf][e] * dq[rf * 2 + (e >> 1)].x;
+                        if constexpr (MM2)
+                            cacc[rf][cf][e] += pacc2[rf][cf][e] * mmn[rf * 2 + (e >> 1)];
                     }
         }
         if (RAW) __syncwarp(); // before the next chunk overwrites the slab
     };
-    if constexpr (PD == 2) {
+    if constexpr (CL) {
+        for (int s = c0 >> 1; s < (c1 >> 1); ++s) {
+            // This step's pieces into the raw slab (the previous step's last chunk_step ended
+            // on a __syncwarp: every lane is done reading it), the next step's requested...
+            // (CLA: this step's copies landed — every lane's.)
+            if constexpr (CLA) {
+                rsl_cp_async_wait<0>();
+                __syncwarp();
+            } else {
+#pragma unroll
+                for (int j = 0; j < CLP; ++j)
+                    *reinterpret_cast<uint4 *>(rs + (j * 32 + lane) * 16) = pc[j];
+                __syncwarp();
+            }
+            if (!CLA && !DPFC && s + 1 < (c1 >> 1)) cl_load(s + 1);
+            // ...and its two chunks, each lane's block words read back from the slab through
+            // a row pointer placed so that it plus the step's w0 is the row's window in the slab
+            // (row gid + q * 8 at its 16 * CLP pitch, plus the window's phase).
+            const int w0 = cl_w0(s);
+            const unsigned char *rq[NR];
+#pragma unroll
+            for (int q = 0; q < NR; ++q) {
+                const int rr = gid + q * 8;
+                rq[q] = rs + (rr * (16 * CLP) + ((rr * (int)rbytes + w0) & 15) - w0);
+            }
+            if constexpr (CLA) {
+                // Both chunks' words out of the slab, then the next step's copies into it.
+#pragma unroll
+                for (int q = 0; q < NR; ++q) {
+                    rsl_w8raw_load<FMT>(rq[q], (2 * s) * 4 + t4, rv[q]);
+                    rsl_w8raw_load<FMT>(rq[q], (2 * s + 1) * 4 + t4, rv2[q]);
+                }
+                __syncwarp();
+                if (s + 1 < (c1 >> 1)) cl_load(s + 1);
+                chunk_step(2 * s, rv, xa, xa);
+                chunk_step(2 * s + 1, rv2, xa, xa);
+                continue;
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                for (int q = 0; q < NR; ++q)
+                    rsl_w8raw_load<FMT>(rq[q], (2 * s + h) * 4 + t4, rv[q]);
+                if constexpr (DPFC) cl_next = (h == 1 && s + 1 < (c1 >> 1)) ? s + 1 : -1;
+                chunk_step(2 * s + h, rv, xa, xa);
+            }
+        }
+    } else if constexpr (PD == 2) {
         for (int ch = c0; ch < c1; ch += 2) {
-            chunk_step(ch, rv);
-            if (ch + 1 < c1) chunk_step(ch + 1, rv2);
+            chunk_step(ch, rv, xa, xa);
+            if (ch + 1 < c1) chunk_step(ch + 1, rv2, xa, xa);
+        }
+    } else if constexpr (XP) {
+        // Two chunks an iteration, the buffers' roles swapped (no register copies).
+        if (c0 < c1) x_load(xa, c0);
+        for (int ch = c0; ch < c1; ch += 2) {
+            chunk_step(ch, rv, xa, xb);
+            if (ch + 1 < c1) chunk_step(ch + 1, rv, xb, xa);
         }
     } else {
-        for (int ch = c0; ch < c1; ++ch) chunk_step(ch, rv);
+        for (int ch = c0; ch < c1; ++ch) chunk_step(ch, rv, xa, xa);
     }
 
+    // (`if (SK)`, not constexpr: the SK = false instantiations compile it away, and the
+    // segment label stays referenced in them.)
+    bool st = true; // this warp stores the tile
+    if (SK) {
+        // A split tile's piece: store it (slot 2 w + 0 for the warp's first segment, + 1 for its
+        // last), count it in, and the tile's last piece adds them all up in piece order — the
+        // same order whichever warp that is — and stores the tile.
+        constexpr int NE = RF * CF * 4;
+        const int skW = (int)gridDim.x * WB, skgw = (int)blockIdx.x * WB + wy;
+        const int skCH = K / 256, skU = ((M + RF * 16 - 1) / (RF * 16)) * skCH;
+        const int tile = skj / skCH, j0 = tile * skCH;
+        const int sf = rsl_ws_owner(j0, skW, skU);
+        const int np = rsl_ws_owner(j0 + skCH - 1, skW, skU) - sf + 1;
+        if (np > 1) {
+            const int slot = skj == rsl_ws_start(skgw, skW, skU) ? 0 : 1;
+            float *mine = skp + (size_t)(skgw * 2 + slot) * (NE * 32) + lane;
 #pragma unroll
-    for (int rf = 0; rf < RF; ++rf)
+            for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
-        for (int cf = 0; cf < CF; ++cf)
+                for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int mg = row0 + rf * 16 + (e >> 1) * 8;
-                const int ng = cf * 8 + t4 * 2 + (e & 1);
-                if (mg < M && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
+                    for (int e = 0; e < 4; ++e) mine[((rf * CF + cf) * 4 + e) * 32] = cacc[rf][cf][e];
+            __threadfence();
+            __syncwarp();
+            int last = 0;
+            if (lane == 0) {
+                last = atomicAdd(skc + tile, 1) == np - 1;
+                if (last) skc[tile] = 0; // for the next launch
             }
+            st = __shfl_sync(0xffffffffu, last, 0) != 0;
+            if (st) {
+                __threadfence();
+                for (int q = 0; q < np; ++q) {
+                    // Piece q is warp sf + q's; the first can be that warp's last segment.
+                    const int sq = sf + q, kq = (q == 0 && rsl_ws_start(sq, skW, skU) < j0) ? 1 : 0;
+                    const float *pq = skp + (size_t)(sq * 2 + kq) * (NE * 32) + lane;
+#pragma unroll
+                    for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const float v = __ldcg(pq + ((rf * CF + cf) * 4 + e) * 32);
+                                cacc[rf][cf][e] = q ? cacc[rf][cf][e] + v : v;
+                            }
+                }
+            }
+        }
+    }
+    if (st) {
+#pragma unroll
+        for (int rf = 0; rf < RF; ++rf)
+#pragma unroll
+            for (int cf = 0; cf < CF; ++cf)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int mg = row0 + rf * 16 + (e >> 1) * 8;
+                    const int ng = cf * 8 + t4 * 2 + (e & 1);
+                    if (mg < M && ng < N) dst[(size_t)ng * M + mg] = cacc[rf][cf][e];
+                }
+    }
+    if (SK) {
+        // The next segment: the next tile's units, while the warp's range lasts.
+        const int skCH = K / 256;
+        const int je = rsl_ws_start((int)blockIdx.x * WB + wy + 1, (int)gridDim.x * WB,
+                                    ((M + RF * 16 - 1) / (RF * 16)) * skCH);
+        skj = min(je, (skj / skCH + 1) * skCH);
+        if (skj < je) {
+            __syncwarp(); // every lane past the slab before the next segment's decode
+            goto rsl_reg_sk_seg;
+        }
+    }
+}
+// The register-direct int8 GEMM's launch: two-warp blocks (64 rows). (One-warp blocks, WB = 1,
+// the same warps and K-split: bit-identical and a wash, +-5% by format as ptxas's register
+// allocation moved.)
+template <int CF, bool ZS, int FMT>
+static void rsl_reg_go(rsl_cuda_stream *s, int M, unsigned nz, unsigned ks, const signed char *wq,
+                       const unsigned short *wd, const signed char *xq, const float *xs, float *dst,
+                       int K, int N, int kchunk, const int *xsum) {
+    gemm_q8_0_w8a8_mma_reg_kernel<CF, ZS, FMT>
+        <<<dim3((unsigned)((M + 63) / 64) * nz, ks), dim3(32, 2), 0, s->stream>>>(
+            wq, wd, xq, xs, dst, M, K, N, kchunk, (int)nz, xsum);
+}
+// STREAM-K for the raw register-direct GEMM (the kernel's SK form: W warps, two a warp
+// scheduler, share the tiles' K-loops evenly) — where it measured faster: Q3_K, Q2_K and IQ3_S
+// (one fold scale a 128-weight chunk; Q3_K ~165 registers at three fragments), on a matrix
+// with at least six 256-weight units a warp (`rsl_reg_sk_pick`). The unsplit / K-split launch
+// there was 304 warps (a 9728-row gate, unsplit) or 320 (a 2560x9728 down, 4 splits) on 192
+// schedulers. Microbench, RTX 3070 Ti, us, planned -> stream-K, 9728x2560 / 2560x9728:
+// Q3_K 16 tokens 54.5 / 54.9 -> 50.3 / 50.0, 24: 60.1 / 61.1 -> 56.1 / 57.1; Q2_K 16: 47.3 /
+// 50.4 -> 45.2 / 46.2, 24: 56.0 / 59.1 -> 51.6 / 53.1; IQ3_S 16: 60.0 / 60.7 -> 56.6 / 56.4,
+// 24: 65.0 / 66.7 -> 62.4 / 62.8 (8 tokens: 0-6% here; in the model IQ3_S only). Smaller matrices LOST
+// (1024x2560 at 24 tokens 19.7 -> 21.6: one unit a warp and ten pieces to join; 2560x4096 /
+// 4096x2560, 3.3 units a warp: even or 2-4% slower), as did the other formats (IQ4_XS gate at
+// 24 tokens 55.3 -> 58.5, Q4_0 at 8 41.2 -> 44.4, Q5_K's raw form at 20 64.0 -> 66.8: at ~250
+// registers, or with two chunks in flight, they gained nothing from the balance). Only the
+// float addition order of a split tile changes (its pieces summed in a fixed order:
+// deterministic). RUSTLLAMA_GEMM_REG_SK=0 never, =1 every shape of these formats (A/B);
+// RUSTLLAMA_GEMM_REG_SK_WARPS=<n> the warps an SM (default 8).
+static constexpr bool rsl_reg_sk_fmt(int fmt) {
+    return fmt == RSL_GEN_Q3_K || fmt == RSL_GEN_Q2_K || fmt == RSL_GEN_IQ3_S;
+}
+// rsl_cuda_set_gemm_reg_sk forces it (1 every shape of these formats / 0 never / -1 the env
+// and the size rule): the parity probe grades the stream-K form at its own shapes.
+static int g_gemm_reg_sk = -1;
+extern "C" void rsl_cuda_set_gemm_reg_sk(int v) { rsl_cfg_set(g_gemm_reg_sk, v); }
+static int rsl_reg_sk_env() {
+    if (g_gemm_reg_sk >= 0) return g_gemm_reg_sk;
+    static int v = -2;
+    if (v == -2) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_REG_SK");
+        v = e ? (e[0] == '0' ? 0 : 1) : -1;
+    }
+    return v;
+}
+static int rsl_reg_sk_warps() {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_REG_SK_WARPS");
+        v = e ? std::atoi(e) : 8;
+        if (v < 1) v = 8;
+    }
+    return v;
+}
+// Stream-K for an M x K matrix: at least six 256-weight units a warp (or forced).
+static bool rsl_reg_sk_pick(int M, int K, int sms) {
+    const int e = rsl_reg_sk_env();
+    if (e >= 0) return e == 1;
+    return (long long)((M + 31) / 32) * (K / 256) >= 6LL * rsl_reg_sk_warps() * sms;
+}
+// The stream-K launch of one token tile (CF fragments): false (nothing launched) when the
+// scratch cannot be had or there are too few units to split.
+template <int CF, int FMT>
+static bool rsl_reg_sk(rsl_cuda_stream *s, int M, const signed char *wq, const unsigned short *wd,
+                       const signed char *xq, const float *xs, float *out, int K, int N,
+                       const int *xsum, int sms) {
+    const int tiles = (M + 31) / 32, U = tiles * (K / 256);
+    int W = rsl_reg_sk_warps() * sms;
+    if (W > U) W = U;
+    W &= ~1; // two-warp blocks
+    if (W < 2) return false;
+    if (!rsl_ws_sk_scratch(s, (size_t)W * 2 * (2 * CF * 4) * 32, tiles)) return false;
+    gemm_q8_0_w8a8_mma_reg_kernel<CF, false, FMT, 2, true>
+        <<<(unsigned)(W / 2), dim3(32, 2), 0, s->stream>>>(wq, wd, xq, xs, out, M, K, N,
+                                                          (K / 32) / 2, 1, xsum, s->ws_sk_part,
+                                                          s->ws_sk_cnt);
+    return true;
 }
 
 // One-time repack of a packed Q8_0 weight into the 16-aligned, int4-stageable
@@ -10844,6 +12588,23 @@ __global__ void __launch_bounds__(16 * 32, 1)
 // A registers in one LDS.128 (the row-major tiles' two LDS.64 took 3 moves an MMA to pair the
 // rows up), the XOR keeping the producers' stores, four blocks to a warp quarter, on distinct
 // banks. Same values, same MMAs and fold.
+// f(RslIc<I>()) for I = 0..N-1, each its own call — a loop index the compiler cannot keep as
+// a counter. `#pragma unroll` is a request: nvcc 12.4 left the WS kernel's row-fragment fold
+// loop ROLLED in its Q4_1 / Q5_1 instantiations (the AFF minimum term made the body just big
+// enough), so the MMA results, accumulators and scales it indexes went to a 320-byte stack
+// frame, through local memory every sub-block: the 2560x9728 Q4_1 FFN-down weight ran 789 us
+// at 40 tokens where Q4_0's runs 71 (RTX 3070 Ti; 13.x unrolled it). Each I's body is inlined
+// with I a constant, so every index stays a register name whatever the compiler's heuristics.
+template <int I> struct RslIc {
+    static constexpr int v = I;
+};
+template <int I, int N, typename F> __device__ __forceinline__ void rsl_static_for(F &&f) {
+    if constexpr (I < N) {
+        f(RslIc<I>());
+        rsl_static_for<I + 1, N>(static_cast<F &&>(f));
+    }
+}
+
 constexpr int RSL_W8_NST = 3;
 constexpr int RSL_W8_W = 4 * 128 * 32;   // weights [sub 4][row 128][32 B]
 constexpr int RSL_W8_B = 4 * 64 * 32;    // activations [sub 4][token 64][32 B]
@@ -10868,7 +12629,11 @@ static_assert(rsl_w8_stage(128) == RSL_W8_STAGE, "the 128-row tile's stage");
 // of up — and each consumer warp's row fragment 0 gate, 1 the same 16 rows of up, so `out`
 // gets silu(gate) * up from registers (gemm_q4_k_w8a8_mma_ws_kernel's MODE 2, epilogue and
 // all: with `qo`, also its int8 quantization for the down projection).
-template <bool SK, int FMT = -1, int MODE = 0, int BMT = 128>
+// CFT 3 (the 128 x 64 tile, a batch of at most 48 tokens — rsl_ws_cf3): each consumer warp
+// takes 3 token fragments, not 4 — the two token groups 0..23 and 24..47, not 0..31 and
+// 32..63 — so no MMA or fold is spent past token 48 (a 40-token batch's 64-token tile spent
+// 3/8 of them on pad tokens). Every output element's fold is the same; the same bits.
+template <bool SK, int FMT = -1, int MODE = 0, int BMT = 128, int CFT = 4>
 __global__ void __launch_bounds__(12 * 32, 1)
     gemm_q8_0_w8a8_mma_ws_kernel(const signed char *__restrict__ wq,
                                  const unsigned short *__restrict__ wd,
@@ -10881,8 +12646,9 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                  signed char *__restrict__ qo = nullptr,
                                  float *__restrict__ qs = nullptr, int *__restrict__ qsum = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    constexpr int BM = BMT, BN = 8192 / BMT, RF = 2, CF = 4, NST = RSL_W8_NST, NT = 12 * 32;
+    constexpr int BM = BMT, BN = 8192 / BMT, RF = 2, CF = CFT, NST = RSL_W8_NST, NT = 12 * 32;
     static_assert(BM == 128 || BM == 64, "a 128-row x 64-token or a 64-row x 128-token tile");
+    static_assert(CF == 4 || (CF == 3 && BM == 128), "3 fragments: the 128 x 64 tile only");
     // The stage (RSL_W8_* for the 128 x 64 tile): weights, activations, act scales, then
     // the weight scales as staged (f16) — or, AFF raw formats, the activation-sum terms
     // [K-tile][token][2] — then the weight scales as floats, then the block minimums.
@@ -10994,21 +12760,22 @@ __global__ void __launch_bounds__(12 * 32, 1)
                         16);
                 }
             }
-            // Activations: BN tokens x 128 bytes = BN * 8 pieces, BN / 16 per thread.
-            {
-                const signed char *xr = xq + (size_t)r * 128;
+            // Activations: BN tokens x 128 bytes = BN * 8 pieces, BN / 16 per thread; act
+            // scales [K-tile][token][2]: 2 * BN 8-byte copies, BN / 64 per thread. In the
+            // batch's part tile the pad tokens' copies are zero-filled with no load
+            // (rsl_ws_padz).
+            const signed char *xr = xq + (size_t)r * 128;
 #pragma unroll
-                for (int j = 0; j < BN / 16; ++j)
-                    __pipeline_memcpy_async(buf + xd + j * 512, xr + xo[j], 16);
-            }
-            // Act scales [K-tile][token][2]: 2 * BN 8-byte copies, BN / 64 per thread.
+            for (int j = 0; j < BN / 16; ++j)
+                __pipeline_memcpy_async(buf + xd + j * 512, xr + xo[j], 16,
+                                        rsl_ws_padz(tokBase + (pt >> 3) + 16 * j, N, 16));
 #pragma unroll
             for (int j = 0; j < BN / 64; ++j) {
                 const int e = pt + 128 * j, tl = e / BN, tok = e % BN;
                 __pipeline_memcpy_async(buf + LW + LB + (tl * BN + tok) * 8,
                                         xs + (size_t)min(tokBase + tok, N - 1) * spr + r * 4 +
                                             tl * 2,
-                                        8);
+                                        8, rsl_ws_padz(tokBase + tok, N, 8));
             }
             // Weight scales: the row's 4 f16 of this round (8 bytes), 1 per thread.
             if (!RAW && pt < BM)
@@ -11044,8 +12811,8 @@ __global__ void __launch_bounds__(12 * 32, 1)
                     dsc[(rA + 8) * 4 + bq] =
                         rsl_w8raw_decode<FMT>(rv[2 * jp + 1], r * 4 + bq, a1, itab, G3s);
                     if constexpr (RW::AFF || RW::MM2) {
-                        dmn[rA * 4 + bq] = rsl_w8raw_min<FMT>(rv[2 * jp]);
-                        dmn[(rA + 8) * 4 + bq] = rsl_w8raw_min<FMT>(rv[2 * jp + 1]);
+                        dmn[rA * 4 + bq] = rsl_w8raw_min<FMT>(rv[2 * jp], r * 4 + bq);
+                        dmn[(rA + 8) * 4 + bq] = rsl_w8raw_min<FMT>(rv[2 * jp + 1], r * 4 + bq);
                     }
                     if constexpr (RW::MM2) {
                         // the rows' group minimums of half bq >> 1 (the f16 weight-scale space,
@@ -11099,11 +12866,11 @@ __global__ void __launch_bounds__(12 * 32, 1)
         }
         return;
     }
-    // ---------------- consumers: 8 warps, 32 rows x 32 tokens each ----------------
+    // ---------------- consumers: 8 warps, 32 rows x CF * 8 tokens each ----------------
     const int gid = lane >> 2, t4 = lane & 3;
     constexpr int TG = BN / 32;  // token groups
     const int kg = warpId / TG; // row group 0..BM / 32 - 1
-    const int wrow0 = kg * 32, wtok0 = (warpId % TG) * 32;
+    const int wrow0 = kg * 32, wtok0 = (warpId % TG) * CF * 8;
     // Shared row of fragment rf's first row: MODE 2 pairs the gate fragment (rf 0) with the
     // up fragment of the same rows (rf 1).
     auto frow = [&](int rf) { return MODE == 2 ? rf * HALF + kg * 16 : wrow0 + rf * 16; };
@@ -11232,10 +12999,11 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                       "r"(bb[cf].y), "r"(zr));
                         }
                     }
-#pragma unroll
-                    for (int rf = 0; rf < RF; ++rf)
-#pragma unroll
-                        for (int cf = 0; cf < CF; ++cf)
+                    // rf and cf as compile-time indices (rsl_static_for): see there.
+                    rsl_static_for<0, RF>([&](auto rfc) {
+                        constexpr int rf = decltype(rfc)::v;
+                        rsl_static_for<0, CF>([&](auto cfc) {
+                            constexpr int cf = decltype(cfc)::v;
 #pragma unroll
                             for (int e = 0; e < 4; ++e) {
                                 const int gsel = e >> 1, tsel = e & 1;
@@ -11247,13 +13015,15 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                     const float mn_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
                                     cacc[rf][cf][e] += xscl_t * mn_g * (float)d2[rf][cf][e];
                                 }
-                                if (AFF) {
+                                if constexpr (AFF) {
                                     const float mw_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
                                     const float xf_t = tsel ? (sub ? xf4[cf].w : xf4[cf].z)
                                                             : (sub ? xf4[cf].y : xf4[cf].x);
                                     cacc[rf][cf][e] += xf_t * mw_g;
                                 }
                             }
+                        });
+                    });
                 }
             }
             if (i + NST < nrr) rsl_bar_arrive(1 + NST + st, NT);
@@ -11388,6 +13158,46 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #endif
 }
 
+// The int8 repack's warp-specialized launch (128 x 64 tiles, CFT consumer fragments). 0 =
+// launched, 1 = the kernel's shared-memory opt-in failed (nothing launched).
+template <int CFT>
+static int rsl_gemm_int8_repacked_ws(rsl_cuda_stream *s, const signed char *wq,
+                                     const unsigned short *wd, float *out, int M, int K, int N) {
+    static bool ws_attr[16] = {false};
+    const int dv = s->device;
+    bool ws_ok = dv >= 0 && dv < 16;
+    if (ws_ok && !ws_attr[dv]) {
+        ws_ok = cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false, -1, 0, 128, CFT>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     RSL_W8_SMEM) == cudaSuccess &&
+                cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<true, -1, 0, 128, CFT>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     RSL_W8_SMEM) == cudaSuccess;
+        if (ws_ok) ws_attr[dv] = true;
+        else cudaGetLastError();
+    }
+    if (!ws_ok) return 1;
+    static int resident[16] = {0};
+    if (!resident[dv])
+        resident[dv] = rsl_ws_resident(
+            dv, (const void *)gemm_q8_0_w8a8_mma_ws_kernel<false, -1, 0, 128, CFT>,
+            RSL_W8_SMEM);
+    const int gx = (N + 63) / 64;
+    const RslWsSk sk = rsl_ws_sk_plan(s, gx, gx * ((M + 127) / 128), K / 128, resident[dv]);
+    // An armed SwiGLU epilogue is applied by this kernel (whole and stream-K tiles alike: a
+    // split tile's pieces are summed before its one store).
+    const float *gate = s->gemm_silu_gate;
+    if (sk.D > 0)
+        gemm_q8_0_w8a8_mma_ws_kernel<false, -1, 0, 128, CFT>
+            <<<(unsigned)sk.D, dim3(32, 12), RSL_W8_SMEM, s->stream>>>(
+                wq, wd, s->q4k_act_xq, s->q4k_act_xs, out, M, K, N, sk, nullptr, gate);
+    if (sk.S > 0)
+        gemm_q8_0_w8a8_mma_ws_kernel<true, -1, 0, 128, CFT>
+            <<<(unsigned)sk.S, dim3(32, 12), RSL_W8_SMEM, s->stream>>>(
+                wq, wd, s->q4k_act_xq, s->q4k_act_xs, out, M, K, N, sk, nullptr, gate);
+    if (gate) s->gemm_silu_done = true;
+    return 0;
+}
 // The int8 repack's GEMM ladder: the layout both the Q6_K -> Q8_0 re-quantization
 // (q6k_to_q8_0_pack_kernel) and Q8_0's own repack (q8_0_repack_kernel) produce — `wq`
 // int8 [M][K], `wd` f16 scale bits per 32 — with the activation already quantized into
@@ -11424,8 +13234,14 @@ static int rsl_gemm_int8_repacked(rsl_cuda_stream *s, const signed char *wq,
         q6_reg_blocks = re2 ? std::atoi(re2) : 0;
         if (q6_reg_blocks < 0) q6_reg_blocks = 0;
     }
+    // At 33..48 tokens (two 24-token chunks, each a pass over the weights) the warp-
+    // specialized kernel below wins wherever the weight has the rows to fill its 128-row tiles
+    // (RTX 3070 Ti, Q6_K, us, 33 / 48 tokens: 2560x9728 98.8 / 107.2 -> 79.3 / 82.1,
+    // 2560x4096 47.0 / 50.5 -> 44.1 / 44.9, 9728x2560 79.9 / 84.2 -> 76.6 / 76.6; Q8_0 the
+    // same), but not under 2048 rows (a 1024-row attn_v 21.3 / 21.9 vs 27.5: 8 tiles for 48
+    // SMs), which keeps the chunks.
     int dev_cc = 0, dev_sms = 0;
-    const bool want_reg = N <= rsl_gemm_reg_max_n() &&
+    const bool want_reg = N <= rsl_gemm_reg_max_n() && (N <= 32 || M < 2048) &&
                           (g_gemm_small_reg >= 0 ? g_gemm_small_reg != 0 : q6_reg != 0);
     rsl_dev_caps(s->device, &dev_cc, &dev_sms);
     // Batches past one token tile (sm_80+): the super-block-round kernel — up to 128
@@ -11454,43 +13270,10 @@ static int rsl_gemm_int8_repacked(rsl_cuda_stream *s, const signed char *wq,
         if (wn && std::atoi(wn) > 0) q6_ws_min_n = std::atoi(wn);
     }
     if (q6_ws && g_gemm_small_reg != 0 && dev_cc >= 8 && N >= q6_ws_min_n && (K % 128) == 0 &&
-        !(want_reg && dev_cc >= 8)) {
-        static bool ws_attr[16] = {false};
-        const int dv = s->device;
-        bool ws_ok = dv >= 0 && dv < 16;
-        if (ws_ok && !ws_attr[dv]) {
-            ws_ok = cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         RSL_W8_SMEM) == cudaSuccess &&
-                    cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<true>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         RSL_W8_SMEM) == cudaSuccess;
-            if (ws_ok) ws_attr[dv] = true;
-            else cudaGetLastError();
-        }
-        if (ws_ok) {
-            static int resident[16] = {0};
-            if (!resident[dv])
-                resident[dv] = rsl_ws_resident(
-                    dv, (const void *)gemm_q8_0_w8a8_mma_ws_kernel<false>, RSL_W8_SMEM);
-            const int gx = (N + 63) / 64;
-            const RslWsSk sk =
-                rsl_ws_sk_plan(s, gx, gx * ((M + 127) / 128), K / 128, resident[dv]);
-            // An armed SwiGLU epilogue is applied by this kernel (whole and stream-K tiles
-            // alike: a split tile's pieces are summed before its one store).
-            const float *gate = s->gemm_silu_gate;
-            if (sk.D > 0)
-                gemm_q8_0_w8a8_mma_ws_kernel<false><<<(unsigned)sk.D, dim3(32, 12), RSL_W8_SMEM,
-                                                      s->stream>>>(wq, wd, xq, xs, out, M, K, N,
-                                                                   sk, nullptr, gate);
-            if (sk.S > 0)
-                gemm_q8_0_w8a8_mma_ws_kernel<true><<<(unsigned)sk.S, dim3(32, 12), RSL_W8_SMEM,
-                                                     s->stream>>>(wq, wd, xq, xs, out, M, K, N,
-                                                                  sk, nullptr, gate);
-            if (gate) s->gemm_silu_done = true;
-            return 0;
-        }
-    }
+        !(want_reg && dev_cc >= 8) &&
+        (rsl_ws_cf3(N) ? rsl_gemm_int8_repacked_ws<3>(s, wq, wd, out, M, K, N)
+                       : rsl_gemm_int8_repacked_ws<4>(s, wq, wd, out, M, K, N)) == 0)
+        return 0;
     if (q6_sb && g_gemm_small_reg != 0 && dev_cc >= 8 && N >= q6_sb_min_n) {
         static bool sb_attr[16] = {false};
         const int dv = s->device;
@@ -11522,24 +13305,18 @@ static int rsl_gemm_int8_repacked(rsl_cuda_stream *s, const signed char *wq,
             kchunk = nT;
         }
         float *dst = ks > 1 ? s->q4k_kpart : out;
-        dim3 greg((unsigned)(rb * nz), (unsigned)ks);
-        dim3 breg(32, 2);
+        const unsigned uks = (unsigned)ks;
         if (cfw == 1)
-            gemm_q8_0_w8a8_mma_reg_kernel<1><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
-                                                                          K, N, kchunk, 1);
+            rsl_reg_go<1, false, -1>(s, M, 1, uks, wq, wd, xq, xs, dst, K, N, kchunk, nullptr);
         else if (cfw == 2 && nz == 1)
-            gemm_q8_0_w8a8_mma_reg_kernel<2><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
-                                                                          K, N, kchunk, 1);
+            rsl_reg_go<2, false, -1>(s, M, 1, uks, wq, wd, xq, xs, dst, K, N, kchunk, nullptr);
         else if (cfw == 2)
-            gemm_q8_0_w8a8_mma_reg_kernel<2, true><<<greg, breg, 0, s->stream>>>(
-                wq, wd, xq, xs, dst, M, K, N, kchunk, nz);
+            rsl_reg_go<2, true, -1>(s, M, nz, uks, wq, wd, xq, xs, dst, K, N, kchunk, nullptr);
         else if (nz == 1)
-            gemm_q8_0_w8a8_mma_reg_kernel<3><<<greg, breg, 0, s->stream>>>(wq, wd, xq, xs, dst, M,
-                                                                          K, N, kchunk, 1);
+            rsl_reg_go<3, false, -1>(s, M, 1, uks, wq, wd, xq, xs, dst, K, N, kchunk, nullptr);
         else
-            gemm_q8_0_w8a8_mma_reg_kernel<3, true><<<greg, breg, 0, s->stream>>>(
-                wq, wd, xq, xs, dst, M, K, N, kchunk, nz);
-        if (ks > 1 && !rsl_gemm_defer_reduce(s, ks)) {
+            rsl_reg_go<3, true, -1>(s, M, nz, uks, wq, wd, xq, xs, dst, K, N, kchunk, nullptr);
+        if (ks > 1 && !rsl_gemm_defer_reduce(s, ks, out, N, M)) {
             const int nm = N * M;
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 s->q4k_kpart, out, nm, ks);
@@ -11591,7 +13368,7 @@ static bool rsl_gemm_raw_wide(int N) {
     }
     return on != 0 && N > 64;
 }
-template <int FMT, int BMT>
+template <int FMT, int BMT, int CFT = 4>
 static int rsl_gemm_int8_raw_ws(rsl_cuda_stream *s, const signed char *wq, float *out, int M,
                                 int K, int N) {
     constexpr int BN = 8192 / BMT, SMEM = rsl_w8_smem(BMT);
@@ -11600,10 +13377,10 @@ static int rsl_gemm_int8_raw_ws(rsl_cuda_stream *s, const signed char *wq, float
     const int dv = s->device;
     bool ws_ok = dv >= 0 && dv < 16;
     if (ws_ok && !ws_attr[dv]) {
-        ws_ok = cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 0, BMT>,
+        ws_ok = cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 0, BMT, CFT>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      SMEM) == cudaSuccess &&
-                cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<true, FMT, 0, BMT>,
+                cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<true, FMT, 0, BMT, CFT>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      SMEM) == cudaSuccess;
         if (ws_ok) ws_attr[dv] = true;
@@ -11612,7 +13389,7 @@ static int rsl_gemm_int8_raw_ws(rsl_cuda_stream *s, const signed char *wq, float
     if (!ws_ok) return 1;
     if (!resident[dv])
         resident[dv] = rsl_ws_resident(
-            dv, (const void *)gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 0, BMT>, SMEM);
+            dv, (const void *)gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 0, BMT, CFT>, SMEM);
     const signed char *xq = s->q4k_act_xq;
     const float *xs = s->q4k_act_xs;
     const int *xsum = s->q4k_xsum; // AFF formats only (quantized with sums)
@@ -11620,11 +13397,11 @@ static int rsl_gemm_int8_raw_ws(rsl_cuda_stream *s, const signed char *wq, float
     const RslWsSk sk = rsl_ws_sk_plan(s, gx, gx * ((M + BMT - 1) / BMT), K / 128, resident[dv]);
     const float *gate = s->gemm_silu_gate; // an armed SwiGLU epilogue (see the int8 ladder)
     if (sk.D > 0)
-        gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 0, BMT>
+        gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 0, BMT, CFT>
             <<<(unsigned)sk.D, dim3(32, 12), SMEM, s->stream>>>(wq, nullptr, xq, xs, out, M, K,
                                                                 N, sk, xsum, gate);
     if (sk.S > 0)
-        gemm_q8_0_w8a8_mma_ws_kernel<true, FMT, 0, BMT>
+        gemm_q8_0_w8a8_mma_ws_kernel<true, FMT, 0, BMT, CFT>
             <<<(unsigned)sk.S, dim3(32, 12), SMEM, s->stream>>>(wq, nullptr, xq, xs, out, M, K,
                                                                 N, sk, xsum, gate);
     if (gate) s->gemm_silu_done = true;
@@ -11645,7 +13422,9 @@ static int rsl_gemm_int8_raw(rsl_cuda_stream *s, const void *w, float *out, int 
         reg_blocks = re2 ? std::atoi(re2) : 0;
         if (reg_blocks < 0) reg_blocks = 0;
     }
-    if (N <= rsl_gemm_reg_max_n() && g_gemm_small_reg != 0) {
+    // (The register-direct kernel's coalesced loader takes 16-byte pieces off a 16-byte
+    // aligned weight; GGUF data and device copies are. Otherwise the warp-specialized kernel.)
+    if (N <= rsl_raw_reg_max_n(FMT) && g_gemm_small_reg != 0 && ((size_t)w & 15) == 0) {
         // The K-split's block target, per SM (RUSTLLAMA_GEMM_Q4K_REG_BLOCKS overrides; Q3_K
         // as Q4_K's). Each split boundary's memory sectors are read twice, a wave apart (the
         // 9728x2560 IQ4_XS gate at 5 splits read 18.9 MB of DRAM for its 13.2), so the
@@ -11654,13 +13433,47 @@ static int rsl_gemm_int8_raw(rsl_cuda_stream *s, const void *w, float *out, int 
         // 20 (<= 8 tokens) and 5 per SM): IQ4_XS (two chunks in flight) 8 tokens 8.23 / 9.60 /
         // 10.70 ms; Q4_0 at 8 vs the old: 8 tokens 9.59 / 9.78, 16: 10.77 / 11.42, 32: 13.83 /
         // 14.35 — but at three token fragments 8 lost (24 tokens 14.33 / 12.95, 48: 19.8 / 19.1).
-        constexpr bool B32 = RslW8Raw<FMT>::QK == 32;
         int cfw = 1;
-        const int nz = rsl_gemm_reg_shape(N, &cfw);
-        const int cap = reg_blocks > 0                     ? reg_blocks
-                        : (FMT == RSL_GEN_IQ4_XS && N <= 8) ? 4 * dev_sms
-                        : (B32 && cfw <= 2)                 ? 8 * dev_sms
-                                                            : (N <= 8 ? 20 : 5) * dev_sms;
+        int nz = rsl_gemm_reg_shape(N, &cfw);
+        if (N > 24 && N <= 32 && rsl_raw_cf4_on()) {
+            cfw = 4;
+            nz = 1;
+        }
+        // The 256-weight formats at one fragment take IQ4_XS's 4 as well: Q3_K / Q2_K / IQ3_S
+        // at 8 tokens, the old 20 vs 4 (microbench, 9728x2560 / 2560x9728 / 6144x2560 us):
+        // Q3_K 76.1 / 76.8 / 47.0 -> 67.4 / 69.7 / 45.7, Q2_K 52.1 / 56.5 / 38.1 -> 44.1 /
+        // 47.3 / 32.8, IQ3_S 61.2 / 62.3 / 43.7 -> 54.4 / 54.8 / 38.0. At 16 and 24 tokens no
+        // target beat these (deeper splits lost up to 25%: the second wave and the reduce).
+        // Past 8 tokens 4 a SM as well, for every format but the 32-weight ones at one / two
+        // fragments (8, above) — it was 5 (us, 2560x9728 / 2560x4096): IQ4_XS 16 tokens 69.4
+        // / 37.3 -> 58.9 / 32.8, 32: 79.1 / 42.2 -> 67.2 / 37.1; Q3_K 32: 81.3 / 45.3 -> 72.8
+        // / 40.5; Q2_K 32: 84.7 / 46.8 -> 75.2 / 39.9; IQ3_S 32: 84.0 / 46.4 -> 75.5 / 42.0;
+        // Q4_0 24: 63.2 / 34.4 -> 59.8 / 33.2; the 9728-row shapes split no deeper either way.
+        // And the 32-weight formats at one / two fragments since (their 8 was measured against
+        // the old 20, never against 4; us summed over 9728x2560 / 2560x9728 / 6144x2560 /
+        // 2560x4096, 8 -> 4 a SM): Q4_0 8 tokens 181.9 -> 175.0, 16: 199.0 -> 188.4; Q4_1 196.4
+        // -> 193.4, 220.7 -> 207.0; Q5_0 204.0 -> 195.1, 220.0 -> 207.2; IQ4_NL 185.4 -> 180.2,
+        // 201.3 -> 191.7 (Qwen3-4B Q4_0 had pp16 9.19 ms slower than pp20's 8.56).
+        // Stream-K (rsl_reg_sk_fmt): one token tile of two or three fragments (9..24 tokens),
+        // and of one (8 tokens) for IQ3_S only. Q3_K / Q2_K at one lost in the model — the
+        // K-split's reduce it saves on the down projection is folded into the residual add there
+        // (Qwen3-4B pp8: Q3_K_M 7.07 -> 7.18 ms, Q2_K 5.98 -> 6.16) — and IQ3_S's gained
+        // (IQ3_M 7.66 -> 7.56; its grid-gather decode is the slowest per chunk, the most to balance).
+        if constexpr (rsl_reg_sk_fmt(FMT)) {
+            const bool cf_ok = cfw == 2 || cfw == 3 || (cfw == 1 && FMT == RSL_GEN_IQ3_S);
+            if (nz == 1 && cf_ok && rsl_reg_sk_pick(M, K, dev_sms)) {
+                bool done = false;
+                if constexpr (FMT == RSL_GEN_IQ3_S)
+                    if (cfw == 1)
+                        done = rsl_reg_sk<1, FMT>(s, M, wq, nullptr, xq, xs, out, K, N, xsum, dev_sms);
+                if (cfw == 2)
+                    done = rsl_reg_sk<2, FMT>(s, M, wq, nullptr, xq, xs, out, K, N, xsum, dev_sms);
+                else if (cfw == 3)
+                    done = rsl_reg_sk<3, FMT>(s, M, wq, nullptr, xq, xs, out, K, N, xsum, dev_sms);
+                if (done) return 0;
+            }
+        }
+        const int cap = reg_blocks > 0 ? reg_blocks : 4 * dev_sms;
         const int nT = (K / 32) / 2;
         const int rb = (M + 63) / 64; // two 32-row warps a block
         int kchunk = nT;
@@ -11670,31 +13483,30 @@ static int rsl_gemm_int8_raw(rsl_cuda_stream *s, const void *w, float *out, int 
             kchunk = nT;
         }
         float *dst = ks > 1 ? s->q4k_kpart : out;
-        const dim3 greg((unsigned)(rb * nz), (unsigned)ks), breg(32, 2);
+        const unsigned uks = (unsigned)ks;
         if (cfw == 1)
-            gemm_q8_0_w8a8_mma_reg_kernel<1, false, FMT><<<greg, breg, 0, s->stream>>>(
-                wq, nullptr, xq, xs, dst, M, K, N, kchunk, 1, xsum);
+            rsl_reg_go<1, false, FMT>(s, M, 1, uks, wq, nullptr, xq, xs, dst, K, N, kchunk, xsum);
         else if (cfw == 2 && nz == 1)
-            gemm_q8_0_w8a8_mma_reg_kernel<2, false, FMT><<<greg, breg, 0, s->stream>>>(
-                wq, nullptr, xq, xs, dst, M, K, N, kchunk, 1, xsum);
+            rsl_reg_go<2, false, FMT>(s, M, 1, uks, wq, nullptr, xq, xs, dst, K, N, kchunk, xsum);
         else if (cfw == 2)
-            gemm_q8_0_w8a8_mma_reg_kernel<2, true, FMT><<<greg, breg, 0, s->stream>>>(
-                wq, nullptr, xq, xs, dst, M, K, N, kchunk, nz, xsum);
+            rsl_reg_go<2, true, FMT>(s, M, nz, uks, wq, nullptr, xq, xs, dst, K, N, kchunk, xsum);
+        else if (cfw == 4)
+            rsl_reg_go<4, false, FMT>(s, M, 1, uks, wq, nullptr, xq, xs, dst, K, N, kchunk, xsum);
         else if (nz == 1)
-            gemm_q8_0_w8a8_mma_reg_kernel<3, false, FMT><<<greg, breg, 0, s->stream>>>(
-                wq, nullptr, xq, xs, dst, M, K, N, kchunk, 1, xsum);
+            rsl_reg_go<3, false, FMT>(s, M, 1, uks, wq, nullptr, xq, xs, dst, K, N, kchunk, xsum);
         else
-            gemm_q8_0_w8a8_mma_reg_kernel<3, true, FMT><<<greg, breg, 0, s->stream>>>(
-                wq, nullptr, xq, xs, dst, M, K, N, kchunk, nz, xsum);
-        if (ks > 1 && !rsl_gemm_defer_reduce(s, ks)) {
+            rsl_reg_go<3, true, FMT>(s, M, nz, uks, wq, nullptr, xq, xs, dst, K, N, kchunk, xsum);
+        if (ks > 1 && !rsl_gemm_defer_reduce(s, ks, out, N, M)) {
             const int nm = N * M;
             q4k_ksplit_reduce_kernel<<<(unsigned)((nm + 255) / 256), 256, 0, s->stream>>>(
                 s->q4k_kpart, out, nm, ks);
         }
         return 0;
     }
-    return rsl_gemm_raw_wide(N) ? rsl_gemm_int8_raw_ws<FMT, 64>(s, wq, out, M, K, N)
-                                : rsl_gemm_int8_raw_ws<FMT, 128>(s, wq, out, M, K, N);
+    if constexpr (FMT == RSL_W8_Q5K) return 1; // Q5_K past these batches: its own WS kernel
+    if (rsl_gemm_raw_wide(N)) return rsl_gemm_int8_raw_ws<FMT, 64>(s, wq, out, M, K, N);
+    return rsl_ws_cf3(N) ? rsl_gemm_int8_raw_ws<FMT, 128, 3>(s, wq, out, M, K, N)
+                         : rsl_gemm_int8_raw_ws<FMT, 128>(s, wq, out, M, K, N);
 }
 // RUSTLLAMA_GEMM_RAW=0: the raw-block formats' prefill on the batched matvec again.
 static bool rsl_gemm_raw_on() {
@@ -11748,7 +13560,7 @@ extern "C" int rsl_cuda_gemm_raw_w8a8(rsl_cuda_stream *s, int fmt, const void *w
 // tiles: bit-identical to gate and up launched one by one with whole tiles, then silu_mul.
 // RUSTLLAMA_GEMM_RAW_SWIGLU=0 runs them one by one again. 0 = done, 1 = not handled here
 // (nothing launched), negative = an error.
-template <int FMT, int BMT>
+template <int FMT, int BMT, int CFT = 4>
 static int rsl_gemm_raw_swiglu_bm(rsl_cuda_stream *s, const void *wg, const void *wu, float *act,
                                   int M, int K, int N, signed char *qo, float *qs, int *qsum) {
     constexpr int BN = 8192 / BMT, TR = BMT / 2, SMEM = rsl_w8_smem(BMT);
@@ -11756,7 +13568,7 @@ static int rsl_gemm_raw_swiglu_bm(rsl_cuda_stream *s, const void *wg, const void
     const int dv = s->device;
     if (dv < 0 || dv >= 16) return 1;
     if (!attr[dv]) {
-        if (cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 2, BMT>,
+        if (cudaFuncSetAttribute(gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 2, BMT, CFT>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  SMEM) != cudaSuccess) {
             cudaGetLastError();
@@ -11766,8 +13578,8 @@ static int rsl_gemm_raw_swiglu_bm(rsl_cuda_stream *s, const void *wg, const void
     }
     const int gx = (N + BN - 1) / BN, T = gx * ((M + TR - 1) / TR);
     const RslWsSk sk = {gx, T, T, 0, nullptr, nullptr};
-    gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 2, BMT><<<(unsigned)T, dim3(32, 12), SMEM,
-                                                       s->stream>>>(
+    gemm_q8_0_w8a8_mma_ws_kernel<false, FMT, 2, BMT, CFT><<<(unsigned)T, dim3(32, 12), SMEM,
+                                                            s->stream>>>(
         (const signed char *)wg, nullptr, s->q4k_act_xq, s->q4k_act_xs, act, M, K, N, sk,
         s->q4k_xsum, nullptr, (const signed char *)wu, nullptr, qo, qs, qsum);
     return 0;
@@ -11777,8 +13589,10 @@ static int rsl_gemm_raw_swiglu_bm(rsl_cuda_stream *s, const void *wg, const void
 template <int FMT>
 static int rsl_gemm_raw_swiglu_t(rsl_cuda_stream *s, const void *wg, const void *wu, float *act,
                                  int M, int K, int N, signed char *qo, float *qs, int *qsum) {
-    return rsl_gemm_raw_wide(N)
-               ? rsl_gemm_raw_swiglu_bm<FMT, 64>(s, wg, wu, act, M, K, N, qo, qs, qsum)
+    if (rsl_gemm_raw_wide(N))
+        return rsl_gemm_raw_swiglu_bm<FMT, 64>(s, wg, wu, act, M, K, N, qo, qs, qsum);
+    return rsl_ws_cf3(N)
+               ? rsl_gemm_raw_swiglu_bm<FMT, 128, 3>(s, wg, wu, act, M, K, N, qo, qs, qsum)
                : rsl_gemm_raw_swiglu_bm<FMT, 128>(s, wg, wu, act, M, K, N, qo, qs, qsum);
 }
 static bool rsl_gemm_raw_swiglu_on() {
@@ -11797,7 +13611,7 @@ extern "C" int rsl_cuda_gemm_raw_swiglu(rsl_cuda_stream *s, int fmt, const void 
         (K % rsl_w8raw_kmod(fmt)) != 0 || ((((size_t)wg) | ((size_t)wu)) & 7) != 0)
         return 1;
     // The register-direct kernel's batches (one by one, as rsl_gemm_int8_raw picks it).
-    if (N <= rsl_gemm_reg_max_n() && g_gemm_small_reg != 0) return 1;
+    if (N <= rsl_raw_reg_max_n(fmt) && g_gemm_small_reg != 0) return 1;
     int cc = 0, sms = 0;
     rsl_dev_caps(s->device, &cc, &sms);
     if (cc < 8) return 1;
@@ -11981,6 +13795,46 @@ static bool rsl_q4k_act_scratch(rsl_cuda_stream *s, int K) {
     if (rsl_stream_capturing(s)) return false; // never allocate mid-capture
     return rsl_q4k_ensure_scratch(s, ne, nsub, 0) == 0;
 }
+// Producer-side activation quantization. A kernel whose output only feeds GEMMs that
+// quantize it to int8 — an RMSNorm before q / k / v or the FFN's gate / up, the attention
+// before o — can write that quantization itself as it stores the output: one launch (and
+// one read of the output) less each:
+//   arm()  — offer it to the next float4 RMSNorm or GQA flash-prefill launch on this
+//            stream (one-shot; spent by that launch whether or not it has the form);
+//   the producer writes the activation scratch and names its output (q4k_pre_x), and the
+//   next hold arm (rsl_cuda_q4k_quant_hold) adopts it, so the GEMMs under that hold find
+//   their input already quantized. Same codes as their own quantization would write.
+// Off where the hold is (RUSTLLAMA_QUANT_HOLD=0), and with RUSTLLAMA_PREQUANT=0.
+extern "C" void rsl_cuda_arm_act_quant(rsl_cuda_stream *s) {
+    if (!s) return;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = std::getenv("RUSTLLAMA_PREQUANT");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    s->act_quant_armed = enabled != 0 && rsl_quant_hold_enabled();
+}
+// The scratch for `ne` codes (+ scales and sums), never allocated mid-capture.
+static bool rsl_act_scratch_sums(rsl_cuda_stream *s, size_t ne) {
+    const size_t nsub = ne / 32;
+    if (s->q4k_act_xq && s->q4k_act_xs && s->q4k_xsum && s->q4k_act_xq_cap >= ne &&
+        s->q4k_act_xs_cap >= nsub && s->q4k_xsum_cap >= nsub)
+        return true;
+    if (rsl_stream_capturing(s)) return false;
+    return rsl_q4k_ensure_scratch(s, ne, nsub, nsub) == 0;
+}
+// Spend the arm: true when this norm launch quantizes its output (scratch ready).
+static bool rsl_take_act_quant(rsl_cuda_stream *s, int n_rows, int d) {
+    const bool armed = s->act_quant_armed;
+    s->act_quant_armed = false;
+    s->q4k_pre_x = nullptr;
+    return armed && (d % 32) == 0 && rsl_act_scratch_sums(s, (size_t)n_rows * d);
+}
+static void rsl_act_quant_done(rsl_cuda_stream *s, const float *y, size_t ne) {
+    s->q4k_hold_x = nullptr; // the scratch holds y's quantization now, and nothing else
+    s->q4k_pre_x = y;
+    s->q4k_pre_ne = ne;
+}
 extern "C" int rsl_cuda_ensure_q4k_act_scratch(rsl_cuda_stream *s, int max_k) {
     if (!s || max_k <= 0) return -1;
     cudaSetDevice(s->device);
@@ -12089,6 +13943,7 @@ extern "C" int rsl_cuda_matvec_mmvq_multi_w4a8(rsl_cuda_stream *s, int n,
     q4k_quant_act_kernel<<<(unsigned)((K / 32 + 7) / 8), dim3(32, 8), 0, s->stream>>>(
         x, xq, xs, nullptr, K);
     s->q4k_hold_x = nullptr; // the scratch no longer holds a held input
+    s->q4k_pre_x = nullptr;
     matvec_mmvq_multi_w4a8_kernel<<<(unsigned)total, dim3(32, Q4K_MMVQ_WARPS), 0, s->stream>>>(
         p, x, xq, xs, K);
     return rsl_cuda_check("rsl_cuda_matvec_mmvq_multi_w4a8");
@@ -14350,9 +16205,11 @@ __global__ void add_rmsnorm_f32_kernel(float *hidden, const float *branch,
 }
 
 // float4 / warp-shuffle form of the kernel above (see rmsnorm_v4_kernel).
+template <bool QZ>
 __global__ void add_rmsnorm_v4_kernel(float *hidden, const float *branch,
                                       const float *w, float *y_norm, int d,
-                                      float eps) {
+                                      float eps, signed char *xq = nullptr,
+                                      float *xs = nullptr, int *xsum = nullptr) {
     const int row = blockIdx.x;
     float4 *hr = reinterpret_cast<float4 *>(hidden + (size_t)row * d);
     const float4 *br = reinterpret_cast<const float4 *>(branch + (size_t)row * d);
@@ -14369,11 +16226,27 @@ __global__ void add_rmsnorm_v4_kernel(float *hidden, const float *branch,
         local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
-    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
-        const float4 v = hr[i];
-        const float4 g = wr[i];
-        yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
-                            v.w * inv * g.w);
+    if constexpr (!QZ) {
+        for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = hr[i];
+            const float4 g = wr[i];
+            yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+        }
+    } else { // as rmsnorm_v4_kernel<true>
+        for (int i0 = 0; i0 < d4; i0 += blockDim.x) {
+            const int i = i0 + (int)threadIdx.x;
+            const bool on = i < d4;
+            float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (on) {
+                const float4 v = hr[i];
+                const float4 g = wr[i];
+                o = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+                yr[i] = o;
+            }
+            rsl_quant_act4(o, on, (size_t)row * d + (size_t)i * 4, xq, xs, xsum);
+        }
     }
 }
 
@@ -14385,10 +16258,18 @@ extern "C" int rsl_cuda_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden,
         return -1;
     cudaSetDevice(s->device);
     if (rsl_norm_v4_ok(hidden, branch, w, y_norm, d)) {
-        add_rmsnorm_v4_kernel<<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
-            hidden, branch, w, y_norm, d, eps);
+        if (rsl_take_act_quant(s, n_rows, d)) {
+            add_rmsnorm_v4_kernel<true><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+                hidden, branch, w, y_norm, d, eps, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum);
+            rsl_act_quant_done(s, y_norm, (size_t)n_rows * d);
+        } else {
+            add_rmsnorm_v4_kernel<false><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+                hidden, branch, w, y_norm, d, eps);
+        }
         return rsl_cuda_check("rsl_cuda_add_rmsnorm_f32");
     }
+    s->act_quant_armed = false;
+    s->q4k_pre_x = nullptr;
     int threads = d < 256 ? d : 256;
     // round threads up to a power of two <= 256 for the reduction tree
     int t = 1;
@@ -14402,8 +16283,11 @@ extern "C" int rsl_cuda_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden,
 // add_rmsnorm_v4_kernel whose branch is a GEMM's deferred K-split (see
 // rsl_cuda_gemm_arm_defer_reduce): branch[i] = part[0][i] + part[1][i] + ... in
 // q4k_ksplit_reduce_kernel's order, the splits `split` floats apart. Same values.
+template <bool QZ>
 __global__ void add_rmsnorm_ks_v4_kernel(float *hidden, const float *part, int ks, size_t split,
-                                         const float *w, float *y_norm, int d, float eps) {
+                                         const float *w, float *y_norm, int d, float eps,
+                                         signed char *xq = nullptr, float *xs = nullptr,
+                                         int *xsum = nullptr) {
     const int row = blockIdx.x;
     float4 *hr = reinterpret_cast<float4 *>(hidden + (size_t)row * d);
     const float *pr = part + (size_t)row * d;
@@ -14427,11 +16311,27 @@ __global__ void add_rmsnorm_ks_v4_kernel(float *hidden, const float *part, int k
         local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
-    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
-        const float4 v = hr[i];
-        const float4 g = wr[i];
-        yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
-                            v.w * inv * g.w);
+    if constexpr (!QZ) {
+        for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = hr[i];
+            const float4 g = wr[i];
+            yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+        }
+    } else { // as rmsnorm_v4_kernel<true>
+        for (int i0 = 0; i0 < d4; i0 += blockDim.x) {
+            const int i = i0 + (int)threadIdx.x;
+            const bool on = i < d4;
+            float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (on) {
+                const float4 v = hr[i];
+                const float4 g = wr[i];
+                o = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+                yr[i] = o;
+            }
+            rsl_quant_act4(o, on, (size_t)row * d + (size_t)i * 4, xq, xs, xsum);
+        }
     }
 }
 
@@ -14446,8 +16346,15 @@ extern "C" int rsl_cuda_add_rmsnorm_ks_f32(rsl_cuda_stream *s, float *hidden, co
     cudaSetDevice(s->device);
     const size_t split = (size_t)n_rows * d;
     if (rsl_norm_v4_ok(hidden, part, w, y_norm, d)) {
-        add_rmsnorm_ks_v4_kernel<<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
-            hidden, part, ks, split, w, y_norm, d, eps);
+        if (rsl_take_act_quant(s, n_rows, d)) {
+            add_rmsnorm_ks_v4_kernel<true><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+                hidden, part, ks, split, w, y_norm, d, eps, s->q4k_act_xq, s->q4k_act_xs,
+                s->q4k_xsum);
+            rsl_act_quant_done(s, y_norm, (size_t)n_rows * d);
+        } else {
+            add_rmsnorm_ks_v4_kernel<false><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+                hidden, part, ks, split, w, y_norm, d, eps);
+        }
         return rsl_cuda_check("rsl_cuda_add_rmsnorm_ks_f32");
     }
     q4k_ksplit_reduce_kernel<<<(unsigned)((split + 255) / 256), 256, 0, s->stream>>>(
@@ -14835,6 +16742,62 @@ extern "C" int rsl_cuda_qkv_norm_rope_scatter_dpos(rsl_cuda_stream *s, float *q,
     return rsl_cuda_check("rsl_cuda_qkv_norm_rope_scatter_dpos");
 }
 
+// The norm-free twin (Llama / Mistral / Qwen2: no q / k head norms): blocks [0, n_heads)
+// RoPE the q heads, the next n_kv_heads the k heads (each post-RoPE row also to the f16 K
+// mirror), the last n_kv_heads copy the v rows into the V mirror — the two rope_f32_dpos
+// launches and the two kv_scatter_rows_f16_dpos, the same expressions, so the same values.
+// Four launches a layer were 1.1-1.4 us each, ~5 us a layer of a ~5 ms Llama-3.2-3B token.
+__global__ void qkv_rope_scatter_dpos_kernel(float *q, float *k, const float *v,
+                                             const float *inv_freq, int n_heads,
+                                             int n_kv_heads, int head_dim, const int *d_pos,
+                                             __half *kmirror, __half *vmirror, int max_ctx) {
+    const int b = blockIdx.x;
+    const int pos = d_pos[0];
+    const int half = head_dim / 2;
+    if (b < n_heads + n_kv_heads) {
+        const bool is_k = b >= n_heads;
+        const int head = is_k ? b - n_heads : b;
+        float *rowp = (is_k ? k : q) + (size_t)head * head_dim;
+        __half *mrow = is_k ? kmirror + ((size_t)head * max_ctx + pos) * head_dim : nullptr;
+        for (int j = threadIdx.x; j < half; j += blockDim.x) {
+            float angle = (float)pos * inv_freq[j];
+            float c = cosf(angle), si = sinf(angle);
+            float x0 = rowp[j];
+            float x1 = rowp[j + half];
+            float r0 = x0 * c - x1 * si;
+            float r1 = x0 * si + x1 * c;
+            rowp[j] = r0;
+            rowp[j + half] = r1;
+            if (mrow) {
+                mrow[j] = __float2half(r0);
+                mrow[j + half] = __float2half(r1);
+            }
+        }
+        return;
+    }
+    const int hv = b - n_heads - n_kv_heads;
+    if (hv >= n_kv_heads) return;
+    __half *mrow = vmirror + ((size_t)hv * max_ctx + pos) * head_dim;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+        mrow[i] = __float2half(v[(size_t)hv * head_dim + i]);
+}
+
+extern "C" int rsl_cuda_qkv_rope_scatter_dpos(rsl_cuda_stream *s, float *q, float *k,
+                                              const float *v, const float *inv_freq,
+                                              int n_heads, int n_kv_heads, int head_dim,
+                                              const int *d_pos, void *kmirror, void *vmirror,
+                                              int max_ctx) {
+    if (!s || !q || !k || !v || !inv_freq || !d_pos || !kmirror || !vmirror || n_heads <= 0 ||
+        n_kv_heads <= 0 || head_dim <= 0 || (head_dim % 2) != 0 || max_ctx <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    const int threads = head_dim <= 128 ? 64 : 128;
+    qkv_rope_scatter_dpos_kernel<<<n_heads + 2 * n_kv_heads, threads, 0, s->stream>>>(
+        q, k, v, inv_freq, n_heads, n_kv_heads, head_dim, d_pos, (__half *)kmirror,
+        (__half *)vmirror, max_ctx);
+    return rsl_cuda_check("rsl_cuda_qkv_rope_scatter_dpos");
+}
+
 extern "C" int rsl_cuda_qk_norm_rope_f32_dpos(rsl_cuda_stream *s, float *buf,
                                               const float *w, const float *inv_freq,
                                               int n_heads, int head_dim,
@@ -15059,8 +17022,16 @@ __device__ __forceinline__ void rsl_store4_kv(void *dst, int f16, size_t off, fl
 // written back: nothing reads it after the scatter). `qb`/`kb`/`vb` (each null or a
 // projection's bias, one value per output column) are added to the row as it is loaded —
 // add_bias_rows_kernel's one f32 add, without its own read and write of q, k and v (three
-// launches a layer, ~19 us each at 512 tokens of a 2048-wide model).
-__global__ void qkv_post_w128_kernel(float *__restrict__ q, const float *__restrict__ k,
+// launches a layer, ~19 us each at 512 tokens of a 2048-wide model). A projection whose
+// GEMM split K and left its partials (rsl_cuda_gemm_defer_qkv; `kp`) is summed here as the
+// row is loaded, in q4k_ksplit_reduce_kernel's order — the value that reduce would have
+// stored, without its launch (three a layer at a short prefill, ~2-3 us each plus a gap).
+struct RslQkvKs {
+    const float *p[3]; // q, k, v partials ([ks][n_new][width]) or null: the f32 output
+    size_t split[3];   // floats between consecutive splits
+    int ks[3];
+};
+__global__ void qkv_post_w128_kernel(const RslQkvKs kp, float *__restrict__ q, const float *__restrict__ k,
                                      const float *__restrict__ v, const float *__restrict__ qw,
                                      const float *__restrict__ kw, const float *__restrict__ qb,
                                      const float *__restrict__ kb, const float *__restrict__ vb,
@@ -15078,7 +17049,23 @@ __global__ void qkv_post_w128_kernel(float *__restrict__ q, const float *__restr
     const int heads = kind == 0 ? n_heads : n_kv_heads;
     const int row = r / heads, h = r - row * heads;
     const float *src = kind == 0 ? q : kind == 1 ? k : v;
-    float4 val = reinterpret_cast<const float4 *>(src + (size_t)r * 128)[lane];
+    const float *pp = kind == 0 ? kp.p[0] : kind == 1 ? kp.p[1] : kp.p[2];
+    float4 val;
+    if (pp) {
+        const int nks = kind == 0 ? kp.ks[0] : kind == 1 ? kp.ks[1] : kp.ks[2];
+        const size_t sp = kind == 0 ? kp.split[0] : kind == 1 ? kp.split[1] : kp.split[2];
+        const float *b = pp + (size_t)r * 128 + lane * 4;
+        val = *reinterpret_cast<const float4 *>(b);
+        for (int k2 = 1; k2 < nks; ++k2) {
+            const float4 t = *reinterpret_cast<const float4 *>(b + (size_t)k2 * sp);
+            val.x += t.x;
+            val.y += t.y;
+            val.z += t.z;
+            val.w += t.w;
+        }
+    } else {
+        val = reinterpret_cast<const float4 *>(src + (size_t)r * 128)[lane];
+    }
     const float *bias = kind == 0 ? qb : kind == 1 ? kb : vb;
     if (bias) {
         const float4 b = reinterpret_cast<const float4 *>(bias + h * 128)[lane];
@@ -15144,7 +17131,9 @@ __global__ void qkv_post_w128_kernel(float *__restrict__ q, const float *__restr
 // The fused post-q/k/v step above. 1 (nothing launched) where it does not apply — head_dim
 // other than 128, a buffer not 16-byte aligned, or RUSTLLAMA_PREFILL_QKV_POST=0 — and the
 // caller runs the separate kernels (biases included). `ks`/`vs` may be null (no host
-// staging), as may each bias.
+// staging), as may each bias. Takes every pending q / k / v K-split hand-off
+// (rsl_cuda_gemm_defer_qkv): the ones for q / k / v are summed in the kernel, any other —
+// and all of them where nothing is launched — reduced into their outputs first.
 extern "C" int rsl_cuda_qkv_post_f32(rsl_cuda_stream *s, float *q, const float *k,
                                      const float *v, const float *qw, const float *kw,
                                      const float *qb, const float *kb, const float *vb,
@@ -15152,22 +17141,60 @@ extern "C" int rsl_cuda_qkv_post_f32(rsl_cuda_stream *s, float *q, const float *
                                      void *ks, void *vs, int sf16, int n_new, int n_heads,
                                      int n_kv_heads, int head_dim, int max_ctx, int base_pos,
                                      float eps) {
-    if (!s || !q || !k || !v || !inv_freq || !km || !vm || n_new <= 0 || n_heads <= 0 ||
-        n_kv_heads <= 0 || max_ctx <= 0 || base_pos < 0 || base_pos + n_new > max_ctx)
+    if (!s) return -1;
+    cudaSetDevice(s->device);
+    if (!q || !k || !v || !inv_freq || !km || !vm || n_new <= 0 || n_heads <= 0 ||
+        n_kv_heads <= 0 || max_ctx <= 0 || base_pos < 0 || base_pos + n_new > max_ctx) {
+        rsl_defq_flush(s);
         return -1;
+    }
     static int on = -1;
     if (on < 0) {
         const char *e = std::getenv("RUSTLLAMA_PREFILL_QKV_POST");
         on = (e && e[0] == '0') ? 0 : 1;
     }
-    const size_t al = (size_t)q | (size_t)k | (size_t)v | (size_t)qw | (size_t)kw |
-                      (size_t)qb | (size_t)kb | (size_t)vb | (size_t)inv_freq | (size_t)km |
-                      (size_t)vm | (size_t)ks | (size_t)vs;
-    if (!on || head_dim != 128 || (al & 15) != 0) return 1;
-    cudaSetDevice(s->device);
+    size_t al = (size_t)q | (size_t)k | (size_t)v | (size_t)qw | (size_t)kw |
+                (size_t)qb | (size_t)kb | (size_t)vb | (size_t)inv_freq | (size_t)km |
+                (size_t)vm | (size_t)ks | (size_t)vs;
+    // The pending hand-offs for these three outputs (each with the width it was recorded
+    // with: a stale entry for another shape is reduced, not read).
+    RslQkvKs kp = {};
+    const size_t wq_ = (size_t)n_new * n_heads * 128, wkv = (size_t)n_new * n_kv_heads * 128;
+    int take[3] = {-1, -1, -1};
+    for (int i = 0; i < s->defq_n; ++i) {
+        const float *o = s->defq_out[i];
+        const int j = o == q ? 0 : o == k ? 1 : o == v ? 2 : -1;
+        if (j >= 0 && take[j] < 0 && s->defq_split[i] == (j == 0 ? wq_ : wkv)) take[j] = i;
+    }
+    for (int j = 0; j < 3; ++j)
+        if (take[j] >= 0) {
+            al |= (size_t)s->defq_part[take[j]] | (s->defq_split[take[j]] * sizeof(float));
+        }
+    if (!on || head_dim != 128 || (al & 15) != 0) {
+        rsl_defq_flush(s);
+        return 1;
+    }
+    // Reduce whatever else is pending, then take these three out of the list.
+    int keep = 0;
+    for (int i = 0; i < s->defq_n; ++i) {
+        const int j = take[0] == i ? 0 : take[1] == i ? 1 : take[2] == i ? 2 : -1;
+        if (j >= 0) {
+            kp.p[j] = s->defq_part[i];
+            kp.split[j] = s->defq_split[i];
+            kp.ks[j] = s->defq_ks[i];
+            continue;
+        }
+        s->defq_out[keep] = s->defq_out[i];
+        s->defq_part[keep] = s->defq_part[i];
+        s->defq_ks[keep] = s->defq_ks[i];
+        s->defq_split[keep] = s->defq_split[i];
+        ++keep;
+    }
+    s->defq_n = keep;
+    rsl_defq_flush(s);
     const long rows = (long)n_new * (n_heads + 2 * n_kv_heads);
     qkv_post_w128_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(
-        q, k, v, qw, kw, qb, kb, vb, inv_freq, km, vm, mf16, ks, vs, sf16, n_new, n_heads,
+        kp, q, k, v, qw, kw, qb, kb, vb, inv_freq, km, vm, mf16, ks, vs, sf16, n_new, n_heads,
         n_kv_heads, max_ctx, base_pos, eps);
     return rsl_cuda_check("rsl_cuda_qkv_post_f32");
 }
@@ -15183,11 +17210,20 @@ extern "C" int rsl_cuda_rmsnorm_dev_f32(rsl_cuda_stream *s, const float *x,
                                         int d, float eps) {
     if (!s || !x || !w || !y || n_rows <= 0 || d <= 0) return -1;
     cudaSetDevice(s->device);
-    if (rsl_norm_v4_ok(x, w, y, y, d))
-        rmsnorm_v4_kernel<<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(x, w, y,
-                                                                            d, eps);
-    else
+    if (rsl_norm_v4_ok(x, w, y, y, d)) {
+        if (rsl_take_act_quant(s, n_rows, d)) {
+            rmsnorm_v4_kernel<true><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+                x, w, y, d, eps, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum);
+            rsl_act_quant_done(s, y, (size_t)n_rows * d);
+        } else {
+            rmsnorm_v4_kernel<false><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+                x, w, y, d, eps);
+        }
+    } else {
+        s->act_quant_armed = false;
+        s->q4k_pre_x = nullptr;
         rmsnorm_kernel<<<n_rows, 256, 0, s->stream>>>(x, w, y, d, eps);
+    }
     return rsl_cuda_check("rsl_cuda_rmsnorm_dev_f32");
 }
 
@@ -15218,6 +17254,56 @@ extern "C" int rsl_cuda_silu_mul_f32(rsl_cuda_stream *s, const float *x,
     int t = 256, b = (n + t - 1) / t;
     silu_mul_f32_kernel<<<b, t, 0, s->stream>>>(x, y, out, n);
     return rsl_cuda_check("rsl_cuda_silu_mul_f32");
+}
+
+// silu_mul_f32_kernel (its expression, so the same product) that also writes the product's
+// int8 quantization (rsl_quant_act4) for the down projection — a float4 a lane, eight
+// lanes a 32-element group. `y` and `out` may be the same buffer (each lane reads its
+// four values before it writes them).
+__global__ void __launch_bounds__(256)
+    silu_mul_quant_kernel(const float *__restrict__ x, const float *y, float *out, int n4,
+                          signed char *__restrict__ xq, float *__restrict__ xs,
+                          int *__restrict__ xsum) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool on = i < n4;
+    float4 r = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (on) {
+        const float4 a = reinterpret_cast<const float4 *>(x)[i];
+        const float4 b = reinterpret_cast<const float4 *>(y)[i];
+        r.x = (a.x / (1.0f + expf(-a.x))) * b.x;
+        r.y = (a.y / (1.0f + expf(-a.y))) * b.y;
+        r.z = (a.z / (1.0f + expf(-a.z))) * b.z;
+        r.w = (a.w / (1.0f + expf(-a.w))) * b.w;
+        reinterpret_cast<float4 *>(out)[i] = r;
+    }
+    rsl_quant_act4(r, on, (size_t)i * 4, xq, xs, xsum);
+}
+// SwiGLU's product for a down projection that runs under the activation-quant hold: the
+// product and its quantization in one pass, registered with the hold — the down GEMM
+// finds its input quantized (the separate silu_mul + quant launches were ~9 us a layer at
+// 24 tokens of a d_ff = 9728 model, half of it the second read of the product). Outside
+// a hold, or n % 32 != 0, a misaligned buffer, no scratch (mid-capture), or
+// RUSTLLAMA_PREQUANT=0: silu_mul_f32 as before.
+extern "C" int rsl_cuda_silu_mul_quant_f32(rsl_cuda_stream *s, const float *x, const float *y,
+                                           float *out, int n) {
+    if (!s || !x || !y || !out || n <= 0) return -1;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_PREQUANT");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    const size_t al = (size_t)x | (size_t)y | (size_t)out;
+    cudaSetDevice(s->device);
+    if (!on || !s->q4k_hold_armed || (n % 32) != 0 || (al & 15) != 0 ||
+        !rsl_act_scratch_sums(s, (size_t)n))
+        return rsl_cuda_silu_mul_f32(s, x, y, out, n);
+    const int n4 = n / 4;
+    silu_mul_quant_kernel<<<(unsigned)((n4 + 255) / 256), 256, 0, s->stream>>>(
+        x, y, out, n4, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum);
+    s->q4k_hold_x = out;
+    s->q4k_hold_ne = (size_t)n;
+    s->q4k_pre_x = nullptr;
+    return rsl_cuda_check("rsl_cuda_silu_mul_quant_f32");
 }
 
 // P6-fusions (write-blind mirror of the SYCL rsl_rmsnorm_matvec_f32_usm):
@@ -15589,7 +17675,7 @@ __global__ void flash_attn_decode_f32_profcycles_kernel(
 // for BOTH the base param-kv_len entry and the shipped device-pos graph entry.
 static int g_decode_pipe_override = -1;
 extern "C" void rsl_cuda_set_decode_attn_pipeline(int v) {
-    g_decode_pipe_override = (v == 0 || v == 1) ? v : -1;
+    rsl_cfg_set(g_decode_pipe_override, (v == 0 || v == 1) ? v : -1);
 }
 static inline int rsl_decode_pipe_on() {
     if (g_decode_pipe_override >= 0) return g_decode_pipe_override;
@@ -15609,7 +17695,7 @@ static inline int rsl_decode_pipe_on() {
 // prefill prealloc keys on, so setting it both allocates the scratch and engages here.
 static int g_decode_splitfused_override = -1;
 extern "C" void rsl_cuda_set_decode_attn_split_fused(int v) {
-    g_decode_splitfused_override = (v == 0 || v == 1) ? v : -1;
+    rsl_cfg_set(g_decode_splitfused_override, (v == 0 || v == 1) ? v : -1);
 }
 static inline int rsl_splitfused_on() {
     if (g_decode_splitfused_override >= 0) return g_decode_splitfused_override;
@@ -15628,7 +17714,7 @@ static inline int rsl_splitfused_on() {
 // n_gqa× in the split-fused body. Takes precedence over split-fused when engaged.
 static int g_decode_flash_gqa_override = -1;
 extern "C" void rsl_cuda_set_decode_flash_gqa(int v) {
-    g_decode_flash_gqa_override = (v == 0 || v == 1) ? v : -1;
+    rsl_cfg_set(g_decode_flash_gqa_override, (v == 0 || v == 1) ? v : -1);
 }
 static inline int rsl_flash_gqa_on() {
     if (g_decode_flash_gqa_override >= 0) return g_decode_flash_gqa_override;
@@ -15661,7 +17747,7 @@ static inline size_t rsl_gqa_shmem_bytes(int n_gqa, int head_dim) {
 // over the plain split-fused kernel when engaged.
 static int g_decode_flash_pipe4_override = -1;
 extern "C" void rsl_cuda_set_decode_flash_pipe4(int v) {
-    g_decode_flash_pipe4_override = (v == 0 || v == 1) ? v : -1;
+    rsl_cfg_set(g_decode_flash_pipe4_override, (v == 0 || v == 1) ? v : -1);
 }
 static inline int rsl_flash_pipe4_on() {
     if (g_decode_flash_pipe4_override >= 0) return g_decode_flash_pipe4_override;
@@ -19333,10 +21419,16 @@ __device__ __forceinline__ void rsl_mma_f16(float (&c)[4], unsigned a0, unsigned
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+// QZ: also the int8 quantization of `out` for the o projection (rsl_cuda_arm_act_quant):
+// a row's 32-element group sits in the four lanes of one quad (8 values each), so its
+// max-abs and code sum are two shuffles; the codes are q4k_quant_act_kernel's of the
+// stored values. `out` itself is the same either way.
+template <bool QZ>
 __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     const float *__restrict__ q, const half *__restrict__ k, const half *__restrict__ v,
     float *__restrict__ out, int n_heads, int G, int max_ctx, int kv_len_base, int n_new,
-    float scale, int window, float softcap) {
+    float scale, int window, float softcap, signed char *__restrict__ xq = nullptr,
+    float *__restrict__ xs = nullptr, int *__restrict__ xsum = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int D = 128, KT = RSL_FA3_KT, P = RSL_FA3_P;
     extern __shared__ __align__(16) unsigned char fa3_smem[];
@@ -19502,19 +21594,66 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
         __syncthreads(); // buffer b is restaged two tiles later
     }
 
+    if constexpr (!QZ) {
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        if (!valid[r]) continue;
-        const float inv = l2[r] > 0.f ? 1.f / l2[r] : 0.f;
-        float *orow = out + ((size_t)pos[r] * n_heads + head[r]) * D;
+        for (int r = 0; r < 2; ++r) {
+            if (!valid[r]) continue;
+            const float inv = l2[r] > 0.f ? 1.f / l2[r] : 0.f;
+            float *orow = out + ((size_t)pos[r] * n_heads + head[r]) * D;
 #pragma unroll
-        for (int i = 0; i < 16; ++i)
-            *reinterpret_cast<float2 *>(orow + i * 8 + 2 * t4) =
-                make_float2(o[i][2 * r] * inv, o[i][2 * r + 1] * inv);
+            for (int i = 0; i < 16; ++i)
+                *reinterpret_cast<float2 *>(orow + i * 8 + 2 * t4) =
+                    make_float2(o[i][2 * r] * inv, o[i][2 * r + 1] * inv);
+        }
+    } else {
+        // Every lane runs both rows (the quad shuffles); only valid rows store.
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float inv = l2[r] > 0.f ? 1.f / l2[r] : 0.f;
+            const size_t ob = ((size_t)pos[r] * n_heads + head[r]) * D;
+            float *orow = out + ob;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { // the row's 32-element groups: n-tiles 4j..4j+3
+                float vv[8];
+                float a = 0.f;
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    vv[2 * ii] = o[4 * j + ii][2 * r] * inv;
+                    vv[2 * ii + 1] = o[4 * j + ii][2 * r + 1] * inv;
+                    a = fmaxf(a, fmaxf(fabsf(vv[2 * ii]), fabsf(vv[2 * ii + 1])));
+                }
+                a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+                a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+                const float qi = (a > 0.0f) ? (127.0f / a) : 0.0f;
+                int ss = 0;
+                unsigned short cw[4];
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    const int c0 = max(-127, min(127, __float2int_rn(vv[2 * ii] * qi)));
+                    const int c1 = max(-127, min(127, __float2int_rn(vv[2 * ii + 1] * qi)));
+                    ss += c0 + c1;
+                    cw[ii] = (unsigned short)((c0 & 0xFF) | ((c1 & 0xFF) << 8));
+                }
+                ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+                ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+                if (!valid[r]) continue;
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    const int c = (4 * j + ii) * 8 + 2 * t4;
+                    *reinterpret_cast<float2 *>(orow + c) = make_float2(vv[2 * ii], vv[2 * ii + 1]);
+                    *reinterpret_cast<unsigned short *>(xq + ob + c) = cw[ii];
+                }
+                if (t4 == 0) {
+                    xs[(ob >> 5) + j] = a * (1.0f / 127.0f);
+                    xsum[(ob >> 5) + j] = ss;
+                }
+            }
+        }
     }
 #else
     (void)q; (void)k; (void)v; (void)out; (void)n_heads; (void)G; (void)max_ctx;
     (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
+    (void)xq; (void)xs; (void)xsum;
 #endif
 }
 
@@ -19530,6 +21669,15 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
                                                   int window, float softcap,
                                                   int kv_f16) {
     if (!s || !q || !k || !v || !out) return -1;
+    // An armed output quantization (rsl_cuda_arm_act_quant) is spent here whichever
+    // kernel runs; only the GQA kernel has the form. RUSTLLAMA_ATTN_QUANT=0 declines it.
+    static int attn_q = -1;
+    if (attn_q < 0) {
+        const char *e = std::getenv("RUSTLLAMA_ATTN_QUANT");
+        attn_q = (e && e[0] == '0') ? 0 : 1;
+    }
+    const bool qz_req = s->act_quant_armed && attn_q != 0;
+    s->act_quant_armed = false;
     if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0 ||
         n_new <= 0)
         return -1;
@@ -19568,9 +21716,18 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
             (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) == 0) {
             const int ppb = 64 / n_gqa;
             dim3 g3((unsigned)((n_new + ppb - 1) / ppb), (unsigned)n_kv_heads);
-            flash_attn_prefill_gqa_kernel<<<g3, 128, RSL_FA3_SMEM, s->stream>>>(
-                q, (const half *)k, (const half *)v, out, n_heads, n_gqa, max_ctx, kv_len_base,
-                n_new, scale, window, softcap);
+            s->act_quant_armed = qz_req;
+            if (rsl_take_act_quant(s, n_new, n_heads * D)) {
+                flash_attn_prefill_gqa_kernel<true><<<g3, 128, RSL_FA3_SMEM, s->stream>>>(
+                    q, (const half *)k, (const half *)v, out, n_heads, n_gqa, max_ctx,
+                    kv_len_base, n_new, scale, window, softcap, s->q4k_act_xq, s->q4k_act_xs,
+                    s->q4k_xsum);
+                rsl_act_quant_done(s, out, (size_t)n_new * n_heads * D);
+            } else {
+                flash_attn_prefill_gqa_kernel<false><<<g3, 128, RSL_FA3_SMEM, s->stream>>>(
+                    q, (const half *)k, (const half *)v, out, n_heads, n_gqa, max_ctx,
+                    kv_len_base, n_new, scale, window, softcap);
+            }
             return rsl_cuda_check("rsl_cuda_flash_attn_prefill_gqa");
         }
         if (fa2_env && D == 128) {

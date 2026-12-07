@@ -35,6 +35,14 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
+// The packed prefill GEMM (each row block decoded once per GEMM): x86 AVX2 and its aarch64
+// `sdot` twin, one module name.
+#[cfg(target_arch = "x86_64")]
+mod pack;
+#[cfg(target_arch = "aarch64")]
+#[path = "q8act/pack_neon.rs"]
+mod pack;
+
 #[cfg(target_arch = "aarch64")]
 use neon::{quantize_span_simd, row_tile, rows4_ok, rows4_tile, simd_ok};
 #[cfg(target_arch = "x86_64")]
@@ -63,6 +71,7 @@ pub enum Fmt {
     IQ4XS,
     Q3K,
     Q2K,
+    IQ3S,
 }
 
 impl Fmt {
@@ -81,10 +90,11 @@ impl Fmt {
             Fmt::IQ4XS => 512,
             Fmt::Q3K => 1024,
             Fmt::Q2K => 2048,
+            Fmt::IQ3S => 4096,
         }
     }
     /// All formats.
-    pub const ALL: [Fmt; 12] = [
+    pub const ALL: [Fmt; 13] = [
         Fmt::Q8_0,
         Fmt::Q4_0,
         Fmt::Q4_1,
@@ -94,6 +104,7 @@ impl Fmt {
         Fmt::IQ4XS,
         Fmt::Q2K,
         Fmt::Q3K,
+        Fmt::IQ3S,
         Fmt::Q4K,
         Fmt::Q5K,
         Fmt::Q6K,
@@ -113,13 +124,14 @@ impl Fmt {
             Fmt::IQ4XS => "iq4_xs",
             Fmt::Q3K => "q3_k",
             Fmt::Q2K => "q2_k",
+            Fmt::IQ3S => "iq3_s",
         }
     }
     /// Weights a block (the K granularity).
     pub const fn qk(self) -> usize {
         match self {
             Fmt::Q8_0 | Fmt::Q4_0 | Fmt::Q4_1 | Fmt::Q5_0 | Fmt::Q5_1 | Fmt::IQ4NL => 32,
-            Fmt::Q4K | Fmt::Q5K | Fmt::Q6K | Fmt::IQ4XS | Fmt::Q3K | Fmt::Q2K => 256,
+            Fmt::Q4K | Fmt::Q5K | Fmt::Q6K | Fmt::IQ4XS | Fmt::Q3K | Fmt::Q2K | Fmt::IQ3S => 256,
         }
     }
     const fn block_bytes(self) -> usize {
@@ -134,7 +146,7 @@ impl Fmt {
             Fmt::Q5_1 => 24,
             Fmt::IQ4NL => 18,
             Fmt::IQ4XS => 136,
-            Fmt::Q3K => 110,
+            Fmt::Q3K | Fmt::IQ3S => 110,
             Fmt::Q2K => 84,
         }
     }
@@ -238,6 +250,12 @@ pub struct Q8Act {
     s16: Vec<i16>,
     s32: Vec<i32>,
     ds: Vec<f32>,
+    /// aarch64 `i8mm`: the codes again, two tokens interleaved eight at a time — token pair
+    /// p, 8-code group g at `(p · k/8 + g) · 16`: token 2p's codes 8g..8g + 8 then token
+    /// 2p + 1's (zeros past the last token) — the `smmla` operand the packed GEMM loads
+    /// whole. Built only where that GEMM runs (`pack::wants_pairs`), else empty.
+    #[cfg(target_arch = "aarch64")]
+    qp: Vec<i8>,
 }
 
 impl Q8Act {
@@ -285,6 +303,13 @@ impl Q8Act {
         } else {
             // SAFETY: the buffers hold `total` blocks.
             unsafe { quantize_blocks(xs, p, blk, pair16, 0, total) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.qp.clear();
+            if pack::wants_pairs(blk, n) {
+                pack::build_pairs(self);
+            }
         }
     }
 
@@ -1402,6 +1427,75 @@ mod x86 {
         }
     }
 
+    /// One row × NT tokens of IQ3_S (110-byte super-blocks: f16 d, qs[64], qh[8], signs[32],
+    /// scales[4]; each qs byte with one bit of its 32-group's qh byte is a 9-bit index into
+    /// the 512-word grid of four odd magnitudes 1..15; value = d·(1 + 2s)·grid·sign per 32)
+    /// against 256-code activation blocks: one gather of the eight grid words a 32 weights —
+    /// the group's bytes in order — the signs moved onto the activation (`sign_epi8`), the
+    /// unsigned magnitudes `maddubs`'d, the group's scale in the `madd` (|Σ| ≤ 32 · 15 · 127
+    /// · 31 a group, eight a super-block: int32).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    unsafe fn row_iq3_s<const NT: usize>(row: *const u8, a: &Q8Act, t0: usize) -> [f32; NT] {
+        unsafe {
+            let k = a.k;
+            let nsb = k / 256;
+            let grid = rustllama_gguf::dequant::IQ3S_GRID.as_ptr() as *const i32;
+            // lane j's qh bit j up to bit 8
+            let hsh = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+            let h9 = _mm256_set1_epi32(0x100);
+            // byte i of the 32 takes sign byte i / 8 (each 128-bit lane holds all four), bit i % 8
+            let sshuf = _mm256_set_epi64x(
+                0x0303_0303_0303_0303,
+                0x0202_0202_0202_0202,
+                0x0101_0101_0101_0101,
+                0,
+            );
+            let sbit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            let one = _mm256_set1_epi8(1);
+            let mut acc = [_mm256_setzero_ps(); NT];
+            for sb in 0..nsb {
+                let blk = row.add(sb * 110);
+                let d = f16_bits(rd16(blk));
+                let sc = rd32(blk.add(106));
+                let mut ai = [_mm256_setzero_si256(); NT];
+                for ib in 0..opaque::<NT>(8) {
+                    let qs = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        blk.add(2 + 8 * ib) as *const __m128i
+                    ));
+                    let qh = _mm256_set1_epi32(*blk.add(66 + ib) as i32);
+                    let idx = _mm256_or_si256(qs, _mm256_and_si256(_mm256_sllv_epi32(qh, hsh), h9));
+                    let g = _mm256_i32gather_epi32::<4>(grid, idx);
+                    let sw = _mm256_set1_epi32(rd32(blk.add(74 + 4 * ib)) as i32);
+                    let neg = _mm256_cmpeq_epi8(
+                        _mm256_and_si256(_mm256_shuffle_epi8(sw, sshuf), sbit),
+                        sbit,
+                    );
+                    let sg = _mm256_or_si256(neg, one); // -1 where the sign bit is set, else +1
+                    let scv = _mm256_set1_epi16((1 + 2 * ((sc >> (4 * ib)) & 0xF)) as i16);
+                    for (t, at) in ai.iter_mut().enumerate() {
+                        let ap = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * ib);
+                        let x = _mm256_sign_epi8(_mm256_loadu_si256(ap as *const __m256i), sg);
+                        *at = _mm256_add_epi32(
+                            *at,
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(g, x), scv),
+                        );
+                    }
+                }
+                for t in 0..NT {
+                    let da = *a.d.get_unchecked((t0 + t) * nsb + sb);
+                    acc[t] =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(ai[t]), _mm256_set1_ps(d * da), acc[t]);
+                }
+            }
+            let mut r = [0f32; NT];
+            for t in 0..NT {
+                r[t] = hsum_ps(acc[t]);
+            }
+            r
+        }
+    }
+
     /// Four rows × NT tokens of a 32-weight format (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL —
     /// the [`row_q8_0`] / [`row_q4_0`] / [`row_l32`] block layouts), the rows' bytes
     /// interleaved as in [`rows4_q4_k`]: register j holds codes 8j..8j+7 of rows 0, 2 | 1, 3
@@ -1670,6 +1764,7 @@ mod x86 {
                 Fmt::IQ4XS => row_iq4_xs::<NT>(row, a, t0),
                 Fmt::Q3K => row_q3_k::<NT>(row, a, t0),
                 Fmt::Q2K => row_q2_k::<NT>(row, a, t0),
+                Fmt::IQ3S => row_iq3_s::<NT>(row, a, t0),
             }
         }
     }
@@ -2187,6 +2282,66 @@ mod neon {
         }
     }
 
+    /// One row × NT tokens of IQ3_S (the x86 kernel's layout notes apply): each 32-group's
+    /// eight grid words looked up by its 9-bit indices, the signs applied to the magnitudes
+    /// (`(w ^ m) - m`, m = 0xFF where the sign bit is set), two `sdot`s, the group's sum times
+    /// its scale in integer.
+    #[target_feature(enable = "neon,dotprod")]
+    #[inline]
+    unsafe fn row_iq3_s<const NT: usize>(row: *const u8, a: &Q8Act, t0: usize) -> [f32; NT] {
+        unsafe {
+            let k = a.k;
+            let nsb = k / 256;
+            let grid = rustllama_gguf::dequant::IQ3S_GRID.as_ptr();
+            let sbit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+            let mut acc = [vdupq_n_f32(0.0); NT];
+            for sb in 0..nsb {
+                let blk = row.add(sb * 110);
+                let d = f16_bits(rd16(blk));
+                let mut ai = [vdupq_n_s32(0); NT];
+                for ib in 0..8 {
+                    let qs = blk.add(2 + 8 * ib);
+                    let qh = *blk.add(66 + ib) as usize;
+                    let mut gw = [0u32; 8];
+                    for (j, g) in gw.iter_mut().enumerate() {
+                        *g = *grid.add(*qs.add(j) as usize | ((qh << (8 - j)) & 0x100));
+                    }
+                    let sg = blk.add(74 + 4 * ib);
+                    let m0 = vtstq_u8(vcombine_u8(vdup_n_u8(*sg), vdup_n_u8(*sg.add(1))), sbit);
+                    let m1 = vtstq_u8(
+                        vcombine_u8(vdup_n_u8(*sg.add(2)), vdup_n_u8(*sg.add(3))),
+                        sbit,
+                    );
+                    let (m0, m1) = (vreinterpretq_s8_u8(m0), vreinterpretq_s8_u8(m1));
+                    let w0 = vsubq_s8(
+                        veorq_s8(vreinterpretq_s8_u32(vld1q_u32(gw.as_ptr())), m0),
+                        m0,
+                    );
+                    let w1 = vsubq_s8(
+                        veorq_s8(vreinterpretq_s8_u32(vld1q_u32(gw.as_ptr().add(4))), m1),
+                        m1,
+                    );
+                    let s = 1 + 2 * ((*blk.add(106 + ib / 2) >> (4 * (ib & 1))) & 0xF) as i32;
+                    for (t, at) in ai.iter_mut().enumerate() {
+                        let ap = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * ib);
+                        let p = sdot!(vdupq_n_s32(0), w0, vld1q_s8(ap));
+                        let p = sdot!(p, w1, vld1q_s8(ap.add(16)));
+                        *at = vmlaq_n_s32(*at, p, s);
+                    }
+                }
+                for t in 0..NT {
+                    let da = *a.d.get_unchecked((t0 + t) * nsb + sb);
+                    acc[t] = vfmaq_n_f32(acc[t], vcvtq_f32_s32(ai[t]), d * da);
+                }
+            }
+            let mut r = [0f32; NT];
+            for t in 0..NT {
+                r[t] = vaddvq_f32(acc[t]);
+            }
+            r
+        }
+    }
+
     /// One row × NT tokens of Q2_K (the x86 kernel's layout notes apply): the 0..3 codes
     /// straight into `sdot`, each 16 elements' sum times its scale in integer, the minimums
     /// a widening multiply-accumulate of the mins against the activation's 16-code sums.
@@ -2298,6 +2453,7 @@ mod neon {
                 Fmt::IQ4XS => row_iq4_xs::<NT>(row, a, t0),
                 Fmt::Q3K => row_q3_k::<NT>(row, a, t0),
                 Fmt::Q2K => row_q2_k::<NT>(row, a, t0),
+                Fmt::IQ3S => row_iq3_s::<NT>(row, a, t0),
             }
         }
     }
@@ -2398,6 +2554,18 @@ pub fn gemm(fmt: Fmt, w: &[u8], a: &Q8Act, out: &mut [f32], m: usize) {
     let rb = fmt.row_bytes(a.k);
     assert!(w.len() >= m * rb);
     let threads = rayon::current_num_threads().max(1);
+    let outp = SendPtr(out.as_mut_ptr());
+    if packed_gemm(fmt, n) {
+        let rows = pack::block_rows(m, a.k, threads);
+        (0..m.div_ceil(rows)).into_par_iter().for_each(|bi| {
+            let r0 = bi * rows;
+            let o = outp;
+            // SAFETY: cpu_ok, packs(fmt); rows r0..r0+nr exist; each block writes only its own
+            // columns of every token row (disjoint across blocks).
+            unsafe { pack::rows_tokens(fmt, w, r0, rows.min(m - r0), a, o.0.add(r0), m) };
+        });
+        return;
+    }
     // rows a block: what fits the cache budget, but at least 4 blocks a thread to balance
     let by_cache = (ROW_BLOCK_BYTES / rb.max(1)).max(1);
     let by_balance = m.div_ceil(4 * threads).max(1);
@@ -2405,7 +2573,6 @@ pub fn gemm(fmt: Fmt, w: &[u8], a: &Q8Act, out: &mut [f32], m: usize) {
     // matvec splits at multiples of 4 too, so a (row, token) is computed identically by both
     let rows = by_cache.min(by_balance).max(1).next_multiple_of(4);
     let nblocks = m.div_ceil(rows);
-    let outp = SendPtr(out.as_mut_ptr());
     (0..nblocks).into_par_iter().for_each(|bi| {
         let r0 = bi * rows;
         let nr = rows.min(m - r0);
@@ -2414,6 +2581,12 @@ pub fn gemm(fmt: Fmt, w: &[u8], a: &Q8Act, out: &mut [f32], m: usize) {
         // r0..r0+nr of every token row (disjoint across blocks).
         unsafe { rows_tokens(fmt, w, r0, nr, a, 0, n, o.0.add(r0), m) };
     });
+}
+
+/// Whether an `n`-token GEMM of `fmt` runs on the packed panels ([`pack`]: the K-quants and
+/// IQ3_S, and IQ4_XS on aarch64, from [`pack::MIN_N`] tokens).
+fn packed_gemm(fmt: Fmt, n: usize) -> bool {
+    pack::packs(fmt) && n >= pack::MIN_N
 }
 
 #[derive(Clone, Copy)]
@@ -2465,6 +2638,7 @@ pub fn synth_weights(fmt: Fmt, m: usize, k: usize, seed: u64) -> Vec<u8> {
                 put(80, 0.01 + 0.02 * r.f().abs());
                 put(82, 0.005 + 0.01 * r.f().abs());
             }
+            Fmt::IQ3S => put(0, 0.001 + 0.002 * r.f().abs()),
         }
     }
     w
@@ -2486,12 +2660,14 @@ fn f32_kernel(fmt: Fmt, w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize
         Fmt::IQ4XS => crate::matvec_iq4_xs_w_f32_a(w, x, out, m, k),
         Fmt::Q3K => crate::matvec_q3_k_w_f32_a(w, x, out, m, k),
         Fmt::Q2K => crate::matvec_q2_k_w_f32_a(w, x, out, m, k),
+        Fmt::IQ3S => crate::matvec_iq3_s_w_f32_a(w, x, out, m, k),
     }
 }
 
 /// Max relative error (vs the largest reference output) of the GEMM over `n` tokens and
 /// the one-token matvec against the fair reference; `None` if the matvec and the GEMM's
-/// last token differ in any bit.
+/// last token differ in any bit — except where the GEMM runs on packed panels, whose lanes
+/// sum in another order (there both are graded against the reference).
 fn fair_error(fmt: Fmt, m: usize, k: usize, n: usize, seed: u64) -> Option<f32> {
     let w = synth_weights(fmt, m, k, seed);
     let mut r = Rng(seed ^ 0x9e37_79b9);
@@ -2513,15 +2689,17 @@ fn fair_error(fmt: Fmt, m: usize, k: usize, n: usize, seed: u64) -> Option<f32> 
     gemm(fmt, &w, &a, &mut got, m);
     let mut one = vec![0f32; m];
     matvec_rows(fmt, &w, &a, n - 1, &mut one, m);
-    if (0..m).any(|i| one[i].to_bits() != got[(n - 1) * m + i].to_bits()) {
+    let last = &want[(n - 1) * m..];
+    if !packed_gemm(fmt, n) && (0..m).any(|i| one[i].to_bits() != got[(n - 1) * m + i].to_bits()) {
         return None;
     }
     let scale = want.iter().fold(0f32, |s, v| s.max(v.abs())).max(1e-6);
-    Some(
-        got.iter()
-            .zip(&want)
-            .fold(0f32, |e, (g, w)| e.max((g - w).abs() / scale)),
-    )
+    let err = |g: &[f32], w: &[f32]| {
+        g.iter()
+            .zip(w)
+            .fold(0f32, |e, (g, w)| e.max((g - w).abs() / scale))
+    };
+    Some(err(&got, &want).max(err(&one, last)))
 }
 
 /// Outcome of [`validate`] for one format.
@@ -2561,9 +2739,14 @@ pub fn validate(fmt: Fmt) -> Option<Verdict> {
         return None;
     }
     let mut correct = true;
-    for (i, &(m, k, n)) in [(7usize, 512usize, 6usize), (33, 1024, 9), (5, 2560, 1)]
-        .iter()
-        .enumerate()
+    for (i, &(m, k, n)) in [
+        (7usize, 512usize, 6usize),
+        (33, 1024, 9),
+        (5, 2560, 1),
+        (14, 2560, 21),
+    ]
+    .iter()
+    .enumerate()
     {
         match fair_error(fmt, m, k, n, 0x5eed + i as u64) {
             Some(e) if e < 2e-5 => {}
@@ -2599,6 +2782,10 @@ pub fn validate(fmt: Fmt) -> Option<Verdict> {
     let gemm_w8a8_us = time(&mut || {
         act.quantize_into(fmt, &xs, k, gn);
         // SAFETY: cpu_ok; gw holds gm rows; gout holds gn token rows of gm (ldo = gm).
+        if packed_gemm(fmt, gn) {
+            unsafe { pack::rows_tokens(fmt, gw, 0, gm, &act, gout.as_mut_ptr(), gm) };
+            return;
+        }
         unsafe { rows_tokens(fmt, gw, 0, gm, &act, 0, gn, gout.as_mut_ptr(), gm) };
     });
     let gemm_f32_us = time(&mut || {
@@ -2669,7 +2856,12 @@ mod tests {
             return;
         }
         for fmt in Fmt::ALL {
-            for &(m, k, n) in &[(7usize, 512usize, 6usize), (33, 1024, 9), (5, 2560, 1)] {
+            for &(m, k, n) in &[
+                (7usize, 512usize, 6usize),
+                (33, 1024, 9),
+                (5, 2560, 1),
+                (14, 2560, 21),
+            ] {
                 let e = fair_error(fmt, m, k, n, 0x5eed ^ (m * k) as u64);
                 assert!(
                     matches!(e, Some(e) if e < 2e-5),
@@ -2679,9 +2871,35 @@ mod tests {
         }
     }
 
+    /// On an `i8mm` CPU a packing format's GEMM input carries the `smmla` pair layout (the
+    /// fair-reference test above then grades that path): token pairs interleaved eight codes
+    /// at a time, an odd count's last pair zero-padded.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn i8mm_pairs_built_where_smmla_runs() {
+        if !cpu_ok() {
+            return;
+        }
+        let n = 9;
+        let xs: Vec<f32> = (0..256 * n).map(|i| (i % 7) as f32 - 3.0).collect();
+        let a = Q8Act::quantize(Fmt::Q4K, &xs, 256, n);
+        eprintln!("i8mm: {}", pack::i8mm());
+        assert_eq!(!a.qp.is_empty(), pack::i8mm());
+        if pack::i8mm() {
+            for g in [0usize, 3, 31] {
+                let at = |p: usize, h: usize| &a.qp[(p * 32 + g) * 16 + 8 * h..][..8];
+                assert_eq!(at(1, 0), &a.qs[2 * 256 + 8 * g..][..8]);
+                assert_eq!(at(1, 1), &a.qs[3 * 256 + 8 * g..][..8]);
+                assert_eq!(at(4, 0), &a.qs[8 * 256 + 8 * g..][..8]);
+                assert!(at(4, 1).iter().all(|&v| v == 0));
+            }
+        }
+    }
+
     /// Profiling loop, not a check: one format's serial kernel on a cache-resident
     /// 2560 x 2560 matrix for `RL_SECS` seconds (default 5) — `RL_FMT` (default q4_k),
-    /// `RL_NT` tokens a call (1 = the decode matvec, else a GEMM over that many tokens).
+    /// `RL_NT` tokens a call (1 = the decode matvec, else a GEMM over that many tokens — on
+    /// the packed panels where those run).
     /// Prints weights / s; run under `perf record` to annotate the kernel.
     #[test]
     #[ignore]
@@ -2712,6 +2930,11 @@ mod tests {
         let mut calls = 0u64;
         while t.elapsed().as_secs_f64() < secs {
             // SAFETY: cpu_ok; w holds m rows; out holds nt token rows of m (ldo = m).
+            if packed_gemm(fmt, nt) {
+                unsafe { pack::rows_tokens(fmt, &w, 0, m, &act, out.as_mut_ptr(), m) };
+                calls += 1;
+                continue;
+            }
             unsafe { rows_tokens(fmt, &w, 0, m, &act, 0, nt, out.as_mut_ptr(), m) };
             calls += 1;
         }

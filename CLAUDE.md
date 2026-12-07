@@ -207,7 +207,8 @@ commands in the chat REPL/TUI mirror this verb set):
   config default; `load`/`unload`/`default` manage the *running server's* loaded
   set (can't `unload` the current default). `bench` = synthetic prefill+decode;
   `--backend auto|cpu|cuda|sycl|metal|npu` measures ONE backend (the others' dispatch
-  switched off; fails rather than measuring another device), `--threads` the CPU pool.
+  switched off; fails rather than measuring another device), `--threads` the CPU pool,
+  `--no-head` times the prefill without the last token's LM head (as llama-bench's ppN).
 - `config` — manage the on-disk config.
 - `tune` — autotuner. `tune --all` runs every sweep (coordinate-descent),
   including the `--validate-kernels` stage (Stage 1c): it runs the GPU kernel
@@ -271,6 +272,13 @@ commands in the chat REPL/TUI mirror this verb set):
   with a loaded one, ~1.5 GiB of fixed VRAM overhead, and a host K/V cache of at most
   half the free RAM (zero-copy weights take none of it) — 23.8K tokens for a 4B model
   on an 8 GB card. It only ever reduces; an explicit `ctx_size` is honored as-is.
+  On a UNIFIED-memory NVIDIA GPU (DGX Spark / GB10: `integrated`, or aarch64 with the
+  device total within 10% of MemTotal — `device_is_unified` / `rsl_cuda_device_unified`,
+  `accel::unified_memory_gpu_active`) the window takes the host-memory fit instead (one
+  pool), and free "VRAM" is `MemAvailable` from /proc/meminfo (free hugepages where
+  HugePages_Total > 0) whenever that is larger: there `cudaMemGetInfo` does not count the
+  page cache the OS can reclaim, and understates (`rsl_cuda_mem_info`,
+  `gpu_detect::uma_adjusted_free`). WRITE-BLIND: no GB10 here.
 - **Auto prefill chunk (batch_size):** `[inference].batch_size` is the prefill
   chunk size in tokens and defaults to `0` = **AUTO**: on the device-resident
   CUDA prefill path the engine sizes the chunk up to the measured sweet spot
@@ -310,6 +318,24 @@ commands in the chat REPL/TUI mirror this verb set):
   refuses a mismatched pair. Qwen2-VL / Qwen2.5-VL use a **sectioned-position
   (mRoPE)** serve path (`forward_*_mrope` in `llama_arch.rs`: the 3-D `[t,h,w]`
   rotation compresses rotation positions, not KV slots).
+- **RoPE layout (llama family):** every RoPE kernel here rotates HALF-SPLIT (dims i
+  and i + head_dim/2). GGUFs of the interleaved-RoPE families (`llama` — Llama 2/3,
+  Mistral/Mixtral-as-`llama` — `granite`, `granitemoe`, `deci`, `minicpm`, `baichuan`,
+  `internlm2`, `xverse`, `smollm3`, `arcee`, `deepseek`: `INTERLEAVED_ROPE_ARCHES` in
+  `llama_arch.rs`) store q / k for the INTERLEAVED rotation (dims 2i, 2i+1), so
+  `LlamaWeights::from_gguf` reorders each head's attn_q / attn_k rows (+ their biases /
+  head norms) half-split as they load (`qk_unpermute_head_dim`, row j·half + i ← 2i + j;
+  `Tensor::permute_rows`, any block format, an owned interned copy — those two tensors
+  are never zero-copy). q and k move alike, so the scores are the interleaved rotation's
+  exactly. LoRA adapters for those bases get the same reorder of their q / k `B` rows
+  (`LoraAdapter::align_to_base`, at every merge / attach site). Without it Llama-3.2-3B
+  was incoherent on every backend (Qwen et al. are stored half-split; MLA `deepseek2`
+  is not covered). `RUSTLLAMA_ROPE_INTERLEAVED=1` skips the reorder and rotates the
+  stored rows interleaved on the host instead (no device blocks). The GGUF
+  `rope_freqs.weight` table (Llama-3.1+: the llama3 frequency smoothing, precomputed,
+  with no `rope.scaling.*` keys) divides each frequency (`RopeScaling::freq_factors`,
+  `with_rope_freq_factors`); it rides the scaled inverse-frequency table every backend
+  and device block already takes.
 - The server speaks the **OpenAI** API (`/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings`, `/v1/models`), the **Anthropic Messages** API
   (`/v1/messages`, for Claude Code), and the **Ollama** API (`/api/*`), plus
@@ -332,6 +358,15 @@ commands in the chat REPL/TUI mirror this verb set):
   shared-prefix **cascade attention** path for batched sequences. Canonical
   **Mamba / SSM** models (`mamba` / `mamba2` / `jamba` / `falcon-mamba`) load and
   serve through the `ContiguousEngine` selective-scan forward (F9).
+- **BOS:** the GGUF-built tokenizers have no post-processor, so `Tokenizer::encode(_, true)`
+  prepends BOS itself where `tokenizer.ggml.add_bos_token` is set (Llama 3, Mistral,
+  Gemma; not Qwen) — once: not when the text already starts with it (a chat template
+  that renders `bos_token`). `/v1/completions` encodes with the model's flag (it used
+  `false`, and every other `encode(_, add_bos_token())` caller got no BOS either): a raw
+  Llama-3.2 completion without BOS continued a different text than llama.cpp's. Where
+  the GGUF has no `add_bos_token` key (Llama-3.x GGUFs do not), the tokenizer family
+  decides (`default_add_bos`): SentencePiece `llama` and the Llama-3 BPE pre-tokenizers
+  (`llama-bpe`, `llama3`, `llama-v3`) yes, the rest no.
 - **Sampling penalties:** repeat / frequency / presence look at the last 64 tokens
   of the history (`PENALTY_LAST_N`, llama.cpp's and Ollama's `repeat_last_n`), and
   the repetition penalty applies once per DISTINCT token (`apply_all_penalties`, the
@@ -483,8 +518,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   Q4_K / Q6_K a per-256 one with the sub-block scales inside the integer dot (int32 across
   the super-block). The batched matvec runs as one GEMM over the chunk (row blocks across
   the pool, token tiles of 4). Qwen3-0.6B Q8_0 on a 10-core Broadwell: pp512 12.0 -> 2.16 s.
-  Twelve formats: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL (per-32 activation scale), Q4_K,
-  Q5_K, Q6_K, Q3_K, Q2_K, IQ4_XS (per-256). The matvec and the prefill GEMM are graded
+  Thirteen formats: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL (per-32 activation scale), Q4_K,
+  Q5_K, Q6_K, Q3_K, Q2_K, IQ4_XS, IQ3_S (per-256; IQ3_S: one `vpgatherdd` of the eight
+  9-bit-indexed grid words a 32 weights, the sign bits moved onto the activation by
+  `sign_epi8`, the unsigned magnitudes `maddubs`'d, the per-32 scale in the `madd`; aarch64
+  looks the words up and flips the weights' signs for `sdot`). The matvec and the prefill GEMM are graded
   apart (`cpu:w8a8:<fmt>` / `cpu:w8a8_gemm:<fmt>`): a format can win one and lose the
   other. x86 runs a four-row matvec form (one activation load serves four rows;
   `RUSTLLAMA_CPU_ROWS4=0` = one row at a time, only float summation order differs). On x86
@@ -495,10 +533,42 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   layout): IQ4_XS one thread 8.4 -> 11.7 G weights/s. q/k/v and gate/up run as ONE
   multi-matrix call over one quantized activation (`matvec_tensors_multi`, up to 4).
   LOADER RULE: where these kernels run (`q8act::cpu_ok()`), Q5_0 / Q4_1 / Q5_1 / Q2_K /
-  Q3_K / IQ4_XS / IQ4_NL tensors stay raw at every size — the "fits in L3 → dequantize to
+  Q3_K / IQ4_XS / IQ4_NL / IQ3_S tensors stay raw at every size — the "fits in L3 → dequantize to
   F16" rule read 4-6x the bytes per decode and spent ~40 s dequantizing a 4B model.
   Broadwell 10C, Qwen3-4B decode vs llama.cpp: Q2_K 17.7 / 14.4, Q3_K_M 14.2 / 12.7,
   IQ4_XS 13.3 / 10.8, Q4_K_M 12.1 / 12.0, Q4_0 12.5 / 13.6; 0.6B Q8_0 43.8 / 41.6.
+  PACKED PREFILL GEMM (`q8act/pack.rs` x86, `q8act/pack_neon.rs` aarch64;
+  `RUSTLLAMA_CPU_PACK=0` = the row kernels): from 8 tokens, the K-quant and IQ3_S GEMMs
+  (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ3_S, + IQ4_XS on aarch64) decode each L2-sized row
+  block's weights
+  ONCE per GEMM into a per-thread panel in the four-row kernel's register layout (no
+  persistent copy) — the row kernels unpacked every weight again for each 4-token tile
+  (128 times in a 512-token prefill), and on Broadwell the shifts / masks / bit tests share
+  port 0 with the `maddubs` / `madd`. x86: codes unsigned, every offset (Q3_K's −4, Q6_K's
+  −32, the K-quant minimums) a per-16 multiplier of the activation's 16-code int16 sums
+  (four `madd`s a super-block and token, for all four rows), the 6-bit scales pre-widened
+  and pre-broadcast; one
+  `madd` a 32-code group where four `maddubs` fit int16 (Q4_K / Q5_K / IQ3_S), two where
+  they do not. IQ3_S's signed grid values (±1..15) are stored as w + 16 (1..31, unsigned)
+  with −16 · its per-32 scale as the per-16 multiplier, in units of d: its row kernel
+  gathered the eight grid words of a 32 weights for every 4-token tile, the panel once a
+  GEMM. aarch64: signed codes (offsets folded in), `sdot` by element over a 4x4-transposed
+  panel, minimums by `vmlal_n_s16` — or, where the CPU has Armv8.6 `i8mm` (DGX Spark's
+  X925 / A725, Graviton 3+, Apple M2+; `RUSTLLAMA_CPU_I8MM=0` = `sdot`), `smmla`: one
+  instruction a 2-row x 2-token x 8-code block (32 multiply-adds, an `sdot` 16), the panel
+  holding each chunk as rows (0, 1) / (2, 3) x 8 codes and the activation two tokens
+  interleaved eight codes at a time (`Q8Act::qp`, built once per GEMM input where that
+  GEMM runs); a 16-code chunk of four rows x two tokens is four `smmla` + two scale `mla`s
+  (`sdot`: eight + two), and Q2_K / Q3_K take the chunk scale INTO the int8 codes (sc·q <=
+  45; −sc·(q − 4) in [−128, 124] with d negated) — four `smmla`, nothing else. Graded under
+  QEMU (`-cpu max`) against the fair reference, every format; never timed on hardware.
+  One thread, 128 tokens: IQ3_S 3.4x (9.8 -> 33.5 G
+  weight-tokens/s), Q2_K / Q3_K / Q6_K ~1.9x, Q5_K 1.65x, Q4_K 1.3x. Qwen3-4B IQ3_M on the
+  10-core Broadwell: pp128 4.1 -> 1.46 s, pp512 16.6 -> 5.64 s, decode at depth 128 10.2
+  tok/s (llama.cpp 2.55 s / 9.85 s / 6.06). The GEMM is no longer
+  bit-identical to the decode matvec (f32
+  summation order — both are graded vs the fair W8A8 reference, as the CUDA GEMMs vs
+  their MMVQ matvecs).
 - `RUSTLLAMA_CPU_SPIN_POOL=0` — the CPU decode matvecs back on rayon (default:
   `spin_pool.rs`, a persistent pool whose workers spin ~500 us then park, joining an
   epoch per call — rayon's wake-up and join cost ~10 us a call, ~3 calls a layer).
@@ -515,6 +585,15 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (default where head_dim % 32 == 0: `attn_tiled.rs` — the KV group's query rows share each
   64-key tile, two rows a pass, scores / softmax / P·V in registers; decode splits the window
   across threads; AVX2 + NEON; within 1e-5 of the scalar reference).
+- (No env var) **Host RoPE cos/sin cache + row-parallel prefill stages.** The host RoPE
+  (`LlamaModel::rope_rotate_inplace`, every CPU forward) rotates by a per-position
+  `(cos, sin)` slab from `RopeCsCache` — filled 256 positions at a time on first use, kept
+  for the model's life, the per-call kernels' exact expressions (bit-identical; another
+  head_dim, theta / scaling branch or a position past 2^18 falls back) — instead of
+  `head_dim/2` `powf` + `sin` + `cos` on every call, two calls a layer per token. The
+  batched prefills' per-token stages (norms, bias + q/k head norm + RoPE, SwiGLU, residual
+  adds — `prefill_rows_*` in `llama_arch.rs`) fan out across the rayon pool from 8 rows;
+  they ran on one core between GEMMs that use them all.
 - `RUSTLLAMA_SYCL_BLOCK_CHAIN=0` — sync the host once per layer in the SYCL decode block
   again (default: consecutive DENSE layers CHAIN — each block is only submitted, the
   residual stays in the block's slab for the next layer (`hidden_on_sycl` in the forward),
@@ -530,11 +609,69 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_SYCL_MMVQ_ROWS=1|2|4` (rows a work-group, default 2) /
   `RUSTLLAMA_SYCL_MMVQ_NW=1|2|4` (sub-groups a work-group; default 4 for rows of >= 32
   sub-group passes, else 2 — the fixed 4 spent short rows on the barrier + combine) — the
-  SYCL MMVQ decode matvecs (Q4_K / Q8_0 / Q6_K). The decode block runs a one-format q/k/v
+  SYCL MMVQ decode matvecs (Q4_K / Q8_0 / Q6_K). The ten other block formats (Q4_0 /
+  Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q5_K / Q3_K / Q2_K / IQ3_S, block codes 3..12) run one
+  generic sub-group matvec (`RslMmvqGen<lane>`): each format's lane decodes its 8 codes a
+  step with WORD-WIDE masks (a u32 of nibbles, `rsl_u8x4_f`, not a byte loop) into floats
+  plus 1, 2 or 4 scale groups' (scale, offset) pairs, and the dot is Σ_g sc_g·Σ q·a +
+  mo_g·S_g with each group's activation sum S_g computed ONCE as the activation is loaded
+  (the offset / minimum terms cost one FMA a group, not one a weight). K-quant 6-bit
+  scales / mins unpack two at a time from three words (`rsl_kq_scale_min2`). IQ4_XS's
+  codebook comes through the sub-group (lane i holds entry i, each code a
+  `select_from_group`; every lane of a sub-group is in the same super-block) — indexing a
+  constant array was a gather load per code. IQ3_S's lane takes half a 32-group: its qs
+  bytes one 2-byte-aligned word, its 16 sign bits one halfword, each grid word's signs
+  applied as int8 by `rsl_iq3s_sword` — a negative odd magnitude is the byte XOR 0xFE, the
+  four sign bits spread to each byte's bit 0 by one multiply, times 0xFE (no carries); the
+  same word feeds its int8 GEMM form (`RslW8IQ3S`). Qwen3-0.6B IQ3_M on the Iris Xe (it ran
+  the host path before): pp128 5795 -> 226-325 ms, pp512 20965 -> ~1150 ms, decode at
+  depth 16 7.5 -> 14-23 tok/s (llama.cpp SYCL 309-491 ms, 1069-1235 ms, 13.2-13.4). Graded per
+  format by `matvec:<fmt>` (decode block) / `matvecb:<fmt>` (prefill block);
+  fail-closed per format. Iris Xe, Qwen3-0.6B decode at depth 16 vs llama.cpp SYCL
+  (interleaved rounds): Q8_0 33-37 / 27-28, Q4_K_M 43-49 / 32, Q3_K 45.5 / 32, Q2_K 46 /
+  32, IQ4_XS 37-40 / 18. The decode block runs a one-format q/k/v
   as ONE stacked launch (`rsl_mmvq_run3`, the same bits as three), the FFN down
   projection adds straight into the residual (no add pass), and
   `RUSTLLAMA_SYCL_QKV_POST=0` puts the q/k/v bias + head norm + RoPE + mirror writes back
   on up to nine launches (default: one, a work-group per head row).
+  `RUSTLLAMA_SYCL_MMVQ_SWIGLU=0` — the decode gate / up pair, then a silu·up launch again
+  (default: the pair stores `silu(gate) * up` straight from its sums).
+- `RUSTLLAMA_SYCL_PREFILL_BLOCK=0|1` — the SYCL device-resident PREFILL block
+  (`rsl_prefill_block_usm`, `accel::try_prefill_block_sycl_f32`: one DENSE layer over the
+  chunk on the in-order queue — GEMMs, batched qkv post writing the f16 K/V mirror, flash
+  prefill over the mirror, one wait; the residual stays on the device between layers; F32
+  KV; Q4_K / Q8_0 / Q6_K weights plus the ten generic block formats, each where its
+  `matvecb:<fmt>` verdict passed) off / forced. Default: its parity verdict
+  (`attn:dev_prefill_block_sycl`, `tune --validate-kernels`) AND its perf verdict
+  (`prefill:dev_resident_block_sycl`, `tune --dev-prefill`, build-stamped — re-run both
+  after a rebuild). Its flash prefill is a work-group of 16 sub-groups of ONE kv head (G
+  heads x 16/G positions) staging each 16-key K/V tile once in SLM.
+  `RUSTLLAMA_SYCL_W8A8=0|1` — the block's GEMMs on f32 activations again / force int8
+  for every format (default, PER FORMAT: Q4_K / Q8_0 / Q6_K from the
+  `attn:dev_prefill_block_w8a8_sycl` verdict — LOSSY, the layer graded vs the f32 path
+  fed the same int8-round-tripped activations, AND faster — and each of the ten generic
+  formats from its own `gemm:w8a8_sycl:<fmt>` verdict, the GEMM vs the fair W8A8
+  reference AND faster than its f32 tiled GEMM; `sycl_prefill_w8a8_codes`, bit c = block
+  code c, passed to C++ in flag bits 8..20). Every format has an int8 form
+  (`RslW8*`: a word of four int8 codes + per-32 or per-16 scales and offsets; Q2_K's
+  per-16 minimums take per-16 activation sums the staging computes in-kernel, `MIN16`,
+  one dp4a against 0x01010101 + two sub-group XOR shuffles; Q3_K / Q2_K take each 16's
+  scale INTO the int8 codes as the CUDA raw-block GEMMs do — Q2_K sc·q <= 45, Q3_K the
+  negated 6-bit scale times q − 4 by one multiply-add on the packed word — so no per-16
+  fold sits in the dot loop: Q2_K's kernel had spilled 1280 bytes a thread and its
+  k / v / o / down GEMMs ran 44% slower than Q3_K's, in-model pp512 ~1260 -> ~990 ms;
+  `-DRSL_W8_ABSORB=0` the per-16 fold): activations
+  quantized per 32 (`rsl_quant_act_q8_nowait`, a K-quant min term from the same codes),
+  weights' int8 codes staged in SLM, `dp4a` dots through IGC's `__builtin_IB_dp4a_ss`
+  (`sycl::ext::oneapi::dot_acc` is NOT lowered to dp4a: 568 vs 934 G dots/s). Qwen3-0.6B
+  Q8_0 on an Iris Xe vs llama.cpp SYCL: pp512 1530 (host path) -> 1126 (block) -> ~500 ms
+  (W8A8) (llama.cpp 763), pp128 424 -> 304 -> 149 (193).
+  **GOTCHA (IGC, oneAPI 2026.0):** a constant zero-VECTOR store into SLM
+  (`tile[c] = sycl::vec<uint16_t, 8>(0)`) in ANY kernel made every SLM kernel of
+  `rsl_kernels.cpp` 4-6x slower, even ones that never ran it (the flash prefill was 19 ms
+  a layer, 1.8 in a microbench). A select (`in ? v : U(0)`) and constant tables are fine.
+  If a kernel is slower in the module than alone, compile it into a microbench WITH its
+  module neighbours and bisect.
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.
@@ -581,13 +718,26 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   launches: deferred without the bounce, pp2048 was 104 ms). Qwen3-0.6B Q8_0 on an RTX
   3070 Ti, both on vs both off: pp128 7.85 -> 5.65 ms, pp512 23.6 -> 18.4 (llama.cpp
   19.4), pp2048 71.6 -> 67.7 (77.8).
+  `RUSTLLAMA_PREFILL_KV_DRAIN_THREADS=<n>` — the bounce-to-slab row copies' helper threads
+  besides the drain worker (default 3, `CopyCrew`; 0 = the worker copies alone). A K or V
+  half of 256 KB or more is cut by byte range across every head's row (any head count),
+  the worker taking one slice; own threads, not rayon's (the drain is joined by a forward
+  that may run on a rayon worker). One thread copied into pageable memory at ~5 GB/s on
+  the 1.8 GHz Xeon: at 512 tokens of Qwen3-0.6B a layer's 2 MB drain outlasted the layer's
+  kernels, and the next layer, which joins it before launching its attention half, left
+  the GPU idle ~114 us a layer (nsys: 3.2 ms of an 18.9 ms prefill, our kernels 1.7 ms
+  FASTER than llama.cpp's). 0 -> 3, with the prefill graphs: 0.6B pp512 18.3 -> 16.0 ms
+  (llama.cpp 18.1-19.7), pp2048 75.5 -> 71.4 (77.1); Qwen3-4B (never drain-bound) unchanged.
 - `RUSTLLAMA_PREFILL_LAST=0` — prefill the prompt minus its last token and run that token
   through a decode forward to get the first completion token (default: where the batched
   contiguous prefill applies it takes the whole prompt and the first token is sampled from
   its logits — one full weight pass less per request, ~6 ms off time-to-first-token for a
   4B model; `RequestStats.first_token_from_prefill` / `decode_forwards()` keep decode
   rates honest). `model bench`'s prefill figure then covers all N prompt tokens, as
-  llama-bench's ppN does.
+  llama-bench's ppN does — AND that token's LM head, which llama-bench's ppN never runs (its
+  prompt runs compute no logits; nsys: the 151936-row head appears once, in its warmup):
+  ~0.57 ms of Qwen3-4B's prefill on an RTX 3070 Ti (Q6_K head). `model bench --no-head`
+  skips it (zero logits; `accel::set_bench_prefill_no_head`) — compare THAT with ppN.
 - `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` — run the large single-row CUDA matvec (the decode LM
   head, ~152K rows) as one kernel + one pageable download again (default: 4 row-chunk
   kernels, each chunk's 150 KB copied on the side stream into page-locked memory while
@@ -599,7 +749,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_DECODE_FUSE_QKV_POST=0` — run the CUDA decode step's q / k head-norm + RoPE
   and the V mirror write as three launches again (default where both norms exist and the
   K write is folded: one `qkv_norm_rope_scatter_dpos` launch — q heads, k heads writing
-  the f16 K mirror row, v rows into the V mirror; the same values).
+  the f16 K mirror row, v rows into the V mirror; the same values). A model with NO head
+  norms (Llama, Mistral, Qwen2) runs its twin, `qkv_rope_scatter_dpos`: q / k RoPE and both
+  mirror rows in one launch where there were four (two RoPE, two scatters, ~1.1-1.4 us
+  each); any q|k|v bias is still its own add before it. Llama-3.2-3B decode at depth 512
+  201.2 -> 204.5 tok/s (llama.cpp 203.0), the same greedy text.
 - `RUSTLLAMA_DECODE_KV_SCATTER_ASYNC=0` — scatter that drained K/V into the host caches
   in line again (default: f32 / f16 host slabs are written on the drain helper while the
   next pipeline stage and the LM head run — only `hidden` is copied before the step
@@ -622,18 +776,33 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `matvec:q5_k_mmvq_multi`). Qwen3-4B Q5_K_M decode 21.8 -> 144.9 tok/s (llama.cpp 142.6),
   140.2 at depth 512 (140.0).
 - `RUSTLLAMA_GEMM_Q5K=0` — Q5_K prefill on the batched f32 matvec again (default on
-  sm_80+: the Q4_K int8 tensor-core GEMMs instantiated for Q5_K — register-direct to 48
-  tokens, warp-specialized + stream-K past that, q/k/v and gate/up grouped with the SwiGLU
+  sm_80+: the Q4_K int8 tensor-core GEMMs instantiated for Q5_K — register-direct to 32
+  tokens (`RUSTLLAMA_GEMM_Q5K_REG_MAX_N=<n>`; its 24-token chunks lost to the warp-specialized
+  kernel at 40 / 48: 17.3 -> 14.6 ms, 18.0 -> 14.2), warp-specialized + stream-K past that,
+  q/k/v and gate/up grouped with the SwiGLU
   epilogue — the fifth bits staged next to the nibbles and OR'd in as each MMA operand is
   built: 0..31, the same int8 dot and fold). LOSSY (int8 activations): verdict
   `gemm:q5_k_w8a8_tc`, graded vs the fair W8A8 reference across batch sizes AND faster than
   the matvec (2048x4096: 8 tokens 1.01 -> 0.027 ms, 512: ~58 -> 0.23 ms). In the
   register-direct kernel the qh pieces ride a super-block ahead in registers, except in
-  the token-chunked forms (25..48 tokens), where they go straight into the warp's slab by
+  the token-chunked forms (25..32 tokens), where they go straight into the warp's slab by
   cp.async (the 24-token-chunk form spilled 44 bytes, 12 with it; 32 tokens 13.5 -> 12.9
-  ms) — everywhere else cp.async cost (8 tokens 8.8 -> 10.7). Qwen3-4B Q5_K_M vs llama.cpp:
-  pp8 8.83 / 8.70 ms, pp16 9.4 / 9.9, pp32 12.9 / 13.5, pp128 23.9 / 30.2, pp512 86.9 /
-  85.6, pp2048 361 / 358; pp24 (11.7 / 10.3) and pp48 (18.2 / 15.65) still behind.
+  ms) — everywhere else cp.async cost (8 tokens 8.8 -> 10.7). At one and two token fragments
+  the producer lanes store the qh words TRANSPOSED (`RSL_Q5_QHT`, `rsl_q5t_pack`: a word per
+  row, t4 and sub-block quad, byte b = the low word's bits 4p..4p+3 | the high word's) so a
+  fifth bit is one shift + mask off a word the lane loads once a super-block (`rsl_q5t_bit4`),
+  not a select of two words and a shift a pair; same bits (9728x2560 / 2560x9728 / 6144x2560 /
+  2560x4096, us: 8 tokens 54.4 / 59.6 / 40.4 / 32.2 -> 53.1 / 58.0 / 36.0 / 31.6). Not at three
+  fragments: at 255 registers every qh variant tried there spilled (56-80 bytes, 20 tokens 68.8
+  -> 73.5-77.7 us). Qwen3-4B Q5_K_M vs llama.cpp (`--no-head`, ms): pp8 8.05 / 8.68, pp16 8.66
+  / 9.58, pp32 11.51 / 13.23, pp33 13.02 / 13.94, pp40 13.07 / 14.30, pp48 13.30 / 15.31, pp128
+  23.26 / 30.01, pp512 85.85 / 86.03. At 17..24 tokens Q5_K runs as a RAW-BLOCK format of the
+  int8 register-direct GEMM instead (`RSL_W8_Q5K`: each lane decodes its octet of a 128-weight
+  chunk's four sub-blocks into the warp's slab, folded as Q4_1's with the sub-block's -dmin * m
+  times the activation sums; float order only; `RUSTLLAMA_GEMM_Q5K_RAW=0` = the Q4_K kernel's Q5
+  form): 9728x2560 at 24 tokens 70.9 -> 67.6 us; pp20 10.92 -> 10.49 ms, pp24 11.21 -> 10.84
+  (llama.cpp 9.83 / 9.98) — still behind: at three fragments either form is register-bound
+  (67.6 us vs Q4_K's 52.1 for 22% more bytes). At one / two fragments the raw form lost 10-30%.
 - `RUSTLLAMA_QX_MMVQ=0` — the decode matvecs of the formats with no MMVQ kernel of their
   own (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K / IQ3_S) on the row-dot kernels
   again (default: one generic MMVQ family over the raw blocks, `RslGen<FMT>` — the Q4_K
@@ -665,15 +834,53 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   -> 175.0 -> 179.2 / 172.9 (169.2 / 165.2). 4 rows lost with 4 warps (Q2_K 169 vs 181 at 2
   rows: the K = 2560 imbalance costs twice per block) and won with 5; a persistent IQ3_S
   grid (one staging a block for many row groups) lost (152.3 -> 149.8, a barrier a round).
+- `RUSTLLAMA_QX_W8A8=0|1` — the Q3_K / Q2_K / IQ3_S decode matvecs on the f32-activation
+  bodies above again / force int8 (default, PER FORMAT: the `matvec:gen_w8a8:<fmt>` verdict —
+  LOSSY, graded vs a fair reference with the activation round-tripped through int8 at one
+  scale per 128, the fused q/k/v + gate/up, the accumulating down and the mixed Q4_K / Q5_K-v
+  launch bit-identical to their separate matvecs, AND >=3% faster summed over the decode
+  shapes with none >2% slower; fail-closed). The f32 bodies spent ~4.5 instructions a weight
+  (PRMT + FFMA a weight, the scale and code unpacking around them — Qwen3-4B Q2_K's 2560x9728
+  Q3_K down ran at ~330 GB/s). Here the activation is quantized once a launch group
+  (`rsl_gen_q128_kernel`: a warp a 128, scale max-abs / 127), and a thread's 16 weights of a
+  super-block all lie in one 128-element half, so its whole share is ONE integer dot — DP4A
+  over the codes as bytes, the sub-block scales inside the integer sum, one float fold a row a
+  super-block. Q3_K: each plane's codes as value + 4 (the hmask bit into bit 2), the -4 a DP4A
+  of the activation against -4 bytes shared by the rows, the 6-bit scale an IMAD, the -32 of
+  every scale folded once; its 110-byte blocks are 2-byte aligned, read as ALIGNED words
+  funnel-shifted by the phase (8 loads a row where 16-bit pairs were 11). Q2_K: the 2-bit
+  codes times their 4-bit scale in the packed word (bytes <= 45, no carries) DP4A'd into one
+  sum, the minimums against int16 pairs of the plane sums by two DP2As. IQ3_S: the grid
+  staged raw (odd magnitudes as bytes), a negative value XOR 0xFE. Every row's words are
+  requested before any is used. Where K / 256 >= 16 (the FFN down, o at K = 4096) Q3_K runs
+  8 threads a super-block instead of 16 (`T8`: 32 weights a thread, warps a block 4..8 by
+  the fewest idle super-block slots; K alone picks the layout, so fused and separate launches
+  stay the same bits): o 14.5 -> 12.1 us, down 30.3 -> 25.2 (llama.cpp 12.0 / 23.2).
+  `RUSTLLAMA_QX_W8A8_ROWS=1|2|4` sets the standalone rows (T8 default 2). Qwen3-4B decode
+  d0 / d512 vs llama.cpp: Q2_K 185.8 / 179.4 -> 206.3 / 197.5 -> (T8, its Q3_K tensors) 216.6
+  / 206.8 (194.3 / 189.2), IQ3_M 150.1 / 145.2 -> 173.5 / 166.9 (157.4 / 154.2), Q3_K_M
+  171.8 / 166.7 -> 184.8 / 178.1 (157.1 / 153.7).
 - `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K
   prefill on the batched matvec again (default on sm_80+, K % 256 == 0 — Q3_K / IQ3_S: % 512: int8 tensor
   cores straight off the GGUF blocks, each kernel decoding them into its int8 slab as it
-  stages — NO repacked copy; register-direct to 48 tokens, warp-specialized + stream-K
-  past that). Q4_1 / Q5_1's `m` is folded as `m * xs * (sum of the int8 activations)` from
+  stages — NO repacked copy; register-direct to 32 tokens, 25..32 in ONE pass of four 8-token
+  fragments a warp (no spill; two 16-token chunks each decoded every weight — one layer of
+  Qwen3-4B at 32 tokens, us: Q4_0 276 -> 235, Q3_K 349 -> 269, IQ3_S 350 -> 278, IQ4_XS 294 ->
+  251, and Q4_1 / Q5_0 / Q5_1, which had stopped at 24 for the warp-specialized kernel, 358 ->
+  300 / 353 -> 258 / 387 -> 319; `RUSTLLAMA_GEMM_RAW_CF4=0` the chunks again, those three back
+  to 24) — `RUSTLLAMA_GEMM_RAW_REG_MAX_N=<n>` moves all; 48 tokens 19.0 -> 16.0 ms on the
+  warp-specialized kernel for Q4_0, 18.7 -> 16.3 for Q2_K —
+  warp-specialized + stream-K past that). Q4_1 / Q5_1's `m` is folded as `m * xs * (sum of the int8 activations)` from
   the quantizer's per-32 sums (the Q4_K min term); Q3_K's per-16 scale goes INTO the int8
   (the scale NEGATED times the signed 3-bit value stays in [-128, 124]; un-negated it
   reaches +128 at the quantizer's extreme scale), so its fold is the 32-weight formats'
-  with `-d`. IQ3_S: a grid gather (the grid staged in shared memory each block) and a sign
+  with `-d`; four of those int8 come from ONE multiply-add — `128 + S * (u - 4)` is in [0,
+  252] for every scale and code, so `u * S + (128 - 4S) * 0x01010101` on the packed codes
+  (negative S too, mod 2^32) has every byte exact with no carry between them, and XOR 0x80
+  each makes it signed (it was two 16-bit-lane multiplies and a permute; the four groups'
+  scales come a byte each from two permutes): same bits, Q3_K 5-10% faster at every batch
+  size (9728x2560, us: 8 tokens 53.3 -> 48.2, 24: 65.4 -> 60.2, 40: 96.2 -> 89.1, 512: 458
+  -> 427). IQ3_S: a grid gather (the grid staged in shared memory each block) and a sign
   XOR give int8 in [-15, 15], IQ4_XS's per-32 scale shape. Q2_K: the int8 is sc * q (<= 45,
   fold scale d) and its per-16 minimums take a SECOND MMA a sub-block — A = each row's group
   minimum copied into every byte of the group's operand registers, its integer dot folded
@@ -695,10 +902,65 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   K-split boundary's memory sectors are read twice a wave apart (the IQ4_XS gate at 5
   splits read 18.9 MB of DRAM for 13.2 MB of weight), so the register-direct kernel keeps
   TWO chunks' raw words in flight for IQ4_XS at one / two token fragments and splits K
-  less (4 blocks per SM at <= 8 tokens; the 32-weight-block formats 8 per SM at one / two
-  fragments): IQ4_XS pp8 10.70 -> 8.23 ms (llama.cpp 7.59), pp32 13.9 -> 13.35; Q4_0 pp16
-  11.42 -> 10.77, pp32 14.35 -> 13.83. `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS` overrides the split
-  target here too.
+  less (4 blocks per SM — the 32-weight-block formats at one / two fragments too, whose 8
+  had only been measured against 20: 4-shape sums 3-6% faster, and Qwen3-4B Q4_0 pp16 had
+  been 9.19 ms, slower than pp20's 8.56; it was 20
+  at <= 8 tokens for Q3_K / Q2_K / IQ3_S, 9728x2560 Q3_K at 8 tokens 76 -> 67 us, and 5
+  past 8 tokens, the 2560-row shapes at 32 tokens IQ4_XS 79 -> 67 us, Q3_K 81 -> 73, Q2_K
+  85 -> 75): IQ4_XS pp8 10.70 -> 8.23 ms (llama.cpp 7.59), pp32 13.9 -> 13.35; Q4_0 pp16
+  11.42 -> 10.77, pp32 14.35 -> 13.83.
+  (No env var; `-DRSL_RAW_CL=0` A/B build) The 32-weight-block formats at one / two token
+  fragments and Q2_K at one take their weights through a COALESCED loader (CL,
+  `rsl_w8raw_cl`): each step the warp loads its 32 rows' next 256 weights as whole 16-byte
+  pieces into a raw slab (a row every 16 * pieces bytes, its window at the global address's
+  phase mod 16, so the formats' word loaders read the slab exactly as they read memory; a
+  piece only where it starts inside the row's window — none past the matrix's last 16-byte
+  granule; the weight must be 16-byte aligned, else the warp-specialized kernel), the next
+  step's pieces requested before this one's two chunks are decoded from the slab. Each lane
+  had loaded its own 18-24-byte blocks as 5-6 words, every one touching its 8 rows' 3-4
+  sectors (ncu, Q4_0 9728x2560 at 8 tokens: 2.91M L1 sectors vs the Q4_K kernel's 0.92M for
+  the same bytes, DRAM 55% busy vs 71%). Bit-identical. 4-shape sums, us: 8 tokens Q4_0
+  175 -> 157, Q4_1 194 -> 172, Q5_0 195 -> 176, Q5_1 209 -> 185, IQ4_NL 180 -> 159, Q2_K
+  148 -> 143; 16: Q4_0 189 -> 174, Q5_0 207 -> 197, IQ4_NL 192 -> 181. Not at three
+  fragments (the pieces' registers: spills) nor IQ4_XS / Q3_K / IQ3_S (2-25% slower: their
+  lanes already read a row's contiguous bytes; decode bounds them). With the 4-a-SM split:
+  Qwen3-4B Q4_0 pp8 8.21 -> 7.02 ms, pp16 9.19 -> 8.11 (llama.cpp 10.04 / 10.01).
+  **GOTCHA (ptxas, sm_86): every global load of these kernels shares ONE dependency barrier
+  (SASS control bits: all LDGs write SB5, consumers wait for it to drain).** So a prefetch only
+  overlaps if nothing consumes a load between its issue and its data's use: the chunk's first
+  MMA, waiting for its hoisted activations, also waited for the next chunk's weights requested
+  just before it — a full DRAM latency a chunk (ncu, Q3_K 9728x2560 at 24 tokens: that one
+  IMMA 20% of all stall samples; ~/mb/sbdec.py decodes the bits from `cuobjdump -sass`). Fixes,
+  all bit-identical (`-DRSL_RAW_DPF=0` / `-DRSL_RAW_DPFC=0` / `-DRSL_RAW_CLA=0` A/B builds):
+  CLA — CL's pieces by cp.async straight into the raw slab (its own wait group), the next
+  step's issued once both chunks' words are in registers; CL now runs wherever CL + CLA
+  measured faster (`rsl_w8raw_cl` / `rsl_w8raw_cla`: the 32-weight formats and Q2_K at one /
+  two fragments, IQ4_XS at one, IQ4_NL / Q2_K at three). 4-shape sums, us, shipped -> CLA: 8
+  tokens Q4_0 157 -> 145, Q4_1 171 -> 153, Q5_0 176 -> 163, Q5_1 185 -> 171, Q2_K 143 -> 125,
+  IQ4_XS 164 -> 152; 16: Q4_1 207 -> 178, Q5_0 196 -> 178, Q5_1 217 -> 199. DPFC (IQ4_NL at
+  two fragments, CL through registers): the next step's pieces after the second chunk's first
+  MMAs, 180 -> 168. DPF (the per-lane loaders, `rsl_w8raw_dpf`): the next chunk's weights
+  after sub-block 0's first MMA, predicated on its result so ptxas cannot hoist them back —
+  repacked Q8_0 / Q6_K at three fragments 230 -> 216 (2560x9728 77 -> 68), Q5_K 229 -> 225,
+  Q3_K at two 183 -> 180, IQ4_XS / Q2_K at four. Each moves register allocation, so each is
+  per (format, fragments) where it won. (Lost: L2 prefetch, 5-40%; next chunk's activations
+  into a second register set, `RSL_RAW_XP`; cp.async for the Q4_K kernel's super-blocks, 8-40%.)
+  `RUSTLLAMA_GEMM_Q4K_REG_BLOCKS` overrides the split target here too. Each chunk's first
+  sub-blocks' ACTIVATION operands (B, per-32 scales, sums) are requested at the chunk's top,
+  before its decode (`HS`, per instantiation): at the 6 warps an SM these launches have,
+  loaded at use every sub-block's first MMA waited on L2 (ncu: long_scoreboard on the
+  IMMAs' B registers), and whether nvcc hoisted them itself swung 15% with unrelated edits.
+  Microbench sums over the three Qwen3-4B shapes: 24 tokens Q3_K 210 -> 177 us, IQ4_XS
+  205 -> 162, IQ3_S 202 -> 180; 8 tokens Q3_K 182 -> 147; 16 tokens Q4_1 209 -> 180 (not
+  Q2_K at 16, nor the token-chunked 25..32 form but for Q4_0).
+  The register-direct fold is `cacc += xscl * dw * d` with no zero term (`+ (AFF ? t : 0)`
+  left an FFMA with 0 and an FADD in every non-AFF instantiation, 6-7% of the instructions),
+  and for Q3_K / Q2_K, whose fold scale is one a super-block, each sub-block adds `xscl * d`
+  into a chunk sum that the scale (Q2_K: and -dmin) multiplies ONCE a chunk (`FSC`; not
+  Q2_K's two-fragment form, where it cost 14% — 142 vs 168 registers, codegen). Float
+  summation order only, graded by the same probe. Microbench 9728x2560 / 2560x9728 /
+  6144x2560, us: Q4_0 16 tokens 65.6 / 62.1 -> 62.2 / 58.4; Q2_K 8 tokens 44.9 / 48.1 / 33.3
+  -> 42.9 / 46.1 / 32.0, 24 tokens 60.9 / 64.6 / 42.5 -> 58.2 / 61.6 / 41.2.
   `RUSTLLAMA_GEMM_RAW_SWIGLU=0` — gate and up as two launches + `silu_mul` again (default:
   ONE warp-specialized launch holding the same rows of both, storing `silu(gate) * up` and
   — under the quant hold — int8-quantizing it for the down projection; bit-identical;
@@ -708,6 +970,41 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   what bounded these kernels; the wide tile has the same MMAs a round on half the rows, and
   each weight is decoded once per 128 tokens; same bits): IQ4_XS pp512 92.9 -> 85.8 ms,
   pp2048 397 -> 372.5; Q3_K_M 92.2 -> 83.6, 383 -> 355; Q4_0 78.5 -> 76.2, 336 -> 323.
+  (No env var) In a batch's part token tile the warp-specialized producers (these, the
+  Q4_K / Q5_K and the int8-repack kernels) ZERO-FILL the pad tokens' activation copies (cp.async src-size 0, `rsl_ws_padz`) instead of clamping
+  them to the last token: clamped, every SM's pad copies of a round hit ONE 128-byte line —
+  one L2 slice — and the producers, which wait on their copies right after the decode,
+  stalled there, so 33..48 tokens cost MORE than 64 (9728x2560, us: Q4_0 87.8 at 40 vs 73.1
+  at 64 -> 71.8; IQ4_XS 104.0 vs 89.2 -> 81.5). Same bits. In-model 40 / 48 tokens: IQ4_XS
+  14.41 / 14.20 -> 13.33 / 13.62 ms (llama.cpp 13.06 / 13.51), Q4_0 12.19 / 12.03 -> 11.61 /
+  11.69; Q5_K_M pp33 / pp40 14.13 / 13.86 -> 13.14 / 13.06 (13.94 / 14.30). The rebuilt
+  producer loops also run pp512 faster: IQ4_XS 76.5 -> 72.3 (73.6), Q4_0 74.8 -> 71.5, Q4_K_M
+  79.9 -> 78.4 (83.0).
+  **GOTCHA (nvcc):** `#pragma unroll` is a request. nvcc 12.4 left the WS consumer's
+  row-fragment fold loop ROLLED in the Q4_1 / Q5_1 instantiations, so the MMA results and
+  accumulators went to a 320-byte stack frame: 10x slower (789 vs 80 us, 2560x9728 at 40
+  tokens), and those tensors sit inside every Q4_0 model. The fold now unrolls by
+  `rsl_static_for` (a template recursion, each index a constant) — no request to ignore.
+  After a kernel edit, check `cuobjdump -res-usage <obj> | grep STACK:[1-9]`, and measure
+  with the release toolkit (13.x): 12.4 builds of the same source ran the raw-format
+  register-direct GEMMs 5-14% slower.
+- `RUSTLLAMA_GEMM_REG_SK=0|1` — the Q3_K / Q2_K / IQ3_S register-direct prefill GEMM at 9..24
+  tokens (IQ3_S: 8..24) as planned (unsplit / K-split) again / STREAM-K at every shape (default:
+  stream-K where a matrix has at least six 256-weight units a warp — on Qwen3-4B the gate / up
+  and down projections). The kernel's `SK` form runs about two warps a warp scheduler
+  (`RUSTLLAMA_GEMM_REG_SK_WARPS=<n>` a SM, default 8) and lays the 32-row tiles' K-loops end to
+  end, split evenly over them; a warp's range is the end of one tile and / or the start of the
+  next, and a split tile's pieces join as the warp-specialized stream-K tail's do (the last to
+  arrive sums them in piece order: deterministic, only float order changes). The unsplit gate
+  was 304 warps on 192 schedulers, the 4-way-split down 320. Microbench 9728x2560 / 2560x9728 at
+  24 tokens, us: Q3_K 60.1 / 61.1 -> 56.1 / 57.1, Q2_K 56.0 / 59.1 -> 51.6 / 53.1, IQ3_S 65.0 /
+  66.7 -> 62.4 / 62.8; the smaller matrices (k / v: one unit a warp, ten pieces to join) and the
+  other formats (~250 registers or two chunks in flight) lost, so they keep the plan. Qwen3-4B
+  (`--no-head`, ms): Q3_K_M pp16 / 20 / 24 8.08 / 8.82 / 9.14 -> 7.97 / 8.79 / 9.08 (llama.cpp
+  7.97 / 8.64 / 8.80), Q2_K 7.64 / 8.34 / 8.68 -> 7.49 / 8.24 / 8.51, IQ3_M pp8 7.66 -> 7.56,
+  pp24 9.83 -> 9.72. Not Q3_K / Q2_K at 8 tokens: the down projection's K-split reduce it saves
+  is folded into the residual add in the model (Q2_K pp8 5.98 -> 6.16). `doctor --cuda-parity`
+  grades it forced at its own shapes (`gemm:raw_w8a8_tc`).
 - `RUSTLLAMA_GEMM_Q80_INT8_PATH=0` — every Q8_0 prefill GEMM on the 64x128 int8 kernel
   again (default on sm_80+ where the int8 repack exists and K % 256 == 0: the ladder the
   Q6_K tensors' int8 repack path runs — register-direct to 48 tokens, K-split staged to
@@ -716,8 +1013,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   pp8 11.3 -> 3.2 ms, pp32 12.1 -> 3.8, pp128 11.1 -> 7.9, pp2048 ~87 -> 71.2 (llama.cpp
   3.5 / 4.5 / 8.4 / 77.5). Q8_0 prefill still keeps the repacked second copy of the
   weights.
-- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep prefill batches of 48 tokens or fewer on the staged
-  short-batch Q4_K GEMM (default on sm_80+: the register-direct kernel — independent
+- `RUSTLLAMA_GEMM_Q4K_REG=0` — keep short prefill batches (Q4_K: to 32 tokens, the Q6_K
+  repack: 48) on the staged short-batch GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
   block barriers, each row's next super-block header prefetched with its nibbles, one warp
   per block; 15.7 -> 8.0 ms for an 8-token prefill of Qwen3-4B on an RTX 3070 Ti).
@@ -734,7 +1031,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   the weights in L2 (33 tokens 15.42 -> 12.77 ms vs the 64-token kernels, 40: 15.79 ->
   13.72, 48: 15.23 -> 14.73; four fragments lost: the Q4_K kernel spills, and even the
   non-spilling Q6_K one was slower); `RUSTLLAMA_GEMM_REG_MAX_N=<n>` lowers the 48-token
-  limit (past it the 64-token warp-specialized kernels win). Each
+  limit (past it the 64-token warp-specialized kernels win). Q4_K stops at 32 since the
+  warp-specialized kernel's 3-fragment consumers (`RUSTLLAMA_GEMM_WS_CF3`): one pass over the
+  weights beat the two chunks at 33..48 (Qwen3-4B Q4_K_M `--no-head`, ms: 33 tokens 11.23 ->
+  10.65, 40: 12.05 -> 10.84, 48: 12.99 -> 11.01; 9728x2560 at 48 tokens 91.1 -> 71.7 us) —
+  `RUSTLLAMA_GEMM_Q4K_REG_MAX_N=<n>` moves that limit (48 again where WS_CF3 or the
+  warp-specialized kernel is off). Each
   warp's slab is just its 32 rows and the weight / header loads skip L1
   (`ld.global.nc.L1::no_allocate`): the old 9 KB block made the driver carve 100 KB of
   shared memory and leave L1 28 KB, too little for the activations every warp re-reads
@@ -745,7 +1047,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   ends each super-block's basic block with a never-taken branch on a kernel argument
   (`RUSTLLAMA_GEMM_REG_FENCE=<mask>`, default 6) so the scheduler stops pulling the next
   super-block's loads up into this one — at 255 registers that spilled. Same bits; 8 tokens
-  7.65 -> 7.49 ms, 20: 10.27 -> 9.30, 24: 10.65 -> 9.63. (SSC at two fragments LOST — no
+  7.65 -> 7.49 ms, 20: 10.27 -> 9.30, 24: 10.65 -> 9.63. A sub-block is ONE m16n8k32 MMA a
+  token fragment (the lane's 8 bytes of each row as its four A registers), not two chained
+  m16n8k16 (the same integer dot; 1-3% at 24-32 tokens), and Q5_K at one / two fragments
+  reads its rows' qh words once a super-block, not once a pair (32 tokens: 9728x2560 83.3 ->
+  78.8 us; at three they spill). (SSC at two fragments LOST — no
   spill there to remove, and the scale reads land on the critical path; cp.async of the
   weights a K-tile at a time was 30% slower — 32 bytes of each of 16 rows a request is ~4x
   the cache-line lookups of whole-row loads, and the activation loads queued behind them; an
@@ -757,11 +1063,19 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   round per 256-weight super-block with batched vector loads, next-round weight prefetch,
   token tiles on grid x so the blocks sharing a weight tile read it from DRAM once;
   bit-identical; Qwen3-4B on an RTX 3070 Ti: 512 tokens 133.9 -> 111.6 ms, 2048 564 -> 480).
-  `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 30-token threshold.
+  `RUSTLLAMA_GEMM_Q4K_SB_MIN_N=<n>` moves the 30-token threshold. A SINGLE Q4_K matrix (o, a
+  Q4_K FFN down) past the register-direct kernel's batches takes it too — up to 64 it ran
+  the staged 64-column kernel (`RUSTLLAMA_GEMM_Q4K_PART_MAX_N`, now the register-direct
+  limit), a third slower
+  (64 tokens, us: 2560x4096 73.6 -> 48.5, 2560x9728 135.6 -> 85.8): Qwen3-4B Q4_K_M pp64
+  14.15 -> 12.47 ms (llama.cpp 17.09).
   `RUSTLLAMA_GEMM_Q6K_SB=0` / `_SB_MIN_N` are the same switches for the Q6_K tensors'
   GEMM (the int8 repack path; default from 129 tokens; 512 tokens 110.7 -> 106.7 ms) —
   now behind `RUSTLLAMA_GEMM_Q6K_WS=0` / `_WS_MIN_N`: the warp-specialized int8 kernel
-  takes every Q6_K batch past the register-direct kernel's 48 tokens (128: 24.6 -> 22.8).
+  takes every Q6_K batch past the register-direct kernel's 48 tokens (128: 24.6 -> 22.8), and
+  from 33 tokens where the weight has 2048+ rows to fill its 128-row tiles — 33..48 tokens
+  were two register-direct passes over the weights (us, 48 tokens: 2560x9728 107.5 -> 81.9,
+  2560x4096 50.5 -> 44.9; a 1024-row attn_v keeps them, 21.9 vs 27.5). Q8_0 the same.
 - `RUSTLLAMA_GEMM_Q4K_WS=0` — run those long-batch Q4_K launches on the super-block-round
   kernel instead of its WARP-SPECIALIZED successor (default on sm_80+: 4 producer warps only
   stage — cp.async + scale decode — and 8 consumer warps only compute, handing 3 stage
@@ -778,6 +1092,17 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   61.8 -> 60.2, pp512 83.6 -> 81.0, pp640 103.1 -> 101.1. A 2/3-full last wave gained nothing
   (it already runs faster per tile, fewer SMs contending) and the stream-K blocks in the
   whole-tile kernel cost its loop code, hence a separate `SK = true` instantiation and launch.
+- `RUSTLLAMA_GEMM_WS_CF3=0` — keep the 4-fragment consumers on a batch of 33..48 tokens
+  (default: in every warp-specialized int8 GEMM's 128x64 tile — Q4_K / Q5_K, the Q6_K / Q8_0
+  int8 repack, the raw formats, SwiGLU launches included — at most 48 tokens give each
+  consumer warp 3 token fragments, token groups 0..23 and 24..47, instead of 4, groups 0..31
+  and 32..63: the MMAs and folds past token 48 were all pad, a 40-token batch spending 3/8 of
+  them there. `CFT` template argument; every element's fold is unchanged, the same bits).
+  Which side bounds these kernels (9728x2560 at 40 tokens, us, the producers' decode or the
+  consumers' MMAs stubbed out): Q2_K's consumers alone 100 of 107 — its minimum-term MMA
+  doubles their work — Q3_K / IQ4_XS about even (61-66 each alone, 82-89 together). Microbench
+  9728x2560 at 40 tokens: Q2_K 107.3 -> 87.7, Q3_K 89.2 -> 80.1, IQ4_XS 81.4 -> 75.5, IQ3_S
+  92.5 -> 86.2, Q4_0 72.0 -> 67.5, Q5_K 89.2 -> 80.2, Q6_K (repack) 76.6 -> 71.8.
 - `RUSTLLAMA_GEMM_Q4K_GROUP=0` — one prefill GEMM launch per Q4_K matrix again (default:
   where the super-block kernel runs, q/k/v that are Q4_K go in one launch and gate + up
   in one launch whose blocks hold the same 64 rows of both and store `silu(gate) * up`
@@ -799,6 +1124,61 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   — `gemm_arm_defer_reduce` — and the residual add, or add + RMSNorm after o, sums the
   partials as it reads them: one launch less per projection, the same bits, graded by
   `fused:defer_reduce`; 8 tokens 8.05 -> 7.96 ms, 16: 9.22 -> 9.06).
+- Launch-count fusions of the CUDA prefill block, all bit-identical (graded by
+  `fused:qkv_defer_quant`). Why: on Ampere each stream launch leaves the GPU ~0.65 us idle
+  before the next kernel starts (nsys, every gap the same whatever the kernels), ~720
+  launches in a 24-token prefill of a 36-layer model = 0.45 ms of a 9.6 ms prefill.
+  `RUSTLLAMA_GEMM_DEFER_QKV=0` — the q / k / v GEMMs reduce their own K-split again
+  (default: each that splits K leaves its partials in a slot buffer of its own,
+  `rsl_cuda_gemm_defer_qkv`, and the fused qkv-post kernel sums them in reduce order as it
+  loads each row). `RUSTLLAMA_PREQUANT=0` — the int8 GEMMs quantize their own inputs again
+  (default: the PRODUCER of a GEMM group's input also writes its int8 codes / scales / sums
+  — `rsl_cuda_arm_act_quant` arms the next float4 RMSNorm or add + RMSNorm, the SwiGLU
+  product is stored quantized by `silu_mul_quant` under the FFN's hold — and the group's
+  hold adopts them; `q4k_quant_act_kernel`'s arithmetic, eight lanes a 32-group).
+  `RUSTLLAMA_ATTN_QUANT=0` — the GQA flash prefill kernel's epilogue no longer writes the
+  o projection's int8 input. `RUSTLLAMA_PREFILL_RES_FOLD=0` — each block adds its FFN
+  output into the resident residual itself again (default: the down projection's K-split
+  partials — kept past later GEMMs by `rsl_cuda_gemm_take_deferred_keep` — or its plain
+  output are left pending, `prefill_res_pending`, and the NEXT layer's attention norm adds
+  them as it normalizes, `add_rmsnorm_ks`; a download of `hidden` applies a pending add
+  first, an upload drops it). All four off -> on, Qwen3-4B (`--no-head`, ms, llama.cpp in
+  brackets): Q4_K_M pp8 6.90 -> 6.56 (7.90), pp24 8.84 -> 8.40 (9.38), pp512 77.7 -> 75.7
+  (83.0); Q3_K_M pp24 9.10 -> 8.53 (8.79), pp512 75.5 -> 73.1 (91.6); Q5_K_M pp24 10.52 ->
+  9.94 (9.94), pp512 86.0 -> 83.3 (85.7); Q2_K pp8 5.99 -> 5.63 (12.46).
+- `RUSTLLAMA_PREFILL_GRAPH=0` — issue every CUDA prefill layer eagerly (default: a dense
+  layer's launch sequence is captured into CUDA graphs the SECOND time the same sequence
+  is issued and replayed after that — `prefill_layer_graph_run`; replayed kernels start
+  ~0.06 us apart instead of ~0.65). A layer is TWO graphs, split where its K/V drain
+  starts (the drain's event must follow the staging kernels, not the whole layer). The
+  key hashes everything the kernels bake (buffers, weights, shapes, `kv_len_base`, dispatch
+  flags, the pending residual add, the allocator's free generation and the dispatch-setter
+  epoch, `rsl_cuda_free_gen` / `rsl_cuda_cfg_epoch`), and the stream's `RslIssueState` (the
+  .cu's swapped scratch / K-split / hold / arm state) must match the capture's; a replay
+  restores the post-state. Two sequences remembered per slot: the K-split keep buffer
+  swaps once per layer but the last, so a layer's state alternates between forwards. So it
+  replays only for a REPEATED shape — benchmarks, a re-sent request; a one-off prompt is
+  issued eagerly as before (nothing captured on first sight). TRIED AND REMOVED: graphing the
+  first sight too — capture, then `cudaGraphExecUpdate` into a kept executable keyed by the
+  capture's topology (node types + kernels: 31 instantiations over 2228 layer parts of 44
+  one-off prompts). Bit-identical, and in `model bench` 3-9% faster at pp8-24, but through
+  a server the same 44 prompts took the same time or longer (0.6B, 48 tokens or less: 69 vs
+  66 ms): a capture costs the host as much as issuing the launches, plus ~13 us of end /
+  update / launch a part, and a short one-off prefill is host-bound. Allocations / frees during a
+  capture are refused (the capture fails, the layer runs eagerly, the sequence is marked
+  not to retry). Bit-identical, graded by `prefill:layer_graph` (every replay vs the eager
+  block, hidden + host K/V; `RUSTLLAMA_PREFILL_GRAPH_DIAG=1` prints replay / capture / eager
+  counts). Qwen3-4B (`--no-head`, ms, llama.cpp in brackets): Q4_K_M pp8 6.58 -> 6.35
+  (7.91), pp24 8.42 -> 8.30 (9.39), pp512 76.3 -> 75.9 (83.2); Q3_K_M pp8 6.70 -> 6.44
+  (7.77), pp24 8.54 -> 8.32 (8.80); Q5_K_M pp24 9.97 -> 9.75 (9.94); IQ4_XS pp16 8.09 ->
+  7.83 (8.38); Q2_K pp24 7.98 -> 7.69 (10.58); Qwen3-0.6B Q8_0 pp24 2.71 -> 2.44 (3.79).
+  **GOTCHA (drain ordering):** the prefill block must JOIN the previous layer's K/V drain
+  BEFORE it queues the side stream's wait for this layer's staging
+  (`rsl_cuda_side_after_main`). The helper queues a job's copies only when it picks the job
+  up; a wait queued ahead of them held them behind this layer's kernels and the join then
+  held the host for a whole copy every layer. Eager issue (~20 launches a layer) kept the
+  host slower than the helper and hid it; graph replays did not (4B pp512 76 -> 84 ms), and
+  nsys slowed the host enough to hide it again — measure such races without the profiler.
 - `RUSTLLAMA_FLASH_PREFILL_GQA=0` — step CUDA prefill attention over the f16 K/V mirror
   back to the per-head FA2 kernel (default on sm_80+ for head_dim 128: one block per
   64 (position, head) rows of ONE kv head's GQA group, so the group shares each K/V tile;
@@ -827,6 +1207,28 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   reduction — the per-token norms were latency-bound, not work-bound).
 - `RUSTLLAMA_PHASE_PROFILE=1` — `model bench` prints a per-phase prefill/decode
   split (device phases + host-side buckets, last run only).
+- `RUSTLLAMA_MLX_FAST=0|1` — the fast Metal kernels off / on for every format whose
+  pipeline built (default, per format and kernel: the `matvec:mlx_fast:<fmt>` /
+  `gemm:mlx_simd:<fmt>` verdicts — `doctor --metal-parity` / `tune --validate-kernels`
+  grade each vs the CPU reference over ragged shapes AND time it against the base kernel;
+  on only where correct AND faster; fail-closed). `mlx/rsl_mlx_fast.metal`, a metallib of
+  its own (`build.rs` compiles it tolerantly: if this toolchain rejects it, the base
+  library still ships and every fast probe SKIPs). Q4_K / Q6_K / Q8_0 / Q4_0: the DECODE
+  matvec in the CUDA MMVQ layout (two simdgroups x two rows a 64-thread threadgroup; K-quants
+  8 lanes a super-block, 32 weights a lane; Q8_0 / Q4_0 4 lanes a block; the offset /
+  minimum terms through the activation sums; `simd_sum` a row) — the base kernels were a
+  thread a row — and the PREFILL GEMM on `simdgroup_float8x8` (a 64-row x 32-token tile,
+  BK 32, four simdgroups of 16 rows x 32 tokens, weights dequantized to f32 threadgroup
+  tiles). The decode block (`rsl_mlx_decode_attn_block_f32`) takes them too
+  (`mlx_block_mv`); its probe runs every case on both. Weight offsets must be 4- (Q4_K) or
+  2-byte aligned, x 16-byte; else the base kernel runs. The decode block takes every GGUF
+  block format the base matvec library has (codes 0..18, `mlx_block_weight_kind`), q/k/v
+  biases and the Qwen3 q / k head norms (bias -> head norm -> RoPE, the host order); its
+  probe runs a llama-style and a Qwen-style (biases + head norms, mixed Q4_K / Q4_0 / Q6_K
+  / Q8_0) layer. WRITE-BLIND: never compiled with
+  `xcrun metal` or run (static checks only: syntax under stub headers, Rust FFI vs the .mm
+  definitions, encoder bindings vs `[[buffer(n)]]`) — first light is `doctor
+  --metal-parity` on a Mac.
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
   on a CUDA box automatically promotes its hottest experts (usage-ranked from the
   per-model sidecar) into the GPU's device (managed) memory at load so they run

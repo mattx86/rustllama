@@ -48,9 +48,9 @@ fn build_synthetic_source(label: &str) -> (PathBuf, Vec<f32>, Vec<f32>) {
     .unwrap();
     w.add_metadata("llama.block_count", MetadataValue::U32(2))
         .unwrap();
-    w.declare_tensor("a.weight", vec![256], GgmlType::F32)
+    w.declare_tensor("a.weight", vec![256, 1], GgmlType::F32)
         .unwrap();
-    w.declare_tensor("b.weight", vec![256], GgmlType::F32)
+    w.declare_tensor("b.weight", vec![256, 1], GgmlType::F32)
         .unwrap();
     w.finish_header().unwrap();
     let bytes_a: Vec<u8> = row_a.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -226,6 +226,17 @@ fn end_to_end_requantize_every_supported_target() {
             ));
             continue;
         }
+        // `general.file_type` restates the written type (the synthetic source has none)
+        if target == GgmlType::Q4_0 {
+            let ft = dst
+                .metadata_get("general.file_type")
+                .and_then(|v| v.as_u32());
+            if ft != Some(2) {
+                failures.push(format!(
+                    "{target:?}: general.file_type {ft:?}, want Some(2)"
+                ));
+            }
+        }
         let deq_a = dequant_for(target, dst.tensor_bytes("a.weight").unwrap(), 256);
         let deq_b = dequant_for(target, dst.tensor_bytes("b.weight").unwrap(), 256);
         let tol = tolerance_smooth(target);
@@ -282,22 +293,30 @@ fn apex_i_quality_assigns_correct_per_tensor_dtypes() {
     .unwrap();
     w.add_metadata("llama.block_count", MetadataValue::U32(n_layers as u32))
         .unwrap();
-    w.declare_tensor("output.weight", vec![256], GgmlType::F32)
+    w.declare_tensor("output.weight", vec![256, 1], GgmlType::F32)
         .unwrap();
     for i in 0..n_layers {
-        w.declare_tensor(format!("blk.{i}.attn_q.weight"), vec![256], GgmlType::F32)
-            .unwrap();
-        w.declare_tensor(format!("blk.{i}.attn_v.weight"), vec![256], GgmlType::F32)
-            .unwrap();
+        w.declare_tensor(
+            format!("blk.{i}.attn_q.weight"),
+            vec![256, 1],
+            GgmlType::F32,
+        )
+        .unwrap();
+        w.declare_tensor(
+            format!("blk.{i}.attn_v.weight"),
+            vec![256, 1],
+            GgmlType::F32,
+        )
+        .unwrap();
         w.declare_tensor(
             format!("blk.{i}.ffn_gate_exps.weight"),
-            vec![256],
+            vec![256, 1],
             GgmlType::F32,
         )
         .unwrap();
         w.declare_tensor(
             format!("blk.{i}.ffn_gate_shexp.weight"),
-            vec![256],
+            vec![256, 1],
             GgmlType::F32,
         )
         .unwrap();

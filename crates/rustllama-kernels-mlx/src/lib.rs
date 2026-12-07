@@ -1126,6 +1126,11 @@ extern "C" {
         attn_norm: *const f32,
         ffn_norm: *const f32,
         inv_freq: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        bq: *const f32,
+        bk: *const f32,
+        bv: *const f32,
         hidden: *mut f32,
         h_norm2: *mut f32,
         k_row: *mut f32,
@@ -1146,6 +1151,21 @@ extern "C" {
     ) -> c_int;
 
     fn rsl_mlx_consume_error_count() -> c_int;
+
+    // Fast kernels (mlx/rsl_mlx_fast.metal). See `set_fast_mask`.
+    fn rsl_mlx_fast_set_mask(mask: c_int);
+    fn rsl_mlx_fast_get_mask() -> c_int;
+    fn rsl_mlx_fast_available(s: *mut RslMlxStreamRaw) -> c_int;
+    fn rsl_mlx_fast_matvec(
+        s: *mut RslMlxStreamRaw,
+        fmt: c_int,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
 }
 
 /// Number of usable Metal GPU devices exposed through MLX (0 when none /
@@ -1514,6 +1534,46 @@ impl<'s> Drop for MlxDeviceBuffer<'s> {
 pub fn consume_error_count() -> i32 {
     // SAFETY: FFI; no arguments.
     unsafe { rsl_mlx_consume_error_count() }
+}
+
+/// The formats with fast kernels (`mlx/rsl_mlx_fast.metal`), in their mask order: format
+/// `i` is bit `i` of the mask (its decode matvec) and bit `8 + i` (its prefill GEMM).
+/// The names are the parity probes' (`matvec:mlx_fast:<name>`, `gemm:mlx_simd:<name>`).
+pub const FAST_FORMATS: [(&str, MlxPackedKind); 4] = [
+    ("q4_k", MlxPackedKind::Q4_K),
+    ("q6_k", MlxPackedKind::Q6_K),
+    ("q8_0", MlxPackedKind::Q8_0),
+    ("q4_0", MlxPackedKind::Q4_0),
+];
+
+/// The fast-kernel format index of `kind` (see [`FAST_FORMATS`]), `None` without one.
+pub fn fast_format(kind: MlxPackedKind) -> Option<usize> {
+    FAST_FORMATS.iter().position(|&(_, k)| k == kind)
+}
+
+/// Mask bit of format `i`'s decode matvec.
+pub const fn fast_decode_bit(i: usize) -> u32 {
+    1 << i
+}
+
+/// Mask bit of format `i`'s prefill GEMM.
+pub const fn fast_gemm_bit(i: usize) -> u32 {
+    1 << (8 + i)
+}
+
+/// Which fast kernels run (process-wide; read by every matvec dispatch and the decode
+/// block). Off by default: the forward pass sets it from the on-device verdicts, the
+/// parity probes set it per kernel. A kernel whose pipeline is unavailable never runs,
+/// whatever the mask.
+pub fn set_fast_mask(mask: u32) {
+    // SAFETY: FFI; stores an int.
+    unsafe { rsl_mlx_fast_set_mask(mask as c_int) }
+}
+
+/// The current fast-kernel mask (see [`set_fast_mask`]).
+pub fn fast_mask() -> u32 {
+    // SAFETY: FFI; loads an int.
+    unsafe { rsl_mlx_fast_get_mask() as u32 }
 }
 
 /// PTQ1_0 packed matvec on device pointers: `out[M] = W(M,K) @ x[K]`.
@@ -2956,6 +3016,12 @@ pub unsafe fn decode_attn_block_f32(
     attn_norm: *const f32,
     ffn_norm: *const f32,
     inv_freq: *const f32,
+    // Optional Qwen3 per-head q / k RMSNorm weights (`head_dim` each) and q / k / v
+    // biases (`d_q`, `d_kv`, `d_kv`), HOST f32; null = absent. Applied bias, head norm,
+    // then RoPE (the host forward's order).
+    q_norm: *const f32,
+    k_norm: *const f32,
+    qkv_bias: [*const f32; 3],
     hidden: *mut f32,
     h_norm2: *mut f32,
     k_row: *mut f32,
@@ -3005,6 +3071,11 @@ pub unsafe fn decode_attn_block_f32(
         attn_norm,
         ffn_norm,
         inv_freq,
+        q_norm,
+        k_norm,
+        qkv_bias[0],
+        qkv_bias[1],
+        qkv_bias[2],
         hidden,
         h_norm2,
         k_row,
@@ -3317,6 +3388,50 @@ impl MlxMatvecCache {
     }
 
     /// Bytes of cached weights currently resident on the device.
+    /// Which fast pipelines build on this device, in the mask's layout (bit `i` format
+    /// `i`'s decode matvec, bit `8 + i` its GEMM): 0 where `rsl_mlx_fast.metal` did not
+    /// compile or the library did not load.
+    pub fn fast_available(&self) -> u32 {
+        // SAFETY: FFI on the cache's live stream.
+        unsafe { rsl_mlx_fast_available(self.stream.raw()) as u32 }
+    }
+
+    /// `out[N, M] = W . x^T` on the fast kernel of `kind` (N == 1 the decode matvec, else
+    /// the simdgroup GEMM): `None` where it is not taken (no fast kernel for the format, its
+    /// mask bit off, no pipeline, a shape or alignment it does not handle) and the base
+    /// kernel must run; `Some(ok)` where it ran.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast(
+        &self,
+        kind: MlxPackedKind,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Option<bool> {
+        let f = fast_format(kind)?;
+        // SAFETY: w / x / out are live device buffers on `self.stream` sized for (M, K, N);
+        // the call synchronizes before returning.
+        let rc = unsafe {
+            rsl_mlx_fast_matvec(
+                self.stream.raw(),
+                f as c_int,
+                w,
+                x,
+                out,
+                m as c_int,
+                k as c_int,
+                n as c_int,
+            )
+        };
+        if rc == 1 {
+            return None;
+        }
+        Some(rc == 0 && consume_error_count() == 0)
+    }
+
     pub fn resident_bytes(&self) -> usize {
         self.used_bytes
     }
@@ -3834,6 +3949,11 @@ impl MlxMatvecCache {
         let w_ptr = self.weights[&weight_key].ptr;
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
+        if let Some(ok) = self.try_fast(kind, w_ptr, x_ptr, out_ptr, m, k, 1) {
+            let out_bytes: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, m * 4) };
+            return ok && self.out_scratch.as_ref().unwrap().download(out_bytes);
+        }
         // SAFETY: w/x/out are live device buffers on `self.stream` sized for
         // (M,K); the wrapper synchronizes before returning.
         let res = unsafe {
@@ -4174,6 +4294,11 @@ impl MlxMatvecCache {
         let w_ptr = self.weights[&weight_key].ptr;
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
+        if let Some(ok) = self.try_fast(kind, w_ptr, x_ptr, out_ptr, m, k, n) {
+            let out_bytes: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
+            return ok && self.out_scratch.as_ref().unwrap().download(out_bytes);
+        }
         // SAFETY: as `matvec_packed`, with x/out sized for N rows.
         let res = unsafe {
             match kind {

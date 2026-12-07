@@ -48,6 +48,7 @@ const CUDA_SUCCESS: c_int = 0;
 // Stable CUdevice attribute ids from the CUDA Driver API.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 
 /// Load the NVIDIA CUDA *driver* library. `None` on a host without an
 /// NVIDIA driver installed.
@@ -256,6 +257,8 @@ unsafe fn nvidia_free_vram_inner(lib: &libloading::Library, device_index: u32) -
     // Best-effort: save/restore the thread's current context so this probe
     // leaves no CUDA thread state behind. Missing on very old drivers → skip.
     let cu_getcur: Option<libloading::Symbol<CuCtxGetCurrent>> = lib.get(b"cuCtxGetCurrent\0").ok();
+    type CuDevAttr = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
+    let cu_attr: Option<libloading::Symbol<CuDevAttr>> = lib.get(b"cuDeviceGetAttribute\0").ok();
 
     let mut dev: c_int = 0;
     if cu_get(&mut dev, device_index as c_int) != CUDA_SUCCESS {
@@ -275,7 +278,17 @@ unsafe fn nvidia_free_vram_inner(lib: &libloading::Library, device_index: u32) -
         let mut free_b: usize = 0;
         let mut total_b: usize = 0;
         if cu_set(ctx) == CUDA_SUCCESS && cu_mem(&mut free_b, &mut total_b) == CUDA_SUCCESS {
-            Some(free_b as u64)
+            let mut integrated: c_int = 0;
+            let integrated = cu_attr.is_some_and(|attr| {
+                attr(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev) == CUDA_SUCCESS
+                    && integrated != 0
+            });
+            Some(uma_adjusted_free(
+                free_b as u64,
+                total_b as u64,
+                integrated,
+                read_meminfo().as_deref().and_then(parse_meminfo_available),
+            ))
         } else {
             None
         }
@@ -288,9 +301,106 @@ unsafe fn nvidia_free_vram_inner(lib: &libloading::Library, device_index: u32) -
     free
 }
 
+/// `/proc/meminfo`'s text (Linux), `None` elsewhere or on a read failure.
+fn read_meminfo() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/meminfo").ok()
+    } else {
+        None
+    }
+}
+
+/// `(available, total)` bytes from `/proc/meminfo` text, as NVIDIA's DGX Spark guidance
+/// sizes GPU work on a unified-memory system: MemAvailable — or, where hugetlbfs pages are
+/// configured (HugePages_Total > 0), HugePages_Free x Hugepagesize (those are not
+/// swappable) — and MemTotal. Swap is not counted: weights paged out would stall every
+/// token. `None` when MemAvailable or MemTotal is missing.
+pub fn parse_meminfo_available(text: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| {
+        text.lines().find_map(|l| {
+            let rest = l.strip_prefix(name)?.strip_prefix(':')?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+    };
+    let avail_kb = field("MemAvailable")?;
+    let total_kb = field("MemTotal")?;
+    let hp_total = field("HugePages_Total").unwrap_or(0);
+    let avail_kb = if hp_total > 0 {
+        field("HugePages_Free").unwrap_or(0) * field("Hugepagesize").unwrap_or(0)
+    } else {
+        avail_kb
+    };
+    Some((avail_kb * 1024, total_kb * 1024))
+}
+
+/// Free memory of an NVIDIA device given `cuMemGetInfo`'s `(free, total)`: on a
+/// unified-memory device — integrated (Jetson / Thor), or on an aarch64 host one whose
+/// memory is within 10% of the system's (DGX Spark's GB10: NVIDIA's docs do not say what it
+/// reports as integrated; a Grace Hopper GPU's HBM is far smaller than its host's RAM) — the
+/// larger of `free` and the system's available memory (`meminfo`, see
+/// [`parse_meminfo_available`]): `cuMemGetInfo` understates what can be allocated there.
+/// Mirrors `rsl_cuda_mem_info` in the CUDA kernel crate.
+fn uma_adjusted_free(free: u64, total: u64, integrated: bool, meminfo: Option<(u64, u64)>) -> u64 {
+    let Some((avail, sys_total)) = meminfo else {
+        return free;
+    };
+    let size_match = cfg!(target_arch = "aarch64")
+        && sys_total > 0
+        && (0.9..1.1).contains(&(total as f64 / sys_total as f64));
+    if integrated || size_match {
+        free.max(avail)
+    } else {
+        free
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MEMINFO: &str = "MemTotal:       130567896 kB\nMemFree:         2048000 kB\n\
+                           MemAvailable:   98765432 kB\nSwapFree:        8000000 kB\n\
+                           HugePages_Total:       0\nHugePages_Free:        0\n\
+                           Hugepagesize:       2048 kB\n";
+
+    #[test]
+    fn meminfo_available_reads_memavailable() {
+        let (avail, total) = parse_meminfo_available(MEMINFO).unwrap();
+        assert_eq!(avail, 98_765_432 * 1024);
+        assert_eq!(total, 130_567_896 * 1024);
+    }
+
+    #[test]
+    fn meminfo_available_prefers_free_hugepages() {
+        let t = MEMINFO
+            .replace("HugePages_Total:       0", "HugePages_Total:     100")
+            .replace("HugePages_Free:        0", "HugePages_Free:       40");
+        assert_eq!(parse_meminfo_available(&t).unwrap().0, 40 * 2048 * 1024);
+        assert!(parse_meminfo_available("MemTotal: 5 kB\n").is_none());
+    }
+
+    #[test]
+    fn uma_free_only_on_unified_devices() {
+        let gib = 1u64 << 30;
+        let mi = Some((90 * gib, 120 * gib));
+        // A dedicated 8 GiB card keeps cuMemGetInfo's figure.
+        assert_eq!(uma_adjusted_free(6 * gib, 8 * gib, false, mi), 6 * gib);
+        // Integrated: the larger of the two.
+        assert_eq!(uma_adjusted_free(2 * gib, 120 * gib, true, mi), 90 * gib);
+        assert_eq!(uma_adjusted_free(100 * gib, 120 * gib, true, mi), 100 * gib);
+        // No meminfo: unchanged.
+        assert_eq!(uma_adjusted_free(2 * gib, 120 * gib, true, None), 2 * gib);
+        // Size match counts only on aarch64.
+        let size_match = uma_adjusted_free(2 * gib, 119 * gib, false, mi);
+        assert_eq!(
+            size_match,
+            if cfg!(target_arch = "aarch64") {
+                90 * gib
+            } else {
+                2 * gib
+            }
+        );
+    }
 
     #[test]
     fn detect_nvidia_is_fail_soft() {

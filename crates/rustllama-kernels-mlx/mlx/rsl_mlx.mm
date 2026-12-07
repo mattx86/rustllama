@@ -58,6 +58,7 @@
 #include <cstdio>
 #include <cmath>
 #include <new>
+#include <atomic>
 
 // Flip on in Phase 1 (build.rs `-DRSL_MLX_HAVE_METAL=1`) once the Metal
 // shader library (`rsl_mlx.metal` → `.metallib`) + mlx-c link are wired.
@@ -83,6 +84,16 @@
 // that puts this header on the include path is added by build.rs alongside
 // `-DRSL_MLX_HAVE_METAL=1`, so this #include is only reached on the real path.
 #include "rsl_mlx_metallib.h"
+
+// The concrete stream. ObjC object members are __strong under ARC, so this
+// MUST be created/destroyed with C++ new/delete (which run ARC retain on
+// construction and release on destruction) — never malloc/free. Defined here,
+// ahead of mlx_run (which dereferences it).
+struct rsl_mlx_stream {
+    id<MTLDevice> device;       // strong
+    id<MTLCommandQueue> queue;  // strong
+    int device_index;
+};
 #endif
 
 // Per-thread kernel-error latch, mirroring the CUDA/SYCL crates. A
@@ -731,16 +742,8 @@ extern "C" int rsl_mlx_delta_net_chunk_f32(const float *q, const float *k, const
 // locking is needed here. A "device buffer" is a StorageModeShared MTLBuffer
 // whose `.contents` pointer is handed to Rust and tracked in the global
 // registry (above) so free()/resolve() can recover the owning MTLBuffer.
-#if RSL_MLX_HAVE_METAL
-// The concrete stream. ObjC object members are __strong under ARC, so this
-// MUST be created/destroyed with C++ new/delete (which run ARC retain on
-// construction and release on destruction) — never malloc/free.
-struct rsl_mlx_stream {
-    id<MTLDevice> device;       // strong
-    id<MTLCommandQueue> queue;  // strong
-    int device_index;
-};
-#endif
+// (`struct rsl_mlx_stream` itself is defined near the top of the file, ahead
+// of mlx_run, its first user.)
 
 extern "C" rsl_mlx_stream *rsl_mlx_stream_create(int device_index) {
 #if RSL_MLX_HAVE_METAL
@@ -1176,7 +1179,7 @@ RSL_MLX_K256(matvec_iq1_m_packed_f32, "rsl_mlx_matvec_iq1_m_packed_f32_kernel")
 // as the RSL_MLX_KQUANT/K256/SIMPLE32 matvec macros above. ---
 #if RSL_MLX_HAVE_METAL
 #define RSL_MLX_GATE_UP_FUSED(FMT, KERNEL, KALIGN)                                 \
-    extern "C" int rsl_mlx_matvec_##FMT##_gate_up_fused(rsl_mlx_stream *s,         \
+    extern "C" int rsl_mlx_matvec_##FMT##_packed_f32_gate_up_fused(rsl_mlx_stream *s,         \
         const void *gw, const void *uw, const float *x, float *gout, float *uout, \
         int M, int K) {                                                           \
         return mlx_gate_up_fused_align(s, @KERNEL, gw, uw, x, gout, uout,          \
@@ -1184,7 +1187,7 @@ RSL_MLX_K256(matvec_iq1_m_packed_f32, "rsl_mlx_matvec_iq1_m_packed_f32_kernel")
     }
 #else
 #define RSL_MLX_GATE_UP_FUSED(FMT, KERNEL, KALIGN)                                 \
-    extern "C" int rsl_mlx_matvec_##FMT##_gate_up_fused(rsl_mlx_stream *s,         \
+    extern "C" int rsl_mlx_matvec_##FMT##_packed_f32_gate_up_fused(rsl_mlx_stream *s,         \
         const void *gw, const void *uw, const float *x, float *gout, float *uout, \
         int M, int K)                                                             \
         { (void)s;(void)gw;(void)uw;(void)x;(void)gout;(void)uout;(void)M;(void)K; \
@@ -1486,20 +1489,6 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
 #endif
 }
 
-// Quantized-KV FlashAttention. TODO(phase1): dequant K/V on the fly inside
-// the flash kernel; byte-exact ports of the CPU reference q4_0/nvfp4/mxfp*/
-// turboquant/q8_0 KV kernels.
-#define RSL_MLX_DEFINE_FLASH_KV(SUFFIX)                                       \
-    extern "C" int rsl_mlx_flash_attn_decode_##SUFFIX(rsl_mlx_stream *s,      \
-        const float *q, const void *k_packed, const void *v_packed,          \
-        float *out, int n_heads, int n_kv_heads, int head_dim, int max_ctx,  \
-        int kv_len)                                                          \
-        { (void)s;(void)q;(void)k_packed;(void)v_packed;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len; RSL_MLX_STUB_KERNEL } \
-    extern "C" int rsl_mlx_flash_attn_prefill_##SUFFIX(rsl_mlx_stream *s,     \
-        const float *q, const void *k_packed, const void *v_packed,          \
-        float *out, int n_heads, int n_kv_heads, int head_dim, int max_ctx,  \
-        int kv_len_base, int n_new)                                          \
-        { (void)s;(void)q;(void)k_packed;(void)v_packed;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new; RSL_MLX_STUB_KERNEL }
 // Quantized-KV flash (scale-free formats) — LIVE. Real Metal dispatch via the
 // mlx_flash_kv_{decode,prefill} helpers; KALIGN = the KV block width.
 #if RSL_MLX_HAVE_METAL
@@ -1520,12 +1509,14 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
 #define RSL_MLX_FLASH_KV(SUFFIX, KALIGN)                                           \
     extern "C" int rsl_mlx_flash_attn_decode_##SUFFIX(rsl_mlx_stream *s,           \
         const float *q, const void *k_packed, const void *v_packed, float *out,   \
-        int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len)        \
-        { (void)s;(void)q;(void)k_packed;(void)v_packed;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len; return -1; } \
+        int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len,        \
+        int window, float softcap)                                                 \
+        { (void)s;(void)q;(void)k_packed;(void)v_packed;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len;(void)window;(void)softcap; return -1; } \
     extern "C" int rsl_mlx_flash_attn_prefill_##SUFFIX(rsl_mlx_stream *s,          \
         const float *q, const void *k_packed, const void *v_packed, float *out,   \
-        int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new) \
-        { (void)s;(void)q;(void)k_packed;(void)v_packed;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new; return -1; }
+        int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new, \
+        int window, float softcap)                                                 \
+        { (void)s;(void)q;(void)k_packed;(void)v_packed;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new;(void)window;(void)softcap; return -1; }
 #endif
 RSL_MLX_FLASH_KV(q4_0, 32)
 RSL_MLX_FLASH_KV(nvfp4, 16)
@@ -1765,9 +1756,10 @@ extern "C" int rsl_mlx_argmax_f32(rsl_mlx_stream *s, const float *logits,
 // unread FFN input and is NOT copied back. When no FFN weights are supplied
 // (d_ff<=0 / any null pointer — a MoE or hybrid layer), the block stays
 // ATTENTION-ONLY: `h_norm2` holds the post-attn RMSNorm (the FFN input) and the
-// Rust caller runs the host FFN exactly as for the attention-only path. Qwen3
-// q/k head-norm has no MLX kernel, so the Rust caller declines those models
-// before calling here (no q_norm/k_norm argument).
+// Rust caller runs the host FFN exactly as for the attention-only path. q/k/v
+// biases and the Qwen3 q/k head RMSNorm run in the block too (bias, head norm, then
+// RoPE — the host order; the norm is rsl_mlx_rmsnorm_f32_kernel in place, a row a
+// head).
 //
 // !!! WRITE-BLIND — authored on a non-Apple host, NEVER compiled (`xcrun metal`
 // / clang ObjC++ only exist on macOS) or run on a GPU. The first Mac build is
@@ -1777,16 +1769,217 @@ extern "C" int rsl_mlx_argmax_f32(rsl_mlx_stream *s, const float *logits,
 
 #if RSL_MLX_HAVE_METAL
 // Map a device-resident-block weight format code to its packed-matvec kernel +
-// K alignment. 0 = Q4_K (256-wide super-block), 1 = Q8_0 (32-wide block). The
-// Rust caller (try_decode_attn_block_mlx_f32) declines any other format, so an
-// unknown code never reaches here; a nil name ⇒ decline. Curated-small on
-// purpose — these two cover the overwhelming majority of real models, mirroring
-// the SYCL block's rsl_block_matvec_nowait (0=Q4_K, 1=Q8_0).
+// K alignment. Every base packed matvec has the same bindings (w 0, x 1, out 2, K 3,
+// M 4, N 5) and dispatch ((M, N) threadgroups of 32 lanes, `mlx_packed_matvec_align`),
+// so the block takes any GGUF block format: a Q4_K_M model's Q6_K attn_v / ffn_down
+// layers, Q5_K_M, the legacy and IQ formats. The Rust caller's table
+// (`mlx_block_weight_kind` in accel.rs) mirrors this one; an unknown code ⇒ nil ⇒
+// decline.
 static NSString *mlx_block_matvec_kernel(int code, int *k_align) {
-    switch (code) {
-        case 0: if (k_align) *k_align = 256; return @"rsl_mlx_matvec_q4_k_packed_f32_kernel";
-        case 1: if (k_align) *k_align = 32;  return @"rsl_mlx_matvec_q8_0_packed_f32_kernel";
-        default: if (k_align) *k_align = 0;  return nil;
+    static const struct { const char *name; int align; } T[] = {
+        {"rsl_mlx_matvec_q4_k_packed_f32_kernel", 256},    // 0
+        {"rsl_mlx_matvec_q8_0_packed_f32_kernel", 32},     // 1
+        {"rsl_mlx_matvec_q6_k_packed_f32_kernel", 256},    // 2
+        {"rsl_mlx_matvec_q4_0_packed_f32_kernel", 32},     // 3
+        {"rsl_mlx_matvec_q5_k_packed_f32_kernel", 256},    // 4
+        {"rsl_mlx_matvec_q5_0_packed_f32_kernel", 32},     // 5
+        {"rsl_mlx_matvec_q4_1_packed_f32_kernel", 32},     // 6
+        {"rsl_mlx_matvec_q5_1_packed_f32_kernel", 32},     // 7
+        {"rsl_mlx_matvec_q2_k_packed_f32_kernel", 256},    // 8
+        {"rsl_mlx_matvec_q3_k_packed_f32_kernel", 256},    // 9
+        {"rsl_mlx_matvec_iq4_nl_packed_f32_kernel", 32},   // 10
+        {"rsl_mlx_matvec_iq4_xs_packed_f32_kernel", 256},  // 11
+        {"rsl_mlx_matvec_iq3_s_packed_f32_kernel", 256},   // 12
+        {"rsl_mlx_matvec_iq3_xxs_packed_f32_kernel", 256}, // 13
+        {"rsl_mlx_matvec_iq2_xxs_packed_f32_kernel", 256}, // 14
+        {"rsl_mlx_matvec_iq2_xs_packed_f32_kernel", 256},  // 15
+        {"rsl_mlx_matvec_iq2_s_packed_f32_kernel", 256},   // 16
+        {"rsl_mlx_matvec_iq1_s_packed_f32_kernel", 256},   // 17
+        {"rsl_mlx_matvec_iq1_m_packed_f32_kernel", 256},   // 18
+    };
+    if (code < 0 || code >= (int)(sizeof(T) / sizeof(T[0]))) {
+        if (k_align) *k_align = 0;
+        return nil;
+    }
+    if (k_align) *k_align = T[code].align;
+    return [NSString stringWithUTF8String:T[code].name];
+}
+#endif
+
+#if RSL_MLX_HAVE_METAL
+// ---- Fast kernels (mlx/rsl_mlx_fast.metal, their own metallib) ----------------------
+//
+// Optional: build.rs embeds an EMPTY library where rsl_mlx_fast.metal did not compile,
+// and a kernel whose pipeline does not build is simply not used — every caller then runs
+// the base kernel. Which fast kernels run is the mask (`rsl_mlx_fast_set_mask`, set by
+// the Rust side from the `matvec:mlx_fast:<fmt>` / `gemm:mlx_simd:<fmt>` verdicts): bit
+// f = the decode matvec of format f, bit 8 + f = the prefill GEMM. Formats: 0 Q4_K,
+// 1 Q6_K, 2 Q8_0, 3 Q4_0. Nothing here latches an error for "not available": only a
+// failed command buffer does.
+static id<MTLLibrary> g_mlxf_library = nil;     // strong
+static id<MTLDevice> g_mlxf_library_dev = nil;  // strong
+static bool g_mlxf_library_failed = false;
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *g_mlxf_psos = nil;
+static NSMutableSet<NSString *> *g_mlxf_bad = nil;  // names whose pipeline did not build
+static std::mutex g_mlxf_mutex;
+
+static id<MTLComputePipelineState> mlxf_pipeline(id<MTLDevice> dev, NSString *name) {
+    std::lock_guard<std::mutex> lk(g_mlxf_mutex);
+    if (rsl_mlx_fast_metallib_len == 0 || dev == nil) return nil;
+    if (g_mlxf_library_dev != dev) {
+        g_mlxf_library_dev = dev;
+        g_mlxf_library = nil;
+        g_mlxf_library_failed = false;
+        g_mlxf_psos = [NSMutableDictionary dictionary];
+        g_mlxf_bad = [NSMutableSet set];
+    }
+    if (g_mlxf_library_failed) return nil;
+    if (g_mlxf_library == nil) {
+        NSError *err = nil;
+        dispatch_data_t dd = dispatch_data_create(
+            rsl_mlx_fast_metallib, (size_t)rsl_mlx_fast_metallib_len, nullptr,
+            DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        g_mlxf_library = [dev newLibraryWithData:dd error:&err];
+        if (g_mlxf_library == nil) {
+            std::fprintf(stderr, "rsl_mlx: fast-kernel library failed to load: %s\n",
+                         err ? err.localizedDescription.UTF8String : "(nil)");
+            g_mlxf_library_failed = true;
+            return nil;
+        }
+    }
+    id<MTLComputePipelineState> cached = [g_mlxf_psos objectForKey:name];
+    if (cached != nil) return cached;
+    if ([g_mlxf_bad containsObject:name]) return nil;
+    id<MTLFunction> fn = [g_mlxf_library newFunctionWithName:name];
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso =
+        fn == nil ? nil : [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (pso == nil) {
+        std::fprintf(stderr, "rsl_mlx: fast kernel %s unavailable: %s\n", name.UTF8String,
+                     err ? err.localizedDescription.UTF8String : "(not in library)");
+        [g_mlxf_bad addObject:name];
+        return nil;
+    }
+    [g_mlxf_psos setObject:pso forKey:name];
+    return pso;
+}
+
+static NSString *mlxf_name(int fmt, bool gemm) {
+    switch (fmt) {
+        case 0: return gemm ? @"rsl_mlxf_gemm_q4_k" : @"rsl_mlxf_mv_q4_k";
+        case 1: return gemm ? @"rsl_mlxf_gemm_q6_k" : @"rsl_mlxf_mv_q6_k";
+        case 2: return gemm ? @"rsl_mlxf_gemm_q8_0" : @"rsl_mlxf_mv_q8_0";
+        case 3: return gemm ? @"rsl_mlxf_gemm_q4_0" : @"rsl_mlxf_mv_q4_0";
+        default: return nil;
+    }
+}
+// K multiple (super-block / block width) and weight-offset alignment the kernels load
+// with (Q4_K 4-byte words; the 210- / 34- / 18-byte blocks are 2-byte aligned only).
+static int mlxf_k_align(int fmt) { return fmt <= 1 ? 256 : 32; }
+static size_t mlxf_w_align(int fmt) { return fmt == 0 ? 4 : 2; }
+#endif
+
+static std::atomic<int> g_mlxf_mask{0};
+
+extern "C" void rsl_mlx_fast_set_mask(int mask) { g_mlxf_mask.store(mask); }
+extern "C" int rsl_mlx_fast_get_mask(void) { return g_mlxf_mask.load(); }
+
+// How many of the 8 fast pipelines build on `s`'s device (0 where the library is empty,
+// failed to load, or off Apple Silicon).
+extern "C" int rsl_mlx_fast_available(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr) return 0;
+    int bits = 0;
+    @autoreleasepool {
+        for (int f = 0; f < 4; ++f)
+            for (int g = 0; g < 2; ++g)
+                if (mlxf_pipeline(s->device, mlxf_name(f, g != 0)) != nil)
+                    bits |= 1 << (f + 8 * g);
+    }
+    return bits;
+#else
+    (void)s;
+    return 0;
+#endif
+}
+
+// out[N, M] = W[M, K] . x[N, K]^T on the fast kernels: N == 1 the decode matvec, N > 1
+// the simdgroup GEMM. 0 = ran; 1 = not taken (mask off, no pipeline, shape or alignment
+// it does not handle — the caller runs the base kernel); -1 = the GPU failed (latched).
+extern "C" int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, const float *x,
+                                   float *out, int M, int K, int N) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || w == nullptr || x == nullptr || out == nullptr) return 1;
+    if (fmt < 0 || fmt > 3 || M <= 0 || K <= 0 || N <= 0) return 1;
+    const bool gemm = N > 1;
+    if (((g_mlxf_mask.load() >> (gemm ? 8 + fmt : fmt)) & 1) == 0) return 1;
+    if ((K % mlxf_k_align(fmt)) != 0) return 1;
+    size_t ow = 0, ox = 0, oo = 0;
+    id<MTLBuffer> bw = mlx_resolve(w, &ow);
+    id<MTLBuffer> bx = mlx_resolve(x, &ox);
+    id<MTLBuffer> bo = mlx_resolve(out, &oo);
+    if (bw == nil || bx == nil || bo == nil) return 1;
+    if ((ow % mlxf_w_align(fmt)) != 0 || (ox % 16) != 0 || (oo % 4) != 0) return 1;
+    @autoreleasepool {
+        id<MTLComputePipelineState> pso = mlxf_pipeline(s->device, mlxf_name(fmt, gemm));
+        const NSUInteger tpg = gemm ? 128 : 64;
+        if (pso == nil || pso.maxTotalThreadsPerThreadgroup < tpg) return 1;
+        const int kk = K, mm = M, nn = N;
+        const MTLSize grid = gemm ? MTLSizeMake((NSUInteger)((M + 63) / 64), (NSUInteger)((N + 31) / 32), 1)
+                                  : MTLSizeMake((NSUInteger)((M + 3) / 4), 1, 1);
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bw offset:ow atIndex:0];
+        [enc setBuffer:bx offset:ox atIndex:1];
+        [enc setBuffer:bo offset:oo atIndex:2];
+        [enc setBytes:&kk length:sizeof(int) atIndex:3];
+        [enc setBytes:&mm length:sizeof(int) atIndex:4];
+        if (gemm) [enc setBytes:&nn length:sizeof(int) atIndex:5];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return -1; }
+        return 0;
+    }
+#else
+    (void)s; (void)fmt; (void)w; (void)x; (void)out; (void)M; (void)K; (void)N;
+    return 1;
+#endif
+}
+
+#if RSL_MLX_HAVE_METAL
+// The decode block's matvecs: the fast decode kernel where the format has one (block
+// codes 0 Q4_K, 1 Q8_0, 2 Q6_K, 3 Q4_0 -> fast formats 0, 2, 1, 3), its mask bit is on,
+// its pipeline built and the weight / activation offsets suit its loads, else the base
+// kernel.
+static id<MTLComputePipelineState> mlx_block_fast_pso(id<MTLDevice> dev, int code, size_t ow) {
+    const int fmt = code == 0 ? 0 : code == 1 ? 2 : code == 2 ? 1 : code == 3 ? 3 : -1;
+    if (fmt < 0 || ((g_mlxf_mask.load() >> fmt) & 1) == 0 || (ow % mlxf_w_align(fmt)) != 0)
+        return nil;
+    id<MTLComputePipelineState> pso = mlxf_pipeline(dev, mlxf_name(fmt, false));
+    return (pso != nil && pso.maxTotalThreadsPerThreadgroup >= 64) ? pso : nil;
+}
+
+static void mlx_block_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> base,
+                         id<MTLComputePipelineState> fast, id<MTLBuffer> bw, size_t ow,
+                         id<MTLBuffer> slab, size_t x_off, size_t out_off, int K, int M) {
+    const bool f = fast != nil && (x_off % 16) == 0;
+    const int one = 1;
+    [enc setComputePipelineState:(f ? fast : base)];
+    [enc setBuffer:bw offset:ow atIndex:0];
+    [enc setBuffer:slab offset:x_off atIndex:1];
+    [enc setBuffer:slab offset:out_off atIndex:2];
+    [enc setBytes:&K length:sizeof(int) atIndex:3];
+    [enc setBytes:&M length:sizeof(int) atIndex:4];
+    if (f) {
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((M + 3) / 4), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    } else {
+        [enc setBytes:&one length:sizeof(int) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)M, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 }
 #endif
@@ -1811,6 +2004,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     // Norms + inv_freq as HOST f32 (staged into the slab here — tiny O(d_model)
     // vectors, unlike the big cached weights).
     const float *attn_norm, const float *ffn_norm, const float *inv_freq,
+    // Optional (nullable) HOST f32: the Qwen3 per-head q / k RMSNorm weights (head_dim
+    // each) and the q / k / v biases (Qwen1.5 / 2 / 2.5; d_q, d_kv, d_kv) — applied as
+    // the host forward does: bias, then head norm, then RoPE.
+    const float *q_norm, const float *k_norm,
+    const float *bq, const float *bk, const float *bv,
     // hidden: HOST f32, in (pre-attn residual) AND out (post-attn [+ FFN]
     // residual).
     float *hidden,
@@ -1907,6 +2105,17 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         id<MTLComputePipelineState> pso_flash = mlx_pipeline(dev, @"rsl_mlx_flash_attn_decode_f32_kernel");
         id<MTLComputePipelineState> pso_mvo = mlx_pipeline(dev, mvo_name);
         id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_f32_kernel");
+        // Bias adds (rsl_mlx_add_f32_kernel) only where a bias is given; the head norms
+        // reuse pso_rms (it indexes rows by threadgroup: one row a head, in place).
+        const bool any_bias = bq != nullptr || bk != nullptr || bv != nullptr;
+        id<MTLComputePipelineState> pso_bias =
+            any_bias ? mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel") : nil;
+        if (any_bias && pso_bias == nil) return 0;  // error already latched
+        // Fast decode matvecs where enabled (nil = the base kernel).
+        id<MTLComputePipelineState> fst_q = mlx_block_fast_pso(dev, kq, owq);
+        id<MTLComputePipelineState> fst_k = mlx_block_fast_pso(dev, kk, owk);
+        id<MTLComputePipelineState> fst_v = mlx_block_fast_pso(dev, kv_kind, owv);
+        id<MTLComputePipelineState> fst_o = mlx_block_fast_pso(dev, ko, owo);
         if (pso_rms==nil||pso_mvq==nil||pso_mvk==nil||pso_mvv==nil||pso_rope==nil
             ||pso_kvw==nil||pso_flash==nil||pso_mvo==nil||pso_add==nil) {
             return 0;  // error already latched
@@ -1915,11 +2124,15 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         // do_ffn; a nil pipeline drops to attention-only (fail-closed).
         id<MTLComputePipelineState> pso_mvg = nil, pso_mvu = nil, pso_mvd = nil;
         id<MTLComputePipelineState> pso_silu = nil, pso_addf = nil;
+        id<MTLComputePipelineState> fst_g = nil, fst_u = nil, fst_d = nil;
         if (do_ffn) {
             pso_mvg  = mlx_pipeline(dev, mvg_name);
             pso_mvu  = mlx_pipeline(dev, mvu_name);
             pso_mvd  = mlx_pipeline(dev, mvd_name);
             pso_silu = mlx_pipeline(dev, @"rsl_mlx_silu_mul_f32_kernel");
+            fst_g = mlx_block_fast_pso(dev, kg, owg);
+            fst_u = mlx_block_fast_pso(dev, ku, owu);
+            fst_d = mlx_block_fast_pso(dev, kd, owd);
             pso_addf = mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel");
             // A nil FFN pipeline drops to attention-only (the attention still
             // runs device-resident; the caller runs the host FFN) — strictly
@@ -1951,7 +2164,13 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         const size_t off_gate   = off_if     + (size_t)half;
         const size_t off_up     = off_gate   + (size_t)dff;
         const size_t off_act    = off_up     + (size_t)dff;
-        const size_t slab_elems = off_act    + (size_t)dff;
+        // Optional head-norm weights + biases (zero-length when absent).
+        const size_t off_qn     = off_act    + (size_t)dff;
+        const size_t off_kn     = off_qn     + (q_norm ? (size_t)head_dim : 0);
+        const size_t off_bq     = off_kn     + (k_norm ? (size_t)head_dim : 0);
+        const size_t off_bk     = off_bq     + (bq ? (size_t)d_q : 0);
+        const size_t off_bv     = off_bk     + (bk ? (size_t)d_kv : 0);
+        const size_t slab_elems = off_bv     + (bv ? (size_t)d_kv : 0);
         id<MTLBuffer> slab = [dev newBufferWithLength:slab_elems * sizeof(float)
                                               options:MTLResourceStorageModeShared];
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
@@ -1961,6 +2180,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         std::memcpy(sb + off_an,     attn_norm, (size_t)d_model * sizeof(float));
         std::memcpy(sb + off_fn,     ffn_norm,  (size_t)d_model * sizeof(float));
         std::memcpy(sb + off_if,     inv_freq,  (size_t)half    * sizeof(float));
+        if (q_norm) std::memcpy(sb + off_qn, q_norm, (size_t)head_dim * sizeof(float));
+        if (k_norm) std::memcpy(sb + off_kn, k_norm, (size_t)head_dim * sizeof(float));
+        if (bq) std::memcpy(sb + off_bq, bq, (size_t)d_q  * sizeof(float));
+        if (bk) std::memcpy(sb + off_bk, bk, (size_t)d_kv * sizeof(float));
+        if (bv) std::memcpy(sb + off_bv, bv, (size_t)d_kv * sizeof(float));
 
         // Scalar args (setBytes copies immediately, so locals may be reused /
         // reassigned after each call). Byte offsets into the slab are element
@@ -1989,33 +2213,43 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         // --- 2. q = Wq @ h_norm ; k = Wk @ h_norm ; v = Wv @ h_norm ---
         // Each: one 32-lane group per output row; W at index 0, x (h_norm) at 1,
         // out at 2, then K/M/N scalars. K = d_model for all three.
-        { int kcol = d_model, mrow = d_q;
-          [enc setComputePipelineState:pso_mvq];
-          [enc setBuffer:bwq offset:owq atIndex:0];
-          [enc setBuffer:slab offset:off_hnorm * sizeof(float) atIndex:1];
-          [enc setBuffer:slab offset:off_q     * sizeof(float) atIndex:2];
-          [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-          [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-          [enc setBytes:&one length:sizeof(int) atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_q, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
-        { int kcol = d_model, mrow = d_kv;
-          [enc setComputePipelineState:pso_mvk];
-          [enc setBuffer:bwk offset:owk atIndex:0];
-          [enc setBuffer:slab offset:off_hnorm * sizeof(float) atIndex:1];
-          [enc setBuffer:slab offset:off_k     * sizeof(float) atIndex:2];
-          [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-          [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-          [enc setBytes:&one length:sizeof(int) atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
-        { int kcol = d_model, mrow = d_kv;
-          [enc setComputePipelineState:pso_mvv];
-          [enc setBuffer:bwv offset:owv atIndex:0];
-          [enc setBuffer:slab offset:off_hnorm * sizeof(float) atIndex:1];
-          [enc setBuffer:slab offset:off_v     * sizeof(float) atIndex:2];
-          [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-          [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-          [enc setBytes:&one length:sizeof(int) atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
+        mlx_block_mv(enc, pso_mvq, fst_q, bwq, owq, slab, off_hnorm * sizeof(float),
+                     off_q * sizeof(float), d_model, d_q);
+        mlx_block_mv(enc, pso_mvk, fst_k, bwk, owk, slab, off_hnorm * sizeof(float),
+                     off_k * sizeof(float), d_model, d_kv);
+        mlx_block_mv(enc, pso_mvv, fst_v, bwv, owv, slab, off_hnorm * sizeof(float),
+                     off_v * sizeof(float), d_model, d_kv);
+
+        // --- 2b. q/k/v biases, then the per-head q / k RMSNorm (the host order) ---
+        { struct { const float *b; size_t off_b, off_x; int n; } B[3] = {
+              {bq, off_bq, off_q, d_q}, {bk, off_bk, off_k, d_kv}, {bv, off_bv, off_v, d_kv}};
+          for (int i = 0; i < 3; ++i) {
+              if (B[i].b == nullptr) continue;
+              const int n = B[i].n;
+              const size_t ox = B[i].off_x * sizeof(float), ob = B[i].off_b * sizeof(float);
+              [enc setComputePipelineState:pso_bias];
+              [enc setBuffer:slab offset:ox atIndex:0];
+              [enc setBuffer:slab offset:ob atIndex:1];
+              [enc setBytes:&n length:sizeof(int) atIndex:2];
+              [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n + 255) / 256, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          } }
+        { struct { const float *w; size_t off_w, off_x; int rows; } H[2] = {
+              {q_norm, off_qn, off_q, n_heads}, {k_norm, off_kn, off_k, n_kv_heads}};
+          for (int i = 0; i < 2; ++i) {
+              if (H[i].w == nullptr) continue;
+              // In place: each lane reads its own elements, simd_sum, then writes them.
+              const size_t ox = H[i].off_x * sizeof(float), ow = H[i].off_w * sizeof(float);
+              const NSUInteger rows = (NSUInteger)H[i].rows;
+              [enc setComputePipelineState:pso_rms];
+              [enc setBuffer:slab offset:ox atIndex:0];
+              [enc setBuffer:slab offset:ow atIndex:1];
+              [enc setBuffer:slab offset:ox atIndex:2];
+              [enc setBytes:&hd length:sizeof(int) atIndex:3];
+              [enc setBytes:&eps length:sizeof(float) atIndex:4];
+              [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          } }
 
         // --- 3. RoPE q (n_heads) + RoPE k (n_kv_heads), in place ---
         { const NSUInteger total = (NSUInteger)n_heads * (NSUInteger)half;
@@ -2075,15 +2309,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         // --- 6. o = Wo @ attn (K = d_q, M = d_model) ---
-        { int kcol = d_q, mrow = d_model;
-          [enc setComputePipelineState:pso_mvo];
-          [enc setBuffer:bwo offset:owo atIndex:0];
-          [enc setBuffer:slab offset:off_attn * sizeof(float) atIndex:1];
-          [enc setBuffer:slab offset:off_o    * sizeof(float) atIndex:2];
-          [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-          [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-          [enc setBytes:&one length:sizeof(int) atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_model, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
+        mlx_block_mv(enc, pso_mvo, fst_o, bwo, owo, slab, off_attn * sizeof(float),
+                     off_o * sizeof(float), d_q, d_model);
 
         // --- 7. hidden += o ; h_norm2 = rmsnorm(hidden) * ffn_norm ---
         [enc setComputePipelineState:pso_add];
@@ -2104,25 +2331,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         //     SwiGLU reference up to reduction order. ---
         if (do_ffn) {
             // gate = Wg @ h_norm2 (K = d_model, M = d_ff, N = 1).
-            { int kcol = d_model, mrow = d_ff;
-              [enc setComputePipelineState:pso_mvg];
-              [enc setBuffer:bwg offset:owg atIndex:0];
-              [enc setBuffer:slab offset:off_hnorm2 * sizeof(float) atIndex:1];
-              [enc setBuffer:slab offset:off_gate   * sizeof(float) atIndex:2];
-              [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-              [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-              [enc setBytes:&one length:sizeof(int) atIndex:5];
-              [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_ff, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
+            mlx_block_mv(enc, pso_mvg, fst_g, bwg, owg, slab, off_hnorm2 * sizeof(float),
+                         off_gate * sizeof(float), d_model, d_ff);
             // up = Wu @ h_norm2 (K = d_model, M = d_ff, N = 1).
-            { int kcol = d_model, mrow = d_ff;
-              [enc setComputePipelineState:pso_mvu];
-              [enc setBuffer:bwu offset:owu atIndex:0];
-              [enc setBuffer:slab offset:off_hnorm2 * sizeof(float) atIndex:1];
-              [enc setBuffer:slab offset:off_up     * sizeof(float) atIndex:2];
-              [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-              [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-              [enc setBytes:&one length:sizeof(int) atIndex:5];
-              [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_ff, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
+            mlx_block_mv(enc, pso_mvu, fst_u, bwu, owu, slab, off_hnorm2 * sizeof(float),
+                         off_up * sizeof(float), d_model, d_ff);
             // act = silu(gate) ⊙ up (flat grid over d_ff elements).
             { const NSUInteger total = (NSUInteger)d_ff;
               const NSUInteger tg = 256;
@@ -2133,15 +2346,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
               [enc setBytes:&dff length:sizeof(int) atIndex:3];
               [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
             // o = Wd @ act (K = d_ff, M = d_model, N = 1) — reuses the `o` slot.
-            { int kcol = d_ff, mrow = d_model;
-              [enc setComputePipelineState:pso_mvd];
-              [enc setBuffer:bwd offset:owd atIndex:0];
-              [enc setBuffer:slab offset:off_act * sizeof(float) atIndex:1];
-              [enc setBuffer:slab offset:off_o   * sizeof(float) atIndex:2];
-              [enc setBytes:&kcol length:sizeof(int) atIndex:3];
-              [enc setBytes:&mrow length:sizeof(int) atIndex:4];
-              [enc setBytes:&one length:sizeof(int) atIndex:5];
-              [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d_model, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; }
+            mlx_block_mv(enc, pso_mvd, fst_d, bwd, owd, slab, off_act * sizeof(float),
+                         off_o * sizeof(float), d_ff, d_model);
             // hidden += o (flat grid over d_model elements).
             { const NSUInteger total = (NSUInteger)d_model;
               const NSUInteger tg = 256;

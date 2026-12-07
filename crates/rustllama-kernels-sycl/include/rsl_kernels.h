@@ -1402,6 +1402,39 @@ int rsl_decode_attn_block_usm(rsl_stream* s,
 int rsl_decode_block_drain(rsl_stream* s, float* hidden, int d_model,
                            const float** kv_base, long long* kv_stride);
 
+/* Device-resident PREFILL layer block: one dense layer (attention + SwiGLU FFN) over
+ * an n_new-token chunk on the in-order queue, one wait. Weights USM packed bytes with
+ * format codes (0 Q4_K, 1 Q8_0, 2 Q6_K, 3 Q4_0, 4 Q4_1, 5 Q5_0, 6 Q5_1, 7 IQ4_NL,
+ * 8 IQ4_XS, 9 Q5_K, 10 Q3_K, 11 Q2_K, 12 IQ3_S); flags bit 8 + c = code c's GEMMs on int8
+ * activations; norms / inv_freq / q/k norms / biases
+ * host f32 (null = absent for the last five); hidden host [n_new*d_model] (in unless
+ * flags bit 0, out unless flags bit 1); k_cache / v_cache the host head-major f32
+ * caches the chunk's rows are written into at kv_len_base; k_mirror / v_mirror the
+ * f16 USM mirrors (rows [0, kv_len_base) seeded). Returns 1, 0 = declined. */
+int rsl_prefill_block_usm(rsl_stream* s,
+                          const void* wq_usm, int kq, const void* wk_usm, int kk,
+                          const void* wv_usm, int kv_kind, const void* wo_usm, int ko,
+                          const void* wg_usm, int kg, const void* wu_usm, int ku,
+                          const void* wd_usm, int kd, int d_ff,
+                          const float* attn_norm, const float* ffn_norm,
+                          const float* inv_freq, const float* q_norm,
+                          const float* k_norm, const float* b_q, const float* b_k,
+                          const float* b_v, float* hidden, float* k_cache,
+                          float* v_cache, uint16_t* k_mirror, uint16_t* v_mirror,
+                          int n_heads, int n_kv_heads, int head_dim, int d_model,
+                          int kv_len_base, int n_new, int max_ctx, float rms_eps,
+                          int window, float softcap, int flags);
+
+/* Copy the residual the last prefill block kept on the device (n_elems floats) into
+ * `hidden`. 1 = done, 0 = no such residual. */
+int rsl_prefill_block_fetch_hidden(rsl_stream* s, float* hidden, long long n_elems);
+
+/* One prefill-block GEMM for weight code `kind` (the block's codes), for the probes:
+ * out[n*M + m] = sum_k W[m, k] * x[n*K + k] on the tiled f32 GEMM (w8a8 = 0) or the
+ * int8 path (w8a8 = 1), `iters` times, then a wait. 1 = done, 0 = declined. */
+int rsl_block_gemm_probe_usm(rsl_stream* s, int kind, const void* w_usm, const float* x_usm,
+                             float* out_usm, int M, int K, int N, int w8a8, int iters);
+
 #ifdef __cplusplus
 }
 #endif

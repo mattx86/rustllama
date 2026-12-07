@@ -174,6 +174,11 @@ pub struct RopeScaling {
     /// (defaults 1.0 / 4.0 per Meta's reference). Ignored by every other kind.
     pub low_freq_factor: f32,
     pub high_freq_factor: f32,
+    /// A per-frequency DIVISOR table (GGUF `rope_freqs.weight`, `head_dim / 2`
+    /// entries): frequency i rotates at `base_i / freq_factors[i]`. Where present it
+    /// IS the scaling — it replaces the formula of `kind` (a Llama-3.1+ GGUF carries
+    /// its llama3 smoothing precomputed this way, with no `rope.scaling.*` keys).
+    pub freq_factors: Option<Vec<f32>>,
 }
 
 /// Which RoPE scaling scheme a model declares.
@@ -631,6 +636,7 @@ impl LlamaConfig {
         // RoPE context-extension scaling (`{arch}.rope.scaling.*`). Absent on
         // most models → `None` (positions use the baked `rope_theta`).
         let rope_scaling = parse_rope_scaling(gguf, &arch);
+        let rope_scaling = with_rope_freq_factors(gguf, rope_scaling, head_dim, rope_dim);
         // Gemma2 logit soft-capping + per-family scaling factors. Each is
         // `None` on models that don't declare it → no behavior change.
         let attn_logit_softcapping = f32_optional(gguf, &key("attn_logit_softcapping"));
@@ -1051,7 +1057,61 @@ fn parse_rope_scaling(gguf: &Gguf, arch: &str) -> Option<RopeScaling> {
         beta_slow: f32_optional(gguf, &key("rope.scaling.beta_slow")).unwrap_or(1.0),
         low_freq_factor: f32_optional(gguf, &key("rope.scaling.low_freq_factor")).unwrap_or(1.0),
         high_freq_factor: f32_optional(gguf, &key("rope.scaling.high_freq_factor")).unwrap_or(4.0),
+        freq_factors: None,
     })
+}
+
+/// Attach the GGUF `rope_freqs.weight` table to the model's RoPE scaling: frequency
+/// i rotates at `base_i / factor_i`. Llama-3.1 / 3.2 / 3.3 GGUFs store their llama3
+/// frequency smoothing this way — precomputed, with no `rope.scaling.*` metadata —
+/// and a load that ignored it rotated the low-frequency dims up to `factor` (32 on
+/// Llama-3.2) times too fast. Ignored (with a note) unless it has one entry per
+/// frequency of a full-width rotation (`rope_dim == head_dim`, `head_dim / 2`
+/// entries), every one finite and positive; an all-ones table changes nothing.
+fn with_rope_freq_factors(
+    gguf: &Gguf,
+    scaling: Option<RopeScaling>,
+    head_dim: usize,
+    rope_dim: usize,
+) -> Option<RopeScaling> {
+    const NAME: &str = "rope_freqs.weight";
+    let info = gguf.tensor(NAME)?;
+    let n = info.element_count() as usize;
+    if rope_dim != head_dim || n * 2 != head_dim {
+        eprintln!(
+            "[rope] {NAME}: {n} factors for head_dim {head_dim} / rope_dim {rope_dim} — not \
+             one per frequency of a full rotation; ignored"
+        );
+        return scaling;
+    }
+    let t = match rustllama_tensor::Tensor::from_gguf(gguf, NAME, rustllama_tensor::Dtype::F32) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[rope] {NAME}: unreadable ({e}); ignored");
+            return scaling;
+        }
+    };
+    let f = rustllama_tensor::as_slice_f32(&t).to_vec();
+    if f.iter().any(|&x| !(x.is_finite() && x > 0.0)) {
+        eprintln!("[rope] {NAME}: a non-finite or non-positive factor; ignored");
+        return scaling;
+    }
+    if f.iter().all(|&x| x == 1.0) {
+        return scaling;
+    }
+    let mut s = scaling.unwrap_or(RopeScaling {
+        kind: RopeScalingKind::None,
+        factor: 1.0,
+        orig_ctx: 0,
+        attn_factor: 1.0,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        freq_factors: None,
+    });
+    s.freq_factors = Some(f);
+    Some(s)
 }
 
 #[cfg(test)]

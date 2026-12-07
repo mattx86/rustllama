@@ -113,7 +113,12 @@ impl Tokenizer {
         let eos = read_u32_opt(gguf, "tokenizer.ggml.eos_token_id");
         let pad = read_u32_opt(gguf, "tokenizer.ggml.padding_token_id");
         let unk = read_u32_opt(gguf, "tokenizer.ggml.unknown_token_id");
-        let add_bos = read_bool_opt(gguf, "tokenizer.ggml.add_bos_token").unwrap_or(false);
+        let add_bos = read_bool_opt(gguf, "tokenizer.ggml.add_bos_token").unwrap_or_else(|| {
+            default_add_bos(
+                &model,
+                read_string_opt(gguf, "tokenizer.ggml.pre").as_deref(),
+            )
+        });
         let add_eos = read_bool_opt(gguf, "tokenizer.ggml.add_eos_token").unwrap_or(false);
         let token_types = read_i32_array_opt(gguf, "tokenizer.ggml.token_type");
         // M3: pre-tokenizer family (byte-level BPE) and SentencePiece
@@ -310,7 +315,28 @@ impl Tokenizer {
             .inner
             .encode(text, add_special_tokens)
             .map_err(|e| TokenizerError::Encode(e.to_string()))?;
-        Ok(enc.get_ids().to_vec())
+        let mut ids = enc.get_ids().to_vec();
+        if add_special_tokens {
+            self.prepend_bos(&mut ids);
+        }
+        Ok(ids)
+    }
+
+    /// The GGUF-built LLM tokenizers carry no post-processor (only BERT's
+    /// `[CLS] … [SEP]` template has one), so the inner encode never adds BOS: honor
+    /// `tokenizer.ggml.add_bos_token` here — BOS first, unless the ids already start
+    /// with it (a chat template that renders `bos_token` into its text). Llama 3 sets
+    /// it; without it a raw Llama-3.2 completion of "Write a haiku about GPUs." began
+    /// with a newline where llama.cpp's began " Graphics".
+    fn prepend_bos(&self, ids: &mut Vec<u32>) {
+        if !self.add_bos || self.inner.get_post_processor().is_some() {
+            return;
+        }
+        if let Some(b) = self.bos_token_id {
+            if ids.first() != Some(&b) {
+                ids.insert(0, b);
+            }
+        }
     }
 
     /// Encode a sequence pair (e.g. `query` + `document` for a BGE
@@ -482,6 +508,20 @@ impl Tokenizer {
             bos.as_deref(),
             eos.as_deref(),
         )
+    }
+}
+
+/// Whether a sequence starts with BOS when the GGUF has no
+/// `tokenizer.ggml.add_bos_token` key: the tokenizer family's own convention. A
+/// SentencePiece (`llama`) vocabulary — Llama 1/2, Mistral, Gemma — always opens with
+/// it; of the byte-level BPE (`gpt2`) ones, the Llama-3 pre-tokenizers do (their HF
+/// tokenizers add it in a post-processor the converters do not carry over as a key —
+/// Llama-3.2 GGUFs have no `add_bos_token`); the rest (Qwen, GPT-2, ...) do not.
+fn default_add_bos(model: &str, pre: Option<&str>) -> bool {
+    match model {
+        "llama" => true,
+        "gpt2" => matches!(pre, Some("llama-bpe" | "llama3" | "llama-v3")),
+        _ => false,
     }
 }
 
@@ -1942,5 +1982,65 @@ mod tests {
         // stopping on either never leaks its literal form into the output.
         assert_eq!(tok.decode(&[1], true).unwrap(), "");
         assert_eq!(tok.decode(&[2], true).unwrap(), "");
+    }
+    /// `tokenizer.ggml.add_bos_token` is honored by `encode(_, true)` — BOS first —
+    /// and never doubled when the text already renders it (a chat template's
+    /// `bos_token`); `encode(_, false)` and a tokenizer without the flag add nothing.
+    #[test]
+    fn encode_prepends_bos_once_when_the_model_asks() {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("h".to_string(), json!(0));
+        vocab.insert("<|begin_of_text|>".to_string(), json!(1));
+        let tj = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 1, "content": "<|begin_of_text|>", "special": true,
+                 "single_word": false, "lstrip": false, "rstrip": false,
+                 "normalized": false},
+            ],
+            "normalizer": null,
+            "pre_tokenizer": bpe_pretokenizer_json(None),
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false,
+                        "trim_offsets": true, "use_regex": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                      "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                      "fuse_unk": false, "byte_fallback": false,
+                      "ignore_merges": false, "vocab": vocab, "merges": []}
+        });
+        let mk = |add_bos| Tokenizer {
+            inner: HfTokenizer::from_bytes(serde_json::to_vec(&tj).unwrap()).expect("BPE loads"),
+            bos_token_id: Some(1),
+            eos_token_id: None,
+            add_bos,
+            add_eos: false,
+            chat_template: None,
+            byte_level_streaming: true,
+        };
+        let tok = mk(true);
+        assert_eq!(tok.encode("h", true).unwrap(), vec![1, 0]);
+        assert_eq!(tok.encode("h", false).unwrap(), vec![0]);
+        assert_eq!(tok.encode("<|begin_of_text|>h", true).unwrap(), vec![1, 0]);
+        let streamed = tok
+            .encode_streaming("h<|begin_of_text|>h", true)
+            .unwrap()
+            .collect_into_vec()
+            .unwrap();
+        assert_eq!(
+            streamed,
+            vec![1, 0, 1, 0],
+            "BOS only before the first segment"
+        );
+        assert_eq!(mk(false).encode("h", true).unwrap(), vec![0]);
+    }
+    #[test]
+    fn add_bos_default_follows_the_tokenizer_family() {
+        assert!(default_add_bos("llama", None));
+        assert!(default_add_bos("gpt2", Some("llama-bpe")));
+        assert!(!default_add_bos("gpt2", Some("qwen2")));
+        assert!(!default_add_bos("gpt2", None));
+        assert!(!default_add_bos("bert", None));
     }
 }
