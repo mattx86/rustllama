@@ -9,6 +9,7 @@ pub mod accel;
 pub mod apc;
 pub mod bert_arch;
 pub mod cacheblend;
+pub mod gen_arch;
 pub mod imatrix_collect;
 pub mod kernel_bench;
 pub mod kv_bias;

@@ -91,10 +91,84 @@ extern "C" unsigned long long rsl_cuda_free_gen() {
 extern "C" unsigned long long rsl_cuda_cfg_epoch() {
     return g_rsl_cfg_epoch.load(std::memory_order_relaxed);
 }
+// RUSTLLAMA_VRAM_DIAG=1: account every device allocation by the site that made it — the
+// enclosing function of a cudaMalloc in this file (__func__), or the Rust call site that
+// set a tag (rsl_cuda_set_alloc_tag, from CudaDeviceBuffer / RawDevBuf's #[track_caller]).
+// Each time the live total passes its last report by 64 MiB a line goes to stderr with
+// the total and the largest sites; rsl_cuda_vram_report prints the same on demand.
+// Off: one relaxed load per allocation and per free.
+#include <mutex>
+#include <unordered_map>
+#include <map>
+#include <string>
+#include <algorithm>
+static int g_rsl_vram_diag = -1;
+static inline bool rsl_vram_diag_on() {
+    if (g_rsl_vram_diag < 0) {
+        const char *e = std::getenv("RUSTLLAMA_VRAM_DIAG");
+        g_rsl_vram_diag = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return g_rsl_vram_diag == 1;
+}
+static thread_local const char *g_rsl_alloc_tag = nullptr;
+extern "C" void rsl_cuda_set_alloc_tag(const char *tag) { g_rsl_alloc_tag = tag; }
+struct RslAllocRec {
+    size_t n;
+    const char *tag;
+};
+static std::mutex g_rsl_vram_mu;
+static std::unordered_map<void *, RslAllocRec> *g_rsl_vram_live = nullptr;
+static std::map<std::string, long long> *g_rsl_vram_by_tag = nullptr;
+static long long g_rsl_vram_total = 0, g_rsl_vram_reported = 0, g_rsl_vram_peak = 0;
+static void rsl_vram_report_locked(const char *why) {
+    std::vector<std::pair<long long, std::string>> v;
+    for (auto &kv : *g_rsl_vram_by_tag)
+        if (kv.second > 0) v.push_back({kv.second, kv.first});
+    std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    std::fprintf(stderr, "[vram] %s: live %.1f MiB (peak %.1f) —", why,
+                 g_rsl_vram_total / 1048576.0, g_rsl_vram_peak / 1048576.0);
+    for (size_t i = 0; i < v.size() && i < 12; ++i)
+        std::fprintf(stderr, " %s %.1f;", v[i].second.c_str(), v[i].first / 1048576.0);
+    std::fprintf(stderr, "\n");
+}
+static void rsl_vram_note(void *p, size_t n, const char *fn) {
+    if (!p || !rsl_vram_diag_on()) return;
+    std::lock_guard<std::mutex> g(g_rsl_vram_mu);
+    if (!g_rsl_vram_live) {
+        g_rsl_vram_live = new std::unordered_map<void *, RslAllocRec>();
+        g_rsl_vram_by_tag = new std::map<std::string, long long>();
+    }
+    const char *tag = g_rsl_alloc_tag ? g_rsl_alloc_tag : fn;
+    (*g_rsl_vram_live)[p] = RslAllocRec{n, tag};
+    (*g_rsl_vram_by_tag)[tag] += (long long)n;
+    g_rsl_vram_total += (long long)n;
+    g_rsl_vram_peak = std::max(g_rsl_vram_peak, g_rsl_vram_total);
+    if (g_rsl_vram_total >= g_rsl_vram_reported + (64ll << 20)) {
+        g_rsl_vram_reported = g_rsl_vram_total;
+        rsl_vram_report_locked("grew");
+    }
+}
+static void rsl_vram_forget(void *p) {
+    if (!p || !rsl_vram_diag_on()) return;
+    std::lock_guard<std::mutex> g(g_rsl_vram_mu);
+    if (!g_rsl_vram_live) return;
+    auto it = g_rsl_vram_live->find(p);
+    if (it == g_rsl_vram_live->end()) return;
+    (*g_rsl_vram_by_tag)[it->second.tag] -= (long long)it->second.n;
+    g_rsl_vram_total -= (long long)it->second.n;
+    g_rsl_vram_live->erase(it);
+}
+extern "C" void rsl_cuda_vram_report(const char *why) {
+    if (!rsl_vram_diag_on()) return;
+    std::lock_guard<std::mutex> g(g_rsl_vram_mu);
+    if (g_rsl_vram_live) rsl_vram_report_locked(why ? why : "report");
+}
+
 static inline cudaError_t rsl_counted_free(void *p) {
     if (!p) return cudaSuccess;
     if (g_rsl_cuda_capturing) return cudaErrorStreamCaptureUnsupported;
     g_rsl_free_gen.fetch_add(1, std::memory_order_relaxed);
+    rsl_vram_forget(p);
     return cudaFree(p);
 }
 static inline cudaError_t rsl_counted_free_host(void *p) {
@@ -103,13 +177,15 @@ static inline cudaError_t rsl_counted_free_host(void *p) {
     g_rsl_free_gen.fetch_add(1, std::memory_order_relaxed);
     return cudaFreeHost(p);
 }
-static inline cudaError_t rsl_counted_malloc(void **p, size_t n) {
+static inline cudaError_t rsl_counted_malloc(void **p, size_t n, const char *fn) {
     if (g_rsl_cuda_capturing) return cudaErrorStreamCaptureUnsupported;
-    return cudaMalloc(p, n);
+    cudaError_t e = cudaMalloc(p, n);
+    if (e == cudaSuccess) rsl_vram_note(*p, n, fn);
+    return e;
 }
 #define cudaFree(p) rsl_counted_free((void *)(p))
 #define cudaFreeHost(p) rsl_counted_free_host((void *)(p))
-#define cudaMalloc(p, n) rsl_counted_malloc((void **)(p), (n))
+#define cudaMalloc(p, n) rsl_counted_malloc((void **)(p), (n), __func__)
 
 static int rsl_cuda_check(const char *fn) {
     cudaError_t e = cudaGetLastError();
@@ -923,6 +999,7 @@ extern "C" void *rsl_cuda_malloc_managed(int device, unsigned long long n_bytes)
         cudaGetLastError();
         return nullptr;
     }
+    rsl_vram_note(p, (size_t)n_bytes, "managed (MoE expert tier)");
     return p;
 }
 

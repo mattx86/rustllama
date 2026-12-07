@@ -6,7 +6,9 @@
 //!
 //! Supported `tokenizer.ggml.model` values:
 //!   - `gpt2` — byte-level BPE (Qwen2 / Qwen2.5 / Llama-3 / DeepSeek)
-//!   - `llama` — SentencePiece / Unigram (Llama-1/2, Mistral, TinyLlama, Phi-3)
+//!   - `llama` — SentencePiece, encoded as a BPE over merges recovered from the
+//!     piece scores (Llama-1/2, Mistral, TinyLlama, Phi-3, Gemma 1/2/3/3n)
+//!   - `gemma4` — SentencePiece-style BPE with merges and byte fallback (Gemma 4)
 //!   - `bert` — WordPiece with BertNormalizer + BertPreTokenizer +
 //!     TemplateProcessing for `[CLS] … [SEP]` wrapping. Used by BGE / E5 /
 //!     sentence-transformers BERT embedding models — feeds `/v1/embeddings`
@@ -144,7 +146,8 @@ impl Tokenizer {
                 unk,
                 pre.as_deref(),
             )?,
-            "llama" => build_unigram_spm(
+            "gemma4" => build_bpe_metaspace(&tokens, gguf, &token_types, bos, eos, pad, unk)?,
+            "llama" => build_spm(
                 &tokens,
                 gguf,
                 &token_types,
@@ -296,6 +299,10 @@ impl Tokenizer {
             "<|eot_id|>",
             "<|eom_id|>",
             "<end_of_turn>",
+            // Gemma 4: the end of a turn, and the hand-off after a tool call (the
+            // runtime appends the tool's response and the turn continues).
+            "<turn|>",
+            "<|tool_response>",
             "<|end|>",
             "</s>",
         ];
@@ -907,11 +914,13 @@ fn build_wordpiece_bert(
     HfTokenizer::from_bytes(&bytes).map_err(|e| TokenizerError::Load(e.to_string()))
 }
 
-/// Build a SentencePiece-style Unigram tokenizer from GGUF metadata.
-/// Covers `tokenizer.ggml.model = "llama"` — Llama-1/2, Mistral, TinyLlama,
-/// Phi-3, Yi. The actual scores are taken from `tokenizer.ggml.scores`.
+/// Build a SentencePiece tokenizer from GGUF metadata — `tokenizer.ggml.model =
+/// "llama"`: Llama-1/2, Mistral v0.1/0.2, TinyLlama, Phi-3, Yi, Gemma 1/2/3/3n. The
+/// piece scores in `tokenizer.ggml.scores` are the merge priorities (a BPE-trained
+/// model stores minus each piece's merge rank: Gemma 3's `▁the` is -12, `▁t` -0,
+/// `he` -5); see [`spm_merges`].
 #[allow(clippy::too_many_arguments)]
-fn build_unigram_spm(
+fn build_spm(
     tokens: &[String],
     gguf: &Gguf,
     token_types: &Option<Vec<i32>>,
@@ -930,7 +939,7 @@ fn build_unigram_spm(
             tokens.len()
         )));
     }
-    build_unigram_spm_from_parts(
+    build_spm_from_parts(
         tokens,
         &scores,
         token_types,
@@ -942,12 +951,56 @@ fn build_unigram_spm(
     )
 }
 
-/// Assemble the Unigram (SPM) tokenizer JSON from already-extracted
-/// vocab parts and hand it to `tokenizers`. Split out of
-/// [`build_unigram_spm`] so it can be unit-tested with a synthetic
-/// byte-token vocab without constructing a full GGUF fixture.
+/// SentencePiece encoding as merges: starting from the characters (bytes where a
+/// character has no piece), repeatedly join the adjacent pair whose joined text is the
+/// highest-scoring NORMAL piece, the leftmost on a tie. As a BPE, every split of a
+/// normal piece into two pieces is a merge, ranked by the joined piece's score
+/// (descending), then its id, then the two halves' ids — the order HF's SentencePiece
+/// converter gives them. This replaced a Unigram (Viterbi) model over the same
+/// scores, which maximized their SUM: with scores of minus a merge rank, that favoured
+/// many early (short) pieces — Gemma 3 tokenized `▁the` as `▁t` + `he` and its replies
+/// read `mutex` as `mute`.
+fn spm_merges(tokens: &[String], scores: &[f32], token_types: &Option<Vec<i32>>) -> Vec<Value> {
+    // Control / user-defined / byte / unused pieces are never built from text.
+    let normal = |id: usize| {
+        token_types
+            .as_ref()
+            .is_none_or(|t| matches!(t.get(id), Some(1) | None))
+    };
+    let index: HashMap<&str, usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| normal(i))
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    let mut m: Vec<(f32, usize, usize, usize)> = Vec::new();
+    for (id, t) in tokens.iter().enumerate() {
+        if !normal(id) {
+            continue;
+        }
+        for (b, _) in t.char_indices().skip(1) {
+            let (l, r) = t.split_at(b);
+            if let (Some(&li), Some(&ri)) = (index.get(l), index.get(r)) {
+                m.push((scores[id], id, li, ri));
+            }
+        }
+    }
+    m.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    m.into_iter()
+        .map(|(_, _, l, r)| json!([tokens[l], tokens[r]]))
+        .collect()
+}
+
+/// Assemble the SentencePiece tokenizer JSON from already-extracted vocab parts and
+/// hand it to `tokenizers`. Split out of [`build_spm`] so it can be unit-tested with a
+/// synthetic vocab without constructing a full GGUF fixture.
 #[allow(clippy::too_many_arguments)]
-fn build_unigram_spm_from_parts(
+fn build_spm_from_parts(
     tokens: &[String],
     scores: &[f32],
     token_types: &Option<Vec<i32>>,
@@ -957,21 +1010,13 @@ fn build_unigram_spm_from_parts(
     unk: Option<u32>,
     add_space_prefix: bool,
 ) -> Result<HfTokenizer> {
-    // M3: `tokenizer.ggml.add_space_prefix` → Metaspace `prepend_scheme`.
-    // true (default, historical Llama behaviour) adds a single leading ▁
-    // to the input; false adds none. "first" / "never" are equivalent to
-    // the former "always" for this single-pre-tokenizer SPM path (the
-    // whole input is one segment, so "first" prepends exactly once), so
-    // the default stays byte-identical to pre-M3.
+    // M3: `tokenizer.ggml.add_space_prefix` → Metaspace `prepend_scheme`. true
+    // (default, historical Llama behaviour) adds one leading ▁ to the input's first
+    // section; false adds none.
     let prepend_scheme = if add_space_prefix { "first" } else { "never" };
-    let vocab: Vec<Value> = tokens
-        .iter()
-        .zip(scores.iter())
-        .map(|(tok, score)| json!([tok, *score as f64]))
-        .collect();
 
     // Build added tokens for special / control / user-defined entries so
-    // the Unigram model doesn't try to split them.
+    // the model doesn't try to split them.
     let mut added_tokens: Vec<Value> = Vec::new();
     if let Some(types) = token_types {
         for (id, ty) in types.iter().enumerate() {
@@ -993,29 +1038,37 @@ fn build_unigram_spm_from_parts(
         }
     }
 
-    // Real Llama/Mistral SPM tokenizers carry the 256 `<0xNN>` byte
-    // tokens (token_type == 6) and enable SentencePiece byte fallback:
-    // any character with no vocab piece is emitted as its raw UTF-8
-    // bytes (the `<0xNN>` tokens) and reassembled on decode. Detect
-    // their presence and, only then, turn on the Unigram model's
-    // `byte_fallback` + a ByteFallback decode step. Gate on actually
-    // having the byte tokens — enabling byte fallback without the
-    // `<0xNN>` pieces in the vocab would make unknown chars
-    // unencodable.
+    // Real Llama/Mistral/Gemma SPM tokenizers carry the 256 `<0xNN>` byte tokens
+    // (token_type == 6) and enable SentencePiece byte fallback: any character with
+    // no vocab piece is emitted as its raw UTF-8 bytes (the `<0xNN>` tokens) and
+    // reassembled on decode. Gate on actually having the byte tokens — enabling
+    // byte fallback without the `<0xNN>` pieces in the vocab would make unknown
+    // chars unencodable.
     let has_byte_tokens = token_types
         .as_ref()
         .map(|tt| tt.contains(&6))
         .unwrap_or(false);
 
+    let mut vocab_map = serde_json::Map::with_capacity(tokens.len());
+    for (id, tok) in tokens.iter().enumerate() {
+        vocab_map.insert(tok.clone(), json!(id));
+    }
     let mut model = serde_json::Map::new();
-    model.insert("type".into(), json!("Unigram"));
-    if let Some(unk_id) = unk {
-        model.insert("unk_id".into(), json!(unk_id));
+    model.insert("type".into(), json!("BPE"));
+    model.insert("dropout".into(), Value::Null);
+    if let Some(tok) = unk.and_then(|u| tokens.get(u as usize)) {
+        model.insert("unk_token".into(), json!(tok));
     }
-    model.insert("vocab".into(), Value::Array(vocab));
-    if has_byte_tokens {
-        model.insert("byte_fallback".into(), json!(true));
-    }
+    model.insert("continuing_subword_prefix".into(), Value::Null);
+    model.insert("end_of_word_suffix".into(), Value::Null);
+    model.insert("fuse_unk".into(), json!(true));
+    model.insert("byte_fallback".into(), json!(has_byte_tokens));
+    model.insert("ignore_merges".into(), json!(false));
+    model.insert("vocab".into(), Value::Object(vocab_map));
+    model.insert(
+        "merges".into(),
+        Value::Array(spm_merges(tokens, scores, token_types)),
+    );
 
     // Decoder: Metaspace (▁ → space) in all cases. When byte fallback is
     // on, run ByteFallback first so consecutive `<0xNN>` tokens are
@@ -1039,6 +1092,8 @@ fn build_unigram_spm_from_parts(
         metaspace_decoder
     };
 
+    // Spaces become ▁ with NO split at them: SentencePiece merges across the whole
+    // text, and its vocabularies hold pieces of several spaces / newlines.
     let tokenizer_json = json!({
         "version": "1.0",
         "truncation": null,
@@ -1049,7 +1104,7 @@ fn build_unigram_spm_from_parts(
             "type": "Metaspace",
             "replacement": "▁",
             "prepend_scheme": prepend_scheme,
-            "split": true,
+            "split": false,
         },
         "post_processor": null,
         "decoder": decoder,
@@ -1134,6 +1189,15 @@ const RE_DEEPSEEK_V3_MAIN: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][
 /// the apostrophe-contraction groups.
 const RE_TEKKEN: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+/// Qwen3.5 / 3.6 / 3.8 / Qwen4 (`qwen35`): Qwen2's regex with combining marks
+/// (`\p{M}`) joining letter runs and kept out of the symbol class. Its
+/// `tokenizer.json` also NFC-normalizes the input ([`bpe_normalizer_json`]).
+const RE_QWEN35: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+/// Flint (`flint`, RecursiveSI): after its digit and CJK splits (the DeepSeek-V3
+/// pair), the o200k-style cased-run regex with punctuation / symbol runs
+/// (`[\p{P}\p{S}]`) and no digit alternative.
+const RE_FLINT_MAIN: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 /// A byte-level BPE `Split{regex, Isolated}` pre-tokenizer stage.
 fn split_stage(regex: &str) -> Value {
     json!({
@@ -1178,14 +1242,20 @@ fn bpe_pretokenizer_json(pre: Option<&str>) -> Value {
             vec![split_stage(RE_LLAMA3), byte_level_stage(false)]
         }
         Some("qwen2") => vec![split_stage(RE_QWEN2), byte_level_stage(false)],
+        Some("qwen35") => vec![split_stage(RE_QWEN35), byte_level_stage(false)],
         Some("falcon" | "falcon3") => vec![split_stage(RE_FALCON), byte_level_stage(false)],
-        Some("gpt-4o" | "gpt4o") => vec![split_stage(RE_GPT4O), byte_level_stage(false)],
-        // --- M3-tail: Mistral tekken — one Split, then byte map ---
-        Some("tekken") => vec![split_stage(RE_TEKKEN), byte_level_stage(false)],
+        // Llama 4 and Inkling ship the o200k regex verbatim.
+        Some("gpt-4o" | "gpt4o" | "llama4" | "inkling" | "inkling2") => {
+            vec![split_stage(RE_GPT4O), byte_level_stage(false)]
+        }
+        // --- M3-tail: Mistral tekken — one Split, then byte map. `pixtral` is
+        // the same Tekken vocabulary's regex (Mistral Medium 3.5's GGUFs). ---
+        Some("tekken" | "pixtral") => vec![split_stage(RE_TEKKEN), byte_level_stage(false)],
         // --- M3-tail: digit-split then GPT-2 ByteLevel (ByteLevel re-applies
         // its own regex, so use_regex:true). command-r + starcoder/2 share
         // this exact 2-stage pre-tokenizer in their tokenizer.json. ---
-        Some("command-r" | "starcoder" | "starcoder2") => {
+        // SmolLM's vocabulary (Ouro) carries the same two stages.
+        Some("command-r" | "starcoder" | "starcoder2" | "smollm") => {
             vec![digits_stage(), byte_level_stage(true)]
         }
         // --- M3-tail: DeepSeek-Coder multi-Split sequence ---
@@ -1207,11 +1277,19 @@ fn bpe_pretokenizer_json(pre: Option<&str>) -> Value {
             digits_stage(),
             byte_level_stage(false),
         ],
-        // --- M3-tail: DeepSeek-V3 (digits in the first Split, NO Digits stage) ---
-        Some("deepseek-v3") => vec![
+        // --- M3-tail: DeepSeek-V3 (digits in the first Split, NO Digits stage).
+        // DeepSeek-V4 / V4.1 GGUFs name the identical sequence `joyai-llm`. ---
+        Some("deepseek-v3" | "joyai-llm") => vec![
             split_stage(RE_DEEPSEEK_V3_DIGITS),
             split_stage(RE_DEEPSEEK_V3_CJK),
             split_stage(RE_DEEPSEEK_V3_MAIN),
+            byte_level_stage(false),
+        ],
+        // Flint: the DeepSeek-V3 digit + CJK splits, then its own main regex.
+        Some("flint") => vec![
+            split_stage(RE_DEEPSEEK_V3_DIGITS),
+            split_stage(RE_DEEPSEEK_V3_CJK),
+            split_stage(RE_FLINT_MAIN),
             byte_level_stage(false),
         ],
         // gpt-2 (== ByteLevel default) + any family we do not carry → the
@@ -1219,6 +1297,25 @@ fn bpe_pretokenizer_json(pre: Option<&str>) -> Value {
         _ => return byte_level_stage(true),
     };
     json!({ "type": "Sequence", "pretokenizers": stages })
+}
+
+/// The `normalizer` of a byte-level BPE family's `tokenizer.json`: NFC for the
+/// Qwen3.5+ vocabulary, none for every other family.
+fn bpe_normalizer_json(pre: Option<&str>) -> Value {
+    match pre {
+        Some("qwen35") => json!({ "type": "NFC" }),
+        _ => Value::Null,
+    }
+}
+
+/// Whether a family's BPE model sets `ignore_merges` (a pre-token that is itself
+/// a vocabulary entry is emitted whole, before any merge): the o200k-derived
+/// vocabularies — Tekken (Mistral), Llama 4, Inkling.
+fn bpe_ignore_merges(pre: Option<&str>) -> bool {
+    matches!(
+        pre,
+        Some("tekken" | "pixtral" | "llama4" | "inkling" | "inkling2")
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1232,6 +1329,96 @@ fn build_bpe_byte_level(
     unk: Option<u32>,
     pre: Option<&str>,
 ) -> Result<HfTokenizer> {
+    let (model, added_tokens) =
+        bpe_model_parts(tokens, gguf, token_types, bos, eos, pad, unk, false);
+    let mut model = model;
+    model.insert("ignore_merges".into(), json!(bpe_ignore_merges(pre)));
+
+    let tokenizer_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": bpe_normalizer_json(pre),
+        // M3: per-family pre-tokenizer from `tokenizer.ggml.pre`. Default
+        // (absent / gpt-2 / unknown) is the historical single ByteLevel.
+        "pre_tokenizer": bpe_pretokenizer_json(pre),
+        "post_processor": null,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": true
+        },
+        "model": model
+    });
+
+    let bytes = serde_json::to_vec(&tokenizer_json)
+        .map_err(|e| TokenizerError::Load(format!("json encode: {e}")))?;
+    HfTokenizer::from_bytes(&bytes).map_err(|e| TokenizerError::Load(e.to_string()))
+}
+
+/// `tokenizer.ggml.model = "gemma4"` (Gemma 4): a SentencePiece-style BPE with merges —
+/// every space normalized to `▁`, split after each space (a no-op once they are gone, so
+/// the text is one word), `<0xNN>` byte fallback, no dummy prefix. The decoder maps `▁`
+/// back to a space, then the byte pieces, then fuses. The structure of Google's
+/// `tokenizer.json` for these models; the GGUF's own merge list is used as-is (it can
+/// hold a few hundred merges the current HF file pruned).
+#[allow(clippy::too_many_arguments)]
+fn build_bpe_metaspace(
+    tokens: &[String],
+    gguf: &Gguf,
+    token_types: &Option<Vec<i32>>,
+    bos: Option<u32>,
+    eos: Option<u32>,
+    pad: Option<u32>,
+    unk: Option<u32>,
+) -> Result<HfTokenizer> {
+    let (mut model, added_tokens) =
+        bpe_model_parts(tokens, gguf, token_types, bos, eos, pad, unk, true);
+    model.insert("ignore_merges".into(), json!(false));
+    let tokenizer_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": false
+        },
+        "post_processor": null,
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]
+        },
+        "model": model
+    });
+    let bytes = serde_json::to_vec(&tokenizer_json)
+        .map_err(|e| TokenizerError::Load(format!("json encode: {e}")))?;
+    HfTokenizer::from_bytes(&bytes).map_err(|e| TokenizerError::Load(e.to_string()))
+}
+
+/// The BPE `model` object (vocab, merges, unk) and the added-token list shared by the
+/// byte-level and the SentencePiece-style BPE builders. `byte_fallback` also fuses
+/// unknown pieces (SentencePiece behaviour).
+#[allow(clippy::too_many_arguments)]
+fn bpe_model_parts(
+    tokens: &[String],
+    gguf: &Gguf,
+    token_types: &Option<Vec<i32>>,
+    bos: Option<u32>,
+    eos: Option<u32>,
+    pad: Option<u32>,
+    unk: Option<u32>,
+    byte_fallback: bool,
+) -> (serde_json::Map<String, Value>, Vec<Value>) {
     let merges_raw = read_string_array_opt(gguf, "tokenizer.ggml.merges").unwrap_or_default();
     let merges: Vec<Value> = merges_raw
         .iter()
@@ -1280,34 +1467,11 @@ fn build_bpe_byte_level(
     }
     model.insert("continuing_subword_prefix".into(), Value::Null);
     model.insert("end_of_word_suffix".into(), Value::Null);
-    model.insert("fuse_unk".into(), json!(false));
-    model.insert("byte_fallback".into(), json!(false));
-    model.insert("ignore_merges".into(), json!(false));
+    model.insert("fuse_unk".into(), json!(byte_fallback));
+    model.insert("byte_fallback".into(), json!(byte_fallback));
     model.insert("vocab".into(), Value::Object(vocab_map));
     model.insert("merges".into(), Value::Array(merges));
-
-    let tokenizer_json = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": added_tokens,
-        "normalizer": null,
-        // M3: per-family pre-tokenizer from `tokenizer.ggml.pre`. Default
-        // (absent / gpt-2 / unknown) is the historical single ByteLevel.
-        "pre_tokenizer": bpe_pretokenizer_json(pre),
-        "post_processor": null,
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": true,
-            "use_regex": true
-        },
-        "model": model
-    });
-
-    let bytes = serde_json::to_vec(&tokenizer_json)
-        .map_err(|e| TokenizerError::Load(format!("json encode: {e}")))?;
-    HfTokenizer::from_bytes(&bytes).map_err(|e| TokenizerError::Load(e.to_string()))
+    (model, added_tokens)
 }
 
 fn read_string(gguf: &Gguf, key: &'static str) -> Result<String> {
@@ -1649,13 +1813,15 @@ mod tests {
             "\u{2581}".into(),
             "\u{2581}hi".into(),
             "hi".into(),
+            "h".into(),
+            "i".into(),
         ];
-        let types: Vec<i32> = vec![2, 1, 1, 1];
-        let scores: Vec<f32> = vec![0.0, -5.0, 0.0, 0.0];
+        let types: Vec<i32> = vec![2, 1, 1, 1, 1, 1];
+        let scores: Vec<f32> = vec![0.0, -5.0, 0.0, 0.0, -6.0, -7.0];
 
         // add_space_prefix = true (default): a leading ▁ is prepended, so
         // "hi" encodes as the "▁hi" piece (id 2).
-        let tok_true = build_unigram_spm_from_parts(
+        let tok_true = build_spm_from_parts(
             &tokens,
             &scores,
             &Some(types.clone()),
@@ -1670,7 +1836,7 @@ mod tests {
 
         // add_space_prefix = false: no leading ▁, so "hi" encodes as the
         // bare "hi" piece (id 3).
-        let tok_false = build_unigram_spm_from_parts(
+        let tok_false = build_spm_from_parts(
             &tokens,
             &scores,
             &Some(types),
@@ -1857,13 +2023,49 @@ mod tests {
         assert_eq!(segs.concat(), text);
     }
 
-    /// SPM byte fallback: a Unigram vocab that carries the 256 `<0xNN>`
+    /// SentencePiece-BPE scores are minus each piece's merge rank: Gemma 3 stores
+    /// `▁t` -0, `he` -5, `▁the` -12. Encoding must MERGE by rank (`▁t`, then `he`,
+    /// then `▁the`) — a Viterbi over the same scores maximizes their sum and stops at
+    /// `▁t` + `he`.
+    #[test]
+    fn spm_merges_by_rank_not_score_sum() {
+        let tokens: Vec<String> = [
+            "<unk>",
+            "\u{2581}",
+            "t",
+            "h",
+            "e",
+            "\u{2581}t",
+            "he",
+            "\u{2581}the",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let types: Vec<i32> = vec![2, 1, 1, 1, 1, 1, 1, 1];
+        let scores: Vec<f32> = vec![0.0, -20.0, -21.0, -22.0, -23.0, -0.0, -5.0, -12.0];
+        let tok = build_spm_from_parts(
+            &tokens,
+            &scores,
+            &Some(types),
+            None,
+            None,
+            None,
+            Some(0),
+            true,
+        )
+        .expect("build spm");
+        assert_eq!(tok.encode("the", false).unwrap().get_ids(), &[7]);
+        assert_eq!(tok.encode("the the", false).unwrap().get_ids(), &[7, 7]);
+    }
+
+    /// SPM byte fallback: a vocab that carries the 256 `<0xNN>`
     /// byte tokens (token_type == 6) must encode an out-of-vocab
     /// character as its raw UTF-8 bytes and reassemble it on decode.
     /// Without `byte_fallback: true` + the ByteFallback decoder step the
     /// char would collapse to `<unk>` and the round trip would be lossy.
     #[test]
-    fn unigram_byte_fallback_round_trips_rare_char() {
+    fn spm_byte_fallback_round_trips_rare_char() {
         // Vocab: <unk>, ▁, then all 256 <0xNN> byte tokens (type 6).
         let mut tokens: Vec<String> = vec!["<unk>".into(), "\u{2581}".into()];
         let mut types: Vec<i32> = vec![2, 1];
@@ -1874,7 +2076,7 @@ mod tests {
             scores.push(-10.0);
         }
         let unk_id = 0u32;
-        let tok = build_unigram_spm_from_parts(
+        let tok = build_spm_from_parts(
             &tokens,
             &scores,
             &Some(types),
@@ -1884,7 +2086,7 @@ mod tests {
             Some(unk_id),
             true,
         )
-        .expect("build unigram with byte fallback");
+        .expect("build spm with byte fallback");
 
         // "€" (U+20AC) is not a vocab piece → must byte-fall-back to
         // <0xE2><0x82><0xAC> and decode back to "€".
@@ -1898,15 +2100,22 @@ mod tests {
         assert_eq!(decoded, "€", "round trip through byte fallback");
     }
 
-    /// Gating check: a Unigram vocab with no byte tokens must NOT enable
+    /// Gating check: a vocab with no byte tokens must NOT enable
     /// byte fallback, and the plain Metaspace decoder still round-trips
     /// in-vocab text.
     #[test]
-    fn unigram_without_byte_tokens_round_trips_ascii() {
-        let tokens: Vec<String> = vec!["<unk>".into(), "\u{2581}".into(), "\u{2581}hi".into()];
-        let types: Vec<i32> = vec![2, 1, 1];
-        let scores: Vec<f32> = vec![0.0, -1.0, -0.5];
-        let tok = build_unigram_spm_from_parts(
+    fn spm_without_byte_tokens_round_trips_ascii() {
+        let tokens: Vec<String> = vec![
+            "<unk>".into(),
+            "\u{2581}".into(),
+            "\u{2581}hi".into(),
+            "hi".into(),
+            "h".into(),
+            "i".into(),
+        ];
+        let types: Vec<i32> = vec![2, 1, 1, 1, 1, 1];
+        let scores: Vec<f32> = vec![0.0, -1.0, -0.5, -0.6, -2.0, -3.0];
+        let tok = build_spm_from_parts(
             &tokens,
             &scores,
             &Some(types),
@@ -1916,7 +2125,7 @@ mod tests {
             Some(0),
             true,
         )
-        .expect("build unigram without byte fallback");
+        .expect("build spm without byte fallback");
         let enc = tok.encode("hi", false).expect("encode");
         let decoded = tok.decode(enc.get_ids(), false).expect("decode");
         assert_eq!(decoded, "hi");

@@ -122,9 +122,34 @@ pub struct LlamaConfig {
     /// identical to 1-D RoPE), image tokens use their patch-grid coordinates,
     /// and the text position after an image jumps to `max(grid)+1`.
     pub rope_dimension_sections: Option<Vec<u32>>,
+    /// Query temperature by position, `(beta, len)` (`{arch}.attention.temperature_scale`
+    /// / `.temperature_length`, the length defaulting to the YaRN original context):
+    /// after RoPE each query is multiplied by `1 + beta·ln(1 + floor(pos / len))` —
+    /// Ministral 3 / Devstral Small 2 / Mistral Large 3. Exactly 1 below `len`.
+    pub attn_temperature: Option<(f32, u32)>,
 }
 
 impl LlamaConfig {
+    /// The query multiplier of [`Self::attn_temperature`] at position `pos` (1 off it).
+    #[inline]
+    pub fn attn_temperature_at(&self, pos: u32) -> f32 {
+        match self.attn_temperature {
+            Some((beta, len)) if len > 0 && pos >= len => {
+                1.0 + beta * (1.0 + (pos / len) as f32).ln()
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Whether the query temperature is exactly 1 at every position up to `max_pos`.
+    #[inline]
+    pub fn attn_temperature_is_one_upto(&self, max_pos: usize) -> bool {
+        match self.attn_temperature {
+            Some((beta, len)) if beta != 0.0 && len > 0 => max_pos < len as usize,
+            _ => true,
+        }
+    }
+
     /// Whether layer `idx` uses sliding-window attention. `false` when the model
     /// declares no `sliding_window`. All layers when there's no pattern
     /// (Mistral). With a pattern `p` (Gemma2/gpt-oss), every `p`-th layer is a
@@ -165,6 +190,14 @@ pub struct RopeScaling {
     /// `rope.scaling.attn_factor` — YaRN attention-temperature `mscale` input
     /// (default 1.0).
     pub attn_factor: f32,
+    /// YaRN `mscale_all_dim` (GGUF `rope.scaling.yarn_log_multiplier` outside the
+    /// DeepSeek family): the attention factor becomes
+    /// `get_mscale(f, 1) / get_mscale(f, m)` with `get_mscale(f, m) = 1 + 0.1·m·ln f`
+    /// — exactly 1 at `m == 1` (Ministral 3, Devstral Small 2: no scaling) and
+    /// `1 + 0.1·ln f` at `m == 0` (Mistral Medium 3.5). `None` keeps the classic
+    /// `1 + 0.1·ln f`. The DeepSeek GGUFs store `0.1·mscale_all_dim` under the same
+    /// key for their softmax scale; the MLA path keeps its own reading of it.
+    pub mscale_all_dim: Option<f32>,
     /// `rope.scaling.beta_fast` / `beta_slow` — YaRN interpolation ramp bounds
     /// (defaults 32.0 / 1.0).
     pub beta_fast: f32,
@@ -655,6 +688,15 @@ impl LlamaConfig {
         // ggml pads the array to 4 with a trailing 0; strip trailing zeros.
         let rope_dimension_sections = u32_array_optional(gguf, &key("rope.dimension_sections"))
             .and_then(|v| normalize_rope_sections(&v));
+        // Query temperature (Mistral 3 family): beta 0 or absent ⇒ none.
+        let attn_temperature = f32_optional(gguf, &key("attention.temperature_scale"))
+            .filter(|&b| b != 0.0 && b.is_finite())
+            .and_then(|beta| {
+                let len = u32_optional(gguf, &key("attention.temperature_length"))
+                    .filter(|&l| l > 0)
+                    .or_else(|| rope_scaling.as_ref().map(|s| s.orig_ctx).filter(|&l| l > 0))?;
+                Some((beta, len))
+            });
 
         let cfg = Self {
             arch,
@@ -686,6 +728,7 @@ impl LlamaConfig {
             sliding_window,
             sliding_window_pattern,
             rope_dimension_sections,
+            attn_temperature,
         };
         // Diagnostic: print key config values at load time so hybrid
         // model bugs can be quickly localized to a wrong-loaded constant.
@@ -1036,7 +1079,7 @@ fn str_optional(gguf: &Gguf, key: &str) -> Option<String> {
 
 /// Parse `{arch}.rope.scaling.*` into a [`RopeScaling`], or `None` when the
 /// model declares no scaling scheme (`type` absent / `"none"` / unknown).
-fn parse_rope_scaling(gguf: &Gguf, arch: &str) -> Option<RopeScaling> {
+pub(crate) fn parse_rope_scaling(gguf: &Gguf, arch: &str) -> Option<RopeScaling> {
     let key = |s: &str| format!("{arch}.{s}");
     let kind = match str_optional(gguf, &key("rope.scaling.type"))?.as_str() {
         "linear" => RopeScalingKind::Linear,
@@ -1053,8 +1096,16 @@ fn parse_rope_scaling(gguf: &Gguf, arch: &str) -> Option<RopeScaling> {
         factor: f32_optional(gguf, &key("rope.scaling.factor")).unwrap_or(1.0),
         orig_ctx: u32_optional(gguf, &key("rope.scaling.original_context_length")).unwrap_or(0),
         attn_factor: f32_optional(gguf, &key("rope.scaling.attn_factor")).unwrap_or(1.0),
-        beta_fast: f32_optional(gguf, &key("rope.scaling.beta_fast")).unwrap_or(32.0),
-        beta_slow: f32_optional(gguf, &key("rope.scaling.beta_slow")).unwrap_or(1.0),
+        mscale_all_dim: (!arch.starts_with("deepseek"))
+            .then(|| f32_optional(gguf, &key("rope.scaling.yarn_log_multiplier")))
+            .flatten(),
+        // Newer GGUFs name the ramp bounds `yarn_beta_fast` / `yarn_beta_slow`.
+        beta_fast: f32_optional(gguf, &key("rope.scaling.beta_fast"))
+            .or_else(|| f32_optional(gguf, &key("rope.scaling.yarn_beta_fast")))
+            .unwrap_or(32.0),
+        beta_slow: f32_optional(gguf, &key("rope.scaling.beta_slow"))
+            .or_else(|| f32_optional(gguf, &key("rope.scaling.yarn_beta_slow")))
+            .unwrap_or(1.0),
         low_freq_factor: f32_optional(gguf, &key("rope.scaling.low_freq_factor")).unwrap_or(1.0),
         high_freq_factor: f32_optional(gguf, &key("rope.scaling.high_freq_factor")).unwrap_or(4.0),
         freq_factors: None,
@@ -1068,14 +1119,19 @@ fn parse_rope_scaling(gguf: &Gguf, arch: &str) -> Option<RopeScaling> {
 /// Llama-3.2) times too fast. Ignored (with a note) unless it has one entry per
 /// frequency of a full-width rotation (`rope_dim == head_dim`, `head_dim / 2`
 /// entries), every one finite and positive; an all-ones table changes nothing.
-fn with_rope_freq_factors(
+pub(crate) fn with_rope_freq_factors(
     gguf: &Gguf,
     scaling: Option<RopeScaling>,
     head_dim: usize,
     rope_dim: usize,
 ) -> Option<RopeScaling> {
     const NAME: &str = "rope_freqs.weight";
-    let info = gguf.tensor(NAME)?;
+    // No table: the scaling stands as parsed. (A `?` here returned `None` and dropped
+    // every YaRN / linear / NTK scaling of a file without `rope_freqs` — Ministral 3,
+    // Qwen YaRN, Gemma 3's linear 8 — rotating them unscaled.)
+    let Some(info) = gguf.tensor(NAME) else {
+        return scaling;
+    };
     let n = info.element_count() as usize;
     if rope_dim != head_dim || n * 2 != head_dim {
         eprintln!(
@@ -1104,6 +1160,7 @@ fn with_rope_freq_factors(
         factor: 1.0,
         orig_ctx: 0,
         attn_factor: 1.0,
+        mscale_all_dim: None,
         beta_fast: 32.0,
         beta_slow: 1.0,
         low_freq_factor: 1.0,

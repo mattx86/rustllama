@@ -299,6 +299,7 @@ fn map_rope_scaling(j: &RopeScalingJson) -> Option<RopeScaling> {
         factor: j.factor.unwrap_or(1.0),
         orig_ctx: j.original_max_position_embeddings.unwrap_or(0),
         attn_factor: j.attention_factor.unwrap_or(1.0),
+        mscale_all_dim: None,
         beta_fast: j.beta_fast.unwrap_or(32.0),
         beta_slow: j.beta_slow.unwrap_or(1.0),
         low_freq_factor: j.low_freq_factor.unwrap_or(1.0),

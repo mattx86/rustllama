@@ -133,6 +133,37 @@ pub fn system_fingerprint(version: &str, model_id: &str, kv_dtype: &str) -> Stri
     format!("fp_{:012x}", v & 0xFFFF_FFFF_FFFF)
 }
 
+/// The loaded model a request's `model` NAME means when it is not exactly an id (ids
+/// are the GGUF file stems, e.g. `Qwen3-4B-Q4_K_M`): the same name in another case, a
+/// path or file name (`models/Qwen3-4B-Q4_K_M.gguf`, a hub ref ending in the file), or
+/// an unambiguous prefix (`qwen3-4b` while one Qwen3-4B quant is loaded). `None` when
+/// nothing matches or a prefix matches more than one model — the caller 404s rather
+/// than guess.
+fn match_model_name<'a>(req: &str, ids: impl Iterator<Item = &'a String>) -> Option<String> {
+    let base = req.rsplit(['/', '\\']).next().unwrap_or(req);
+    let base = match base.len().checked_sub(5) {
+        Some(n) if base.is_char_boundary(n) && base[n..].eq_ignore_ascii_case(".gguf") => {
+            &base[..n]
+        }
+        _ => base,
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let ids: Vec<&String> = ids.collect();
+    if let Some(id) = ids.iter().find(|id| id.eq_ignore_ascii_case(base)) {
+        return Some((*id).clone());
+    }
+    let lower = base.to_ascii_lowercase();
+    let mut hits = ids
+        .iter()
+        .filter(|id| id.to_ascii_lowercase().starts_with(&lower));
+    match (hits.next(), hits.next()) {
+        (Some(id), None) => Some((*id).clone()),
+        _ => None,
+    }
+}
+
 /// Snapshot of a loaded model and its engines. Handed out by
 /// [`AppState::resolve`] / [`AppState::current`] as a cheap-clone bundle
 /// of `Arc`s so handlers can hold a stable view across an entire request
@@ -1455,7 +1486,8 @@ impl AppState {
         let key = match model_id {
             None => g.default_id.clone(),
             Some(s) if s.is_empty() => g.default_id.clone(),
-            Some(s) => s.to_string(),
+            Some(s) if g.models.contains_key(s) => s.to_string(),
+            Some(s) => match_model_name(s, g.models.keys())?,
         };
         let model = g.models.get(&key).cloned()?;
         g.use_counter = g.use_counter.wrapping_add(1);
@@ -6879,6 +6911,41 @@ async fn shutdown_signal(state: AppState) {
         }
     }
     state.begin_shutdown();
+}
+
+#[cfg(test)]
+mod model_name_tests {
+    use super::match_model_name;
+
+    #[test]
+    fn names_resolve_case_path_and_unique_prefix() {
+        let ids: Vec<String> = [
+            "Qwen3-4B-Q4_K_M",
+            "Qwen3-0.6B-Q8_0",
+            "Llama-3.2-3B-Instruct-Q4_K_M",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let m = |r: &str| match_model_name(r, ids.iter());
+        assert_eq!(m("qwen3-4b-q4_k_m").as_deref(), Some("Qwen3-4B-Q4_K_M"));
+        assert_eq!(
+            m("models/Qwen3-4B-Q4_K_M.gguf").as_deref(),
+            Some("Qwen3-4B-Q4_K_M")
+        );
+        assert_eq!(
+            m("Qwen/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.GGUF").as_deref(),
+            Some("Qwen3-4B-Q4_K_M")
+        );
+        assert_eq!(
+            m("llama-3.2").as_deref(),
+            Some("Llama-3.2-3B-Instruct-Q4_K_M")
+        );
+        // Ambiguous prefix, unknown name: no guess.
+        assert_eq!(m("Qwen3"), None);
+        assert_eq!(m("gpt-4o"), None);
+        assert_eq!(m(""), None);
+    }
 }
 
 #[cfg(test)]

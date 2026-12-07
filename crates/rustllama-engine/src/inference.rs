@@ -52,16 +52,15 @@ pub type Result<T> = std::result::Result<T, ContiguousEngineError>;
 /// shared state into a `spawn_blocking` task.
 pub struct ContiguousEngine {
     model: Arc<LlamaModel>,
-    /// F9-tail — a CANONICAL Mamba/SSM selective-scan model (arch
-    /// `mamba`/`mamba2`/`jamba`/`falcon-mamba`: the `in_proj`/`x_proj`/
-    /// `dt_proj`/`A_log`/`D`/`conv1d` recurrence, NOT the DeltaNet hybrid
-    /// layout). `Some` when the loaded GGUF is canonical Mamba: the `model`
-    /// field then holds a minimal transformer SHELL (correct cfg, empty
-    /// weights, never executed — see [`LlamaModel::mamba_shell`]) and
-    /// generation dispatches the forward to this selective-scan model
-    /// ([`rustllama_models::mamba_arch::MambaModel`]). `None` (the default) on
-    /// every transformer / hybrid model, so those paths are byte-identical.
-    mamba: Option<Arc<rustllama_models::mamba_arch::MambaModel>>,
+    /// A model that runs its OWN forward ([`rustllama_models::gen_arch::SeqModel`]):
+    /// the canonical Mamba/SSM selective scan (F9-tail — `mamba`/`mamba2`/`jamba`/
+    /// `falcon-mamba`, NOT the DeltaNet hybrid layout) or the generic per-layer
+    /// transformer ([`rustllama_models::gen_arch::GenModel`] — Ouro's looped stack,
+    /// Flint, Llama 4). When `Some`, the `model` field holds a minimal transformer
+    /// SHELL (correct cfg, empty weights, never executed) and generation dispatches
+    /// to this model. `None` (the default) on every model the transformer backend
+    /// runs, so those paths are byte-identical.
+    seq_model: Option<Arc<dyn rustllama_models::gen_arch::SeqModel>>,
     tokenizer: Option<Arc<Tokenizer>>,
     state: Arc<Mutex<EngineState>>,
     /// Dedicated SYCL worker thread. All streaming generation and
@@ -1395,8 +1394,14 @@ impl ContiguousEngine {
         // back-compat; set by the autotune kv-dtype sweep + the serve/HTTP
         // load when it applies a coherence-validated cache winner).
         let hybrid_kv_any = rustllama_models::accel::hybrid_kv_any();
+        // f16 / bf16 have NO arm in the hybrid forward (`KvLayer::Half` is
+        // unreachable there), so they fall to F32 even under `hybrid_kv_any`:
+        // a tuner winner is read per model, else the SYSTEM-WIDE value, and a
+        // dense model's f16 winner reached Qwen3.5 (a hybrid) that way and
+        // panicked the request.
+        let half_kv = matches!(kv_dtype, KvDtype::F16 | KvDtype::Bf16);
         let kv_dtype = if model.weights.is_hybrid()
-            && !hybrid_kv_any
+            && (!hybrid_kv_any || half_kv)
             && kv_dtype != KvDtype::F32
             && kv_dtype != KvDtype::Q4_0
         {
@@ -1616,7 +1621,30 @@ impl ContiguousEngine {
                 mamba_model = Some(Arc::new(mm));
             }
         }
-        let mut model = if let Some(mm) = mamba_model.as_ref() {
+        // Generic per-layer transformer (gen_arch): archs whose layers the transformer
+        // backend does not carry (Ouro's looped stack, Flint's sinks + per-layer
+        // RoPE / SWA, Llama 4's NoPE + chunked attention), or any plain dense model
+        // under `RUSTLLAMA_GEN_FORWARD=1`.
+        let mut gen_model: Option<Arc<rustllama_models::gen_arch::GenModel>> = None;
+        if mamba_model.is_none() {
+            if let Some(arch) = rustllama_models::gen_arch::detect(&gguf) {
+                let gm = rustllama_models::gen_arch::GenModel::load(&gguf).map_err(|e| {
+                    ContiguousEngineError::Other(format!(
+                        "{arch}: generic forward load failed: {e}"
+                    ))
+                })?;
+                gen_model = Some(Arc::new(gm));
+            }
+        }
+        let mut model = if let Some(gm) = gen_model.as_ref() {
+            LlamaModel::seq_shell(
+                &gm.arch,
+                gm.vocab,
+                gm.ctx_train,
+                gm.bos_token_id,
+                gm.eos_token_id,
+            )
+        } else if let Some(mm) = mamba_model.as_ref() {
             // Minimal transformer shell so the engine's `LlamaModel`-shaped
             // accessors (vocab / n_layers / eos / KV sizing) read the right
             // dims; the forward never runs on it (see `generate_token_ids_mamba`).
@@ -1707,8 +1735,14 @@ impl ContiguousEngine {
         // back-compat; set by the autotune kv-dtype sweep + the serve/HTTP
         // load when it applies a coherence-validated cache winner).
         let hybrid_kv_any = rustllama_models::accel::hybrid_kv_any();
+        // f16 / bf16 have NO arm in the hybrid forward (`KvLayer::Half` is
+        // unreachable there), so they fall to F32 even under `hybrid_kv_any`:
+        // a tuner winner is read per model, else the SYSTEM-WIDE value, and a
+        // dense model's f16 winner reached Qwen3.5 (a hybrid) that way and
+        // panicked the request.
+        let half_kv = matches!(kv_dtype, KvDtype::F16 | KvDtype::Bf16);
         let kv_dtype = if model.weights.is_hybrid()
-            && !hybrid_kv_any
+            && (!hybrid_kv_any || half_kv)
             && kv_dtype != KvDtype::F32
             && kv_dtype != KvDtype::Q4_0
         {
@@ -2305,7 +2339,11 @@ impl ContiguousEngine {
             image_wrapper: None,
             vision_feature_memo: Arc::new(Mutex::new(None)),
             lock_registry,
-            mamba: mamba_model,
+            seq_model: match (gen_model, mamba_model) {
+                (Some(g), _) => Some(g as Arc<dyn rustllama_models::gen_arch::SeqModel>),
+                (None, Some(m)) => Some(m as Arc<dyn rustllama_models::gen_arch::SeqModel>),
+                (None, None) => None,
+            },
             expert_usage,
             kv_persist_owner: true,
             cacheblend: None,
@@ -3005,7 +3043,7 @@ impl ContiguousEngine {
             vision_feature_memo: Arc::new(Mutex::new(None)),
             lock_registry,
             // Safetensors VLM path is never a canonical Mamba model.
-            mamba: None,
+            seq_model: None,
             // Safetensors weights are owned-heap (nothing mmap-backed
             // to pin), so the expert learning cache never applies.
             expert_usage: None,
@@ -3179,7 +3217,7 @@ impl ContiguousEngine {
             vision_feature_memo: Arc::new(Mutex::new(None)),
             lock_registry,
             // Packed MLX-affine VLM path is never a canonical Mamba model.
-            mamba: None,
+            seq_model: None,
             // Packed MLX-affine weights are owned-heap blobs (nothing
             // mmap-backed to pin), so the expert learning cache never applies.
             expert_usage: None,
@@ -4168,6 +4206,8 @@ impl ContiguousEngine {
     /// but they still increment the cumulative request count (a
     /// 0-token request still happened).
     fn commit_request_stats(&self, stats: RequestStats) {
+        // RUSTLLAMA_VRAM_DIAG=1: the live device allocations by site after each request.
+        rustllama_kernels_cuda::vram_report("after request");
         update_ema_tok_s(&self.ema_tok_s_bits, &stats);
         self.cumulative_stats.add(&stats);
         *self.last_stats.lock().expect("last_stats") = stats;
@@ -4226,7 +4266,8 @@ impl ContiguousEngine {
     }
 
     pub fn ngram_speculative(&self) -> Option<NgramDrafterConfig> {
-        self.ngram_spec
+        // A model with its own forward (`seq_model`) has no verify path.
+        self.ngram_spec.filter(|_| self.seq_model.is_none())
     }
 
     /// T5e — enable / disable SuffixDecoding (longest-suffix-match) speculative
@@ -4263,7 +4304,7 @@ impl ContiguousEngine {
     /// partial-depth draft would desync a recurrent / compressed KV without the
     /// extra snapshot/restore the dense contiguous KV doesn't need.
     fn supports_self_spec(&self) -> bool {
-        self.mamba.is_none() && !self.model.weights.is_hybrid() && !self.model.weights.is_mla()
+        self.seq_model.is_none() && !self.model.weights.is_hybrid() && !self.model.weights.is_mla()
     }
 
     /// F10 — enable / disable lookahead (Jacobi n-gram-pool) speculative
@@ -4804,7 +4845,7 @@ impl ContiguousEngine {
             // P10b — forks inherit the parent's EAGLE head (Arc-shared).
             eagle_head: self.eagle_head.clone(),
             // F9-tail — forks inherit the parent's canonical-Mamba model (Arc-shared).
-            mamba: self.mamba.clone(),
+            seq_model: self.seq_model.clone(),
             image_wrapper: self.image_wrapper.clone(),
             vision_feature_memo: Arc::clone(&self.vision_feature_memo),
             // Forks share the parent's locked ranges: they use the same
@@ -5427,22 +5468,37 @@ impl ContiguousEngine {
         );
     }
 
-    /// F9-tail — canonical Mamba/SSM selective-scan generation. For a Mamba
-    /// model the engine's `model` field is a transformer SHELL; the real
-    /// forward is the tested [`rustllama_models::mamba_arch::MambaModel`]
-    /// `forward_sequence` / `forward_one` selective scan over a per-request
-    /// `MambaCache` (the recurrent "KV"). The shared `Sampler` + grammar glue
-    /// is identical to the transformer decode loop, so greedy decode is
-    /// deterministic + in-vocab. A fresh cache per call makes repeated greedy
-    /// runs bit-identical (cross-request recurrent reuse / prefix cache is a
-    /// follow-up — correctness first).
-    fn generate_token_ids_mamba(
+    /// Generation through a model with its own forward ([`Self::seq_model`]: the
+    /// canonical Mamba scan, the generic per-layer transformer). The engine's `model`
+    /// field is a SHELL; the forward runs over a fresh per-request state (the
+    /// recurrent state / K/V cache). The shared `Sampler` + grammar glue is identical
+    /// to the transformer decode loop, so greedy decode is deterministic + in-vocab,
+    /// and a fresh state per call makes repeated greedy runs bit-identical
+    /// (cross-request state reuse / prefix cache is a follow-up — correctness first).
+    fn generate_token_ids_seq(
         &self,
-        mm: &rustllama_models::mamba_arch::MambaModel,
+        mm: &dyn rustllama_models::gen_arch::SeqModel,
         prompt_ids: &[i32],
         n_new: u32,
         sampling: &SamplingParams,
     ) -> Result<Vec<u32>> {
+        Ok(self
+            .generate_seq_logprobs(mm, prompt_ids, n_new, sampling, None)?
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect())
+    }
+
+    /// [`Self::generate_token_ids_seq`] with each sampled token's logprobs (top
+    /// `logprobs_k`, from the raw logits before the sampler touches them) when asked.
+    fn generate_seq_logprobs(
+        &self,
+        mm: &dyn rustllama_models::gen_arch::SeqModel,
+        prompt_ids: &[i32],
+        n_new: u32,
+        sampling: &SamplingParams,
+        logprobs_k: Option<usize>,
+    ) -> Result<Vec<(u32, Option<crate::TokenLogprobs>)>> {
         if prompt_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -5453,29 +5509,35 @@ impl ContiguousEngine {
                 max_ctx: self.max_ctx,
             });
         }
-        let vocab = mm.cfg.vocab_size;
+        let _sycl_guard = install_sycl_dispatch_if_requested();
+        rustllama_models::accel::set_cpu_force_patterns(self.cpu_force_patterns.clone());
+        let vocab = mm.vocab_size();
         let mut logits = vec![0f32; vocab];
-        let mut cache = rustllama_models::mamba_arch::MambaCache::new(&mm.cfg);
+        let mut state = mm.new_state();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        // Prefill: fold the whole prompt through the recurrence; the last
-        // token leaves the next-token logits in `logits`.
-        mm.forward_sequence(prompt_ids, &mut cache, &mut logits);
+        // Prefill: the whole prompt; the last token leaves the next-token logits in
+        // `logits`.
+        mm.forward(prompt_ids, state.as_mut(), &mut logits);
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
         let stop_ids = self.stop_token_ids();
         let mut out = Vec::with_capacity(n_new as usize);
         for _ in 0..n_new {
+            let raw = logprobs_k.map(|_| logits.clone());
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
             if let Some(g) = grammar.as_mut() {
                 g.advance(next_tok);
             }
-            out.push(next_tok);
+            let lp = raw
+                .zip(logprobs_k)
+                .map(|(r, k)| compute_logprobs(&r, next_tok, k));
+            out.push((next_tok, lp));
             history.push(next_tok);
             if stop_ids.contains(&next_tok) {
                 break;
             }
-            mm.forward_one(next_tok as i32, &mut cache, &mut logits);
+            mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
         }
         Ok(out)
     }
@@ -5493,8 +5555,8 @@ impl ContiguousEngine {
             rustllama_models::lora::scope_active_lora(self.lora_adapter_for(sampling)?);
         // F9-tail — canonical Mamba/SSM models decode through the selective-scan
         // forward, not the transformer backend (the `model` field is a shell).
-        if let Some(mm) = self.mamba.clone() {
-            return self.generate_token_ids_mamba(&mm, prompt_ids, n_new, sampling);
+        if let Some(mm) = self.seq_model.clone() {
+            return self.generate_token_ids_seq(mm.as_ref(), prompt_ids, n_new, sampling);
         }
         let _sycl_guard = install_sycl_dispatch_if_requested();
         rustllama_models::accel::set_flash_attention(self.flash_attention);
@@ -5676,6 +5738,12 @@ impl ContiguousEngine {
     ) -> Result<Vec<crate::beam::BeamHypothesis>> {
         use crate::beam::{build_sorted_candidates, select_step, BeamPool};
 
+        if self.seq_model.is_some() {
+            return Err(ContiguousEngineError::Other(
+                "beam search is not available for this architecture (it runs its own                  forward, which has no forked per-hypothesis state)"
+                    .into(),
+            ));
+        }
         let num_beams = beam.num_beams.max(1);
         let _sycl_guard = install_sycl_dispatch_if_requested();
         rustllama_models::accel::set_flash_attention(self.flash_attention);
@@ -5914,6 +5982,11 @@ impl ContiguousEngine {
         for c in chunks {
             prompt_ids.extend_from_slice(c);
         }
+        // A model with its own forward has no transformer K/V to blend: plain generation.
+        if let Some(mm) = self.seq_model.clone() {
+            prompt_ids.extend_from_slice(suffix_ids);
+            return self.generate_token_ids_seq(mm.as_ref(), &prompt_ids, n_new, sampling);
+        }
         let suffix_start = prompt_ids.len();
         prompt_ids.extend_from_slice(suffix_ids);
 
@@ -6114,6 +6187,16 @@ impl ContiguousEngine {
         // P11: scope the per-request LoRA selection for this inline call.
         let _lora_scope =
             rustllama_models::lora::scope_active_lora(self.lora_adapter_for(sampling)?);
+        // A model with its own forward: the engine's `model` is a shell, so this path's
+        // transformer prefill would score the shell's (zero) logits — every token at
+        // -ln(vocab).
+        if let Some(mm) = self.seq_model.clone() {
+            return Ok(self
+                .generate_seq_logprobs(mm.as_ref(), prompt_ids, n_new, sampling, Some(k))?
+                .into_iter()
+                .map(|(t, lp)| (t, lp.expect("logprobs requested")))
+                .collect());
+        }
         let _sycl_guard = install_sycl_dispatch_if_requested();
         rustllama_models::accel::set_flash_attention(self.flash_attention);
         rustllama_models::accel::set_n_gpu_layers(self.n_gpu_layers);
@@ -6293,6 +6376,21 @@ impl ContiguousEngine {
         let mut out: Vec<Option<crate::TokenLogprobs>> = Vec::with_capacity(l);
         // The first prompt token has no conditioning context → null logprob.
         out.push(None);
+        // A model with its own forward: one token at a time, each step's logits scoring
+        // the next prompt token.
+        if let Some(mm) = self.seq_model.clone() {
+            let mut logits = vec![0f32; mm.vocab_size()];
+            let mut st = mm.new_state();
+            for pos in 0..l - 1 {
+                mm.forward(&prompt_ids[pos..pos + 1], st.as_mut(), &mut logits);
+                out.push(Some(compute_logprobs(
+                    &logits,
+                    prompt_ids[pos + 1] as u32,
+                    k,
+                )));
+            }
+            return Ok(out);
+        }
 
         let mut state = self.state.lock().expect("state lock");
         // Fresh KV: an independent scan, not a continuation of any prior request.
@@ -6480,15 +6578,14 @@ impl ContiguousEngine {
         .map_err(|e| ContiguousEngineError::Other(format!("generate task panicked: {e}")))?
     }
 
-    /// F9-tail — streaming counterpart of [`Self::generate_token_ids_mamba`]
-    /// so a canonical Mamba/SSM model is also SERVED (the `serve` / chat paths
-    /// stream through `generate_token_ids_streaming`). Same selective-scan
-    /// forward + shared sampler/grammar glue; emits each decoded token into
-    /// `tx` with incremental detokenization, identical to the transformer
-    /// streaming loop below.
-    fn generate_token_ids_streaming_mamba(
+    /// Streaming counterpart of [`Self::generate_token_ids_seq`], so a model with its
+    /// own forward is also SERVED (the `serve` / chat paths stream through
+    /// `generate_token_ids_streaming`). Same forward + shared sampler/grammar glue;
+    /// emits each decoded token into `tx` with incremental detokenization, identical to
+    /// the transformer streaming loop below.
+    fn generate_token_ids_streaming_seq(
         &self,
-        mm: &rustllama_models::mamba_arch::MambaModel,
+        mm: &dyn rustllama_models::gen_arch::SeqModel,
         prompt_ids: &[i32],
         sampling: &SamplingParams,
         logprobs_k: Option<usize>,
@@ -6510,11 +6607,13 @@ impl ContiguousEngine {
                 max_ctx: self.max_ctx,
             });
         }
-        let vocab = mm.cfg.vocab_size;
+        let _sycl_guard = install_sycl_dispatch_if_requested();
+        rustllama_models::accel::set_cpu_force_patterns(self.cpu_force_patterns.clone());
+        let vocab = mm.vocab_size();
         let mut logits = vec![0f32; vocab];
-        let mut cache = rustllama_models::mamba_arch::MambaCache::new(&mm.cfg);
+        let mut state = mm.new_state();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        mm.forward_sequence(prompt_ids, &mut cache, &mut logits);
+        mm.forward(prompt_ids, state.as_mut(), &mut logits);
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
@@ -6555,7 +6654,7 @@ impl ContiguousEngine {
             if stop_ids.contains(&next_tok) {
                 break;
             }
-            mm.forward_one(next_tok as i32, &mut cache, &mut logits);
+            mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
         }
         // Flush any buffered partial multi-byte tail (truncated mid-char).
         let tail = utf8.flush(|ids| tokenizer.decode(ids, true).unwrap_or_default());
@@ -6581,9 +6680,14 @@ impl ContiguousEngine {
             rustllama_models::lora::scope_active_lora(self.lora_adapter_for(sampling)?);
         // F9-tail — canonical Mamba/SSM models stream through the selective-scan
         // forward (the `model` field is a transformer shell, never executed).
-        if let Some(mm) = self.mamba.clone() {
-            return self
-                .generate_token_ids_streaming_mamba(&mm, prompt_ids, sampling, logprobs_k, tx);
+        if let Some(mm) = self.seq_model.clone() {
+            return self.generate_token_ids_streaming_seq(
+                mm.as_ref(),
+                prompt_ids,
+                sampling,
+                logprobs_k,
+                tx,
+            );
         }
         let _sycl_guard = install_sycl_dispatch_if_requested();
         rustllama_models::accel::set_flash_attention(self.flash_attention);
@@ -8867,7 +8971,8 @@ impl Engine for ContiguousEngine {
         // routing them to the LoRA-aware `spawn_stream` keeps the adapter
         // applied (a resident adapter beats the spec throughput win here, and no
         // request is ever silently served the base).
-        let allow_spec = !self.swa_ring_decode() && s.lora_adapter.is_none();
+        let allow_spec =
+            !self.swa_ring_decode() && s.lora_adapter.is_none() && self.seq_model.is_none();
         if let Some((draft, k)) = self.draft_spec.as_ref() {
             if s.grammar.is_none() && allow_spec {
                 return self.speculate(&prompt, draft.clone(), *k, s);
@@ -8939,7 +9044,8 @@ impl Engine for ContiguousEngine {
         // no-op fall-through on non-MTP models. Grammar-free only.
         // P11: an adapted request skips spec (see `chat`) → LoRA-aware
         // `spawn_stream` instead, so the adapter is never silently dropped.
-        let allow_spec = !self.swa_ring_decode() && s.lora_adapter.is_none();
+        let allow_spec =
+            !self.swa_ring_decode() && s.lora_adapter.is_none() && self.seq_model.is_none();
         // P10b — EAGLE head first (`eagle > MTP > n-gram > none`).
         if let Some(head) = self.eagle_head.clone() {
             if s.grammar.is_none() && allow_spec && self.model_supports_eagle() {

@@ -8224,15 +8224,23 @@ pub fn rope_inv_freq_table_scaled(
 }
 
 /// YaRN attention-temperature `mscale` to multiply attention scores by when
-/// YaRN scaling is active: `(1 + 0.1·ln(factor)) · attn_factor`. `1.0` for every
-/// non-YaRN scheme (and YaRN at factor 1.0), so applying it unconditionally is a
-/// no-op off YaRN.
+/// YaRN scaling is active: `(1 + 0.1·ln(factor)) · attn_factor`, or with a
+/// `mscale_all_dim` m, `(1 + 0.1·ln f) / (1 + 0.1·m·ln f) · attn_factor` — EXACTLY
+/// `attn_factor` at m == 1 (so a Ministral 3 keeps the device blocks). `1.0` for
+/// every non-YaRN scheme (and YaRN at factor 1.0), so applying it unconditionally
+/// is a no-op off YaRN.
 pub fn rope_yarn_mscale(scaling: Option<&crate::llama_config::RopeScaling>) -> f32 {
     use crate::llama_config::RopeScalingKind;
     match scaling {
         Some(s) if matches!(s.kind, RopeScalingKind::Yarn | RopeScalingKind::LongRope) => {
             let f = s.factor.max(1.0);
-            (1.0 + 0.1 * f.ln()) * s.attn_factor
+            match s.mscale_all_dim {
+                Some(m) if m == 1.0 => s.attn_factor,
+                Some(m) if m > 0.0 => {
+                    (1.0 + 0.1 * f.ln()) / (1.0 + 0.1 * m * f.ln()) * s.attn_factor
+                }
+                _ => (1.0 + 0.1 * f.ln()) * s.attn_factor,
+            }
         }
         _ => 1.0,
     }

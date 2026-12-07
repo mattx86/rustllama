@@ -787,7 +787,7 @@ fn skip_ffn_enabled() -> bool {
     *C.get_or_init(|| std::env::var("RUSTLLAMA_SKIP_FFN").is_ok())
 }
 
-fn rope_interleaved_enabled() -> bool {
+pub(crate) fn rope_interleaved_enabled() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var("RUSTLLAMA_ROPE_INTERLEAVED").is_ok())
 }
@@ -2559,6 +2559,27 @@ fn load_mla_layers(
     let n_heads = cfg.n_heads;
     let kv_lora_rank = mla_cfg.kv_lora_rank;
     let kv_b_out = n_heads * (mla_cfg.qk_nope_head_dim + mla_cfg.v_head_dim);
+    // The decoupled-RoPE slices (each q head's last `qk_rope` rows, the rope-key rows
+    // after the latent in `attn_kv_a_mqa`) of the GGUFs in MLA_INTERLEAVED_ROPE_ARCHES
+    // are stored for the INTERLEAVED rotation; every RoPE kernel here rotates
+    // half-split, so they load reordered (see `mla_rope_perm`).
+    let rd = mla_cfg.qk_rope_head_dim;
+    let qk = mla_cfg.qk_nope_head_dim + rd;
+    let reorder = MLA_INTERLEAVED_ROPE_ARCHES.contains(&cfg.arch.as_str())
+        && !rope_interleaved_enabled()
+        && rd >= 2
+        && rd.is_multiple_of(2);
+    let rope_rows = |t: Tensor, group: usize, offset: usize| -> Tensor {
+        if !reorder {
+            return t;
+        }
+        let rows = t.out_dim();
+        if rows % group != 0 || offset + rd > group {
+            return t;
+        }
+        t.permute_rows(&mla_rope_perm(rows, group, offset, rd))
+            .unwrap_or(t)
+    };
     let mut out = Vec::with_capacity(cfg.n_layers);
     for i in 0..cfg.n_layers {
         let prefix = format!("blk.{i}");
@@ -2638,7 +2659,11 @@ fn load_mla_layers(
             (
                 Some(load_weight(gguf, &format!("{prefix}.attn_q_a.weight"))?),
                 Some(load_norm(gguf, &format!("{prefix}.attn_q_a_norm.weight"))?),
-                Some(load_weight(gguf, &format!("{prefix}.attn_q_b.weight"))?),
+                Some(rope_rows(
+                    load_weight(gguf, &format!("{prefix}.attn_q_b.weight"))?,
+                    qk,
+                    qk - rd,
+                )),
                 None,
             )
         } else {
@@ -2646,7 +2671,11 @@ fn load_mla_layers(
                 None,
                 None,
                 None,
-                Some(load_weight(gguf, &format!("{prefix}.attn_q.weight"))?),
+                Some(rope_rows(
+                    load_weight(gguf, &format!("{prefix}.attn_q.weight"))?,
+                    qk,
+                    qk - rd,
+                )),
             )
         };
 
@@ -2670,7 +2699,11 @@ fn load_mla_layers(
             q_a_norm,
             w_q_b,
             w_q,
-            w_kv_a_mqa: load_weight(gguf, &format!("{prefix}.attn_kv_a_mqa.weight"))?,
+            w_kv_a_mqa: rope_rows(
+                load_weight(gguf, &format!("{prefix}.attn_kv_a_mqa.weight"))?,
+                kv_lora_rank + rd,
+                kv_lora_rank,
+            ),
             kv_a_norm: load_norm(gguf, &format!("{prefix}.attn_kv_a_norm.weight"))?,
             w_kv_b,
             w_kv_b_f32,
@@ -2926,7 +2959,7 @@ fn dequant_or_copy_to_f32(t: &Tensor, out: &mut [f32]) {
     }
 }
 
-fn load_optional_weight(gguf: &Gguf, name: &str) -> Option<Tensor> {
+pub(crate) fn load_optional_weight(gguf: &Gguf, name: &str) -> Option<Tensor> {
     if gguf.tensor(name).is_some() {
         load_weight(gguf, name).ok()
     } else {
@@ -2944,10 +2977,10 @@ thread_local! {
 
 /// Sets [`QK_UNPERMUTE_HD`] for one [`LlamaWeights::from_gguf`] and restores the
 /// previous value on drop (an early `?` return included).
-struct QkUnpermuteScope(usize);
+pub(crate) struct QkUnpermuteScope(usize);
 
 impl QkUnpermuteScope {
-    fn set(hd: usize) -> Self {
+    pub(crate) fn set(hd: usize) -> Self {
         Self(QK_UNPERMUTE_HD.with(|c| c.replace(hd)))
     }
 }
@@ -2970,7 +3003,7 @@ impl Drop for QkUnpermuteScope {
 /// pairs: Llama-3.2-3B's greedy output was incoherent on every backend. Qwen, Gemma,
 /// Phi, Mistral-NeMo-as-`llama`... the half-split families are stored half-split.
 /// (The safetensors loader builds from HF checkpoints, already half-split.)
-const INTERLEAVED_ROPE_ARCHES: &[&str] = &[
+pub(crate) const INTERLEAVED_ROPE_ARCHES: &[&str] = &[
     "llama",
     "granite",
     "granitemoe",
@@ -2982,7 +3015,38 @@ const INTERLEAVED_ROPE_ARCHES: &[&str] = &[
     "smollm3",
     "arcee",
     "deepseek",
+    // Ministral 3 / Devstral Small 2 / Mistral Medium 3.5: the GGUF's attn_k rows pair
+    // as (2i, 2i + 1) — 5.8x tighter row-norm agreement than (j, j + 64), Llama-3.2's
+    // 2.1x — and the half-split rotation of the rows as stored drifted from llama.cpp's
+    // greedy text within a sentence.
+    "mistral3",
 ];
+
+/// MLA architectures whose GGUF stores the decoupled-RoPE rows (each q head's rope
+/// slice, the rope key of `attn_kv_a_mqa`) for the INTERLEAVED rotation. DeepSeek's
+/// checkpoints are (its reference code de-interleaves q_pe / k_pe before a half-split
+/// rotation) and the converter keeps them so: on DeepSeek-V2-Lite's GGUF, rows (2i,
+/// 2i + 1) agree in norm 4.4x (q) / 2.4x (k_pe) better than (j, j + 32). Rotated
+/// half-split as stored, the scores paired the wrong dimensions.
+pub(crate) const MLA_INTERLEAVED_ROPE_ARCHES: &[&str] = &["deepseek2"];
+
+/// `perm[n]` for a projection whose every `group`-row block holds a `rd`-row RoPE
+/// slice at `offset`: that slice reordered interleaved → half-split (row `offset +
+/// j·half + i` ← `offset + 2i + j`), every other row in place.
+pub(crate) fn mla_rope_perm(rows: usize, group: usize, offset: usize, rd: usize) -> Vec<usize> {
+    let half = rd / 2;
+    (0..rows)
+        .map(|n| {
+            let (g, r) = (n / group, n % group);
+            if (offset..offset + rd).contains(&r) {
+                let j = r - offset;
+                g * group + offset + 2 * (j % half) + j / half
+            } else {
+                n
+            }
+        })
+        .collect()
+}
 
 /// The head width to reorder q / k rows by for `cfg`'s architecture
 /// ([`INTERLEAVED_ROPE_ARCHES`]), or `None`: a half-split family, a partial rotation
@@ -3028,7 +3092,7 @@ fn is_qk_rope_tensor(name: &str) -> bool {
     .any(|s| name.ends_with(s))
 }
 
-fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
+pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadError> {
     let info = gguf
         .tensor(name)
         .ok_or_else(|| LlamaLoadError::NotF32(name.into()))?;
@@ -3264,7 +3328,7 @@ fn zerocopy_weights_enabled() -> bool {
     crate::accel::zerocopy_weights()
 }
 
-fn load_norm(gguf: &Gguf, name: &str) -> Result<Vec<f32>, LlamaLoadError> {
+pub(crate) fn load_norm(gguf: &Gguf, name: &str) -> Result<Vec<f32>, LlamaLoadError> {
     let t = Tensor::from_gguf(gguf, name, Dtype::F32)?;
     Ok(qk_unpermute_vec(
         name,
@@ -3316,7 +3380,7 @@ fn concat_qkv_f32(w_q: &Tensor, w_k: &Tensor, w_v: &Tensor) -> Option<Tensor> {
     ))
 }
 
-fn load_optional_norm(gguf: &Gguf, name: &str) -> Option<Vec<f32>> {
+pub(crate) fn load_optional_norm(gguf: &Gguf, name: &str) -> Option<Vec<f32>> {
     if gguf.tensor(name).is_none() {
         return None;
     }
@@ -6316,6 +6380,53 @@ impl LlamaModel {
     }
 }
 
+impl LlamaModel {
+    /// A transformer SHELL for a model that runs its own forward through
+    /// [`crate::gen_arch::SeqModel`] ([`crate::gen_arch::GenModel`]): the engine's
+    /// `LlamaModel` slot needs a cfg (vocab, BOS / EOS, trained context) but the forward
+    /// never runs on it. One layer, one 2-wide KV head and a 2-wide embedding, so the
+    /// engine's own K/V cache and scratch cost nothing.
+    pub fn seq_shell(
+        arch: &str,
+        vocab: usize,
+        ctx_train: usize,
+        bos_token_id: Option<u32>,
+        eos_token_id: Option<u32>,
+    ) -> LlamaModel {
+        let lcfg = LlamaConfig {
+            arch: arch.to_string(),
+            n_layers: 1,
+            n_heads: 1,
+            n_kv_heads: 1,
+            d_model: 2,
+            d_ff: 2,
+            head_dim: 2,
+            rope_dim: 2,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-6,
+            vocab_size: vocab,
+            ctx_train,
+            bos_token_id,
+            eos_token_id,
+            tie_word_embeddings: true,
+            ..LlamaConfig::default()
+        };
+        let weights = LlamaWeights {
+            token_embd: Tensor::zeros_cpu(Dtype::F32, vec![2, vocab as u64]),
+            blocks: Vec::new(),
+            moe_blocks: None,
+            hybrid_layers: None,
+            mla_blocks: None,
+            output_norm: vec![0.0; 2],
+            output: None,
+            mtp_heads: None,
+            nextn_head: None,
+            hadamard: None,
+        };
+        LlamaModel::from_parts(lcfg, weights)
+    }
+}
+
 /// Tree-attention descriptor threaded into the batched F32 forward for
 /// speculative TREE verification (Feature 4). Borrowed views over the caller's
 /// per-node arrays; `depths[i]` = node `i`'s tree depth (its RoPE position is
@@ -7806,6 +7917,28 @@ impl LlamaModel {
         }
     }
 
+    /// [`Self::rope_inplace`] for a QUERY buffer: also applies the position's query
+    /// temperature ([`LlamaConfig::attn_temperature_at`], Mistral 3 — exactly 1 below
+    /// its length, so a no-op on every other model and every short context).
+    #[inline]
+    fn rope_q_inplace(&self, buf: &mut [f32], n_heads: usize, head_dim: usize, pos: u32) {
+        self.rope_inplace(buf, n_heads, head_dim, pos);
+        let t = self.cfg.attn_temperature_at(pos);
+        if t != 1.0 {
+            for x in buf.iter_mut() {
+                *x *= t;
+            }
+        }
+    }
+
+    /// Whether the device blocks' RoPE is exact for every position up to `max_pos`:
+    /// they rotate with the scaled table but apply neither the YaRN `mscale` nor
+    /// the query temperature, so they run only where both are 1.
+    #[inline]
+    fn device_rope_exact(&self, max_pos: usize) -> bool {
+        self.yarn_mscale == 1.0 && self.cfg.attn_temperature_is_one_upto(max_pos)
+    }
+
     /// Rotation-only RoPE — the pure positional rotation WITHOUT the YaRN
     /// `mscale`. Used where mscale must not be (re)applied: CacheBlend's `delta`
     /// re-rope, where the stored K already carries mscale from its isolated
@@ -8753,7 +8886,10 @@ impl LlamaModel {
     /// table when it matches `qk_rope`, else the scalar-theta kernel.
     #[inline]
     fn mla_rope(&self, buf: &mut [f32], qk_rope: usize, pos: u32, use_tab: bool, tab: &[f32]) {
-        if use_tab {
+        // `RUSTLLAMA_ROPE_INTERLEAVED`: the rows were loaded as stored (no reorder).
+        if rope_interleaved_enabled() {
+            k::rope_inplace_interleaved(buf, 1, qk_rope, pos, self.cfg.rope_theta);
+        } else if use_tab {
             k::rope_inplace_neox_invfreq(buf, 1, qk_rope, pos, tab);
         } else {
             k::rope_inplace_neox(buf, 1, qk_rope, pos, self.cfg.rope_theta);
@@ -12998,7 +13134,7 @@ impl LlamaModel {
         };
         let step_eligible = !self.weights.is_hybrid()
             && !self.weights.is_mla()
-            && self.yarn_mscale == 1.0
+            && self.device_rope_exact(cur_pos)
             && n_layers_used == n_blocks_total
             && crate::accel::stream_window() == 0
             // CP needs the host attention path (position-split KV).
@@ -13302,7 +13438,7 @@ impl LlamaModel {
             // CP (context parallelism) owns the attention: it splits the host KV by
             // POSITION across devices and merges the online-softmax partials, so it
             // must run on the host attention path below — skip the fused device block.
-            let device_attn = if self.yarn_mscale == 1.0
+            let device_attn = if self.device_rope_exact(cur_pos)
                 && !is_ring_l
                 && !crate::accel::multi_gpu_mode_is_context()
             {
@@ -13659,7 +13795,7 @@ impl LlamaModel {
                     // threading the scaled table through the USM kernel is a
                     // write-blind follow-up. RoPE is a tiny slice of decode compute,
                     // so the CPU detour here is negligible.
-                    self.rope_inplace(&mut q_buf, n_heads, head_dim, pos);
+                    self.rope_q_inplace(&mut q_buf, n_heads, head_dim, pos);
                     self.rope_inplace(&mut k_buf, n_kv_heads, head_dim, pos);
                 } else if rope_interleaved_enabled() {
                     k::rope_inplace_interleaved(&mut q_buf, n_heads, head_dim, pos, cfg.rope_theta);
@@ -15096,7 +15232,7 @@ impl LlamaModel {
                     head_dim,
                     cfg.rms_eps,
                 );
-                self.rope_inplace(q_row, n_heads, head_dim, slot.pos);
+                self.rope_q_inplace(q_row, n_heads, head_dim, slot.pos);
                 self.rope_inplace(k_row, n_kv_heads, head_dim, slot.pos);
             }
 
@@ -15668,7 +15804,7 @@ impl LlamaModel {
                         cfg.rms_eps,
                     );
                     let pos = s.start_pos + j as u32;
-                    self.rope_inplace(q_row, n_heads, head_dim, pos);
+                    self.rope_q_inplace(q_row, n_heads, head_dim, pos);
                     self.rope_inplace(k_row, n_kv_heads, head_dim, pos);
                 }
             }
@@ -16207,7 +16343,7 @@ impl LlamaModel {
                     cfg.rms_eps,
                 );
                 let pos = start_pos + depths[i];
-                self.rope_inplace(q_row, n_heads, head_dim, pos);
+                self.rope_q_inplace(q_row, n_heads, head_dim, pos);
                 self.rope_inplace(k_row, n_kv_heads, head_dim, pos);
             }
             // Write each node's K/V at its FLAT paged position `start_pos + i`.
@@ -16893,7 +17029,7 @@ impl LlamaModel {
                 head_dim,
                 cfg.rms_eps,
             );
-            self.rope_inplace(&mut q_buf, n_heads, head_dim, pos);
+            self.rope_q_inplace(&mut q_buf, n_heads, head_dim, pos);
             self.rope_inplace(&mut k_buf, n_kv_heads, head_dim, pos);
 
             // Paged write: append this token's K/V row, then gather
@@ -17508,7 +17644,7 @@ impl LlamaModel {
                         head_dim,
                         cfg.rms_eps,
                     );
-                    self.rope_inplace(q_row, n_heads, head_dim, pos);
+                    self.rope_q_inplace(q_row, n_heads, head_dim, pos);
                     self.rope_inplace(k_row, n_kv_heads, head_dim, pos);
                     let posu = r_idx[j];
                     for h in 0..n_kv_heads {
@@ -17957,7 +18093,7 @@ impl LlamaModel {
             && self.weights.moe_blocks.is_none()
             && !self.weights.is_hybrid()
             && !self.weights.is_mla()
-            && self.yarn_mscale == 1.0
+            && self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
             && !rope_interleaved_enabled()
             && tree.is_none()
             && kv_len_base == 0
@@ -18057,7 +18193,7 @@ impl LlamaModel {
             // host path.
             let dev_ran = 'dev: {
                 if tree.is_some()
-                    || self.yarn_mscale != 1.0
+                    || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
                     || rope_interleaved_enabled()
                     || !crate::accel::dev_prefill_enabled()
                     || !crate::accel::cuda_active()
@@ -18178,7 +18314,7 @@ impl LlamaModel {
             // block; no MoE / hybrid / MLA (their FFN or attention is not the block's).
             let sycl_ran = 'sycl: {
                 if tree.is_some()
-                    || self.yarn_mscale != 1.0
+                    || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
                     || rope_interleaved_enabled()
                     || moe_cfg.is_some()
                     || self.weights.moe_blocks.is_some()
@@ -18286,7 +18422,7 @@ impl LlamaModel {
                     Some(t) => kv_len_base as u32 + t.depths[i],
                     None => (kv_len_base + i) as u32,
                 };
-                self.rope_inplace(q_row, n_heads, head_dim, pos_i);
+                self.rope_q_inplace(q_row, n_heads, head_dim, pos_i);
                 self.rope_inplace(k_row, n_kv_heads, head_dim, pos_i);
             };
             prefill_rows_qkv_post(
@@ -18605,7 +18741,7 @@ impl LlamaModel {
             // Stage 3 (per-token): bias add + q/k head norm + RoPE.
             let rope = |q_row: &mut [f32], k_row: &mut [f32], i: usize| {
                 let pos_i = (kv_len_base + i) as u32;
-                self.rope_inplace(q_row, n_heads, head_dim, pos_i);
+                self.rope_q_inplace(q_row, n_heads, head_dim, pos_i);
                 self.rope_inplace(k_row, n_kv_heads, head_dim, pos_i);
             };
             prefill_rows_qkv_post(

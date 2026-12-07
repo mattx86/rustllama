@@ -102,6 +102,10 @@ extern "C" {
         n_bytes: u64,
     ) -> *mut c_void;
     fn rsl_cuda_malloc_device(s: *mut RslCudaStreamRaw, n_bytes: u64) -> *mut c_void;
+    // RUSTLLAMA_VRAM_DIAG accounting: the tag the next allocation on this thread is
+    // booked under (NUL-terminated, 'static), and an on-demand report to stderr.
+    fn rsl_cuda_set_alloc_tag(tag: *const c_char);
+    fn rsl_cuda_vram_report(why: *const c_char);
     fn rsl_cuda_free(s: *mut RslCudaStreamRaw, dev_ptr: *mut c_void);
     // Device-indexed managed-memory alloc/free (MoE tiered tier; stream-free).
     fn rsl_cuda_malloc_managed(device: c_int, n_bytes: u64) -> *mut c_void;
@@ -2908,6 +2912,49 @@ impl Drop for CudaStream {
     }
 }
 
+/// `RUSTLLAMA_VRAM_DIAG=1`: book the next device allocation on this thread under the
+/// Rust call site `loc` (`file:line`), so the C-side accounting can tell a weight upload
+/// from a KV mirror from a scratch buffer. Off: nothing.
+fn vram_diag_tag(loc: &'static std::panic::Location<'static>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var("RUSTLLAMA_VRAM_DIAG").is_ok_and(|v| !v.is_empty() && v != "0")
+    }) {
+        return;
+    }
+    static TAGS: std::sync::Mutex<Vec<(usize, u32, &'static std::ffi::CStr)>> =
+        std::sync::Mutex::new(Vec::new());
+    let file = loc.file().rsplit(['/', '\\']).next().unwrap_or(loc.file());
+    let key = (file.as_ptr() as usize, loc.line());
+    let mut tags = TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let tag = match tags.iter().find(|t| (t.0, t.1) == key) {
+        Some(t) => t.2,
+        None => {
+            let c: &'static std::ffi::CStr = Box::leak(
+                std::ffi::CString::new(format!("{file}:{}", loc.line()))
+                    .unwrap_or_default()
+                    .into_boxed_c_str(),
+            );
+            tags.push((key.0, key.1, c));
+            c
+        }
+    };
+    // SAFETY: `tag` is a leaked, NUL-terminated 'static string.
+    unsafe { rsl_cuda_set_alloc_tag(tag.as_ptr()) };
+}
+
+fn vram_diag_untag() {
+    // SAFETY: null clears the thread's tag.
+    unsafe { rsl_cuda_set_alloc_tag(std::ptr::null()) };
+}
+
+/// `RUSTLLAMA_VRAM_DIAG=1`: print the live device allocations by site to stderr.
+pub fn vram_report(why: &str) {
+    let c = std::ffi::CString::new(why).unwrap_or_default();
+    // SAFETY: FFI; a no-op unless the diagnostic is on.
+    unsafe { rsl_cuda_vram_report(c.as_ptr()) };
+}
+
 /// A device-memory buffer allocated on a [`CudaStream`]; freed on drop.
 pub struct CudaDeviceBuffer<'s> {
     ptr: *mut c_void,
@@ -2917,7 +2964,9 @@ pub struct CudaDeviceBuffer<'s> {
 
 impl<'s> CudaDeviceBuffer<'s> {
     /// Allocate device memory and copy `src` bytes into it (e.g. a weight).
+    #[track_caller]
     pub fn from_host(stream: &'s CudaStream, src: &[u8]) -> Option<Self> {
+        vram_diag_tag(std::panic::Location::caller());
         // SAFETY: FFI; null on failure.
         let ptr = unsafe {
             rsl_cuda_malloc_from_host(
@@ -2926,6 +2975,7 @@ impl<'s> CudaDeviceBuffer<'s> {
                 src.len() as u64,
             )
         };
+        vram_diag_untag();
         if ptr.is_null() {
             None
         } else {
@@ -2937,12 +2987,15 @@ impl<'s> CudaDeviceBuffer<'s> {
         }
     }
     /// Allocate `n_bytes` of uninitialized device memory.
+    #[track_caller]
     pub fn alloc(stream: &'s CudaStream, n_bytes: usize) -> Option<Self> {
         if n_bytes == 0 {
             return None;
         }
+        vram_diag_tag(std::panic::Location::caller());
         // SAFETY: FFI; null on failure.
         let ptr = unsafe { rsl_cuda_malloc_device(stream.raw(), n_bytes as u64) };
+        vram_diag_untag();
         if ptr.is_null() {
             None
         } else {
@@ -8581,12 +8634,15 @@ struct RawDevBuf {
 }
 
 impl RawDevBuf {
+    #[track_caller]
     fn alloc(stream: &CudaStream, n_bytes: usize) -> Option<Self> {
         if n_bytes == 0 {
             return None;
         }
+        vram_diag_tag(std::panic::Location::caller());
         // SAFETY: FFI; null on failure.
         let ptr = unsafe { rsl_cuda_malloc_device(stream.raw(), n_bytes as u64) };
+        vram_diag_untag();
         if ptr.is_null() {
             None
         } else {
@@ -9108,6 +9164,7 @@ impl CudaDeltaNetCache {
         })
     }
 
+    #[track_caller]
     fn ensure_scratch(buf: &mut Option<RawDevBuf>, stream: &CudaStream, n_bytes: usize) -> bool {
         if buf.as_ref().map_or(true, |b| b.cap_bytes < n_bytes) {
             *buf = RawDevBuf::alloc(stream, n_bytes);
@@ -10092,6 +10149,7 @@ impl CudaMatvecCache {
         self.d_pos = None;
     }
 
+    #[track_caller]
     fn ensure_scratch(
         slot: &mut Option<RawDevBuf>,
         stream: &CudaStream,

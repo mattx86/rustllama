@@ -321,21 +321,44 @@ commands in the chat REPL/TUI mirror this verb set):
 - **RoPE layout (llama family):** every RoPE kernel here rotates HALF-SPLIT (dims i
   and i + head_dim/2). GGUFs of the interleaved-RoPE families (`llama` — Llama 2/3,
   Mistral/Mixtral-as-`llama` — `granite`, `granitemoe`, `deci`, `minicpm`, `baichuan`,
-  `internlm2`, `xverse`, `smollm3`, `arcee`, `deepseek`: `INTERLEAVED_ROPE_ARCHES` in
-  `llama_arch.rs`) store q / k for the INTERLEAVED rotation (dims 2i, 2i+1), so
+  `internlm2`, `xverse`, `smollm3`, `arcee`, `deepseek`, `mistral3`:
+  `INTERLEAVED_ROPE_ARCHES` in `llama_arch.rs`) store q / k for the INTERLEAVED rotation (dims 2i, 2i+1), so
   `LlamaWeights::from_gguf` reorders each head's attn_q / attn_k rows (+ their biases /
   head norms) half-split as they load (`qk_unpermute_head_dim`, row j·half + i ← 2i + j;
   `Tensor::permute_rows`, any block format, an owned interned copy — those two tensors
   are never zero-copy). q and k move alike, so the scores are the interleaved rotation's
   exactly. LoRA adapters for those bases get the same reorder of their q / k `B` rows
   (`LoraAdapter::align_to_base`, at every merge / attach site). Without it Llama-3.2-3B
-  was incoherent on every backend (Qwen et al. are stored half-split; MLA `deepseek2`
-  is not covered). `RUSTLLAMA_ROPE_INTERLEAVED=1` skips the reorder and rotates the
-  stored rows interleaved on the host instead (no device blocks). The GGUF
+  was incoherent on every backend (Qwen et al. are stored half-split). MLA `deepseek2`
+  (DeepSeek V2 / V3 / R1, Kimi K2) stores its decoupled-RoPE rows interleaved too — each
+  q head's rope slice and the rope key after the latent in `attn_kv_a_mqa` (row-norm
+  pairing on DeepSeek-V2-Lite's GGUF: 4.4x / 2.4x) — and `load_mla_layers` reorders just
+  those rows (`MLA_INTERLEAVED_ROPE_ARCHES`, `mla_rope_perm`). How to tell a new family:
+  rows of a rotation pair carry one frequency, so their norms agree — compare (2i, 2i+1)
+  against (j, j + hd/2) on a mid layer's attn_k. `RUSTLLAMA_ROPE_INTERLEAVED=1` skips the
+  reorder and rotates the stored rows interleaved on the host instead (no device
+  blocks). The GGUF
   `rope_freqs.weight` table (Llama-3.1+: the llama3 frequency smoothing, precomputed,
   with no `rope.scaling.*` keys) divides each frequency (`RopeScaling::freq_factors`,
   `with_rope_freq_factors`); it rides the scaled inverse-frequency table every backend
   and device block already takes.
+- **Generic per-layer forward (`rustllama-models/src/gen_arch.rs`, `GenModel`):** the
+  families whose layers differ in ways the `LlamaModel` fast paths do not carry — `ouro`
+  (LOOPED: the whole stack `num_loops` times, K/V per (pass, layer), the output norm
+  between passes), `flint` (per-layer RoPE / sliding masks, sigmoid + bias router),
+  `llama4` (NoPE every 4th layer, chunked attention), and every Gemma (`gemma`,
+  `gemma2`, `gemma3`, `gemma3n`, `gemma4`: GeGLU, `bf16(sqrt(d))` embedding scale,
+  local / global RoPE tables, soft-caps, K/V sharing, per-layer inputs, Gemma 3n's
+  AltUp streams + LAuReL + Gaussian top-k FFN, Gemma 4's per-layer head widths and
+  26B-A4B dense + routed FFN). The engine drives it through `SeqModel` (`seq_model`,
+  like the Mamba scan); its `LlamaModel` slot is a SHELL with zero embeddings, so every
+  generation path (logprobs, prompt logprobs, CacheBlend) must route to `seq_model` —
+  one that did not returned flat logits (`-ln V` everywhere). Projections go through
+  the normal matvec dispatch (GPU where enabled, layer cutoff sized to free VRAM);
+  norms, RoPE and attention run on the host over an f16 K/V cache. Beam search refuses
+  these models. `RUSTLLAMA_GEN_FORWARD=1` routes any plain dense GQA model through it
+  (the parity check: Qwen3-4B / Llama-3.2-3B match the main path's greedy text);
+  `RUSTLLAMA_GEN_TRACE=1` prints each layer's hidden RMS / range to stderr.
 - The server speaks the **OpenAI** API (`/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings`, `/v1/models`), the **Anthropic Messages** API
   (`/v1/messages`, for Claude Code), and the **Ollama** API (`/api/*`), plus
@@ -367,6 +390,12 @@ commands in the chat REPL/TUI mirror this verb set):
   the GGUF has no `add_bos_token` key (Llama-3.x GGUFs do not), the tokenizer family
   decides (`default_add_bos`): SentencePiece `llama` and the Llama-3 BPE pre-tokenizers
   (`llama-bpe`, `llama3`, `llama-v3`) yes, the rest no.
+- **SentencePiece (`tokenizer.ggml.model = "llama"`):** encoded as a BPE whose merges
+  are recovered from the piece scores (`spm_merges`: every split of a normal piece into
+  two pieces, ranked by the joined piece's score), no split at spaces. A BPE-trained
+  SentencePiece stores minus each merge's rank as the score; the Unigram (Viterbi) model
+  this replaced maximized the scores' SUM and so chose short early pieces — Gemma 3 read
+  `▁the` as `▁t` + `he` and its replies misread the prompt (`mutex` -> `mute`).
 - **Sampling penalties:** repeat / frequency / presence look at the last 64 tokens
   of the history (`PENALTY_LAST_N`, llama.cpp's and Ollama's `repeat_last_n`), and
   the repetition penalty applies once per DISTINCT token (`apply_all_penalties`, the
@@ -930,7 +959,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   overlaps if nothing consumes a load between its issue and its data's use: the chunk's first
   MMA, waiting for its hoisted activations, also waited for the next chunk's weights requested
   just before it — a full DRAM latency a chunk (ncu, Q3_K 9728x2560 at 24 tokens: that one
-  IMMA 20% of all stall samples; ~/mb/sbdec.py decodes the bits from `cuobjdump -sass`). Fixes,
+  IMMA 20% of all stall samples; the barrier bits are in each instruction's control word in
+  `cuobjdump -sass`). Fixes,
   all bit-identical (`-DRSL_RAW_DPF=0` / `-DRSL_RAW_DPFC=0` / `-DRSL_RAW_CLA=0` A/B builds):
   CLA — CL's pieces by cp.async straight into the raw slab (its own wait group), the next
   step's issued once both chunks' words are in registers; CL now runs wherever CL + CLA

@@ -2831,6 +2831,7 @@ fn rope_cs_cache_matches_per_call_rope_bit_for_bit() {
         factor: 4.0,
         orig_ctx: 4096,
         attn_factor: 1.0,
+        mscale_all_dim: None,
         beta_fast: 32.0,
         beta_slow: 1.0,
         low_freq_factor: 1.0,
@@ -2854,6 +2855,26 @@ fn rope_cs_cache_matches_per_call_rope_bit_for_bit() {
             a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
             "scaled table, pos {pos}"
         );
+    }
+}
+
+/// The MLA load-time reorder touches only each block's RoPE slice, and within it is
+/// the interleaved → half-split head permutation.
+#[test]
+fn mla_rope_perm_reorders_only_the_rope_slice() {
+    let (group, offset, rd) = (10usize, 4usize, 6usize);
+    let perm = mla_rope_perm(3 * group, group, offset, rd);
+    let head = qk_half_split_perm(rd, rd);
+    for g in 0..3 {
+        for r in 0..group {
+            let n = g * group + r;
+            let want = if r < offset {
+                n
+            } else {
+                g * group + offset + head[r - offset]
+            };
+            assert_eq!(perm[n], want, "row {n}");
+        }
     }
 }
 

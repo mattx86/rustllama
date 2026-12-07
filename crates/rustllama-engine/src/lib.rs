@@ -516,7 +516,9 @@ pub fn recommended_sampling_for_arch(arch: &str) -> Option<SamplingParams> {
             s.temperature = 0.6;
             s.top_p = 0.9;
         }
-        "gemma2" | "gemma3" => {
+        // Every Gemma generation's published recommendation (Gemma 4's
+        // generation_config included).
+        "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" => {
             s.temperature = 1.0;
             s.top_p = 0.95;
             s.top_k = 64;

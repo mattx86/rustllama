@@ -1,0 +1,1840 @@
+//! Generic per-layer transformer forward ([`GenModel`]) for architectures whose layers
+//! differ in ways the [`crate::llama_arch::LlamaModel`] fast paths do not carry:
+//!
+//! - per-layer RoPE / NoPE (Flint's `rope_pattern`, Llama 4's NoPE every 4th layer);
+//! - sliding-window vs. full attention by a per-layer mask (Flint), chunked attention
+//!   (Llama 4's 8192-token chunks on its RoPE layers);
+//! - learned per-head attention SINKS (an extra logit in the softmax denominator);
+//! - sandwich norms (a norm on the attention and FFN outputs before the residual add —
+//!   Ouro, Gemma 2/3);
+//! - LOOPED schedules: Ouro runs its whole layer stack `num_loops` times, each pass with
+//!   its OWN K/V (one virtual layer per (pass, layer)) and the final norm applied after
+//!   every pass;
+//! - dense layers ahead of MoE layers, MoE routers that pick by `sigmoid + bias` (Flint)
+//!   or scale the expert INPUT by the router score (Llama 4), shared experts;
+//! - the Gemma family (`gemma`, `gemma2`, `gemma3`, `gemma4`): GeGLU, the embedding
+//!   scaled by `bf16(sqrt(d_model))`, a local (sliding, theta 1e4) and a global RoPE
+//!   table, Gemma 2's attention / final logit soft-caps and Gemma 1-3's
+//!   `query_pre_attn_scalar`. Gemma 4 adds per-layer head widths (256 sliding / 512
+//!   full), "proportional" RoPE on the full layers (the GGUF's `rope_freqs` table: 64
+//!   rotating frequencies, the rest 1e30 — still), a weightless V norm, V = the raw K
+//!   projection where a full layer has no `attn_v`, K/V SHARED by the last
+//!   `shared_kv_layers` layers (each reads the last earlier layer of its own type), the
+//!   per-layer input embeddings (PLE) of E2B / E4B, a per-layer `layer_output_scale` on
+//!   the whole residual, and the 26B-A4B's dense + routed FFN. Gemma 3n carries FOUR
+//!   residual streams (AltUp: a router-weighted mix of all four goes into each layer,
+//!   whose output is propagated back to every stream — the PLE block adds to streams
+//!   1..3 only), a low-rank LAuReL branch beside attention, a Gaussian top-k (keep
+//!   what lies above `mean + 1.645 std`) on the gate of its first ten FFNs, and Gemma
+//!   4's K/V sharing / PLE / V norm. The GGUF norms of Gemma 1-3 already hold `1 + w`
+//!   and Gemma 3n / 4 store `w` for an `x * w` norm, so every norm here is the plain
+//!   `x * w`.
+//!
+//! Host-first and deliberately plain: every projection goes through the same matvec
+//! dispatch the main forward uses ([`matvec_tensor_dispatch`] /
+//! [`matvec_tensor_batched_dispatch`]), so the GPU tiers (CUDA MMVQ / GEMMs, SYCL,
+//! Metal) take the weights wherever they are enabled, under a layer cutoff sized to free
+//! VRAM at load; norms, RoPE and attention run on the host over an f16 K/V cache. One
+//! code path serves prefill (a chunk of rows) and decode (one row). The engine drives it
+//! through [`SeqModel`], like the canonical Mamba forward.
+//!
+//! `RUSTLLAMA_GEN_FORWARD=1` routes any plain dense GQA model (Qwen3, Llama, ...)
+//! through this forward too — the check that it computes what the main path does.
+
+use std::any::Any;
+
+use half::f16;
+use rayon::prelude::*;
+use rustllama_gguf::{Gguf, MetadataValue};
+use rustllama_kernels_cpu as k;
+use rustllama_tensor::Tensor;
+
+use crate::llama_arch::{
+    load_norm, load_optional_norm, load_weight, matvec_tensor_batched_dispatch,
+    matvec_tensor_dispatch, LlamaLoadError, QkUnpermuteScope,
+};
+use crate::llama_config::ConfigError;
+
+/// A sequence model that brings its own forward + per-request state, driven by the
+/// engine's generation loop in place of the transformer backend (its `LlamaModel` slot
+/// holds a shell). Implemented by the canonical Mamba scan and by [`GenModel`].
+pub trait SeqModel: Send + Sync {
+    /// Logit count of [`Self::forward`].
+    fn vocab_size(&self) -> usize;
+    /// A fresh per-request state (recurrent state / K/V cache), empty.
+    fn new_state(&self) -> Box<dyn Any + Send>;
+    /// Run `ids` at the positions following everything `state` has seen, appending to
+    /// it, and write the LAST token's next-token logits into `logits`.
+    fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]);
+}
+
+/// Prefill rows per pass. A windowed layer's K/V ring holds `window + PREFILL_ROWS`
+/// positions, so a chunk's later rows never overwrite keys its earlier rows still see.
+const PREFILL_ROWS: usize = 512;
+
+/// FFN activation of the gated MLP (`act(gate) * up`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// SwiGLU.
+    Silu,
+    /// GeGLU with the tanh approximation of GELU (Gemma).
+    GeluTanh,
+}
+
+/// How a MoE layer's router turns logits into (expert, weight) picks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Router {
+    /// Softmax over every expert, the top-k by probability; renormalized over the picks
+    /// when `norm`.
+    Softmax { norm: bool },
+    /// Sigmoid scores; picked by score + the selection bias; weight = the score,
+    /// divided by the picks' sum when `norm` (Flint, DeepSeek-V3-style).
+    Sigmoid { norm: bool },
+    /// Llama 4: the top-k by raw logit, `sigmoid(logit)` multiplies the expert's INPUT
+    /// (its output is summed unweighted).
+    SigmoidScalesInput,
+}
+
+/// A gated MLP `down(act(gate x) * up x)`.
+pub struct GenMlp {
+    gate: Tensor,
+    up: Tensor,
+    down: Tensor,
+    d_ff: usize,
+}
+
+/// A MoE FFN: routed experts (per-expert views of the stacked tensors) + optional
+/// shared expert added unweighted.
+pub struct GenMoe {
+    router: Tensor,
+    bias: Option<Vec<f32>>,
+    gate: Vec<Tensor>,
+    up: Vec<Tensor>,
+    down: Vec<Tensor>,
+    d_ff: usize,
+    top_k: usize,
+    kind: Router,
+    scale: f32,
+    shared: Option<GenMlp>,
+}
+
+/// Gemma 4 26B-A4B's FFN: a dense GeGLU branch plus 128 routed experts, each with its
+/// own norms, summed and normed again by the layer's `post_ffw_norm`.
+pub struct Gemma4Moe {
+    dense: GenMlp,
+    /// `post_ffw_norm_1` — the dense branch's output norm.
+    post_dense: Vec<f32>,
+    /// Router `[n_exp, d]` (F32) over `rms_noweight(r) * router_scale * d^-1/2`.
+    router: Tensor,
+    router_scale: Vec<f32>,
+    /// Multiplies each pick's (renormalized) softmax weight.
+    expert_scale: Vec<f32>,
+    /// `pre_ffw_norm_2` — the experts' input norm (of the residual).
+    pre_norm: Vec<f32>,
+    /// `post_ffw_norm_2` — the expert sum's norm.
+    post_experts: Vec<f32>,
+    /// Per expert: gate rows `0..d_ff` then up rows `d_ff..2 d_ff`, `[2 d_ff, d]`.
+    gate_up: Vec<Tensor>,
+    down: Vec<Tensor>,
+    d_ff: usize,
+    top_k: usize,
+}
+
+pub enum GenFfn {
+    Dense(GenMlp),
+    Moe(GenMoe),
+    Gemma4Moe(Box<Gemma4Moe>),
+}
+
+/// A layer's per-layer-input (PLE) block (Gemma 4 E2B / E4B): after the FFN residual,
+/// `h += post_norm(proj(gelu(inp_gate h) * ple_layer))`.
+pub struct PleLayer {
+    inp_gate: Tensor,
+    proj: Tensor,
+    post_norm: Vec<f32>,
+}
+
+/// The model-level PLE inputs: each token's `dim`-wide input for every layer, from
+/// `per_layer_token_embd[id] * sqrt(dim)` and the scaled embedding projected by
+/// `per_layer_model_proj * d^-1/2` and normed per layer, averaged (`* 2^-1/2`).
+pub struct PleInput {
+    tok: Option<Tensor>,
+    proj: Tensor,
+    norm: Vec<f32>,
+    dim: usize,
+}
+
+/// One Gemma 3n layer's AltUp: a `tanh` router over `rmsnorm(stream 0) / d` picks the
+/// coefficients that mix the streams before the layer (`predict`, `[n_in * n_in][n_in]`)
+/// and that propagate its output back to each stream after it (`correct`,
+/// `[n_in][n_in]`, plus one).
+pub struct AltUpLayer {
+    /// `[n_in][d]`, row-major (host: four rows).
+    router: Vec<f32>,
+    router_norm: Vec<f32>,
+    predict: Vec<f32>,
+    correct: Vec<f32>,
+    /// Scales the corrected active stream into the PLE gate.
+    correct_scale: Vec<f32>,
+    n_in: usize,
+}
+
+/// Gemma 3n's LAuReL (learned augmented residual): `x + norm(r(l(x)))`, rank 64.
+pub struct Laurel {
+    l: Tensor,
+    r: Tensor,
+    post_norm: Vec<f32>,
+    rank: usize,
+}
+
+/// Gemma 3n's model-level AltUp projections: stream `i > 0` starts as `proj[i-1]` of
+/// the embedding and leaves through `unembd[i-1]`, each rescaled to stream 0's RMS.
+pub struct AltUpModel {
+    proj: Vec<Tensor>,
+    unembd: Vec<Tensor>,
+}
+
+/// One physical layer.
+pub struct GenLayer {
+    attn_norm: Vec<f32>,
+    wq: Tensor,
+    /// `None` on a layer that reads another's K/V (Gemma 4's shared layers).
+    wk: Option<Tensor>,
+    /// `None` also where V is the raw K projection (Gemma 4's full layers).
+    wv: Option<Tensor>,
+    wo: Tensor,
+    /// Head width (Gemma 4: 256 on sliding layers, 512 on full ones).
+    hd: usize,
+    /// Computes and stores its own K/V; `false` = reads its K/V slot's owner's.
+    writes_kv: bool,
+    /// Weightless per-head RMSNorm of V (Gemma 3n / 4).
+    v_norm: bool,
+    /// Multiplies the whole residual after the layer (Gemma 4 `layer_output_scale`).
+    out_scale: Option<f32>,
+    ple: Option<PleLayer>,
+    bq: Option<Vec<f32>>,
+    bk: Option<Vec<f32>>,
+    bv: Option<Vec<f32>>,
+    n_heads: usize,
+    n_kv: usize,
+    /// Per-head weighted RMSNorm of q / k before RoPE (Qwen3, Flint, Gemma 3).
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    /// Weightless per-head RMSNorm of q and k AFTER RoPE (Llama 4 Scout's RoPE layers).
+    qk_l2: bool,
+    /// Index into [`GenModel::rope_tables`]; `None` = NoPE.
+    rope: Option<usize>,
+    /// Sliding window in keys, the current token included.
+    window: Option<usize>,
+    /// Chunked attention: a query sees only keys of its own `chunk`-aligned block.
+    chunk: Option<usize>,
+    /// Learned per-head sink logits.
+    sinks: Option<Vec<f32>>,
+    /// Llama 4 NoPE-layer query temperature `(attn_scale, floor_scale)`:
+    /// `q *= 1 + attn_scale·ln(1 + floor((pos + 1) / floor_scale))`.
+    nope_temp: Option<(f32, f32)>,
+    post_attn_norm: Option<Vec<f32>>,
+    ffn_norm: Vec<f32>,
+    post_ffn_norm: Option<Vec<f32>>,
+    ffn: GenFfn,
+    /// Gemma 3n: the Gaussian top-k cutoff in standard deviations above the mean of
+    /// each row's gate projection (`Phi^-1(0.95)`), on the layers that have one.
+    sparsity: Option<f32>,
+    altup: Option<AltUpLayer>,
+    laurel: Option<Laurel>,
+}
+
+/// One step of the forward schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Run physical layer `layer` with virtual K/V slot `kv`.
+    Layer { layer: usize, kv: usize },
+    /// RMSNorm the residual with the output norm (Ouro, between passes).
+    Norm,
+}
+
+pub struct GenModel {
+    pub arch: String,
+    pub d_model: usize,
+    pub head_dim: usize,
+    pub vocab: usize,
+    pub ctx_train: usize,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: Option<u32>,
+    eps: f32,
+    token_embd: Tensor,
+    embd_scale: Option<f32>,
+    output: Tensor,
+    output_norm: Vec<f32>,
+    layers: Vec<GenLayer>,
+    steps: Vec<Step>,
+    n_kv_slots: usize,
+    rope_tables: Vec<Vec<f32>>,
+    attn_scale: f32,
+    attn_softcap: Option<f32>,
+    final_softcap: Option<f32>,
+    act: Act,
+    ple: Option<PleInput>,
+    altup: Option<AltUpModel>,
+    /// Per K/V slot: (row width, ring size of a windowed layer).
+    slots: Vec<(usize, Option<usize>)>,
+    /// Layers below this index run their matvecs on the GPU (see [`Self::plan_gpu`]).
+    gpu_layers: u32,
+    head_on_gpu: bool,
+}
+
+/// One virtual layer's K/V: f16 rows of `n_kv * head_dim`, addressed by position — or,
+/// on a windowed layer, by position modulo a ring of `window + PREFILL_ROWS` slots.
+struct KvStore {
+    k: Vec<f16>,
+    v: Vec<f16>,
+    row: usize,
+    ring: Option<usize>,
+}
+
+impl KvStore {
+    #[inline]
+    fn slot(&self, pos: usize) -> usize {
+        self.ring.map_or(pos, |c| pos % c)
+    }
+
+    /// Room for every position `< end`.
+    fn reserve(&mut self, end: usize) {
+        let slots = self.ring.map_or(end, |c| c.min(end));
+        let need = slots * self.row;
+        if self.k.len() < need {
+            self.k.resize(need, f16::ZERO);
+            self.v.resize(need, f16::ZERO);
+        }
+    }
+
+    fn write(&mut self, pos: usize, k_row: &[f32], v_row: &[f32]) {
+        let o = self.slot(pos) * self.row;
+        for (d, s) in self.k[o..o + self.row].iter_mut().zip(k_row) {
+            *d = f16::from_f32(*s);
+        }
+        for (d, s) in self.v[o..o + self.row].iter_mut().zip(v_row) {
+            *d = f16::from_f32(*s);
+        }
+    }
+}
+
+/// Per-request state of a [`GenModel`]: one K/V store per virtual layer + the number of
+/// positions already run.
+pub struct GenState {
+    kv: Vec<KvStore>,
+    len: usize,
+}
+
+// ---- metadata helpers ------------------------------------------------------------
+
+fn md_u32(g: &Gguf, key: &str) -> Option<u32> {
+    g.metadata_get(key).and_then(|v| v.as_u32())
+}
+
+fn md_f32(g: &Gguf, key: &str) -> Option<f32> {
+    match g.metadata_get(key)? {
+        MetadataValue::F32(v) => Some(*v),
+        MetadataValue::F64(v) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+fn md_bool(g: &Gguf, key: &str) -> Option<bool> {
+    match g.metadata_get(key)? {
+        MetadataValue::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn md_bool_array(g: &Gguf, key: &str) -> Option<Vec<bool>> {
+    match g.metadata_get(key)? {
+        MetadataValue::Array(items) => items
+            .iter()
+            .map(|v| match v {
+                MetadataValue::Bool(b) => Some(*b),
+                other => other.as_u32().map(|x| x != 0),
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+fn md_f32_array(g: &Gguf, key: &str) -> Option<Vec<f32>> {
+    match g.metadata_get(key)? {
+        MetadataValue::Array(items) => items
+            .iter()
+            .map(|v| match v {
+                MetadataValue::F32(x) => Some(*x),
+                MetadataValue::F64(x) => Some(*x as f32),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// A per-layer count stored either as one value or as an array (one per layer).
+fn md_per_layer(g: &Gguf, key: &str, n_layers: usize) -> Option<Vec<usize>> {
+    match g.metadata_get(key)? {
+        MetadataValue::Array(items) => {
+            let v: Option<Vec<usize>> = items
+                .iter()
+                .map(|x| x.as_u32().map(|u| u as usize))
+                .collect();
+            v.filter(|v| v.len() == n_layers)
+        }
+        other => other.as_u32().map(|u| vec![u as usize; n_layers]),
+    }
+}
+
+fn missing(key: String) -> LlamaLoadError {
+    LlamaLoadError::Config(ConfigError::Missing(Box::leak(key.into_boxed_str())))
+}
+
+/// `true` when the engine should route `gguf` through [`GenModel`].
+pub fn detect(gguf: &Gguf) -> Option<String> {
+    let arch = gguf.architecture()?.to_string();
+    if matches!(
+        arch.as_str(),
+        "ouro" | "flint" | "llama4" | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4"
+    ) {
+        return Some(arch);
+    }
+    // Validation route: any plain dense GQA model (no MLA latent, no SSM / hybrid
+    // layers, no MoE) through the generic forward.
+    let forced = std::env::var("RUSTLLAMA_GEN_FORWARD").is_ok_and(|v| v == "1");
+    let plain = gguf.tensor("blk.0.attn_q.weight").is_some()
+        && gguf.tensor("blk.0.ffn_gate.weight").is_some()
+        && gguf.tensor("blk.0.ffn_gate_inp.weight").is_none()
+        && gguf
+            .metadata_get(&format!("{arch}.attention.kv_lora_rank"))
+            .is_none()
+        && gguf
+            .metadata_get(&format!("{arch}.full_attention_interval"))
+            .is_none();
+    (forced && plain).then_some(arch)
+}
+
+impl GenModel {
+    pub fn load(gguf: &Gguf) -> Result<Self, LlamaLoadError> {
+        let arch = gguf
+            .architecture()
+            .ok_or_else(|| missing("general.architecture".into()))?
+            .to_string();
+        let key = |s: &str| format!("{arch}.{s}");
+        let req = |s: &str| md_u32(gguf, &key(s)).ok_or_else(|| missing(key(s)));
+        let n_layers = req("block_count")? as usize;
+        let d = req("embedding_length")? as usize;
+        let heads = md_per_layer(gguf, &key("attention.head_count"), n_layers)
+            .ok_or_else(|| missing(key("attention.head_count")))?;
+        let kv_heads =
+            md_per_layer(gguf, &key("attention.head_count_kv"), n_layers).unwrap_or(heads.clone());
+        let hd = md_u32(gguf, &key("attention.key_length"))
+            .map(|v| v as usize)
+            .unwrap_or(d / heads[0].max(1));
+        let eps = md_f32(gguf, &key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
+        let theta = md_f32(gguf, &key("rope.freq_base")).unwrap_or(10_000.0);
+        let rope_dim = md_u32(gguf, &key("rope.dimension_count")).map_or(hd, |v| v as usize);
+        let ctx_train = md_u32(gguf, &key("context_length")).unwrap_or(4096) as usize;
+        let tok_id = |s: &str| md_u32(gguf, s);
+        let bos_token_id = tok_id("tokenizer.ggml.bos_token_id");
+        let eos_token_id = tok_id("tokenizer.ggml.eos_token_id");
+
+        // The RoPE tables (one per distinct base). Every rotation here is half-split;
+        // families stored for the interleaved rotation get their q / k rows reordered as
+        // they load (`QkUnpermuteScope`), exactly as the main loader does.
+        let interleaved =
+            crate::llama_arch::INTERLEAVED_ROPE_ARCHES.contains(&arch.as_str()) || arch == "llama4";
+        let rotates = rope_dim > 0;
+        if rotates && rope_dim != hd {
+            return Err(LlamaLoadError::Config(ConfigError::BadType(format!(
+                "{arch}: partial rotary ({rope_dim} of {hd}) is not carried by the generic forward"
+            ))));
+        }
+        let scaling = crate::llama_config::parse_rope_scaling(gguf, &arch);
+        let gemma = arch.starts_with("gemma");
+        let gemma4 = arch == "gemma4";
+        let gemma3n = arch == "gemma3n";
+        // Sliding layers of Gemma 3 / 4: their own (unscaled) table and, on Gemma 4,
+        // their own head width; the global table keeps the file's scaling (Gemma 3 4B+:
+        // linear 8) or, on Gemma 4, the `rope_freqs` divisors (full layers only).
+        let hd_swa = md_u32(gguf, &key("attention.key_length_swa")).map_or(hd, |v| v as usize);
+        let theta_swa = md_f32(gguf, &key("rope.freq_base_swa")).unwrap_or(10_000.0);
+        let two_tables = matches!(arch.as_str(), "gemma3" | "gemma3n" | "gemma4");
+        let global_scaling = if gemma4 {
+            crate::llama_config::with_rope_freq_factors(gguf, None, hd, rope_dim)
+        } else {
+            crate::llama_config::with_rope_freq_factors(gguf, scaling, hd, rope_dim)
+        };
+        let mut rope_tables = vec![crate::accel::rope_inv_freq_table_scaled(
+            hd,
+            theta,
+            global_scaling.as_ref(),
+        )];
+        if two_tables {
+            rope_tables.push(crate::accel::rope_inv_freq_table_scaled(
+                hd_swa, theta_swa, None,
+            ));
+        }
+        let local_table = rope_tables.len() - 1;
+
+        // Per-layer attention shape.
+        let window = md_u32(gguf, &key("attention.sliding_window"))
+            .filter(|&w| w > 0)
+            .map(|w| w as usize);
+        let swa_mask: Option<Vec<bool>> =
+            md_bool_array(gguf, &key("attention.sliding_window_pattern")).or_else(|| {
+                // A period p: every p-th layer global, the rest sliding (Gemma 2/3).
+                md_u32(gguf, &key("attention.sliding_window_pattern"))
+                    .filter(|&p| p > 0)
+                    .map(|p| (0..n_layers).map(|i| (i as u32 + 1) % p != 0).collect())
+            });
+        // Gemma 2: even layers slide; Gemma 3: every 6th layer is global (neither file
+        // carries the pattern).
+        let swa_mask = swa_mask.or_else(|| match arch.as_str() {
+            "gemma2" => Some((0..n_layers).map(|i| i % 2 == 0).collect()),
+            "gemma3" => Some((0..n_layers).map(|i| (i + 1) % 6 != 0).collect()),
+            _ => None,
+        });
+        let is_swa = |i: usize| {
+            window.is_some()
+                && swa_mask
+                    .as_ref()
+                    .is_none_or(|m| m.get(i).copied().unwrap_or(false))
+        };
+        // K/V sharing (Gemma 4 E2B / E4B): the last `shared_kv_layers` layers write no
+        // K/V; each reads the last earlier layer of its own type (sliding / full).
+        let shared_kv = md_u32(gguf, &key("attention.shared_kv_layers"))
+            .map(|v| v as usize)
+            .or_else(|| md_f32(gguf, &key("attention.shared_kv_layers")).map(|v| v as usize))
+            .unwrap_or(0);
+        let first_shared = n_layers.saturating_sub(shared_kv);
+        let kv_src: Vec<usize> = (0..n_layers)
+            .map(|i| {
+                if i < first_shared {
+                    i
+                } else {
+                    (0..first_shared)
+                        .rev()
+                        .find(|&j| is_swa(j) == is_swa(i))
+                        .unwrap_or(i)
+                }
+            })
+            .collect();
+        let rope_mask: Option<Vec<bool>> = md_bool_array(gguf, &key("attention.rope_pattern"));
+        let is_llama4 = arch == "llama4";
+        // Llama 4 (HF config defaults, none of them in the GGUF): NoPE every 4th layer
+        // with the query temperature, 8192-token chunked attention on the RoPE layers,
+        // and a weightless q/k RMSNorm on the RoPE layers of the 16-expert Scout only
+        // (`use_qk_norm`; Maverick, MoE every other layer, has none).
+        let moe_step = md_u32(gguf, &key("interleave_moe_layer_step")).unwrap_or(1);
+        let llama4_qk_norm = is_llama4 && moe_step == 1;
+        // Gemma 3n: the cutoff per layer, -inf where the FFN is dense.
+        let sparsity = md_f32_array(gguf, &key("activation_sparsity_scale"));
+        let altup_n = md_u32(gguf, &key("altup.num_inputs")).unwrap_or(4) as usize;
+
+        let expert_gating = md_u32(gguf, &key("expert_gating_func")).unwrap_or(1);
+        let weights_norm = md_bool(gguf, &key("expert_weights_norm"));
+        let weights_scale = md_f32(gguf, &key("expert_weights_scale")).unwrap_or(1.0);
+        let top_k = md_u32(gguf, &key("expert_used_count")).unwrap_or(0) as usize;
+        let router_kind = if is_llama4 {
+            Router::SigmoidScalesInput
+        } else if expert_gating == 2 {
+            Router::Sigmoid {
+                norm: weights_norm.unwrap_or(true),
+            }
+        } else {
+            Router::Softmax {
+                norm: weights_norm.unwrap_or(false),
+            }
+        };
+
+        let _unpermute = (interleaved
+            && rotates
+            && !crate::llama_arch::rope_interleaved_enabled()
+            && hd.is_multiple_of(2))
+        .then(|| QkUnpermuteScope::set(hd));
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for i in 0..n_layers {
+            let p = format!("blk.{i}");
+            let t = |s: &str| format!("{p}.{s}");
+            let w = |s: &str| load_weight(gguf, &t(s));
+            let on = |s: &str| load_optional_norm(gguf, &t(s));
+            let rope_on = if is_llama4 {
+                (i + 1) % 4 != 0
+            } else {
+                rope_mask
+                    .as_ref()
+                    .map_or(rotates, |m| m.get(i).copied().unwrap_or(true))
+            };
+            let win = if is_swa(i) { window } else { None };
+            let writes = kv_src[i] == i;
+            let hd_i = if two_tables && is_swa(i) { hd_swa } else { hd };
+            let ffn = if gguf.tensor(&t("ffn_gate_up_exps.weight")).is_some() {
+                let g = w("ffn_gate.weight")?;
+                let dense_ff = g.element_count() as usize / d;
+                let dense = GenMlp {
+                    gate: g,
+                    up: w("ffn_up.weight")?,
+                    down: w("ffn_down.weight")?,
+                    d_ff: dense_ff,
+                };
+                let router = w("ffn_gate_inp.weight")?;
+                let n_exp = router.element_count() as usize / d;
+                let gu_big = w("ffn_gate_up_exps.weight")?;
+                let d_ff2 = gu_big.element_count() as usize / (n_exp * d);
+                let down_big = w("ffn_down_exps.weight")?;
+                let gate_up = (0..n_exp)
+                    .map(|e| crate::moe::expert_view(&gu_big, e, d_ff2, d))
+                    .collect();
+                let down = (0..n_exp)
+                    .map(|e| crate::moe::expert_view(&down_big, e, d, d_ff2 / 2))
+                    .collect();
+                GenFfn::Gemma4Moe(Box::new(Gemma4Moe {
+                    dense,
+                    post_dense: load_norm(gguf, &t("post_ffw_norm_1.weight"))?,
+                    router,
+                    router_scale: load_norm(gguf, &t("ffn_gate_inp.scale"))?,
+                    expert_scale: load_norm(gguf, &t("ffn_down_exps.scale"))?,
+                    pre_norm: load_norm(gguf, &t("pre_ffw_norm_2.weight"))?,
+                    post_experts: load_norm(gguf, &t("post_ffw_norm_2.weight"))?,
+                    gate_up,
+                    down,
+                    d_ff: d_ff2 / 2,
+                    top_k: top_k.clamp(1, n_exp),
+                }))
+            } else if gguf.tensor(&t("ffn_gate_inp.weight")).is_some() {
+                let router = w("ffn_gate_inp.weight")?;
+                let gate_big = w("ffn_gate_exps.weight")?;
+                let up_big = w("ffn_up_exps.weight")?;
+                let down_big = w("ffn_down_exps.weight")?;
+                let n_exp = router.element_count() as usize / d;
+                let d_ff = gate_big.element_count() as usize / (n_exp * d);
+                let gate = (0..n_exp)
+                    .map(|e| crate::moe::expert_view(&gate_big, e, d_ff, d))
+                    .collect();
+                let up = (0..n_exp)
+                    .map(|e| crate::moe::expert_view(&up_big, e, d_ff, d))
+                    .collect();
+                let down = (0..n_exp)
+                    .map(|e| crate::moe::expert_view(&down_big, e, d, d_ff))
+                    .collect();
+                let shared = if gguf.tensor(&t("ffn_gate_shexp.weight")).is_some() {
+                    let g = w("ffn_gate_shexp.weight")?;
+                    let d_ff = g.element_count() as usize / d;
+                    Some(GenMlp {
+                        gate: g,
+                        up: w("ffn_up_shexp.weight")?,
+                        down: w("ffn_down_shexp.weight")?,
+                        d_ff,
+                    })
+                } else {
+                    None
+                };
+                GenFfn::Moe(GenMoe {
+                    router,
+                    bias: on("exp_probs_b.bias"),
+                    gate,
+                    up,
+                    down,
+                    d_ff,
+                    top_k: top_k.clamp(1, n_exp),
+                    kind: router_kind,
+                    scale: weights_scale,
+                    shared,
+                })
+            } else {
+                let g = w("ffn_gate.weight")?;
+                let d_ff = g.element_count() as usize / d;
+                GenFfn::Dense(GenMlp {
+                    gate: g,
+                    up: w("ffn_up.weight")?,
+                    down: w("ffn_down.weight")?,
+                    d_ff,
+                })
+            };
+            // V = the raw K projection where a Gemma 4 full layer has no `attn_v`.
+            let wv = if !writes || (gemma4 && gguf.tensor(&t("attn_v.weight")).is_none()) {
+                None
+            } else {
+                Some(w("attn_v.weight")?)
+            };
+            let ple = if gguf.tensor(&t("inp_gate.weight")).is_some() {
+                Some(PleLayer {
+                    inp_gate: w("inp_gate.weight")?,
+                    proj: w("proj.weight")?,
+                    post_norm: load_norm(gguf, &t("post_norm.weight"))?,
+                })
+            } else {
+                None
+            };
+            let altup = if gguf.tensor(&t("altup_router.weight")).is_some() {
+                Some(AltUpLayer {
+                    router: load_norm(gguf, &t("altup_router.weight"))?,
+                    router_norm: load_norm(gguf, &t("altup_router_norm.weight"))?,
+                    predict: load_norm(gguf, &t("altup_predict_coef.weight"))?,
+                    correct: load_norm(gguf, &t("altup_correct_coef.weight"))?,
+                    correct_scale: load_norm(gguf, &t("altup_correct_scale.weight"))?,
+                    n_in: altup_n,
+                })
+            } else {
+                None
+            };
+            let laurel = if gguf.tensor(&t("laurel_l.weight")).is_some() {
+                let l = w("laurel_l.weight")?;
+                let rank = l.element_count() as usize / d;
+                Some(Laurel {
+                    l,
+                    r: w("laurel_r.weight")?,
+                    post_norm: load_norm(gguf, &t("laurel_post_norm.weight"))?,
+                    rank,
+                })
+            } else {
+                None
+            };
+            layers.push(GenLayer {
+                attn_norm: load_norm(gguf, &t("attn_norm.weight"))?,
+                wq: w("attn_q.weight")?,
+                wk: if writes {
+                    Some(w("attn_k.weight")?)
+                } else {
+                    None
+                },
+                wv,
+                wo: w("attn_output.weight")?,
+                hd: hd_i,
+                writes_kv: writes,
+                v_norm: gemma4 || gemma3n,
+                out_scale: on("layer_output_scale.weight").and_then(|v| v.first().copied()),
+                ple,
+                bq: on("attn_q.bias"),
+                bk: on("attn_k.bias"),
+                bv: on("attn_v.bias"),
+                n_heads: heads[i],
+                n_kv: kv_heads[kv_src[i]].max(1),
+                q_norm: on("attn_q_norm.weight"),
+                k_norm: on("attn_k_norm.weight"),
+                qk_l2: llama4_qk_norm && rope_on,
+                rope: rope_on.then_some(if two_tables && is_swa(i) {
+                    local_table
+                } else {
+                    0
+                }),
+                window: win,
+                chunk: (is_llama4 && rope_on).then_some(8192),
+                sinks: on("attn_sinks.weight"),
+                nope_temp: (is_llama4 && !rope_on).then_some((0.1, 8192.0)),
+                post_attn_norm: on("post_attention_norm.weight"),
+                ffn_norm: load_norm(gguf, &t("ffn_norm.weight"))?,
+                post_ffn_norm: on("post_ffw_norm.weight"),
+                ffn,
+                sparsity: sparsity
+                    .as_ref()
+                    .and_then(|v| v.get(i).copied())
+                    .filter(|z| z.is_finite()),
+                altup,
+                laurel,
+            });
+        }
+        drop(_unpermute);
+
+        let token_embd = load_weight(gguf, "token_embd.weight")?;
+        let vocab = token_embd.element_count() as usize / d;
+        let output = if gguf.tensor("output.weight").is_some() {
+            load_weight(gguf, "output.weight")?
+        } else {
+            token_embd.clone()
+        };
+        let output_norm = load_norm(gguf, "output_norm.weight")?;
+
+        // The schedule. Ouro: the whole stack `num_loops` times, each pass its own K/V
+        // slots, the output norm after every pass but the last (the final norm before
+        // the head is the last pass's) unless `skip_loop_final_norm`.
+        let loops = md_u32(gguf, &key("num_loops")).unwrap_or(1).max(1) as usize;
+        let loop_norm = !md_bool(gguf, &key("skip_loop_final_norm")).unwrap_or(false);
+        let mut steps = Vec::with_capacity(loops * (n_layers + 1));
+        let mut slots: Vec<(usize, Option<usize>)> = Vec::new();
+        for pass in 0..loops {
+            if pass > 0 && loop_norm {
+                steps.push(Step::Norm);
+            }
+            let mut own = vec![usize::MAX; n_layers];
+            for (layer, l) in layers.iter().enumerate() {
+                let kv = if l.writes_kv {
+                    slots.push((l.n_kv * l.hd, l.window.map(|w| w + PREFILL_ROWS)));
+                    own[layer] = slots.len() - 1;
+                    slots.len() - 1
+                } else {
+                    own[kv_src[layer]]
+                };
+                steps.push(Step::Layer { layer, kv });
+            }
+        }
+        let kv = slots.len();
+        let ple = if gguf.tensor("per_layer_model_proj.weight").is_some() {
+            Some(PleInput {
+                tok: if gguf.tensor("per_layer_token_embd.weight").is_some() {
+                    Some(load_weight(gguf, "per_layer_token_embd.weight")?)
+                } else {
+                    None
+                },
+                proj: load_weight(gguf, "per_layer_model_proj.weight")?,
+                norm: load_norm(gguf, "per_layer_proj_norm.weight")?,
+                dim: md_u32(gguf, &key("embedding_length_per_layer_input")).unwrap_or(256) as usize,
+            })
+        } else {
+            None
+        };
+        let altup = if gguf.tensor("altup_proj.weight").is_some() {
+            let (p, u) = (
+                load_weight(gguf, "altup_proj.weight")?,
+                load_weight(gguf, "altup_unembd_proj.weight")?,
+            );
+            let views = |t: &Tensor| {
+                (0..altup_n.saturating_sub(1))
+                    .map(|e| crate::moe::expert_view(t, e, d, d))
+                    .collect::<Vec<_>>()
+            };
+            Some(AltUpModel {
+                proj: views(&p),
+                unembd: views(&u),
+            })
+        } else {
+            None
+        };
+
+        // Gemma 1-3: `query_pre_attn_scalar^-1/2` — 256, or d / n_head on the 128-wide
+        // heads of the 27B models; Gemma 3n / 4 apply no scale (their q / k are normed).
+        let attn_scale =
+            md_f32(gguf, &key("attention.scale")).unwrap_or_else(|| match arch.as_str() {
+                "gemma3n" | "gemma4" => 1.0,
+                "gemma" | "gemma2" | "gemma3" => {
+                    let qpas = if hd == 128 { d / heads[0].max(1) } else { 256 };
+                    1.0 / (qpas as f32).sqrt()
+                }
+                _ => 1.0 / (hd as f32).sqrt(),
+            });
+        let mut m = GenModel {
+            arch: arch.clone(),
+            d_model: d,
+            head_dim: hd,
+            vocab,
+            ctx_train,
+            bos_token_id,
+            eos_token_id,
+            eps,
+            token_embd,
+            // Gemma: `sqrt(d_model)` in the weights' dtype (bf16), as HF multiplies.
+            embd_scale: md_f32(gguf, &key("embedding_scale"))
+                .or_else(|| gemma.then(|| half::bf16::from_f32((d as f32).sqrt()).to_f32())),
+            output,
+            output_norm,
+            layers,
+            steps,
+            n_kv_slots: kv,
+            rope_tables,
+            attn_scale,
+            attn_softcap: md_f32(gguf, &key("attn_logit_softcapping")).filter(|&c| c > 0.0),
+            // Gemma 3n's 30 is in its HF config, not its GGUF.
+            final_softcap: md_f32(gguf, &key("final_logit_softcapping"))
+                .or(gemma3n.then_some(30.0))
+                .filter(|&c| c > 0.0),
+            act: if gemma { Act::GeluTanh } else { Act::Silu },
+            ple,
+            altup,
+            slots,
+            gpu_layers: 0,
+            head_on_gpu: false,
+        };
+        m.plan_gpu();
+        tracing::info!(
+            arch = %arch,
+            layers = n_layers,
+            loops,
+            kv_slots = m.n_kv_slots,
+            d_model = d,
+            vocab,
+            gpu_layers = m.gpu_layers,
+            head_on_gpu = m.head_on_gpu,
+            kv_shared = shared_kv,
+            ple = m.ple.is_some(),
+            altup = m.altup.is_some(),
+            "generic transformer forward (gen_arch) loaded"
+        );
+        Ok(m)
+    }
+
+    /// Size the GPU layer cutoff to free VRAM: the LM head first (it runs every token),
+    /// then layers in order while their weights fit, ~1.5 GiB held back for the runtime
+    /// and scratch. Off CUDA every layer is offered to the dispatch, which declines what
+    /// its device cannot take.
+    fn plan_gpu(&mut self) {
+        if !crate::accel::cuda_active() {
+            self.gpu_layers = u32::MAX;
+            self.head_on_gpu = true;
+            return;
+        }
+        let bytes = |t: &Tensor| t.dtype.byte_size(t.element_count()) as u64;
+        let mlp = |m: &GenMlp| bytes(&m.gate) + bytes(&m.up) + bytes(&m.down);
+        let free = rustllama_kernels_cuda::device_free_bytes(0).unwrap_or(0);
+        let mut budget = free.saturating_sub(3 << 29);
+        let head = bytes(&self.output);
+        self.head_on_gpu = head <= budget;
+        if self.head_on_gpu {
+            budget -= head;
+        }
+        let mut n = 0u32;
+        if let Some(p) = &self.ple {
+            budget = budget.saturating_sub(bytes(&p.proj));
+        }
+        if let Some(a) = &self.altup {
+            let b: u64 = a.proj.iter().chain(&a.unembd).map(bytes).sum();
+            budget = budget.saturating_sub(b);
+        }
+        for l in &self.layers {
+            let mut b = bytes(&l.wq) + bytes(&l.wo);
+            b += l.wk.as_ref().map_or(0, bytes) + l.wv.as_ref().map_or(0, bytes);
+            b += l.laurel.as_ref().map_or(0, |r| bytes(&r.l) + bytes(&r.r));
+            b += l
+                .ple
+                .as_ref()
+                .map_or(0, |p| bytes(&p.inp_gate) + bytes(&p.proj));
+            b += match &l.ffn {
+                GenFfn::Dense(m) => mlp(m),
+                GenFfn::Moe(m) => {
+                    bytes(&m.router)
+                        + m.gate
+                            .iter()
+                            .chain(&m.up)
+                            .chain(&m.down)
+                            .map(bytes)
+                            .sum::<u64>()
+                        + m.shared.as_ref().map_or(0, mlp)
+                }
+                GenFfn::Gemma4Moe(m) => {
+                    mlp(&m.dense)
+                        + bytes(&m.router)
+                        + m.gate_up.iter().chain(&m.down).map(bytes).sum::<u64>()
+                }
+            };
+            if b > budget {
+                break;
+            }
+            budget -= b;
+            n += 1;
+        }
+        self.gpu_layers = n;
+    }
+
+    pub fn new_state(&self) -> GenState {
+        let kv = self
+            .slots
+            .iter()
+            .map(|&(row, ring)| KvStore {
+                k: Vec::new(),
+                v: Vec::new(),
+                row,
+                ring,
+            })
+            .collect();
+        GenState { kv, len: 0 }
+    }
+
+    /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
+    pub fn forward_tokens(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let prev = crate::accel::n_gpu_layers();
+        crate::accel::set_n_gpu_layers(self.gpu_layers);
+        let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
+        for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
+            let last = ci + 1 == n_chunks;
+            self.run_rows(chunk, st, last.then_some(&mut *logits));
+        }
+        crate::accel::set_n_gpu_layers(prev);
+    }
+
+    fn run_rows(&self, ids: &[i32], st: &mut GenState, logits: Option<&mut [f32]>) {
+        let n = ids.len();
+        let d = self.d_model;
+        let pos0 = st.len;
+        let mut h = vec![0f32; n * d];
+        k::embed_lookup_tensor(&self.token_embd, ids, &mut h, d);
+        if let Some(s) = self.embd_scale {
+            h.iter_mut().for_each(|x| *x *= s);
+        }
+        let tr = trace_on();
+        if tr {
+            trace(&format!("embed rows {n} pos0 {pos0}"), &h[(n - 1) * d..]);
+        }
+        let ple_in = self.ple.as_ref().map(|p| self.ple_inputs(p, ids, &h, n));
+        // Gemma 3n: the layers run over the AltUp streams; `h` is stream 0 going in and
+        // the streams' average coming out.
+        let mut streams = self.altup.as_ref().map(|a| self.altup_expand(a, &h, n));
+        for s in &self.steps {
+            match *s {
+                Step::Norm => {
+                    rows_rmsnorm_inplace(&mut h, &self.output_norm, d, self.eps);
+                    if tr {
+                        trace("loop norm", &h[(n - 1) * d..]);
+                    }
+                }
+                Step::Layer { layer, kv } => {
+                    let kv_s = &mut st.kv[kv];
+                    let pin = ple_in.as_deref();
+                    let last = match streams.as_mut() {
+                        Some(sv) => {
+                            self.layer_altup(layer, kv_s, sv, n, pos0, pin);
+                            &sv[(n - 1) * d..n * d]
+                        }
+                        None => {
+                            self.layer(layer, kv_s, &mut h, n, pos0, pin);
+                            &h[(n - 1) * d..]
+                        }
+                    };
+                    if tr && (layer < 3 || layer % 8 == 7 || layer + 1 == self.layers.len()) {
+                        trace(&format!("slot {kv} (layer {layer})"), last);
+                    }
+                }
+            }
+        }
+        if let (Some(a), Some(sv)) = (self.altup.as_ref(), streams.as_ref()) {
+            self.altup_collapse(a, sv, &mut h, n);
+        }
+        st.len += n;
+        let Some(logits) = logits else { return };
+        let mut x = vec![0f32; d];
+        k::rmsnorm_f32(&h[(n - 1) * d..], &self.output_norm, &mut x, self.eps);
+        crate::accel::set_current_layer_idx(0);
+        crate::accel::set_n_gpu_layers(if self.head_on_gpu { u32::MAX } else { 0 });
+        matvec_tensor_dispatch(&self.output, &x, &mut logits[..self.vocab], self.vocab, d);
+        crate::accel::set_n_gpu_layers(self.gpu_layers);
+        if tr {
+            trace("final norm", &x);
+            trace("logits", &logits[..self.vocab]);
+        }
+        if let Some(c) = self.final_softcap {
+            logits[..self.vocab]
+                .iter_mut()
+                .for_each(|z| *z = c * (*z / c).tanh());
+        }
+    }
+
+    /// The PLE inputs of `n` rows: row-major `[n][n_layers * dim]`.
+    fn ple_inputs(&self, p: &PleInput, ids: &[i32], h: &[f32], n: usize) -> Vec<f32> {
+        let d = self.d_model;
+        let w = self.layers.len() * p.dim;
+        crate::accel::set_current_layer_idx(0);
+        let mut prj = vec![0f32; n * w];
+        mm(&p.proj, h, &mut prj, w, d, n);
+        let s = 1.0 / (d as f32).sqrt();
+        prj.iter_mut().for_each(|x| *x *= s);
+        rows_rmsnorm_inplace(&mut prj, &p.norm, p.dim, self.eps);
+        if let Some(t) = &p.tok {
+            // Ids past the table (image / audio placeholders) read row 0 (pad).
+            let rows = t.element_count() as usize / w;
+            let ids: Vec<i32> = ids
+                .iter()
+                .map(|&i| if (i as usize) < rows { i } else { 0 })
+                .collect();
+            let mut tok = vec![0f32; n * w];
+            k::embed_lookup_tensor(t, &ids, &mut tok, w);
+            let ts = (p.dim as f32).sqrt();
+            let blend = std::f32::consts::FRAC_1_SQRT_2;
+            prj.iter_mut()
+                .zip(&tok)
+                .for_each(|(a, b)| *a = (*a + b * ts) * blend);
+        }
+        prj
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &self,
+        li: usize,
+        kv: &mut KvStore,
+        h: &mut [f32],
+        n: usize,
+        pos0: usize,
+        ple_in: Option<&[f32]>,
+    ) {
+        let l = &self.layers[li];
+        crate::accel::set_current_layer_idx(li as u32);
+        let d = self.d_model;
+        let eps = self.eps;
+
+        // Attention.
+        let mut x = vec![0f32; n * d];
+        rows_rmsnorm(h, &l.attn_norm, &mut x, d, eps);
+        let mut o = self.attend(li, kv, &x, n, pos0);
+        if let Some(w) = &l.post_attn_norm {
+            rows_rmsnorm_inplace(&mut o, w, d, eps);
+        }
+        h.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+
+        // FFN.
+        rows_rmsnorm(h, &l.ffn_norm, &mut x, d, eps);
+        let f = self.ffn(li, &x, h, n);
+        h.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+
+        // Per-layer input (Gemma 4 E2B / E4B).
+        if let Some(e) = self.ple_block(li, h, n, ple_in) {
+            h.iter_mut().zip(&e).for_each(|(a, b)| *a += b);
+        }
+        if let Some(s) = l.out_scale {
+            h.iter_mut().for_each(|a| *a *= s);
+        }
+    }
+
+    /// One Gemma 3n layer over the AltUp streams `s` (`n_in` blocks of `n * d`, stream
+    /// 0 the active one): predict, the layer on the predicted stream 0 (attention and
+    /// LAuReL side by side, their sum scaled by `2^-1/2`, then the FFN), correct, and
+    /// the PLE block added to streams 1..
+    #[allow(clippy::too_many_arguments)]
+    fn layer_altup(
+        &self,
+        li: usize,
+        kv: &mut KvStore,
+        s: &mut [f32],
+        n: usize,
+        pos0: usize,
+        ple_in: Option<&[f32]>,
+    ) {
+        let l = &self.layers[li];
+        let au = l
+            .altup
+            .as_ref()
+            .expect("gemma3n layer without altup tensors");
+        crate::accel::set_current_layer_idx(li as u32);
+        let d = self.d_model;
+        let nd = n * d;
+        let ni = au.n_in;
+        let eps = self.eps;
+
+        // Predict: stream j += sum_i c[j][i] * stream i, c from the router on stream 0.
+        let modal = self.altup_modalities(au, &s[..nd], n);
+        let coef: Vec<f32> = modal
+            .chunks(ni)
+            .flat_map(|m| {
+                (0..ni * ni)
+                    .map(move |k| (0..ni).map(|t| au.predict[k * ni + t] * m[t]).sum::<f32>())
+            })
+            .collect();
+        let mut pred = s.to_vec();
+        for j in 0..ni {
+            let src = &*s;
+            pred[j * nd..(j + 1) * nd]
+                .par_chunks_mut(d)
+                .enumerate()
+                .for_each(|(r, dst)| {
+                    for i in 0..ni {
+                        let w = coef[r * ni * ni + j * ni + i];
+                        let x = &src[i * nd + r * d..i * nd + (r + 1) * d];
+                        dst.iter_mut().zip(x).for_each(|(a, b)| *a += w * b);
+                    }
+                });
+        }
+
+        // The layer, on the predicted active stream.
+        let mut h = pred[..nd].to_vec();
+        let mut x = vec![0f32; nd];
+        rows_rmsnorm(&h, &l.attn_norm, &mut x, d, eps);
+        let lau = l.laurel.as_ref().map(|lr| {
+            let mut t = vec![0f32; n * lr.rank];
+            mm(&lr.l, &x, &mut t, lr.rank, d, n);
+            let mut u = vec![0f32; nd];
+            mm(&lr.r, &t, &mut u, d, lr.rank, n);
+            rows_rmsnorm_inplace(&mut u, &lr.post_norm, d, eps);
+            u.iter_mut().zip(&x).for_each(|(a, b)| *a += b);
+            u
+        });
+        let mut o = self.attend(li, kv, &x, n, pos0);
+        if let Some(w) = &l.post_attn_norm {
+            rows_rmsnorm_inplace(&mut o, w, d, eps);
+        }
+        h.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        if let Some(u) = lau {
+            let c = std::f32::consts::FRAC_1_SQRT_2;
+            h.iter_mut().zip(&u).for_each(|(a, b)| *a = (*a + b) * c);
+        }
+        rows_rmsnorm(&h, &l.ffn_norm, &mut x, d, eps);
+        let f = self.ffn(li, &x, &h, n);
+        h.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+
+        // Correct: stream i = pred i + (h - pred 0) * (1 + c[i]), c from the router on h.
+        let modal = self.altup_modalities(au, &h, n);
+        let innov: Vec<f32> = h.iter().zip(&pred[..nd]).map(|(a, b)| a - b).collect();
+        for i in 0..ni {
+            s[i * nd..(i + 1) * nd]
+                .par_chunks_mut(d)
+                .zip(pred[i * nd..(i + 1) * nd].par_chunks(d))
+                .enumerate()
+                .for_each(|(r, (dst, p))| {
+                    let m = &modal[r * ni..(r + 1) * ni];
+                    let c = 1.0 + (0..ni).map(|t| au.correct[i * ni + t] * m[t]).sum::<f32>();
+                    let inn = &innov[r * d..(r + 1) * d];
+                    dst.iter_mut()
+                        .zip(p)
+                        .zip(inn)
+                        .for_each(|((a, b), e)| *a = b + e * c);
+                });
+        }
+
+        // PLE, gated by the scaled corrected stream 0, into the other streams.
+        let mut first = s[..nd].to_vec();
+        first.par_chunks_mut(d).for_each(|r| {
+            r.iter_mut()
+                .zip(&au.correct_scale)
+                .for_each(|(a, b)| *a *= b)
+        });
+        if let Some(e) = self.ple_block(li, &first, n, ple_in) {
+            for i in 1..ni {
+                s[i * nd..(i + 1) * nd]
+                    .iter_mut()
+                    .zip(&e)
+                    .for_each(|(a, b)| *a += b);
+            }
+        }
+    }
+
+    /// AltUp's router: `tanh(router · (rmsnorm(x) / d))`, `[n][n_in]`.
+    fn altup_modalities(&self, au: &AltUpLayer, x: &[f32], n: usize) -> Vec<f32> {
+        let d = self.d_model;
+        let ni = au.n_in;
+        let eps = self.eps;
+        let mut out = vec![0f32; n * ni];
+        out.par_chunks_mut(ni)
+            .zip(x.par_chunks(d))
+            .for_each(|(o, xr)| {
+                let ss: f32 = xr.iter().map(|v| v * v).sum::<f32>() / d as f32;
+                let s = 1.0 / (ss + eps).sqrt() / d as f32;
+                for (e, oe) in o.iter_mut().enumerate() {
+                    let w = &au.router[e * d..(e + 1) * d];
+                    let dot: f32 = xr
+                        .iter()
+                        .zip(&au.router_norm)
+                        .zip(w)
+                        .map(|((a, b), c)| a * b * c)
+                        .sum();
+                    *oe = (dot * s).tanh();
+                }
+            });
+        out
+    }
+
+    /// The AltUp streams of the embedding rows `h`: `h` itself, then each projection of
+    /// it rescaled row by row to `h`'s RMS.
+    fn altup_expand(&self, a: &AltUpModel, h: &[f32], n: usize) -> Vec<f32> {
+        let d = self.d_model;
+        let nd = n * d;
+        let mut s = vec![0f32; (a.proj.len() + 1) * nd];
+        s[..nd].copy_from_slice(h);
+        let tgt = rows_rms(h, d);
+        crate::accel::set_current_layer_idx(0);
+        for (i, w) in a.proj.iter().enumerate() {
+            let blk = &mut s[(i + 1) * nd..(i + 2) * nd];
+            mm(w, h, blk, d, d, n);
+            rescale_rows(blk, &tgt, d);
+        }
+        s
+    }
+
+    /// Back to one residual: the mean of stream 0 and each other stream's unembedding
+    /// projection rescaled to stream 0's RMS.
+    fn altup_collapse(&self, a: &AltUpModel, s: &[f32], h: &mut [f32], n: usize) {
+        let d = self.d_model;
+        let nd = n * d;
+        h.copy_from_slice(&s[..nd]);
+        let tgt = rows_rms(&s[..nd], d);
+        crate::accel::set_current_layer_idx(0);
+        let mut u = vec![0f32; nd];
+        for (i, w) in a.unembd.iter().enumerate() {
+            mm(w, &s[(i + 1) * nd..(i + 2) * nd], &mut u, d, d, n);
+            rescale_rows(&mut u, &tgt, d);
+            h.iter_mut().zip(&u).for_each(|(a, b)| *a += b);
+        }
+        let inv = 1.0 / (a.unembd.len() + 1) as f32;
+        h.iter_mut().for_each(|a| *a *= inv);
+    }
+
+    /// Layer `li`'s FFN of its normed input `x` (`r` = the residual it was normed from,
+    /// which Gemma 4's experts norm themselves), post-FFN norm included.
+    fn ffn(&self, li: usize, x: &[f32], r: &[f32], n: usize) -> Vec<f32> {
+        let l = &self.layers[li];
+        let d = self.d_model;
+        let mut f = vec![0f32; n * d];
+        match &l.ffn {
+            GenFfn::Dense(m) => self.mlp_sparse(m, x, n, &mut f, l.sparsity),
+            GenFfn::Moe(m) => self.moe(m, x, n, &mut f),
+            GenFfn::Gemma4Moe(m) => self.gemma4_moe(m, r, x, n, &mut f),
+        }
+        if trace_on() && li == 0 {
+            trace("  l0 ffn_norm(h)", &x[(n - 1) * d..]);
+            trace("  l0 ffn", &f[(n - 1) * d..]);
+        }
+        if let Some(w) = &l.post_ffn_norm {
+            rows_rmsnorm_inplace(&mut f, w, d, self.eps);
+        }
+        f
+    }
+
+    /// Layer `li`'s PLE block of the rows `src`: `post_norm(proj(gelu(inp_gate src) *
+    /// this layer's slice of the PLE inputs))` — `None` without one.
+    fn ple_block(
+        &self,
+        li: usize,
+        src: &[f32],
+        n: usize,
+        ple_in: Option<&[f32]>,
+    ) -> Option<Vec<f32>> {
+        let (p, pin, pl) = (self.layers[li].ple.as_ref()?, ple_in?, self.ple.as_ref()?);
+        let d = self.d_model;
+        let pd = pl.dim;
+        let w = self.layers.len() * pd;
+        let mut g = vec![0f32; n * pd];
+        mm(&p.inp_gate, src, &mut g, pd, d, n);
+        for r in 0..n {
+            let x = &pin[r * w + li * pd..r * w + (li + 1) * pd];
+            g[r * pd..(r + 1) * pd]
+                .iter_mut()
+                .zip(x)
+                .for_each(|(a, b)| *a = gelu_tanh(*a) * b);
+        }
+        let mut e = vec![0f32; n * d];
+        mm(&p.proj, &g, &mut e, d, pd, n);
+        rows_rmsnorm_inplace(&mut e, &p.post_norm, d, self.eps);
+        Some(e)
+    }
+
+    /// Attention of layer `li` over its normed input `x`: q / k / v (k / v only where
+    /// the layer writes its own K/V), the K/V write, scores over the visible keys, and
+    /// the output projection — before any post-attention norm.
+    fn attend(&self, li: usize, kv: &mut KvStore, x: &[f32], n: usize, pos0: usize) -> Vec<f32> {
+        let l = &self.layers[li];
+        let d = self.d_model;
+        let hd = l.hd;
+        let (nh, nkv) = (l.n_heads, l.n_kv);
+        let (nq, nk) = (nh * hd, nkv * hd);
+        let eps = self.eps;
+        let mut q = vec![0f32; n * nq];
+        mm(&l.wq, x, &mut q, nq, d, n);
+        let tr = trace_on() && li == 0;
+        if tr {
+            trace("  l0 attn_norm(x)", &x[(n - 1) * d..]);
+            trace("  l0 q", &q[(n - 1) * nq..]);
+        }
+        let inv = l.rope.map(|r| self.rope_tables[r].as_slice());
+        q.par_chunks_mut(nq).enumerate().for_each(|(r, qr)| {
+            let pos = (pos0 + r) as u32;
+            add_bias(qr, l.bq.as_deref());
+            if let Some(w) = &l.q_norm {
+                heads_rmsnorm(qr, Some(w), hd, eps);
+            }
+            if let Some(inv) = inv {
+                k::rope_inplace_neox_invfreq(qr, nh, hd, pos, inv);
+            }
+            if l.qk_l2 {
+                heads_rmsnorm(qr, None, hd, eps);
+            }
+            if let Some((a, f)) = l.nope_temp {
+                let t = 1.0 + a * (1.0 + ((pos as f32 + 1.0) / f).floor()).ln();
+                qr.iter_mut().for_each(|z| *z *= t);
+            }
+        });
+        if let Some(wk) = l.wk.as_ref().filter(|_| l.writes_kv) {
+            let mut kk = vec![0f32; n * nk];
+            mm(wk, x, &mut kk, nk, d, n);
+            // V: its own projection, or (Gemma 4 full layers) the RAW K projection.
+            let mut v = match &l.wv {
+                Some(wv) => {
+                    let mut v = vec![0f32; n * nk];
+                    mm(wv, x, &mut v, nk, d, n);
+                    v
+                }
+                None => kk.clone(),
+            };
+            if tr {
+                trace("  l0 k", &kk[(n - 1) * nk..]);
+                trace("  l0 v", &v[(n - 1) * nk..]);
+            }
+            kk.par_chunks_mut(nk)
+                .zip(v.par_chunks_mut(nk))
+                .enumerate()
+                .for_each(|(r, (kr, vr))| {
+                    let pos = (pos0 + r) as u32;
+                    add_bias(kr, l.bk.as_deref());
+                    add_bias(vr, l.bv.as_deref());
+                    if let Some(w) = &l.k_norm {
+                        heads_rmsnorm(kr, Some(w), hd, eps);
+                    }
+                    if let Some(inv) = inv {
+                        k::rope_inplace_neox_invfreq(kr, nkv, hd, pos, inv);
+                    }
+                    if l.qk_l2 {
+                        heads_rmsnorm(kr, None, hd, eps);
+                    }
+                    if l.v_norm {
+                        heads_rmsnorm(vr, None, hd, eps);
+                    }
+                });
+            kv.reserve(pos0 + n);
+            for r in 0..n {
+                kv.write(
+                    pos0 + r,
+                    &kk[r * nk..(r + 1) * nk],
+                    &v[r * nk..(r + 1) * nk],
+                );
+            }
+        }
+        let mut a = vec![0f32; n * nq];
+        let group = (nh / nkv).max(1);
+        let kv_ro = &*kv;
+        a.par_chunks_mut(hd).enumerate().for_each(|(idx, out)| {
+            let (r, head) = (idx / nh, idx % nh);
+            let p = pos0 + r;
+            let lo = l.window.map_or(0, |w| (p + 1).saturating_sub(w));
+            let lo = l.chunk.map_or(lo, |c| lo.max(p / c * c));
+            let qv = &q[r * nq + head * hd..r * nq + (head + 1) * hd];
+            let goff = (head / group).min(nkv - 1) * hd;
+            let mut scores = Vec::with_capacity(p + 1 - lo);
+            let mut mx = f32::NEG_INFINITY;
+            for j in lo..=p {
+                let o = kv_ro.slot(j) * kv_ro.row + goff;
+                let kr = &kv_ro.k[o..o + hd];
+                let mut dot = 0f32;
+                for t in 0..hd {
+                    dot += qv[t] * kr[t].to_f32();
+                }
+                let mut s = dot * self.attn_scale;
+                if let Some(c) = self.attn_softcap {
+                    s = c * (s / c).tanh();
+                }
+                mx = mx.max(s);
+                scores.push(s);
+            }
+            let sink = l.sinks.as_ref().map(|s| s[head]);
+            if let Some(sv) = sink {
+                mx = mx.max(sv);
+            }
+            let mut denom = 0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - mx).exp();
+                denom += *s;
+            }
+            if let Some(sv) = sink {
+                denom += (sv - mx).exp();
+            }
+            out.fill(0.0);
+            for (jj, &wgt) in scores.iter().enumerate() {
+                let o = kv_ro.slot(lo + jj) * kv_ro.row + goff;
+                let vr = &kv_ro.v[o..o + hd];
+                for t in 0..hd {
+                    out[t] += wgt * vr[t].to_f32();
+                }
+            }
+            let inv_d = 1.0 / denom;
+            out.iter_mut().for_each(|z| *z *= inv_d);
+        });
+        let mut o = vec![0f32; n * d];
+        mm(&l.wo, &a, &mut o, d, nq, n);
+        if tr {
+            trace("  l0 attn", &a[(n - 1) * nq..]);
+            trace("  l0 o", &o[(n - 1) * d..]);
+        }
+        o
+    }
+
+    /// Gemma 4 26B-A4B: the dense branch (on `x = ffn_norm(r)`) normed, plus the routed
+    /// experts on `pre_norm(r)` — routed by a softmax over `rms(r) * router_scale *
+    /// d^-1/2`, the top-k weights renormalized and scaled per expert — normed; the
+    /// caller applies `post_ffw_norm` to the sum.
+    fn gemma4_moe(&self, m: &Gemma4Moe, r: &[f32], x: &[f32], n: usize, out: &mut [f32]) {
+        let d = self.d_model;
+        let eps = self.eps;
+        self.mlp(&m.dense, x, n, out);
+        rows_rmsnorm_inplace(out, &m.post_dense, d, eps);
+        let s = 1.0 / (d as f32).sqrt();
+        let mut z = vec![0f32; n * d];
+        z.par_chunks_mut(d)
+            .zip(r.par_chunks(d))
+            .for_each(|(zr, rr)| {
+                let ss: f32 = rr.iter().map(|v| v * v).sum::<f32>() / d as f32;
+                let inv = 1.0 / (ss + eps).sqrt();
+                zr.iter_mut()
+                    .zip(rr)
+                    .zip(&m.router_scale)
+                    .for_each(|((a, b), c)| *a = b * inv * c * s);
+            });
+        let ne = m.gate_up.len();
+        let mut lg = vec![0f32; n * ne];
+        mm(&m.router, &z, &mut lg, ne, d, n);
+        let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+        for row in 0..n {
+            let l = &lg[row * ne..(row + 1) * ne];
+            let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let p: Vec<f32> = l.iter().map(|&v| (v - mx).exp()).collect();
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+            idx.truncate(m.top_k);
+            let t: f32 = idx.iter().map(|&e| p[e]).sum();
+            for e in idx {
+                rows[e].push((row, p[e] / t * m.expert_scale[e]));
+            }
+        }
+        let mut u = vec![0f32; n * d];
+        rows_rmsnorm(r, &m.pre_norm, &mut u, d, eps);
+        let mut f2 = vec![0f32; n * d];
+        let ff = m.d_ff;
+        for (e, picks) in rows.iter().enumerate() {
+            if picks.is_empty() {
+                continue;
+            }
+            let c = picks.len();
+            let mut xin = vec![0f32; c * d];
+            for (i, &(row, _)) in picks.iter().enumerate() {
+                xin[i * d..(i + 1) * d].copy_from_slice(&u[row * d..(row + 1) * d]);
+            }
+            let mut gu = vec![0f32; c * 2 * ff];
+            mm(&m.gate_up[e], &xin, &mut gu, 2 * ff, d, c);
+            let mut g = vec![0f32; c * ff];
+            for i in 0..c {
+                let (gr, ur) = gu[i * 2 * ff..(i + 1) * 2 * ff].split_at(ff);
+                g[i * ff..(i + 1) * ff]
+                    .iter_mut()
+                    .zip(gr.iter().zip(ur))
+                    .for_each(|(a, (gv, uv))| *a = gelu_tanh(*gv) * uv);
+            }
+            let mut y = vec![0f32; c * d];
+            mm(&m.down[e], &g, &mut y, d, ff, c);
+            for (i, &(row, wgt)) in picks.iter().enumerate() {
+                f2[row * d..(row + 1) * d]
+                    .iter_mut()
+                    .zip(&y[i * d..(i + 1) * d])
+                    .for_each(|(a, b)| *a += wgt * b);
+            }
+        }
+        rows_rmsnorm_inplace(&mut f2, &m.post_experts, d, eps);
+        out.iter_mut().zip(&f2).for_each(|(a, b)| *a += b);
+    }
+
+    fn mlp(&self, m: &GenMlp, x: &[f32], n: usize, out: &mut [f32]) {
+        self.mlp_sparse(m, x, n, out, None);
+    }
+
+    /// [`Self::mlp`], the gate projection first cut by Gemma 3n's Gaussian top-k where
+    /// `sparsity` is set: each row keeps `relu(g - (mean + sparsity * std))` (population
+    /// std), the values above that quantile of a normal fit to the row.
+    fn mlp_sparse(&self, m: &GenMlp, x: &[f32], n: usize, out: &mut [f32], sparsity: Option<f32>) {
+        let d = self.d_model;
+        let mut g = vec![0f32; n * m.d_ff];
+        let mut u = vec![0f32; n * m.d_ff];
+        mm(&m.gate, x, &mut g, m.d_ff, d, n);
+        mm(&m.up, x, &mut u, m.d_ff, d, n);
+        if let Some(z) = sparsity {
+            g.par_chunks_mut(m.d_ff).for_each(|r| {
+                let k = r.len() as f32;
+                let mean = r.iter().sum::<f32>() / k;
+                let var = r.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / k;
+                let cut = mean + var.sqrt() * z;
+                r.iter_mut().for_each(|v| *v = (*v - cut).max(0.0));
+            });
+        }
+        self.act_mul(&mut g, &u);
+        mm(&m.down, &g, out, d, m.d_ff, n);
+    }
+
+    /// `g = act(g) * u`.
+    fn act_mul(&self, g: &mut [f32], u: &[f32]) {
+        match self.act {
+            Act::Silu => g
+                .iter_mut()
+                .zip(u)
+                .for_each(|(a, b)| *a = *a / (1.0 + (-*a).exp()) * b),
+            Act::GeluTanh => g
+                .iter_mut()
+                .zip(u)
+                .for_each(|(a, b)| *a = gelu_tanh(*a) * b),
+        }
+    }
+
+    fn moe(&self, m: &GenMoe, x: &[f32], n: usize, out: &mut [f32]) {
+        let d = self.d_model;
+        let ne = m.gate.len();
+        let mut lg = vec![0f32; n * ne];
+        mm(&m.router, x, &mut lg, ne, d, n);
+        let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+        for r in 0..n {
+            for (e, w) in route(m, &lg[r * ne..(r + 1) * ne]) {
+                rows[e].push((r, w));
+            }
+        }
+        out.fill(0.0);
+        let scales_input = m.kind == Router::SigmoidScalesInput;
+        for (e, picks) in rows.iter().enumerate() {
+            if picks.is_empty() {
+                continue;
+            }
+            let c = picks.len();
+            let mut xin = vec![0f32; c * d];
+            for (i, &(r, w)) in picks.iter().enumerate() {
+                let src = &x[r * d..(r + 1) * d];
+                let dst = &mut xin[i * d..(i + 1) * d];
+                if scales_input {
+                    dst.iter_mut().zip(src).for_each(|(a, b)| *a = b * w);
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+            let mut g = vec![0f32; c * m.d_ff];
+            let mut u = vec![0f32; c * m.d_ff];
+            mm(&m.gate[e], &xin, &mut g, m.d_ff, d, c);
+            mm(&m.up[e], &xin, &mut u, m.d_ff, d, c);
+            self.act_mul(&mut g, &u);
+            let mut y = vec![0f32; c * d];
+            mm(&m.down[e], &g, &mut y, d, m.d_ff, c);
+            for (i, &(r, w)) in picks.iter().enumerate() {
+                let wgt = if scales_input { 1.0 } else { w };
+                out[r * d..(r + 1) * d]
+                    .iter_mut()
+                    .zip(&y[i * d..(i + 1) * d])
+                    .for_each(|(a, b)| *a += wgt * b);
+            }
+        }
+        if let Some(sh) = &m.shared {
+            let mut y = vec![0f32; n * d];
+            self.mlp(sh, x, n, &mut y);
+            out.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
+        }
+    }
+}
+
+/// One row's router picks `(expert, weight)`; ties go to the lower index.
+fn route(m: &GenMoe, lg: &[f32]) -> Vec<(usize, f32)> {
+    let ne = lg.len();
+    let pick = |key: &dyn Fn(usize) -> f32| {
+        let mut idx: Vec<usize> = (0..ne).collect();
+        idx.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+        idx.truncate(m.top_k);
+        idx
+    };
+    let sig = |z: f32| 1.0 / (1.0 + (-z).exp());
+    let mut out: Vec<(usize, f32)> = match m.kind {
+        Router::Softmax { norm } => {
+            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let p: Vec<f32> = lg.iter().map(|&z| (z - mx).exp()).collect();
+            let s: f32 = p.iter().sum();
+            let idx = pick(&|e| p[e]);
+            let mut w: Vec<(usize, f32)> = idx.iter().map(|&e| (e, p[e] / s)).collect();
+            if norm {
+                let t: f32 = w.iter().map(|x| x.1).sum();
+                w.iter_mut().for_each(|x| x.1 /= t);
+            }
+            w
+        }
+        Router::Sigmoid { norm } => {
+            let s: Vec<f32> = lg.iter().map(|&z| sig(z)).collect();
+            let b = m.bias.as_deref();
+            let idx = pick(&|e| s[e] + b.map_or(0.0, |b| b[e]));
+            let mut w: Vec<(usize, f32)> = idx.iter().map(|&e| (e, s[e])).collect();
+            if norm {
+                let t: f32 = w.iter().map(|x| x.1).sum::<f32>() + 1e-20;
+                w.iter_mut().for_each(|x| x.1 /= t);
+            }
+            w
+        }
+        Router::SigmoidScalesInput => pick(&|e| lg[e])
+            .into_iter()
+            .map(|e| (e, sig(lg[e])))
+            .collect(),
+    };
+    if m.scale != 1.0 && m.kind != Router::SigmoidScalesInput {
+        out.iter_mut().for_each(|x| x.1 *= m.scale);
+    }
+    out
+}
+
+#[inline]
+fn mm(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, kd: usize, n: usize) {
+    if n == 1 {
+        matvec_tensor_dispatch(w, x, out, m, kd);
+    } else {
+        matvec_tensor_batched_dispatch(w, x, out, m, kd, n);
+    }
+}
+
+fn add_bias(x: &mut [f32], b: Option<&[f32]>) {
+    if let Some(b) = b {
+        x.iter_mut().zip(b).for_each(|(a, c)| *a += c);
+    }
+}
+
+/// GELU, tanh approximation (Gemma's `gelu_pytorch_tanh`).
+#[inline]
+fn gelu_tanh(x: f32) -> f32 {
+    const C: f32 = 0.797_884_6; // sqrt(2/pi)
+    0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+/// `RUSTLLAMA_GEN_TRACE=1`: print each step's hidden-state RMS and non-finite count
+/// (stderr) — a first look at a new family's numerics without a reference.
+fn trace_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("RUSTLLAMA_GEN_TRACE").is_ok_and(|v| v == "1"))
+}
+
+fn trace(tag: &str, v: &[f32]) {
+    let n = v.len().max(1);
+    let bad = v.iter().filter(|x| !x.is_finite()).count();
+    let ss: f64 = v
+        .iter()
+        .filter(|x| x.is_finite())
+        .map(|&x| (x as f64) * (x as f64))
+        .sum();
+    let (mn, mx) = v
+        .iter()
+        .filter(|x| x.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &x| {
+            (a.min(x), b.max(x))
+        });
+    eprintln!(
+        "[gen-trace] {tag}: rms {:.4e} min {mn:.3e} max {mx:.3e} nonfinite {bad}/{n}",
+        (ss / n as f64).sqrt()
+    );
+}
+
+/// Each row's RMS, `sqrt(mean(x^2))` (no epsilon).
+fn rows_rms(x: &[f32], d: usize) -> Vec<f32> {
+    x.par_chunks(d)
+        .map(|r| (r.iter().map(|v| v * v).sum::<f32>() / d as f32).sqrt())
+        .collect()
+}
+
+/// Scale each row to the RMS `tgt[row]`; a row's own RMS is floored at `sqrt(1e-5)`.
+fn rescale_rows(x: &mut [f32], tgt: &[f32], d: usize) {
+    x.par_chunks_mut(d).zip(tgt).for_each(|(r, &t)| {
+        let ms = (r.iter().map(|v| v * v).sum::<f32>() / d as f32).max(1e-5);
+        let s = t / ms.sqrt();
+        r.iter_mut().for_each(|v| *v *= s);
+    });
+}
+
+fn rows_rmsnorm(x: &[f32], w: &[f32], y: &mut [f32], d: usize, eps: f32) {
+    y.par_chunks_mut(d)
+        .zip(x.par_chunks(d))
+        .for_each(|(yr, xr)| k::rmsnorm_f32(xr, w, yr, eps));
+}
+
+fn rows_rmsnorm_inplace(x: &mut [f32], w: &[f32], d: usize, eps: f32) {
+    x.par_chunks_mut(d).for_each(|r| {
+        let ss: f32 = r.iter().map(|v| v * v).sum::<f32>() / d as f32;
+        let s = 1.0 / (ss + eps).sqrt();
+        r.iter_mut().zip(w).for_each(|(a, b)| *a = *a * s * b);
+    });
+}
+
+/// RMSNorm each `hd`-wide head of `x` in place, by `w` (shared by every head) or
+/// weightless.
+fn heads_rmsnorm(x: &mut [f32], w: Option<&Vec<f32>>, hd: usize, eps: f32) {
+    for head in x.chunks_mut(hd) {
+        let ss: f32 = head.iter().map(|v| v * v).sum::<f32>() / hd as f32;
+        let s = 1.0 / (ss + eps).sqrt();
+        match w {
+            Some(w) => head.iter_mut().zip(w).for_each(|(a, b)| *a = *a * s * b),
+            None => head.iter_mut().for_each(|a| *a *= s),
+        }
+    }
+}
+
+impl SeqModel for GenModel {
+    fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+
+    fn new_state(&self) -> Box<dyn Any + Send> {
+        Box::new(GenModel::new_state(self))
+    }
+
+    fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]) {
+        let st = state
+            .downcast_mut::<GenState>()
+            .expect("GenModel::forward: state is not a GenState");
+        self.forward_tokens(ids, st, logits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moe_stub(kind: Router, top_k: usize, bias: Option<Vec<f32>>) -> GenMoe {
+        let z = || Tensor::zeros_cpu(rustllama_tensor::Dtype::F32, vec![1, 1]);
+        GenMoe {
+            router: z(),
+            bias,
+            gate: Vec::new(),
+            up: Vec::new(),
+            down: Vec::new(),
+            d_ff: 1,
+            top_k,
+            kind,
+            scale: 1.0,
+            shared: None,
+        }
+    }
+
+    #[test]
+    fn sigmoid_router_selects_by_bias_weights_by_score() {
+        // Expert 2 has the lowest score but a large selection bias: picked, weighted by
+        // its own score (not score + bias), renormalized over the picks.
+        let m = moe_stub(
+            Router::Sigmoid { norm: true },
+            2,
+            Some(vec![0.0, 0.0, 5.0, 0.0]),
+        );
+        let lg = [2.0f32, 1.0, -1.0, 0.5];
+        let p = route(&m, &lg);
+        let s = |z: f32| 1.0 / (1.0 + (-z).exp());
+        assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2, 0]);
+        let t = s(-1.0) + s(2.0);
+        assert!((p[0].1 - s(-1.0) / t).abs() < 1e-6);
+        assert!((p[1].1 - s(2.0) / t).abs() < 1e-6);
+    }
+
+    #[test]
+    fn llama4_router_takes_top_logit_and_its_sigmoid() {
+        let m = moe_stub(Router::SigmoidScalesInput, 1, None);
+        let p = route(&m, &[0.1f32, 3.0, -2.0]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, 1);
+        assert!((p[0].1 - 1.0 / (1.0 + (-3.0f32).exp())).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softmax_router_ties_go_to_lower_index() {
+        let m = moe_stub(Router::Softmax { norm: true }, 2, None);
+        let p = route(&m, &[1.0f32, 1.0, 1.0]);
+        assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!((p[0].1 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ring_store_keeps_window_plus_chunk() {
+        let mut s = KvStore {
+            k: Vec::new(),
+            v: Vec::new(),
+            row: 2,
+            ring: Some(4),
+        };
+        s.reserve(3);
+        assert_eq!(s.k.len(), 6);
+        s.reserve(100);
+        assert_eq!(s.k.len(), 8);
+        s.write(5, &[1.0, 2.0], &[3.0, 4.0]);
+        assert_eq!(s.slot(5), 1);
+        assert_eq!(s.k[2].to_f32(), 1.0);
+        assert_eq!(s.v[3].to_f32(), 4.0);
+    }
+}

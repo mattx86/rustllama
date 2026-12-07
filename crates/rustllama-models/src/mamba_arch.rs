@@ -870,3 +870,24 @@ mod tests {
         }
     }
 }
+
+impl crate::gen_arch::SeqModel for MambaModel {
+    fn vocab_size(&self) -> usize {
+        self.cfg.vocab_size
+    }
+
+    fn new_state(&self) -> Box<dyn std::any::Any + Send> {
+        Box::new(MambaCache::new(&self.cfg))
+    }
+
+    fn forward(&self, ids: &[i32], state: &mut (dyn std::any::Any + Send), logits: &mut [f32]) {
+        let cache = state
+            .downcast_mut::<MambaCache>()
+            .expect("MambaModel::forward: state is not a MambaCache");
+        match ids {
+            [] => {}
+            [one] => self.forward_one(*one, cache, logits),
+            _ => self.forward_sequence(ids, cache, logits),
+        }
+    }
+}
