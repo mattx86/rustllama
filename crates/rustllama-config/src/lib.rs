@@ -1360,6 +1360,18 @@ pub struct ServerConfig {
     /// `/healthz` always bypasses regardless.
     #[serde(default)]
     pub require_auth_loopback: bool,
+    /// Where a reasoning model's thinking span (`<think>` … `</think>`, `[THINK]` …)
+    /// goes in chat responses. `"auto"` (default; `"deepseek"` is an alias): apart from
+    /// the answer — OpenAI `message.reasoning_content` / `delta.reasoning_content`,
+    /// Anthropic `thinking` blocks, Ollama `message.thinking`. `"none"`: left in the
+    /// answer text as generated (for clients that parse the tags themselves). A request's
+    /// `reasoning_format` field overrides it.
+    #[serde(default = "default_reasoning_format")]
+    pub reasoning_format: String,
+}
+
+fn default_reasoning_format() -> String {
+    "auto".to_string()
 }
 
 impl ServerConfig {
@@ -1416,6 +1428,7 @@ impl Default for ServerConfig {
             sandbox_memory_limit_mb: 0,
             tool_environment_hint: true,
             require_auth_loopback: false,
+            reasoning_format: default_reasoning_format(),
         }
     }
 }
@@ -1743,6 +1756,12 @@ pub fn validate(cfg: &Config) -> Result<()> {
              compute tier remains; enable at least one"
                 .to_string(),
         ));
+    }
+    let rf = cfg.server.reasoning_format.trim().to_ascii_lowercase();
+    if !matches!(rf.as_str(), "auto" | "deepseek" | "none") {
+        return Err(ConfigError::Validation(format!(
+            "[server].reasoning_format must be \"auto\", \"deepseek\", or \"none\" (got \"{rf}\")"
+        )));
     }
     // TP-5 — `[inference].multi_gpu`, when set, must be one of the known modes.
     if let Some(m) = cfg.inference.multi_gpu.as_ref() {
@@ -2196,6 +2215,18 @@ mod tests {
         // Both off leaves no compute tier — rejected.
         c.inference.cpu_enabled = false;
         c.inference.gpu_enabled = false;
+        assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn validate_reasoning_format() {
+        let mut c = Config::default();
+        assert_eq!(c.server.reasoning_format, "auto");
+        for f in ["auto", "deepseek", "none", "None", " AUTO "] {
+            c.server.reasoning_format = f.into();
+            assert!(validate(&c).is_ok(), "{f} should be valid");
+        }
+        c.server.reasoning_format = "raw".into();
         assert!(validate(&c).is_err());
     }
 

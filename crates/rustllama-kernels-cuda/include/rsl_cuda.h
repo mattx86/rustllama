@@ -57,6 +57,17 @@ void *rsl_cuda_malloc_from_host(rsl_cuda_stream *s, const void *src,
 void *rsl_cuda_malloc_device(rsl_cuda_stream *s, unsigned long long n_bytes);
 void rsl_cuda_free(rsl_cuda_stream *s, void *dev_ptr);
 
+/* Weight arena: one reserved device address range, physical pages mapped as it grows (CUDA
+ * VMM through cudart's driver entry-point query). Allocations are 256-byte aligned and only
+ * freed together by destroy (which waits for the device). create returns NULL without VMM
+ * support or with RUSTLLAMA_WEIGHT_ARENA=0. */
+typedef struct rsl_cuda_varena rsl_cuda_varena;
+rsl_cuda_varena *rsl_cuda_varena_create(rsl_cuda_stream *s);
+void *rsl_cuda_varena_alloc(rsl_cuda_varena *a, unsigned long long n_bytes);
+unsigned long long rsl_cuda_varena_used(const rsl_cuda_varena *a);
+unsigned long long rsl_cuda_varena_mapped(const rsl_cuda_varena *a);
+void rsl_cuda_varena_destroy(rsl_cuda_varena *a);
+
 /* Host<->device copies on the stream (blocking). Return 0 on success. */
 int rsl_cuda_memcpy_h2d(rsl_cuda_stream *s, void *dst_dev, const void *src_host,
                         unsigned long long n_bytes);
@@ -184,10 +195,11 @@ int rsl_cuda_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden,
                              const float *branch, const float *w,
                              float *y_norm, int n_rows, int d, float eps);
 
-/* Rotate the (j, j+head_dim/2) pair of each head by pos*inv_freq[j].
+/* Rotate the (j, j+head_dim/2) pair of each head — (2j, 2j+1) when `il` is non-zero
+ * (interleaved) — by pos*inv_freq[j].
  * qk = [n_heads, head_dim]; inv_freq = [head_dim/2]. head_dim even. */
 int rsl_cuda_rope_f32(rsl_cuda_stream *s, float *qk, int n_heads, int head_dim,
-                      int pos, const float *inv_freq);
+                      int pos, const float *inv_freq, int il);
 
 /* out[i] = silu(x[i]) * y[i], over n elements. */
 int rsl_cuda_silu_mul_f32(rsl_cuda_stream *s, const float *x, const float *y,

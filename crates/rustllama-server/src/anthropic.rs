@@ -95,6 +95,12 @@ pub struct MessagesRequest {
     /// Converted to OpenAI shape before being passed into the chat
     /// template (templates were trained against the OpenAI shape).
     pub tools: Option<Value>,
+    /// Extended thinking: `{"type": "enabled", "budget_tokens": N}` /
+    /// `{"type": "disabled"}`. Switches a hybrid reasoning model's thinking on / off
+    /// through its chat template ([`crate::reasoning::ThinkingRequest::from_anthropic`]);
+    /// whatever the model thinks comes back as `thinking` content blocks.
+    #[serde(default)]
+    pub thinking: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,6 +393,16 @@ pub struct MessagesResponse {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ResponseBlock {
+    /// A reasoning model's thinking span (the extended-thinking block shape).
+    /// `signature` is Anthropic's integrity token for thinking a client re-sends; this
+    /// server neither issues nor checks one (re-sent thinking blocks are dropped from
+    /// the prompt), so it is empty.
+    Thinking {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        thinking: String,
+        signature: String,
+    },
     Text {
         #[serde(rename = "type")]
         kind: &'static str,
@@ -520,6 +536,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
         top_k,
         stop_sequences,
         tools: req_tools,
+        thinking: req_thinking,
         ..
     } = req;
 
@@ -609,6 +626,9 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
         serving.engine.recommended_sampling().unwrap_or_default(),
     );
     sampling.lora_adapter = lora_model_adapter;
+    let thinking = crate::reasoning::ThinkingRequest::from_anthropic(req_thinking.as_ref());
+    sampling.reasoning_budget = thinking.budget;
+    sampling.chat_template_kwargs = crate::reasoning::template_kwargs(None, &thinking);
     let model = req_model.unwrap_or_else(|| serving.model_id.clone());
     let id = format!("msg_{:032x}", unix_ts() as u128);
 
@@ -642,7 +662,12 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
                         content: &m.content,
                     })
                     .collect();
-                match tokenizer.render_chat_with_tools(&tok_msgs, true, tools_openai.as_ref()) {
+                match tokenizer.render_chat_with_kwargs(
+                    &tok_msgs,
+                    true,
+                    tools_openai.as_ref(),
+                    sampling.chat_template_kwargs.as_ref(),
+                ) {
                     Ok(p) => Some(p),
                     Err(e) => {
                         return (
@@ -682,8 +707,23 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
         None => serving
             .cpu_engine
             .as_ref()
-            .and_then(|e| e.count_chat_prompt(&msgs).ok())
+            .and_then(|e| {
+                e.count_chat_prompt(&msgs, sampling.chat_template_kwargs.as_ref())
+                    .ok()
+            })
             .unwrap_or(0),
+    };
+    // A reasoning model's thinking span comes back as `thinking` blocks
+    // (`[server].reasoning_format = "none"` leaves it in the text).
+    let split = crate::reasoning::split_enabled(None);
+    let reasoning = match pre_rendered_prompt.as_deref() {
+        Some(prompt) => crate::reasoning::splitter_for_prompt(split, prompt),
+        None => crate::reasoning::splitter_for_messages(
+            &serving,
+            split,
+            &msgs,
+            sampling.chat_template_kwargs.as_ref(),
+        ),
     };
 
     if stream {
@@ -698,6 +738,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             pre_rendered_prompt,
             cancel_guard,
             has_cache_control,
+            reasoning,
         )
         .await
     } else {
@@ -710,6 +751,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             input_tokens,
             pre_rendered_prompt,
             has_cache_control,
+            reasoning,
         )
         .await
     }
@@ -833,6 +875,7 @@ pub(crate) fn decide_anthropic_stop(
     ("end_turn", None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn messages_blocking(
     serving: ServingModel,
     msgs: Vec<ChatMessage>,
@@ -842,6 +885,7 @@ async fn messages_blocking(
     input_tokens: u32,
     pre_rendered_prompt: Option<String>,
     has_cache_control: bool,
+    reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
 ) -> Response {
     let handle = match serving.try_acquire().await {
         Ok(p) => p,
@@ -880,11 +924,15 @@ async fn messages_blocking(
         }
     }
 
+    // The thinking span (when split) becomes a leading `thinking` block; the
+    // text and tool calls come from the answer alone.
+    let (thinking, answer) = crate::reasoning::split_whole(reasoning, &content);
+
     // Parse `<tool_call>` blocks out of the raw output if tools were
     // requested. Anything outside the blocks becomes a {type:"text"} block;
     // each parsed block becomes a {type:"tool_use", id, name, input}.
-    let (content_blocks, hit_tool_use) = if has_tools {
-        let (text_remainder, tool_calls) = crate::chat::parse_tool_calls(&content);
+    let (mut content_blocks, hit_tool_use) = if has_tools {
+        let (text_remainder, tool_calls) = crate::chat::parse_tool_calls(&answer);
         let mut blocks: Vec<ResponseBlock> = Vec::new();
         if let Some(t) = text_remainder {
             if !t.is_empty() {
@@ -911,7 +959,7 @@ async fn messages_blocking(
         if blocks.is_empty() {
             blocks.push(ResponseBlock::Text {
                 kind: "text",
-                text: content.clone(),
+                text: answer.clone(),
             });
         }
         (blocks, any_tool)
@@ -919,11 +967,21 @@ async fn messages_blocking(
         (
             vec![ResponseBlock::Text {
                 kind: "text",
-                text: content.clone(),
+                text: answer.clone(),
             }],
             false,
         )
     };
+    if let Some(t) = thinking.filter(|t| !t.is_empty()) {
+        content_blocks.insert(
+            0,
+            ResponseBlock::Thinking {
+                kind: "thinking",
+                thinking: t,
+                signature: String::new(),
+            },
+        );
+    }
 
     // Tool-call iteration cap: if the grammar blocked an extra
     // `<tool_call>` opener mid-generation, surface the cap via the
@@ -986,6 +1044,7 @@ async fn messages_stream(
     pre_rendered_prompt: Option<String>,
     cancel_guard: crate::CancelGuard,
     has_cache_control: bool,
+    reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
 ) -> Response {
     let handle = match serving.try_acquire().await {
         Ok(p) => p,
@@ -1019,6 +1078,7 @@ async fn messages_stream(
         has_tools,
         cancel_guard,
         has_cache_control,
+        reasoning,
     );
     (
         [("x-rustllama-request-id", id_for_header.as_str())],
@@ -1052,6 +1112,7 @@ fn build_anthropic_sse(
     has_tools: bool,
     cancel_guard: crate::CancelGuard,
     has_cache_control: bool,
+    mut reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1091,14 +1152,20 @@ fn build_anthropic_sse(
                 Ok(t) => {
                     output_tokens += 1;
                     so_far.push_str(&t.text);
+                    // The thinking span streams as a `thinking` block; only the
+                    // answer reaches the text / tool_use blocks.
+                    let (think, text) = crate::chat::split_token(reasoning.as_mut(), &t.text);
+                    for sse in emitter.emit_thinking(&think) {
+                        yield Ok(sse);
+                    }
                     if let Some(p) = parser.as_mut() {
-                        for ev in p.feed(&t.text) {
+                        for ev in p.feed(&text) {
                             for sse in emitter.handle(ev, &mut hit_tool_use) {
                                 yield Ok(sse);
                             }
                         }
                     } else {
-                        for sse in emitter.emit_text(&t.text) {
+                        for sse in emitter.emit_text(&text) {
                             yield Ok(sse);
                         }
                     }
@@ -1127,11 +1194,26 @@ fn build_anthropic_sse(
         // back to text per StreamingToolCallParser::finish). Skip on cancel:
         // we want to terminate as fast as possible.
         if !hit_cancel {
-            if let Some(p) = parser {
-                for ev in p.finish() {
+            // What the reasoning splitter still holds goes first.
+            let mut tail = String::new();
+            if let Some(sp) = reasoning.as_mut() {
+                let d = sp.finish();
+                for sse in emitter.emit_thinking(&d.reasoning) {
+                    yield Ok(sse);
+                }
+                tail = d.content;
+            }
+            if let Some(mut p) = parser {
+                let mut events = p.feed(&tail);
+                events.extend(p.finish());
+                for ev in events {
                     for sse in emitter.handle(ev, &mut hit_tool_use) {
                         yield Ok(sse);
                     }
+                }
+            } else {
+                for sse in emitter.emit_text(&tail) {
+                    yield Ok(sse);
                 }
             }
         }
@@ -1231,6 +1313,9 @@ struct BlockEmitter {
 #[derive(Clone, Copy)]
 enum BlockState {
     None,
+    /// A `thinking` block: closed with an (empty) `signature_delta` first, as the
+    /// extended-thinking stream does.
+    Thinking(usize),
     Text(usize),
     /// We use the same `index` to close the tool_use block right after
     /// we open it (since our parser delivers Header+Args as a paired
@@ -1249,6 +1334,81 @@ impl BlockEmitter {
         }
     }
 
+    /// The events that close the open block, if any (a thinking block gets its
+    /// `signature_delta` first). Leaves no block open.
+    fn close_events(&mut self) -> Vec<Event> {
+        let mut evts = Vec::new();
+        match self.state {
+            BlockState::None => {}
+            BlockState::Thinking(idx) => {
+                evts.push(
+                    Event::default().event("content_block_delta").data(
+                        json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {"type": "signature_delta", "signature": ""},
+                        })
+                        .to_string(),
+                    ),
+                );
+                evts.push(
+                    Event::default()
+                        .event("content_block_stop")
+                        .data(json!({"type": "content_block_stop", "index": idx}).to_string()),
+                );
+            }
+            BlockState::Text(idx) | BlockState::ToolUse(idx) => {
+                evts.push(
+                    Event::default()
+                        .event("content_block_stop")
+                        .data(json!({"type": "content_block_stop", "index": idx}).to_string()),
+                );
+            }
+        }
+        self.state = BlockState::None;
+        evts
+    }
+
+    /// Stream reasoning text into a `thinking` block (opened on first use; a block
+    /// of another kind is closed first).
+    fn emit_thinking(&mut self, text: &str) -> Vec<Event> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut evts = Vec::new();
+        let idx = match self.state {
+            BlockState::Thinking(idx) => idx,
+            _ => {
+                evts.extend(self.close_events());
+                let idx = self.next_index;
+                self.next_index += 1;
+                self.state = BlockState::Thinking(idx);
+                evts.push(
+                    Event::default().event("content_block_start").data(
+                        json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {"type": "thinking", "thinking": ""},
+                        })
+                        .to_string(),
+                    ),
+                );
+                idx
+            }
+        };
+        evts.push(
+            Event::default().event("content_block_delta").data(
+                json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "thinking_delta", "thinking": text},
+                })
+                .to_string(),
+            ),
+        );
+        evts
+    }
+
     /// Ensure a text content block is open; emit its content_block_start
     /// if needed. Then emit a text_delta.
     fn emit_text(&mut self, text: &str) -> Vec<Event> {
@@ -1258,6 +1418,24 @@ impl BlockEmitter {
         let mut evts = Vec::new();
         let idx = match self.state {
             BlockState::Text(idx) => idx,
+            BlockState::Thinking(_) => {
+                // The answer after the thinking span: close it, open a text block.
+                evts.extend(self.close_events());
+                let idx = self.next_index;
+                self.next_index += 1;
+                self.state = BlockState::Text(idx);
+                evts.push(
+                    Event::default().event("content_block_start").data(
+                        json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {"type": "text", "text": ""},
+                        })
+                        .to_string(),
+                    ),
+                );
+                idx
+            }
             BlockState::None => {
                 let idx = self.next_index;
                 self.next_index += 1;
@@ -1316,14 +1494,7 @@ impl BlockEmitter {
     /// fragments to assemble the final input). Then close the block.
     /// Closes any open text block first.
     fn emit_tool_use(&mut self, call_id: String, name: String, args: String) -> Vec<Event> {
-        let mut evts = Vec::new();
-        if let BlockState::Text(idx) | BlockState::ToolUse(idx) = self.state {
-            evts.push(
-                Event::default()
-                    .event("content_block_stop")
-                    .data(json!({"type": "content_block_stop", "index": idx}).to_string()),
-            );
-        }
+        let mut evts = self.close_events();
         let idx = self.next_index;
         self.next_index += 1;
         // content_block_start(tool_use)
@@ -1370,16 +1541,7 @@ impl BlockEmitter {
     }
 
     fn close_current(&mut self) -> Vec<Event> {
-        let mut evts = Vec::new();
-        if let BlockState::Text(idx) | BlockState::ToolUse(idx) = self.state {
-            evts.push(
-                Event::default()
-                    .event("content_block_stop")
-                    .data(json!({"type": "content_block_stop", "index": idx}).to_string()),
-            );
-            self.state = BlockState::None;
-        }
-        evts
+        self.close_events()
     }
 
     /// Dispatch a [`crate::chat::StreamEvent`]. Pairs of `ToolCallHeader`

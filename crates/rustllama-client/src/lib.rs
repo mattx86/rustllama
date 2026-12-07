@@ -393,6 +393,11 @@ impl StatsTimer {
 pub struct ChatMessageOut {
     pub role: String,
     pub content: String,
+    /// A reasoning model's thinking, returned apart from `content` (the server's
+    /// `[server].reasoning_format`, default on). `None` when the model did not
+    /// think or the server left the span in `content`.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1805,6 +1810,8 @@ where
         // fragments) into whole calls across chunk boundaries. Drained into
         // a `ChatEvent::ToolCalls` at the finish chunk.
         let mut tool_acc: Vec<ToolCall> = Vec::new();
+        // Inside a rewrapped `<think>` span (see `decode_event`).
+        let mut in_reasoning = false;
 
         while let Some(chunk) = byte_stream.next().await {
             let chunk = match chunk {
@@ -1833,7 +1840,7 @@ where
                     let id = extract_request_id(&event_bytes).unwrap_or_default();
                     yield Ok(ChatEvent::Start(id));
                 }
-                for event in decode_event(&event_bytes, &mut tool_acc) {
+                for event in decode_event(&event_bytes, &mut tool_acc, &mut in_reasoning) {
                     yield event;
                     // If the parsed event was Finish or Error, the server is
                     // about to send `data: [DONE]` and close. We can keep
@@ -1941,7 +1948,22 @@ fn extract_request_id(event_bytes: &[u8]) -> Option<String> {
 /// caller-owned state (see [`parse_sse`]): the streaming `tool_calls` deltas
 /// arrive across several events, so this accumulates them there and drains a
 /// whole [`ChatEvent::ToolCalls`] at the finish chunk.
-fn decode_event(bytes: &[u8], tool_acc: &mut Vec<ToolCall>) -> Vec<Result<ChatEvent>> {
+///
+/// A reasoning model's thinking arrives apart from the answer
+/// (`delta.reasoning_content`; `delta.reasoning` on some servers). Every consumer
+/// of these events reads it from the content stream as `<think>…</think>` (the
+/// GUI's collapsible Reasoning card, [`strip_reasoning`] for history), so it is
+/// rewrapped that way: `<think>\n` before the first reasoning delta, `\n</think>\n\n`
+/// before the first answer delta (or at the finish). `in_reasoning` is the
+/// caller-owned "inside that span" flag.
+/// What closes a rewrapped reasoning span in the content stream.
+const REASONING_CLOSE: &str = "\n</think>\n\n";
+
+fn decode_event(
+    bytes: &[u8],
+    tool_acc: &mut Vec<ToolCall>,
+    in_reasoning: &mut bool,
+) -> Vec<Result<ChatEvent>> {
     let mut out = Vec::new();
     let text = match std::str::from_utf8(bytes) {
         Ok(s) => s,
@@ -1976,9 +1998,24 @@ fn decode_event(bytes: &[u8], tool_acc: &mut Vec<ToolCall>) -> Vec<Result<ChatEv
                 }
                 let choice = v.pointer("/choices/0");
                 if let Some(delta) = choice.and_then(|c| c.get("delta")) {
+                    let reasoning = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(|c| c.as_str())
+                        .filter(|r| !r.is_empty());
+                    if let Some(r) = reasoning {
+                        let open = if *in_reasoning { "" } else { "<think>\n" };
+                        *in_reasoning = true;
+                        out.push(Ok(ChatEvent::Content(format!("{open}{r}"))));
+                    }
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         if !content.is_empty() {
-                            out.push(Ok(ChatEvent::Content(content.to_string())));
+                            let text = if std::mem::take(in_reasoning) {
+                                format!("{REASONING_CLOSE}{content}")
+                            } else {
+                                content.to_string()
+                            };
+                            out.push(Ok(ChatEvent::Content(text)));
                         }
                     }
                     // Reassemble streaming tool-call deltas into `tool_acc`.
@@ -2015,6 +2052,11 @@ fn decode_event(bytes: &[u8], tool_acc: &mut Vec<ToolCall>) -> Vec<Result<ChatEv
                     .and_then(|c| c.get("finish_reason"))
                     .and_then(|r| r.as_str())
                 {
+                    // A completion that ended inside its thinking (length cap,
+                    // tool calls) still closes the rewrapped span.
+                    if std::mem::take(in_reasoning) {
+                        out.push(Ok(ChatEvent::Content(REASONING_CLOSE.to_string())));
+                    }
                     // Surface any reassembled tool calls once, right before
                     // Finish, so a frontend can gate them (confirm / auto-run).
                     if !tool_acc.is_empty() {
@@ -2184,6 +2226,43 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_deltas_rewrap_as_a_think_span() {
+        let mut acc = Vec::new();
+        let mut inr = false;
+        let mut text = String::new();
+        for ev in [
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"Let me"}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":" think."}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{"content":"Paris"}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            for e in decode_event(ev.as_bytes(), &mut acc, &mut inr) {
+                if let Ok(ChatEvent::Content(c)) = e {
+                    text.push_str(&c);
+                }
+            }
+        }
+        assert_eq!(text, "<think>\nLet me think.\n</think>\n\nParis");
+        assert_eq!(strip_reasoning(&text), "Paris");
+        // Cut off inside the thinking: the finish closes it.
+        let mut inr = false;
+        let mut text = String::new();
+        for ev in [
+            r#"data: {"choices":[{"index":0,"delta":{"reasoning":"hmm"}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+        ] {
+            for e in decode_event(ev.as_bytes(), &mut acc, &mut inr) {
+                if let Ok(ChatEvent::Content(c)) = e {
+                    text.push_str(&c);
+                }
+            }
+        }
+        assert_eq!(text, "<think>\nhmm\n</think>\n\n");
+        assert!(!inr);
+    }
+
+    #[test]
     fn strip_reasoning_handles_a_normal_pair() {
         assert_eq!(strip_reasoning("<think>x</think>Y"), "Y");
     }
@@ -2285,7 +2364,7 @@ mod tests {
     #[test]
     fn decode_role_chunk_does_not_emit_content() {
         let s = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
-        let evts = decode_event(s.as_bytes(), &mut Vec::new());
+        let evts = decode_event(s.as_bytes(), &mut Vec::new(), &mut false);
         let count = evts.into_iter().filter_map(|e| e.ok()).count();
         assert_eq!(count, 0);
     }
@@ -2293,7 +2372,7 @@ mod tests {
     #[test]
     fn decode_content_chunk() {
         let s = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}";
-        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new())
+        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new(), &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .collect();
@@ -2304,7 +2383,7 @@ mod tests {
     #[test]
     fn decode_finish_chunk() {
         let s = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}";
-        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new())
+        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new(), &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .collect();
@@ -2314,7 +2393,7 @@ mod tests {
 
     #[test]
     fn decode_done_marker_is_silent() {
-        let evts = decode_event(b"data: [DONE]", &mut Vec::new());
+        let evts = decode_event(b"data: [DONE]", &mut Vec::new(), &mut false);
         assert!(evts.is_empty());
     }
 
@@ -2334,18 +2413,18 @@ mod tests {
             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}";
 
         // Header + args chunks accumulate but emit no ChatEvent.
-        assert!(decode_event(header.as_bytes(), &mut acc)
+        assert!(decode_event(header.as_bytes(), &mut acc, &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .next()
             .is_none());
-        assert!(decode_event(args.as_bytes(), &mut acc)
+        assert!(decode_event(args.as_bytes(), &mut acc, &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .next()
             .is_none());
         // Finish chunk drains the calls, then Finish.
-        let evts: Vec<_> = decode_event(fin.as_bytes(), &mut acc)
+        let evts: Vec<_> = decode_event(fin.as_bytes(), &mut acc, &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .collect();
@@ -2370,7 +2449,7 @@ mod tests {
         let s = "data: {\"choices\":[{\"index\":0,\"delta\":{\"ask_user\":{\"id\":\"call_9\",\
                  \"kind\":\"clarify\",\"prompt\":\"Which file?\",\"options\":[\"a.rs\",\"b.rs\"]}},\
                  \"finish_reason\":\"ask_user\"}]}";
-        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new())
+        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new(), &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .collect();
@@ -2455,7 +2534,7 @@ mod tests {
                  \"completion_tokens\":3,\"total_tokens\":20,\
                  \"prefill_ms\":12.5,\"decode_ms\":30.0,\
                  \"tokens_prefilled\":17,\"cache_hit_tokens\":0}}";
-        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new())
+        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new(), &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .collect();
@@ -2479,7 +2558,7 @@ mod tests {
     #[test]
     fn decode_usage_chunk_silently_skips_malformed_usage() {
         let s = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":17}}";
-        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new())
+        let evts: Vec<_> = decode_event(s.as_bytes(), &mut Vec::new(), &mut false)
             .into_iter()
             .filter_map(|e| e.ok())
             .collect();

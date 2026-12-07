@@ -787,9 +787,34 @@ fn skip_ffn_enabled() -> bool {
     *C.get_or_init(|| std::env::var("RUSTLLAMA_SKIP_FFN").is_ok())
 }
 
+/// `RUSTLLAMA_ROPE_INTERLEAVED`: unset = auto ([`rope_native_backend`]), `0` = always
+/// reorder an interleaved-RoPE family's q / k rows half-split at load, anything else =
+/// never (rotate them interleaved, as stored).
+fn rope_interleaved_env() -> Option<bool> {
+    static C: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("RUSTLLAMA_ROPE_INTERLEAVED")
+            .ok()
+            .map(|v| v != "0")
+    })
+}
+
+/// `RUSTLLAMA_ROPE_INTERLEAVED` forced on: the MLA and generic-forward loaders skip their
+/// own row reorders too (MLA then rotates its rope slices interleaved on the host).
 pub(crate) fn rope_interleaved_enabled() -> bool {
+    rope_interleaved_env() == Some(true)
+}
+
+/// Whether every backend that may run a model in this process rotates INTERLEAVED RoPE
+/// pairs natively: the CPU and CUDA kernels do; the SYCL and Metal device blocks rotate
+/// half-split only, so where one of them would run the model (no CUDA GPU, an active SYCL
+/// / Metal device) the interleaved families keep their load-time reorder — and those
+/// blocks. Once per process: a loaded model's q / k layout must not change under it.
+fn rope_native_backend() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("RUSTLLAMA_ROPE_INTERLEAVED").is_ok())
+    *C.get_or_init(|| {
+        rope_interleaved_env().unwrap_or_else(|| !crate::accel::half_split_rope_device())
+    })
 }
 
 /// Flash-decode KV-length threshold (`RUSTLLAMA_FLASH_KV_LEN_MIN`,
@@ -886,6 +911,7 @@ mod env_lever_cache_tests {
             let _ = super::skip_attn_enabled();
             let _ = super::skip_ffn_enabled();
             let _ = super::rope_interleaved_enabled();
+            let _ = super::rope_interleaved_env();
             let _ = super::flash_kv_len_min();
             let _ = super::hybrid_prefill_profile_enabled();
         }
@@ -3048,20 +3074,33 @@ pub(crate) fn mla_rope_perm(rows: usize, group: usize, offset: usize, rd: usize)
         .collect()
 }
 
-/// The head width to reorder q / k rows by for `cfg`'s architecture
-/// ([`INTERLEAVED_ROPE_ARCHES`]), or `None`: a half-split family, a partial rotation
-/// (`rope_dim < head_dim`), MLA, a hybrid, or `RUSTLLAMA_ROPE_INTERLEAVED` set (the
-/// host forward then rotates the stored rows interleaved itself).
-pub fn qk_unpermute_head_dim(cfg: &LlamaConfig) -> Option<usize> {
+/// The head width of `cfg`'s q / k rows where they are stored for the INTERLEAVED
+/// rotation ([`INTERLEAVED_ROPE_ARCHES`], a full rotation), or `None`: a half-split
+/// family, a partial rotation (`rope_dim < head_dim`), MLA or a hybrid (their rope rows
+/// are handled where they load).
+fn interleaved_rope_head_dim(cfg: &LlamaConfig) -> Option<usize> {
     let hd = cfg.head_dim;
     (INTERLEAVED_ROPE_ARCHES.contains(&cfg.arch.as_str())
-        && !rope_interleaved_enabled()
         && cfg.mla.is_none()
         && cfg.hybrid.is_none()
         && hd >= 2
         && hd.is_multiple_of(2)
         && cfg.rope_dim == hd)
         .then_some(hd)
+}
+
+/// What a GGUF load of `cfg` sets [`LlamaConfig::rope_interleaved`] to: an interleaved
+/// family whose every backend here rotates interleaved pairs ([`rope_native_backend`]).
+pub fn rope_native_interleaved(cfg: &LlamaConfig) -> bool {
+    interleaved_rope_head_dim(cfg).is_some() && rope_native_backend()
+}
+
+/// The head width to reorder q / k rows by for `cfg`'s architecture
+/// ([`INTERLEAVED_ROPE_ARCHES`]), or `None`: a half-split family, a partial rotation
+/// (`rope_dim < head_dim`), MLA, a hybrid, or rows kept as stored
+/// ([`LlamaConfig::rope_interleaved`] — every RoPE site then rotates them interleaved).
+pub fn qk_unpermute_head_dim(cfg: &LlamaConfig) -> Option<usize> {
+    interleaved_rope_head_dim(cfg).filter(|_| !cfg.rope_interleaved)
 }
 
 /// `perm[n]` = the stored row that becomes row `n` of a `rows`-row q / k projection
@@ -3266,9 +3305,14 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     // of the source dtype, borrow the bytes straight from the GGUF mmap
     // (clean + file-backed → never pagefiled, no owned-heap duplicate)
     // instead of copying. Transformed targets (F16) always copy.
-    // A q / k projection reordered for RoPE ([`qk_unpermute_head_dim`]) is a new
-    // owned copy, so it is never borrowed from the mapping.
-    let t = if !qk_unpermute
+    // A q / k projection reordered for RoPE ([`qk_unpermute_head_dim`]) becomes a new
+    // owned copy; its source rows are read from the mapping (borrowed whatever the
+    // zero-copy setting — the borrow is dropped once permuted), not from an owned copy
+    // first: that one was a second allocation per tensor, dropped once permuted but
+    // left resident (Llama-3.2-3B: q / k are ~200 MiB).
+    let t = if qk_unpermute && rustllama_tensor::raw_passthrough_source(target).is_some() {
+        Tensor::from_gguf_borrowed(gguf, name, target, gguf.mmap_backing())?
+    } else if !qk_unpermute
         && zerocopy_weights_enabled()
         && rustllama_tensor::raw_passthrough_source(target).is_some()
     {
@@ -4109,7 +4153,11 @@ pub struct KvCache {
     /// the stream they reference goes away. The `'static` lifetime on
     /// the USM buffers is a transmute over `usm_stream`'s lifetime;
     /// this drop order is the safety guarantee.
-    pub layers: Vec<KvLayer>,
+    ///
+    /// The slabs sit behind [`KvSlabs`]' accessors: the CUDA blocks may leave rows in
+    /// their device mirror, owed here (lazy host K/V), so a host reader goes through
+    /// `host()` / `host_ref()` and a layout question through `shape()`.
+    pub layers: KvSlabs,
     /// M1: `Some` on a Multi-head Latent Attention model (DeepSeek-V2/V3),
     /// where `layers` holds zero-length F32 placeholders and the real KV
     /// (the compressed latent + decoupled rope key) lives here. `None` on
@@ -4147,6 +4195,10 @@ pub struct KvCache {
     /// Subtracted from K rows in the Q4_0 write arms only; exactly
     /// softmax-invariant, so no read side exists. `None` = uncentered.
     pub kv_bias: Option<std::sync::Arc<crate::kv_bias::KvBiasData>>,
+    /// The K rows' RoPE pair layout: INTERLEAVED (2i, 2i + 1) for a model whose q / k rows
+    /// kept their stored layout ([`LlamaConfig::rope_interleaved`]), else half-split.
+    /// [`Self::context_shift`] re-rotates them in it.
+    pub rope_interleaved: bool,
     /// G2: optional SYCL stream owning the KV-layer USM allocations.
     /// `None` when the `kv:usm` verdict is OFF or SYCL is unavailable;
     /// the layers' `KvBuf`s are then all `Host`-backed.
@@ -4156,7 +4208,7 @@ pub struct KvCache {
 impl std::fmt::Debug for KvCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KvCache")
-            .field("layers", &self.layers)
+            .field("layers", &self.layers.shape())
             .field("seq_len", &self.seq_len)
             .field("max_ctx", &self.max_ctx)
             .field("n_kv_heads", &self.n_kv_heads)
@@ -4524,7 +4576,7 @@ impl KvCache {
         let n_h = self.n_kv_heads;
         let caps = self.layer_caps.clone();
         // Pre-validate every layer is shiftable before mutating any of them.
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (li, layer) in self.layers.shape().iter().enumerate() {
             match layer {
                 KvLayer::F32 { k, .. } if k.len() == n_h * caps[li] * hd => {}
                 _ => return false, // non-F32, or a sparse/placeholder layer
@@ -4541,8 +4593,17 @@ impl KvCache {
             }
         }
         let shift = -(discard as i32);
+        // K rows turn back by `discard` positions in the layout they were rotated in.
+        let il = self.rope_interleaved;
+        let shift_k = |row: &mut [f32]| {
+            if il {
+                k::rope_shift_interleaved_inplace(row, 1, hd, shift, rope_theta);
+            } else {
+                k::rope_shift_inplace(row, 1, hd, shift, rope_theta);
+            }
+        };
         let new_seq = seq - discard;
-        for (li, layer) in self.layers.iter_mut().enumerate() {
+        for (li, layer) in self.layers.host().iter_mut().enumerate() {
             let cap = caps[li];
             let KvLayer::F32 { k, v } = layer else {
                 unreachable!("validated F32 above");
@@ -4559,7 +4620,7 @@ impl KvCache {
                         let dst = (h * max_ctx + np) * hd;
                         k.copy_within(src..src + hd, dst);
                         v.copy_within(src..src + hd, dst);
-                        k::rope_shift_inplace(&mut k[dst..dst + hd], 1, hd, shift, rope_theta);
+                        shift_k(&mut k[dst..dst + hd]);
                     }
                 }
             } else {
@@ -4577,7 +4638,7 @@ impl KvCache {
                         let td = (h * win_len + j) * hd;
                         tk[td..td + hd].copy_from_slice(&k[src..src + hd]);
                         tv[td..td + hd].copy_from_slice(&v[src..src + hd]);
-                        k::rope_shift_inplace(&mut tk[td..td + hd], 1, hd, shift, rope_theta);
+                        shift_k(&mut tk[td..td + hd]);
                     }
                 }
                 for j in 0..win_len {
@@ -4652,7 +4713,7 @@ impl KvCache {
         let max_ctx = self.max_ctx;
         let head_dim = self.head_dim;
         let n_kv_heads = self.n_kv_heads;
-        for layer in self.layers.iter_mut() {
+        for layer in self.layers.host().iter_mut() {
             let KvLayer::F32 { k, v } = layer else {
                 continue;
             };
@@ -4678,7 +4739,11 @@ impl KvCache {
     /// cache reports every slab, used or not. Feeds the
     /// memory-budget planner's peak projection.
     pub fn approx_bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()
+        self.layers
+            .shape()
+            .iter()
+            .map(|l| l.approx_bytes())
+            .sum::<usize>()
             + self.mla.as_ref().map(|m| m.approx_bytes()).unwrap_or(0)
     }
 
@@ -4781,7 +4846,7 @@ impl KvCache {
                 })
                 .collect();
             return Self {
-                layers,
+                layers: KvSlabs::new(layers),
                 mla: Some(MlaKvCache::new(
                     cfg.n_layers,
                     max_ctx,
@@ -4795,6 +4860,7 @@ impl KvCache {
                 layer_dtypes: vec![KvDtype::F32; cfg.n_layers],
                 layer_caps: vec![max_ctx; cfg.n_layers],
                 kv_bias: None,
+                rope_interleaved: cfg.rope_interleaved,
                 usm_stream: None,
             };
         }
@@ -4993,7 +5059,7 @@ impl KvCache {
             })
             .collect();
         Self {
-            layers,
+            layers: KvSlabs::new(layers),
             mla: None,
             seq_len: 0,
             max_ctx,
@@ -5002,15 +5068,23 @@ impl KvCache {
             layer_dtypes,
             layer_caps,
             kv_bias: None,
+            rope_interleaved: cfg.rope_interleaved,
             usm_stream,
         }
     }
 
     pub fn reset(&mut self) {
+        // Rows a CUDA mirror still owes these slabs belong to the sequence being
+        // dropped: forget them before the epoch bump below would have them written back.
+        self.layers.discard();
         // Host KV identity changes wholesale: any thread-local USM
         // attention mirror must stop trusting its rows (see
         // `accel::usm_attn_kv_epoch_bump`).
         crate::accel::usm_attn_kv_epoch_bump();
+        // Once a lazy block has run on these slabs, rows past what the host wrote were
+        // never touched there: clearing them would make every such page resident for
+        // nothing (every reader is bounded by `seq_len`, every row written before read).
+        let clear_rows = !self.layers.ever_lazy();
         // F32 and f16/bf16 layers clear only the rows this sequence wrote — `[0, seq_len)` of each
         // head — not the whole `max_ctx` slab. Every reader is bounded by `seq_len`
         // (and every position is written before it is read), so rows past it never
@@ -5022,7 +5096,8 @@ impl KvCache {
         let (used_len, nh, hd) = (self.seq_len, self.n_kv_heads, self.head_dim);
         let caps = self.layer_caps.clone();
         let max_ctx = self.max_ctx;
-        for (li, layer) in self.layers.iter_mut().enumerate() {
+        let n_clear = if clear_rows { self.layers.len() } else { 0 };
+        for (li, layer) in self.layers.host().iter_mut().take(n_clear).enumerate() {
             match layer {
                 KvLayer::F32 { k, v } => {
                     let cap = caps.get(li).copied().unwrap_or(max_ctx);
@@ -5177,6 +5252,7 @@ impl KvCache {
         let row_len = hd; // bytes per (head, token) row, in elements
         let layers = self
             .layers
+            .host_ref()
             .iter()
             .map(|layer| {
                 // Sparse-cache placeholder (zero-length slab — hybrid
@@ -5407,6 +5483,7 @@ impl KvCache {
         let hd = self.head_dim;
         let layers = self
             .layers
+            .host_ref()
             .iter()
             .zip(keep.iter())
             .map(|(layer, &kp)| match layer {
@@ -5463,6 +5540,8 @@ impl KvCache {
     /// the cache's attention loop only reads up to `seq_len`, so stale
     /// data beyond that point can't corrupt the next request.
     pub fn restore_prefix(&mut self, snap: &KvSnapshot) {
+        // The rows a CUDA mirror owes these slabs are being overwritten: drop them.
+        self.layers.discard();
         // Same contract as `reset`: the live host KV's content
         // identity changes without a prefill replay, so per-thread
         // USM attention mirrors must re-validate from scratch.
@@ -5483,7 +5562,8 @@ impl KvCache {
         let n_h = self.n_kv_heads;
         let hd = self.head_dim;
         let pl = snap.prefix_len;
-        for (live, src) in self.layers.iter_mut().zip(snap.layers.iter()) {
+        let max_ctx = self.max_ctx;
+        for (live, src) in self.layers.host().iter_mut().zip(snap.layers.iter()) {
             // Selective-snapshot placeholder (hybrid SSM layers):
             // nothing was captured, nothing to restore.
             if pl > 0 && src.approx_bytes() == 0 {
@@ -5500,7 +5580,7 @@ impl KvCache {
             match (live, src) {
                 (KvLayer::F32 { k, v }, KvLayer::F32 { k: sk, v: sv }) => {
                     for h in 0..n_h {
-                        let dst_base = h * self.max_ctx * hd;
+                        let dst_base = h * max_ctx * hd;
                         let src_base = h * pl * hd;
                         k[dst_base..dst_base + pl * hd]
                             .copy_from_slice(&sk[src_base..src_base + pl * hd]);
@@ -5668,6 +5748,28 @@ impl KvCache {
             }
         }
         self.seq_len = pl;
+    }
+
+    /// Bring every K/V row a CUDA device mirror holds for this cache down into the
+    /// host slabs (lazy host K/V): what a `&self` reader of the rows — a prefix
+    /// snapshot, the K/V persistence sidecar — needs first. A no-op when nothing is
+    /// owed.
+    pub fn sync_host(&mut self) {
+        self.layers.sync();
+    }
+
+    /// Whether every row is on the host (see [`Self::sync_host`]).
+    pub fn host_synced(&self) -> bool {
+        self.layers.is_synced()
+    }
+
+    /// Continue from position `len` (the caller's reused prefix): `seq_len` becomes
+    /// `len`, rows past it owed by a device mirror are dropped, and the CUDA mirrors
+    /// stop trusting rows past it (`accel::attn_kv_mirror_truncate`).
+    pub fn truncate_to(&mut self, len: usize) {
+        self.layers.truncate_device(len);
+        self.seq_len = len;
+        crate::accel::attn_kv_mirror_truncate(len);
     }
 }
 
@@ -6877,7 +6979,7 @@ impl BatchedKv for F32Kv {
         tree: Option<&TreeAttn<'_>>,
     ) {
         let d_kv = n_kv_heads * head_dim;
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::F32 { k, v } => {
                 for i in 0..n_new {
@@ -6973,7 +7075,7 @@ impl BatchedKv for TqKv {
     ) {
         debug_assert!(tree.is_none(), "TQ batched prefill has no tree-verify path");
         let d_kv = n_kv_heads * head_dim;
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::TurboQuant {
                 bits,
@@ -7078,7 +7180,7 @@ impl BatchedKv for Q8_0Kv {
             "Q8_0 batched prefill has no tree-verify path"
         );
         let d_kv = n_kv_heads * head_dim;
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::Q8_0 {
                 k_q,
@@ -7163,7 +7265,7 @@ impl BatchedKv for Nvfp4Kv {
             "NVFP4 batched prefill has no tree-verify path"
         );
         let d_kv = n_kv_heads * head_dim;
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::Nvfp4 { k_packed, v_packed } => {
                 use rustllama_kernels_cpu::nvfp4::{
@@ -7254,7 +7356,7 @@ impl BatchedKv for MxfpKv {
             tree.is_none(),
             "MXFP batched prefill has no tree-verify path"
         );
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::Mxfp4 { k_packed, v_packed }
             | KvLayer::Mxfp6 { k_packed, v_packed }
@@ -7312,7 +7414,7 @@ impl BatchedKv for Q4_0Kv {
         );
         let d_kv = n_kv_heads * head_dim;
         let kv_bias_l = kv.kv_bias.clone();
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::Q4_0 { k_q, v_q } => {
                 use rustllama_kernels_cpu::hadamard::whiten_chunks_inplace;
@@ -7432,7 +7534,7 @@ impl BatchedKv for HalfKv {
             "Half batched prefill has no tree-verify path"
         );
         let d_kv = n_kv_heads * head_dim;
-        let kv_layer = &mut kv.layers[layer_idx];
+        let kv_layer = &mut kv.layers.host()[layer_idx];
         match kv_layer {
             KvLayer::Half { bf16, k, v } => {
                 debug_assert_eq!(*bf16, self.bf16);
@@ -7811,7 +7913,8 @@ impl LlamaModel {
     }
 
     pub fn load(gguf: &Gguf) -> Result<Self, LlamaLoadError> {
-        let cfg = LlamaConfig::from_gguf(gguf)?;
+        let mut cfg = LlamaConfig::from_gguf(gguf)?;
+        cfg.rope_interleaved = rope_native_interleaved(&cfg);
         let weights = LlamaWeights::from_gguf(gguf, &cfg)?;
         // MoE: phase 2-B-2 wired `forward_one` through `moe::moe_ffn_one`
         // and phase 2-C routed `forward_prefill` around the dense-only
@@ -7836,7 +7939,8 @@ impl LlamaModel {
     /// MoE-specific engines.
     #[doc(hidden)]
     pub fn load_allow_moe(gguf: &Gguf) -> Result<Self, LlamaLoadError> {
-        let cfg = LlamaConfig::from_gguf(gguf)?;
+        let mut cfg = LlamaConfig::from_gguf(gguf)?;
+        cfg.rope_interleaved = rope_native_interleaved(&cfg);
         let weights = LlamaWeights::from_gguf(gguf, &cfg)?;
         Ok(Self::from_parts(cfg, weights))
     }
@@ -7948,11 +8052,26 @@ impl LlamaModel {
     #[inline]
     fn rope_rotate_inplace(&self, buf: &mut [f32], n_heads: usize, head_dim: usize, pos: u32) {
         let cfg = &self.cfg;
-        if rope_interleaved_enabled() {
-            k::rope_inplace_interleaved(buf, n_heads, head_dim, pos, cfg.rope_theta);
+        let scaled = cfg.rope_scaling.is_some() && self.rope_inv_freq.len() * 2 == head_dim;
+        if cfg.rope_interleaved {
+            // Rows as an interleaved-RoPE GGUF stores them: pair i is (2i, 2i + 1), turned
+            // by the same angle as the half-split pair (i, i + half) — the same values the
+            // reordered rows would get, permuted within each head.
+            if let Some(cs) = self.rope_cs.get(head_dim, cfg.rope_theta, scaled, pos) {
+                k::rope_apply_cs_interleaved(buf, n_heads, head_dim, head_dim / 2, cs);
+            } else if scaled {
+                k::rope_inplace_interleaved_invfreq(
+                    buf,
+                    n_heads,
+                    head_dim,
+                    pos,
+                    &self.rope_inv_freq,
+                );
+            } else {
+                k::rope_inplace_interleaved(buf, n_heads, head_dim, pos, cfg.rope_theta);
+            }
             return;
         }
-        let scaled = cfg.rope_scaling.is_some() && self.rope_inv_freq.len() * 2 == head_dim;
         if let Some(cs) = self.rope_cs.get(head_dim, cfg.rope_theta, scaled, pos) {
             k::rope_apply_cs(buf, n_heads, head_dim, head_dim / 2, cs);
         } else if scaled {
@@ -9855,7 +9974,7 @@ impl LlamaModel {
                     let max_ctx = kv.max_ctx;
                     let kv_len = cur_pos + 1;
                     let kv_bias_l = kv.kv_bias.clone();
-                    let kv_layer = &mut kv.layers[li];
+                    let kv_layer = &mut kv.layers.host()[li];
                     match kv_layer {
                         KvLayer::F32 { k, v } => {
                             for h in 0..n_kv_heads {
@@ -11458,7 +11577,7 @@ impl LlamaModel {
                             }
                             let cur_pos = pos as usize;
                             let max_ctx = kv.max_ctx;
-                            let kv_layer = &mut kv.layers[li];
+                            let kv_layer = &mut kv.layers.host()[li];
                             match kv_layer {
                                 KvLayer::F32 { k, v } => {
                                     for h in 0..n_kv_heads {
@@ -11669,7 +11788,7 @@ impl LlamaModel {
                             use rustllama_kernels_cpu::q4_0_kv;
                             let kv_len_base = start_pos as usize + t0;
                             let max_ctx = kv.max_ctx;
-                            let kv_layer = &mut kv.layers[li];
+                            let kv_layer = &mut kv.layers.host()[li];
                             match kv_layer {
                                 KvLayer::F32 { k, v } => {
                                     sub_whiten = false;
@@ -13147,10 +13266,10 @@ impl LlamaModel {
             // f32 or f16 host K/V, one type for the whole cache (the step drains every
             // layer's row through one staging buffer).
             && (0..n_layers_used).all(|i| {
+                let ls = kv.layers.shape();
                 kv.layer_cap(i) == kv.max_ctx
-                    && kv.layers[i].is_device_host_kv()
-                    && std::mem::discriminant(&kv.layers[i])
-                        == std::mem::discriminant(&kv.layers[0])
+                    && ls[i].is_device_host_kv()
+                    && std::mem::discriminant(&ls[i]) == std::mem::discriminant(&ls[0])
             });
         if let Some(stages) = step_stages.filter(|_| step_eligible) {
             let dev_softcap = self.cfg.attn_logit_softcapping.unwrap_or(0.0);
@@ -13244,7 +13363,22 @@ impl LlamaModel {
                 let mut kc = Vec::with_capacity(n_layers_used);
                 let mut vc = Vec::with_capacity(n_layers_used);
                 let k_bias = kv.kv_bias.as_deref();
-                for (i, l) in kv.layers.iter_mut().take(n_layers_used).enumerate() {
+                // LAZY HOST K/V: the step may leave this token's rows in the device
+                // mirrors, owed to these slabs; marked before the call (a stage that
+                // fails part-way may have left some), synced by the next host reader.
+                let lazy_kv = crate::accel::host_kv_lazy_enabled() && crate::accel::cuda_active();
+                // Rows the slabs still owe from an earlier block are fine to leave owed:
+                // the step attends over the mirror, which holds them.
+                if lazy_kv {
+                    kv.layers.mark_device_owed();
+                }
+                for (i, l) in kv
+                    .layers
+                    .device()
+                    .iter_mut()
+                    .take(n_layers_used)
+                    .enumerate()
+                {
                     let geom = HostKvGeom {
                         head_dim,
                         max_ctx: mctx,
@@ -13272,6 +13406,8 @@ impl LlamaModel {
                             *dev,
                             staged,
                             true,
+                            lazy_kv,
+                            self.cfg.rope_interleaved,
                         ) {
                             break;
                         }
@@ -13442,7 +13578,7 @@ impl LlamaModel {
                 && !is_ring_l
                 && !crate::accel::multi_gpu_mode_is_context()
             {
-                if let KvLayer::F32 { k, v } = &mut kv.layers[layer_idx] {
+                if let KvLayer::F32 { k, v } = &mut kv.layers.host()[layer_idx] {
                     // Per-layer SWA window (0 ⇒ full causal) + Gemma2 attention-logit
                     // soft-cap (0.0 ⇒ no cap), threaded into every device block's
                     // internal flash-decode (see the block fns). Before this, an SWA
@@ -13503,6 +13639,7 @@ impl LlamaModel {
                             dev_softcap,
                             upload_hidden,
                             download_hidden,
+                            self.cfg.rope_interleaved,
                         )
                     };
                     if !attn_ran && !hidden_on_sycl {
@@ -13539,6 +13676,7 @@ impl LlamaModel {
                             download_hidden,
                             stage_device,
                             pipeline_stage,
+                            self.cfg.rope_interleaved,
                         );
                         attn_ran = a_eager;
                         ffn_ran = f_eager;
@@ -13563,7 +13701,10 @@ impl LlamaModel {
                         // next layer's block (`hidden_on_sycl`), no host sync per layer;
                         // `sycl_decode_chain_drain` completes the chain where the host
                         // needs `hidden` (a declined layer, the end of the loop).
-                        let (sycl_ran, sycl_ffn, sycl_chained) =
+                        let (sycl_ran, sycl_ffn, sycl_chained) = if self.cfg.rope_interleaved {
+                            // Interleaved RoPE pairs: the SYCL block is half-split only.
+                            (false, false, false)
+                        } else {
                             crate::accel::try_decode_attn_block_sycl_f32(
                                 block.w_q(),
                                 block.w_k(),
@@ -13601,7 +13742,8 @@ impl LlamaModel {
                                 cross_layer
                                     && !is_stage_last
                                     && crate::accel::sycl_block_chain_enabled(),
-                            );
+                            )
+                        };
                         device_attn_is_sycl = sycl_ran;
                         if sycl_ran {
                             device_dense_ffn = sycl_ffn;
@@ -13625,40 +13767,45 @@ impl LlamaModel {
                             // Attention-only (mlx_ffn=false, host FFN runs) for
                             // MoE/hybrid layers or non-dispatchable FFN weights.
                             // Fed the same scaled rope table as the CUDA/SYCL blocks.
-                            let (mlx_ran, mlx_ffn) = crate::accel::try_decode_attn_block_mlx_f32(
-                                block.w_q(),
-                                block.w_k(),
-                                block.w_v(),
-                                block.w_o(),
-                                block.attn_norm(),
-                                block.ffn_norm(),
-                                block.q_norm(),
-                                block.k_norm(),
-                                [
-                                    block.b_q().map(|b| b.as_slice()),
-                                    block.b_k().map(|b| b.as_slice()),
-                                    block.b_v().map(|b| b.as_slice()),
-                                ],
-                                &self.rope_inv_freq,
-                                &mut hidden,
-                                &mut h_norm,
-                                &mut k_buf,
-                                &mut v_buf,
-                                k,
-                                v,
-                                dense_ffn_arg,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                d,
-                                cur_pos,
-                                kv_max_ctx,
-                                cfg.n_layers,
-                                layer_idx,
-                                cfg.rms_eps,
-                                dev_window,
-                                dev_softcap,
-                            );
+                            let (mlx_ran, mlx_ffn) = if self.cfg.rope_interleaved {
+                                // Interleaved RoPE pairs: the Metal block is half-split only.
+                                (false, false)
+                            } else {
+                                crate::accel::try_decode_attn_block_mlx_f32(
+                                    block.w_q(),
+                                    block.w_k(),
+                                    block.w_v(),
+                                    block.w_o(),
+                                    block.attn_norm(),
+                                    block.ffn_norm(),
+                                    block.q_norm(),
+                                    block.k_norm(),
+                                    [
+                                        block.b_q().map(|b| b.as_slice()),
+                                        block.b_k().map(|b| b.as_slice()),
+                                        block.b_v().map(|b| b.as_slice()),
+                                    ],
+                                    &self.rope_inv_freq,
+                                    &mut hidden,
+                                    &mut h_norm,
+                                    &mut k_buf,
+                                    &mut v_buf,
+                                    k,
+                                    v,
+                                    dense_ffn_arg,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    d,
+                                    cur_pos,
+                                    kv_max_ctx,
+                                    cfg.n_layers,
+                                    layer_idx,
+                                    cfg.rms_eps,
+                                    dev_window,
+                                    dev_softcap,
+                                )
+                            };
                             device_attn_is_mlx = mlx_ran;
                             if mlx_ran {
                                 device_dense_ffn = mlx_ffn;
@@ -13797,15 +13944,10 @@ impl LlamaModel {
                     // so the CPU detour here is negligible.
                     self.rope_q_inplace(&mut q_buf, n_heads, head_dim, pos);
                     self.rope_inplace(&mut k_buf, n_kv_heads, head_dim, pos);
-                } else if rope_interleaved_enabled() {
-                    k::rope_inplace_interleaved(&mut q_buf, n_heads, head_dim, pos, cfg.rope_theta);
-                    k::rope_inplace_interleaved(
-                        &mut k_buf,
-                        n_kv_heads,
-                        head_dim,
-                        pos,
-                        cfg.rope_theta,
-                    );
+                } else if cfg.rope_interleaved {
+                    // Interleaved pairs: the host kernels (the SYCL ones below are half-split).
+                    self.rope_q_inplace(&mut q_buf, n_heads, head_dim, pos);
+                    self.rope_inplace(&mut k_buf, n_kv_heads, head_dim, pos);
                 } else {
                     // Same USM → host-pointer → CPU dispatch ladder as
                     // rmsnorm. The USM path uses the cached inv-freq
@@ -13849,7 +13991,7 @@ impl LlamaModel {
                 // quantizes per-row using the row's absmax.
                 let max_ctx = kv.max_ctx;
                 let kv_bias_l = kv.kv_bias.clone();
-                let kv_layer = &mut kv.layers[layer_idx];
+                let kv_layer = &mut kv.layers.host()[layer_idx];
                 let kv_len = cur_pos + 1;
                 match kv_layer {
                     KvLayer::F32 { k, v } if is_ring_l => {
@@ -17215,7 +17357,7 @@ impl LlamaModel {
             // which dispatches each token through `forward_one_mla`.
             && !self.weights.is_mla()
         {
-            match kv.layers.first() {
+            match kv.layers.shape().first() {
                 Some(KvLayer::F32 { .. }) => {
                     return self.forward_prefill_batched_f32(tokens, start_pos, kv);
                 }
@@ -17537,7 +17679,7 @@ impl LlamaModel {
         // cached KV; suffix positions stay zero (always recomputed anyway).
         let mut cached_sel_k = vec![0f32; n * d_kv];
         if !exact {
-            if let KvLayer::F32 { k, .. } = &kv.layers[sel_layer] {
+            if let KvLayer::F32 { k, .. } = &kv.layers.host()[sel_layer] {
                 for p in 0..suffix_start {
                     for h in 0..n_kv_heads {
                         let s = (h * max_ctx + p) * head_dim;
@@ -17616,7 +17758,7 @@ impl LlamaModel {
             // Stage 3: bias + qk-head-norm + RoPE at each row's REAL position,
             // then write the fresh K/V into the live slab at that position.
             {
-                let (kslab, vslab) = match &mut kv.layers[layer_idx] {
+                let (kslab, vslab) = match &mut kv.layers.host()[layer_idx] {
                     KvLayer::F32 { k, v } => (k, v),
                     _ => unreachable!("CacheBlend requires F32 KV"),
                 };
@@ -17682,7 +17824,7 @@ impl LlamaModel {
             let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
             let mut attn_out = vec![0f32; nr * d_q];
             {
-                let (kslab, vslab) = match &kv.layers[layer_idx] {
+                let (kslab, vslab) = match &kv.layers.host()[layer_idx] {
                     KvLayer::F32 { k, v } => (&k[..], &v[..]),
                     _ => unreachable!("CacheBlend requires F32 KV"),
                 };
@@ -17924,7 +18066,7 @@ impl LlamaModel {
         // Delta rotation to re-base the chunk from local → assembled positions.
         let delta = off as u32;
         let mut k_scratch = vec![0f32; d_kv];
-        for (live, src) in kv.layers.iter_mut().zip(snap.layers.iter()) {
+        for (live, src) in kv.layers.host().iter_mut().zip(snap.layers.iter()) {
             let (kslab, vslab, sk, sv) = match (live, src) {
                 (KvLayer::F32 { k, v }, KvLayer::F32 { k: sk, v: sv }) => (k, v, sk, sv),
                 _ => panic!("CacheBlend requires F32 KV snapshots"),
@@ -18094,7 +18236,6 @@ impl LlamaModel {
             && !self.weights.is_hybrid()
             && !self.weights.is_mla()
             && self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
-            && !rope_interleaved_enabled()
             && tree.is_none()
             && kv_len_base == 0
             && n_layers_used == attn_views.len()
@@ -18102,8 +18243,9 @@ impl LlamaModel {
             && crate::accel::cuda_active()
             && crate::accel::stream_window() == 0
             && crate::accel::prefill_step_cuda_graph_enabled()
-            && (0..n_layers_used)
-                .all(|i| kv.layer_cap(i) == max_ctx && matches!(kv.layers[i], KvLayer::F32 { .. }))
+            && (0..n_layers_used).all(|i| {
+                kv.layer_cap(i) == max_ctx && matches!(kv.layers.shape()[i], KvLayer::F32 { .. })
+            })
             && {
                 let mut sls: Vec<rustllama_kernels_cuda::StepLayer> =
                     Vec::with_capacity(n_layers_used);
@@ -18140,7 +18282,7 @@ impl LlamaModel {
                 } else {
                     let mut kc = Vec::with_capacity(n_layers_used);
                     let mut vc = Vec::with_capacity(n_layers_used);
-                    for l in kv.layers.iter_mut().take(n_layers_used) {
+                    for l in kv.layers.host().iter_mut().take(n_layers_used) {
                         if let KvLayer::F32 { k, v } = l {
                             kc.push(rustllama_kernels_cuda::HostKv::F32(&mut k[..]));
                             vc.push(rustllama_kernels_cuda::HostKv::F32(&mut v[..]));
@@ -18159,6 +18301,7 @@ impl LlamaModel {
                         n_new,
                         max_ctx,
                         cfg.rms_eps,
+                        self.cfg.rope_interleaved,
                     )
                 }
             };
@@ -18194,7 +18337,6 @@ impl LlamaModel {
             let dev_ran = 'dev: {
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
-                    || rope_interleaved_enabled()
                     || !crate::accel::dev_prefill_enabled()
                     || !crate::accel::cuda_active()
                     // Honor the n_gpu_layers cutoff like the host GPU dispatch: a
@@ -18208,7 +18350,7 @@ impl LlamaModel {
                     // decode step graph's gate. Everything else runs the host path.
                     break 'dev false;
                 }
-                if !kv.layers[layer_idx].is_device_host_kv() {
+                if !kv.layers.shape()[layer_idx].is_device_host_kv() {
                     break 'dev false;
                 }
                 // All three q/k/v biases or none.
@@ -18265,7 +18407,14 @@ impl LlamaModel {
                     max_ctx,
                     k_bias: kv.kv_bias.as_deref().and_then(|b| b.layer(layer_idx)),
                 };
-                let Some((kc, vc)) = kv.layers[layer_idx].host_kv(geom) else {
+                // LAZY HOST K/V: the block may leave the chunk's rows in the device
+                // mirror, owed to this layer's slabs (marked before the call: a block
+                // that fails part-way may have left some).
+                let lazy_kv = crate::accel::host_kv_lazy_enabled();
+                if lazy_kv {
+                    kv.layers.mark_device_owed();
+                }
+                let Some((kc, vc)) = kv.layers.device()[layer_idx].host_kv(geom) else {
                     break 'dev false;
                 };
                 let (ran, _ffn_dev) = crate::accel::try_prefill_attn_block_cuda_f32(
@@ -18299,6 +18448,8 @@ impl LlamaModel {
                     softcap,
                     !hidden_dev_resident, // upload hidden only if not already resident
                     false,                // keep hidden resident for the next layer
+                    lazy_kv,
+                    self.cfg.rope_interleaved,
                 );
                 ran
             };
@@ -18315,7 +18466,8 @@ impl LlamaModel {
             let sycl_ran = 'sycl: {
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
-                    || rope_interleaved_enabled()
+                    // The SYCL block's RoPE is half-split only.
+                    || self.cfg.rope_interleaved
                     || moe_cfg.is_some()
                     || self.weights.moe_blocks.is_some()
                     || self.weights.is_hybrid()
@@ -18331,7 +18483,7 @@ impl LlamaModel {
                 let Some(dense_block) = self.weights.blocks.get(layer_idx) else {
                     break 'sycl false;
                 };
-                let KvLayer::F32 { k, v } = &mut kv.layers[layer_idx] else {
+                let KvLayer::F32 { k, v } = &mut kv.layers.host()[layer_idx] else {
                     break 'sycl false;
                 };
                 crate::accel::try_prefill_block_sycl_f32(
@@ -19260,6 +19412,9 @@ impl crate::Model for LlamaModel {
         Ok(())
     }
 }
+
+mod kv_slabs;
+pub use kv_slabs::KvSlabs;
 
 #[cfg(test)]
 mod tests;

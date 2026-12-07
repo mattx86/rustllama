@@ -4064,6 +4064,9 @@ async fn serve(
     // right shell dialect. Mirror `[server].tool_environment_hint` into
     // the server's process-global toggle (default true).
     rustllama_server::env_hint::set_tool_environment_hint_enabled(cfg.server.tool_environment_hint);
+    // Where a reasoning model's thinking span goes in chat responses (default: apart
+    // from the answer — `reasoning_content` / `thinking` blocks / `message.thinking`).
+    rustllama_server::reasoning::set_reasoning_format(&cfg.server.reasoning_format);
     // Engine selection: the CONTIGUOUS `ContiguousEngine` is the DEFAULT; the paged
     // `PagedBatchEngine` (continuous batching) is OPT-IN via an explicit
     // `[server].fused_decode = true`. This reverses the old P9 default-on: the

@@ -107,6 +107,12 @@ extern "C" {
     fn rsl_cuda_set_alloc_tag(tag: *const c_char);
     fn rsl_cuda_vram_report(why: *const c_char);
     fn rsl_cuda_free(s: *mut RslCudaStreamRaw, dev_ptr: *mut c_void);
+    // The weight arena (CUDA virtual memory: one address range, pages mapped as it grows).
+    fn rsl_cuda_varena_create(s: *mut RslCudaStreamRaw) -> *mut c_void;
+    fn rsl_cuda_varena_alloc(a: *mut c_void, n_bytes: u64) -> *mut c_void;
+    fn rsl_cuda_varena_used(a: *const c_void) -> u64;
+    fn rsl_cuda_varena_mapped(a: *const c_void) -> u64;
+    fn rsl_cuda_varena_destroy(a: *mut c_void);
     // Device-indexed managed-memory alloc/free (MoE tiered tier; stream-free).
     fn rsl_cuda_malloc_managed(device: c_int, n_bytes: u64) -> *mut c_void;
     fn rsl_cuda_free_managed(device: c_int, ptr: *mut c_void);
@@ -1228,6 +1234,7 @@ extern "C" {
         head_dim: c_int,
         pos: c_int,
         inv_freq: *const f32,
+        il: c_int,
     ) -> c_int;
     // Device-resident PREFILL block: batched RoPE (per-row position base_pos+row)
     // + head-major KV mirror scatter of n_new token-major rows.
@@ -1239,6 +1246,7 @@ extern "C" {
         base_pos: c_int,
         n_rows: c_int,
         inv_freq: *const f32,
+        il: c_int,
     ) -> c_int;
     fn rsl_cuda_qk_norm_rope_rows_f32(
         s: *mut RslCudaStreamRaw,
@@ -1250,6 +1258,7 @@ extern "C" {
         n_rows: c_int,
         inv_freq: *const f32,
         eps: f32,
+        il: c_int,
     ) -> c_int;
     fn rsl_cuda_kv_scatter_rows_f32(
         s: *mut RslCudaStreamRaw,
@@ -1295,6 +1304,7 @@ extern "C" {
         eps: f32,
         kmirror: *mut c_void,
         max_ctx: c_int,
+        il: c_int,
     ) -> c_int;
     // The decode step's q/k RoPE and K/V f16 mirror rows in one launch (no head norms).
     fn rsl_cuda_qkv_rope_scatter_dpos(
@@ -1310,6 +1320,7 @@ extern "C" {
         kmirror: *mut c_void,
         vmirror: *mut c_void,
         max_ctx: c_int,
+        il: c_int,
     ) -> c_int;
     // The decode step's q/k norm + RoPE and K/V f16 mirror rows in one launch.
     fn rsl_cuda_qkv_norm_rope_scatter_dpos(
@@ -1328,6 +1339,7 @@ extern "C" {
         kmirror: *mut c_void,
         vmirror: *mut c_void,
         max_ctx: c_int,
+        il: c_int,
     ) -> c_int;
     // Device-pos fused qk-norm + RoPE (base_pos from d_pos[0], single decode row).
     fn rsl_cuda_qk_norm_rope_f32_dpos(
@@ -1341,6 +1353,7 @@ extern "C" {
         eps: f32,
         kmirror: *mut c_void,
         max_ctx: c_int,
+        il: c_int,
     ) -> c_int;
     fn rsl_cuda_silu_mul_f32(
         s: *mut RslCudaStreamRaw,
@@ -1565,6 +1578,7 @@ extern "C" {
         head_dim: c_int,
         d_pos: *const c_int,
         inv_freq: *const f32,
+        il: c_int,
     ) -> c_int;
     fn rsl_cuda_kv_scatter_rows_f32_dpos(
         s: *mut RslCudaStreamRaw,
@@ -1853,6 +1867,7 @@ extern "C" {
         max_ctx: c_int,
         base_pos: c_int,
         eps: f32,
+        il: c_int,
     ) -> c_int;
 
     // Quantized-KV flash attention (F32 Q/out, packed K/V dequantized
@@ -3586,6 +3601,38 @@ impl<'a> HostKvRef<'a> {
             (Self::Coded(_), _) => unreachable!("handled above"),
         }
     }
+}
+
+/// LAZY HOST K/V: a device K/V mirror slot whose host copy lags it. A decode step or
+/// prefill block run with [`CudaMatvecCache::set_kv_lazy`] skips its host drain: the
+/// rows stay in the mirror, which the device paths attend over anyway, and rows
+/// `[host_len, attn_valid_len)` of every head are owed to the host slabs `k` / `v`.
+/// Only where the slab's element type is the mirror's, so the write-back
+/// ([`CudaMatvecCache::lazy_writeback`]) is a copy of exactly the bytes the drain would
+/// have written. Everything that would drop or replace those mirror rows writes them
+/// back first — another cache binding the slot, a K/V epoch change, a truncation, a
+/// mirror rebuild, `clear` — except the owner discarding its own content
+/// ([`CudaMatvecCache::lazy_forget_idents`]); the owner brings them down itself before
+/// a host reader runs ([`CudaMatvecCache::lazy_sync_idents`]).
+///
+/// What it saves is host RAM: a host slab page nothing writes is never made resident,
+/// so a sequence served from the GPU keeps its K/V in VRAM only (Qwen3-4B, f16: ~147 KB
+/// of host RAM per token, 3.5 GB at a 24K context).
+#[derive(Clone, Copy, Debug)]
+struct LazyKvSlot {
+    /// Host K / V slab base addresses (K's is the slot's `attn_kv_ident`).
+    k: usize,
+    v: usize,
+    /// Elements in each slab (bounds of the write-back).
+    elems: usize,
+    /// Element type of the slabs and of the mirror that holds the rows.
+    f16: bool,
+    n_kv_heads: usize,
+    head_dim: usize,
+    /// Rows per head of the slabs and the mirror.
+    max_ctx: usize,
+    /// Rows `[0, host_len)` of every head are current on the host.
+    host_len: u32,
 }
 
 /// One K/V host-cache drain for the prefill block's helper thread (see
@@ -5647,7 +5694,10 @@ unsafe fn gemm_kq_group(
 /// Q8_0 W8A8 int8 tensor-core PREFILL GEMM (T3c). Same device-pointer contract as
 /// [`gemm_q4_k_w8a8_tc`]; Q8_0 weights are already int8 (symmetric), the kernel
 /// quantizes activations to int8 internally. Selected only when the
-/// `gemm:q8_0_w8a8_tc` verdict passed. K % 32 == 0.
+/// `gemm:q8_0_w8a8_tc` verdict passed. K % 32 == 0. On sm_80+ with K % 256 == 0 the
+/// kernels read the 34-byte GGUF blocks themselves (no repacked copy of the weight;
+/// `RUSTLLAMA_GEMM_Q80_RAW=0` builds and keeps one again); otherwise an int8 repack is
+/// cached device-side keyed by `w`.
 ///
 /// SAFETY: `w`/`x`/`out` are device pointers on `stream`'s device sized for the
 /// Q8_0 block layout and the given M/K/N.
@@ -5670,11 +5720,13 @@ pub unsafe fn gemm_q8_0_w8a8_tc(
     }
 }
 
-/// Q6_K prefill GEMM via a one-time Q6_K -> Q8_0 re-quant + the Q8_0 int8-TC GEMM.
-/// Q6_K has no native TC GEMM, so its tensors (ffn_down + attn_v in Q4_K_M) otherwise
-/// run the slow re-streaming batched matvec (~87% of prefill per ncu). Same device-
-/// pointer contract as [`gemm_q8_0_w8a8_tc`]; the Q8_0 pack is cached device-side
-/// keyed by `w`. K % 256 == 0.
+/// Q6_K int8 tensor-core prefill GEMM (its tensors are ffn_down + attn_v in Q4_K_M; on
+/// the re-streaming batched matvec they were ~87% of prefill per ncu). On sm_80+ with
+/// K % 512 == 0 the kernels read the Q6_K blocks themselves — int8 q - 32, each
+/// sub-block two k16 MMAs combined with its per-16 scales: exact Q6_K, no copy of the
+/// weight (`RUSTLLAMA_GEMM_Q6K_RAW=0`: the repack below). Otherwise a one-time Q6_K ->
+/// Q8_0 re-quantization (near-lossless) cached device-side keyed by `w` feeds the Q8_0
+/// int8 kernels. Same device-pointer contract as [`gemm_q8_0_w8a8_tc`]. K % 256 == 0.
 ///
 /// SAFETY: `w`/`x`/`out` are device pointers on `stream`'s device sized for the Q6_K
 /// block layout and the given M/K/N.
@@ -6151,6 +6203,9 @@ pub unsafe fn rope_f32(
     head_dim: usize,
     pos: usize,
     inv_freq: *const f32,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_rope_f32(
         stream.raw(),
@@ -6159,6 +6214,7 @@ pub unsafe fn rope_f32(
         head_dim as c_int,
         pos as c_int,
         inv_freq,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -6182,6 +6238,9 @@ pub unsafe fn rope_rows_f32(
     head_dim: usize,
     base_pos: usize,
     inv_freq: *const f32,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_rope_rows_f32(
         stream.raw(),
@@ -6191,6 +6250,7 @@ pub unsafe fn rope_rows_f32(
         base_pos as c_int,
         n_rows as c_int,
         inv_freq,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -6218,6 +6278,9 @@ pub unsafe fn qk_norm_rope_rows_f32(
     base_pos: usize,
     inv_freq: *const f32,
     eps: f32,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qk_norm_rope_rows_f32(
         stream.raw(),
@@ -6229,6 +6292,7 @@ pub unsafe fn qk_norm_rope_rows_f32(
         n_rows as c_int,
         inv_freq,
         eps,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -6345,6 +6409,9 @@ pub unsafe fn qkv_post_f32(
     max_ctx: usize,
     base_pos: usize,
     eps: f32,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<bool, CudaError> {
     let nul = std::ptr::null();
     let (qb, kb, vb) = bias.unwrap_or((nul, nul, nul));
@@ -6372,6 +6439,7 @@ pub unsafe fn qkv_post_f32(
         max_ctx as c_int,
         base_pos as c_int,
         eps,
+        il as c_int,
     );
     match rc {
         0 => Ok(true),
@@ -6468,6 +6536,9 @@ pub unsafe fn qk_norm_rope_f32(
     eps: f32,
     kmirror: *mut c_void,
     max_ctx: usize,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qk_norm_rope_f32(
         stream.raw(),
@@ -6481,6 +6552,7 @@ pub unsafe fn qk_norm_rope_f32(
         eps,
         kmirror,
         max_ctx as c_int,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -6516,6 +6588,9 @@ pub unsafe fn qkv_rope_scatter_dpos(
     kmirror: *mut c_void,
     vmirror: *mut c_void,
     max_ctx: usize,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qkv_rope_scatter_dpos(
         stream.raw(),
@@ -6530,6 +6605,7 @@ pub unsafe fn qkv_rope_scatter_dpos(
         kmirror,
         vmirror,
         max_ctx as c_int,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -6564,6 +6640,9 @@ pub unsafe fn qkv_norm_rope_scatter_dpos(
     kmirror: *mut c_void,
     vmirror: *mut c_void,
     max_ctx: usize,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qkv_norm_rope_scatter_dpos(
         stream.raw(),
@@ -6581,6 +6660,7 @@ pub unsafe fn qkv_norm_rope_scatter_dpos(
         kmirror,
         vmirror,
         max_ctx as c_int,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -6601,6 +6681,9 @@ pub unsafe fn qk_norm_rope_f32_dpos(
     eps: f32,
     kmirror: *mut c_void,
     max_ctx: usize,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_qk_norm_rope_f32_dpos(
         stream.raw(),
@@ -6613,6 +6696,7 @@ pub unsafe fn qk_norm_rope_f32_dpos(
         eps,
         kmirror,
         max_ctx as c_int,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -7484,6 +7568,9 @@ pub unsafe fn rope_f32_dpos(
     head_dim: usize,
     d_pos: *const c_int,
     inv_freq: *const f32,
+    // Rotate INTERLEAVED pairs (2j, 2j + 1) — a llama-family GGUF's q / k rows as
+    // stored — instead of half-split (j, j + head_dim / 2).
+    il: bool,
 ) -> Result<(), CudaError> {
     let rc = rsl_cuda_rope_f32_dpos(
         stream.raw(),
@@ -7492,6 +7579,7 @@ pub unsafe fn rope_f32_dpos(
         head_dim as c_int,
         d_pos,
         inv_freq,
+        il as c_int,
     );
     if rc == 0 {
         Ok(())
@@ -8631,6 +8719,9 @@ struct RawDevBuf {
     ptr: *mut c_void,
     cap_bytes: usize,
     raw_stream: *mut RslCudaStreamRaw,
+    /// false: carved from a [`WeightArena`], which frees it (whole) — dropping this one
+    /// frees nothing.
+    owned: bool,
 }
 
 impl RawDevBuf {
@@ -8650,8 +8741,24 @@ impl RawDevBuf {
                 ptr,
                 cap_bytes: n_bytes,
                 raw_stream: stream.raw(),
+                owned: true,
             })
         }
+    }
+    /// `n_bytes` carved from `arena` (not freed on drop: the arena outlives it and frees
+    /// it with everything else).
+    fn from_arena(arena: &WeightArena, stream: &CudaStream, n_bytes: usize) -> Option<Self> {
+        if n_bytes == 0 {
+            return None;
+        }
+        // SAFETY: FFI on a live arena; null on failure.
+        let ptr = unsafe { rsl_cuda_varena_alloc(arena.raw, n_bytes as u64) };
+        (!ptr.is_null()).then(|| Self {
+            ptr,
+            cap_bytes: n_bytes,
+            raw_stream: stream.raw(),
+            owned: false,
+        })
     }
     /// Upload `src` bytes (must be <= cap). Returns false on failure.
     fn upload(&mut self, src: &[u8]) -> bool {
@@ -8813,8 +8920,47 @@ impl RawDevBuf {
 
 impl Drop for RawDevBuf {
     fn drop(&mut self) {
-        // SAFETY: ptr came from this stream's allocator; freed once.
-        unsafe { rsl_cuda_free(self.raw_stream, self.ptr) };
+        if self.owned {
+            // SAFETY: ptr came from this stream's allocator; freed once.
+            unsafe { rsl_cuda_free(self.raw_stream, self.ptr) };
+        }
+    }
+}
+
+/// The device's weights carved from ONE address range whose pages are mapped as it grows
+/// (`rsl_cuda_varena_*`, CUDA virtual memory management). A cudaMalloc per weight took
+/// whole 2 MiB pages each: Qwen3-4B Q4_K_M's 253 matrices wasted 185 MiB of VRAM that
+/// way, Qwen3-0.6B Q8_0's 226 MiB, a MoE's per-expert copies far more. Freed as a whole
+/// on drop (a model reload), after the device is idle. `RUSTLLAMA_WEIGHT_ARENA=0`, or no
+/// VMM support, = a cudaMalloc per weight again.
+struct WeightArena {
+    raw: *mut c_void,
+}
+
+impl WeightArena {
+    fn new(stream: &CudaStream) -> Option<Self> {
+        // SAFETY: FFI; null when the driver has no VMM or the arena is switched off.
+        let raw = unsafe { rsl_cuda_varena_create(stream.raw()) };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+    /// (carved, mapped) bytes.
+    fn usage(&self) -> (u64, u64) {
+        // SAFETY: FFI on a live arena.
+        unsafe {
+            (
+                rsl_cuda_varena_used(self.raw),
+                rsl_cuda_varena_mapped(self.raw),
+            )
+        }
+    }
+}
+
+impl Drop for WeightArena {
+    fn drop(&mut self) {
+        // SAFETY: created by rsl_cuda_varena_create; destroyed once. Every RawDevBuf carved
+        // from it is dropped first (the cache declares `weights` ahead of the arena, and
+        // `clear` empties `weights` before it drops the arena).
+        unsafe { rsl_cuda_varena_destroy(self.raw) };
     }
 }
 
@@ -9347,6 +9493,11 @@ unsafe impl Send for CudaGraphExecHandle {}
 pub struct CudaMatvecCache {
     // Declared before `stream` so buffers drop (and free) first.
     weights: HashMap<usize, RawDevBuf>,
+    /// Where `weights` are carved from when the cache is not streaming layers (declared
+    /// after `weights`: dropped after every buffer carved from it). `None` until the first
+    /// upload; `weight_arena_off` once creating it failed (no VMM) — then a cudaMalloc each.
+    weight_arena: Option<WeightArena>,
+    weight_arena_off: bool,
     x_scratch: Option<RawDevBuf>,
     out_scratch: Option<RawDevBuf>,
     /// Page-locked landing buffer of the chunked large-matvec download.
@@ -9377,6 +9528,17 @@ pub struct CudaMatvecCache {
     /// Host K-slab base address each layer's device KV mirror was last bound to
     /// (0 = unbound). See [`Self::bind_attn_kv`].
     attn_kv_ident: Vec<usize>,
+    /// Per mirror slot, the host slabs it holds rows for that they lack ([`LazyKvSlot`]);
+    /// `None` = the host has every row the mirror does, or the slot is unbound.
+    attn_lazy: Vec<Option<LazyKvSlot>>,
+    /// Set by the caller around one decode step / prefill block: skip its host K/V drain
+    /// where [`Self::lazy_ok`] allows, recording the slot in `attn_lazy` instead.
+    kv_lazy: bool,
+    /// The RoPE pair layout of the model whose layers the next block / step graph runs:
+    /// INTERLEAVED (2j, 2j + 1) — a llama-family GGUF's q / k rows as stored — or
+    /// half-split (j, j + head_dim / 2). Set by the caller with every call
+    /// ([`Self::set_rope_il`]); a kernel argument, so part of each captured graph's key.
+    rope_il: bool,
     /// Decode step graph host drain: device staging the captured gather node fills with
     /// this token's K then V row of every layer (`[2 * n_layers, d_kv]`, mirror dtype),
     /// the device table of mirror base pointers it reads, the reused host landing buffer
@@ -9851,6 +10013,8 @@ impl CudaMatvecCache {
         let copy_stream = CudaStream::create(device_index);
         Some(Self {
             weights: HashMap::new(),
+            weight_arena: None,
+            weight_arena_off: false,
             x_scratch: None,
             pinned_out: None,
             out_scratch: None,
@@ -9881,6 +10045,9 @@ impl CudaMatvecCache {
             attn_norms: None,
             step_norms_resident: false,
             attn_kv_ident: Vec::new(),
+            attn_lazy: Vec::new(),
+            kv_lazy: false,
+            rope_il: false,
             step_kv_stage: None,
             step_kv_table: None,
             step_moe_table: None,
@@ -10090,7 +10257,14 @@ impl CudaMatvecCache {
     /// entries accumulate until VRAM OOMs.
     pub fn clear(&mut self) {
         self.join_decode_drain();
+        // The mirrors outlive this, but their slots come unbound: rows a lazy host cache
+        // (another loaded model's, still live) lacks go down first.
+        self.lazy_writeback_all();
         self.weights.clear();
+        // Every buffer carved from the arena is gone with `weights`: release it whole (it
+        // waits for the device first). The next model starts a fresh one.
+        self.weight_arena = None;
+        self.weight_arena_off = false;
         self.weights_epoch += 1;
         self.used_bytes = 0;
         // Free the per-stream Q8_0 prefill-GEMM weight repacks: like `weights`,
@@ -10186,6 +10360,23 @@ impl CudaMatvecCache {
         self.d_pos.as_ref().unwrap().ptr as *const c_int
     }
 
+    /// `n_bytes` from the weight arena (created on first use); `None` where it is off or
+    /// out of memory — the caller cudaMallocs instead.
+    fn arena_alloc(&mut self, n_bytes: usize) -> Option<RawDevBuf> {
+        if self.weight_arena.is_none() && !self.weight_arena_off {
+            self.weight_arena = WeightArena::new(&self.stream);
+            self.weight_arena_off = self.weight_arena.is_none();
+        }
+        RawDevBuf::from_arena(self.weight_arena.as_ref()?, &self.stream, n_bytes)
+    }
+
+    /// (carved, mapped) bytes of the weight arena; (0, 0) without one.
+    pub fn weight_arena_usage(&self) -> (u64, u64) {
+        self.weight_arena
+            .as_ref()
+            .map_or((0, 0), WeightArena::usage)
+    }
+
     /// Ensure `weight_key`'s bytes are resident; upload on first use.
     /// Returns false if over budget or an alloc/upload fails. Under streaming
     /// (`stream_window_layers > 0`) an over-budget admission EVICTS the coldest
@@ -10224,7 +10415,14 @@ impl CudaMatvecCache {
                 return false;
             }
         }
-        let Some(mut buf) = RawDevBuf::alloc(&self.stream, w_bytes.len()) else {
+        // Carved from the weight arena (whole-model lifetime) unless layers stream through
+        // a window, whose evictions must give their memory back one weight at a time.
+        let carved = if self.stream_window_layers == 0 {
+            self.arena_alloc(w_bytes.len())
+        } else {
+            None
+        };
+        let Some(mut buf) = carved.or_else(|| RawDevBuf::alloc(&self.stream, w_bytes.len())) else {
             return false;
         };
         if !buf.upload(w_bytes) {
@@ -11465,17 +11663,205 @@ impl CudaMatvecCache {
         }
         if self.attn_kv_epoch != epoch {
             self.attn_kv_epoch = epoch;
+            // Every slot's rows are about to be dropped: those a lazy host cache lacks go
+            // down first (an owner replacing its own content discarded its slots already).
+            self.lazy_writeback_all();
             for v in self.attn_valid_len.iter_mut() {
                 *v = 0;
             }
         }
         if let Some(c) = cap {
-            for v in self.attn_valid_len.iter_mut() {
-                if *v as usize > c {
-                    *v = c as u32;
+            // The truncation names no cache: one that truncated its own slots did so
+            // already (`lazy_truncate_idents`), so a lazy slot still past `c` is another
+            // cache's sequence, whose rows must not be dropped.
+            for slot in 0..self.attn_valid_len.len() {
+                if self.attn_valid_len[slot] as usize > c {
+                    self.lazy_writeback(slot);
+                    self.attn_valid_len[slot] = c as u32;
                 }
             }
         }
+    }
+
+    /// Whether the next decode step / prefill block may leave its K/V rows in the device
+    /// mirror instead of draining them to the host slabs (see [`LazyKvSlot`]). The caller
+    /// sets it around one call and clears it after; a block honors it only where
+    /// [`Self::lazy_ok`] holds, and the caller must then sync the host slabs (through
+    /// [`Self::lazy_sync_idents`]) before anything reads them on the host.
+    pub fn set_kv_lazy(&mut self, on: bool) {
+        self.kv_lazy = on;
+    }
+
+    /// The RoPE pair layout of the layers the next call runs (see `rope_il`): every entry
+    /// that launches RoPE sets it under the same lock, so two models of either layout can
+    /// share the cache.
+    pub fn set_rope_il(&mut self, on: bool) {
+        self.rope_il = on;
+    }
+
+    /// Lazy mode for a block over these host slabs: requested, and plain slabs of the
+    /// mirror's element type (a write-back is then the drain's exact bytes; a packed or
+    /// converting slab keeps its drain).
+    fn lazy_ok(&self, k: &HostKv<'_>, v: &HostKv<'_>) -> bool {
+        self.kv_lazy
+            && k.kind() == v.kind()
+            && match k {
+                HostKv::F16(_) => self.kv_mirror_f16,
+                HostKv::F32(_) => !self.kv_mirror_f16,
+                HostKv::Coded(_) => false,
+            }
+    }
+
+    /// Record that slot `slot`'s mirror rows from `start` on were written without being
+    /// drained to `k` / `v`. `valid_before` is the slot's valid length before the write:
+    /// a slot that was not lazy had every row up to it on the host (drained or seeded).
+    #[allow(clippy::too_many_arguments)]
+    fn lazy_mark(
+        &mut self,
+        slot: usize,
+        k: &HostKv<'_>,
+        v: &HostKv<'_>,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx: usize,
+        start: usize,
+        valid_before: u32,
+    ) {
+        if self.attn_lazy.len() <= slot {
+            self.attn_lazy.resize(slot + 1, None);
+        }
+        let (ka, va) = (k.addr(), v.addr());
+        let prev = self.attn_lazy[slot].filter(|s| s.k == ka && s.v == va);
+        // A write below the old mark (a rewound sequence rewriting rows) moves it down.
+        let host_len = prev.map_or(valid_before, |s| s.host_len).min(start as u32);
+        self.attn_lazy[slot] = Some(LazyKvSlot {
+            k: ka,
+            v: va,
+            elems: k.len().min(v.len()),
+            f16: self.kv_mirror_f16,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            host_len,
+        });
+    }
+
+    /// Copy slot `slot`'s device-only rows into its host slabs and drop the record.
+    /// `false` if they could not be copied (a device fault): they are lost, and said so.
+    fn lazy_writeback(&mut self, slot: usize) -> bool {
+        let Some(s) = self.attn_lazy.get(slot).copied().flatten() else {
+            return true;
+        };
+        self.attn_lazy[slot] = None;
+        let valid = (self.attn_valid_len.get(slot).copied().unwrap_or(0) as usize).min(s.max_ctx);
+        let a = s.host_len as usize;
+        if a >= valid {
+            return true;
+        }
+        let e = if s.f16 { 2 } else { 4 };
+        let (km, vm) = match (
+            self.attn_k_mirror.get(slot).and_then(|m| m.as_ref()),
+            self.attn_v_mirror.get(slot).and_then(|m| m.as_ref()),
+        ) {
+            (Some(km), Some(vm)) => (km, vm),
+            _ => {
+                eprintln!("rustllama: K/V mirror slot {slot} lost its rows {a}..{valid} before the host copy");
+                return false;
+            }
+        };
+        // Head-major on both sides: rows [a, valid) of every head, one strided copy each.
+        let (off, pitch, width) = (
+            a * s.head_dim * e,
+            s.max_ctx * s.head_dim * e,
+            (valid - a) * s.head_dim * e,
+        );
+        // SAFETY: the owner keeps its slabs alive while a slot names them (it calls
+        // `lazy_forget_idents` before freeing them) and reads rows past `host_len` only
+        // after a write-back under this cache's lock; the copy is bounds-checked
+        // against `elems`.
+        let (kb, vb) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(s.k as *mut u8, s.elems * e),
+                std::slice::from_raw_parts_mut(s.v as *mut u8, s.elems * e),
+            )
+        };
+        let ok = km.download_2d_at_async(off, pitch, kb, off, pitch, width, s.n_kv_heads)
+            && vm.download_2d_at_async(off, pitch, vb, off, pitch, width, s.n_kv_heads)
+            && stream_sync(&self.stream);
+        if !ok {
+            eprintln!("rustllama: K/V write-back of mirror slot {slot} rows {a}..{valid} failed");
+        }
+        ok
+    }
+
+    /// [`Self::lazy_writeback`] for every slot.
+    fn lazy_writeback_all(&mut self) -> bool {
+        let mut ok = true;
+        for slot in 0..self.attn_lazy.len() {
+            if self.attn_lazy[slot].is_some() {
+                self.join_decode_drain();
+                ok &= self.lazy_writeback(slot);
+            }
+        }
+        ok
+    }
+
+    /// Bring down every row the mirrors hold that the host slabs `idents` (K slab base
+    /// addresses) lack — what their owner calls before reading them on the host.
+    pub fn lazy_sync_idents(&mut self, idents: &[usize]) -> bool {
+        let mut ok = true;
+        for slot in 0..self.attn_lazy.len() {
+            if self.attn_lazy[slot].is_some_and(|s| idents.contains(&s.k)) {
+                self.join_decode_drain();
+                ok &= self.lazy_writeback(slot);
+            }
+        }
+        ok
+    }
+
+    /// The owner of the host slabs `idents` replaced their content or is freeing them:
+    /// whatever the mirrors hold for them is dropped and their slots unbound.
+    pub fn lazy_forget_idents(&mut self, idents: &[usize]) {
+        for slot in 0..self.attn_lazy.len() {
+            if self.attn_lazy[slot].is_some_and(|s| idents.contains(&s.k)) {
+                self.attn_lazy[slot] = None;
+            }
+        }
+        for slot in 0..self.attn_kv_ident.len() {
+            if idents.contains(&self.attn_kv_ident[slot]) {
+                self.attn_kv_ident[slot] = 0;
+                if let Some(v) = self.attn_valid_len.get_mut(slot) {
+                    *v = 0;
+                }
+            }
+        }
+    }
+
+    /// The owner of the host slabs `idents` kept only its first `len` positions: the
+    /// mirror rows past it are no longer its sequence, so they are neither trusted nor
+    /// owed to the host.
+    pub fn lazy_truncate_idents(&mut self, idents: &[usize], len: usize) {
+        for slot in 0..self.attn_kv_ident.len() {
+            if !idents.contains(&self.attn_kv_ident[slot]) {
+                continue;
+            }
+            if let Some(v) = self.attn_valid_len.get_mut(slot) {
+                *v = (*v).min(len as u32);
+            }
+            if let Some(Some(s)) = self.attn_lazy.get_mut(slot) {
+                s.host_len = s.host_len.min(len as u32);
+            }
+        }
+    }
+
+    /// Replace the per-layer K/V mirrors for a new shape. Rows the old mirrors hold for
+    /// a lazy host cache are written back first (each record carries the old geometry).
+    fn rebuild_attn_mirrors(&mut self, mctx: (u32, u32, u32, u32), n_layers: usize) {
+        self.lazy_writeback_all();
+        self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
+        self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
+        self.attn_valid_len = vec![0; n_layers];
+        self.attn_mirror_ctx = mctx;
     }
 
     /// Bind layer `layer_idx`'s device KV mirror to the HOST K slab it mirrors (`ident`
@@ -11491,6 +11877,12 @@ impl CudaMatvecCache {
             self.attn_kv_ident.resize(layer_idx + 1, 0);
         }
         if self.attn_kv_ident[layer_idx] != ident {
+            // The rows the previous cache's host slabs lack go down before the slot is
+            // re-seeded for this one.
+            if self.attn_lazy.get(layer_idx).is_some_and(|s| s.is_some()) {
+                self.join_decode_drain();
+                self.lazy_writeback(layer_idx);
+            }
             self.attn_kv_ident[layer_idx] = ident;
             if let Some(v) = self.attn_valid_len.get_mut(layer_idx) {
                 *v = 0;
@@ -12062,10 +12454,7 @@ impl CudaMatvecCache {
             self.kv_mirror_f16 as u32,
         );
         if self.attn_mirror_ctx != mctx {
-            self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_valid_len = vec![0; n_layers];
-            self.attn_mirror_ctx = mctx;
+            self.rebuild_attn_mirrors(mctx, n_layers);
         }
         let valid = self.attn_valid_len[layer_idx];
         if pos as u32 > valid {
@@ -12237,6 +12626,7 @@ impl CudaMatvecCache {
                     rms_eps,
                     std::ptr::null_mut(),
                     0,
+                    self.rope_il,
                 )
                 .is_err()
                     || qk_norm_rope_f32(
@@ -12251,6 +12641,7 @@ impl CudaMatvecCache {
                         rms_eps,
                         std::ptr::null_mut(),
                         0,
+                        self.rope_il,
                     )
                     .is_err()
                 {
@@ -12268,8 +12659,17 @@ impl CudaMatvecCache {
                 {
                     return false;
                 }
-                if rope_f32(&self.stream, pq, n_heads, head_dim, pos, pif).is_err()
-                    || rope_f32(&self.stream, pk, n_kv_heads, head_dim, pos, pif).is_err()
+                if rope_f32(&self.stream, pq, n_heads, head_dim, pos, pif, self.rope_il).is_err()
+                    || rope_f32(
+                        &self.stream,
+                        pk,
+                        n_kv_heads,
+                        head_dim,
+                        pos,
+                        pif,
+                        self.rope_il,
+                    )
+                    .is_err()
                 {
                     return false;
                 }
@@ -12811,10 +13211,7 @@ impl CudaMatvecCache {
             self.kv_mirror_f16 as u32,
         );
         if self.attn_mirror_ctx != mctx {
-            self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_valid_len = vec![0; n_layers];
-            self.attn_mirror_ctx = mctx;
+            self.rebuild_attn_mirrors(mctx, n_layers);
         }
         // The previous block's drain may still be writing ITS layer's slabs. A chunk
         // only comes back to the slabs it is draining with nothing in between where a
@@ -12851,8 +13248,10 @@ impl CudaMatvecCache {
             return false; // mirror gap: caller falls back / seeds the history
         }
         // Prefill activation slab (×n_new): hidden|h_norm|q|k|v|attn_out|o|h_norm2
-        // [|gate|up|act]. +3·n·d_ff when a dense FFN follows.
-        let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * n_new * 4;
+        // [|gate|act]. +2·n·d_ff when a dense FFN follows: `up` is computed into `act`
+        // (the SwiGLU then runs in place, or in the up GEMM's epilogue), so it has no
+        // region of its own (it had one, never written: 37 MiB a 1000 tokens of a 4B).
+        let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 2 * d_ff) * n_new * 4;
         // N-layer resident norm slab (this block's own; see `prefill_norms`).
         let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2;
         let norm_bytes = norm_floats * n_layers * 4;
@@ -12863,6 +13262,10 @@ impl CudaMatvecCache {
         let helem = k_cache.stage_elem_bytes();
         let host_f16 = helem == 2;
         let host_coded = k_cache.is_coded();
+        // LAZY HOST K/V: no drain — the rows stay in the mirror, owed to the host slabs
+        // (`attn_lazy`). (The staging kernels still run: they are inside the layer's
+        // captured graphs.)
+        let lazy = self.lazy_ok(&k_cache, &v_cache);
         let stage_bytes = 2 * n_new * d_kv * helem; // head-major K then V
         if !Self::ensure_scratch(&mut self.prefill_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.prefill_kv_stage[si], &self.stream, stage_bytes)
@@ -12904,11 +13307,7 @@ impl CudaMatvecCache {
             n_new * (3 * d_model + 2 * d_q + 2 * d_kv),
         );
         let ffn_base = n_new * (4 * d_model + 2 * d_q + 2 * d_kv);
-        let (o_gate, o_up, o_act) = (
-            ffn_base,
-            ffn_base + n_new * d_ff,
-            ffn_base + 2 * n_new * d_ff,
-        );
+        let (o_gate, o_act) = (ffn_base, ffn_base + n_new * d_ff);
         // Norm-slab offsets: this layer's block of the N-layer slab.
         let nb = layer_idx * norm_floats;
         let (no_attn, no_post, no_qn, no_kn, no_if) = (
@@ -12980,7 +13379,7 @@ impl CudaMatvecCache {
             pb[0] += tmark.elapsed().as_nanos() as u64;
             tmark = std::time::Instant::now();
         }
-        let (ph, phn, pq, pk, pv, pat, po, phn2, p_gate, _p_up, p_act) = {
+        let (ph, phn, pq, pk, pv, pat, po, phn2, p_gate, p_act) = {
             let a = self.prefill_act.as_ref().unwrap();
             (
                 a.f32_ptr_at(o_hidden),
@@ -12992,7 +13391,6 @@ impl CudaMatvecCache {
                 a.f32_ptr_at(o_o),
                 a.f32_ptr_at(o_hn2),
                 a.f32_ptr_at(o_gate),
-                a.f32_ptr_at(o_up),
                 a.f32_ptr_at(o_act),
             )
         };
@@ -13121,6 +13519,7 @@ impl CudaMatvecCache {
                         max_ctx,
                         kv_len_base,
                         rms_eps,
+                        this.rope_il,
                     )
                 } {
                     Ok(f) => f,
@@ -13153,6 +13552,7 @@ impl CudaMatvecCache {
                         kv_len_base,
                         pif,
                         rms_eps,
+                        this.rope_il,
                     )
                     .is_err()
                         || qk_norm_rope_rows_f32(
@@ -13165,6 +13565,7 @@ impl CudaMatvecCache {
                             kv_len_base,
                             pif,
                             rms_eps,
+                            this.rope_il,
                         )
                         .is_err())
                 {
@@ -13319,6 +13720,9 @@ impl CudaMatvecCache {
             //     the layer; step 9 then only joins the helper.
             let mut drain_async = false;
             let mut drain_evented = false;
+            if lazy {
+                return Some((false, false));
+            }
             if stage_bytes >= prefill_kv_drain_min_bytes()
                 && prefill_kv_drain_async()
                 && unsafe { rsl_cuda_side_stream_ensure(this.stream.raw()) } == 0
@@ -13600,6 +14004,7 @@ impl CudaMatvecCache {
                         self.prefill_q5_k_w8a8_tc,
                         self.prefill_raw_w8a8,
                         prefill_res_fold_enabled(),
+                        self.rope_il,
                     ]
                     .iter()
                     .enumerate()
@@ -13648,6 +14053,19 @@ impl CudaMatvecCache {
         let Some((drain_async, drain_evented)) = start_drain(self) else {
             return false;
         };
+        if lazy {
+            let vb = self.attn_valid_len[layer_idx];
+            self.lazy_mark(
+                layer_idx,
+                &k_cache,
+                &v_cache,
+                n_kv_heads,
+                head_dim,
+                max_ctx,
+                kv_len_base,
+                vb,
+            );
+        }
         if (self.attn_valid_len[layer_idx] as usize) < kv_len_base + n_new {
             self.attn_valid_len[layer_idx] = (kv_len_base + n_new) as u32;
         }
@@ -13700,13 +14118,16 @@ impl CudaMatvecCache {
             // stays queued while the host starts on the next one (a fault surfaces at
             // the next sync: the following layer's, or the hidden download's).
             let host_reads_main = download_hidden || host_ffn;
+            // (A lazy block reads nothing back either: no drain at all.)
             if nosync.is_some()
-                && !(drain_evented && drain_async && !host_reads_main)
+                && !((lazy || (drain_evented && drain_async)) && !host_reads_main)
                 && !stream_sync(&self.stream)
             {
                 return false;
             }
-            if drain_async {
+            if lazy {
+                // The rows stay in the mirror (`attn_lazy`).
+            } else if drain_async {
                 // Left running (the next block's submit, a re-seed of these slabs, or
                 // the caller's join_decode_drain ends it), or joined here when deferral
                 // is off — and for packed slabs: the job encodes through the slab's
@@ -13882,10 +14303,7 @@ impl CudaMatvecCache {
             self.kv_mirror_f16 as u32,
         );
         if self.attn_mirror_ctx != mctx {
-            self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_valid_len = vec![0; n_layers];
-            self.attn_mirror_ctx = mctx;
+            self.rebuild_attn_mirrors(mctx, n_layers);
             self.attn_graph_exec = (0..n_layers).map(|_| None).collect();
             self.step_graph_exec = None;
             self.step_graph_key = None;
@@ -13929,15 +14347,15 @@ impl CudaMatvecCache {
             return false;
         };
         // Persistence key: the topology the captured graph bakes + the device weight
-        // buffers it points at. kv_len_base is always 0 here (engage precondition), so
-        // it is not keyed.
+        // buffers it points at (+ the RoPE layout, a kernel argument of its q / k nodes).
+        // kv_len_base is always 0 here (engage precondition), so it is not keyed.
         let key = (
             n_layers,
             n_new,
             d_ff,
             layers[0].q_norm.is_some(),
             layers[0].k_norm.is_some(),
-            weights_id,
+            (weights_id ^ (self.rope_il as u64) << 1).wrapping_mul(0x0000_0100_0000_01b3),
         );
         let fast =
             self.prefill_step_graph_exec.is_some() && self.prefill_step_graph_key == Some(key);
@@ -14442,10 +14860,7 @@ impl CudaMatvecCache {
             self.kv_mirror_f16 as u32,
         );
         if self.attn_mirror_ctx != mctx {
-            self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_valid_len = vec![0; n_layers];
-            self.attn_mirror_ctx = mctx;
+            self.rebuild_attn_mirrors(mctx, n_layers);
             self.attn_graph_exec = (0..n_layers).map(|_| None).collect();
         }
         // First use (or a layer-count change not caught above): size the exec Vec.
@@ -14857,10 +15272,7 @@ impl CudaMatvecCache {
             self.kv_mirror_f16 as u32,
         );
         if self.attn_mirror_ctx != mctx {
-            self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_valid_len = vec![0; n_layers];
-            self.attn_mirror_ctx = mctx;
+            self.rebuild_attn_mirrors(mctx, n_layers);
             self.attn_graph_exec = (0..n_layers).map(|_| None).collect();
             self.step_graph_exec = None;
             self.step_graph_key = None;
@@ -14950,8 +15362,10 @@ impl CudaMatvecCache {
         let Some(weights_id) = self.step_weights_id(layers) else {
             return false;
         };
-        // (The bias presence changes the norm-slab layout the graph bakes.)
-        let weights_id = (weights_id ^ has_bias as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        // (The bias presence changes the norm-slab layout the graph bakes; the RoPE layout is
+        // a kernel argument of its q / k nodes.)
+        let weights_id = (weights_id ^ has_bias as u64 ^ (self.rope_il as u64) << 1)
+            .wrapping_mul(0x0000_0100_0000_01b3);
         let key = (
             n_layers,
             d_kv,
@@ -15314,6 +15728,37 @@ impl CudaMatvecCache {
                 return false;
             }
         }
+        // LAZY HOST K/V: only `hidden` comes back. This token's rows stay in the mirrors,
+        // owed to the host slabs (`attn_lazy`) until something needs them there.
+        if self.lazy_ok(&k_caches[0], &v_caches[0]) {
+            let hb: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(hidden.as_mut_ptr() as *mut u8, d_model * 4)
+            };
+            if !self.attn_act.as_ref().unwrap().download_at_async(0, hb)
+                || !stream_sync(&self.stream)
+                || consume_error_count() != 0
+            {
+                return false;
+            }
+            for i in 0..n_layers {
+                let vb = self.attn_valid_len[i];
+                self.lazy_mark(
+                    i,
+                    &k_caches[i],
+                    &v_caches[i],
+                    n_kv_heads,
+                    head_dim,
+                    max_ctx,
+                    pos,
+                    vb,
+                );
+                if pos as u32 <= vb {
+                    self.attn_valid_len[i] = pos as u32 + 1;
+                }
+            }
+            phase_prof::host_lap(&mut dmark, 8);
+            return true;
+        }
         // GATHER DRAIN (the exec ends in the gather node): queue the ONE staging D2H +
         // the hidden row behind the launch, so a single sync covers the graph and the
         // drain. Both land in the reused host buffer; `hidden` and the caches are only
@@ -15659,6 +16104,7 @@ impl CudaMatvecCache {
                         rms_eps,
                         std::ptr::null_mut(),
                         0,
+                        self.rope_il,
                     )
                     .is_ok()
                         && qk_norm_rope_f32(
@@ -15673,6 +16119,7 @@ impl CudaMatvecCache {
                             rms_eps,
                             k_mirror,
                             max_ctx,
+                            self.rope_il,
                         )
                         .is_ok()
                 };
@@ -15691,9 +16138,22 @@ impl CudaMatvecCache {
                     };
             }
             chain_ok = chain_ok
-                && unsafe { rope_f32(&self.stream, pq, n_heads, head_dim, pos, pif).is_ok() };
+                && unsafe {
+                    rope_f32(&self.stream, pq, n_heads, head_dim, pos, pif, self.rope_il).is_ok()
+                };
             chain_ok = chain_ok
-                && unsafe { rope_f32(&self.stream, pk, n_kv_heads, head_dim, pos, pif).is_ok() };
+                && unsafe {
+                    rope_f32(
+                        &self.stream,
+                        pk,
+                        n_kv_heads,
+                        head_dim,
+                        pos,
+                        pif,
+                        self.rope_il,
+                    )
+                    .is_ok()
+                };
         }
         // 5. Scatter the post-RoPE K / plain V into the KV mirror at `pos`, via
         //    async DEVICE→DEVICE launches (NO host round-trip — that is what makes
@@ -15908,6 +16368,7 @@ impl CudaMatvecCache {
                     kv_len_base,
                     pif,
                     rms_eps,
+                    self.rope_il,
                 )
                 .is_ok()
             };
@@ -15923,6 +16384,7 @@ impl CudaMatvecCache {
                     kv_len_base,
                     pif,
                     rms_eps,
+                    self.rope_il,
                 )
                 .is_ok()
             };
@@ -16156,6 +16618,7 @@ impl CudaMatvecCache {
                         km_base as *mut c_void,
                         vm_base as *mut c_void,
                         max_ctx,
+                        self.rope_il,
                     )
                     .is_ok()
                 };
@@ -16178,6 +16641,7 @@ impl CudaMatvecCache {
                         km_base as *mut c_void,
                         vm_base as *mut c_void,
                         max_ctx,
+                        self.rope_il,
                     )
                     .is_ok()
                 };
@@ -16195,6 +16659,7 @@ impl CudaMatvecCache {
                         rms_eps,
                         std::ptr::null_mut(),
                         0,
+                        self.rope_il,
                     )
                     .is_ok()
                         && qk_norm_rope_f32_dpos(
@@ -16208,6 +16673,7 @@ impl CudaMatvecCache {
                             rms_eps,
                             k_mirror,
                             max_ctx,
+                            self.rope_il,
                         )
                         .is_ok()
                 };
@@ -16227,11 +16693,29 @@ impl CudaMatvecCache {
             }
             chain_ok = chain_ok
                 && unsafe {
-                    rope_f32_dpos(&self.stream, pq, n_heads, head_dim, d_pos, pif).is_ok()
+                    rope_f32_dpos(
+                        &self.stream,
+                        pq,
+                        n_heads,
+                        head_dim,
+                        d_pos,
+                        pif,
+                        self.rope_il,
+                    )
+                    .is_ok()
                 };
             chain_ok = chain_ok
                 && unsafe {
-                    rope_f32_dpos(&self.stream, pk, n_kv_heads, head_dim, d_pos, pif).is_ok()
+                    rope_f32_dpos(
+                        &self.stream,
+                        pk,
+                        n_kv_heads,
+                        head_dim,
+                        d_pos,
+                        pif,
+                        self.rope_il,
+                    )
+                    .is_ok()
                 };
         }
         // 5. Scatter the post-RoPE K / plain V into the KV mirror at d_pos[0] — ONE
@@ -17439,10 +17923,7 @@ impl CudaMatvecCache {
             self.kv_mirror_f16 as u32,
         );
         if self.attn_mirror_ctx != mctx {
-            self.attn_k_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_v_mirror = (0..n_layers).map(|_| None).collect();
-            self.attn_valid_len = vec![0; n_layers];
-            self.attn_mirror_ctx = mctx;
+            self.rebuild_attn_mirrors(mctx, n_layers);
         }
         let mirror_f16 = self.kv_mirror_f16;
         let elem = if mirror_f16 { 2 } else { 4 };

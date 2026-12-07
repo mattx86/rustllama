@@ -22,6 +22,8 @@ use rustllama_gguf::{Gguf, MetadataValue};
 use serde_json::{json, Value};
 use tokenizers::Tokenizer as HfTokenizer;
 
+pub mod reasoning;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TokenizerError {
     #[error("failed to load tokenizer: {0}")]
@@ -470,19 +472,37 @@ impl Tokenizer {
         add_generation_prompt: bool,
         tools: Option<&Value>,
     ) -> Result<String> {
+        self.render_chat_with_kwargs(messages, add_generation_prompt, tools, None)
+    }
+
+    /// [`Self::render_chat_with_tools`] with extra template variables
+    /// (`chat_template_kwargs`: `enable_thinking`, `reasoning_effort`, …) — see
+    /// [`render_chat_template_full`].
+    pub fn render_chat_with_kwargs(
+        &self,
+        messages: &[ChatMessage<'_>],
+        add_generation_prompt: bool,
+        tools: Option<&Value>,
+        kwargs: Option<&TemplateKwargs>,
+    ) -> Result<String> {
         let template = self
             .chat_template
             .as_deref()
             .ok_or(TokenizerError::NoChatTemplate)?;
         let bos = self.bos_token_str();
         let eos = self.eos_token_str();
-        render_chat_template_with_specials(
+        let msgs: Vec<Value> = messages
+            .iter()
+            .map(|m| json!({ "role": m.role, "content": m.content }))
+            .collect();
+        render_chat_template_full(
             template,
-            messages,
+            &msgs,
             add_generation_prompt,
             tools,
             bos.as_deref(),
             eos.as_deref(),
+            kwargs,
         )
     }
 
@@ -501,22 +521,48 @@ impl Tokenizer {
         add_generation_prompt: bool,
         tools: Option<&Value>,
     ) -> Result<String> {
+        self.render_chat_messages_json_with_kwargs(messages, add_generation_prompt, tools, None)
+    }
+
+    /// [`Self::render_chat_messages_json`] with extra template variables — see
+    /// [`render_chat_template_full`].
+    pub fn render_chat_messages_json_with_kwargs(
+        &self,
+        messages: &[Value],
+        add_generation_prompt: bool,
+        tools: Option<&Value>,
+        kwargs: Option<&TemplateKwargs>,
+    ) -> Result<String> {
         let template = self
             .chat_template
             .as_deref()
             .ok_or(TokenizerError::NoChatTemplate)?;
         let bos = self.bos_token_str();
         let eos = self.eos_token_str();
-        render_chat_template_with_specials_json(
+        render_chat_template_full(
             template,
             messages,
             add_generation_prompt,
             tools,
             bos.as_deref(),
             eos.as_deref(),
+            kwargs,
         )
     }
+
+    /// The reasoning-span markers this model's chat template uses, if it writes or
+    /// expects any (see [`reasoning::template_reasoning_tags`]).
+    pub fn reasoning_tags(&self) -> Option<reasoning::ReasoningTags> {
+        self.chat_template
+            .as_deref()
+            .and_then(reasoning::template_reasoning_tags)
+    }
 }
+
+/// Extra chat-template variables for one render — the `chat_template_kwargs` of the
+/// vLLM / llama.cpp OpenAI servers (`enable_thinking`, `reasoning_effort`, `thinking`,
+/// …). Templates read them as globals beside `messages`.
+pub type TemplateKwargs = serde_json::Map<String, Value>;
 
 /// Whether a sequence starts with BOS when the GGUF has no
 /// `tokenizer.ggml.add_bos_token` key: the tokenizer family's own convention. A
@@ -625,26 +671,19 @@ pub fn render_chat_template_with_specials(
     bos_token: Option<&str>,
     eos_token: Option<&str>,
 ) -> Result<String> {
-    let env = build_chat_env(template)?;
-    let tmpl = env
-        .get_template("chat")
-        .map_err(|e| TokenizerError::Template(e.to_string()))?;
-
     let msgs: Vec<Value> = messages
         .iter()
         .map(|m| json!({ "role": m.role, "content": m.content }))
         .collect();
-
-    let tools_value: Value = tools.cloned().unwrap_or(Value::Null);
-
-    tmpl.render(minijinja::context! {
-        messages => msgs,
-        add_generation_prompt => add_generation_prompt,
-        tools => tools_value,
-        bos_token => bos_token.unwrap_or(""),
-        eos_token => eos_token.unwrap_or(""),
-    })
-    .map_err(|e| TokenizerError::Template(e.to_string()))
+    render_chat_template_full(
+        template,
+        &msgs,
+        add_generation_prompt,
+        tools,
+        bos_token,
+        eos_token,
+        None,
+    )
 }
 
 /// Same as [`render_chat_template_with_specials`] but the message array
@@ -664,21 +703,51 @@ pub fn render_chat_template_with_specials_json(
     bos_token: Option<&str>,
     eos_token: Option<&str>,
 ) -> Result<String> {
+    render_chat_template_full(
+        template,
+        messages,
+        add_generation_prompt,
+        tools,
+        bos_token,
+        eos_token,
+        None,
+    )
+}
+
+/// The one chat-template render every path above goes through. `kwargs` (the request's
+/// `chat_template_kwargs`) become template globals beside `messages`; a kwarg named like
+/// one of the render's own variables (`messages`, `tools`, `add_generation_prompt`,
+/// `bos_token`, `eos_token`) does not replace it — minijinja's merged context looks the
+/// explicit keys up first.
+pub fn render_chat_template_full(
+    template: &str,
+    messages: &[Value],
+    add_generation_prompt: bool,
+    tools: Option<&Value>,
+    bos_token: Option<&str>,
+    eos_token: Option<&str>,
+    kwargs: Option<&TemplateKwargs>,
+) -> Result<String> {
     let env = build_chat_env(template)?;
     let tmpl = env
         .get_template("chat")
         .map_err(|e| TokenizerError::Template(e.to_string()))?;
 
     let tools_value: Value = tools.cloned().unwrap_or(Value::Null);
-
-    tmpl.render(minijinja::context! {
+    let base = minijinja::context! {
         messages => messages,
         add_generation_prompt => add_generation_prompt,
         tools => tools_value,
         bos_token => bos_token.unwrap_or(""),
         eos_token => eos_token.unwrap_or(""),
-    })
-    .map_err(|e| TokenizerError::Template(e.to_string()))
+    };
+    let ctx = match kwargs.filter(|k| !k.is_empty()) {
+        // `merge_maps`: the LAST source holding a key wins.
+        Some(k) => minijinja::value::merge_maps([minijinja::Value::from_serialize(k), base]),
+        None => base,
+    };
+    tmpl.render(ctx)
+        .map_err(|e| TokenizerError::Template(e.to_string()))
 }
 
 /// Construct the minijinja [`Environment`](minijinja::Environment)
@@ -1871,6 +1940,32 @@ mod tests {
         assert!(out.contains("<|im_start|>system\nyou are helpful<|im_end|>"));
         assert!(out.contains("<|im_start|>user\nhi<|im_end|>"));
         assert!(out.ends_with("<|im_start|>assistant\n"));
+    }
+
+    /// `chat_template_kwargs` reach the template as globals (Qwen3's `enable_thinking`
+    /// primer), an absent kwarg is undefined as before, and a kwarg named like one of
+    /// the render's own variables does not replace it.
+    #[test]
+    fn chat_template_kwargs_are_template_globals() {
+        let template = "{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}\
+            {% if add_generation_prompt %}<a>{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% endif %}";
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        let render = |kw: Option<&TemplateKwargs>| {
+            render_chat_template_full(template, &msgs, true, None, None, None, kw).unwrap()
+        };
+        assert_eq!(render(None), "[user:hi]<a>");
+        let mut kw = TemplateKwargs::new();
+        kw.insert("enable_thinking".into(), json!(false));
+        assert_eq!(render(Some(&kw)), "[user:hi]<a><think>\n\n</think>\n\n");
+        kw.insert("enable_thinking".into(), json!(true));
+        kw.insert("messages".into(), json!([{"role": "x", "content": "y"}]));
+        kw.insert("add_generation_prompt".into(), json!(false));
+        assert_eq!(render(Some(&kw)), "[user:hi]<a>");
+        assert_eq!(
+            reasoning::prompt_opened_reasoning(&render(None)),
+            None,
+            "an empty primer does not open a span"
+        );
     }
 
     /// Regression for the Qwen3.6 family (and most modern HF templates):

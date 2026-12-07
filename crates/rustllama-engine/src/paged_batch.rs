@@ -59,6 +59,7 @@ use rustllama_tokenizer::{ChatMessage as TokChat, Tokenizer};
 use crate::batch_scheduler::Priority;
 use crate::grammar::GrammarMask;
 use crate::inference::{build_stop_token_ids, ContiguousEngineError, Utf8Stream};
+use crate::reasoning_budget::ReasoningBudget;
 use crate::sampling::Sampler;
 use crate::{
     ChatMessage, Engine, EngineError, GrammarKind, Metrics, RequestStats, Result as EngineResult,
@@ -307,6 +308,9 @@ struct SlotState {
     /// contiguous `ContiguousEngine` — so a grammar request behaves identically on the
     /// batching engine.
     grammar: Option<GrammarMask>,
+    /// The thinking budget ([`crate::reasoning_budget`]), stepped after each sample
+    /// like the contiguous engine's loops. `None` = unbounded.
+    reasoning: Option<ReasoningBudget>,
     /// P9 feature parity: client-supplied string stop sequences
     /// (`sampling.stop`). Empty = none. Matched against [`Self::stop_buf`].
     stop_strings: Vec<String>,
@@ -1430,6 +1434,7 @@ impl PagedBatchEngine {
             let grammar = build_paged_grammar(&self.model, self.tokenizer.as_ref(), &sampling);
             let stop_strings = sampling.stop.clone();
             let history: Vec<u32> = prompt_u32;
+            let reasoning = ReasoningBudget::build(self.tokenizer.as_ref(), &sampling, &history);
             slots.push(SlotState {
                 sampling,
                 stop_ids: Arc::clone(&self.stop_ids),
@@ -1451,6 +1456,7 @@ impl PagedBatchEngine {
                 // The synchronous batched path always prefills inline.
                 prefill_job: None,
                 grammar,
+                reasoning,
                 stop_strings,
                 stop_buf: String::new(),
                 skip_emit: 0,
@@ -1599,9 +1605,11 @@ impl PagedBatchEngine {
                         sampler,
                         history,
                         grammar,
+                        reasoning,
                         ..
                     } = slot;
                     let tok = sampler.sample_with_grammar(logits, history, grammar.as_ref());
+                    let tok = reasoning.as_mut().map_or(tok, |b| b.step(tok));
                     if let Some(g) = grammar.as_mut() {
                         g.advance(tok);
                     }
@@ -2123,7 +2131,12 @@ impl Engine for PagedBatchEngine {
                     content: &m.content,
                 })
                 .collect();
-            tokenizer.render_chat(&tok_msgs, true)?
+            tokenizer.render_chat_with_kwargs(
+                &tok_msgs,
+                true,
+                None,
+                s.chat_template_kwargs.as_ref(),
+            )?
         };
         self.submit_text_streaming_with_opts(&prompt, s.clone(), opts)
     }
@@ -2811,6 +2824,7 @@ fn build_hybrid_slot_state(
     let grammar = build_paged_grammar(model, tokenizer, sampling);
     let stop_strings = sampling.stop.clone();
     let history: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+    let reasoning = ReasoningBudget::build(tokenizer, sampling, &history);
 
     // An empty placeholder paged cache: hybrid KV lives in `hybrid.kv`, so the
     // paged `cache` never acquires pages and its `release_shared` is a no-op.
@@ -2845,6 +2859,7 @@ fn build_hybrid_slot_state(
         cache_hit_tokens: prefilled as u32,
         prefill_job: None,
         grammar,
+        reasoning,
         stop_strings,
         stop_buf: String::new(),
         skip_emit,
@@ -3088,6 +3103,7 @@ fn admit_request(
         let sampler = Sampler::new(sampling.clone());
         // P9 feature parity: grammar + string stops per slot.
         let grammar = build_paged_grammar(&ctx.model, ctx.tokenizer.as_ref(), sampling);
+        let reasoning = ReasoningBudget::build(ctx.tokenizer.as_ref(), sampling, prompt);
         let stop_strings = sampling.stop.clone();
         return Ok(SlotState {
             sampling: sampling.clone(),
@@ -3123,6 +3139,7 @@ fn admit_request(
                 started: std::time::Instant::now(),
             }),
             grammar,
+            reasoning,
             stop_strings,
             stop_buf: String::new(),
             skip_emit,
@@ -3159,6 +3176,7 @@ fn admit_request(
     let grammar = build_paged_grammar(&ctx.model, ctx.tokenizer.as_ref(), sampling);
     let stop_strings = sampling.stop.clone();
     let history: Vec<u32> = prompt_u32;
+    let reasoning = ReasoningBudget::build(ctx.tokenizer.as_ref(), sampling, &history);
     Ok(SlotState {
         sampling: sampling.clone(),
         stop_ids: Arc::clone(&ctx.stop_ids),
@@ -3177,6 +3195,7 @@ fn admit_request(
         cache_hit_tokens: shared_lcp as u32,
         prefill_job: None,
         grammar,
+        reasoning,
         stop_strings,
         stop_buf: String::new(),
         skip_emit,
@@ -3414,7 +3433,10 @@ fn run_ragged_tick(ctx: &DriverContext, active: &mut [DriverSlot], vocab: usize)
             tokens.extend_from_slice(&job.suffix[job.cursor..job.cursor + chunk]);
             plan.push((i, RaggedKind::Prefill { chunk }, chunk, start_pos));
             budget -= chunk;
-        } else if spec_enabled && active[i].state.grammar.is_none() {
+        } else if spec_enabled
+            && active[i].state.grammar.is_none()
+            && active[i].state.reasoning.is_none()
+        {
             // F7: decode-ready spec slot — run its MTP/tree round separately.
             spec_slots.push(i);
         } else {
@@ -3606,9 +3628,11 @@ fn commit_decode_token(ctx: &DriverContext, slot: &mut DriverSlot, logits: &mut 
             sampler,
             history,
             grammar,
+            reasoning,
             ..
         } = &mut slot.state;
         let tok = sampler.sample_with_grammar(logits, history, grammar.as_ref());
+        let tok = reasoning.as_mut().map_or(tok, |b| b.step(tok));
         if let Some(g) = grammar.as_mut() {
             g.advance(tok);
         }

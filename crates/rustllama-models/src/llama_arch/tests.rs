@@ -150,6 +150,7 @@ fn q8_0_storage_is_roughly_one_quarter_of_f32() {
 
     let f32_bytes: usize = f32_cache
         .layers
+        .shape()
         .iter()
         .map(|l| match l {
             KvLayer::F32 { k, v } => k.len() * 4 + v.len() * 4,
@@ -158,6 +159,7 @@ fn q8_0_storage_is_roughly_one_quarter_of_f32() {
         .sum();
     let q8_bytes: usize = q8_cache
         .layers
+        .shape()
         .iter()
         .map(|l| match l {
             KvLayer::Q8_0 {
@@ -2060,7 +2062,7 @@ fn kvcache_compact_tokens_moves_scattered_slots() {
     let mut kv = KvCache::new(&cfg, max_ctx);
     // Stamp slot s with value `s*100 + h*10 + d` (k) / +0.5 (v).
     let stamp = |s: usize, h: usize, d: usize| (s * 100 + h * 10 + d) as f32;
-    for layer in kv.layers.iter_mut() {
+    for layer in kv.layers.host().iter_mut() {
         if let KvLayer::F32 { k, v } = layer {
             for s in 0..n_nodes {
                 for h in 0..n_kv_heads {
@@ -2075,7 +2077,7 @@ fn kvcache_compact_tokens_moves_scattered_slots() {
     }
     let src = vec![0usize, 2, 4]; // accepted path at scattered nodes
     kv.compact_tokens(base, &src);
-    for layer in kv.layers.iter() {
+    for layer in kv.layers.host_ref().iter() {
         if let KvLayer::F32 { k, v } = layer {
             for (j, &s) in src.iter().enumerate() {
                 for h in 0..n_kv_heads {
@@ -2320,7 +2322,7 @@ fn cacheblend_inject_reroped_matches_fresh_layer0_k() {
         },
     );
 
-    let (kf, ki) = match (&kv_full.layers[0], &kv_inj.layers[0]) {
+    let (kf, ki) = match (&kv_full.layers.host_ref()[0], &kv_inj.layers.host_ref()[0]) {
         (KvLayer::F32 { k: kf, .. }, KvLayer::F32 { k: ki, .. }) => (kf, ki),
         _ => unreachable!(),
     };
@@ -2533,8 +2535,8 @@ fn kv_all_same_layer_dtypes_byte_identical() {
         assert_eq!(per_layer.uniform_dtype(), Some(dt));
         assert_eq!(single.dtype(), per_layer.dtype());
         assert_eq!(
-            std::mem::discriminant(&single.layers[0]),
-            std::mem::discriminant(&per_layer.layers[0]),
+            std::mem::discriminant(&single.layers.shape()[0]),
+            std::mem::discriminant(&per_layer.layers.shape()[0]),
         );
 
         let mut kv_a = KvCache::new_with_dtype(&cfg, max_ctx, dt);
@@ -2567,9 +2569,12 @@ fn kv_mixed_layer_dtypes_runs_coherently() {
         "mixed cache must not read as uniform"
     );
     // Each layer stored at its own dtype (variant check).
-    assert!(matches!(kv.layers[0], KvLayer::F32 { .. }));
-    assert!(matches!(kv.layers[1], KvLayer::Half { bf16: false, .. }));
-    assert!(matches!(kv.layers[2], KvLayer::Q8_0 { .. }));
+    assert!(matches!(kv.layers.shape()[0], KvLayer::F32 { .. }));
+    assert!(matches!(
+        kv.layers.shape()[1],
+        KvLayer::Half { bf16: false, .. }
+    ));
+    assert!(matches!(kv.layers.shape()[2], KvLayer::Q8_0 { .. }));
 
     let logits = model.forward_prefill(&tokens, 0, &mut kv);
     assert_eq!(logits.len(), cfg.vocab_size);
@@ -2918,5 +2923,49 @@ fn qk_half_split_reorder_turns_interleaved_rope_into_neox() {
             let sn: f32 = qn[r.clone()].iter().zip(&kn[r]).map(|(a, b)| a * b).sum();
             assert!((si - sn).abs() < 1e-3, "head {h} score {si} vs {sn}");
         }
+    }
+}
+
+/// A llama-family model that keeps its q / k rows as stored and rotates them INTERLEAVED
+/// (`LlamaConfig::rope_interleaved`, no reordered copy) computes what the load-time
+/// reorder + half-split rotation does: the same logits over a prefill and decode steps, up
+/// to the attention dots' summation order (the two layouts hold the same values, permuted
+/// within each head).
+#[test]
+fn rope_interleaved_rows_match_reordered_half_split() {
+    let cfg = synth_cfg(2, 2, 8);
+    let hd = cfg.head_dim;
+    // The synthetic rows stand for an interleaved-RoPE GGUF's stored rows.
+    let mut il = synth_llama_model(&cfg);
+    il.cfg.rope_interleaved = true;
+    // The same rows reordered half-split, as the loader does without the flag.
+    let mut hs = synth_llama_model(&cfg);
+    for b in &mut hs.weights.blocks {
+        let pq = qk_half_split_perm(b.w_q.out_dim(), hd);
+        let pk = qk_half_split_perm(b.w_k.out_dim(), hd);
+        b.w_q = b.w_q.permute_rows(&pq).expect("q rows");
+        b.w_k = b.w_k.permute_rows(&pk).expect("k rows");
+    }
+    let close = |a: &[f32], b: &[f32], what: &str| {
+        let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let worst = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(
+            worst <= 1e-4 * scale,
+            "{what}: max |diff| {worst} (scale {scale})"
+        );
+    };
+    let toks: Vec<i32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
+    let mut kv_il = KvCache::new(&cfg, 16);
+    let mut kv_hs = KvCache::new(&cfg, 16);
+    let a = il.forward_prefill(&toks[..5], 0, &mut kv_il);
+    let b = hs.forward_prefill(&toks[..5], 0, &mut kv_hs);
+    close(&a, &b, "prefill");
+    for (i, &t) in toks[5..].iter().enumerate() {
+        let pos = (5 + i) as u32;
+        let mut la = vec![0f32; cfg.vocab_size];
+        let mut lb = vec![0f32; cfg.vocab_size];
+        il.forward_one(t, pos, &mut kv_il, &mut la);
+        hs.forward_one(t, pos, &mut kv_hs, &mut lb);
+        close(&la, &lb, &format!("decode at {pos}"));
     }
 }

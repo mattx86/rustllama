@@ -29,6 +29,7 @@ pub mod paged_batch;
 pub mod pagelock;
 pub mod placement_auto;
 pub mod prefix_cache;
+pub mod reasoning_budget;
 pub mod sampler_gpu;
 pub mod sampling;
 pub mod speculative;
@@ -67,6 +68,30 @@ pub use rustllama_models::kv_bias;
 pub use rustllama_models::llama_arch::kv_whitening_active_for;
 pub use rustllama_models::llama_arch::KvDtype;
 pub use rustllama_models::vision_arch::PlaceholderMode;
+/// Release the memory dropped model weights still pin through the tensor-dedup table
+/// (see `rustllama_tensor::dedup_sweep`); call once a model has been dropped.
+pub use rustllama_tensor::dedup_sweep;
+
+/// Hand the C heap's free pages back to the OS (glibc `malloc_trim`; a no-op elsewhere).
+/// glibc keeps what a thread frees in that thread's arena, and an allocation under the
+/// (dynamic, up to 32 MiB) mmap threshold comes from there too, so a load's and a
+/// request's transient buffers — per-layer host staging, prefill rows, tokenizer
+/// scratch — stay resident after they are freed (Qwen3-4B after two 677-token
+/// requests: host anon 624 -> 366 MB). Called after a load, after an unload, and once a
+/// server's requests have finished and none finished for two seconds since.
+/// `RUSTLLAMA_HEAP_TRIM=0` turns it off.
+pub fn trim_host_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("RUSTLLAMA_HEAP_TRIM").map_or(true, |v| v != "0")) {
+            // SAFETY: glibc call with no preconditions; it locks each arena itself.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+    }
+}
 pub use sycl_resources::{SyclEngineResources, SyclResourcesError, UsmRawBuffer};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +294,18 @@ pub struct SamplingParams {
     /// per-request options through every generation path.
     #[serde(default)]
     pub lora_adapter: Option<String>,
+    /// Extra chat-template variables for this request's prompt — the OpenAI servers'
+    /// `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, …), set by the
+    /// server from the request's reasoning fields. Read where `chat` renders the
+    /// messages; `None` renders exactly as before. Like `lora_adapter`, not sampler
+    /// state: it rides here because this struct reaches every generation path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<rustllama_tokenizer::TemplateKwargs>,
+    /// Thinking budget: at most this many tokens inside a reasoning span before the
+    /// close tag is forced ([`crate::reasoning_budget`]). `None` = unbounded. A
+    /// budgeted request skips the speculative paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget: Option<u32>,
 }
 
 fn default_mirostat_tau() -> f32 {
@@ -418,6 +455,8 @@ impl Default for SamplingParams {
             spec_typical_epsilon: default_spec_typical_epsilon(),
             spec_typical_delta: default_spec_typical_delta(),
             lora_adapter: None,
+            chat_template_kwargs: None,
+            reasoning_budget: None,
         }
     }
 }

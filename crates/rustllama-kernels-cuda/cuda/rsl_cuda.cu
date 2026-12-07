@@ -13,6 +13,8 @@
 // math is validated on real hardware.
 
 #include "rsl_cuda.h"
+#include <cuda.h> // driver-API TYPES only (the weight arena's VMM calls come through cudart's
+                  // entry-point query: libcuda is never linked, so a GPU-less host still loads)
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <mma.h>           // nvcuda::wmma — int8 tensor-core GEMM (W8A8), sm_72+
@@ -981,6 +983,181 @@ extern "C" void rsl_cuda_free(rsl_cuda_stream *s, void *dev_ptr) {
     if (!s || !dev_ptr) return;
     cudaSetDevice(s->device);
     cudaFree(dev_ptr);
+}
+
+// Weight arena: one contiguous device address range the model's weights are carved from,
+// its physical memory mapped in allocation-granularity (2 MiB) steps as it grows (CUDA
+// virtual memory management: cuMemAddressReserve / cuMemCreate / cuMemMap). Why: each
+// weight was its own cudaMalloc, which takes whole 2 MiB pages — Qwen3-4B Q4_K_M's 253
+// matrices wasted 185 MiB that way (a 2.05 MiB attn_v took 4), Qwen3-0.6B Q8_0 226, and the
+// per-expert copies of a MoE far more; llama.cpp holds its weights in one buffer. Carved at
+// 256-byte alignment, so the waste is the last page's tail. Nothing is freed until the whole
+// arena goes (a model reload clears the cache). NULL from create = no VMM here (driver too
+// old, an entry point missing, RUSTLLAMA_WEIGHT_ARENA=0): the caller cudaMallocs as before.
+typedef CUresult (*RslPfnMemAddressReserve)(CUdeviceptr *, size_t, size_t, CUdeviceptr,
+                                            unsigned long long);
+typedef CUresult (*RslPfnMemAddressFree)(CUdeviceptr, size_t);
+typedef CUresult (*RslPfnMemCreate)(CUmemGenericAllocationHandle *, size_t,
+                                    const CUmemAllocationProp *, unsigned long long);
+typedef CUresult (*RslPfnMemRelease)(CUmemGenericAllocationHandle);
+typedef CUresult (*RslPfnMemMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle,
+                                 unsigned long long);
+typedef CUresult (*RslPfnMemUnmap)(CUdeviceptr, size_t);
+typedef CUresult (*RslPfnMemSetAccess)(CUdeviceptr, size_t, const CUmemAccessDesc *, size_t);
+typedef CUresult (*RslPfnMemGetAllocationGranularity)(size_t *, const CUmemAllocationProp *,
+                                                      CUmemAllocationGranularity_flags);
+struct RslVmmApi {
+    RslPfnMemAddressReserve reserve = nullptr;
+    RslPfnMemAddressFree addr_free = nullptr;
+    RslPfnMemCreate create = nullptr;
+    RslPfnMemRelease release = nullptr;
+    RslPfnMemMap map = nullptr;
+    RslPfnMemUnmap unmap = nullptr;
+    RslPfnMemSetAccess set_access = nullptr;
+    RslPfnMemGetAllocationGranularity granularity = nullptr;
+    bool ok = false;
+};
+static void *rsl_driver_sym(const char *name) {
+    void *fn = nullptr;
+    cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
+#if CUDART_VERSION >= 12050
+    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &fn, 12000, cudaEnableDefault, &q);
+#else
+    const cudaError_t e = cudaGetDriverEntryPoint(name, &fn, cudaEnableDefault, &q);
+#endif
+    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return fn;
+}
+static const RslVmmApi *rsl_vmm_api() {
+    static const RslVmmApi api = [] {
+        RslVmmApi a;
+        const char *e = std::getenv("RUSTLLAMA_WEIGHT_ARENA");
+        if (e && e[0] == '0') return a;
+        a.reserve = (RslPfnMemAddressReserve)rsl_driver_sym("cuMemAddressReserve");
+        a.addr_free = (RslPfnMemAddressFree)rsl_driver_sym("cuMemAddressFree");
+        a.create = (RslPfnMemCreate)rsl_driver_sym("cuMemCreate");
+        a.release = (RslPfnMemRelease)rsl_driver_sym("cuMemRelease");
+        a.map = (RslPfnMemMap)rsl_driver_sym("cuMemMap");
+        a.unmap = (RslPfnMemUnmap)rsl_driver_sym("cuMemUnmap");
+        a.set_access = (RslPfnMemSetAccess)rsl_driver_sym("cuMemSetAccess");
+        a.granularity =
+            (RslPfnMemGetAllocationGranularity)rsl_driver_sym("cuMemGetAllocationGranularity");
+        a.ok = a.reserve && a.addr_free && a.create && a.release && a.map && a.unmap &&
+               a.set_access && a.granularity;
+        return a;
+    }();
+    return api.ok ? &api : nullptr;
+}
+struct rsl_cuda_varena {
+    int device;
+    CUmemAllocationProp prop;
+    CUdeviceptr base;
+    size_t reserved, mapped, used, gran;
+    std::vector<std::pair<CUmemGenericAllocationHandle, size_t>> maps; // (handle, bytes) in order
+};
+extern "C" rsl_cuda_varena *rsl_cuda_varena_create(rsl_cuda_stream *s) {
+    const RslVmmApi *v = rsl_vmm_api();
+    if (!s || !v) return nullptr;
+    if (cudaSetDevice(s->device) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    CUmemAllocationProp prop;
+    std::memset(&prop, 0, sizeof(prop));
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = s->device;
+    size_t gran = 0, fr = 0, tot = 0;
+    if (v->granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gran)
+        return nullptr;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || tot == 0) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    // Address space only: the device's whole memory, so the arena never runs out of range
+    // before the device runs out of memory.
+    const size_t res = (tot + gran - 1) / gran * gran;
+    CUdeviceptr base = 0;
+    if (v->reserve(&base, res, gran, 0, 0) != CUDA_SUCCESS) return nullptr;
+    rsl_cuda_varena *a = new (std::nothrow) rsl_cuda_varena();
+    if (!a) {
+        v->addr_free(base, res);
+        return nullptr;
+    }
+    a->device = s->device;
+    a->prop = prop;
+    a->base = base;
+    a->reserved = res;
+    a->mapped = a->used = 0;
+    a->gran = gran;
+    return a;
+}
+// `n` bytes at 256-byte alignment; NULL when out of memory (or during a graph capture, where
+// an allocation is refused as cudaMalloc's is). Never freed alone.
+extern "C" void *rsl_cuda_varena_alloc(rsl_cuda_varena *a, unsigned long long n) {
+    const RslVmmApi *v = rsl_vmm_api();
+    if (!a || !v || n == 0 || g_rsl_cuda_capturing) return nullptr;
+    const size_t off = (a->used + 255) & ~(size_t)255, end = off + (size_t)n;
+    if (end > a->reserved) return nullptr;
+    if (end > a->mapped) {
+        if (cudaSetDevice(a->device) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        const size_t grow = (end - a->mapped + a->gran - 1) / a->gran * a->gran;
+        const CUdeviceptr at = a->base + a->mapped;
+        CUmemGenericAllocationHandle h = 0;
+        if (v->create(&h, grow, &a->prop, 0) != CUDA_SUCCESS) return nullptr;
+        if (v->map(at, grow, 0, h, 0) != CUDA_SUCCESS) {
+            v->release(h);
+            return nullptr;
+        }
+        CUmemAccessDesc d;
+        std::memset(&d, 0, sizeof(d));
+        d.location = a->prop.location;
+        d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (v->set_access(at, grow, &d, 1) != CUDA_SUCCESS) {
+            v->unmap(at, grow);
+            v->release(h);
+            return nullptr;
+        }
+        a->maps.push_back({h, grow});
+        a->mapped += grow;
+        rsl_vram_note((void *)at, grow, "weight arena");
+    }
+    a->used = end;
+    return (void *)(a->base + off);
+}
+// Bytes carved / mapped (diagnostics).
+extern "C" unsigned long long rsl_cuda_varena_used(const rsl_cuda_varena *a) {
+    return a ? (unsigned long long)a->used : 0ull;
+}
+extern "C" unsigned long long rsl_cuda_varena_mapped(const rsl_cuda_varena *a) {
+    return a ? (unsigned long long)a->mapped : 0ull;
+}
+// Release everything. Waits for the device first: unmapping memory a queued kernel still
+// reads is not ordered by any stream.
+extern "C" void rsl_cuda_varena_destroy(rsl_cuda_varena *a) {
+    const RslVmmApi *v = rsl_vmm_api();
+    if (!a) return;
+    if (v) {
+        cudaSetDevice(a->device);
+        cudaDeviceSynchronize();
+        cudaGetLastError();
+        g_rsl_free_gen.fetch_add(1, std::memory_order_relaxed);
+        size_t at = 0;
+        for (auto &m : a->maps) {
+            rsl_vram_forget((void *)(a->base + at));
+            v->unmap(a->base + at, m.second);
+            v->release(m.first);
+            at += m.second;
+        }
+        v->addr_free(a->base, a->reserved);
+    }
+    delete a;
 }
 
 // Device-indexed MANAGED-memory alloc/free for the MoE tiered-expert tier.
@@ -2826,6 +3003,11 @@ static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const 
 // Q5_K as a raw-block format of the int8 GEMMs' register-direct kernel only (RslW8Raw's K5;
 // rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format.
 #define RSL_W8_Q5K 20
+// Q8_0 and Q6_K as raw-block formats of the int8 GEMMs (register-direct + warp-specialized):
+// rsl_cuda_gemm_q8_0_w8a8_tc / rsl_cuda_gemm_q6_k_via_q8_0 pick them, so the prefill reads
+// the GGUF blocks and no repacked second copy of the weight is kept (RslW8Raw's Q80 / S16).
+#define RSL_W8_Q80 21
+#define RSL_W8_Q6K 22
 #define RSL_MMVQ_KIND_GEN0 16 // + RSL_GEN_*: an all-one-format group (rsl_gen_multi)
 template <int FMT> struct RslGen {
     static constexpr int QK = FMT <= RSL_GEN_IQ4_NL ? 32 : 256;
@@ -10201,14 +10383,30 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
 // sub-block (6 bits each: sc * d does not fit an int8 with q), so lane p of a row returns
 // sub-block p's d * sc and -dmin * m, folded as Q4_1's: the minimum times xs * (the sum of
 // the int8 activations).
+// Q8_0 (Q80): { d, qs[32] } — 34 bytes, the int8 codes as they are, Q4_0's fold; an odd block
+// starts 2 bytes past a word (NW 9 words from the word at or before it).
+// Q6_K (S16: laid out as SPLIT): w = d * sc * (q - 32) per 16-weight group, q 6 bits, sc a
+// signed int8 — sc * (q - 32) reaches 4096, so the scale cannot go into the int8 as Q3_K's
+// does. The int8 is q - 32, and each 32-weight sub-block runs as TWO m16n8k16 MMAs, one per
+// 16-weight group, their integer dots combined sc0 * dot0 + sc1 * dot1 (exact in int32: |dot|
+// <= 16 * 32 * 128) and folded with d, one a chunk (FSC). An item is octet p of each of a
+// 128-weight chunk's four sub-blocks (half n of a super-block: the ql bytes 64n + 8p.. and
+// 64n + 32 + 8p.., the qh bytes 32n + 8p.. they share, as Q3_K's octets), and the octet's words
+// go to the lanes whose k16 operands they are (rsl_w8raw_s16_store). A k16 operand of lane t4
+// is elements 4 t4..4 t4 + 3 of the group, so its B (the activations) is two 4-byte loads, 16
+// bytes apart, where the k32 formats' is one 8-byte load.
 template <int FMT> struct RslW8Raw {
     static constexpr bool MM2 = FMT == RSL_GEN_Q2_K; // its per-16 minimums: a second MMA
     static constexpr bool K5 = FMT == RSL_W8_Q5K;
-    static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5;
+    static constexpr bool S16 = FMT == RSL_W8_Q6K; // per-16 scales: two k16 MMAs a sub-block
+    static constexpr bool Q80 = FMT == RSL_W8_Q80;
+    static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5 || S16;
     static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5;
     static constexpr bool G3 = FMT == RSL_GEN_IQ3_S; // reads the IQ3_S grid (shared memory)
     static constexpr int QK = (FMT == RSL_GEN_IQ4_XS || SPLIT || G3) ? 256 : 32;
-    static constexpr int BB = K5                    ? 176
+    static constexpr int BB = S16                   ? 210
+                              : Q80                 ? 34
+                              : K5                  ? 176
                               : MM2                 ? 84
                               : FMT == RSL_GEN_IQ4_XS ? 136
                               : (SPLIT || G3)       ? 110
@@ -10216,7 +10414,9 @@ template <int FMT> struct RslW8Raw {
                               : FMT == RSL_GEN_Q5_0 ? 22
                               : FMT == RSL_GEN_Q4_1 ? 20
                                                     : 18;
-    static constexpr int NW = MM2   ? 5
+    static constexpr int NW = S16   ? 11
+                              : Q80 ? 9
+                              : MM2   ? 5
                               : SPLIT ? 10
                               : G3  ? 8
                               : (FMT == RSL_GEN_Q5_0 || FMT == RSL_GEN_IQ4_XS || FMT == RSL_GEN_Q5_1)
@@ -10236,7 +10436,7 @@ __host__ __device__ constexpr bool rsl_w8raw_aff(int f) {
 // count a row (likewise; the last one of a row is then the odd, 2-byte-offset one, whose
 // words end at its last byte).
 __host__ __device__ constexpr int rsl_w8raw_kmod(int f) {
-    return (f == RSL_GEN_Q3_K || f == RSL_GEN_IQ3_S) ? 512 : 256;
+    return (f == RSL_GEN_Q3_K || f == RSL_GEN_IQ3_S || f == RSL_W8_Q6K) ? 512 : 256;
 }
 // A/B builds of the register-direct GEMM's activation hoist (HS, gemm_q8_0_w8a8_mma_reg_kernel):
 // -DRSL_ACT_HOIST=<n> pins the raw formats' sub-block count, RSL_ACT_HOIST_REPACK the
@@ -10289,9 +10489,10 @@ __host__ __device__ constexpr int rsl_w8raw_kmod(int f) {
 __host__ __device__ constexpr bool rsl_w8raw_cl(int f, int cf) {
     return cf == 1   ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
                       f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_IQ4_XS ||
-                      f == RSL_GEN_Q2_K)
+                      f == RSL_GEN_Q2_K || f == RSL_W8_Q80)
            : cf == 2 ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
-                        f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K)
+                        f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K ||
+                        f == RSL_W8_Q80)
            : cf == 3 ? (f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K)
                      : false;
 }
@@ -10309,6 +10510,7 @@ __host__ __device__ constexpr bool rsl_w8raw_cla(int f, int cf) {
 // 165.7), and at three Q4_0 / Q4_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K / IQ3_S (+1-3%).
 __host__ __device__ constexpr bool rsl_w8raw_dpf(int f, int cf) {
     return f < 0                ? cf == 3 // the repacked Q8_0 / Q6_K
+           : (f == RSL_W8_Q80 || f == RSL_W8_Q6K) ? cf == 3 // as their repack
            : f == RSL_W8_Q5K    ? cf == 3
            : f == RSL_GEN_Q5_1  ? cf >= 3
            : f == RSL_GEN_Q3_K  ? cf == 2
@@ -10325,12 +10527,41 @@ __device__ __forceinline__ int2 rsl_ldx_i2(const signed char *p) {
     return *reinterpret_cast<const int2 *>(p);
 }
 __device__ __forceinline__ float rsl_ldx_f(const float *p) { return *p; }
+// A sub-block's B operand: k32 formats 8 bytes at p; S16 (Q6_K) its two k16 groups' 4 bytes, at
+// p (elements 4 t4..) and p + 16 (elements 16 + 4 t4..).
+template <bool S16> __device__ __forceinline__ int2 rsl_ldb(const signed char *p) {
+    if constexpr (S16)
+        return make_int2(*reinterpret_cast<const int *>(p), *reinterpret_cast<const int *>(p + 16));
+    return *reinterpret_cast<const int2 *>(p);
+}
 __device__ __forceinline__ int rsl_ldx_s(const int *p) { return *p; }
 // The words of 32-weight (sub-)block `blk` of a row (`rw`: the row's first byte).
 template <int FMT>
 __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
                                                unsigned int (&v)[RslW8Raw<FMT>::NW]) {
-    if constexpr (RslW8Raw<FMT>::K5) {
+    if constexpr (RslW8Raw<FMT>::S16) {
+        // Q6_K { ql[128], qh[64], scales[16], d } (210 bytes): `blk` = chunk * 4 + octet p,
+        // chunk c half n = c & 1 of super-block c >> 1. From the word at or before the
+        // super-block (2 bytes before an odd one): 3 words around ql bytes 64n + 8p (sub-blocks
+        // 0 / 2 of the half), 3 around 64n + 32 + 8p (1 / 3), 3 around qh bytes 128 + 32n + 8p,
+        // the word holding scale bytes 192 + 8n + 2p and + 1 (sub-block p's pair: the fold's),
+        // and d's.
+        const int c = blk >> 2, p = blk & 3, sb = c >> 1, n = c & 1, odd = sb & 1;
+        const unsigned int *a = reinterpret_cast<const unsigned int *>(
+            rw + (size_t)sb * 210 - 2 * odd);
+        const int lo = (64 * n + 8 * p) >> 2, hi = lo + 8, qo = (128 + 32 * n + 8 * p) >> 2;
+        v[0] = rsl_ldw(a + (lo));
+        v[1] = rsl_ldw(a + (lo + 1));
+        v[2] = rsl_ldw(a + (lo + 2));
+        v[3] = rsl_ldw(a + (hi));
+        v[4] = rsl_ldw(a + (hi + 1));
+        v[5] = rsl_ldw(a + (hi + 2));
+        v[6] = rsl_ldw(a + (qo));
+        v[7] = rsl_ldw(a + (qo + 1));
+        v[8] = rsl_ldw(a + (qo + 2));
+        v[9] = rsl_ldw(a + ((192 + 8 * n + 2 * p + 2 * odd) >> 2));
+        v[10] = rsl_ldw(a + (52));
+    } else if constexpr (RslW8Raw<FMT>::K5) {
         // Q5_K { d, dmin, scales[12], qh[32], qs[128] } (176 bytes: every super-block on 16):
         // `blk` = chunk * 4 + octet p, chunk c half n = c & 1 of super-block c >> 1 (sub-blocks
         // 4n..4n+3, the qs pairs 2n and 2n + 1) — the header (4), qh bytes 8p.. (2), qs bytes
@@ -10427,7 +10658,29 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
                                                   int blk, unsigned int (&a)[8],
                                                   const RslIq4Tab &tab,
                                                   const unsigned int *g3 = nullptr) {
-    if constexpr (RslW8Raw<FMT>::K5) {
+    if constexpr (RslW8Raw<FMT>::S16) {
+        // Q6_K octet p of the chunk's four sub-blocks jj (elements 8p..8p+7 of each): q = the
+        // ql nibble (sub-blocks 0 / 2: low / high of the bytes at 64n, 1 / 3: of those at
+        // 64n + 32) | qh bits 2jj..2jj+1 << 4, 0..63, and the int8 q - 32: q ^ 32 is q - 32 for
+        // q >= 32 and q + 32 (bit 5 set) below, which then needs bits 6 and 7 set as well — the
+        // bit-5 mask times 6, no carry between bytes. Returns d, the chunk's fold scale; the
+        // per-16 scales go through rsl_w8raw_sc16.
+        const unsigned int sh = 16u * (unsigned int)((blk >> 3) & 1);
+        const unsigned int l0 = __funnelshift_r(v[0], v[1], sh), l1 = __funnelshift_r(v[1], v[2], sh);
+        const unsigned int m0 = __funnelshift_r(v[3], v[4], sh), m1 = __funnelshift_r(v[4], v[5], sh);
+        const unsigned int h0 = __funnelshift_r(v[6], v[7], sh), h1 = __funnelshift_r(v[7], v[8], sh);
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj)
+#pragma unroll
+            for (int wi = 0; wi < 2; ++wi) {
+                const unsigned int qw = (jj & 1) ? (wi ? m1 : m0) : (wi ? l1 : l0);
+                const unsigned int q = ((qw >> (4 * (jj >> 1))) & 0x0F0F0F0Fu) |
+                                       ((((wi ? h1 : h0) >> (2 * jj)) & 0x03030303u) << 4);
+                const unsigned int t = q ^ 0x20202020u;
+                a[2 * jj + wi] = t | ((t & 0x20202020u) * 6u);
+            }
+        return rsl_f16_bits_to_f32((unsigned short)(v[10] >> sh));
+    } else if constexpr (RslW8Raw<FMT>::K5) {
         // Q5_K octet p of the chunk's four sub-blocks jj (sub-block 4n + jj): the nibble of
         // its pair's qs bytes (low for even jj) | qh bit 4n + jj << 4, 0..31 a byte. Returns
         // the lane's own sub-block's (4n + p) d * sc; rsl_w8raw_min its -dmin * m.
@@ -10534,7 +10787,12 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
     } else {
         const unsigned int odd = (unsigned int)(blk & 1);
         const unsigned int sd = 16u * odd; // the f16 scale's shift in word 0
-        if constexpr (FMT == RSL_GEN_Q5_0) {
+        if constexpr (RslW8Raw<FMT>::Q80) {
+            // { d, qs[32] }: the codes are the int8, shifted past d (and an odd block's 2 bytes).
+            const unsigned int sq = 16u + 16u * odd;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) a[j] = __funnelshift_rc(v[j], v[j + 1], sq);
+        } else if constexpr (FMT == RSL_GEN_Q5_0) {
             // { d, qh[4], qs[16] }: (low nibble | qh bit << 4) - 16 in [-16, 15], built four at
             // a time (moe_legacy_w8a8_reg_kernel's form).
             const unsigned int sq = 16u + 16u * odd;
@@ -10595,6 +10853,59 @@ __device__ __forceinline__ unsigned int rsl_w8raw_mm2(const unsigned int (&v)[Rs
 __device__ __forceinline__ unsigned int rsl_mm2_bcast(unsigned int m, int jj) {
     return __byte_perm(m, 0u, 0x1111u * (unsigned int)jj);
 }
+// S16 (Q6_K): sub-block `blk & 3` of the chunk's two per-16 scales (signed bytes 0 and 1).
+template <int FMT>
+__device__ __forceinline__ unsigned int rsl_w8raw_sc16(const unsigned int (&v)[RslW8Raw<FMT>::NW],
+                                                       int blk) {
+    if constexpr (RslW8Raw<FMT>::S16) {
+        const unsigned int odd = (unsigned int)(blk >> 3) & 1u, p = (unsigned int)blk & 3u;
+        return (v[9] >> (8u * ((2u * p + 2u * odd) & 3u))) & 0xFFFFu;
+    }
+    return 0u;
+}
+// S16: a packed scale pair's two signed bytes.
+__device__ __forceinline__ int rsl_sc16_lo(unsigned int pr) { return (int)(signed char)(pr & 0xFFu); }
+__device__ __forceinline__ int rsl_sc16_hi(unsigned int pr) {
+    return (int)(signed char)((pr >> 8) & 0xFFu);
+}
+// S16: octet `t4` of a sub-block's rows r (a0) and r + 8 (a1) — elements 8 t4..8 t4 + 7, words
+// w = 2 t4 and 2 t4 + 1 — into the A chunks of the lanes whose k16 operands they are: word w
+// is elements 4w..4w+3, group w >> 2's operand of lane w & 3, which holds {row r group 0, row
+// r + 8 group 0, row r group 1, row r + 8 group 1}. `chunk(t)`: lane t's 16-byte A chunk.
+template <typename CH>
+__device__ __forceinline__ void rsl_w8raw_s16_store(CH &&chunk, int t4, unsigned int a0w0,
+                                                    unsigned int a1w0, unsigned int a0w1,
+                                                    unsigned int a1w1) {
+    const int h = t4 >> 1;
+    reinterpret_cast<uint2 *>(chunk((2 * t4) & 3))[h] = make_uint2(a0w0, a1w0);
+    reinterpret_cast<uint2 *>(chunk((2 * t4 + 1) & 3))[h] = make_uint2(a0w1, a1w1);
+}
+// An S16 sub-block's two k16 MMAs (A chunk `af`: group 0's rows in x / y, group 1's in z / w;
+// B: group 0's 4 bytes in b.x, group 1's in b.y), combined with the rows' scale pairs: d0 =
+// row gid's (elements 0, 1), d1 = row gid + 8's (2, 3).
+__device__ __forceinline__ void rsl_mma_s16(int (&d)[4], const uint4 &af, int bx, int by,
+                                            unsigned int pr0, unsigned int pr1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int g0[4], g1[4];
+    const int zr = 0;
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+                 : "=r"(g0[0]), "=r"(g0[1]), "=r"(g0[2]), "=r"(g0[3])
+                 : "r"(af.x), "r"(af.y), "r"(bx), "r"(zr));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+                 : "=r"(g1[0]), "=r"(g1[1]), "=r"(g1[2]), "=r"(g1[3])
+                 : "r"(af.z), "r"(af.w), "r"(by), "r"(zr));
+    const int s00 = rsl_sc16_lo(pr0), s01 = rsl_sc16_hi(pr0);
+    const int s10 = rsl_sc16_lo(pr1), s11 = rsl_sc16_hi(pr1);
+    d[0] = s00 * g0[0] + s01 * g1[0];
+    d[1] = s00 * g0[1] + s01 * g1[1];
+    d[2] = s10 * g0[2] + s11 * g1[2];
+    d[3] = s10 * g0[3] + s11 * g1[3];
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+#endif
+}
 
 // Small-batch (<= 32 tokens) int8 GEMM over the repacked Q8_0 / Q6_K weight (`wq` int8
 // [M][K] + `wd` f16 scale per 32) — the register-direct design of
@@ -10644,6 +10955,9 @@ __global__ void __launch_bounds__(64)
     // format, so the lane that decodes an A chunk is the one that consumes it: its rows'
     // minimums stay in its registers), folded with -dmin.
     constexpr bool MM2 = RAW && RW::MM2;
+    // S16 (Q6_K): two k16 MMAs a sub-block, their dots combined with the rows' per-16 scale
+    // pairs (Ds holds them, packed; the chunk's d stays in each lane's registers, ddq).
+    constexpr bool S16 = RAW && RW::S16;
     // The block's two warps' slabs: [fragment][sub-block][chunk gid*4 + (t4 ^ sub)][16 B].
     __shared__ __align__(16) signed char Ws[WB][RF * 4 * 512];
     // RAW: the slab rows' sub-block scales, decoded with the weights.
@@ -10741,11 +11055,12 @@ rsl_reg_sk_seg:
     constexpr int CLWIN = CLLEAD ? CLSTEP + 2 : CLSTEP;
     constexpr int CLPH = (RW::QK == 32 || RW::K5) ? 0 : FMT == RSL_GEN_IQ4_XS ? 8 : 12;
     constexpr int CLP = CL ? (CLPH + CLWIN + 15) / 16 : 1; // 16-byte pieces a row a step
+    static_assert(CLP <= 32, "CL piece key holds 5 bits of piece index");
     __shared__ __align__(16) unsigned char Rs[CL ? WB : 1][CL ? 32 * 16 * CLP : 16];
     [[maybe_unused]] unsigned char *rs = &Rs[CL ? wy : 0][0];
     [[maybe_unused]] uint4 pc[CLP];
-    // Piece j: (its row's byte offset from the warp's first row) << 4 | its piece in the row;
-    // -1 past M.
+    // Piece j: (its row's byte offset from the warp's first row) << 5 | its piece in the row (up to
+    // 32 a row: Q8_0's 272-byte step is 17); -1 past M.
     [[maybe_unused]] int pk[CLP];
     constexpr int PD = (RAW && FMT == RSL_GEN_IQ4_XS && CF <= 2 && !CL) ? 2 : 1; // chunks in flight
     // FSC (the SPLIT formats, Q3_K / Q2_K, whose chunk has ONE fold scale a row): a chunk's
@@ -10756,7 +11071,9 @@ rsl_reg_sk_seg:
     // 32.0, 24: 60.9 / 64.6 / 42.5 -> 58.2 / 61.6 / 41.2; Q3_K within 2%. NOT Q2_K at two
     // fragments: nvcc rescheduled that one (168 -> 142 registers) and it lost 14% (50.5 ->
     // 57.6). RSL_FSC_PERRF=0 builds three fragments without it (A/B).
-    constexpr bool FSC = RAW && RW::SPLIT && !RW::AFF && !(MM2 && CF == 2) && (!PERRF || RSL_FSC_PERRF);
+    // (S16 always: its Ds holds the per-16 scale pairs, and its d is applied here alone.)
+    constexpr bool FSC = RAW && RW::SPLIT && !RW::AFF &&
+                         (RW::S16 || (!(MM2 && CF == 2) && (!PERRF || RSL_FSC_PERRF)));
     unsigned int rv[RAW ? NR : 1][RW::NW];
     [[maybe_unused]] unsigned int rv2[RAW ? NR : 1][RW::NW];
     // Loader role: row lr of each 4, bytes lc*16 — lanes 0..3 / 4..7 of each 8 two rows' first
@@ -10776,7 +11093,7 @@ rsl_reg_sk_seg:
     // Loader: row wrow0 + i*4 + lr, weights [c*128 + lc*16, +16) of chunk c.
     const signed char *lb = wq + (size_t)(wrow0 + lr) * K + lc * 16;
     const size_t lstr = (size_t)K * 4;
-    const signed char *xqb = xq + (size_t)gid * K + t4 * 8; // B operand: token cf*8 + gid
+    const signed char *xqb = xq + (size_t)gid * K + (S16 ? t4 * 4 : t4 * 8); // B: token cf*8 + gid
     const int fx = t4 * 2 * spr;                             // fold tokens: cf*8 + t4*2 + j
 
     float cacc[RF][CF][4];
@@ -10800,7 +11117,7 @@ rsl_reg_sk_seg:
 #pragma unroll
         for (int j = 0; j < CLP; ++j)
             if (pk[j] >= 0) {
-                const int ro = (pk[j] >> 4) + w0, k16 = (pk[j] & 15) << 4;
+                const int ro = (pk[j] >> 5) + w0, k16 = (pk[j] & 31) << 4;
                 if (CLPH == 0 || k16 < (ro & 15) + CLWIN) {
                     const unsigned char *p = wwb + ((ro & ~15) + k16);
                     if constexpr (CLA)
@@ -10815,7 +11132,7 @@ rsl_reg_sk_seg:
 #pragma unroll
         for (int j = 0; j < CLP; ++j) {
             const int i = j * 32 + lane, r = i / CLP, k = i - r * CLP;
-            pk[j] = (wrow0 + r < M) ? ((r * (int)rbytes) << 4) | k : -1;
+            pk[j] = (wrow0 + r < M) ? ((r * (int)rbytes) << 5) | k : -1;
             if constexpr (!CLA) pc[j] = make_uint4(0u, 0u, 0u, 0u);
         }
         if (c0 < c1) cl_load(c0 >> 1);
@@ -10889,7 +11206,7 @@ rsl_reg_sk_seg:
 #pragma unroll
             for (int cf = 0; cf < CF; ++cf) {
                 x.hb[sub][cf] = (cf * 8 + gid < N)
-                                    ? rsl_ldx_i2(xqb + (size_t)(cf * 8) * K + (size_t)g * 32)
+                                    ? rsl_ldb<S16>(xqb + (size_t)(cf * 8) * K + (size_t)g * 32)
                                     : make_int2(0, 0);
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
@@ -10915,6 +11232,7 @@ rsl_reg_sk_seg:
         float4 dq[NR], mq[NR];
         [[maybe_unused]] unsigned int mmw[NR]; // MM2: the rows' group minimums (rsl_w8raw_mm2)
         [[maybe_unused]] float mmn[NR];        // MM2: each row's -dmin
+        [[maybe_unused]] float ddq[NR];        // S16: each row's d (the chunk's fold scale)
         // FSC: the chunk's unscaled folds (and MM2's minimum dots').
         [[maybe_unused]] float pacc[FSC ? RF : 1][FSC ? CF : 1][4];
         [[maybe_unused]] float pacc2[(FSC && MM2) ? RF : 1][(FSC && MM2) ? CF : 1][4];
@@ -10943,7 +11261,13 @@ rsl_reg_sk_seg:
                 const float s0 = rsl_w8raw_decode<FMT>(rvc[rf * 2], ch * 4 + t4, a0, itab, G3s);
                 const float s1 =
                     rsl_w8raw_decode<FMT>(rvc[rf * 2 + 1], ch * 4 + t4, a1, itab, G3s);
-                if constexpr (RW::SPLIT) {
+                if constexpr (S16) {
+                    // octet t4 of each sub-block into its k16 operands' lanes
+#pragma unroll
+                    for (int jj = 0; jj < 4; ++jj)
+                        rsl_w8raw_s16_store([&](int t) { return wsa(rf, jj, gid, t); }, t4,
+                                            a0[2 * jj], a1[2 * jj], a0[2 * jj + 1], a1[2 * jj + 1]);
+                } else if constexpr (RW::SPLIT) {
                     // octet t4 of each of the chunk's four sub-blocks (one fold scale)
 #pragma unroll
                     for (int jj = 0; jj < 4; ++jj)
@@ -10954,8 +11278,18 @@ rsl_reg_sk_seg:
                     for (int t = 0; t < 4; ++t)
                         *wsa(rf, t4, gid, t) = make_uint4(a0[2 * t], a1[2 * t], a0[2 * t + 1], a1[2 * t + 1]);
                 }
-                dsw[(gid + rf * 16) * 4 + t4] = s0;
-                dsw[(gid + rf * 16 + 8) * 4 + t4] = s1;
+                if constexpr (S16) {
+                    // sub-block t4's scale pair of each row; the chunk's d stays here
+                    dsw[(gid + rf * 16) * 4 + t4] =
+                        __uint_as_float(rsl_w8raw_sc16<FMT>(rvc[rf * 2], ch * 4 + t4));
+                    dsw[(gid + rf * 16 + 8) * 4 + t4] =
+                        __uint_as_float(rsl_w8raw_sc16<FMT>(rvc[rf * 2 + 1], ch * 4 + t4));
+                    ddq[rf * 2] = s0;
+                    ddq[rf * 2 + 1] = s1;
+                } else {
+                    dsw[(gid + rf * 16) * 4 + t4] = s0;
+                    dsw[(gid + rf * 16 + 8) * 4 + t4] = s1;
+                }
                 if constexpr (AFF) {
                     dmw[(gid + rf * 16) * 4 + t4] = rsl_w8raw_min<FMT>(rvc[rf * 2], ch * 4 + t4);
                     dmw[(gid + rf * 16 + 8) * 4 + t4] =
@@ -11077,7 +11411,7 @@ rsl_reg_sk_seg:
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf) {
                     bq[cf] = (cf * 8 + gid < N)
-                                 ? rsl_ldx_i2(xqb + (size_t)(cf * 8) * K + (size_t)g * 32)
+                                 ? rsl_ldb<S16>(xqb + (size_t)(cf * 8) * K + (size_t)g * 32)
                                  : make_int2(0, 0);
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
@@ -11111,6 +11445,13 @@ rsl_reg_sk_seg:
                 for (int rf = 0; rf < RF; ++rf) {
                     const uint4 af = *wsa(rf, sub, gid, t4);
                     int d[CF][4];
+                    if constexpr (S16) {
+                        const unsigned int p0 = __float_as_uint(dw_g[rf * 2]),
+                                           p1 = __float_as_uint(dw_g[rf * 2 + 1]);
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            rsl_mma_s16(d[cf], af, bq[cf].x, bq[cf].y, p0, p1);
+                    } else {
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
                         asm volatile(
@@ -11119,6 +11460,7 @@ rsl_reg_sk_seg:
                             : "=r"(d[cf][0]), "=r"(d[cf][1]), "=r"(d[cf][2]), "=r"(d[cf][3])
                             : "r"(af.x), "r"(af.y), "r"(af.z), "r"(af.w), "r"(bq[cf].x),
                               "r"(bq[cf].y), "r"(zr));
+                    }
                     if ((DPF || DPFC) && sub == 0 && rf == 0) dep0 = d[0][0];
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
@@ -11171,6 +11513,19 @@ rsl_reg_sk_seg:
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf) af[rf] = *wsa(rf, sub, gid, t4);
                 const int zr = 0;
+                if constexpr (S16) {
+#pragma unroll
+                    for (int rf = 0; rf < RF; ++rf) {
+                        const float4 v0 = dq[rf * 2], v1 = dq[rf * 2 + 1];
+                        const unsigned int p0 = __float_as_uint(
+                            sub == 0 ? v0.x : sub == 1 ? v0.y : sub == 2 ? v0.z : v0.w);
+                        const unsigned int p1 = __float_as_uint(
+                            sub == 0 ? v1.x : sub == 1 ? v1.y : sub == 2 ? v1.z : v1.w);
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            rsl_mma_s16(d[rf][cf], af[rf], bq[cf].x, bq[cf].y, p0, p1);
+                    }
+                } else {
 #pragma unroll
                 for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
@@ -11182,6 +11537,7 @@ rsl_reg_sk_seg:
                               "=r"(d[rf][cf][3])
                             : "r"(af[rf].x), "r"(af[rf].y), "r"(af[rf].z), "r"(af[rf].w),
                               "r"(bq[cf].x), "r"(bq[cf].y), "r"(zr));
+                }
                 if constexpr (MM2) {
 #pragma unroll
                     for (int rf = 0; rf < RF; ++rf) {
@@ -11256,7 +11612,8 @@ rsl_reg_sk_seg:
                 for (int cf = 0; cf < CF; ++cf)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        cacc[rf][cf][e] += pacc[rf][cf][e] * dq[rf * 2 + (e >> 1)].x;
+                        cacc[rf][cf][e] +=
+                            pacc[rf][cf][e] * (S16 ? ddq[rf * 2 + (e >> 1)] : dq[rf * 2 + (e >> 1)].x);
                         if constexpr (MM2)
                             cacc[rf][cf][e] += pacc2[rf][cf][e] * mmn[rf * 2 + (e >> 1)];
                     }
@@ -11895,6 +12252,26 @@ static bool rsl_q80_int8_path_on() {
     }
     return on != 0;
 }
+// Q8_0 / Q6_K prefill on the RAW-BLOCK int8 kernels (RSL_W8_Q80 / RSL_W8_Q6K: the register-
+// direct kernel to 32 tokens, the warp-specialized one past that, each decoding the GGUF blocks
+// as it stages) instead of over a repacked int8 copy of the weight: the copy was a second
+// resident set of every Q8_0 / Q6_K matrix (Qwen3-4B Q4_K_M: 502 MiB of VRAM for its Q6_K
+// tensors; a Q8_0 model doubled). RUSTLLAMA_GEMM_Q80_RAW=0 / RUSTLLAMA_GEMM_Q6K_RAW=0 keep the
+// repack. Not under the forced-off `small_reg` switch: the parity probes' reference run takes
+// the staged kernels over the repack (and Q6_K's repack re-quantizes: the raw path is the
+// exact one). K % 256 (Q6_K: % 512, whole super-block pairs a row), the weight word-aligned.
+static bool rsl_w8_raw_repl_on(int fmt, const void *w, int K) {
+    static int q80 = -1, q6k = -1;
+    if (q80 < 0) {
+        const char *e = std::getenv("RUSTLLAMA_GEMM_Q80_RAW");
+        q80 = (e && e[0] == '0') ? 0 : 1;
+        const char *e2 = std::getenv("RUSTLLAMA_GEMM_Q6K_RAW");
+        q6k = (e2 && e2[0] == '0') ? 0 : 1;
+    }
+    if ((fmt == RSL_W8_Q80 ? q80 : q6k) == 0 || g_gemm_small_reg == 0) return false;
+    if ((K % rsl_w8raw_kmod(fmt)) != 0 || (((size_t)w) & 7) != 0) return false;
+    return true;
+}
 
 extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
                                           const float *x, float *out, int M, int K,
@@ -11911,6 +12288,13 @@ extern "C" int rsl_cuda_gemm_q8_0_w8a8_tc(rsl_cuda_stream *s, const void *w,
     dim3 qb(32, 8);
     dim3 qg((unsigned)((ne / 32 + 7) / 8));
     rsl_q4k_quant(s, x, ne, false);
+    // The raw-block kernels where they apply: no repack is built (rsl_w8_raw_repl_on).
+    if (rsl_q80_int8_path_on() && rsl_w8_raw_repl_on(RSL_W8_Q80, w, K)) {
+        int cc = 0, sms = 0;
+        rsl_dev_caps(s->device, &cc, &sms);
+        if (cc >= 8 && rsl_gemm_int8_raw<RSL_W8_Q80>(s, w, out, M, K, N) == 0)
+            return rsl_cuda_check("rsl_cuda_gemm_q8_0_w8a8_tc");
+    }
     dim3 block(32, RSL_Q4K_TC_WARPS);
     dim3 grid((unsigned)((M + RSL_Q4K_TC_BM - 1) / RSL_Q4K_TC_BM),
               (unsigned)((N + RSL_Q4K_TC_BN - 1) / RSL_Q4K_TC_BN));
@@ -12883,10 +13267,22 @@ __global__ void __launch_bounds__(12 * 32, 1)
                 for (int jp = 0; jp < NP; ++jp) {
                     const int rA = prow(2 * jp), f16 = rA & ~15, g = rA & 7;
                     unsigned int a0[8], a1[8];
-                    dsc[rA * 4 + bq] =
-                        rsl_w8raw_decode<FMT>(rv[2 * jp], r * 4 + bq, a0, itab, G3s);
-                    dsc[(rA + 8) * 4 + bq] =
+                    const float sA = rsl_w8raw_decode<FMT>(rv[2 * jp], r * 4 + bq, a0, itab, G3s);
+                    const float sB =
                         rsl_w8raw_decode<FMT>(rv[2 * jp + 1], r * 4 + bq, a1, itab, G3s);
+                    if constexpr (RW::S16) {
+                        // sub-block bq's per-16 scale pair of each row (packed); d where the
+                        // minimums go
+                        dsc[rA * 4 + bq] =
+                            __uint_as_float(rsl_w8raw_sc16<FMT>(rv[2 * jp], r * 4 + bq));
+                        dsc[(rA + 8) * 4 + bq] =
+                            __uint_as_float(rsl_w8raw_sc16<FMT>(rv[2 * jp + 1], r * 4 + bq));
+                        dmn[rA * 4 + bq] = sA;
+                        dmn[(rA + 8) * 4 + bq] = sB;
+                    } else {
+                        dsc[rA * 4 + bq] = sA;
+                        dsc[(rA + 8) * 4 + bq] = sB;
+                    }
                     if constexpr (RW::AFF || RW::MM2) {
                         dmn[rA * 4 + bq] = rsl_w8raw_min<FMT>(rv[2 * jp], r * 4 + bq);
                         dmn[(rA + 8) * 4 + bq] = rsl_w8raw_min<FMT>(rv[2 * jp + 1], r * 4 + bq);
@@ -12901,7 +13297,17 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                 rsl_w8raw_mm2<FMT>(rv[2 * jp + 1], r * 4 + bq);
                         }
                     }
-                    if constexpr (RW::SPLIT) {
+                    if constexpr (RW::S16) {
+                        // octet bq of each sub-block into its k16 operands' lanes' chunks
+#pragma unroll
+                        for (int jj = 0; jj < 4; ++jj)
+                            rsl_w8raw_s16_store(
+                                [&](int t) {
+                                    return reinterpret_cast<uint4 *>(buf + (jj * BM + f16) * 32 +
+                                                                     (g * 4 + (t ^ jj)) * 16);
+                                },
+                                bq, a0[2 * jj], a1[2 * jj], a0[2 * jj + 1], a1[2 * jj + 1]);
+                    } else if constexpr (RW::SPLIT) {
                         // octet bq of each of the round's four sub-blocks (one fold scale)
 #pragma unroll
                         for (int jj = 0; jj < 4; ++jj)
@@ -12974,6 +13380,9 @@ __global__ void __launch_bounds__(12 * 32, 1)
             // MM2 (Q2_K): the second MMA a sub-block — A the rows' 16-weight group minimums
             // (the producers' [row][half] words), folded with -dmin (dmn, as AFF's minimums).
             constexpr bool MM2 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MM2;
+            // S16 (Q6_K): two k16 MMAs a sub-block combined with the rows' per-16 scale pairs
+            // (dws, packed), folded with the rows' d (dmn).
+            constexpr bool S16 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::S16;
             const float *xfx = reinterpret_cast<const float *>(buf + LW + LB + LX);
             const float *dmn = dws + LD / 4;
             [[maybe_unused]] unsigned int mwr[RF][2];
@@ -13001,7 +13410,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
                     xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + wtok0 + cf * 8 + t4 * 2) * 2);
                 float2 mg[RF][2];
                 float4 xf4[CF];
-                if (AFF || MM2) {
+                if (AFF || MM2 || S16) {
 #pragma unroll
                     for (int rf = 0; rf < RF; ++rf) {
                         const int rr = frow(rf) + gid;
@@ -13044,10 +13453,28 @@ __global__ void __launch_bounds__(12 * 32, 1)
                         }
                     }
 #pragma unroll
-                    for (int cf = 0; cf < CF; ++cf)
-                        bb[cf] = *reinterpret_cast<const uint2 *>(
-                            Bs + (sl * BN + wtok0 + cf * 8 + gid) * 32 + t4 * 8);
+                    for (int cf = 0; cf < CF; ++cf) {
+                        const signed char *bp = Bs + (sl * BN + wtok0 + cf * 8 + gid) * 32;
+                        if constexpr (S16)
+                            bb[cf] = make_uint2(*reinterpret_cast<const unsigned int *>(bp + t4 * 4),
+                                                *reinterpret_cast<const unsigned int *>(bp + 16 + t4 * 4));
+                        else
+                            bb[cf] = *reinterpret_cast<const uint2 *>(bp + t4 * 8);
+                    }
                     int d[RF][CF][4];
+                    if constexpr (S16) {
+#pragma unroll
+                        for (int rf = 0; rf < RF; ++rf) {
+                            const uint4 af = make_uint4(aq[rf][0], aq[rf][1], aq[rf][2], aq[rf][3]);
+                            const unsigned int p0 =
+                                __float_as_uint(sub ? dg[rf][0].y : dg[rf][0].x);
+                            const unsigned int p1 =
+                                __float_as_uint(sub ? dg[rf][1].y : dg[rf][1].x);
+#pragma unroll
+                            for (int cf = 0; cf < CF; ++cf)
+                                rsl_mma_s16(d[rf][cf], af, (int)bb[cf].x, (int)bb[cf].y, p0, p1);
+                        }
+                    } else {
 #pragma unroll
                     for (int rf = 0; rf < RF; ++rf)
 #pragma unroll
@@ -13059,6 +13486,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                   "=r"(d[rf][cf][3])
                                 : "r"(aq[rf][0]), "r"(aq[rf][1]), "r"(aq[rf][2]), "r"(aq[rf][3]),
                                   "r"(bb[cf].x), "r"(bb[cf].y), "r"(zr));
+                    }
                     [[maybe_unused]] int d2[MM2 ? RF : 1][MM2 ? CF : 1][4];
                     if constexpr (MM2) {
 #pragma unroll
@@ -13084,7 +13512,9 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #pragma unroll
                             for (int e = 0; e < 4; ++e) {
                                 const int gsel = e >> 1, tsel = e & 1;
-                                const float dw_g = sub ? dg[rf][gsel].y : dg[rf][gsel].x;
+                                // (S16: the row's d — dmn, the same for the round's sub-blocks)
+                                const float dw_g = S16 ? mg[rf][gsel].x
+                                                       : (sub ? dg[rf][gsel].y : dg[rf][gsel].x);
                                 const float xscl_t = tsel ? (sub ? xs4[cf].w : xs4[cf].z)
                                                           : (sub ? xs4[cf].y : xs4[cf].x);
                                 cacc[rf][cf][e] += xscl_t * dw_g * (float)d[rf][cf][e];
@@ -13730,6 +14160,19 @@ extern "C" int rsl_cuda_gemm_q6_k_via_q8_0(rsl_cuda_stream *s, const void *w,
     if (!s || !w || !x || !out || M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0)
         return -1;
     cudaSetDevice(s->device);
+    // The raw-block kernels where they apply (rsl_w8_raw_repl_on): exact Q6_K (its per-16
+    // scales through two k16 MMAs a sub-block), no repack built.
+    if (rsl_w8_raw_repl_on(RSL_W8_Q6K, w, K)) {
+        int cc = 0, sms = 0;
+        rsl_dev_caps(s->device, &cc, &sms);
+        if (cc >= 8) {
+            const size_t ne = (size_t)N * K, nsub = ne / 32;
+            if (rsl_q4k_ensure_scratch(s, ne, nsub, 0) != 0) return -2;
+            rsl_q4k_quant(s, x, ne, false);
+            if (rsl_gemm_int8_raw<RSL_W8_Q6K>(s, w, out, M, K, N) == 0)
+                return rsl_cuda_check("rsl_cuda_gemm_q6_k_via_q8_0");
+        }
+    }
     // Look up / build the cached Q6_K -> (wq int8 + wd f16 per-32) repack, keyed by
     // the Q6_K weight device ptr. Built ONCE; reused every call — so the hot path is
     // just the activation quant + the GEMM kernel (NOT the full Q8_0 launcher, whose
@@ -16439,11 +16882,22 @@ extern "C" int rsl_cuda_add_rmsnorm_ks_f32(rsl_cuda_stream *s, float *hidden, co
     return rsl_cuda_add_rmsnorm_f32(s, hidden, branch, w, y_norm, n_rows, d, eps);
 }
 
-// RoPE (mirrors rsl_rope_usm): rotate the (j, j+half) pair of each head
-// by angle = pos * inv_freq[j]. qk is [n_heads, head_dim]; inv_freq is
+// The two elements of a head that RoPE pair j rotates: HALF-SPLIT (j, j + half) — the
+// NeoX layout, and the llama family's q / k rows once reordered at load — or, with `il`,
+// INTERLEAVED (2j, 2j + 1): those rows as an interleaved-RoPE GGUF stores them, kept that
+// way where every backend that runs the model rotates them natively (no reordered copy).
+// Pair j turns by pos * inv_freq[j] in both, so the two layouts hold the same values,
+// permuted within each head.
+__device__ __forceinline__ int rsl_rope_lo(int j, int il) { return il ? 2 * j : j; }
+__device__ __forceinline__ int rsl_rope_hi(int j, int half, int il) {
+    return il ? 2 * j + 1 : j + half;
+}
+
+// RoPE (mirrors rsl_rope_usm): rotate the (j, j+half) pair of each head — (2j, 2j+1) with
+// `il` — by angle = pos * inv_freq[j]. qk is [n_heads, head_dim]; inv_freq is
 // [head_dim/2] precomputed inverse frequencies. One thread per (head, j).
 __global__ void rope_f32_kernel(float *qk, int n_heads, int head_dim, int pos,
-                                const float *inv_freq) {
+                                const float *inv_freq, int il) {
     int half = head_dim / 2;
     int total = n_heads * half;
     int flat = blockIdx.x * blockDim.x + threadIdx.x;
@@ -16453,21 +16907,22 @@ __global__ void rope_f32_kernel(float *qk, int n_heads, int head_dim, int pos,
     float angle = (float)pos * inv_freq[j];
     float c = cosf(angle), si = sinf(angle);
     int base = head * head_dim;
-    float x0 = qk[base + j];
-    float x1 = qk[base + j + half];
-    qk[base + j] = x0 * c - x1 * si;
-    qk[base + j + half] = x0 * si + x1 * c;
+    const int lo = base + rsl_rope_lo(j, il), hi = base + rsl_rope_hi(j, half, il);
+    float x0 = qk[lo];
+    float x1 = qk[hi];
+    qk[lo] = x0 * c - x1 * si;
+    qk[hi] = x0 * si + x1 * c;
 }
 
 extern "C" int rsl_cuda_rope_f32(rsl_cuda_stream *s, float *qk, int n_heads,
-                                 int head_dim, int pos, const float *inv_freq) {
+                                 int head_dim, int pos, const float *inv_freq, int il) {
     if (!s || !qk || !inv_freq || n_heads <= 0 || head_dim <= 0 ||
         (head_dim % 2) != 0)
         return -1;
     cudaSetDevice(s->device);
     int total = n_heads * (head_dim / 2);
     int t = 128, b = (total + t - 1) / t;
-    rope_f32_kernel<<<b, t, 0, s->stream>>>(qk, n_heads, head_dim, pos, inv_freq);
+    rope_f32_kernel<<<b, t, 0, s->stream>>>(qk, n_heads, head_dim, pos, inv_freq, il);
     return rsl_cuda_check("rsl_cuda_rope_f32");
 }
 
@@ -16477,7 +16932,7 @@ extern "C" int rsl_cuda_rope_f32(rsl_cuda_stream *s, float *qk, int n_heads,
 // replays, not the node), instead of a host-baked `int pos`. Numerically
 // identical to rope_f32_kernel at pos == d_pos[0].
 __global__ void rope_f32_dpos_kernel(float *qk, int n_heads, int head_dim,
-                                     const int *d_pos, const float *inv_freq) {
+                                     const int *d_pos, const float *inv_freq, int il) {
     int pos = d_pos[0];
     int half = head_dim / 2;
     int total = n_heads * half;
@@ -16488,15 +16943,16 @@ __global__ void rope_f32_dpos_kernel(float *qk, int n_heads, int head_dim,
     float angle = (float)pos * inv_freq[j];
     float c = cosf(angle), si = sinf(angle);
     int base = head * head_dim;
-    float x0 = qk[base + j];
-    float x1 = qk[base + j + half];
-    qk[base + j] = x0 * c - x1 * si;
-    qk[base + j + half] = x0 * si + x1 * c;
+    const int lo = base + rsl_rope_lo(j, il), hi = base + rsl_rope_hi(j, half, il);
+    float x0 = qk[lo];
+    float x1 = qk[hi];
+    qk[lo] = x0 * c - x1 * si;
+    qk[hi] = x0 * si + x1 * c;
 }
 
 extern "C" int rsl_cuda_rope_f32_dpos(rsl_cuda_stream *s, float *qk, int n_heads,
                                       int head_dim, const int *d_pos,
-                                      const float *inv_freq) {
+                                      const float *inv_freq, int il) {
     if (!s || !qk || !inv_freq || !d_pos || n_heads <= 0 || head_dim <= 0 ||
         (head_dim % 2) != 0)
         return -1;
@@ -16504,7 +16960,7 @@ extern "C" int rsl_cuda_rope_f32_dpos(rsl_cuda_stream *s, float *qk, int n_heads
     int total = n_heads * (head_dim / 2);
     int t = 128, b = (total + t - 1) / t;
     rope_f32_dpos_kernel<<<b, t, 0, s->stream>>>(qk, n_heads, head_dim, d_pos,
-                                                 inv_freq);
+                                                 inv_freq, il);
     return rsl_cuda_check("rsl_cuda_rope_f32_dpos");
 }
 
@@ -16516,7 +16972,7 @@ extern "C" int rsl_cuda_rope_f32_dpos(rsl_cuda_stream *s, float *qk, int n_heads
 // kernel, so numerics match rope_f32 at n_rows=1, base_pos=pos.
 __global__ void rope_rows_f32_kernel(float *qk, int n_heads, int head_dim,
                                      int base_pos, int n_rows,
-                                     const float *inv_freq) {
+                                     const float *inv_freq, int il) {
     int half = head_dim / 2;
     int per_row = n_heads * half;
     long total = (long)n_rows * per_row;
@@ -16529,15 +16985,16 @@ __global__ void rope_rows_f32_kernel(float *qk, int n_heads, int head_dim,
     float angle = (float)(base_pos + row) * inv_freq[j];
     float c = cosf(angle), si = sinf(angle);
     long base = ((long)row * n_heads + head) * head_dim;
-    float x0 = qk[base + j];
-    float x1 = qk[base + j + half];
-    qk[base + j] = x0 * c - x1 * si;
-    qk[base + j + half] = x0 * si + x1 * c;
+    const long lo = base + rsl_rope_lo(j, il), hi = base + rsl_rope_hi(j, half, il);
+    float x0 = qk[lo];
+    float x1 = qk[hi];
+    qk[lo] = x0 * c - x1 * si;
+    qk[hi] = x0 * si + x1 * c;
 }
 
 extern "C" int rsl_cuda_rope_rows_f32(rsl_cuda_stream *s, float *qk, int n_heads,
                                       int head_dim, int base_pos, int n_rows,
-                                      const float *inv_freq) {
+                                      const float *inv_freq, int il) {
     if (!s || !qk || !inv_freq || n_heads <= 0 || head_dim <= 0 || n_rows <= 0 ||
         base_pos < 0 || (head_dim % 2) != 0)
         return -1;
@@ -16546,7 +17003,7 @@ extern "C" int rsl_cuda_rope_rows_f32(rsl_cuda_stream *s, float *qk, int n_heads
     int t = 128;
     int b = (int)((total + t - 1) / t);
     rope_rows_f32_kernel<<<b, t, 0, s->stream>>>(qk, n_heads, head_dim, base_pos,
-                                                 n_rows, inv_freq);
+                                                 n_rows, inv_freq, il);
     return rsl_cuda_check("rsl_cuda_rope_rows_f32");
 }
 
@@ -16563,9 +17020,48 @@ extern "C" int rsl_cuda_rope_rows_f32(rsl_cuda_stream *s, float *qk, int n_heads
 //  * `x * inv * w`, then the rotation `x0*c - x1*s` / `x0*s + x1*c` with the pair
 //    (j, j + 64) held by lanes L and L ^ 16, written exactly as rope_rows_f32_kernel does.
 // `w` == nullptr skips the norm (RoPE only).
+// RoPE of one head_dim-128 row held as a float4 a lane (elements 4·lane .. 4·lane + 3) at
+// position `pos`. Half-split: pair (j, j + 64) sits in lanes L and L ^ 16 (one shuffle a
+// component). Interleaved (`il`): pairs (2j, 2j + 1) are each lane's (x, y) and (z, w), at
+// frequencies inv_freq[2·lane] and [2·lane + 1] — no shuffle. `il` is a kernel argument,
+// uniform across the warp, so the shuffles stay converged.
+__device__ __forceinline__ float4 rsl_rope_w128(const float4 v, const int lane,
+                                                const float *__restrict__ inv_freq,
+                                                const float pos, const int il) {
+    if (il) {
+        const float2 f = reinterpret_cast<const float2 *>(inv_freq)[lane];
+        const float a0 = pos * f.x, a1 = pos * f.y;
+        const float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        return make_float4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0, v.z * c1 - v.w * s1,
+                           v.z * s1 + v.w * c1);
+    }
+    float4 o;
+    o.x = __shfl_xor_sync(0xffffffffu, v.x, 16);
+    o.y = __shfl_xor_sync(0xffffffffu, v.y, 16);
+    o.z = __shfl_xor_sync(0xffffffffu, v.z, 16);
+    o.w = __shfl_xor_sync(0xffffffffu, v.w, 16);
+    const bool lo = lane < 16; // holds x0 (j < 64); its partner holds x1
+    const float4 f = reinterpret_cast<const float4 *>(inv_freq)[lane & 15];
+    float own[4] = {v.x, v.y, v.z, v.w}, oth[4] = {o.x, o.y, o.z, o.w};
+    const float fr[4] = {f.x, f.y, f.z, f.w};
+    float res[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float angle = pos * fr[i];
+        const float c = cosf(angle), si = sinf(angle);
+        const float x0 = lo ? own[i] : oth[i];
+        const float x1 = lo ? oth[i] : own[i];
+        const float r0 = x0 * c - x1 * si;
+        const float r1 = x0 * si + x1 * c;
+        res[i] = lo ? r0 : r1;
+    }
+    return make_float4(res[0], res[1], res[2], res[3]);
+}
+
 __global__ void qk_norm_rope_rows_w128_kernel(float *__restrict__ qk, const float *__restrict__ w,
                                               int n_heads, int base_pos, int n_rows,
-                                              const float *__restrict__ inv_freq, float eps) {
+                                              const float *__restrict__ inv_freq, float eps,
+                                              int il) {
     const int wr = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (wr >= n_rows * n_heads) return;
@@ -16590,28 +17086,7 @@ __global__ void qk_norm_rope_rows_w128_kernel(float *__restrict__ qk, const floa
         v.z = v.z * inv * wv.z;
         v.w = v.w * inv * wv.w;
     }
-    float4 o;
-    o.x = __shfl_xor_sync(0xffffffffu, v.x, 16);
-    o.y = __shfl_xor_sync(0xffffffffu, v.y, 16);
-    o.z = __shfl_xor_sync(0xffffffffu, v.z, 16);
-    o.w = __shfl_xor_sync(0xffffffffu, v.w, 16);
-    const bool lo = lane < 16; // holds x0 (j < 64); its partner holds x1
-    const float4 f = reinterpret_cast<const float4 *>(inv_freq)[lane & 15];
-    const float pos = (float)(base_pos + row);
-    float own[4] = {v.x, v.y, v.z, v.w}, oth[4] = {o.x, o.y, o.z, o.w};
-    const float fr[4] = {f.x, f.y, f.z, f.w};
-    float res[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float angle = pos * fr[i];
-        const float c = cosf(angle), si = sinf(angle);
-        const float x0 = lo ? own[i] : oth[i];
-        const float x1 = lo ? oth[i] : own[i];
-        const float r0 = x0 * c - x1 * si;
-        const float r1 = x0 * si + x1 * c;
-        res[i] = lo ? r0 : r1;
-    }
-    *p = make_float4(res[0], res[1], res[2], res[3]);
+    *p = rsl_rope_w128(v, lane, inv_freq, (float)(base_pos + row), il);
 }
 
 // q/k per-head norm (w != nullptr) + batched RoPE of the prefill block. head_dim 128 takes
@@ -16619,7 +17094,8 @@ __global__ void qk_norm_rope_rows_w128_kernel(float *__restrict__ qk, const floa
 // kernels it replaces, in the same order.
 extern "C" int rsl_cuda_qk_norm_rope_rows_f32(rsl_cuda_stream *s, float *qk, const float *w,
                                               int n_heads, int head_dim, int base_pos,
-                                              int n_rows, const float *inv_freq, float eps) {
+                                              int n_rows, const float *inv_freq, float eps,
+                                              int il) {
     if (!s || !qk || !inv_freq || n_heads <= 0 || head_dim <= 0 || n_rows <= 0 ||
         base_pos < 0 || (head_dim % 2) != 0)
         return -1;
@@ -16635,7 +17111,7 @@ extern "C" int rsl_cuda_qk_norm_rope_rows_f32(rsl_cuda_stream *s, float *qk, con
     if (fused && head_dim == 128 && al16) {
         const long rows = (long)n_rows * n_heads;
         qk_norm_rope_rows_w128_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(
-            qk, w, n_heads, base_pos, n_rows, inv_freq, eps);
+            qk, w, n_heads, base_pos, n_rows, inv_freq, eps, il);
         return rsl_cuda_check("rsl_cuda_qk_norm_rope_rows_f32");
     }
     if (w)
@@ -16644,7 +17120,7 @@ extern "C" int rsl_cuda_qk_norm_rope_rows_f32(rsl_cuda_stream *s, float *qk, con
     int t = 128;
     int b = (int)((total + t - 1) / t);
     rope_rows_f32_kernel<<<b, t, 0, s->stream>>>(qk, n_heads, head_dim, base_pos, n_rows,
-                                                 inv_freq);
+                                                 inv_freq, il);
     return rsl_cuda_check("rsl_cuda_qk_norm_rope_rows_f32");
 }
 
@@ -16661,7 +17137,7 @@ extern "C" int rsl_cuda_qk_norm_rope_rows_f32(rsl_cuda_stream *s, float *qk, con
 __global__ void qk_norm_rope_f32_kernel(float *buf, const float *w,
                                         const float *inv_freq, int n_heads,
                                         int head_dim, int base_pos, int n_rows,
-                                        float eps, __half *kmirror, int max_ctx) {
+                                        float eps, __half *kmirror, int max_ctx, int il) {
     int idx = blockIdx.x; // row * n_heads + head
     int row = idx / n_heads;
     if (row >= n_rows) return;
@@ -16686,15 +17162,16 @@ __global__ void qk_norm_rope_f32_kernel(float *buf, const float *w,
     for (int j = threadIdx.x; j < half; j += blockDim.x) {
         float angle = (float)(base_pos + row) * inv_freq[j];
         float c = cosf(angle), si = sinf(angle);
-        float x0 = rowp[j];
-        float x1 = rowp[j + half];
+        const int lo = rsl_rope_lo(j, il), hi = rsl_rope_hi(j, half, il);
+        float x0 = rowp[lo];
+        float x1 = rowp[hi];
         float r0 = x0 * c - x1 * si;
         float r1 = x0 * si + x1 * c;
-        rowp[j] = r0;
-        rowp[j + half] = r1;
+        rowp[lo] = r0;
+        rowp[hi] = r1;
         if (mrow) {
-            mrow[j] = __float2half(r0);
-            mrow[j + half] = __float2half(r1);
+            mrow[lo] = __float2half(r0);
+            mrow[hi] = __float2half(r1);
         }
     }
 }
@@ -16703,7 +17180,7 @@ extern "C" int rsl_cuda_qk_norm_rope_f32(rsl_cuda_stream *s, float *buf,
                                          const float *w, const float *inv_freq,
                                          int n_heads, int head_dim, int base_pos,
                                          int n_rows, float eps, void *kmirror,
-                                         int max_ctx) {
+                                         int max_ctx, int il) {
     if (!s || !buf || !w || !inv_freq || n_heads <= 0 || head_dim <= 0 ||
         n_rows <= 0 || base_pos < 0 || (head_dim % 2) != 0 || head_dim > 2048)
         return -1;
@@ -16714,7 +17191,7 @@ extern "C" int rsl_cuda_qk_norm_rope_f32(rsl_cuda_stream *s, float *buf,
     int b = n_rows * n_heads;
     qk_norm_rope_f32_kernel<<<b, 256, 0, s->stream>>>(buf, w, inv_freq, n_heads, head_dim,
                                                       base_pos, n_rows, eps,
-                                                      (__half *)kmirror, max_ctx);
+                                                      (__half *)kmirror, max_ctx, il);
     return rsl_cuda_check("rsl_cuda_qk_norm_rope_f32");
 }
 
@@ -16728,7 +17205,7 @@ __device__ __forceinline__ void qk_norm_rope_dpos_head(float *rowp, const float 
                                                        const float *inv_freq, int head,
                                                        int head_dim, const int *d_pos,
                                                        float eps, __half *kmirror,
-                                                       int max_ctx) {
+                                                       int max_ctx, int il) {
     int half = head_dim / 2;
     __shared__ float sh[256];
     float local = 0.f;
@@ -16750,15 +17227,16 @@ __device__ __forceinline__ void qk_norm_rope_dpos_head(float *rowp, const float 
     for (int j = threadIdx.x; j < half; j += blockDim.x) {
         float angle = (float)pos * inv_freq[j];
         float c = cosf(angle), si = sinf(angle);
-        float x0 = rowp[j];
-        float x1 = rowp[j + half];
+        const int lo = rsl_rope_lo(j, il), hi = rsl_rope_hi(j, half, il);
+        float x0 = rowp[lo];
+        float x1 = rowp[hi];
         float r0 = x0 * c - x1 * si;
         float r1 = x0 * si + x1 * c;
-        rowp[j] = r0;
-        rowp[j + half] = r1;
+        rowp[lo] = r0;
+        rowp[hi] = r1;
         if (mrow) {
-            mrow[j] = __float2half(r0);
-            mrow[j + half] = __float2half(r1);
+            mrow[lo] = __float2half(r0);
+            mrow[hi] = __float2half(r1);
         }
     }
 }
@@ -16766,11 +17244,11 @@ __device__ __forceinline__ void qk_norm_rope_dpos_head(float *rowp, const float 
 __global__ void qk_norm_rope_f32_dpos_kernel(float *buf, const float *w,
                                              const float *inv_freq, int n_heads,
                                              int head_dim, const int *d_pos, float eps,
-                                             __half *kmirror, int max_ctx) {
+                                             __half *kmirror, int max_ctx, int il) {
     int head = blockIdx.x;
     if (head >= n_heads) return;
     qk_norm_rope_dpos_head(buf + (size_t)head * head_dim, w, inv_freq, head, head_dim, d_pos,
-                           eps, kmirror, max_ctx);
+                           eps, kmirror, max_ctx, il);
 }
 
 // The decode step's whole q/k/v post-projection step in ONE launch: blocks [0, n_heads)
@@ -16782,17 +17260,17 @@ __global__ void qkv_norm_rope_scatter_dpos_kernel(float *q, float *k, const floa
                                                   const float *inv_freq, int n_heads,
                                                   int n_kv_heads, int head_dim,
                                                   const int *d_pos, float eps, __half *kmirror,
-                                                  __half *vmirror, int max_ctx) {
+                                                  __half *vmirror, int max_ctx, int il) {
     const int b = blockIdx.x;
     if (b < n_heads) {
         qk_norm_rope_dpos_head(q + (size_t)b * head_dim, qw, inv_freq, b, head_dim, d_pos, eps,
-                               nullptr, max_ctx);
+                               nullptr, max_ctx, il);
         return;
     }
     const int h = b - n_heads;
     if (h < n_kv_heads) {
         qk_norm_rope_dpos_head(k + (size_t)h * head_dim, kw, inv_freq, h, head_dim, d_pos, eps,
-                               kmirror, max_ctx);
+                               kmirror, max_ctx, il);
         return;
     }
     const int hv = h - n_kv_heads;
@@ -16807,7 +17285,7 @@ extern "C" int rsl_cuda_qkv_norm_rope_scatter_dpos(rsl_cuda_stream *s, float *q,
                                                    const float *kw, const float *inv_freq,
                                                    int n_heads, int n_kv_heads, int head_dim,
                                                    const int *d_pos, float eps, void *kmirror,
-                                                   void *vmirror, int max_ctx) {
+                                                   void *vmirror, int max_ctx, int il) {
     if (!s || !q || !k || !v || !qw || !kw || !inv_freq || !d_pos || !kmirror || !vmirror ||
         n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || (head_dim % 2) != 0 ||
         head_dim > 2048 || max_ctx <= 0)
@@ -16815,7 +17293,7 @@ extern "C" int rsl_cuda_qkv_norm_rope_scatter_dpos(rsl_cuda_stream *s, float *q,
     cudaSetDevice(s->device);
     qkv_norm_rope_scatter_dpos_kernel<<<n_heads + 2 * n_kv_heads, 256, 0, s->stream>>>(
         q, k, v, qw, kw, inv_freq, n_heads, n_kv_heads, head_dim, d_pos, eps,
-        (__half *)kmirror, (__half *)vmirror, max_ctx);
+        (__half *)kmirror, (__half *)vmirror, max_ctx, il);
     return rsl_cuda_check("rsl_cuda_qkv_norm_rope_scatter_dpos");
 }
 
@@ -16827,7 +17305,8 @@ extern "C" int rsl_cuda_qkv_norm_rope_scatter_dpos(rsl_cuda_stream *s, float *q,
 __global__ void qkv_rope_scatter_dpos_kernel(float *q, float *k, const float *v,
                                              const float *inv_freq, int n_heads,
                                              int n_kv_heads, int head_dim, const int *d_pos,
-                                             __half *kmirror, __half *vmirror, int max_ctx) {
+                                             __half *kmirror, __half *vmirror, int max_ctx,
+                                             int il) {
     const int b = blockIdx.x;
     const int pos = d_pos[0];
     const int half = head_dim / 2;
@@ -16839,15 +17318,16 @@ __global__ void qkv_rope_scatter_dpos_kernel(float *q, float *k, const float *v,
         for (int j = threadIdx.x; j < half; j += blockDim.x) {
             float angle = (float)pos * inv_freq[j];
             float c = cosf(angle), si = sinf(angle);
-            float x0 = rowp[j];
-            float x1 = rowp[j + half];
+            const int lo = rsl_rope_lo(j, il), hi = rsl_rope_hi(j, half, il);
+            float x0 = rowp[lo];
+            float x1 = rowp[hi];
             float r0 = x0 * c - x1 * si;
             float r1 = x0 * si + x1 * c;
-            rowp[j] = r0;
-            rowp[j + half] = r1;
+            rowp[lo] = r0;
+            rowp[hi] = r1;
             if (mrow) {
-                mrow[j] = __float2half(r0);
-                mrow[j + half] = __float2half(r1);
+                mrow[lo] = __float2half(r0);
+                mrow[hi] = __float2half(r1);
             }
         }
         return;
@@ -16863,7 +17343,7 @@ extern "C" int rsl_cuda_qkv_rope_scatter_dpos(rsl_cuda_stream *s, float *q, floa
                                               const float *v, const float *inv_freq,
                                               int n_heads, int n_kv_heads, int head_dim,
                                               const int *d_pos, void *kmirror, void *vmirror,
-                                              int max_ctx) {
+                                              int max_ctx, int il) {
     if (!s || !q || !k || !v || !inv_freq || !d_pos || !kmirror || !vmirror || n_heads <= 0 ||
         n_kv_heads <= 0 || head_dim <= 0 || (head_dim % 2) != 0 || max_ctx <= 0)
         return -1;
@@ -16871,7 +17351,7 @@ extern "C" int rsl_cuda_qkv_rope_scatter_dpos(rsl_cuda_stream *s, float *q, floa
     const int threads = head_dim <= 128 ? 64 : 128;
     qkv_rope_scatter_dpos_kernel<<<n_heads + 2 * n_kv_heads, threads, 0, s->stream>>>(
         q, k, v, inv_freq, n_heads, n_kv_heads, head_dim, d_pos, (__half *)kmirror,
-        (__half *)vmirror, max_ctx);
+        (__half *)vmirror, max_ctx, il);
     return rsl_cuda_check("rsl_cuda_qkv_rope_scatter_dpos");
 }
 
@@ -16879,13 +17359,13 @@ extern "C" int rsl_cuda_qk_norm_rope_f32_dpos(rsl_cuda_stream *s, float *buf,
                                               const float *w, const float *inv_freq,
                                               int n_heads, int head_dim,
                                               const int *d_pos, float eps, void *kmirror,
-                                              int max_ctx) {
+                                              int max_ctx, int il) {
     if (!s || !buf || !w || !inv_freq || !d_pos || n_heads <= 0 || head_dim <= 0 ||
         (head_dim % 2) != 0 || head_dim > 2048)
         return -1;
     cudaSetDevice(s->device);
     qk_norm_rope_f32_dpos_kernel<<<n_heads, 256, 0, s->stream>>>(
-        buf, w, inv_freq, n_heads, head_dim, d_pos, eps, (__half *)kmirror, max_ctx);
+        buf, w, inv_freq, n_heads, head_dim, d_pos, eps, (__half *)kmirror, max_ctx, il);
     return rsl_cuda_check("rsl_cuda_qk_norm_rope_f32_dpos");
 }
 
@@ -17115,7 +17595,8 @@ __global__ void qkv_post_w128_kernel(const RslQkvKs kp, float *__restrict__ q, c
                                      const float *__restrict__ inv_freq, void *__restrict__ km,
                                      void *__restrict__ vm, int mf16, void *__restrict__ ks,
                                      void *__restrict__ vs, int sf16, int n_new, int n_heads,
-                                     int n_kv_heads, int max_ctx, int base_pos, float eps) {
+                                     int n_kv_heads, int max_ctx, int base_pos, float eps,
+                                     int il) {
     const int wr = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int nq = n_new * n_heads, nkv = n_new * n_kv_heads;
@@ -17172,28 +17653,7 @@ __global__ void qkv_post_w128_kernel(const RslQkvKs kp, float *__restrict__ q, c
             val.z = val.z * inv * wv.z;
             val.w = val.w * inv * wv.w;
         }
-        float4 o;
-        o.x = __shfl_xor_sync(0xffffffffu, val.x, 16);
-        o.y = __shfl_xor_sync(0xffffffffu, val.y, 16);
-        o.z = __shfl_xor_sync(0xffffffffu, val.z, 16);
-        o.w = __shfl_xor_sync(0xffffffffu, val.w, 16);
-        const bool lo = lane < 16; // holds x0 (j < 64); its partner holds x1
-        const float4 f = reinterpret_cast<const float4 *>(inv_freq)[lane & 15];
-        const float pos = (float)(base_pos + row);
-        float own[4] = {val.x, val.y, val.z, val.w}, oth[4] = {o.x, o.y, o.z, o.w};
-        const float fr[4] = {f.x, f.y, f.z, f.w};
-        float res[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float angle = pos * fr[i];
-            const float c = cosf(angle), si = sinf(angle);
-            const float x0 = lo ? own[i] : oth[i];
-            const float x1 = lo ? oth[i] : own[i];
-            const float r0 = x0 * c - x1 * si;
-            const float r1 = x0 * si + x1 * c;
-            res[i] = lo ? r0 : r1;
-        }
-        val = make_float4(res[0], res[1], res[2], res[3]);
+        val = rsl_rope_w128(val, lane, inv_freq, (float)(base_pos + row), il);
     }
     if (kind == 0) {
         reinterpret_cast<float4 *>(q + (size_t)r * 128)[lane] = val;
@@ -17217,7 +17677,7 @@ extern "C" int rsl_cuda_qkv_post_f32(rsl_cuda_stream *s, float *q, const float *
                                      const float *inv_freq, void *km, void *vm, int mf16,
                                      void *ks, void *vs, int sf16, int n_new, int n_heads,
                                      int n_kv_heads, int head_dim, int max_ctx, int base_pos,
-                                     float eps) {
+                                     float eps, int il) {
     if (!s) return -1;
     cudaSetDevice(s->device);
     if (!q || !k || !v || !inv_freq || !km || !vm || n_new <= 0 || n_heads <= 0 ||
@@ -17272,7 +17732,7 @@ extern "C" int rsl_cuda_qkv_post_f32(rsl_cuda_stream *s, float *q, const float *
     const long rows = (long)n_new * (n_heads + 2 * n_kv_heads);
     qkv_post_w128_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(
         kp, q, k, v, qw, kw, qb, kb, vb, inv_freq, km, vm, mf16, ks, vs, sf16, n_new, n_heads,
-        n_kv_heads, max_ctx, base_pos, eps);
+        n_kv_heads, max_ctx, base_pos, eps, il);
     return rsl_cuda_check("rsl_cuda_qkv_post_f32");
 }
 

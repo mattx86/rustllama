@@ -5793,6 +5793,7 @@ pub fn measure_cacheblend_ratio(
             let mut scratch =
                 KvCache::new_with_dtype_no_ring(&model.cfg, c.len().max(1), KvDtype::F32);
             let _ = model.forward_prefill_batched_f32(c, 0, &mut scratch);
+            scratch.sync_host();
             placements.push(ChunkPlacement {
                 offset: off,
                 snapshot: Arc::new(scratch.snapshot_prefix(c.len())),

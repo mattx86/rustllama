@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -42,6 +42,7 @@ pub mod history;
 mod image_url;
 mod ollama;
 mod rag;
+pub mod reasoning;
 mod rerank;
 mod result_cache;
 // Byte budget of the embedding / rerank result caches (`[server].result_cache_mb`).
@@ -747,7 +748,36 @@ impl Drop for EngineHandle {
         if let (Some(s), Some(id)) = (self.scheduler.take(), self.request_id.take()) {
             s.complete(id);
         }
-        self.pending.fetch_sub(1, Ordering::AcqRel);
+        // Heap trim once the server goes quiet: the model's last in-flight request just
+        // finished, so give the heap pages the requests' transient buffers left behind
+        // back to the OS (`trim_host_heap`; Qwen3-4B after two 677-token requests: host
+        // anon 624 -> 366 MB). Not right away: a request finishing within the next two
+        // seconds (another client's, a chat's next turn) postpones it, so back-to-back
+        // requests do not fault their buffers' pages in again each time. Off this async
+        // thread, one waiter at a time.
+        static TRIM_WAITING: AtomicBool = AtomicBool::new(false);
+        static COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+        COMPLETIONS.fetch_add(1, Ordering::AcqRel);
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1
+            && !TRIM_WAITING.swap(true, Ordering::AcqRel)
+        {
+            let spawned = std::thread::Builder::new()
+                .name("heap-trim".into())
+                .spawn(|| {
+                    loop {
+                        let seen = COMPLETIONS.load(Ordering::Acquire);
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        if COMPLETIONS.load(Ordering::Acquire) == seen {
+                            break;
+                        }
+                    }
+                    rustllama_engine::trim_host_heap();
+                    TRIM_WAITING.store(false, Ordering::Release);
+                });
+            if spawned.is_err() {
+                TRIM_WAITING.store(false, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -4470,7 +4500,13 @@ async fn unload_model(State(state): State<AppState>, Json(req): Json<UnloadReque
             // blocking pool so Eject returns in milliseconds. Only the last
             // Arc holder pays the teardown; in-flight requests keep their
             // clone alive until they finish, then drop it off this path too.
-            tokio::task::spawn_blocking(move || drop(removed));
+            // Then sweep the tensor-dedup table: its weak entries for the dropped
+            // weights would otherwise keep their (owned) allocations resident.
+            tokio::task::spawn_blocking(move || {
+                drop(removed);
+                rustllama_engine::dedup_sweep();
+                rustllama_engine::trim_host_heap();
+            });
             Json(UnloadResponse {
                 unloaded: req.model,
             })

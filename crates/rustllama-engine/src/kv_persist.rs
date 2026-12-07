@@ -25,8 +25,11 @@ use rustllama_models::llama_arch::{
 use crate::expert_cache::{fingerprint, Fingerprint};
 use crate::prefix_cache::{fnv1a64, PrefixCachePool, PrefixSnapshot};
 
-/// Sidecar magic + format version (bump on layout change).
-const MAGIC: &[u8; 8] = b"RLKV\x01\0\0\0";
+/// Sidecar magic + format version (bump on layout change). 2: the header also records
+/// the K rows' RoPE pair layout (`LlamaConfig::rope_interleaved`): a llama-family model
+/// whose q / k rows keep their interleaved layout writes K that a half-split load of the
+/// same file cannot attend over, and the reverse.
+const MAGIC: &[u8; 8] = b"RLKV\x02\0\0\0";
 
 /// Where a model's KV-persistence sidecar lives: `<gguf path>.rlkv`.
 pub fn rlkv_path(model_path: &Path) -> PathBuf {
@@ -253,6 +256,7 @@ pub fn save_pool(
     n_layers: usize,
     n_kv_heads: usize,
     head_dim: usize,
+    rope_interleaved: bool,
     cap_bytes: u64,
 ) -> std::io::Result<usize> {
     let path = rlkv_path(model_path);
@@ -270,6 +274,7 @@ pub fn save_pool(
     push_u32(&mut buf, n_layers as u32);
     push_u32(&mut buf, n_kv_heads as u32);
     push_u32(&mut buf, head_dim as u32);
+    push_u32(&mut buf, rope_interleaved as u32);
     let count_off = buf.len();
     push_u32(&mut buf, 0); // patched below
 
@@ -315,6 +320,7 @@ pub fn load_pool(
     expect_layers: usize,
     expect_kv_heads: usize,
     expect_head_dim: usize,
+    expect_rope_interleaved: bool,
 ) -> Option<Vec<PrefixSnapshot>> {
     let path = rlkv_path(model_path);
     let bytes = std::fs::read(&path).ok()?;
@@ -341,7 +347,12 @@ pub fn load_pool(
     let n_layers = r.u32()? as usize;
     let n_kv_heads = r.u32()? as usize;
     let head_dim = r.u32()? as usize;
-    if n_layers != expect_layers || n_kv_heads != expect_kv_heads || head_dim != expect_head_dim {
+    let rope_interleaved = r.u32()? != 0;
+    if n_layers != expect_layers
+        || n_kv_heads != expect_kv_heads
+        || head_dim != expect_head_dim
+        || rope_interleaved != expect_rope_interleaved
+    {
         tracing::info!(
             path = %path.display(),
             "kv persist sidecar has a different KV geometry; ignoring"
@@ -404,7 +415,7 @@ mod tests {
 
     fn fill_kv(kv: &mut KvCache, seq_len: usize, base: f32) {
         kv.seq_len = seq_len;
-        for layer in kv.layers.iter_mut() {
+        for layer in kv.layers.host().iter_mut() {
             if let KvLayer::F32 { k, v } = layer {
                 for (i, x) in k.iter_mut().enumerate() {
                     *x = base + i as f32 * 0.01;
@@ -444,9 +455,9 @@ mod tests {
         pool.insert_snapshot(anchor);
         assert_eq!(pool.len(), 2);
 
-        let n = save_pool(&model, &pool, 2, 2, 4, 64 * 1024 * 1024).unwrap();
+        let n = save_pool(&model, &pool, 2, 2, 4, false, 64 * 1024 * 1024).unwrap();
         assert_eq!(n, 2);
-        let loaded = load_pool(&model, 2, 2, 4).expect("load back");
+        let loaded = load_pool(&model, 2, 2, 4, false).expect("load back");
         assert_eq!(loaded.len(), 2);
         let anchor_back = loaded
             .iter()
@@ -472,10 +483,10 @@ mod tests {
         let mut pool = PrefixCachePool::new(4);
         fill_kv(&mut live, 3, 1.0);
         pool.snapshot_and_insert(vec![1, 2, 3], &live);
-        save_pool(&model, &pool, 2, 2, 4, 64 * 1024 * 1024).unwrap();
+        save_pool(&model, &pool, 2, 2, 4, false, 64 * 1024 * 1024).unwrap();
         // Change the model file → fingerprint mismatch.
         std::fs::write(&model, b"different-model-bytes!").unwrap();
-        assert!(load_pool(&model, 2, 2, 4).is_none());
+        assert!(load_pool(&model, 2, 2, 4, false).is_none());
         let _ = std::fs::remove_file(rlkv_path(&model));
     }
 
@@ -487,9 +498,19 @@ mod tests {
         let mut pool = PrefixCachePool::new(4);
         fill_kv(&mut live, 3, 1.0);
         pool.snapshot_and_insert(vec![1, 2, 3], &live);
-        save_pool(&model, &pool, 2, 2, 4, 64 * 1024 * 1024).unwrap();
-        assert!(load_pool(&model, 3, 2, 4).is_none(), "layer count differs");
-        assert!(load_pool(&model, 2, 4, 4).is_none(), "kv heads differ");
+        save_pool(&model, &pool, 2, 2, 4, false, 64 * 1024 * 1024).unwrap();
+        assert!(
+            load_pool(&model, 3, 2, 4, false).is_none(),
+            "layer count differs"
+        );
+        assert!(
+            load_pool(&model, 2, 4, 4, false).is_none(),
+            "kv heads differ"
+        );
+        assert!(
+            load_pool(&model, 2, 2, 4, true).is_none(),
+            "rope pair layout differs"
+        );
         let _ = std::fs::remove_file(rlkv_path(&model));
     }
 
@@ -508,9 +529,9 @@ mod tests {
         // (k len 8 + 256B + v len 8 + 256B) + dn(4) + checksum(8)
         // ≈ 1116 B; header 48 B → one snapshot ≈ 1164 B total, two
         // ≈ 2280 B.
-        let n = save_pool(&model, &pool, 2, 2, 4, 2000).unwrap();
+        let n = save_pool(&model, &pool, 2, 2, 4, false, 2000).unwrap();
         assert_eq!(n, 1, "cap must limit to one snapshot");
-        let loaded = load_pool(&model, 2, 2, 4).expect("one survives");
+        let loaded = load_pool(&model, 2, 2, 4, false).expect("one survives");
         assert_eq!(loaded.len(), 1);
         // Most-recently-used first: entry [2;8] was inserted last.
         assert_eq!(loaded[0].ids, vec![2; 8]);
@@ -554,9 +575,9 @@ mod tests {
         fill_kv(&mut live, 7, 3.0);
         pool.snapshot_and_insert(vec![10, 11, 12, 13, 14, 15, 16], &live);
         // "Mid-session checkpoint": write now, before the engine would drop.
-        let n = save_pool(&model, &pool, 2, 2, 4, 64 * 1024 * 1024).unwrap();
+        let n = save_pool(&model, &pool, 2, 2, 4, false, 64 * 1024 * 1024).unwrap();
         assert_eq!(n, 1);
-        let loaded = load_pool(&model, 2, 2, 4).expect("reload the checkpoint");
+        let loaded = load_pool(&model, 2, 2, 4, false).expect("reload the checkpoint");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].ids, vec![10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(loaded[0].kv.prefix_len, 7);
@@ -576,10 +597,10 @@ mod tests {
         let mut pool = PrefixCachePool::new(4);
         fill_kv(&mut live, 3, 1.0);
         pool.snapshot_and_insert(vec![1, 2, 3], &live);
-        save_pool(&model, &pool, 2, 2, 4, 64 * 1024 * 1024).unwrap();
+        save_pool(&model, &pool, 2, 2, 4, false, 64 * 1024 * 1024).unwrap();
         assert!(rlkv_path(&model).exists());
         pool.clear();
-        let n = save_pool(&model, &pool, 2, 2, 4, 64 * 1024 * 1024).unwrap();
+        let n = save_pool(&model, &pool, 2, 2, 4, false, 64 * 1024 * 1024).unwrap();
         assert_eq!(n, 0);
         assert!(
             !rlkv_path(&model).exists(),

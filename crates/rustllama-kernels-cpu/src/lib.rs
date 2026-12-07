@@ -12827,6 +12827,30 @@ pub fn rope_shift_inplace(x: &mut [f32], n_heads: usize, head_dim: usize, shift:
     rope_apply_cs(x, n_heads, head_dim, half, cs);
 }
 
+/// [`rope_shift_inplace`] for rows rotated INTERLEAVED (pairs `(2i, 2i + 1)`): the same
+/// angles, the context shift of a llama-family model whose q / k rows kept their stored
+/// layout.
+pub fn rope_shift_interleaved_inplace(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    shift: i32,
+    theta: f32,
+) {
+    debug_assert_eq!(x.len(), n_heads * head_dim);
+    debug_assert_eq!(head_dim % 2, 0);
+    let half = head_dim / 2;
+    let s = shift as f32;
+    let cs: Vec<f32> = (0..half)
+        .flat_map(|i| {
+            let freq = 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32);
+            let p = s * freq;
+            [p.cos(), p.sin()]
+        })
+        .collect();
+    rope_apply_cs_interleaved(x, n_heads, head_dim, half, &cs);
+}
+
 /// Shared cos/sin → rotate dispatch for the NeoX RoPE variants (AVX2 → NEON →
 /// scalar). `cs` is the interleaved `[cos0,sin0,cos1,sin1,…]` slab. Public so a caller
 /// holding a position's slab already (the model's per-position cache) rotates by it
@@ -13012,6 +13036,52 @@ pub fn rope_inplace_interleaved(
             x[base + 2 * i + 1] = x0 * sin + x1 * cos;
         }
     }
+}
+
+/// [`rope_apply_cs`] for INTERLEAVED pairs: pair `i` of each head is `(2i, 2i + 1)`, turned
+/// by `cs[2i]` / `cs[2i + 1]` (cos / sin) — the slab the half-split kernels take, so the
+/// result is exactly theirs on rows reordered half-split, permuted back. The llama
+/// family's q / k rows as their GGUFs store them.
+pub fn rope_apply_cs_interleaved(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    half: usize,
+    cs: &[f32],
+) {
+    debug_assert_eq!(x.len(), n_heads * head_dim);
+    debug_assert_eq!(cs.len(), 2 * half);
+    debug_assert!(2 * half <= head_dim);
+    for head in x.chunks_exact_mut(head_dim) {
+        let pairs = head[..2 * half].as_chunks_mut::<2>().0;
+        for (pair, &[cos, sin]) in pairs.iter_mut().zip(cs.as_chunks::<2>().0) {
+            let [x0, x1] = *pair;
+            pair[0] = x0 * cos - x1 * sin;
+            pair[1] = x0 * sin + x1 * cos;
+        }
+    }
+}
+
+/// [`rope_inplace_neox_invfreq`] for INTERLEAVED pairs `(2i, 2i + 1)`: the same angles
+/// (`pos * inv_freq[i]`, a scaled or frequency-factored table) on the stored layout.
+pub fn rope_inplace_interleaved_invfreq(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: u32,
+    inv_freq: &[f32],
+) {
+    debug_assert_eq!(head_dim % 2, 0);
+    let half = head_dim / 2;
+    debug_assert_eq!(inv_freq.len(), half);
+    let cs: Vec<f32> = inv_freq[..half]
+        .iter()
+        .flat_map(|&f| {
+            let p = pos as f32 * f;
+            [p.cos(), p.sin()]
+        })
+        .collect();
+    rope_apply_cs_interleaved(x, n_heads, head_dim, half, &cs);
 }
 
 /// Numerically-stable in-place softmax over the slice.
@@ -16982,6 +17052,52 @@ unsafe fn gqa_attention_one_step_q8_0_avx2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Interleaved RoPE on rows as an interleaved-RoPE GGUF stores them equals the
+    /// half-split kernels on the same rows reordered half-split (row j·half + i <- 2i + j),
+    /// bit for bit, both from the cos / sin slab and from an inverse-frequency table.
+    #[test]
+    fn rope_interleaved_matches_half_split_on_reordered_rows() {
+        let (n_heads, hd, pos) = (3usize, 16usize, 37u32);
+        let half = hd / 2;
+        let x: Vec<f32> = (0..n_heads * hd)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0)
+            .collect();
+        let inv: Vec<f32> = (0..half)
+            .map(|i| 1.0 / 10000f32.powf(2.0 * i as f32 / hd as f32) * (1.0 + i as f32 / 7.0))
+            .collect();
+        let cs: Vec<f32> = inv
+            .iter()
+            .flat_map(|&f| {
+                let p = pos as f32 * f;
+                [p.cos(), p.sin()]
+            })
+            .collect();
+        // Half-split position n of a head holds stored element 2·(n % half) + n / half.
+        let to_half = |v: &[f32]| -> Vec<f32> {
+            v.chunks(hd)
+                .flat_map(|h| (0..hd).map(move |n| h[2 * (n % half) + n / half]))
+                .collect()
+        };
+        let mut want = to_half(&x);
+        rope_inplace_neox_scalar(&mut want, n_heads, hd, half, &cs);
+        let mut got = x.clone();
+        rope_apply_cs_interleaved(&mut got, n_heads, hd, half, &cs);
+        assert_eq!(to_half(&got), want);
+        let mut got2 = x.clone();
+        rope_inplace_interleaved_invfreq(&mut got2, n_heads, hd, pos, &inv);
+        assert_eq!(got2, got);
+        // The context shift turns interleaved rows back by the angles the half-split
+        // shift turns the reordered rows by (rope_shift_inplace may take the SIMD
+        // rotate: compare within float rounding).
+        let mut sh_want = to_half(&x);
+        rope_shift_inplace(&mut sh_want, n_heads, hd, -11, 10000.0);
+        let mut sh_got = x.clone();
+        rope_shift_interleaved_inplace(&mut sh_got, n_heads, hd, -11, 10000.0);
+        for (a, b) in to_half(&sh_got).iter().zip(&sh_want) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "{a} vs {b}");
+        }
+    }
 
     /// P16: the parallel-matvec crossover default is the byte-identical
     /// historical Iris-Xe constant (256), and the setter round-trips so the

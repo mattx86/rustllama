@@ -161,6 +161,29 @@ pub struct ChatRequest {
     /// name is a 4xx before generation (never a silent base serve).
     #[serde(default)]
     pub lora: Option<String>,
+    /// Extra chat-template variables (the vLLM / llama.cpp `chat_template_kwargs`):
+    /// `{"enable_thinking": false}` for Qwen3, `{"thinking": true}` for DeepSeek-V3.1,
+    /// … They win over what the reasoning fields below set.
+    #[serde(default)]
+    pub chat_template_kwargs: Option<rustllama_tokenizer::TemplateKwargs>,
+    /// Thinking on / off for a hybrid reasoning model (the Qwen / DashScope API's
+    /// top-level field): the template's `enable_thinking` (and `thinking`).
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    /// OpenAI `reasoning_effort`. `"none"` turns a hybrid model's thinking off; every
+    /// value reaches the template as `reasoning_effort` (gpt-oss reads it).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// llama.cpp `reasoning_format`: `"none"` leaves the thinking span in `content` as
+    /// generated, `"auto"` / `"deepseek"` return it as `reasoning_content`. Default:
+    /// `[server].reasoning_format` (`"auto"`).
+    #[serde(default)]
+    pub reasoning_format: Option<String>,
+    /// Thinking budget in tokens (the Qwen / DashScope API's `thinking_budget`; also
+    /// read as `reasoning_budget`): the engine forces the span closed once it has run
+    /// this long. Negative = unbounded.
+    #[serde(default, alias = "reasoning_budget")]
+    pub thinking_budget: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -509,6 +532,11 @@ pub struct ChatChoice {
 pub struct ChatMessageOut {
     pub role: &'static str,
     pub content: Option<String>,
+    /// A reasoning model's thinking span, apart from `content` (DeepSeek's field, which
+    /// the OpenAI clients that show reasoning read). Absent when the model did not think
+    /// or the request's `reasoning_format` is `"none"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallOut>>,
     /// rustllama extension: parsed SEARCH/REPLACE blocks emitted by the
@@ -944,7 +972,12 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
     // `[image: url]` placeholders inside `content` so text-only models
     // still receive a coherent prompt (real VLM support is a v1.x item).
     let json_msgs = wire_messages_to_json(&req.messages);
-    let prompt = match tokenizer.render_chat_messages_json(&json_msgs, true, Some(&tools_value)) {
+    let prompt = match tokenizer.render_chat_messages_json_with_kwargs(
+        &json_msgs,
+        true,
+        Some(&tools_value),
+        request_template_kwargs(&req).as_ref(),
+    ) {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -954,6 +987,8 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
                 .into_response();
         }
     };
+    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
+    let opened_reasoning = rustllama_tokenizer::reasoning::prompt_opened_reasoning(&prompt);
 
     // Count prompt tokens up-front — the rendered prompt is already in scope.
     let prompt_tokens = tokenizer
@@ -1023,6 +1058,9 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
     // bare-JSON fallbacks) becomes a structured tool_call; the rest
     // becomes content. For `tool_choice: "none"` we skip parsing
     // entirely — the whole output is returned as plain content.
+    // A reasoning model's thinking span comes apart from the answer BEFORE the tool
+    // calls are looked for: a call it only considered while thinking is not one.
+    let (reasoning_content, raw) = split_completion(&raw, split_reasoning, opened_reasoning);
     let (content, tool_calls) = if matches!(tool_choice, ToolChoice::None) {
         let trimmed = raw.trim();
         (
@@ -1070,6 +1108,7 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
             message: ChatMessageOut {
                 role: "assistant",
                 content,
+                reasoning_content,
                 tool_calls,
                 diffs: None,
             },
@@ -1142,7 +1181,12 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
     // `[image: url]` placeholders inside `content` so text-only models
     // still receive a coherent prompt (real VLM support is a v1.x item).
     let json_msgs = wire_messages_to_json(&req.messages);
-    let prompt = match tokenizer.render_chat_messages_json(&json_msgs, true, Some(&tools_value)) {
+    let prompt = match tokenizer.render_chat_messages_json_with_kwargs(
+        &json_msgs,
+        true,
+        Some(&tools_value),
+        request_template_kwargs(&req).as_ref(),
+    ) {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -1152,6 +1196,8 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
                 .into_response();
         }
     };
+    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
+    let opened_reasoning = rustllama_tokenizer::reasoning::prompt_opened_reasoning(&prompt);
 
     let mut sampling = build_sampling_with_base(
         &req,
@@ -1244,6 +1290,7 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
             cancel_guard,
             sampling.max_tokens,
             fingerprint,
+            crate::reasoning::splitter(split_reasoning, opened_reasoning),
         );
         return (
             [("x-rustllama-request-id", id_for_header.as_str())],
@@ -1263,6 +1310,7 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
         cpu_for_stats,
         sampling.max_tokens,
         fingerprint,
+        crate::reasoning::splitter(split_reasoning, opened_reasoning),
     );
     (
         [("x-rustllama-request-id", id_for_header.as_str())],
@@ -1284,6 +1332,7 @@ fn build_sse_stream_with_tools(
     cpu: Option<std::sync::Arc<rustllama_engine::ContiguousEngine>>,
     max_tokens: u32,
     fingerprint: String,
+    mut reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1316,7 +1365,10 @@ fn build_sse_stream_with_tools(
             match item {
                 Ok(tok) => {
                     completion_tokens += 1;
-                    let events = parser.feed(&tok.text);
+                    // The thinking span goes out as `reasoning_content` deltas; only
+                    // the answer reaches the tool-call parser.
+                    let (think, text) = split_token(reasoning.as_mut(), &tok.text);
+                    let events = parser.feed(&text);
                     // Per-token logprobs are attached to the FIRST
                     // Content event the parser produces from this
                     // token, then cleared. Multiple content events
@@ -1330,6 +1382,12 @@ fn build_sse_stream_with_tools(
                         .logprobs
                         .as_ref()
                         .map(|lp| token_logprob_chunk_json(&tok.text, lp, cpu.as_deref()));
+                    if !think.is_empty() {
+                        yield Ok(Event::default().data(
+                            chunk_json_with_fp(&id, created, &model,
+                                       json!({"reasoning_content": think}), None, pending_lp.take(), fp).to_string()
+                        ));
+                    }
                     for ev in events {
                         match ev {
                             StreamEvent::Content(s) if !s.is_empty() => {
@@ -1391,9 +1449,23 @@ fn build_sse_stream_with_tools(
             }
         }
 
-        // Flush any trailing pending content / unterminated tool_call.
+        // Flush any trailing pending content / unterminated tool_call (the
+        // reasoning splitter's held text first: its answer part still goes
+        // through the parser).
         if finish_reason != "error" && finish_reason != "cancelled" {
-            for ev in parser.finish() {
+            let mut tail = Vec::new();
+            if let Some(sp) = reasoning.as_mut() {
+                let d = sp.finish();
+                if !d.reasoning.is_empty() {
+                    yield Ok(Event::default().data(
+                        chunk_json_with_fp(&id, created, &model,
+                                   json!({"reasoning_content": d.reasoning}), None, None, fp).to_string()
+                    ));
+                }
+                tail = parser.feed(&d.content);
+            }
+            tail.extend(parser.finish());
+            for ev in tail {
                 match ev {
                     StreamEvent::Content(s) if !s.is_empty() => {
                         yield Ok(Event::default().data(
@@ -2423,7 +2495,37 @@ fn build_sampling_with_base(req: &ChatRequest, base: SamplingParams) -> Sampling
     if let Some(a) = req.lora.as_ref().filter(|a| !a.trim().is_empty()) {
         s.lora_adapter = Some(a.clone());
     }
+    s.chat_template_kwargs = request_template_kwargs(req);
+    s.reasoning_budget = req
+        .thinking_budget
+        .and_then(|b| u32::try_from(b.min(u32::MAX as i64)).ok());
     s
+}
+
+/// The chat-template variables a request's reasoning fields ask for
+/// ([`crate::reasoning::template_kwargs`]).
+fn request_template_kwargs(req: &ChatRequest) -> Option<rustllama_tokenizer::TemplateKwargs> {
+    crate::reasoning::template_kwargs(
+        req.chat_template_kwargs.clone(),
+        &crate::reasoning::ThinkingRequest::from_openai(
+            req.enable_thinking,
+            req.reasoning_effort.as_deref(),
+        ),
+    )
+}
+
+/// `(reasoning_content, content)` of a whole completion: the thinking span apart when
+/// `split`, else the text as generated.
+fn split_completion(
+    text: &str,
+    split: bool,
+    opened: Option<rustllama_tokenizer::reasoning::ReasoningTags>,
+) -> (Option<String>, String) {
+    if split {
+        rustllama_tokenizer::reasoning::split_reasoning(text, opened)
+    } else {
+        (None, text.to_string())
+    }
 }
 
 /// P11 (chat) — finalize + validate the per-request LoRA selection on
@@ -2702,14 +2804,24 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
     }
     let model = req.model.unwrap_or_else(|| serving.model_id.clone());
     let want_logprobs = sampling.logprobs.is_some();
+    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
     let msgs: Vec<ChatMessage> = match wire_messages_to_engine(req.messages) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let kwargs = sampling.chat_template_kwargs.clone();
+    let opened_reasoning = if split_reasoning {
+        serving
+            .engine
+            .tokenizer_arc()
+            .and_then(|t| crate::reasoning::opened_by_messages(&t, &msgs, kwargs.as_ref()))
+    } else {
+        None
+    };
     let shared_cpu = serving.cpu_engine.clone();
     let prompt_tokens = shared_cpu
         .as_ref()
-        .and_then(|e| e.count_chat_prompt(&msgs).ok())
+        .and_then(|e| e.count_chat_prompt(&msgs, kwargs.as_ref()).ok())
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
     if let Some(max_ctx) = shared_cpu.as_ref().map(|e| e.max_ctx()) {
@@ -2748,10 +2860,13 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
             num_return: req.n.unwrap_or(1).max(1) as usize,
         };
         let msgs_b = msgs.clone();
+        let kwargs_b = kwargs.clone();
         let max_new = sampling.max_tokens;
         let cpu_b = cpu_arc.clone();
         let gen = tokio::task::spawn_blocking(move || -> Result<Vec<(String, u32)>, String> {
-            let prompt_ids = cpu_b.chat_prompt_ids(&msgs_b).map_err(|e| e.to_string())?;
+            let prompt_ids = cpu_b
+                .chat_prompt_ids(&msgs_b, kwargs_b.as_ref())
+                .map_err(|e| e.to_string())?;
             let beams = cpu_b
                 .generate_beam_token_ids(&prompt_ids, max_new, &beam_params)
                 .map_err(|e| e.to_string())?;
@@ -2775,20 +2890,25 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
         let choices: Vec<ChatChoice> = beams
             .iter()
             .enumerate()
-            .map(|(idx, (text, n))| ChatChoice {
-                index: idx as u32,
-                message: ChatMessageOut {
-                    role: "assistant",
-                    content: Some(text.clone()),
-                    tool_calls: None,
-                    diffs: None,
-                },
-                finish_reason: if *n >= sampling.max_tokens {
-                    "length"
-                } else {
-                    "stop"
-                },
-                logprobs: None,
+            .map(|(idx, (text, n))| {
+                let (reasoning_content, content) =
+                    split_completion(text, split_reasoning, opened_reasoning);
+                ChatChoice {
+                    index: idx as u32,
+                    message: ChatMessageOut {
+                        role: "assistant",
+                        content: Some(content),
+                        reasoning_content,
+                        tool_calls: None,
+                        diffs: None,
+                    },
+                    finish_reason: if *n >= sampling.max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    },
+                    logprobs: None,
+                }
             })
             .collect();
         let usage = Usage::new(prompt_tokens, total_completion_tokens)
@@ -2856,6 +2976,8 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
             }
         }
         total_completion_tokens += completion_tokens;
+        let (reasoning_content, content) =
+            split_completion(&content, split_reasoning, opened_reasoning);
 
         let logprobs_out = if want_logprobs {
             Some(ChoiceLogprobs {
@@ -2883,6 +3005,7 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
             message: ChatMessageOut {
                 role: "assistant",
                 content: Some(content),
+                reasoning_content,
                 tool_calls: None,
                 diffs,
             },
@@ -2990,17 +3113,30 @@ async fn chat_stream(state: AppState, req: ChatRequest, sched: ReqSchedule) -> R
         req.response_format.as_ref().map(|r| r.kind.as_str()),
         Some("diff")
     );
+    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
     let msgs: Vec<ChatMessage> = match wire_messages_to_engine(req.messages) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let kwargs = sampling.chat_template_kwargs.as_ref();
+    let reasoning = crate::reasoning::splitter(
+        split_reasoning,
+        if split_reasoning {
+            serving
+                .engine
+                .tokenizer_arc()
+                .and_then(|t| crate::reasoning::opened_by_messages(&t, &msgs, kwargs))
+        } else {
+            None
+        },
+    );
     // Pre-gate prompt-token count via the Arc-shared CPU engine.
     // Tokenizer state is shared across the multi-flight pool, so
     // this is safe to call without holding the gate.
     let shared_cpu = serving.cpu_engine.clone();
     let prompt_tokens = shared_cpu
         .as_ref()
-        .and_then(|e| e.count_chat_prompt(&msgs).ok())
+        .and_then(|e| e.count_chat_prompt(&msgs, kwargs).ok())
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
     if let Some(max_ctx) = shared_cpu.as_ref().map(|e| e.max_ctx()) {
@@ -3053,12 +3189,28 @@ async fn chat_stream(state: AppState, req: ChatRequest, sched: ReqSchedule) -> R
         cancel_guard,
         sampling.max_tokens,
         fingerprint,
+        reasoning,
     );
     (
         [("x-rustllama-request-id", id_for_header.as_str())],
         Sse::new(event_stream).keep_alive(KeepAlive::default()),
     )
         .into_response()
+}
+
+/// One token's text through the request's reasoning splitter: `(thinking, answer)`.
+/// Without a splitter the whole text is answer, borrowed.
+pub(crate) fn split_token<'a>(
+    reasoning: Option<&mut rustllama_tokenizer::reasoning::ReasoningSplitter>,
+    text: &'a str,
+) -> (String, std::borrow::Cow<'a, str>) {
+    match reasoning {
+        Some(sp) => {
+            let d = sp.push(text);
+            (d.reasoning, std::borrow::Cow::Owned(d.content))
+        }
+        None => (String::new(), std::borrow::Cow::Borrowed(text)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3075,6 +3227,7 @@ fn build_sse_stream(
     cancel_guard: crate::CancelGuard,
     max_tokens: u32,
     fingerprint: String,
+    mut reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let fp = fingerprint.as_str();
@@ -3105,37 +3258,62 @@ fn build_sse_stream(
             match item {
                 Ok(tok) => {
                     completion_tokens += 1;
+                    // A reasoning model's thinking span goes out as
+                    // `reasoning_content` deltas (DeepSeek's field) when the
+                    // request splits it; without a splitter `text` IS the
+                    // token's text and every token emits one content chunk,
+                    // as before.
+                    let (think, text) = split_token(reasoning.as_mut(), &tok.text);
                     if let Some(buf) = diff_accum.as_mut() {
-                        buf.push_str(&tok.text);
+                        buf.push_str(&text);
                     }
-                    // Fast path: text-only delta, no logprobs. Builds
-                    // the JSON directly into `chunk_buf` — no
-                    // serde_json `Value` tree, no per-token String
-                    // allocation. Falls through to the serde_json
-                    // path when the caller asked for logprobs (an
-                    // OpenAI option used by eval frameworks, not the
-                    // typical streaming chat client).
-                    if tok.logprobs.is_none() {
+                    // Per-token logprobs ride the token's FIRST chunk; a token
+                    // the splitter held back entirely (a partial tag) still
+                    // emits an empty content chunk to carry them.
+                    let mut lp_json = tok.logprobs.as_ref().map(|lp| {
+                        token_logprob_chunk_json(&tok.text, lp, cpu.as_deref())
+                    });
+                    if !think.is_empty() {
                         chunk_text_delta_into(
-                            &mut chunk_buf, &id, created, &model, &tok.text, fp,
+                            &mut chunk_buf, &id, created, &model, "reasoning_content", &think, fp,
                         );
-                        yield Ok(Event::default().data(chunk_buf.clone()));
-                    } else {
-                        let lp_json = tok.logprobs.as_ref().map(|lp| {
-                            token_logprob_chunk_json(&tok.text, lp, cpu.as_deref())
-                        });
-                        yield Ok(Event::default().data(
-                            chunk_json_with_fp(
-                                &id,
-                                created,
-                                &model,
-                                json!({"content": tok.text}),
-                                None,
-                                lp_json,
-                                fp,
-                            )
-                            .to_string(),
-                        ));
+                        if lp_json.is_none() {
+                            yield Ok(Event::default().data(chunk_buf.clone()));
+                        } else {
+                            yield Ok(Event::default().data(
+                                chunk_json_with_fp(&id, created, &model,
+                                    json!({"reasoning_content": think}), None, lp_json.take(), fp)
+                                .to_string(),
+                            ));
+                        }
+                    }
+                    if !text.is_empty() || reasoning.is_none() || lp_json.is_some() {
+                        // Fast path: text-only delta, no logprobs. Builds
+                        // the JSON directly into `chunk_buf` — no
+                        // serde_json `Value` tree, no per-token String
+                        // allocation. Falls through to the serde_json
+                        // path when the caller asked for logprobs (an
+                        // OpenAI option used by eval frameworks, not the
+                        // typical streaming chat client).
+                        if lp_json.is_none() {
+                            chunk_text_delta_into(
+                                &mut chunk_buf, &id, created, &model, "content", &text, fp,
+                            );
+                            yield Ok(Event::default().data(chunk_buf.clone()));
+                        } else {
+                            yield Ok(Event::default().data(
+                                chunk_json_with_fp(
+                                    &id,
+                                    created,
+                                    &model,
+                                    json!({"content": text}),
+                                    None,
+                                    lp_json,
+                                    fp,
+                                )
+                                .to_string(),
+                            ));
+                        }
                     }
                 }
                 Err(e) => {
@@ -3145,6 +3323,26 @@ fn build_sse_stream(
                     yield Ok(Event::default().data(err.to_string()));
                     finish_reason = "error";
                     break;
+                }
+            }
+        }
+
+        // What the reasoning splitter still holds (a partial tag, trailing
+        // whitespace, an unterminated span).
+        if finish_reason != "error" {
+            if let Some(sp) = reasoning.as_mut() {
+                let d = sp.finish();
+                for (field, text) in [("reasoning_content", d.reasoning), ("content", d.content)] {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if field == "content" {
+                        if let Some(buf) = diff_accum.as_mut() {
+                            buf.push_str(&text);
+                        }
+                    }
+                    chunk_text_delta_into(&mut chunk_buf, &id, created, &model, field, &text, fp);
+                    yield Ok(Event::default().data(chunk_buf.clone()));
                 }
             }
         }
@@ -3242,7 +3440,8 @@ fn chunk_json_with_fp(
 }
 
 /// Fast-path per-token chunk serialization for the common case
-/// (text-content delta, no logprobs, no finish_reason). Builds the
+/// (a text delta — `field` is `"content"` or `"reasoning_content"` — no
+/// logprobs, no finish_reason). Builds the
 /// JSON directly into a caller-owned buffer — no serde_json `Value`
 /// trees, no per-call `String` allocation for the result. Caller
 /// passes a `&mut String` that's reused across all tokens in the
@@ -3258,6 +3457,7 @@ fn chunk_text_delta_into(
     id: &str,
     created: u64,
     model: &str,
+    field: &str,
     text: &str,
     fp: &str,
 ) {
@@ -3269,7 +3469,9 @@ fn chunk_text_delta_into(
     let _ = write!(buf, "{created}");
     buf.push_str(r#","model":""#);
     append_json_escaped(buf, model);
-    buf.push_str(r#"","choices":[{"index":0,"delta":{"content":""#);
+    buf.push_str(r#"","choices":[{"index":0,"delta":{""#);
+    buf.push_str(field);
+    buf.push_str(r#"":""#);
     append_json_escaped(buf, text);
     buf.push_str(r#""},"finish_reason":null}]"#);
     if !fp.is_empty() {
@@ -4051,7 +4253,15 @@ mod tests {
                 fp,
             );
             let mut buf = String::with_capacity(256);
-            chunk_text_delta_into(&mut buf, "chatcmpl-test", 42, "qwen2.5-coder", text, fp);
+            chunk_text_delta_into(
+                &mut buf,
+                "chatcmpl-test",
+                42,
+                "qwen2.5-coder",
+                "content",
+                text,
+                fp,
+            );
             let got: Value = serde_json::from_str(&buf)
                 .unwrap_or_else(|e| panic!("manual JSON did not parse ({e}): {buf}"));
             assert_eq!(
@@ -4940,6 +5150,7 @@ Now the other.
             cancel_guard,
             256,           // max_tokens — high enough to avoid the length-cap branch
             String::new(), // system_fingerprint — empty omits the field
+            None,          // reasoning splitter — the text as generated
         );
         let events: Vec<_> = sse.collect().await;
         // Build a single string of all event payloads so we can match on

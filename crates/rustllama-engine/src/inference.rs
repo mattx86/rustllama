@@ -18,6 +18,7 @@ use rustllama_tokenizer::{ChatMessage as TokChat, Tokenizer};
 use crate::grammar::GrammarMask;
 use crate::kv_backend::KvBackend;
 use crate::prefix_cache::PrefixCachePool;
+use crate::reasoning_budget::ReasoningBudget;
 use crate::sampling::{compute_logprobs, Rng, Sampler};
 use crate::speculative::{
     accept_reject, accept_reject_dispatch, accept_reject_greedy, resolve_self_exit_layer,
@@ -907,6 +908,10 @@ fn hybrid_kv_keep_mask(model: &LlamaModel) -> Option<Vec<bool>> {
 struct EngineState {
     kv_backend: KvBackend,
     last_ids: Vec<u32>,
+    /// `(ids, prompt)` lengths of the last `commit_snapshot`: while `last_ids` is still
+    /// that sequence, its first `prompt` ids were the request's prompt and the rest were
+    /// generated (see `live_prompt_len`).
+    last_commit: (usize, usize),
     /// Prefix cache pool for the `Contiguous` backend — snapshot/LCP reuse
     /// (the contiguous KV has no per-position block addressing). The `Paged`
     /// backends reuse via `apc` (block-level vLLM automatic prefix caching)
@@ -955,6 +960,52 @@ impl EngineState {
         min_reuse: usize,
         prompt_max: usize,
     ) -> usize {
+        self.prepare_prefix_reuse_impl(prompt_u32, enabled, min_reuse, prompt_max, false)
+            .0
+    }
+
+    /// [`Self::prepare_prefix_reuse`] for the FIRST CHUNK of a prompt still being
+    /// tokenized (`drive_generation`). Where that whole chunk matches the live sequence,
+    /// later chunks may match further, so the live sequence is left as it is —
+    /// nothing pooled, nothing truncated — and `(len, true)` comes back: the caller
+    /// extends the match chunk by chunk and calls [`Self::finish_deferred_reuse`] with
+    /// the final length before it forwards anything. Truncating at the chunk boundary
+    /// dropped the rows past it, which a later chunk's match then re-trusted: rows a
+    /// lazy CUDA block had left on the device were gone (the host never had them), and
+    /// the decode re-seeded its mirror from empty host slabs.
+    fn prepare_prefix_reuse_streamed(
+        &mut self,
+        prompt_u32: &[u32],
+        enabled: bool,
+        min_reuse: usize,
+        prompt_max: usize,
+    ) -> (usize, bool) {
+        self.prepare_prefix_reuse_impl(prompt_u32, enabled, min_reuse, prompt_max, true)
+    }
+
+    /// End a deferred reuse ([`Self::prepare_prefix_reuse_streamed`]): the prompt
+    /// matched the live sequence for its first `len` positions. Pools the live
+    /// sequence if that drops enough of it (as the undeferred path does), then
+    /// truncates to `len`.
+    fn finish_deferred_reuse(&mut self, len: usize) {
+        let KvBackend::Contiguous(kv) = &mut self.kv_backend else {
+            return;
+        };
+        let live_prompt = live_prompt_len(&self.last_ids, self.last_commit, kv);
+        if live_prompt.saturating_sub(len) >= PREFIX_REUSE_MIN_TOKENS {
+            stash_live(&mut self.pool, &self.last_ids, kv);
+        }
+        kv.truncate_to(len);
+    }
+
+    fn prepare_prefix_reuse_impl(
+        &mut self,
+        prompt_u32: &[u32],
+        enabled: bool,
+        min_reuse: usize,
+        prompt_max: usize,
+        defer: bool,
+    ) -> (usize, bool) {
         // The Contiguous backend reuses via the snapshot `pool` (below); the
         // Paged backends reuse via the vLLM APC index (`self.apc`) — block-level,
         // content-addressed reuse that revives even a completed request's freed
@@ -974,7 +1025,7 @@ impl EngineState {
                 if !enabled || prompt_max == 0 || page_size == 0 {
                     cache.release(table);
                     self.last_ids.clear();
-                    return 0;
+                    return (0, false);
                 }
                 // Register the just-finished request's full blocks (prompt +
                 // generated tokens, in `last_ids`) against the pages that still
@@ -1004,7 +1055,7 @@ impl EngineState {
                 if !shared_pages.is_empty() {
                     cache.pin_shared_prefix(shared_pages, shared_lcp as u32);
                 }
-                return shared_lcp;
+                return (shared_lcp, false);
             }
         };
         // P2: a contiguous SWA ring cache only physically holds the last
@@ -1025,7 +1076,7 @@ impl EngineState {
                 dn.reset();
             }
             self.last_ids.clear();
-            return 0;
+            return (0, false);
         }
         // Hybrid (DeltaNet) models: the recurrent state has no
         // per-position addressing, so reuse is **anchor-based**
@@ -1055,6 +1106,7 @@ impl EngineState {
                     // C1: drain the resident GPU DeltaNet state to host so the
                     // captured anchor holds the CURRENT state, not a stale copy.
                     self.delta_net_cache.as_mut().unwrap().sync_from_device();
+                    kv.sync_host();
                     let ids = self.last_ids.clone();
                     let dn = self.delta_net_cache.as_ref().unwrap();
                     self.pool.snapshot_and_insert_hybrid(ids, kv, dn);
@@ -1075,19 +1127,18 @@ impl EngineState {
                     .expect("hybrid branch requires a DeltaNetCache");
                 dn.restore(snap.dn.as_ref().expect("anchor entries always carry dn"));
                 self.last_ids = snap.ids.clone();
-                return len;
+                return (len, false);
             }
             if live_exact {
-                kv.seq_len = live_lcp;
-                rustllama_models::accel::attn_kv_mirror_truncate(live_lcp);
-                return live_lcp;
+                kv.truncate_to(live_lcp);
+                return (live_lcp, false);
             }
             kv.reset();
             if let Some(dn) = self.delta_net_cache.as_mut() {
                 dn.reset();
             }
             self.last_ids.clear();
-            return 0;
+            return (0, false);
         }
         // Live (current state) LCP.
         let live_lcp = compute_lcp(prompt_u32, &self.last_ids).min(prompt_max);
@@ -1099,16 +1150,31 @@ impl EngineState {
             Some((i, l)) => (Some(i), l.min(prompt_max)),
             None => (None, 0),
         };
+        // The live sequence is pooled HERE, once this request is about to drop part of
+        // it, not after every request (`commit_snapshot`): kept positions are the live
+        // LCP when it is reused in place, none when a pool entry or a fresh start
+        // replaces it. Worth keeping when at least the reuse minimum of the last
+        // request's PROMPT goes: a dropped generated tail alone is a re-sent prompt (a
+        // retry, a regenerate, a benchmark), whose old completion nothing asks for again.
+        // A streamed prompt whose first chunk matched the live sequence whole: see
+        // `prepare_prefix_reuse_streamed` (the pool / truncate step waits for the
+        // final match).
+        if defer && pool_lcp <= live_lcp && live_lcp >= min_reuse && live_lcp == prompt_max {
+            return (live_lcp, true);
+        }
+        let live_kept = if pool_lcp > live_lcp || live_lcp < min_reuse {
+            0
+        } else {
+            live_lcp
+        };
+        let live_prompt = live_prompt_len(&self.last_ids, self.last_commit, kv);
+        if live_prompt.saturating_sub(live_kept) >= PREFIX_REUSE_MIN_TOKENS {
+            stash_live(&mut self.pool, &self.last_ids, kv);
+        }
 
         if pool_lcp > live_lcp {
-            // The pool has a longer-matching prefix than the live state.
-            // Stash the current live state into the pool (if it's worth
-            // keeping — a non-trivial prefix) so we don't lose it, then
-            // restore the pool's winning entry into the live state.
-            if self.last_ids.len() >= PREFIX_REUSE_MIN_TOKENS && kv.seq_len > 0 {
-                let ids = self.last_ids.clone();
-                self.pool.snapshot_and_insert(ids, kv);
-            }
+            // The pool has a longer-matching prefix than the live state (stashed
+            // above), so restore the pool's winning entry into the live state.
             let _ = pool_idx;
             // Re-find after the stash (insert dedup can reorder or
             // replace entries), then restore by BORROW — the previous
@@ -1128,36 +1194,42 @@ impl EngineState {
                 ids.truncate(lcp);
                 kv.seq_len = lcp;
                 self.last_ids = ids;
-                return lcp;
+                return (lcp, false);
             }
             kv.reset();
             self.last_ids.clear();
-            0
+            (0, false)
         } else if live_lcp >= min_reuse {
-            kv.seq_len = live_lcp;
-            // The device KV mirrors may still hold the previous, longer sequence past the LCP.
-            rustllama_models::accel::attn_kv_mirror_truncate(live_lcp);
+            // The device KV mirrors may still hold the previous, longer sequence past
+            // the LCP: they stop trusting it, and rows past it stop being owed here.
+            kv.truncate_to(live_lcp);
             // Keep last_ids as-is; the LCP guarantees the relevant
             // prefix matches prompt_u32, and downstream code overwrites
             // last_ids after generation anyway.
-            live_lcp
+            (live_lcp, false)
         } else {
             kv.reset();
             self.last_ids.clear();
-            0
+            (0, false)
         }
     }
 
-    /// Stamp the post-generation state. Updates `last_ids` and pushes a
-    /// clipped snapshot into the pool so the next request from a
-    /// different conversation thread can still benefit from this work.
-    fn commit_snapshot(&mut self, ids: Vec<u32>) {
+    /// Stamp the post-generation state: `last_ids` names what the live cache holds.
+    /// A dense sequence is pooled later, only when a request is about to drop it
+    /// ([`Self::prepare_prefix_reuse`], [`Self::stash_live`]) — snapshotting it after
+    /// every request copied the whole sequence out of the cache each time, a second
+    /// host copy of the K/V that a continued conversation never reads (and, under lazy
+    /// host K/V, brought every row down from the device to make it). A hybrid model's
+    /// turn end is still pooled here: its recurrent state is only valid at this exact
+    /// position, so it cannot be captured later.
+    fn commit_snapshot(&mut self, ids: Vec<u32>, prompt_len: usize) {
+        self.last_commit = (ids.len(), prompt_len.min(ids.len()));
         self.last_ids = ids.clone();
         // Only contiguous KV is snapshottable today. For paged we
         // still update last_ids so live-LCP-only optimizations in
         // later turns can still match — but skip the pool snapshot.
-        if ids.len() >= PREFIX_REUSE_MIN_TOKENS {
-            if let KvBackend::Contiguous(kv) = &self.kv_backend {
+        if ids.len() >= PREFIX_REUSE_MIN_TOKENS && self.delta_net_cache.is_some() {
+            if let KvBackend::Contiguous(kv) = &mut self.kv_backend {
                 // P2: don't pool-snapshot a SWA ring cache — its ring layers
                 // don't hold the full prefix, so a later restore would be
                 // wrong (prefix reuse is disabled for ring models in
@@ -1172,15 +1244,44 @@ impl EngineState {
                 // recurrent state together (Phase 5) so later requests can
                 // restore to this boundary. C1: drain the resident GPU DeltaNet
                 // state to host first so the anchor is current.
-                if self.delta_net_cache.is_some() {
-                    self.delta_net_cache.as_mut().unwrap().sync_from_device();
-                    let dn = self.delta_net_cache.as_ref().unwrap();
+                if let Some(dn) = self.delta_net_cache.as_mut() {
+                    dn.sync_from_device();
+                    kv.sync_host();
                     self.pool.snapshot_and_insert_hybrid(ids, kv, dn);
-                } else {
-                    self.pool.snapshot_and_insert(ids, kv);
                 }
             }
         }
+    }
+
+    /// Pool the live dense sequence unless the pool already covers it: before
+    /// something reads the pool as the whole of what this engine holds (the K/V
+    /// persistence sidecar). See [`Self::commit_snapshot`].
+    fn stash_live(&mut self) {
+        if self.delta_net_cache.is_some() {
+            return; // hybrid turn ends are pooled as they happen
+        }
+        if let KvBackend::Contiguous(kv) = &mut self.kv_backend {
+            if live_seq_len(&self.last_ids, kv) >= PREFIX_REUSE_MIN_TOKENS {
+                stash_live(&mut self.pool, &self.last_ids, kv);
+            }
+        }
+    }
+
+    /// Whether the live dense sequence counts as a prefix-cache entry of its own —
+    /// long enough to reuse, not already covered by a pool entry, and a pool to hold
+    /// it (it is pooled the moment a request would drop it).
+    fn live_unpooled(&self) -> bool {
+        if self.delta_net_cache.is_some() || self.pool.max_entries() == 0 {
+            return false;
+        }
+        let KvBackend::Contiguous(kv) = &self.kv_backend else {
+            return false;
+        };
+        let n = live_seq_len(&self.last_ids, kv);
+        n >= PREFIX_REUSE_MIN_TOKENS
+            && !kv.has_ring_layers()
+            && kv.mla.is_none()
+            && !self.pool.covers(&self.last_ids[..n])
     }
 }
 
@@ -1188,6 +1289,53 @@ impl EngineState {
 /// Below this, the overhead of the LCP check + cache lookup isn't worth
 /// the few skipped prefill forward passes.
 const PREFIX_REUSE_MIN_TOKENS: usize = 8;
+
+/// Positions of `last_ids` the live contiguous cache holds (the last sampled token
+/// may never have been fed back). 0 when the cache holds MORE positions than ids: a
+/// VLM sequence, its image spliced in — pooled by its own path with its image hash,
+/// and its positions past the image do not line up with `last_ids`.
+fn live_seq_len(last_ids: &[u32], kv: &rustllama_models::llama_arch::KvCache) -> usize {
+    if kv.seq_len > last_ids.len() {
+        return 0;
+    }
+    kv.seq_len
+}
+
+/// Of [`live_seq_len`], the positions that were the last request's prompt (all of them
+/// when `last_ids` is not the last committed sequence any more).
+fn live_prompt_len(
+    last_ids: &[u32],
+    last_commit: (usize, usize),
+    kv: &rustllama_models::llama_arch::KvCache,
+) -> usize {
+    let n = live_seq_len(last_ids, kv);
+    if last_ids.len() == last_commit.0 {
+        n.min(last_commit.1)
+    } else {
+        n
+    }
+}
+
+/// Pool the live sequence `last_ids` (what `kv` holds) unless an entry already covers
+/// it. Brings rows a CUDA device mirror holds for `kv` down first (lazy host K/V).
+fn stash_live(
+    pool: &mut PrefixCachePool,
+    last_ids: &[u32],
+    kv: &mut rustllama_models::llama_arch::KvCache,
+) {
+    let n = live_seq_len(last_ids, kv);
+    if n == 0
+        || pool.max_entries() == 0
+        || kv.has_ring_layers()
+        || kv.mla.is_some()
+        || pool.covers(&last_ids[..n])
+        || pool.exceeds_cap(kv, n)
+    {
+        return;
+    }
+    kv.sync_host();
+    pool.snapshot_and_insert(last_ids[..n].to_vec(), kv);
+}
 
 /// Chrome-tracing event recorder. Active only when `RUSTLLAMA_CHROME_TRACE`
 /// is set to a path; otherwise all `span` calls compile down to a single
@@ -1925,6 +2073,10 @@ impl ContiguousEngine {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SEEN_HITS: AtomicU64 = AtomicU64::new(0);
             static SEEN_BYTES: AtomicU64 = AtomicU64::new(0);
+            // Copies the load made and dropped (a q / k reorder's source, a LoRA merge's
+            // base) still pin their memory through the table's weak entries: sweep them.
+            rustllama_tensor::dedup_sweep();
+            crate::trim_host_heap();
             let (hits, bytes) = rustllama_tensor::dedup_stats();
             let h0 = SEEN_HITS.swap(hits, Ordering::Relaxed);
             let b0 = SEEN_BYTES.swap(bytes, Ordering::Relaxed);
@@ -2304,6 +2456,7 @@ impl ContiguousEngine {
             state: Arc::new(Mutex::new(EngineState {
                 kv_backend,
                 last_ids: Vec::new(),
+                last_commit: (0, 0),
                 pool: PrefixCachePool::new(DEFAULT_PREFIX_CACHE_MAX_SNAPSHOTS),
                 delta_net_cache,
             })),
@@ -2450,9 +2603,13 @@ impl ContiguousEngine {
         }
         let (n_layers, n_kv_heads, head_dim, max_ctx) =
             (kv.layers.len(), kv.n_kv_heads, kv.head_dim, kv.max_ctx);
-        let Some(snaps) =
-            crate::kv_persist::load_pool(&self.source_path, n_layers, n_kv_heads, head_dim)
-        else {
+        let Some(snaps) = crate::kv_persist::load_pool(
+            &self.source_path,
+            n_layers,
+            n_kv_heads,
+            head_dim,
+            self.model.cfg.rope_interleaved,
+        ) else {
             return;
         };
         let mut loaded = 0usize;
@@ -2485,10 +2642,10 @@ impl ContiguousEngine {
         if cap == 0 {
             return;
         }
-        let Ok(state) = self.state.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if let Some(n) = self.write_kv_persist_sidecar(&state, cap) {
+        if let Some(n) = self.write_kv_persist_sidecar(&mut state, cap) {
             if n > 0 {
                 tracing::info!(
                     snapshots = n,
@@ -2508,7 +2665,7 @@ impl ContiguousEngine {
     /// would deadlock. No-op unless this engine owns the sidecar AND the clock
     /// fires; the clock is inert when `kv_persist_interval_secs == 0`, so the
     /// default path is byte-identical to pre-F12.
-    fn maybe_checkpoint_kv_persist(&self, state: &EngineState) {
+    fn maybe_checkpoint_kv_persist(&self, state: &mut EngineState) {
         if !self.kv_persist_owner {
             return;
         }
@@ -2538,19 +2695,26 @@ impl ContiguousEngine {
     /// on a successful save path (the contiguous-F32 case), `None` when the
     /// backend can't be persisted (non-contiguous / non-uniform-F32). Shared by
     /// the Drop save and the F12 periodic checkpoint.
-    fn write_kv_persist_sidecar(&self, state: &EngineState, cap: u64) -> Option<usize> {
+    fn write_kv_persist_sidecar(&self, state: &mut EngineState, cap: u64) -> Option<usize> {
         let KvBackend::Contiguous(kv) = &state.kv_backend else {
             return None;
         };
         if !kv.is_uniform_f32() {
             return None;
         }
+        // The live sequence is pooled only when a request drops it: pool it now so the
+        // sidecar holds this session too.
+        state.stash_live();
+        let KvBackend::Contiguous(kv) = &state.kv_backend else {
+            return None;
+        };
         match crate::kv_persist::save_pool(
             &self.source_path,
             &state.pool,
             kv.layers.len(),
             kv.n_kv_heads,
             kv.head_dim,
+            self.model.cfg.rope_interleaved,
             cap,
         ) {
             Ok(n) => Some(n),
@@ -3007,6 +3171,7 @@ impl ContiguousEngine {
             state: Arc::new(Mutex::new(EngineState {
                 kv_backend,
                 last_ids: Vec::new(),
+                last_commit: (0, 0),
                 pool: PrefixCachePool::new(DEFAULT_PREFIX_CACHE_MAX_SNAPSHOTS),
                 delta_net_cache,
             })),
@@ -3181,6 +3346,7 @@ impl ContiguousEngine {
             state: Arc::new(Mutex::new(EngineState {
                 kv_backend,
                 last_ids: Vec::new(),
+                last_commit: (0, 0),
                 pool: PrefixCachePool::new(DEFAULT_PREFIX_CACHE_MAX_SNAPSHOTS),
                 delta_net_cache,
             })),
@@ -4571,10 +4737,13 @@ impl ContiguousEngine {
         Ok(())
     }
 
-    /// Number of snapshots currently held in the pool. Test/diagnostic use.
+    /// Number of prefixes the cache can serve without a re-prefill: the pool's
+    /// snapshots plus the live sequence when it is not pooled yet (it is pooled only
+    /// once a request would drop it — see `EngineState::commit_snapshot`).
+    /// Test/diagnostic use.
     pub fn prefix_cache_snapshot_count(&self) -> usize {
         let state = self.state.lock().expect("state lock");
-        state.pool.len()
+        state.pool.len() + usize::from(state.live_unpooled())
     }
 
     pub fn max_ctx(&self) -> usize {
@@ -4794,6 +4963,7 @@ impl ContiguousEngine {
             state: Arc::new(Mutex::new(EngineState {
                 kv_backend,
                 last_ids: Vec::new(),
+                last_commit: (0, 0),
                 pool: PrefixCachePool::new(self.prefix_cache_max_snapshots),
                 delta_net_cache,
             })),
@@ -5380,7 +5550,12 @@ impl ContiguousEngine {
     ///
     /// Re-runs the same render+encode the engine will do internally, so
     /// adds ~5–10 ms per request — negligible compared to model compute.
-    pub fn count_chat_prompt(&self, msgs: &[ChatMessage]) -> Result<u32> {
+    /// `kwargs`: the request's `SamplingParams::chat_template_kwargs`.
+    pub fn count_chat_prompt(
+        &self,
+        msgs: &[ChatMessage],
+        kwargs: Option<&rustllama_tokenizer::TemplateKwargs>,
+    ) -> Result<u32> {
         let tokenizer = self
             .tokenizer
             .as_deref()
@@ -5392,7 +5567,7 @@ impl ContiguousEngine {
                 content: &m.content,
             })
             .collect();
-        let prompt = tokenizer.render_chat(&tok_msgs, true)?;
+        let prompt = tokenizer.render_chat_with_kwargs(&tok_msgs, true, None, kwargs)?;
         let ids = tokenizer.encode(&prompt, tokenizer.add_bos_token())?;
         Ok(ids.len() as u32)
     }
@@ -5402,7 +5577,11 @@ impl ContiguousEngine {
     /// path as [`Self::count_chat_prompt`], but returning the ids. Used by the
     /// server's beam-search chat path, which needs token-level access the
     /// text-streaming `Engine::chat` API doesn't expose.
-    pub fn chat_prompt_ids(&self, msgs: &[ChatMessage]) -> Result<Vec<i32>> {
+    pub fn chat_prompt_ids(
+        &self,
+        msgs: &[ChatMessage],
+        kwargs: Option<&rustllama_tokenizer::TemplateKwargs>,
+    ) -> Result<Vec<i32>> {
         let tokenizer = self
             .tokenizer
             .as_deref()
@@ -5414,7 +5593,7 @@ impl ContiguousEngine {
                 content: &m.content,
             })
             .collect();
-        let prompt = tokenizer.render_chat(&tok_msgs, true)?;
+        let prompt = tokenizer.render_chat_with_kwargs(&tok_msgs, true, None, kwargs)?;
         let ids = tokenizer.encode(&prompt, tokenizer.add_bos_token())?;
         Ok(ids.iter().map(|&t| t as i32).collect())
     }
@@ -5521,11 +5700,13 @@ impl ContiguousEngine {
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
+        let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         let mut out = Vec::with_capacity(n_new as usize);
         for _ in 0..n_new {
             let raw = logprobs_k.map(|_| logits.clone());
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+            let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
             if let Some(g) = grammar.as_mut() {
                 g.advance(next_tok);
             }
@@ -5616,6 +5797,7 @@ impl ContiguousEngine {
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
+        let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         let mut next_input = prompt_ids[prompt_ids.len() - 1];
         let mut next_pos = (prompt_ids.len() - 1) as u32;
@@ -5647,6 +5829,7 @@ impl ContiguousEngine {
 
             let t_sample = std::time::Instant::now();
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+            let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
             chrome.span(&format!("sample_{step}"), t_sample);
 
             if let Some(g) = grammar.as_mut() {
@@ -5697,14 +5880,15 @@ impl ContiguousEngine {
         // mid-stream, leave last_ids untouched — the partial cache stays
         // bound to the previous prompt and a non-matching next prompt will
         // self-invalidate via LCP=0.
+        let prompt_len = prompt_u32.len();
         let mut snapshot = prompt_u32;
         snapshot.extend(out.iter().copied());
-        state.commit_snapshot(snapshot);
+        state.commit_snapshot(snapshot, prompt_len);
         // F12: periodic warm-restart checkpoint (inert unless
         // `kv_persist_interval_secs > 0` and the clock has elapsed). The pool
         // now carries this request's full sequence, so the checkpoint preserves
         // the live session. Uses the held `state` — never re-locks.
-        self.maybe_checkpoint_kv_persist(&state);
+        self.maybe_checkpoint_kv_persist(&mut state);
 
         Ok(out)
     }
@@ -5846,8 +6030,11 @@ impl ContiguousEngine {
             snap: rustllama_models::llama_arch::KvSnapshot,
             topk: Vec<(u32, f32)>,
         }
-        let base_snap = match &state.kv_backend {
-            KvBackend::Contiguous(kv) => kv.snapshot_prefix(prompt_len),
+        let base_snap = match &mut state.kv_backend {
+            KvBackend::Contiguous(kv) => {
+                kv.sync_host();
+                kv.snapshot_prefix(prompt_len)
+            }
             _ => unreachable!("backend verified contiguous above"),
         };
         let mut active: Vec<LiveBeam> = vec![LiveBeam {
@@ -5910,8 +6097,11 @@ impl ContiguousEngine {
                         &mut logits,
                     );
                 }
-                let snap = match &state.kv_backend {
-                    KvBackend::Contiguous(kv) => kv.snapshot_prefix(prompt_len + parent_len + 1),
+                let snap = match &mut state.kv_backend {
+                    KvBackend::Contiguous(kv) => {
+                        kv.sync_host();
+                        kv.snapshot_prefix(prompt_len + parent_len + 1)
+                    }
                     _ => unreachable!("backend verified contiguous above"),
                 };
                 let mut toks = active[c.parent].tokens.clone();
@@ -6098,6 +6288,7 @@ impl ContiguousEngine {
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
+        let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         // The full prompt occupies positions [0, len); the first sampled token
         // lands at `len`.
@@ -6110,6 +6301,7 @@ impl ContiguousEngine {
             // step 0, the previous decode forward after).
             let t_sample = std::time::Instant::now();
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+            let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
             chrome.span(&format!("sample_{step}"), t_sample);
             if let Some(g) = grammar.as_mut() {
                 g.advance(next_tok);
@@ -6251,6 +6443,7 @@ impl ContiguousEngine {
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
+        let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         let mut next_input = prompt_ids[prompt_ids.len() - 1];
         let mut next_pos = (prompt_ids.len() - 1) as u32;
@@ -6282,6 +6475,7 @@ impl ContiguousEngine {
             let raw = logits.clone();
 
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+            let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
 
             if let Some(g) = grammar.as_mut() {
                 g.advance(next_tok);
@@ -6317,14 +6511,15 @@ impl ContiguousEngine {
             tool_call_limit_hit,
         });
 
+        let prompt_len = prompt_u32.len();
         let mut snapshot = prompt_u32;
         snapshot.extend(new_ids);
-        state.commit_snapshot(snapshot);
+        state.commit_snapshot(snapshot, prompt_len);
         // F12: periodic warm-restart checkpoint (inert unless
         // `kv_persist_interval_secs > 0` and the clock has elapsed). The pool
         // now carries this request's full sequence, so the checkpoint preserves
         // the live session. Uses the held `state` — never re-locks.
-        self.maybe_checkpoint_kv_persist(&state);
+        self.maybe_checkpoint_kv_persist(&mut state);
 
         Ok(out)
     }
@@ -6617,6 +6812,7 @@ impl ContiguousEngine {
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
+        let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         // UTF-8-safe incremental detok: a multi-byte char (e.g. an emoji) that
         // byte-level BPE splits across two tokens must be reassembled, not
@@ -6629,6 +6825,7 @@ impl ContiguousEngine {
             }
             let raw_logits: Option<Vec<f32>> = logprobs_k.map(|_| logits.clone());
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+            let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
             if let Some(g) = grammar.as_mut() {
                 g.advance(next_tok);
             }
@@ -6755,6 +6952,7 @@ impl ContiguousEngine {
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
+        let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         // UTF-8-safe incremental detok (buffers a multi-byte char that
         // byte-level BPE split across token boundaries + skips special tokens).
@@ -6793,6 +6991,7 @@ impl ContiguousEngine {
             let raw_logits: Option<Vec<f32>> = logprobs_k.map(|_| logits.clone());
 
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+            let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
 
             if let Some(g) = grammar.as_mut() {
                 g.advance(next_tok);
@@ -6864,14 +7063,15 @@ impl ContiguousEngine {
 
         // Snapshot prompt+generated for the prefix cache, same as the
         // batch variant.
+        let prompt_len = prompt_u32.len();
         let mut snapshot = prompt_u32;
         snapshot.extend(generated);
-        state.commit_snapshot(snapshot);
+        state.commit_snapshot(snapshot, prompt_len);
         // F12: periodic warm-restart checkpoint (inert unless
         // `kv_persist_interval_secs > 0` and the clock has elapsed). The pool
         // now carries this request's full sequence, so the checkpoint preserves
         // the live session. Uses the held `state` — never re-locks.
-        self.maybe_checkpoint_kv_persist(&state);
+        self.maybe_checkpoint_kv_persist(&mut state);
 
         Ok(())
     }
@@ -6993,6 +7193,7 @@ fn cacheblend_get_or_build_snapshot(
         rustllama_models::llama_arch::KvDtype::F32,
     );
     let _ = model.forward_prefill_batched_f32(chunk, 0, &mut scratch);
+    scratch.sync_host();
     let snap = Arc::new(scratch.snapshot_prefix(chunk.len()));
     cache
         .lock()
@@ -8946,7 +9147,12 @@ impl Engine for ContiguousEngine {
                     content: c,
                 })
                 .collect();
-            tokenizer.render_chat(&tok_msgs, true)?
+            tokenizer.render_chat_with_kwargs(
+                &tok_msgs,
+                true,
+                None,
+                s.chat_template_kwargs.as_ref(),
+            )?
         };
         if has_images {
             // Gather every attached image, in message order. The VLM
@@ -8971,8 +9177,10 @@ impl Engine for ContiguousEngine {
         // routing them to the LoRA-aware `spawn_stream` keeps the adapter
         // applied (a resident adapter beats the spec throughput win here, and no
         // request is ever silently served the base).
-        let allow_spec =
-            !self.swa_ring_decode() && s.lora_adapter.is_none() && self.seq_model.is_none();
+        let allow_spec = !self.swa_ring_decode()
+            && s.lora_adapter.is_none()
+            && s.reasoning_budget.is_none()
+            && self.seq_model.is_none();
         if let Some((draft, k)) = self.draft_spec.as_ref() {
             if s.grammar.is_none() && allow_spec {
                 return self.speculate(&prompt, draft.clone(), *k, s);
@@ -9044,8 +9252,10 @@ impl Engine for ContiguousEngine {
         // no-op fall-through on non-MTP models. Grammar-free only.
         // P11: an adapted request skips spec (see `chat`) → LoRA-aware
         // `spawn_stream` instead, so the adapter is never silently dropped.
-        let allow_spec =
-            !self.swa_ring_decode() && s.lora_adapter.is_none() && self.seq_model.is_none();
+        let allow_spec = !self.swa_ring_decode()
+            && s.lora_adapter.is_none()
+            && s.reasoning_budget.is_none()
+            && self.seq_model.is_none();
         // P10b — EAGLE head first (`eagle > MTP > n-gram > none`).
         if let Some(head) = self.eagle_head.clone() {
             if s.grammar.is_none() && allow_spec && self.model_supports_eagle() {
@@ -11110,7 +11320,7 @@ fn drive_generation(
     // `prompt_acc.len()` (no `- 1`) because more chunks may still arrive;
     // the saturated-cache edge case is handled with a one-token back-off
     // after the streaming loop ends.
-    let effective = state.prepare_prefix_reuse(
+    let (effective, mut reuse_deferred) = state.prepare_prefix_reuse_streamed(
         &prompt_acc,
         prefix_cache,
         PREFIX_REUSE_MIN_TOKENS,
@@ -11141,6 +11351,10 @@ fn drive_generation(
                 chrome.span("prefill_cancelled", prefill_start);
                 chrome.flush();
                 return Ok(());
+            }
+            // The match with the live sequence ends here: pool / truncate it now.
+            if std::mem::take(&mut reuse_deferred) {
+                state.finish_deferred_reuse(prefill_pos);
             }
             let t_tok = std::time::Instant::now();
             let tok = prompt_acc[prefill_pos] as i32;
@@ -11183,13 +11397,18 @@ fn drive_generation(
             )));
         }
 
-        // Extended-LCP: positions [prefill_pos, state.last_ids.len())
-        // in the KV still hold the restored pool entry's tokens (we
-        // haven't forwarded anything past prefill_pos). If the leading
-        // tokens of the new chunk match `state.last_ids[prefill_pos..]`,
-        // those KV cells are already correct for the new prompt and
-        // we can skip the corresponding forwards.
-        let extendable = state.last_ids.len().saturating_sub(prefill_pos);
+        // Extended-LCP: while every prompt token so far has matched the live
+        // sequence (`reuse_deferred` — nothing forwarded, nothing truncated),
+        // positions [prefill_pos, state.last_ids.len()) still hold its K/V. If the
+        // leading tokens of the new chunk match `state.last_ids[prefill_pos..]`,
+        // those cells are already correct for the new prompt and their forwards are
+        // skipped. Not past a divergence: a later position's K/V depends on every
+        // token before it, so an equal token after a different one is not a match.
+        let extendable = if reuse_deferred {
+            state.last_ids.len().saturating_sub(prefill_pos)
+        } else {
+            0
+        };
         let to_check = chunk.len().min(extendable);
         let mut matched = 0;
         while matched < to_check && chunk[matched] == state.last_ids[prefill_pos + matched] {
@@ -11197,13 +11416,12 @@ fn drive_generation(
         }
         prefill_pos += matched;
         cache_hit_tokens += matched as u32;
-        // Prefix-cache extended-LCP is contiguous-only — paged has
-        // already early-returned `last_ids` empty / matched == 0, so
-        // `prefill_pos` is unchanged and this set is a no-op for
-        // paged (set_seq_len only shrinks paged). For contiguous it
-        // promotes seq_len to the prefix-cache hit point.
-        state.kv_backend.set_seq_len(prefill_pos);
+        // (The cache keeps the live sequence's length until the deferred reuse
+        // ends — `finish_deferred_reuse` truncates it to the final match.)
         prompt_acc.extend_from_slice(&chunk);
+    }
+    if std::mem::take(&mut reuse_deferred) {
+        state.finish_deferred_reuse(prefill_pos);
     }
 
     // Saturated-cache edge: if the entire prompt happened to match the
@@ -11301,6 +11519,7 @@ fn drive_generation(
     let stop_strings = sampling.stop.clone();
     // Stop on ANY end-of-generation token (eos + the model's other end-of-turn
     // terminals), not just the single configured eos (see `build_stop_token_ids`).
+    let mut budget = ReasoningBudget::build(Some(&tokenizer), &sampling, &history);
     let stop_ids = build_stop_token_ids(model_eos, Some(tokenizer.as_ref()));
     let logprobs_k = sampling.logprobs.map(|k| k as usize);
 
@@ -11382,6 +11601,7 @@ fn drive_generation(
         let raw_logits: Option<Vec<f32>> = logprobs_k.map(|_| logits.clone());
 
         let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
+        let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
         if let Some(g) = grammar.as_mut() {
             g.advance(next_tok);
         }
@@ -11501,9 +11721,10 @@ fn drive_generation(
     // the next call. Done unconditionally — even when prefix caching is off
     // the snapshot is cheap and harmless, but its only consumer is the LCP
     // check which `prefix_cache=false` skips anyway.
+    let prompt_len = prompt_u32.len();
     let mut snapshot = prompt_u32;
     snapshot.extend(generated_ids);
-    state.commit_snapshot(snapshot);
+    state.commit_snapshot(snapshot, prompt_len);
 
     // Deliver any tokens the consumer hasn't accepted yet — with the
     // state mutex RELEASED, so a slow reader only stalls this
@@ -11684,6 +11905,7 @@ fn drive_vlm_generation(
     let EngineState {
         kv_backend,
         last_ids,
+        last_commit,
         pool,
         delta_net_cache,
     } = &mut *state_guard;
@@ -12030,6 +12252,7 @@ fn drive_vlm_generation(
     // BPE split across token boundaries + skips special tokens).
     let mut utf8 = Utf8Stream::default();
     let mut history: Vec<u32> = prompt_u32;
+    let mut budget = ReasoningBudget::build(Some(&tokenizer), &sampling, &history);
     let mut next_pos = next_pos;
     // M5-engine-wire: the running mRoPE rotation position for decode
     // (`Some` only for a sectioned mRoPE prefill that produced 3-D
@@ -12043,6 +12266,7 @@ fn drive_vlm_generation(
             break;
         }
         let next_tok = sampler.sample_with_grammar(&mut logits, &history, None);
+        let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
         // EOS gate: stop without emitting the end-of-generation token itself —
         // matches the text-only chat path's behavior.
         if stop_ids.contains(&next_tok) {
@@ -12121,9 +12345,12 @@ fn drive_vlm_generation(
         && spliced_len_for_snapshot >= PREFIX_REUSE_MIN_TOKENS
         && history.len() >= PREFIX_REUSE_MIN_TOKENS
     {
+        kv.sync_host();
         pool.snapshot_and_insert_with_image_hash(history.clone(), kv, image_hash);
     }
     *last_ids = history;
+    // Not a prompt / completion split `live_prompt_len` can use (an image is spliced in).
+    *last_commit = (0, 0);
     Ok(())
 }
 

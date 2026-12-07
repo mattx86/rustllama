@@ -6685,16 +6685,34 @@ fn sp24_ref(w: &[u8], x: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 // ---- CPU references for the forward-pass kernels ----
 
 fn ref_rope(qk: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, inv_freq: &[f32]) {
+    ref_rope_layout(qk, n_heads, head_dim, pos, inv_freq, false);
+}
+
+/// [`ref_rope`] with the pair layout chosen: half-split (j, j + half), or INTERLEAVED
+/// (2j, 2j + 1) — a llama-family GGUF's q / k rows as stored.
+fn ref_rope_layout(
+    qk: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    inv_freq: &[f32],
+    il: bool,
+) {
     let half = head_dim / 2;
     for h in 0..n_heads {
         let base = h * head_dim;
         for j in 0..half {
             let angle = pos as f32 * inv_freq[j];
             let (si, c) = angle.sin_cos();
-            let x0 = qk[base + j];
-            let x1 = qk[base + j + half];
-            qk[base + j] = x0 * c - x1 * si;
-            qk[base + j + half] = x0 * si + x1 * c;
+            let (lo, hi) = if il {
+                (base + 2 * j, base + 2 * j + 1)
+            } else {
+                (base + j, base + j + half)
+            };
+            let x0 = qk[lo];
+            let x1 = qk[hi];
+            qk[lo] = x0 * c - x1 * si;
+            qk[hi] = x0 * si + x1 * c;
         }
     }
 }
@@ -9911,7 +9929,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     if fused {
                         ck::qkv_post_f32(
                             &stream, qp, kp, vp, qn, kn, bias_p, ifp, kmp, vmp, mf16, ksp, vsp,
-                            sf16, n, NH, NKV, HD, MC, base, 1e-6,
+                            sf16, n, NH, NKV, HD, MC, base, 1e-6, false,
                         )
                     } else {
                         (|| -> Result<bool, ck::CudaError> {
@@ -9920,9 +9938,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                                 ck::add_bias_rows_f32(&stream, kp, bkp, n, NKV * HD)?;
                                 ck::add_bias_rows_f32(&stream, vp, bvp, n, NKV * HD)?;
                             }
-                            ck::qk_norm_rope_rows_f32(&stream, qp, qn, n, NH, HD, base, ifp, 1e-6)?;
                             ck::qk_norm_rope_rows_f32(
-                                &stream, kp, kn, n, NKV, HD, base, ifp, 1e-6,
+                                &stream, qp, qn, n, NH, HD, base, ifp, 1e-6, false,
+                            )?;
+                            ck::qk_norm_rope_rows_f32(
+                                &stream, kp, kn, n, NKV, HD, base, ifp, 1e-6, false,
                             )?;
                             for (dst, src, pitch, col, f16) in [
                                 (kmp, kp as *const f32, MC, base, mf16),
@@ -10214,6 +10234,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             MC,
                             0,
                             1e-6,
+                            false,
                         )? {
                             return Ok(None);
                         }
@@ -11635,16 +11656,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         *counts.entry(status).or_default() += 1;
     }
 
-    // ---- Q6_K prefill GEMM via the Q8_0 int8 repack (gemm:q6_k_via_q8_0) ----
-    // The path Q6_K tensors take on prefill (ffn_down / attn_v of a Q4_K_M model). It
-    // re-quantizes the weight to int8 + a per-32 scale once, which is NOT what the Q6_K
-    // CPU matvec computes: element-wise the two differ by that re-quant (large relative
-    // error on near-zero outputs), so against the CPU this only checks direction
-    // (cosine). What it grades exactly is the register-direct small-batch kernel against
-    // the staged one on the same inputs — same repack, same int8 dot, only the float sum
-    // grouping differs. Batch sizes: the register-direct kernel's one, two and three token
-    // fragments (8, 13, 16, 21), 16-token chunks (27, 32) and 24-token chunks (37, 48), the
-    // warp-specialized kernel (64), the full-tile kernel (200).
+    // ---- Q6_K int8 prefill GEMM (gemm:q6_k_via_q8_0) ----
+    // The path Q6_K tensors take on prefill (ffn_down / attn_v of a Q4_K_M model). The
+    // default kernels read the Q6_K blocks themselves (RSL_W8_Q6K: the int8 is q - 32, each
+    // sub-block two k16 MMAs combined with its per-16 scales — exact Q6_K, int8 activations),
+    // so they are graded against the FAIR W8A8 reference (int8-round-tripped activations
+    // through the Q6_K CPU matvec) as the raw formats are. The staged reference run (the
+    // forced-off `small_reg` switch) still goes through the Q6_K -> Q8_0 re-quantized repack,
+    // so it is held to direction only (cosine, against the CPU and the default kernels).
+    // Batch sizes: the register-direct kernel's one, two, three and four token fragments
+    // (8, 13, 16, 21, 27, 32), the warp-specialized kernel with part and whole token tiles
+    // (37, 48, 64, 200), and from 64 tokens its stream-K tail forced on.
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
         let name = "gemm:q6_k_via_q8_0";
@@ -11652,7 +11674,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         let cpu = cpu_matvec_for("q6_k");
         const Q6_NS: [usize; 10] = [8, 13, 16, 21, 27, 32, 37, 48, 64, 200];
         let mut failed: Option<(&str, String)> = None;
-        let mut worst = (1.0f64, 0.0f64, 1.0f64); // cos vs staged, max_rel vs staged, cos vs CPU
+        let mut worst = (1.0f64, 0.0f64, 1.0f64); // cos vs CPU, max_rel vs CPU, cos vs staged
         for &tc_n in &Q6_NS {
             let xb_host: Vec<f32> = gen_x(tc_n * MV_K, 4242);
             let Some((w, _)) = finite_ref(layout, cpu, &xb_host[..MV_K]) else {
@@ -11674,10 +11696,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
                 break;
             };
-            // [staged kernels, default kernels] on the same device buffers.
+            // [staged kernels, default kernels, (64+) default with the stream-K tail forced]
+            // on the same device buffers.
             let mut outs: Vec<Vec<f32>> = Vec::new();
-            for force in [Some(false), None] {
+            let runs: &[(Option<bool>, Option<bool>)] = if tc_n >= 64 {
+                &[(Some(false), None), (None, None), (None, Some(true))]
+            } else {
+                &[(Some(false), None), (None, None)]
+            };
+            for &(force, split) in runs {
                 ck::set_gemm_small_reg(force);
+                ck::set_gemm_ws_sk(split);
                 // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
                 let res = unsafe {
                     ck::gemm_q6_k_via_q8_0(
@@ -11691,6 +11720,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     )
                 };
                 ck::set_gemm_small_reg(None);
+                ck::set_gemm_ws_sk(None);
                 if let Err(e) = res {
                     failed = Some(("KERNEL_ERR", format!("n={tc_n} {e}")));
                     break;
@@ -11700,16 +11730,24 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             if failed.is_some() {
                 break;
             }
-            let (cos_k, rel_k) = compare(&outs[1], &outs[0]);
-            let (cos_c, _) = compare(&outs[1], &cpu_out);
-            worst = (worst.0.min(cos_k), worst.1.max(rel_k), worst.2.min(cos_c));
-            if !(cos_k > 0.99999 && rel_k < 0.01 && cos_c > 0.999) {
-                failed = Some((
-                    "MISCOMPUTE",
-                    format!(
-                        "n={tc_n} vs-staged cos={cos_k:.7} max_rel={rel_k:.5} vs-cpu cos={cos_c:.6}"
-                    ),
-                ));
+            let (cos_s, _) = compare(&outs[0], &cpu_out);
+            for (ri, out) in outs.iter().enumerate().skip(1) {
+                let (cos_c, rel_c) = compare(out, &cpu_out);
+                let (cos_k, _) = compare(out, &outs[0]);
+                worst = (worst.0.min(cos_c), worst.1.max(rel_c), worst.2.min(cos_k));
+                if !(cos_c > 0.999 && rel_c < 0.05 && cos_k > 0.9999 && cos_s > 0.999) {
+                    let tag = if ri == 2 { "ws+sk" } else { "default" };
+                    failed = Some((
+                        "MISCOMPUTE",
+                        format!(
+                            "n={tc_n} {tag} vs-cpu cos={cos_c:.7} max_rel={rel_c:.5}; vs-staged \
+                             cos={cos_k:.6}; staged vs-cpu cos={cos_s:.6}"
+                        ),
+                    ));
+                    break;
+                }
+            }
+            if failed.is_some() {
                 break;
             }
         }
@@ -11718,7 +11756,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             None => (
                 "OK",
                 format!(
-                    "vs staged: cos>={:.7} max_rel<={:.2e}; vs cpu: cos>={:.6} (n={Q6_NS:?})",
+                    "vs fair W8A8 ref: cos>={:.7} max_rel<={:.2e}; vs staged (re-quantized): \
+                     cos>={:.6} (n={Q6_NS:?})",
                     worst.0, worst.1, worst.2
                 ),
             ),
@@ -11733,9 +11772,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // Q8_0 matvec — int8 TC math is exact, only quant rounding differs); (2) it must
     // beat the Q8_0 prefill fallback on-device. Q8_0 has NO weight-reuse f32 GEMM,
     // so the perf baseline is the f32 BATCHED matvec (what the TC path replaces).
-    // Batch sizes as the Q6_K probe's: the default kernels (the int8 repack's —
-    // register-direct, warp-specialized, K-split) are also graded against the staged
-    // kernels (the forced-off `small_reg` run) on the same repack and inputs.
+    // Batch sizes as the Q6_K probe's: the default kernels (the raw-block ones, RSL_W8_Q80 —
+    // register-direct, warp-specialized, from 64 tokens also with the stream-K tail forced)
+    // are also graded against the staged kernels (the forced-off `small_reg` run, over the
+    // int8 repack): the same int8 codes and scales, only the float sum grouping differs.
     #[allow(clippy::never_loop)]
     for _tc in 0..1usize {
         let name = "gemm:q8_0_w8a8_tc";
@@ -11764,10 +11804,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
                 break;
             };
-            // [staged kernels, default kernels] on the same device buffers.
+            // [staged kernels, default kernels, (64+) default with the stream-K tail forced]
+            // on the same device buffers.
             let mut outs: Vec<Vec<f32>> = Vec::new();
-            for force in [Some(false), None] {
+            let runs: &[(Option<bool>, Option<bool>)] = if tc_n >= 64 {
+                &[(Some(false), None), (None, None), (None, Some(true))]
+            } else {
+                &[(Some(false), None), (None, None)]
+            };
+            for &(force, split) in runs {
                 ck::set_gemm_small_reg(force);
+                ck::set_gemm_ws_sk(split);
                 // SAFETY: live device buffers on `stream` sized for (N,M)/(N,K).
                 let res = unsafe {
                     ck::gemm_q8_0_w8a8_tc(
@@ -11781,6 +11828,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     )
                 };
                 ck::set_gemm_small_reg(None);
+                ck::set_gemm_ws_sk(None);
                 if let Err(e) = res {
                     failed = Some(("KERNEL_ERR", format!("n={tc_n} {e}")));
                     break;
@@ -11790,24 +11838,30 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             if failed.is_some() {
                 break;
             }
-            let (cos_k, rel_k) = compare(&outs[1], &outs[0]);
             let (cos_s, rel_s) = compare(&outs[0], &cpu_out);
-            let (cos_d, rel_d) = compare(&outs[1], &cpu_out);
-            if !(cos_k > 0.99999
-                && rel_k < 0.01
-                && cos_s > 0.999
-                && rel_s < 0.05
-                && cos_d > 0.999
-                && rel_d < 0.05)
-            {
-                failed = Some((
-                    "MISCOMPUTE",
-                    format!(
-                        "n={tc_n} vs-staged cos={cos_k:.7} max_rel={rel_k:.5}; vs-cpu staged \
-                         cos={cos_s:.6} max_rel={rel_s:.4}, default cos={cos_d:.6} \
-                         max_rel={rel_d:.4}"
-                    ),
-                ));
+            for (ri, out) in outs.iter().enumerate().skip(1) {
+                let (cos_k, rel_k) = compare(out, &outs[0]);
+                let (cos_d, rel_d) = compare(out, &cpu_out);
+                if !(cos_k > 0.99999
+                    && rel_k < 0.01
+                    && cos_s > 0.999
+                    && rel_s < 0.05
+                    && cos_d > 0.999
+                    && rel_d < 0.05)
+                {
+                    let tag = if ri == 2 { "ws+sk" } else { "default" };
+                    failed = Some((
+                        "MISCOMPUTE",
+                        format!(
+                            "n={tc_n} {tag} vs-staged cos={cos_k:.7} max_rel={rel_k:.5}; vs-cpu \
+                             staged cos={cos_s:.6} max_rel={rel_s:.4}, {tag} cos={cos_d:.6} \
+                             max_rel={rel_d:.4}"
+                        ),
+                    ));
+                    break;
+                }
+            }
+            if failed.is_some() {
                 break;
             }
         }
@@ -13002,8 +13056,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
-    // ---- RoPE (device-resident) ----
-    {
+    // ---- RoPE (device-resident), half-split and interleaved ----
+    for il in [false, true] {
+        let name = if il { "rope:f32_il" } else { "rope:f32" };
         let n_heads = 8usize;
         let head_dim = 64usize;
         let pos = 37usize;
@@ -13012,7 +13067,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             .map(|j| (10000f32).powf(-2.0 * j as f32 / head_dim as f32))
             .collect();
         let mut cpu = qk.clone();
-        ref_rope(&mut cpu, n_heads, head_dim, pos, &inv_freq);
+        ref_rope_layout(&mut cpu, n_heads, head_dim, pos, &inv_freq, il);
         if let (Some(mut qb), Some(fb)) = (
             cu_upload_f32(&stream, &qk),
             cu_upload_f32(&stream, &inv_freq),
@@ -13026,11 +13081,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     head_dim,
                     pos,
                     fb.as_ptr() as *const f32,
+                    il,
                 )
             };
             match res {
                 Ok(()) => cu_grade(
-                    "rope:f32",
+                    name,
                     &cu_download_f32(&qb, n_heads * head_dim),
                     &cpu,
                     0.9999,
@@ -13038,7 +13094,60 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     &mut counts,
                 ),
                 Err(e) => {
-                    cu_emit("rope:f32", "KERNEL_ERR", &format!("{e}"));
+                    cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+            }
+        }
+    }
+    // The prefill block's batched RoPE (row r at base + r): the scalar kernel at head_dim 64,
+    // the one-warp-a-row float4 kernel at 128, each layout.
+    for (head_dim, il) in [(64usize, false), (64, true), (128, false), (128, true)] {
+        let name = match (head_dim, il) {
+            (64, false) => "rope:rows_f32",
+            (64, true) => "rope:rows_f32_il",
+            (_, false) => "rope:rows_w128",
+            _ => "rope:rows_w128_il",
+        };
+        let (n_heads, n_rows, base) = (4usize, 3usize, 21usize);
+        let qk = gen_x(n_rows * n_heads * head_dim, 33);
+        let inv_freq: Vec<f32> = (0..head_dim / 2)
+            .map(|j| (10000f32).powf(-2.0 * j as f32 / head_dim as f32))
+            .collect();
+        let mut cpu = qk.clone();
+        for (r, row) in cpu.chunks_mut(n_heads * head_dim).enumerate() {
+            ref_rope_layout(row, n_heads, head_dim, base + r, &inv_freq, il);
+        }
+        if let (Some(mut qb), Some(fb)) = (
+            cu_upload_f32(&stream, &qk),
+            cu_upload_f32(&stream, &inv_freq),
+        ) {
+            // SAFETY: qb holds n_rows * n_heads * head_dim f32, fb head_dim / 2, on `stream`.
+            let res = unsafe {
+                ck::qk_norm_rope_rows_f32(
+                    &stream,
+                    qb.as_mut_ptr() as *mut f32,
+                    None,
+                    n_rows,
+                    n_heads,
+                    head_dim,
+                    base,
+                    fb.as_ptr() as *const f32,
+                    1e-6,
+                    il,
+                )
+            };
+            match res {
+                Ok(()) => cu_grade(
+                    name,
+                    &cu_download_f32(&qb, qk.len()),
+                    &cpu,
+                    0.9999,
+                    0.01,
+                    &mut counts,
+                ),
+                Err(e) => {
+                    cu_emit(name, "KERNEL_ERR", &format!("{e}"));
                     *counts.entry("KERNEL_ERR").or_default() += 1;
                 }
             }
@@ -13050,85 +13159,62 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // buffer (qk_norm_rope_f32_dpos). Validate it (1) BIT-IDENTICAL to the trusted
     // host-pos fused kernel at the same position, and (2) vs the CPU reference
     // (per-head RMSNorm·w then RoPE).
-    'qknr_dpos: {
-        let name = "attn:qk_norm_rope_dpos";
-        let n_heads = 8usize;
-        let head_dim = 128usize;
-        let pos = 37i32;
-        let buf = gen_x(n_heads * head_dim, 61);
-        let w = gen_x(head_dim, 62);
-        let eps = 1e-6f32;
-        let inv_freq: Vec<f32> = (0..head_dim / 2)
-            .map(|j| (10000f32).powf(-2.0 * j as f32 / head_dim as f32))
-            .collect();
-        // CPU ref: per-head RMSNorm(×w) then RoPE at `pos`.
-        let mut cpu = buf.clone();
-        for h in 0..n_heads {
-            let row = &mut cpu[h * head_dim..(h + 1) * head_dim];
-            let ss: f32 = row.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
-            let inv = 1.0 / (ss + eps).sqrt();
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = *v * inv * w[i];
+    for il in [false, true] {
+        'qknr_dpos: {
+            let name = if il {
+                "attn:qk_norm_rope_dpos_il"
+            } else {
+                "attn:qk_norm_rope_dpos"
+            };
+            let n_heads = 8usize;
+            let head_dim = 128usize;
+            let pos = 37i32;
+            let buf = gen_x(n_heads * head_dim, 61);
+            let w = gen_x(head_dim, 62);
+            let eps = 1e-6f32;
+            let inv_freq: Vec<f32> = (0..head_dim / 2)
+                .map(|j| (10000f32).powf(-2.0 * j as f32 / head_dim as f32))
+                .collect();
+            // CPU ref: per-head RMSNorm(×w) then RoPE at `pos`.
+            let mut cpu = buf.clone();
+            for h in 0..n_heads {
+                let row = &mut cpu[h * head_dim..(h + 1) * head_dim];
+                let ss: f32 = row.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+                let inv = 1.0 / (ss + eps).sqrt();
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = *v * inv * w[i];
+                }
             }
-        }
-        ref_rope(&mut cpu, n_heads, head_dim, pos as usize, &inv_freq);
-        let dpos_bytes = pos.to_ne_bytes();
-        let (Some(mut bh), Some(mut bd), Some(wb), Some(fb), Some(pb)) = (
-            cu_upload_f32(&stream, &buf),
-            cu_upload_f32(&stream, &buf),
-            cu_upload_f32(&stream, &w),
-            cu_upload_f32(&stream, &inv_freq),
-            ck::CudaDeviceBuffer::from_host(&stream, &dpos_bytes),
-        ) else {
-            cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
-            *counts.entry("KERNEL_ERR").or_default() += 1;
-            break 'qknr_dpos;
-        };
-        // SAFETY: all live device buffers on `stream`; bh/bd are (n_heads·head_dim)
-        // f32, wb is head_dim f32, fb is head_dim/2 f32, pb holds one i32.
-        // Fused-K-scatter validation: run the host kernel again WITH a mirror and check
-        // it writes the rotated K (as f16) to [head, pos, :]. max_ctx chosen > pos.
-        const MC: usize = 64;
-        let (Some(mut bm), Some(mut km)) = (
-            cu_upload_f32(&stream, &buf),
-            ck::CudaDeviceBuffer::alloc(&stream, n_heads * MC * head_dim * 2),
-        ) else {
-            cu_emit(name, "KERNEL_ERR", "mirror-alloc-failed");
-            *counts.entry("KERNEL_ERR").or_default() += 1;
-            break 'qknr_dpos;
-        };
-        let res = unsafe {
-            ck::qk_norm_rope_f32(
-                &stream,
-                bh.as_mut_ptr() as *mut f32,
-                wb.as_ptr() as *const f32,
-                fb.as_ptr() as *const f32,
-                n_heads,
-                head_dim,
-                pos as usize,
-                1,
-                eps,
-                std::ptr::null_mut(),
-                0,
-            )
-            .and_then(|()| {
-                ck::qk_norm_rope_f32_dpos(
-                    &stream,
-                    bd.as_mut_ptr() as *mut f32,
-                    wb.as_ptr() as *const f32,
-                    fb.as_ptr() as *const f32,
-                    n_heads,
-                    head_dim,
-                    pb.as_ptr() as *const i32,
-                    eps,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            })
-            .and_then(|()| {
+            ref_rope_layout(&mut cpu, n_heads, head_dim, pos as usize, &inv_freq, il);
+            let dpos_bytes = pos.to_ne_bytes();
+            let (Some(mut bh), Some(mut bd), Some(wb), Some(fb), Some(pb)) = (
+                cu_upload_f32(&stream, &buf),
+                cu_upload_f32(&stream, &buf),
+                cu_upload_f32(&stream, &w),
+                cu_upload_f32(&stream, &inv_freq),
+                ck::CudaDeviceBuffer::from_host(&stream, &dpos_bytes),
+            ) else {
+                cu_emit(name, "KERNEL_ERR", "device-alloc-failed");
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+                break 'qknr_dpos;
+            };
+            // SAFETY: all live device buffers on `stream`; bh/bd are (n_heads·head_dim)
+            // f32, wb is head_dim f32, fb is head_dim/2 f32, pb holds one i32.
+            // Fused-K-scatter validation: run the host kernel again WITH a mirror and check
+            // it writes the rotated K (as f16) to [head, pos, :]. max_ctx chosen > pos.
+            const MC: usize = 64;
+            let (Some(mut bm), Some(mut km)) = (
+                cu_upload_f32(&stream, &buf),
+                ck::CudaDeviceBuffer::alloc(&stream, n_heads * MC * head_dim * 2),
+            ) else {
+                cu_emit(name, "KERNEL_ERR", "mirror-alloc-failed");
+                *counts.entry("KERNEL_ERR").or_default() += 1;
+                break 'qknr_dpos;
+            };
+            let res = unsafe {
                 ck::qk_norm_rope_f32(
                     &stream,
-                    bm.as_mut_ptr() as *mut f32,
+                    bh.as_mut_ptr() as *mut f32,
                     wb.as_ptr() as *const f32,
                     fb.as_ptr() as *const f32,
                     n_heads,
@@ -13136,67 +13222,100 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     pos as usize,
                     1,
                     eps,
-                    km.as_mut_ptr() as *mut std::ffi::c_void,
-                    MC,
+                    std::ptr::null_mut(),
+                    0,
+                    il,
                 )
-            })
-        };
-        match res {
-            Err(e) => {
-                cu_emit(name, "KERNEL_ERR", &format!("{e}"));
-                *counts.entry("KERNEL_ERR").or_default() += 1;
-            }
-            Ok(()) => {
-                let host = cu_download_f32(&bh, n_heads * head_dim);
-                let dpos = cu_download_f32(&bd, n_heads * head_dim);
-                let ndiff = host
-                    .iter()
-                    .zip(&dpos)
-                    .filter(|(a, b)| a.to_bits() != b.to_bits())
-                    .count();
-                // Fused-scatter: the mirror at [h, pos, :] must equal f16(rotated K).
-                let mirror: Vec<u16> = {
-                    let raw = cu_download_f32(&km, n_heads * MC * head_dim / 2); // reinterpret
-                    let mut v = vec![0u16; n_heads * MC * head_dim];
-                    for (i, f) in raw.iter().enumerate() {
-                        let b = f.to_bits();
-                        v[2 * i] = (b & 0xFFFF) as u16;
-                        v[2 * i + 1] = (b >> 16) as u16;
-                    }
-                    v
-                };
-                let mref = cu_download_f32(&bm, n_heads * head_dim); // host rotated K (f32)
-                let mut sdiff = 0usize;
-                for h in 0..n_heads {
-                    for e in 0..head_dim {
-                        let got =
-                            half::f16::from_bits(mirror[(h * MC + pos as usize) * head_dim + e])
-                                .to_f32();
-                        let want = half::f16::from_f32(mref[h * head_dim + e]).to_f32();
-                        if got.to_bits() != want.to_bits() {
-                            sdiff += 1;
+                .and_then(|()| {
+                    ck::qk_norm_rope_f32_dpos(
+                        &stream,
+                        bd.as_mut_ptr() as *mut f32,
+                        wb.as_ptr() as *const f32,
+                        fb.as_ptr() as *const f32,
+                        n_heads,
+                        head_dim,
+                        pb.as_ptr() as *const i32,
+                        eps,
+                        std::ptr::null_mut(),
+                        0,
+                        il,
+                    )
+                })
+                .and_then(|()| {
+                    ck::qk_norm_rope_f32(
+                        &stream,
+                        bm.as_mut_ptr() as *mut f32,
+                        wb.as_ptr() as *const f32,
+                        fb.as_ptr() as *const f32,
+                        n_heads,
+                        head_dim,
+                        pos as usize,
+                        1,
+                        eps,
+                        km.as_mut_ptr() as *mut std::ffi::c_void,
+                        MC,
+                        il,
+                    )
+                })
+            };
+            match res {
+                Err(e) => {
+                    cu_emit(name, "KERNEL_ERR", &format!("{e}"));
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                Ok(()) => {
+                    let host = cu_download_f32(&bh, n_heads * head_dim);
+                    let dpos = cu_download_f32(&bd, n_heads * head_dim);
+                    let ndiff = host
+                        .iter()
+                        .zip(&dpos)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    // Fused-scatter: the mirror at [h, pos, :] must equal f16(rotated K).
+                    let mirror: Vec<u16> = {
+                        let raw = cu_download_f32(&km, n_heads * MC * head_dim / 2); // reinterpret
+                        let mut v = vec![0u16; n_heads * MC * head_dim];
+                        for (i, f) in raw.iter().enumerate() {
+                            let b = f.to_bits();
+                            v[2 * i] = (b & 0xFFFF) as u16;
+                            v[2 * i + 1] = (b >> 16) as u16;
+                        }
+                        v
+                    };
+                    let mref = cu_download_f32(&bm, n_heads * head_dim); // host rotated K (f32)
+                    let mut sdiff = 0usize;
+                    for h in 0..n_heads {
+                        for e in 0..head_dim {
+                            let got = half::f16::from_bits(
+                                mirror[(h * MC + pos as usize) * head_dim + e],
+                            )
+                            .to_f32();
+                            let want = half::f16::from_f32(mref[h * head_dim + e]).to_f32();
+                            if got.to_bits() != want.to_bits() {
+                                sdiff += 1;
+                            }
                         }
                     }
-                }
-                if ndiff != 0 {
-                    cu_emit(
-                        name,
-                        "MISCOMPUTE",
-                        &format!("{ndiff}/{} differ from host-pos fused", host.len()),
-                    );
-                    *counts.entry("MISCOMPUTE").or_default() += 1;
-                } else if sdiff != 0 {
-                    cu_emit(
-                        name,
-                        "MISCOMPUTE",
-                        &format!(
-                            "{sdiff}/{} fused K-scatter f16 mismatches",
-                            n_heads * head_dim
-                        ),
-                    );
-                    *counts.entry("MISCOMPUTE").or_default() += 1;
-                } else {
-                    cu_grade(name, &dpos, &cpu, 0.9999, 0.01, &mut counts);
+                    if ndiff != 0 {
+                        cu_emit(
+                            name,
+                            "MISCOMPUTE",
+                            &format!("{ndiff}/{} differ from host-pos fused", host.len()),
+                        );
+                        *counts.entry("MISCOMPUTE").or_default() += 1;
+                    } else if sdiff != 0 {
+                        cu_emit(
+                            name,
+                            "MISCOMPUTE",
+                            &format!(
+                                "{sdiff}/{} fused K-scatter f16 mismatches",
+                                n_heads * head_dim
+                            ),
+                        );
+                        *counts.entry("MISCOMPUTE").or_default() += 1;
+                    } else {
+                        cu_grade(name, &dpos, &cpu, 0.9999, 0.01, &mut counts);
+                    }
                 }
             }
         }

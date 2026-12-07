@@ -26,7 +26,12 @@
 //! Sharing is sound because tensor storage is immutable after load — code that
 //! changes a weight (LoRA merge, device promotion) installs new storage, it never
 //! writes through shared storage. Entries are weak: the table never keeps a tensor
-//! (or a file mapping) alive, and a dropped tensor is never handed out again.
+//! (or a file mapping) alive, and a dropped tensor is never handed out again. But a
+//! weak entry of OWNED storage keeps its MEMORY: an `Arc<[u8]>`'s bytes sit inside the
+//! Arc's own allocation, which is freed only once the weak count is zero too. So dead
+//! entries are swept — every [`SWEEP_EVERY`] registrations, past [`SWEEP_AT`] keys, and
+//! by [`dedup_sweep`] after a model load or unload. (Llama-3.2-3B's q / k projections,
+//! loaded owned and dropped once reordered for RoPE, held ~190 MiB this way.)
 //!
 //! `RUSTLLAMA_TENSOR_DEDUP=0` turns it off (every tensor gets its own storage).
 
@@ -45,8 +50,11 @@ const FULL_HASH_MAX: usize = 256 << 10;
 /// Sampling: this many evenly spaced windows of `WINDOW` bytes (plus the tail).
 const WINDOWS: usize = 64;
 const WINDOW: usize = 4 << 10;
-/// Sweep dead entries out of the table when it grows past this many keys.
+/// Sweep dead entries out of the table when it grows past this many keys...
 const SWEEP_AT: usize = 8192;
+/// ...and after this many registrations: a dead owned entry pins its allocation, so
+/// the sweep cannot wait for the table to grow (one load registers a few hundred).
+const SWEEP_EVERY: usize = 64;
 
 /// A weak handle on registered storage (never keeps it alive).
 enum Live {
@@ -105,6 +113,7 @@ type Table = HashMap<Key, Vec<(u64, Live)>>;
 
 static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
+static SINCE_SWEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static BYTES_SHARED: AtomicU64 = AtomicU64::new(0);
 
 fn table() -> &'static Mutex<Table> {
@@ -177,15 +186,28 @@ fn register(key: Key, tag: u64, s: &Storage) {
         return;
     };
     let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
-    if t.len() >= SWEEP_AT {
-        t.retain(|_, v| {
-            v.retain(|(_, l)| l.alive());
-            !v.is_empty()
-        });
+    if t.len() >= SWEEP_AT || SINCE_SWEEP.fetch_add(1, Ordering::Relaxed) + 1 >= SWEEP_EVERY {
+        sweep(&mut t);
     }
     let slot = t.entry(key).or_default();
     slot.retain(|(_, l)| l.alive());
     slot.push((tag, live));
+}
+
+fn sweep(t: &mut Table) {
+    SINCE_SWEEP.store(0, Ordering::Relaxed);
+    t.retain(|_, v| {
+        v.retain(|(_, l)| l.alive());
+        !v.is_empty()
+    });
+}
+
+/// Drop the table's entries for storage that is no longer alive, releasing the memory
+/// a dead OWNED entry's weak handle still pins (see the module doc). Call after a load
+/// (which may drop intermediate copies) and after a model is dropped.
+pub fn dedup_sweep() {
+    let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+    sweep(&mut t);
 }
 
 /// Whether content identical to `bytes` is (very probably) resident right now, under

@@ -251,7 +251,8 @@ commands in the chat REPL/TUI mirror this verb set):
   batch_size, kv_dtype (k_dtype overrides it), flash_attention, speculative_ngram,
   moe_placement, lock_ram_mb, `[inference.placement]`), `[server]`
   (bind_addr, **port 11434** default, api_key, require_auth_loopback,
-  max_loaded_models, `concurrency`, `max_pending_per_model`, `result_cache_mb`), `[ui]`,
+  max_loaded_models, `concurrency`, `max_pending_per_model`, `result_cache_mb`,
+  `reasoning_format`), `[ui]`,
   `[tuning]` (auto_apply_* flags, opportunistic_refine),
   `[embeddings]`, `[reranker]`.
 - **Auto context size:** `[inference].ctx_size` defaults to `0` = **AUTO**
@@ -318,26 +319,44 @@ commands in the chat REPL/TUI mirror this verb set):
   refuses a mismatched pair. Qwen2-VL / Qwen2.5-VL use a **sectioned-position
   (mRoPE)** serve path (`forward_*_mrope` in `llama_arch.rs`: the 3-D `[t,h,w]`
   rotation compresses rotation positions, not KV slots).
-- **RoPE layout (llama family):** every RoPE kernel here rotates HALF-SPLIT (dims i
-  and i + head_dim/2). GGUFs of the interleaved-RoPE families (`llama` — Llama 2/3,
-  Mistral/Mixtral-as-`llama` — `granite`, `granitemoe`, `deci`, `minicpm`, `baichuan`,
-  `internlm2`, `xverse`, `smollm3`, `arcee`, `deepseek`, `mistral3`:
-  `INTERLEAVED_ROPE_ARCHES` in `llama_arch.rs`) store q / k for the INTERLEAVED rotation (dims 2i, 2i+1), so
-  `LlamaWeights::from_gguf` reorders each head's attn_q / attn_k rows (+ their biases /
-  head norms) half-split as they load (`qk_unpermute_head_dim`, row j·half + i ← 2i + j;
-  `Tensor::permute_rows`, any block format, an owned interned copy — those two tensors
-  are never zero-copy). q and k move alike, so the scores are the interleaved rotation's
-  exactly. LoRA adapters for those bases get the same reorder of their q / k `B` rows
-  (`LoraAdapter::align_to_base`, at every merge / attach site). Without it Llama-3.2-3B
-  was incoherent on every backend (Qwen et al. are stored half-split). MLA `deepseek2`
+- **RoPE layout (llama family):** GGUFs of the interleaved-RoPE families (`llama` —
+  Llama 2/3, Mistral/Mixtral-as-`llama` — `granite`, `granitemoe`, `deci`, `minicpm`,
+  `baichuan`, `internlm2`, `xverse`, `smollm3`, `arcee`, `deepseek`, `mistral3`:
+  `INTERLEAVED_ROPE_ARCHES` in `llama_arch.rs`) store q / k for the INTERLEAVED rotation
+  (dims 2i, 2i+1); Qwen et al. are stored HALF-SPLIT (i, i + head_dim/2). Where every
+  backend that may run the model rotates interleaved pairs natively — the CPU and CUDA
+  kernels do (`rope_apply_cs_interleaved`, the CUDA RoPE kernels' `il` argument, set per
+  call by `CudaMatvecCache::set_rope_il` and keyed into every captured graph) — the rows
+  stay as stored (`LlamaConfig::rope_interleaved`, decided by `LlamaModel::load` via
+  `rope_native_interleaved`, once per process): no second copy of q / k, they stay
+  zero-copy. Where a SYCL or Metal device block would run the model instead
+  (`accel::half_split_rope_device`: those blocks are half-split only, and decline an
+  interleaved model) `LlamaWeights::from_gguf` reorders each head's attn_q / attn_k rows
+  (+ their biases / head norms) half-split as they load (`qk_unpermute_head_dim`, row
+  j·half + i ← 2i + j; `Tensor::permute_rows`, any block format, an owned interned copy
+  written straight from the mapped rows; an owned copy of the source first, dropped once
+  permuted, stayed resident). Either way pair i turns by the same angle, so the values
+  are the same, permuted within each head. `RUSTLLAMA_ROPE_INTERLEAVED=0` forces the
+  reorder, `=1` the stored layout. LoRA adapters for a reordered base get the same
+  reorder of their q / k `B` rows (`LoraAdapter::align_to_base`, at every merge / attach
+  site — it reads the same config flag). The K/V persistence sidecar records the layout
+  (`RLKV` v2): K rows of one layout are never restored into the other, and the context
+  shift re-rotates K in its own (`KvCache::rope_interleaved`,
+  `rope_shift_interleaved_inplace`). Llama-3.2-3B at ctx 4096, native vs reorder: host anon
+  idle 96 vs 285 MiB, peak 371 vs 560; greedy text identical and = llama.cpp's; pp512 /
+  decode unchanged (61.8 vs 62.1 ms, 204.8 vs 204.9 tok/s). With every op f32 (CPU, W8A8
+  off, f32 K/V) the two agree to 5e-4 in logprobs; where activations go through int8
+  (CPU W8A8, the CUDA int8 GEMMs) the permuted sums flip different roundings, a near-tie
+  can go either way (a repeated-text prompt's "1." vs "1\n": 0.07 apart, as f16 vs f32 K/V
+  moves it). Without one of the
+  two, Llama-3.2-3B was incoherent on every backend. MLA `deepseek2`
   (DeepSeek V2 / V3 / R1, Kimi K2) stores its decoupled-RoPE rows interleaved too — each
   q head's rope slice and the rope key after the latent in `attn_kv_a_mqa` (row-norm
   pairing on DeepSeek-V2-Lite's GGUF: 4.4x / 2.4x) — and `load_mla_layers` reorders just
   those rows (`MLA_INTERLEAVED_ROPE_ARCHES`, `mla_rope_perm`). How to tell a new family:
   rows of a rotation pair carry one frequency, so their norms agree — compare (2i, 2i+1)
-  against (j, j + hd/2) on a mid layer's attn_k. `RUSTLLAMA_ROPE_INTERLEAVED=1` skips the
-  reorder and rotates the stored rows interleaved on the host instead (no device
-  blocks). The GGUF
+  against (j, j + hd/2) on a mid layer's attn_k. (`RUSTLLAMA_ROPE_INTERLEAVED=1` also
+  skips the MLA reorder; MLA then rotates its rope slices interleaved on the host.) The GGUF
   `rope_freqs.weight` table (Llama-3.1+: the llama3 frequency smoothing, precomputed,
   with no `rope.scaling.*` keys) divides each frequency (`RopeScaling::freq_factors`,
   `with_rope_freq_factors`); it rides the scaled inverse-frequency table every backend
@@ -364,6 +383,31 @@ commands in the chat REPL/TUI mirror this verb set):
   (`/v1/messages`, for Claude Code), and the **Ollama** API (`/api/*`), plus
   `/healthz`, `/v1/capabilities`, `/v1/tuning_summary`, and model
   load/default/unload endpoints. Server tracing goes to **stdout**, not stderr.
+- **Reasoning models** (`rustllama-server/src/reasoning.rs`,
+  `rustllama-tokenizer/src/reasoning.rs`): the thinking span comes back APART from the
+  answer — OpenAI `message.reasoning_content` / `delta.reasoning_content`, Anthropic
+  `thinking` blocks (an empty `signature_delta` before each block's stop), Ollama
+  `message.thinking` / generate `thinking` — split on the token stream by
+  `ReasoningSplitter` (`<think>`, `[THINK]`, `<seed:think>`, `<|START_THINKING|>`; a span
+  counts only at the output's start or where the rendered prompt left it open, as
+  DeepSeek-R1's template does; split before tool calls are parsed). `[server].reasoning_format`
+  (`auto` default | `deepseek` | `none`) or the request's `reasoning_format: "none"` keep it
+  in the content as generated. On / off reaches the model through its chat template:
+  OpenAI `reasoning_effort` (`"none"` = off; every value also as the template's
+  `reasoning_effort`, gpt-oss), `enable_thinking`, `chat_template_kwargs` (wins); Anthropic
+  `thinking.type`; Ollama `think` (bool or level) — as `enable_thinking` (Qwen3, SmolLM3,
+  GLM) and `thinking` (DeepSeek-V3.1) (`SamplingParams::chat_template_kwargs`, merged
+  into the template globals, never over `messages` / `tools`). A BUDGET (Anthropic
+  `budget_tokens`, OpenAI `thinking_budget` / `reasoning_budget`; `SamplingParams::
+  reasoning_budget`) is enforced in the engine (`rustllama-engine/src/reasoning_budget.rs`):
+  past N tokens inside the span the next tokens are forced to `"
+" + close + "
+
+"` (the
+  close tag as its own vocab token where it is one) and the model answers from there; 0 =
+  close at once (thinking off for a template with no switch). Budgeted requests skip the
+  speculative paths. The client rewraps `reasoning_content` deltas as `<think>…</think>`
+  in its content stream, so the REPL / TUI / GUI reasoning card read them as before.
 - **Multi-LoRA (P11):** resident adapters attach at runtime via
   `POST /v1/lora/load` (UNMERGED) and list via `GET /v1/lora[?model=<id>]`. A
   request selects an adapter either with the explicit `lora` field or the
@@ -712,7 +756,70 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   tensor byte-identical (same dtype + shape) to one already resident shares its
   host storage — heap or mapped — and so its device buffer (`rustllama_tensor::dedup`) — the same
   model under two names costs one model's RAM/VRAM. Whole tensors only: inside a
-  quantized tensor there is nothing to share (measured ≤0.2%).
+  quantized tensor there is nothing to share (measured ≤0.2%). The table's entries are
+  weak, but a dead OWNED entry still pins its MEMORY (an `Arc<[u8]>`'s bytes live in the
+  Arc's own allocation, freed only at weak count 0), so dead entries are swept every 64
+  registrations and by `dedup_sweep` after each load and unload — Llama-3.2-3B's q / k
+  sources, dropped after the RoPE reorder, had held ~190 MiB.
+- `RUSTLLAMA_WEIGHT_ARENA=0` — one cudaMalloc per uploaded weight again. Default: a CUDA
+  device's weights are carved (256-byte aligned) from ONE reserved address range whose
+  physical pages are mapped as it grows — CUDA virtual memory management
+  (`cuMemAddressReserve` / `cuMemCreate` / `cuMemMap`) reached through cudart's driver
+  entry-point query, so libcuda is never linked (`rsl_cuda_varena_*`; `WeightArena` in the
+  matvec cache, released whole, after a device sync, when the cache clears for a reload).
+  A cudaMalloc takes whole 2 MiB pages — a 2.05 MiB attn_v took 4: Qwen3-4B Q4_K_M's 253
+  matrices wasted 185 MiB, Qwen3-0.6B Q8_0's 226, Llama-3.2-3B's 143, a MoE's per-expert
+  copies far more (~1.5 GiB for Qwen1.5-MoE, simulated). Not under layer streaming (its
+  evictions free single weights). Same speed, same bits. Peak VRAM at ctx 4096 vs
+  llama.cpp, with the raw Q6_K / Q8_0 GEMMs above: Qwen3-4B Q4_K_M 3986 -> 3258 MiB
+  (3230), Llama-3.2-3B 3224 -> 2654 (2634), Qwen3-0.6B Q8_0 2012 -> 1272 (1278).
+- `RUSTLLAMA_HEAP_TRIM=0` — leave freed heap pages resident (Linux glibc; default:
+  `malloc_trim(0)` after a model load, after an unload, and once a server's requests have
+  finished with none finishing in the next 2 s — `rustllama_engine::trim_host_heap`).
+  glibc serves an allocation under its dynamic mmap threshold (up to 32 MiB) from the
+  thread's arena and keeps the pages when it is freed: Qwen3-4B host anon idle after load
+  225 -> 94 MB (llama.cpp 250), after two 677-token requests 624 -> 366 MB (llama.cpp 280
+  peak — the rest is the host K/V cache and the prefix snapshot; llama.cpp keeps K/V in
+  VRAM only).
+- `RUSTLLAMA_HOST_KV_LAZY=0` — drain every token's K/V row into the host cache again
+  (default: LAZY HOST K/V — the CUDA decode step graph and device-resident prefill block
+  leave their rows in the device mirror they attend over, owed to the host slabs, where
+  the host slab's element type is the mirror's: f16 KV with the f16 mirror, f32 with the
+  f32 one; packed q8_0 / q4_0 slabs keep their drain). The CUDA cache keeps a per-slot
+  record (`LazyKvSlot`: the slabs, and the first row the host lacks) and copies the rows
+  down — the drain's exact bytes, just later — before anything else uses the slot: a bind
+  to other slabs (another model / cache), a K/V epoch change or truncation cap, a mirror
+  rebuild, a cache clear. Host-side, `KvCache.layers` is a `KvSlabs`
+  (`llama_arch/kv_slabs.rs`, the slab vector private to it): `host()` / `host_ref()` for a
+  host reader or writer (syncs, or asserts synced), `shape()` for layout questions,
+  `device()` + `mark_device_owed()` for the lazy blocks (marked BEFORE the call — a block
+  that fails part-way may have left rows); `reset` / `restore_prefix` / drop FORGET what
+  the device holds for them, `truncate_to` drops owed rows past the kept prefix. A host
+  page nothing writes is never made resident, and `reset` no longer clears rows of a slab
+  a lazy block ran on (every reader is bounded by `seq_len`). The prefix pool takes the
+  live sequence LAZILY too: `commit_snapshot` no longer copies every request's sequence
+  into the pool; `prepare_prefix_reuse` stashes it (`stash_live`) only when a request is
+  about to drop a tail of at least `PREFIX_REUSE_MIN_TOKENS` (a pool entry wins, a fresh
+  start, a shorter LCP), and the K/V persistence sidecar stashes it before writing
+  (hybrid turn ends are still pooled at once: their recurrent state is valid only there).
+  Only the last request's PROMPT counts toward that tail (`last_commit`,
+  `live_prompt_len`): a re-sent prompt drops just its old completion, which nothing asks
+  for again — counting it stashed (and synced) the whole sequence on every retry. A
+  prompt the chat path tokenizes in chunks (split at `<|`, `drive_generation`) matches the
+  live sequence chunk by chunk: the pool / truncate step waits for the final match
+  (`prepare_prefix_reuse_streamed` / `finish_deferred_reuse`), and the match only extends
+  while nothing has diverged — truncating at the first chunk dropped device-owed rows that
+  the next chunk's match then re-seeded from empty host slabs (a re-sent chat prompt
+  decoded `
+
+
+…`), and matching past a divergence reused K/V computed over a different
+  context. Greedy
+  text identical lazy vs eager over extend / edit / switch / pool restore / a second model
+  taking the mirrors, f16 and f32 host K/V (Qwen3-4B + 0.6B, Llama-3.2-3B + Qwen3-4B).
+  Host anon after two 677 + 128-token requests at ctx 4096, f16 KV, lazy vs eager:
+  Qwen3-4B 147 vs 265 MB, Llama-3.2-3B 346 vs 438, Qwen3-0.6B 142 vs 233. Peak anon is now
+  the model LOAD's transient (Qwen3-4B 274 MiB, llama.cpp 280; 0.6B 250, llama.cpp 265).
 - `RUSTLLAMA_DISABLED_NPUS` — exclude specific NPUs by index (the NPU analog of
   `RUSTLLAMA_DISABLED_GPUS`); `RUSTLLAMA_NPU_ENABLED=0` sidelines all NPUs. NPUs
   are enumerated (Intel via OpenVINO, AMD via XRT; both dlopen'd, default-on) and
@@ -1041,8 +1148,25 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   128, warp-specialized + stream-K past that; `gemm:q8_0_w8a8_tc` grades it per batch
   size, 8..200, against the staged kernel and the fair W8A8 reference). Qwen3-0.6B Q8_0:
   pp8 11.3 -> 3.2 ms, pp32 12.1 -> 3.8, pp128 11.1 -> 7.9, pp2048 ~87 -> 71.2 (llama.cpp
-  3.5 / 4.5 / 8.4 / 77.5). Q8_0 prefill still keeps the repacked second copy of the
-  weights.
+  3.5 / 4.5 / 8.4 / 77.5).
+- `RUSTLLAMA_GEMM_Q80_RAW=0` / `RUSTLLAMA_GEMM_Q6K_RAW=0` — keep a repacked int8 copy of
+  the Q8_0 / Q6_K weights for prefill again (default on sm_80+ where Q8_0's K % 256 == 0 /
+  Q6_K's K % 512 == 0 and the weight is 8-byte aligned: the raw-block formats `RSL_W8_Q80`
+  / `RSL_W8_Q6K` of the raw int8 GEMMs above — register-direct to 32 tokens,
+  warp-specialized + stream-K past that — decode the GGUF blocks as they stage, so there
+  is no second copy: Qwen3-4B Q4_K_M's Q6_K repack was 502 MiB of VRAM, a Q8_0 model's a
+  whole model). Q8_0: each lane's 8 words funnel-shifted past an odd block's 2-byte phase;
+  the coalesced loader at one / two fragments (17 16-byte pieces a row a step — the piece
+  key holds 5 bits). Q6_K is now EXACT Q6_K (the repack re-quantized it to Q8_0;
+  `gemm:q6_k_via_q8_0` grades against the fair W8A8 reference of the Q6_K weights, the
+  re-quantized kernel only as a bound). Its scales are per 16 weights, so a sub-block is
+  TWO m16n8k16 MMAs (`S16`, `rsl_mma_s16` — the m16n8k32 operand's k order does not split
+  into two 16-weight halves), their int results times the two int8 scales summed in int,
+  the super-block's d applied once a chunk; a word's four q − 32 as int8 are
+  `t = q ^ 0x20202020; t | ((t & 0x20202020) * 6)`. Cost (`--no-head`, ms, repack -> raw):
+  Qwen3-4B Q4_K_M pp8 6.98 -> 7.11, pp64 12.46 -> 13.07, pp512 75.8 -> 78.2, pp2048 324.6
+  -> 333.8 (llama.cpp pp8 7.91, pp512 83.2); Qwen3-0.6B Q8_0 pp32 2.56 -> 3.08, pp48 3.42
+  -> 4.17 (llama.cpp pp32 4.5), pp512 17.0 -> 16.1.
 - `RUSTLLAMA_GEMM_Q4K_REG=0` — keep short prefill batches (Q4_K: to 32 tokens, the Q6_K
   repack: 48) on the staged short-batch GEMM (default on sm_80+: the register-direct kernel — independent
   32-row warps, weights fetched in whole memory lines through a warp-private slab, no
@@ -1052,7 +1176,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   split where the 32-row tiles already give every SM four one-warp blocks, else split K
   to about six per SM — measured per shape; the occupancy-filling split lost on the
   reduce and uneven chunks). `RUSTLLAMA_GEMM_Q6K_REG=0` is the same switch for the Q6_K tensors' GEMM
-  (the int8 repack path; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
+  (the int8 repack path — where it still runs: `RUSTLLAMA_GEMM_Q6K_RAW=0`, or K % 512 != 0; with both on, 8 tokens 15.8 -> 11.4 ms, 16 tokens 16.7 -> 14.4).
   17..24 tokens run in ONE pass over the weights with three 8-token column fragments a warp
   (each sub-block's MMAs + fold one row fragment at a time, so they fit 32-row warps; 20
   tokens 11.70 -> 10.31 ms, 24: 11.98 -> 10.63) — `RUSTLLAMA_GEMM_REG_WIDE=0` puts them back

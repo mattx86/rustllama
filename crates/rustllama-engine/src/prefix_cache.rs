@@ -131,7 +131,7 @@ impl PrefixCachePool {
     /// Whether a snapshot of the first `kv_len` positions of `live_kv` would be
     /// refused by the byte cap (estimated from the live cache's bytes per position —
     /// an upper bound for a selective snapshot).
-    fn exceeds_cap(&self, live_kv: &KvCache, kv_len: usize) -> bool {
+    pub fn exceeds_cap(&self, live_kv: &KvCache, kv_len: usize) -> bool {
         if self.max_bytes == 0 || live_kv.max_ctx == 0 {
             return false;
         }
@@ -223,6 +223,14 @@ impl PrefixCachePool {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Whether a text-only entry already holds all of `ids` (its ids start with
+    /// them): pooling `ids` again would only copy what is already here.
+    pub fn covers(&self, ids: &[u32]) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.image_hash.is_none() && e.dn.is_none() && e.ids.starts_with(ids))
     }
 
     /// Bump the internal counter and return the new value. Used both
@@ -646,7 +654,7 @@ mod tests {
 
     fn fill_kv(kv: &mut KvCache, seq_len: usize, base: f32) {
         kv.seq_len = seq_len;
-        for (li, layer) in kv.layers.iter_mut().enumerate() {
+        for (li, layer) in kv.layers.host().iter_mut().enumerate() {
             if let rustllama_models::llama_arch::KvLayer::F32 { k, v } = layer {
                 if k.is_empty() {
                     continue; // sparse placeholder layer
@@ -680,11 +688,11 @@ mod tests {
         let snap = live.snapshot_prefix(5);
         // Wipe live and restore: the (head, pos, dim) values must come back.
         let saved_layers: Vec<rustllama_models::llama_arch::KvLayer> =
-            live.layers.iter().cloned().collect();
+            live.layers.host_ref().iter().cloned().collect();
         live.reset();
         live.restore_prefix(&snap);
         assert_eq!(live.seq_len, 5);
-        for (orig, restored) in saved_layers.iter().zip(live.layers.iter()) {
+        for (orig, restored) in saved_layers.iter().zip(live.layers.host_ref().iter()) {
             if let (
                 rustllama_models::llama_arch::KvLayer::F32 { k: ok, v: ov },
                 rustllama_models::llama_arch::KvLayer::F32 { k: rk, v: rv },
@@ -716,7 +724,7 @@ mod tests {
         live.seq_len = 5;
         let (n_h, max_ctx, hd) = (live.n_kv_heads, live.max_ctx, live.head_dim);
         let bytes_per_row = hd / 32 * 18;
-        for layer in live.layers.iter_mut() {
+        for layer in live.layers.host().iter_mut() {
             if let rustllama_models::llama_arch::KvLayer::Q4_0 { k_q, v_q } = layer {
                 let mut row = vec![0f32; hd];
                 for h in 0..n_h {
@@ -748,11 +756,11 @@ mod tests {
 
         let snap = live.snapshot_prefix(5);
         let saved_layers: Vec<rustllama_models::llama_arch::KvLayer> =
-            live.layers.iter().cloned().collect();
+            live.layers.host_ref().iter().cloned().collect();
         live.reset();
         live.restore_prefix(&snap);
         assert_eq!(live.seq_len, 5);
-        for (orig, restored) in saved_layers.iter().zip(live.layers.iter()) {
+        for (orig, restored) in saved_layers.iter().zip(live.layers.host_ref().iter()) {
             if let (
                 rustllama_models::llama_arch::KvLayer::Q4_0 { k_q: ok, v_q: ov },
                 rustllama_models::llama_arch::KvLayer::Q4_0 { k_q: rk, v_q: rv },
@@ -1242,7 +1250,7 @@ mod tests {
         live.reset();
         live.restore_prefix(&snap);
         assert_eq!(live.seq_len, 5);
-        assert_eq!(live.layers[1].approx_bytes(), 0);
+        assert_eq!(live.layers.shape()[1].approx_bytes(), 0);
     }
 
     #[test]

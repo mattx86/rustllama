@@ -2473,6 +2473,73 @@ pub fn multi_gpu_tp_allowed() -> bool {
 /// working single-GPU CUDA path stays byte-identical.
 const CUDA_DEFAULT_DEVICE: u32 = 0;
 
+/// The non-default devices' caches [`cuda_cache_for`] has built (or failed to).
+static CUDA_CACHE_MAP: OnceLock<Mutex<HashMap<u32, Option<&'static Mutex<ck::CudaMatvecCache>>>>> =
+    OnceLock::new();
+
+/// Every CUDA device cache that exists already — none is created here.
+fn cuda_caches_built() -> Vec<&'static Mutex<ck::CudaMatvecCache>> {
+    let mut v: Vec<&'static Mutex<ck::CudaMatvecCache>> = cuda_cache().into_iter().collect();
+    if let Some(m) = CUDA_CACHE_MAP.get() {
+        if let Ok(g) = m.lock() {
+            v.extend(g.values().flatten().copied());
+        }
+    }
+    v
+}
+
+/// LAZY HOST K/V (`RUSTLLAMA_HOST_KV_LAZY=0` turns it off). The CUDA decode step graph
+/// and device-resident prefill block leave a token's K/V rows in the device mirror they
+/// attend over instead of draining every row into the host K/V cache: the host copy
+/// is brought up to date only when something reads it there (a host-path layer, a
+/// prefix snapshot, another cache taking the mirror). A host slab page nothing writes
+/// is never made resident, so a sequence served from the GPU keeps its K/V in VRAM
+/// only, as llama.cpp does. Only where the host slab's element type is the mirror's
+/// (f16 with the f16 mirror, f32 with the f32 one): the late copy is then the bytes the
+/// drain would have written, so nothing changes but when they are written.
+pub fn host_kv_lazy_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RUSTLLAMA_HOST_KV_LAZY").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
+/// Bring down every row the CUDA K/V mirrors hold that the host slabs `idents` (each
+/// layer's K slab base address) lack. `false` if a write-back failed (logged there).
+pub fn cuda_kv_lazy_sync(idents: &[usize]) -> bool {
+    let mut ok = true;
+    for c in cuda_caches_built() {
+        if let Ok(mut g) = c.lock() {
+            // A pending truncation or K/V epoch change is applied first, as before any block.
+            cuda_sync_attn_kv(&mut g);
+            ok &= g.lazy_sync_idents(idents);
+        }
+    }
+    ok
+}
+
+/// The host slabs `idents` are being replaced or freed by their owner: drop what the
+/// CUDA mirrors hold for them and unbind their slots (nothing is written back).
+pub fn cuda_kv_lazy_forget(idents: &[usize]) {
+    for c in cuda_caches_built() {
+        if let Ok(mut g) = c.lock() {
+            g.lazy_forget_idents(idents);
+        }
+    }
+}
+
+/// The owner of the host slabs `idents` kept only its first `len` positions.
+pub fn cuda_kv_lazy_truncate(idents: &[usize], len: usize) {
+    for c in cuda_caches_built() {
+        if let Ok(mut g) = c.lock() {
+            g.lazy_truncate_idents(idents, len);
+        }
+    }
+}
+
 /// Per-device CUDA matvec cache, honoring `RUSTLLAMA_DISABLED_GPUS`. Device 0
 /// delegates to the proven process-wide `cuda_cache()` (unchanged). Other
 /// device indices get a lazily-built, process-lifetime cache stored in a leaked
@@ -2493,9 +2560,7 @@ fn cuda_cache_for(device_index: u32) -> Option<&'static Mutex<ck::CudaMatvecCach
     if cuda_device_disabled(device_index) {
         return None;
     }
-    static MAP: OnceLock<Mutex<HashMap<u32, Option<&'static Mutex<ck::CudaMatvecCache>>>>> =
-        OnceLock::new();
-    let map = MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = CUDA_CACHE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().ok()?;
     if let Some(slot) = g.get(&device_index) {
         return *slot;
@@ -12886,6 +12951,9 @@ pub fn try_decode_attn_block_cuda_f32(
     // not because it measured faster. `false` on the normal single-device path
     // (the gate is honored → unchanged).
     pipeline: bool,
+    // The RoPE pair layout of these layers' q / k rows: INTERLEAVED (2j, 2j + 1), a
+    // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
+    rope_il: bool,
 ) -> (bool, bool) {
     if (!pipeline && !dev_attn_enabled()) || !cuda_active() || has_qkv_bias {
         return (false, false);
@@ -12935,6 +13003,7 @@ pub fn try_decode_attn_block_cuda_f32(
     let Ok(mut g) = cache.lock() else {
         return (false, false);
     };
+    g.set_rope_il(rope_il);
     // Whole-mirror f16 KV: set BEFORE the seed (the seed allocs + fills the mirror
     // at this dtype). Shared with the prefill/graph paths via the same helper.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
@@ -13073,6 +13142,12 @@ pub fn try_prefill_attn_block_cuda_f32(
     softcap: f32,
     upload_hidden: bool,
     download_hidden: bool,
+    // As [`try_decode_step_cuda_graph_f32`]'s: the block may leave the chunk's K/V rows
+    // in the mirror, owed to `k_cache` / `v_cache`.
+    lazy_kv: bool,
+    // The RoPE pair layout of these layers' q / k rows: INTERLEAVED (2j, 2j + 1), a
+    // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
+    rope_il: bool,
 ) -> (bool, bool) {
     if !dev_prefill_enabled() || !cuda_active() {
         return (false, false);
@@ -13133,6 +13208,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     let Ok(mut g) = cache.lock() else {
         return (false, false);
     };
+    g.set_rope_il(rope_il);
     // Select the batched device-I/O GEMM path from the per-model prefill-GEMM
     // verdicts — the SAME selection the host-in/host-out prefill path makes.
     // Within the Q8_0 W8A8 TC path, pick the 64x128 fragment-direct tile (2.05x,
@@ -13164,6 +13240,7 @@ pub fn try_prefill_attn_block_cuda_f32(
     // This GPU's mirrors are numbered within its pipeline stage, as decode numbers them.
     let (mirror_idx, mirror_layers) = pipeline_stage_local(layer_idx, n_layers, device);
     g.bind_attn_kv(mirror_idx, k_cache.addr());
+    g.set_kv_lazy(lazy_kv && host_kv_lazy_enabled());
     let mut hmark = ck::phase_prof::host_mark();
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
     // dims (caller contract); the cache owns the stream + mirror.
@@ -13201,6 +13278,7 @@ pub fn try_prefill_attn_block_cuda_f32(
             download_hidden,
         )
     };
+    g.set_kv_lazy(false);
     ck::phase_prof::host_lap(&mut hmark, 2);
     // The block leaves its K/V drain running into the host slabs (the next block's
     // submit, or the prefill forward's DecodeKvDrainGuard, joins it). A failed block's
@@ -13291,6 +13369,9 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     softcap: f32,
     upload_hidden: bool,
     download_hidden: bool,
+    // The RoPE pair layout of these layers' q / k rows: INTERLEAVED (2j, 2j + 1), a
+    // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
+    rope_il: bool,
 ) -> (bool, bool) {
     if !dev_attn_cuda_graph_enabled() || !cuda_active() || has_qkv_bias {
         return (false, false);
@@ -13347,6 +13428,7 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     let Ok(mut g) = cache.lock() else {
         return (false, false);
     };
+    g.set_rope_il(rope_il);
     // Whole-mirror f16 KV: set BEFORE the seed (same shared-mirror dtype as the
     // eager/prefill paths); the captured graph then reads/writes an f16 mirror.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
@@ -13660,6 +13742,14 @@ pub fn try_decode_step_cuda_graph_f32(
     // The caller holds a [`DecodeKvDrainGuard`] until it is done with the host caches:
     // the step may leave its K/V scatter into them running on the drain helper.
     defer_kv_scatter: bool,
+    // The caller tracks host slabs that lag the device (see [`host_kv_lazy_enabled`]):
+    // the step may leave this token's rows in the mirrors, owed to the slabs — the
+    // caller marks them (`KvSlabs::mark_device_owed`) BEFORE the call, and its next
+    // host reader brings the rows down (`cuda_kv_lazy_sync`).
+    lazy_kv: bool,
+    // The RoPE pair layout of these layers' q / k rows: INTERLEAVED (2j, 2j + 1), a
+    // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
+    rope_il: bool,
 ) -> bool {
     // Gate on the STEP verdict alone (+ cuda_active + not-streaming). The step
     // graph is SELF-CONTAINED — it captures the full attn+FFN chain itself
@@ -13683,6 +13773,7 @@ pub fn try_decode_step_cuda_graph_f32(
     let Ok(mut g) = cache.lock() else {
         return false;
     };
+    g.set_rope_il(rope_il);
     // Whole-mirror f16 KV: same shared-mirror dtype as the other block paths (the
     // step graph seeds + writes + reads the mirror through `issue_layer_chain`).
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
@@ -13720,12 +13811,14 @@ pub fn try_decode_step_cuda_graph_f32(
     // Q4_K W4A8 decode matvecs (lossy, verdict-gated): pushed before capture likewise.
     g.set_q4k_w4a8_allowed(q4k_w4a8_enabled());
     g.set_decode_scatter_async(defer_kv_scatter);
+    g.set_kv_lazy(lazy_kv && host_kv_lazy_enabled());
     let ok = unsafe {
         g.decode_step_graph_f32(
             layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model, pos,
             max_ctx, rms_eps,
         )
     };
+    g.set_kv_lazy(false);
     g.set_decode_scatter_async(false);
     if g.decode_drain_pending() && device < 32 {
         DECODE_DRAIN_PENDING.fetch_or(1 << device, std::sync::atomic::Ordering::AcqRel);
@@ -13769,6 +13862,9 @@ pub fn try_prefill_step_cuda_graph_f32(
     n_new: usize,
     max_ctx: usize,
     rms_eps: f32,
+    // The RoPE pair layout of these layers' q / k rows: INTERLEAVED (2j, 2j + 1), a
+    // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
+    rope_il: bool,
 ) -> bool {
     if !prefill_step_cuda_graph_enabled() || !cuda_active() || stream_window() != 0 {
         return false;
@@ -13779,6 +13875,7 @@ pub fn try_prefill_step_cuda_graph_f32(
     let Ok(mut g) = cache.lock() else {
         return false;
     };
+    g.set_rope_il(rope_il);
     // Respect the active shared-mirror dtype: if an f16 KV mirror is active (the
     // decode path reads it as f16), the prefill graph DECLINES internally (it is
     // f32-mirror only) and the eager prefill block — which handles f16 — runs, so
@@ -13870,6 +13967,14 @@ fn dev_attn_sycl_enabled() -> bool {
 /// here".
 pub fn dev_attn_capable() -> bool {
     cuda_active() || usm_attn_enabled() || mlx_active()
+}
+
+/// Whether a SYCL or Metal device block may run models here rather than CUDA's: their RoPE
+/// kernels rotate half-split pairs only (the CPU and CUDA ones also rotate interleaved), so
+/// where this holds the interleaved-RoPE families keep their load-time q / k reorder
+/// (`llama_arch::rope_native_interleaved`) and those blocks keep running them.
+pub(crate) fn half_split_rope_device() -> bool {
+    !cuda_active() && (usm_attn_enabled() || mlx_active())
 }
 
 /// The SYCL blocks' weight format codes past Q4_K / Q8_0 / Q6_K (0..2), with their

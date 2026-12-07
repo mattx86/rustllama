@@ -127,6 +127,14 @@ pub struct LlamaConfig {
     /// after RoPE each query is multiplied by `1 + beta·ln(1 + floor(pos / len))` —
     /// Ministral 3 / Devstral Small 2 / Mistral Large 3. Exactly 1 below `len`.
     pub attn_temperature: Option<(f32, u32)>,
+    /// The q / k rows of an interleaved-RoPE family (`llama_arch::INTERLEAVED_ROPE_ARCHES`)
+    /// stay as stored and every RoPE site rotates pairs (2i, 2i + 1) — instead of the
+    /// load-time reorder to half-split, which keeps a second copy of both projections
+    /// (Llama-3.2-3B: 187 MiB). Set by `LlamaModel::load` where every backend that may run
+    /// the model rotates interleaved natively (`llama_arch::rope_native_interleaved`); the
+    /// weight loader (`qk_unpermute_head_dim`), LoRA alignment and the forward all read it
+    /// from the one config, so they agree. Never set by `from_gguf` itself.
+    pub rope_interleaved: bool,
 }
 
 impl LlamaConfig {
@@ -729,6 +737,9 @@ impl LlamaConfig {
             sliding_window_pattern,
             rope_dimension_sections,
             attn_temperature,
+            // The model loader decides (`rope_native_interleaved`): it depends on the
+            // backends, not on the file.
+            rope_interleaved: false,
         };
         // Diagnostic: print key config values at load time so hybrid
         // model bugs can be quickly localized to a wrong-loaded constant.

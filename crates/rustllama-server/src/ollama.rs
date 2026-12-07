@@ -52,6 +52,7 @@ use axum::Json;
 use futures::stream::Stream;
 use futures::StreamExt;
 use rustllama_engine::{ChatMessage, SamplingParams};
+use rustllama_tokenizer::reasoning::ReasoningSplitter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -919,6 +920,11 @@ pub struct OllamaChatRequest {
     /// [`grammar_from_ollama_format`].
     #[serde(default)]
     pub format: Option<Value>,
+    /// Ollama's `think`: `true` / `false`, or a level (`"low"` / `"medium"` /
+    /// `"high"`). Switches a hybrid reasoning model's thinking through its chat
+    /// template; the thinking comes back apart from the answer (`thinking`).
+    #[serde(default)]
+    pub think: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1092,6 +1098,7 @@ pub async fn chat(
         return ollama_chat_with_tools(state, serving, req, sched, lora_model_adapter).await;
     }
     let mut sampling = sampling_from_options(req.options.as_ref());
+    sampling.chat_template_kwargs = think_kwargs(req.think.as_ref());
     // P11 (Ollama LoRA): validate the per-request adapter selection (explicit
     // `options.lora` or the `model:adapter` convention). A named-but-unresident
     // adapter 404s here instead of silently serving the base.
@@ -1123,8 +1130,17 @@ pub async fn chat(
     let prompt_eval_count = serving
         .cpu_engine
         .as_ref()
-        .and_then(|e| e.count_chat_prompt(&msgs).ok())
+        .and_then(|e| {
+            e.count_chat_prompt(&msgs, sampling.chat_template_kwargs.as_ref())
+                .ok()
+        })
         .unwrap_or(0);
+    let reasoning = crate::reasoning::splitter_for_messages(
+        &serving,
+        crate::reasoning::split_enabled(None),
+        &msgs,
+        sampling.chat_template_kwargs.as_ref(),
+    );
     // E2-ingress: clamp the generation budget to the context window.
     if let Some(max_ctx) = serving.cpu_engine.as_ref().map(|e| e.max_ctx()) {
         if let Some((code, msg)) =
@@ -1164,6 +1180,7 @@ pub async fn chat(
             cancel_guard,
             id,
             sampling.max_tokens,
+            reasoning,
         )
         .into_response()
     } else {
@@ -1174,6 +1191,7 @@ pub async fn chat(
             prompt_eval_count,
             started,
             sampling.max_tokens,
+            reasoning,
         )
         .await
     }
@@ -1221,7 +1239,13 @@ async fn ollama_chat_with_tools(
     let mut json_msgs: Vec<Value> = req.messages.iter().map(ollama_message_to_json).collect();
     json_msgs = inject_env_hint_json(json_msgs);
 
-    let prompt = match tokenizer.render_chat_messages_json(&json_msgs, true, Some(&tools_value)) {
+    let kwargs = think_kwargs(req.think.as_ref());
+    let prompt = match tokenizer.render_chat_messages_json_with_kwargs(
+        &json_msgs,
+        true,
+        Some(&tools_value),
+        kwargs.as_ref(),
+    ) {
         Ok(p) => p,
         Err(e) => {
             return (
@@ -1231,10 +1255,13 @@ async fn ollama_chat_with_tools(
                 .into_response();
         }
     };
+    let reasoning =
+        crate::reasoning::splitter_for_prompt(crate::reasoning::split_enabled(None), &prompt);
 
     // Engage the tool-call grammar (Ollama has no `tool_choice`, so no
     // min-completed floor).
     let mut sampling = sampling_from_options(req.options.as_ref());
+    sampling.chat_template_kwargs = kwargs;
     // P11 (Ollama LoRA): validate the selection on the tools path too — the
     // explicit `options.lora` field or the `model:adapter` convention. Unknown
     // adapter 404s instead of serving the base.
@@ -1307,6 +1334,7 @@ async fn ollama_chat_with_tools(
             cancel_guard,
             id,
             sampling.max_tokens,
+            reasoning,
         );
     }
 
@@ -1330,6 +1358,8 @@ async fn ollama_chat_with_tools(
     }
     drop(handle);
 
+    // The thinking span comes apart BEFORE the tool calls are looked for.
+    let (thinking, raw) = crate::reasoning::split_whole(reasoning, &raw);
     let (content, tool_calls) = crate::chat::parse_tool_calls(&raw);
     let total_ns = started.elapsed().as_nanos() as u64;
 
@@ -1337,6 +1367,9 @@ async fn ollama_chat_with_tools(
         "role": "assistant",
         "content": content.unwrap_or_default(),
     });
+    if let Some(t) = thinking {
+        message["thinking"] = Value::String(t);
+    }
     let has_calls = tool_calls.is_some();
     if let Some(calls) = tool_calls {
         if let Some(obj) = message.as_object_mut() {
@@ -1386,6 +1419,7 @@ fn stream_ndjson_chat_tools(
     cancel_guard: crate::CancelGuard,
     id: String,
     max_tokens: u32,
+    mut reasoning: Option<ReasoningSplitter>,
 ) -> Response {
     let s = async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1404,7 +1438,11 @@ fn stream_ndjson_chat_tools(
             match tok {
                 Ok(t) => {
                     eval_count += 1;
-                    let events = parser.feed(&t.text);
+                    let (think, text) = crate::chat::split_token(reasoning.as_mut(), &t.text);
+                    if !think.is_empty() {
+                        yield Ok::<_, Infallible>(format!("{}\n", chat_thinking_line(&model_id, &think)));
+                    }
+                    let events = parser.feed(&text);
                     for line in ollama_tool_stream_chunks(
                         events, &model_id, &mut pending_name, &mut any_tool_call,
                     ) {
@@ -1427,7 +1465,15 @@ fn stream_ndjson_chat_tools(
         // Flush any trailing parser state (unterminated tool_call falls back to
         // content per StreamingToolCallParser::finish). Skip on cancel.
         if done_reason != "cancelled" {
-            let events = parser.finish();
+            let mut events = Vec::new();
+            if let Some(sp) = reasoning.as_mut() {
+                let d = sp.finish();
+                if !d.reasoning.is_empty() {
+                    yield Ok(format!("{}\n", chat_thinking_line(&model_id, &d.reasoning)));
+                }
+                events = parser.feed(&d.content);
+            }
+            events.extend(parser.finish());
             for line in ollama_tool_stream_chunks(
                 events, &model_id, &mut pending_name, &mut any_tool_call,
             ) {
@@ -1597,6 +1643,7 @@ async fn collect_ndjson_chat(
     prompt_eval_count: u32,
     started: Instant,
     max_tokens: u32,
+    reasoning: Option<ReasoningSplitter>,
 ) -> Response {
     let mut content = String::new();
     let mut eval_count = 0u32;
@@ -1614,14 +1661,19 @@ async fn collect_ndjson_chat(
     }
     drop(permit);
 
+    let (thinking, content) = crate::reasoning::split_whole(reasoning, &content);
+    let mut message = json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if let Some(t) = thinking {
+        message["thinking"] = Value::String(t);
+    }
     let total_ns = started.elapsed().as_nanos() as u64;
     Json(json!({
         "model": model_id,
         "created_at": now_rfc3339(),
-        "message": {
-            "role": "assistant",
-            "content": content,
-        },
+        "message": message,
         "done": true,
         // Ollama spec: `"length"` when the response is truncated by
         // the model's predict-limit. Aligns with the OpenAI `"length"`
@@ -1638,6 +1690,7 @@ async fn collect_ndjson_chat(
     .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_ndjson_chat(
     model_id: String,
     mut tok_stream: rustllama_engine::TokenStream,
@@ -1647,6 +1700,7 @@ fn stream_ndjson_chat(
     cancel_guard: crate::CancelGuard,
     id: String,
     max_tokens: u32,
+    mut reasoning: Option<ReasoningSplitter>,
 ) -> Response {
     let s = async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1660,16 +1714,25 @@ fn stream_ndjson_chat(
             match tok {
                 Ok(t) => {
                     eval_count += 1;
-                    let line = json!({
-                        "model": model_id,
-                        "created_at": now_rfc3339(),
-                        "message": {
-                            "role": "assistant",
-                            "content": t.text,
-                        },
-                        "done": false,
-                    });
-                    yield Ok::<_, Infallible>(format!("{line}\n"));
+                    // Without a splitter every token is one content line, as
+                    // before; with one, the thinking goes out as
+                    // `message.thinking` lines and only non-empty sides emit.
+                    let (think, text) = crate::chat::split_token(reasoning.as_mut(), &t.text);
+                    if !think.is_empty() {
+                        yield Ok::<_, Infallible>(format!("{}\n", chat_thinking_line(&model_id, &think)));
+                    }
+                    if !text.is_empty() || reasoning.is_none() {
+                        let line = json!({
+                            "model": model_id,
+                            "created_at": now_rfc3339(),
+                            "message": {
+                                "role": "assistant",
+                                "content": text,
+                            },
+                            "done": false,
+                        });
+                        yield Ok::<_, Infallible>(format!("{line}\n"));
+                    }
                 }
                 Err(e) => {
                     let line = json!({
@@ -1682,6 +1745,22 @@ fn stream_ndjson_chat(
                     drop(cancel_guard);
                     return;
                 }
+            }
+        }
+        // What the reasoning splitter still holds.
+        if let Some(sp) = reasoning.as_mut() {
+            let d = sp.finish();
+            if !d.reasoning.is_empty() {
+                yield Ok(format!("{}\n", chat_thinking_line(&model_id, &d.reasoning)));
+            }
+            if !d.content.is_empty() {
+                let line = json!({
+                    "model": model_id,
+                    "created_at": now_rfc3339(),
+                    "message": {"role": "assistant", "content": d.content},
+                    "done": false,
+                });
+                yield Ok(format!("{line}\n"));
             }
         }
         // Apply the length-cap label when we'd otherwise be reporting
@@ -1732,6 +1811,11 @@ pub struct OllamaGenerateRequest {
     /// Same mapping as [`OllamaChatRequest::format`].
     #[serde(default)]
     pub format: Option<Value>,
+    /// Ollama's `think`: `true` / `false`, or a level (`"low"` / `"medium"` /
+    /// `"high"`). Switches a hybrid reasoning model's thinking through its chat
+    /// template; the thinking comes back apart from the answer (`thinking`).
+    #[serde(default)]
+    pub think: Option<Value>,
 }
 
 pub async fn generate(
@@ -1759,6 +1843,7 @@ pub async fn generate(
             sampling.grammar = Some(g);
         }
     }
+    sampling.chat_template_kwargs = think_kwargs(req.think.as_ref());
     let model_id = req
         .model
         .clone()
@@ -1786,8 +1871,14 @@ pub async fn generate(
     // Build the prepared work product up-front; the gate-bound call
     // below just picks the right engine.generate / engine.chat path.
     enum PreparedGenerate {
-        Chat { msgs: Vec<ChatMessage>, count: u32 },
-        Raw { count: u32 },
+        Chat {
+            msgs: Vec<ChatMessage>,
+            count: u32,
+            reasoning: Option<ReasoningSplitter>,
+        },
+        Raw {
+            count: u32,
+        },
     }
     let prepared = if prefer_chat {
         let mut msgs = Vec::new();
@@ -1799,9 +1890,24 @@ pub async fn generate(
         msgs.push(ChatMessage::text("user", req.prompt.clone()));
         let count = shared_cpu
             .as_ref()
-            .and_then(|e| e.count_chat_prompt(&msgs).ok())
+            .and_then(|e| {
+                e.count_chat_prompt(&msgs, sampling.chat_template_kwargs.as_ref())
+                    .ok()
+            })
             .unwrap_or(0);
-        PreparedGenerate::Chat { msgs, count }
+        // The thinking span comes back as `thinking` (chat-template mode only: a
+        // `raw` prompt is the client's own text).
+        let reasoning = crate::reasoning::splitter_for_messages(
+            &serving,
+            crate::reasoning::split_enabled(None),
+            &msgs,
+            sampling.chat_template_kwargs.as_ref(),
+        );
+        PreparedGenerate::Chat {
+            msgs,
+            count,
+            reasoning,
+        }
     } else {
         let count = shared_cpu
             .as_ref()
@@ -1830,15 +1936,19 @@ pub async fn generate(
     // P14-http: one SubmitOpts for whichever engine path we take (no-op on the
     // ContiguousEngine; carries priority + deadline into the paged driver).
     let submit_opts = sched.to_submit_opts(None);
-    let (tok_stream, prompt_eval_count) = match prepared {
-        PreparedGenerate::Chat { msgs, count } => {
+    let (tok_stream, prompt_eval_count, reasoning) = match prepared {
+        PreparedGenerate::Chat {
+            msgs,
+            count,
+            reasoning,
+        } => {
             let stream = match handle.engine.chat_scheduled(&msgs, &sampling, submit_opts) {
                 Ok(s) => s,
                 Err(e) => {
                     return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
                 }
             };
-            (stream, count)
+            (stream, count, reasoning)
         }
         PreparedGenerate::Raw { count } => {
             let stream = match handle
@@ -1850,7 +1960,7 @@ pub async fn generate(
                     return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
                 }
             };
-            (stream, count)
+            (stream, count, None)
         }
     };
 
@@ -1867,6 +1977,7 @@ pub async fn generate(
             cancel_guard,
             id,
             sampling.max_tokens,
+            reasoning,
         )
         .into_response()
     } else {
@@ -1877,6 +1988,7 @@ pub async fn generate(
             prompt_eval_count,
             started,
             sampling.max_tokens,
+            reasoning,
         )
         .await
     }
@@ -1889,6 +2001,7 @@ async fn collect_ndjson_generate(
     prompt_eval_count: u32,
     started: Instant,
     max_tokens: u32,
+    reasoning: Option<ReasoningSplitter>,
 ) -> Response {
     let mut content = String::new();
     let mut eval_count = 0u32;
@@ -1906,8 +2019,9 @@ async fn collect_ndjson_generate(
     }
     drop(permit);
 
+    let (thinking, content) = crate::reasoning::split_whole(reasoning, &content);
     let total_ns = started.elapsed().as_nanos() as u64;
-    Json(json!({
+    let mut out = json!({
         "model": model_id,
         "created_at": now_rfc3339(),
         "response": content,
@@ -1920,10 +2034,14 @@ async fn collect_ndjson_generate(
         "prompt_eval_duration": 0u64,
         "eval_count": eval_count,
         "eval_duration": total_ns,
-    }))
-    .into_response()
+    });
+    if let Some(t) = thinking {
+        out["thinking"] = Value::String(t);
+    }
+    Json(out).into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_ndjson_generate(
     model_id: String,
     mut tok_stream: rustllama_engine::TokenStream,
@@ -1933,6 +2051,7 @@ fn stream_ndjson_generate(
     cancel_guard: crate::CancelGuard,
     id: String,
     max_tokens: u32,
+    mut reasoning: Option<ReasoningSplitter>,
 ) -> Response {
     let s = async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1946,13 +2065,19 @@ fn stream_ndjson_generate(
             match tok {
                 Ok(t) => {
                     eval_count += 1;
-                    let line = json!({
-                        "model": model_id,
-                        "created_at": now_rfc3339(),
-                        "response": t.text,
-                        "done": false,
-                    });
-                    yield Ok::<_, Infallible>(format!("{line}\n"));
+                    let (think, text) = crate::chat::split_token(reasoning.as_mut(), &t.text);
+                    if !think.is_empty() {
+                        yield Ok::<_, Infallible>(format!("{}\n", generate_thinking_line(&model_id, &think)));
+                    }
+                    if !text.is_empty() || reasoning.is_none() {
+                        let line = json!({
+                            "model": model_id,
+                            "created_at": now_rfc3339(),
+                            "response": text,
+                            "done": false,
+                        });
+                        yield Ok::<_, Infallible>(format!("{line}\n"));
+                    }
                 }
                 Err(e) => {
                     let line = json!({
@@ -1965,6 +2090,21 @@ fn stream_ndjson_generate(
                     drop(cancel_guard);
                     return;
                 }
+            }
+        }
+        if let Some(sp) = reasoning.as_mut() {
+            let d = sp.finish();
+            if !d.reasoning.is_empty() {
+                yield Ok(format!("{}\n", generate_thinking_line(&model_id, &d.reasoning)));
+            }
+            if !d.content.is_empty() {
+                let line = json!({
+                    "model": model_id,
+                    "created_at": now_rfc3339(),
+                    "response": d.content,
+                    "done": false,
+                });
+                yield Ok(format!("{line}\n"));
             }
         }
         if done_reason == "stop" && eval_count >= max_tokens {
@@ -1992,6 +2132,32 @@ fn stream_ndjson_generate(
 }
 
 // ----- helpers ---------------------------------------------------------------
+
+/// The chat-template variables Ollama's `think` asks for.
+fn think_kwargs(think: Option<&Value>) -> Option<rustllama_tokenizer::TemplateKwargs> {
+    crate::reasoning::template_kwargs(None, &crate::reasoning::ThinkingRequest::from_ollama(think))
+}
+
+/// A streamed `/api/chat` line carrying reasoning text (`message.thinking`).
+fn chat_thinking_line(model_id: &str, thinking: &str) -> Value {
+    json!({
+        "model": model_id,
+        "created_at": now_rfc3339(),
+        "message": {"role": "assistant", "content": "", "thinking": thinking},
+        "done": false,
+    })
+}
+
+/// A streamed `/api/generate` line carrying reasoning text (`thinking`).
+fn generate_thinking_line(model_id: &str, thinking: &str) -> Value {
+    json!({
+        "model": model_id,
+        "created_at": now_rfc3339(),
+        "response": "",
+        "thinking": thinking,
+        "done": false,
+    })
+}
 
 fn ndjson_response<S>(stream: S) -> Response
 where

@@ -22,7 +22,8 @@ mod dedup;
 /// scales + biases), which doesn't fit the single-`Storage` [`Tensor`].
 pub mod mlx_affine;
 pub use dedup::{
-    dedup_live_bytes, dedup_probe, dedup_stats, dedup_tag, intern_owned, intern_storage,
+    dedup_live_bytes, dedup_probe, dedup_stats, dedup_sweep, dedup_tag, intern_owned,
+    intern_storage,
 };
 
 /// Bytes of `gguf`'s tensors whose content is already resident in this process (see
@@ -1230,14 +1231,30 @@ impl Tensor {
                 return None;
             }
         }
-        let mut bytes = Vec::with_capacity(src.len());
-        for &p in perm {
-            bytes.extend_from_slice(&src[p * rb..(p + 1) * rb]);
+        // Rows written straight into the Arc's allocation: a Vec moved into an
+        // `Arc<[u8]>` is copied, and the freed Vec stayed resident in the heap.
+        let mut buf = Arc::<[u8]>::new_uninit_slice(src.len());
+        {
+            let dst = Arc::get_mut(&mut buf).expect("fresh Arc is unique");
+            for (i, &p) in perm.iter().enumerate() {
+                // SAFETY: rows i of dst and p of src are both rb bytes in bounds (perm is
+                // a permutation of 0..rows, rows * rb == src.len() == dst.len()), and the
+                // two buffers are distinct allocations.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(p * rb),
+                        dst.as_mut_ptr().add(i * rb) as *mut u8,
+                        rb,
+                    );
+                }
+            }
         }
+        // SAFETY: every one of the rows * rb == len bytes was written above.
+        let buf = unsafe { buf.assume_init() };
         let tag = dedup_tag(&(std::mem::discriminant(&self.dtype), &self.shape, "rows"));
         Some(Tensor {
             device: Device::Cpu,
-            storage: intern_owned(tag, bytes),
+            storage: intern_storage(tag, Storage::CpuOwned(buf)),
             ..self.clone()
         })
     }
