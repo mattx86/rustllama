@@ -1247,9 +1247,7 @@ impl Qwen4Model {
             let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let pr: Vec<f32> = l.iter().map(|&z| (z - mx).exp()).collect();
             let sum: f32 = pr.iter().sum();
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| pr[b].total_cmp(&pr[a]).then(a.cmp(&b)));
-            idx.truncate(m.top_k);
+            let idx = crate::moe::top_k_desc(&pr, m.top_k);
             let t: f32 = if m.norm {
                 idx.iter().map(|&e| pr[e]).sum()
             } else {
@@ -1320,15 +1318,8 @@ pub(crate) fn select_positions(
     p: usize,
 ) -> Vec<usize> {
     let complete = scores.len();
-    let mut idx: Vec<usize> = (0..complete).collect();
     let k = budget.min(complete);
-    if k < complete {
-        idx.select_nth_unstable_by(k - 1, |&a, &b| {
-            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
-        });
-        idx.truncate(k);
-        idx.sort_unstable();
-    }
+    let idx = crate::moe::top_k_ascending(scores, k);
     let mut pos: Vec<usize> = Vec::with_capacity(k * ratio + ratio);
     for g in idx {
         pos.extend(g * ratio..(g + 1) * ratio);

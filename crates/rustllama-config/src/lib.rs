@@ -1443,6 +1443,33 @@ pub struct ServerConfig {
     /// any URL a client sends. Stdio servers come from the config file only.
     #[serde(default)]
     pub mcp_request_urls: bool,
+    /// What the server does with a chat request whose prompt no longer fits the model's
+    /// context window: `"off"` (default) — a 400 in the error shape the API's clients
+    /// recognize (OpenAI `context_length_exceeded`, Anthropic "prompt is too long"), so an
+    /// agent client (opencode, Claude Code) compacts its own history; `"truncate"` — drop
+    /// the oldest turns after the system messages until it fits; `"summarize"` — drop them
+    /// and append a summary of them, written by the loaded model, to the system message.
+    /// A request's own `compaction` field (rustllama's GUI / `chat` / TUI send
+    /// `[ui].compaction` there) or Responses `truncation` wins for that request.
+    /// `RUSTLLAMA_COMPACTION` overrides the config.
+    #[serde(default = "default_compaction_off")]
+    pub compaction: String,
+}
+
+fn default_compaction_off() -> String {
+    "off".to_string()
+}
+
+/// A `[server].compaction` / `[ui].compaction` value (or a request's `compaction` field,
+/// `RUSTLLAMA_COMPACTION`) as one of `"off"`, `"truncate"`, `"summarize"`; `None` for an
+/// unknown one. The one reading of these values — the server's and the validation's.
+pub fn canonical_compaction(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" | "false" | "0" | "disabled" => Some("off"),
+        "truncate" | "drop" => Some("truncate"),
+        "summarize" | "summarise" | "summary" | "on" | "true" | "1" => Some("summarize"),
+        _ => None,
+    }
 }
 
 fn default_reasoning_format() -> String {
@@ -1593,6 +1620,7 @@ impl Default for ServerConfig {
             reasoning_format: default_reasoning_format(),
             keep_alive: default_keep_alive(),
             mcp_request_urls: false,
+            compaction: default_compaction_off(),
         }
     }
 }
@@ -1603,6 +1631,35 @@ pub struct UiConfig {
     pub theme: String,
     pub font_size: u32,
     pub code_theme: String,
+    /// How rustllama's own chat clients (the GUI, `chat`, the TUI) ask the server to
+    /// shorten a conversation that outgrows the context window — sent as each request's
+    /// `compaction` field, so it applies to them whatever `[server].compaction` (the
+    /// default for API clients) says: `"summarize"` (default), `"truncate"`, or `"off"`
+    /// (the request fails with the context-full error instead).
+    pub compaction: String,
+    /// Add the RUSTLLAMA.md files (the one beside config.toml, then every one from the
+    /// filesystem root down to the working directory) to the system prompt of rustllama's
+    /// own chat clients — standing instructions, as CLAUDE.md is to Claude Code. On by
+    /// default; `chat --no-rustllama-md` or `/rustllama-md off` turn it off for a session.
+    /// API requests never get it: their client owns its prompt.
+    pub rustllama_md: bool,
+    /// Token budget for that RUSTLLAMA.md text. `0` (default) = AUTO: a quarter of the
+    /// loaded model's context window (4096 where the window is unknown). Larger files
+    /// are cut — the one nearest the working directory is kept first — with a note in
+    /// the prompt and a warning in the client. Never more than half the window.
+    pub rustllama_md_max_tokens: u32,
+    /// The server rustllama's chat clients (the GUI, `chat`, the TUI) talk to. Empty
+    /// (default) = their BUILT-IN server: a rustllama server already running on this
+    /// machine (`[server].port`, or the live server record) is used as is, else one is
+    /// started in-process from this config. Set to `http://host:port` for another
+    /// `rustllama serve`, or to any OpenAI-compatible endpoint (`http://host:8080`,
+    /// `http://host:11434/v1`, `https://host/api/v1`) — there the chat works over the
+    /// standard routes and the rustllama-only panels (models, tuning, settings) are
+    /// unavailable. `--base-url` / `--ip` / `--port` on `chat` / `gui` win.
+    pub server_url: String,
+    /// Bearer token the chat clients send to `server_url` (`--api-key` wins). Empty: none
+    /// — the built-in server takes `[server].api_key` itself.
+    pub api_key: String,
 }
 
 impl Default for UiConfig {
@@ -1611,6 +1668,11 @@ impl Default for UiConfig {
             theme: "system".to_string(),
             font_size: 14,
             code_theme: "github-dark".to_string(),
+            compaction: "summarize".to_string(),
+            rustllama_md: true,
+            rustllama_md_max_tokens: 0,
+            server_url: String::new(),
+            api_key: String::new(),
         }
     }
 }
@@ -1955,6 +2017,16 @@ pub fn validate(cfg: &Config) -> Result<()> {
         return Err(ConfigError::Validation(format!(
             "[server].reasoning_format must be \"auto\", \"deepseek\", or \"none\" (got \"{rf}\")"
         )));
+    }
+    for (key, v) in [
+        ("[server].compaction", &cfg.server.compaction),
+        ("[ui].compaction", &cfg.ui.compaction),
+    ] {
+        if canonical_compaction(v).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "{key} must be \"off\", \"truncate\" or \"summarize\" (got \"{v}\")"
+            )));
+        }
     }
     if parse_keep_alive(&cfg.server.keep_alive).is_none() {
         return Err(ConfigError::Validation(format!(
@@ -2432,6 +2504,34 @@ mod tests {
         }
         c.server.reasoning_format = "raw".into();
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn compaction_defaults_and_validation() {
+        let mut c = Config::default();
+        // Off for API clients (they compact their own history); on for rustllama's UIs.
+        assert_eq!(c.server.compaction, "off");
+        assert_eq!(c.ui.compaction, "summarize");
+        // RUSTLLAMA.md: on for rustllama's UIs, AUTO budget.
+        assert!(c.ui.rustllama_md);
+        assert_eq!(c.ui.rustllama_md_max_tokens, 0);
+        for v in ["off", "truncate", "summarize", " Summarize ", "on"] {
+            c.server.compaction = v.into();
+            assert!(validate(&c).is_ok(), "{v} should be valid");
+        }
+        c.server.compaction = "sometimes".into();
+        assert!(validate(&c).is_err());
+        c.server.compaction = "off".into();
+        c.ui.compaction = "always".into();
+        assert!(validate(&c).is_err());
+        let c: Config = toml::from_str(
+            "[server]
+compaction = \"truncate\"
+",
+        )
+        .unwrap();
+        assert_eq!(c.server.compaction, "truncate");
+        assert_eq!(c.ui.compaction, "summarize");
     }
 
     #[test]

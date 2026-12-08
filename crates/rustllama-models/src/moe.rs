@@ -46,6 +46,50 @@ use rustllama_tensor::Tensor;
 
 use crate::llama_arch::LlamaMoeBlockWeights;
 
+/// The ranking every top-k pick of this crate uses — MoE routers (every forward's) and the
+/// sparse-attention indexers alike: higher score first, ties to the LOWER index, a NaN
+/// ranked as `-inf` and `-0.0` equal to `+0.0` — the device routers' strict `>` (a NaN is
+/// never greater, so never preferred). `total_cmp` had put a positive NaN above every
+/// number, and `partial_cmp(..).unwrap_or(Equal)` left the order of a NaN unspecified.
+#[inline]
+pub fn rank_desc(score_a: f32, a: usize, score_b: f32, b: usize) -> std::cmp::Ordering {
+    let key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
+    key(score_b)
+        .partial_cmp(&key(score_a))
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.cmp(&b))
+}
+
+/// The indices of the `k` best of `score(0..n)` by [`rank_desc`], BEST FIRST — the order a
+/// full sort gives, so a weight sum taken over them is the same float sum. A partial
+/// select, then a sort of the `k` (O(n + k log k), not a sort of all n).
+pub fn top_k_by(n: usize, k: usize, score: impl Fn(usize) -> f32) -> Vec<usize> {
+    let k = k.min(n);
+    if k == 0 {
+        return Vec::new();
+    }
+    let cmp = |a: &usize, b: &usize| rank_desc(score(*a), *a, score(*b), *b);
+    let mut idx: Vec<usize> = (0..n).collect();
+    if k < n {
+        idx.select_nth_unstable_by(k - 1, cmp);
+        idx.truncate(k);
+    }
+    idx.sort_unstable_by(cmp);
+    idx
+}
+
+/// [`top_k_by`] over a slice of scores.
+pub fn top_k_desc(scores: &[f32], k: usize) -> Vec<usize> {
+    top_k_by(scores.len(), k, |i| scores[i])
+}
+
+/// [`top_k_desc`] in ascending INDEX order (an indexer's kept positions / groups).
+pub fn top_k_ascending(scores: &[f32], k: usize) -> Vec<usize> {
+    let mut idx = top_k_desc(scores, k);
+    idx.sort_unstable();
+    idx
+}
+
 // Cached hot-path env levers. These are consulted 40+ times per
 // decoded token (once per MoE layer); the previous per-call
 // `std::env::var` reads took the process-wide env lock each time.
@@ -285,11 +329,7 @@ pub fn route_topk_into_spec(
     // ordering below are byte-identical to the pre-D4 path.
     let sel = |i: usize| -> f32 { expert_logits[i] + routed_bias.map(|b| b[i]).unwrap_or(0.0) };
 
-    let cmp = |a: &(usize, f32), b: &(usize, f32)| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    };
+    let cmp = |a: &(usize, f32), b: &(usize, f32)| rank_desc(a.1, a.0, b.1, b.0);
 
     // Step 3 (DeepSeek-V3 only): group-limited top-K. Partition the
     // experts into `n_group` contiguous groups, score each group by the
@@ -720,6 +760,43 @@ pub fn moe_ffn_one_into(
         }
     } // end grouped-FFN fallback (per-expert / split path)
 
+    shared_expert_add(
+        hidden, block, d_model, d_ff, out, gate_buf, up_buf, ff_buf, down_buf,
+    );
+}
+
+/// The shared expert's routing weight for one token: `sigmoid(shared_router · hidden)`
+/// where the block has a shared router (Qwen2-MoE), else 1 (DeepSeek-V3).
+fn shared_expert_weight(hidden: &[f32], block: &LlamaMoeBlockWeights, d_model: usize) -> f32 {
+    match block.shared_router.as_ref() {
+        Some(sr) => {
+            let mut s = [0.0f32; 1];
+            k::matvec_tensor(sr, hidden, &mut s, 1, d_model);
+            // Numerically stable sigmoid (matches moe_ffn_one_into_parts).
+            if s[0] >= 0.0 {
+                1.0 / (1.0 + (-s[0]).exp())
+            } else {
+                let e = s[0].exp();
+                e / (1.0 + e)
+            }
+        }
+        None => 1.0,
+    }
+}
+
+/// Add the block's shared expert (when it has one), times its weight, into `out`.
+#[allow(clippy::too_many_arguments)]
+fn shared_expert_add(
+    hidden: &[f32],
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    out: &mut [f32],
+    gate_buf: &mut [f32],
+    up_buf: &mut [f32],
+    ff_buf: &mut [f32],
+    down_buf: &mut [f32],
+) {
     // Shared expert. DeepSeek-V3 runs it always-on at the routed-
     // expert width (`d_ff`); Qwen2-MoE (Qwen1.5-MoE) runs a WIDER
     // shared FFN (`shared_expert_intermediate_size` != d_ff) scaled
@@ -732,20 +809,7 @@ pub fn moe_ffn_one_into(
         &block.w_up_shared,
         &block.w_down_shared,
     ) {
-        let shared_weight = match block.shared_router.as_ref() {
-            Some(sr) => {
-                let mut s = [0.0f32; 1];
-                k::matvec_tensor(sr, hidden, &mut s, 1, d_model);
-                // Numerically stable sigmoid (matches moe_ffn_one_into_parts).
-                if s[0] >= 0.0 {
-                    1.0 / (1.0 + (-s[0]).exp())
-                } else {
-                    let e = s[0].exp();
-                    e / (1.0 + e)
-                }
-            }
-            None => 1.0,
-        };
+        let shared_weight = shared_expert_weight(hidden, block, d_model);
         // Shared FFN width = the gate weight's OUTPUT dim (see
         // `shared_expert_width`). DeepSeek-V3 == d_ff; Qwen2-MoE wider.
         let shared_d_ff = shared_expert_width(w_g, d_model);
@@ -789,6 +853,119 @@ pub fn moe_ffn_one_into(
         }
         for j in 0..d_model {
             out[j] += shared_weight * down_buf[j];
+        }
+    }
+}
+
+/// A MoE layer's decode FFN on the SYCL device ([`crate::accel::try_moe_ffn_sycl`]),
+/// for a layer whose attention the SYCL decode block just ran alone (the post-attention
+/// residual is in its slab; `x` is the FFN input it returned). Routes here on the host
+/// exactly as [`moe_ffn_one_into`] does, then queues the picked experts and the shared
+/// expert on the device, the residual left there. `None`: not taken — nothing was queued
+/// and the host FFN must run (it routes again). `Some(true)`: the FFN ran and the
+/// residual stays on the device, chained. `Some(false)`: it ran but the residual came back
+/// to `hidden` (the shared expert was added on the host after a device decline).
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_ffn_sycl_decode(
+    x: &[f32],
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    n_experts: usize,
+    top_k: usize,
+    hidden: &mut [f32],
+    gate_buf: &mut [f32],
+    up_buf: &mut [f32],
+    ff_buf: &mut [f32],
+    down_buf: &mut [f32],
+    expert_logits: &mut [f32],
+    picks: &mut Vec<(usize, f32)>,
+) -> Option<bool> {
+    use crate::accel::{SyclMoeExperts, SyclMoeOutcome};
+    let (g0, d0) = (
+        block.gate_per_expert.first()?,
+        block.down_per_expert.first()?,
+    );
+    let shared = match (
+        &block.w_gate_shared,
+        &block.w_up_shared,
+        &block.w_down_shared,
+    ) {
+        (Some(g), Some(u), Some(dn)) => Some((g, u, dn, shared_expert_width(g, d_model))),
+        (None, None, None) => None,
+        _ => return None,
+    };
+    // Everything that can decline before the token is routed (routing records usage):
+    // the EP path and the spill / pin features keep the host FFN.
+    if crate::accel::multi_gpu_mode_is_expert()
+        || crate::accel::moe_spill_enabled()
+        || !crate::accel::sycl_moe_ffn_ready(
+            g0.dtype,
+            d0.dtype,
+            d_model,
+            d_ff,
+            top_k,
+            shared.map(|(g, _, dn, w)| (g.dtype, dn.dtype, w)),
+        )
+    {
+        return None;
+    }
+    route_topk_into_spec(
+        x,
+        &block.router,
+        n_experts,
+        top_k,
+        &block.router_spec,
+        block.exp_probs_b.as_deref(),
+        expert_logits,
+        picks,
+    );
+    crate::accel::note_routed_experts(picks);
+    crate::accel::record_routed_usage(picks);
+    let mut gate = Vec::with_capacity(picks.len());
+    let mut up = Vec::with_capacity(picks.len());
+    let mut down = Vec::with_capacity(picks.len());
+    let mut weights = Vec::with_capacity(picks.len());
+    for &(e, w) in picks.iter() {
+        gate.push(&block.gate_per_expert[e]);
+        up.push(&block.up_per_expert[e]);
+        down.push(&block.down_per_expert[e]);
+        weights.push(w);
+    }
+    let routed = SyclMoeExperts {
+        gate: &gate,
+        up: &up,
+        down: &down,
+        weights: &weights,
+        d_ff,
+    };
+    let shared_w = [shared.map_or(1.0, |_| shared_expert_weight(x, block, d_model))];
+    let shared_t = shared.map(|(g, u, dn, _)| ([g], [u], [dn]));
+    let shared_e = match (&shared_t, shared) {
+        (Some((g, u, dn)), Some((_, _, _, w))) => Some(SyclMoeExperts {
+            gate: g,
+            up: u,
+            down: dn,
+            weights: &shared_w,
+            d_ff: w,
+        }),
+        _ => None,
+    };
+    match crate::accel::try_moe_ffn_sycl(x, d_model, &routed, shared_e.as_ref()) {
+        SyclMoeOutcome::Declined => None,
+        SyclMoeOutcome::Chained => Some(true),
+        SyclMoeOutcome::RoutedOnly => {
+            // The residual is on the device without the shared expert: fetch it, add the
+            // shared expert here.
+            if !crate::accel::sycl_decode_chain_drain(Some(hidden)) {
+                tracing::warn!("SYCL MoE FFN: the residual could not be read back");
+            }
+            let mut add = vec![0.0f32; d_model];
+            shared_expert_add(
+                x, block, d_model, d_ff, &mut add, gate_buf, up_buf, ff_buf, down_buf,
+            );
+            k::add_inplace_f32(hidden, &add);
+            Some(false)
         }
     }
 }
@@ -1624,6 +1801,26 @@ mod tests {
     use super::*;
     use half::f16;
     use rustllama_tensor::{Device, DimOrder, Dtype, Storage as TStorage};
+
+    /// Best first, ties to the lower index, a NaN never picked over a number, -0 = +0.
+    #[test]
+    fn top_k_ranks_like_the_device_routers() {
+        assert_eq!(top_k_desc(&[1.0, 3.0, 3.0, 2.0, 0.0], 3), vec![1, 2, 3]);
+        assert_eq!(top_k_desc(&[f32::NAN, 0.5, f32::NAN, 0.25], 2), vec![1, 3]);
+        assert_eq!(top_k_desc(&[f32::NAN, f32::NEG_INFINITY], 1), vec![0]);
+        assert_eq!(top_k_desc(&[0.0, -0.0], 2), vec![0, 1]);
+        assert_eq!(top_k_desc(&[-0.0, 0.0], 1), vec![0]);
+        assert_eq!(top_k_desc(&[2.0, 1.0], 5), vec![0, 1]);
+        assert!(top_k_desc(&[2.0, 1.0], 0).is_empty());
+        assert_eq!(top_k_ascending(&[5.0, 1.0, 5.0, 5.0], 2), vec![0, 2]);
+        // A select + sort of k is the full sort's prefix.
+        let s: Vec<f32> = (0..97).map(|i| ((i * 37) % 11) as f32 * 0.5).collect();
+        let mut full: Vec<usize> = (0..s.len()).collect();
+        full.sort_by(|&a, &b| rank_desc(s[a], a, s[b], b));
+        for k in [1, 8, 11, 50, 97] {
+            assert_eq!(top_k_desc(&s, k), full[..k].to_vec());
+        }
+    }
 
     /// q★ split-exec parity: the concurrent CPU/GPU-partitioned loop
     /// must match the serial routed loop within fp-association

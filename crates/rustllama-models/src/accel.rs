@@ -27,6 +27,7 @@
 //! hardware.
 
 use half::f16;
+use rustllama_kernels_common::{BlockFmt, PackedKind};
 use rustllama_kernels_cuda as ck;
 use rustllama_kernels_mlx as mk;
 use rustllama_kernels_sycl as sk;
@@ -105,16 +106,27 @@ fn cuda_cache() -> Option<&'static Mutex<ck::CudaMatvecCache>> {
 
 /// Push the generic-format W8A8 decode matvecs' per-format gate into the CUDA backend
 /// once, before any matvec runs or a step graph is captured: bit `fmt` (the generic
-/// family's format code — Q3_K 6, Q2_K 7, IQ3_S 8) where `matvec:gen_w8a8:<fmt>` passed
-/// (int8 activations, one scale a 128 — LOSSY, graded vs the fair per-128 W8A8 reference
-/// AND faster than the f32 MMVQ). Fail-closed; `RUSTLLAMA_QX_W8A8=0|1` overrides in the
+/// family's format code — Q3_K 6, Q2_K 7, IQ3_S 8, and the int8-only IQ3_XXS 9, IQ2_XXS 10,
+/// IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14) where `matvec:gen_w8a8:<fmt>` passed (int8
+/// activations, one scale a 128 — LOSSY, graded vs the fair per-128 W8A8 reference AND
+/// faster than the f32 MMVQ, or for the int8-only formats than their row-dot kernel). Fail-closed; `RUSTLLAMA_QX_W8A8=0|1` overrides in the
 /// backend. Reads the tuner cache only (no `cuda_active()`: this runs inside the cache's
 /// own init).
 fn push_gen_w8a8_mask() {
     static PUSHED: OnceLock<()> = OnceLock::new();
     PUSHED.get_or_init(|| {
         let mut mask = 0u32;
-        for (fmt, name) in [(6u32, "q3_k"), (7, "q2_k"), (8, "iq3_s")] {
+        for (fmt, name) in [
+            (6u32, "q3_k"),
+            (7, "q2_k"),
+            (8, "iq3_s"),
+            (9, "iq3_xxs"),
+            (10, "iq2_xxs"),
+            (11, "iq2_xs"),
+            (12, "iq2_s"),
+            (13, "iq1_s"),
+            (14, "iq1_m"),
+        ] {
             if kernel_verdict(&format!(
                 "{}{name}",
                 rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX
@@ -206,8 +218,15 @@ pub fn set_spec_active(on: bool) {
     if on {
         SPEC_ACTIVE.fetch_add(1, Relaxed);
     } else {
-        // Saturating — never underflow if a `false` ever arrives unpaired.
-        let _ = SPEC_ACTIVE.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        // Saturating — never underflow if a `false` ever arrives unpaired. (A CAS loop:
+        // newer toolchains deprecate `fetch_update` for `try_update`, past our MSRV.)
+        let mut cur = SPEC_ACTIVE.load(Relaxed);
+        while cur > 0 {
+            match SPEC_ACTIVE.compare_exchange_weak(cur, cur - 1, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
     }
 }
 
@@ -375,46 +394,46 @@ pub fn try_delta_net_step_cuda(
     ok
 }
 
-/// Map a weight [`Dtype`] to the CUDA cache's packed kind, or `None`
-/// for dtypes the CUDA backend doesn't dispatch (non-packed F16/BF16
-/// and NVFP4's non-`Raw` markers) — those fall through to the SYCL/CPU
-/// ladder. Every packed-quant `*Raw` dtype the loader produces now has
-/// a CUDA arm (the kernel surface + `CudaMatvecCache` cover all of
-/// them; `k_alignment`/`row_bytes` on `CudaPackedKind` gate each shape).
-fn dtype_to_cuda_kind(dtype: Dtype) -> Option<ck::CudaPackedKind> {
+/// Map a weight [`Dtype`] to the device matvec caches' packed kind (CUDA's and Metal's —
+/// one [`PackedKind`]), or `None` for dtypes they don't dispatch (non-packed F16/BF16 and
+/// NVFP4's non-`Raw` markers) — those fall through to the SYCL/CPU ladder. Every
+/// packed-quant `*Raw` dtype the loader produces has an arm (`k_alignment` / `row_bytes`
+/// gate each shape). `Dtype::MlxAffineRaw` (Apple MLX affine, kept packed) has none: no
+/// device kernel reads it yet, so it runs the CPU `matvec_mlx_affine_blob_*` path.
+fn dtype_to_packed_kind(dtype: Dtype) -> Option<PackedKind> {
     match dtype {
-        Dtype::PTQ1_0Raw => Some(ck::CudaPackedKind::Ptq1_0),
-        Dtype::Q8_0Raw => Some(ck::CudaPackedKind::Q8_0),
-        Dtype::Q4_KRaw => Some(ck::CudaPackedKind::Q4_K),
-        Dtype::Q6_KRaw => Some(ck::CudaPackedKind::Q6_K),
-        Dtype::Q5_KRaw => Some(ck::CudaPackedKind::Q5_K),
-        Dtype::Q2_KRaw => Some(ck::CudaPackedKind::Q2_K),
-        Dtype::Q8_KRaw => Some(ck::CudaPackedKind::Q8_K),
-        Dtype::Q4_0Raw => Some(ck::CudaPackedKind::Q4_0),
-        Dtype::Q5_0Raw => Some(ck::CudaPackedKind::Q5_0),
-        Dtype::Q4_1Raw => Some(ck::CudaPackedKind::Q4_1),
-        Dtype::Q5_1Raw => Some(ck::CudaPackedKind::Q5_1),
-        Dtype::IQ4_NLRaw => Some(ck::CudaPackedKind::Iq4_Nl),
-        Dtype::IQ4_XSRaw => Some(ck::CudaPackedKind::Iq4_Xs),
-        Dtype::IQ2_XXSRaw => Some(ck::CudaPackedKind::Iq2_Xxs),
-        Dtype::IQ2_XSRaw => Some(ck::CudaPackedKind::Iq2_Xs),
-        Dtype::IQ2_SRaw => Some(ck::CudaPackedKind::Iq2_S),
+        Dtype::PTQ1_0Raw => Some(PackedKind::Ptq1_0),
+        Dtype::Q8_0Raw => Some(PackedKind::Q8_0),
+        Dtype::Q4_KRaw => Some(PackedKind::Q4_K),
+        Dtype::Q6_KRaw => Some(PackedKind::Q6_K),
+        Dtype::Q5_KRaw => Some(PackedKind::Q5_K),
+        Dtype::Q2_KRaw => Some(PackedKind::Q2_K),
+        Dtype::Q8_KRaw => Some(PackedKind::Q8_K),
+        Dtype::Q4_0Raw => Some(PackedKind::Q4_0),
+        Dtype::Q5_0Raw => Some(PackedKind::Q5_0),
+        Dtype::Q4_1Raw => Some(PackedKind::Q4_1),
+        Dtype::Q5_1Raw => Some(PackedKind::Q5_1),
+        Dtype::IQ4_NLRaw => Some(PackedKind::Iq4_Nl),
+        Dtype::IQ4_XSRaw => Some(PackedKind::Iq4_Xs),
+        Dtype::IQ2_XXSRaw => Some(PackedKind::Iq2_Xxs),
+        Dtype::IQ2_XSRaw => Some(PackedKind::Iq2_Xs),
+        Dtype::IQ2_SRaw => Some(PackedKind::Iq2_S),
         // IQ3_XXS: an old miscompute here was a grid byte ≥ 128 read through a
         // `(signed char)` cast (the `iq3_xxs:perweight` probe found grid index 170,
         // gpu≈−cpu/2). That byte (0xAC = 172) was itself a transcription error in
         // IQ3XXS_GRID — no IQ3_XXS magnitude exceeds 62 — fixed from data in
         // rustllama-gguf, so every backend now decodes the same, right table. The IQ
         // grid-byte casts in rsl_cuda.cu stay unsigned.
-        Dtype::IQ3_XXSRaw => Some(ck::CudaPackedKind::Iq3_Xxs),
-        Dtype::IQ3_SRaw => Some(ck::CudaPackedKind::Iq3_S),
-        Dtype::IQ1_SRaw => Some(ck::CudaPackedKind::Iq1_S),
-        Dtype::IQ1_MRaw => Some(ck::CudaPackedKind::Iq1_M),
-        Dtype::Nvfp4Raw => Some(ck::CudaPackedKind::Nvfp4),
-        Dtype::Q3_KRaw => Some(ck::CudaPackedKind::Q3_K),
-        Dtype::PQ2_0Raw => Some(ck::CudaPackedKind::Pq2_0),
-        Dtype::Mxfp4Raw => Some(ck::CudaPackedKind::Mxfp4),
-        Dtype::Mxfp6Raw => Some(ck::CudaPackedKind::Mxfp6),
-        Dtype::Mxfp8Raw => Some(ck::CudaPackedKind::Mxfp8),
+        Dtype::IQ3_XXSRaw => Some(PackedKind::Iq3_Xxs),
+        Dtype::IQ3_SRaw => Some(PackedKind::Iq3_S),
+        Dtype::IQ1_SRaw => Some(PackedKind::Iq1_S),
+        Dtype::IQ1_MRaw => Some(PackedKind::Iq1_M),
+        Dtype::Nvfp4Raw => Some(PackedKind::Nvfp4),
+        Dtype::Q3_KRaw => Some(PackedKind::Q3_K),
+        Dtype::PQ2_0Raw => Some(PackedKind::Pq2_0),
+        Dtype::Mxfp4Raw => Some(PackedKind::Mxfp4),
+        Dtype::Mxfp6Raw => Some(PackedKind::Mxfp6),
+        Dtype::Mxfp8Raw => Some(PackedKind::Mxfp8),
         _ => None,
     }
 }
@@ -424,7 +443,7 @@ fn dtype_to_cuda_kind(dtype: Dtype) -> Option<ck::CudaPackedKind> {
 /// caller falls through to the SYCL/CPU ladder; leaves `out` untouched
 /// on failure.
 fn try_matvec_packed_cuda(
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -456,7 +475,7 @@ fn try_matvec_packed_cuda(
 /// outliving the call.
 unsafe fn try_matvec_packed_cuda_dev_resident(
     device: u32,
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     w_ptr_dev: *const core::ffi::c_void,
     w_nbytes: usize,
     x: &[f32],
@@ -521,7 +540,7 @@ unsafe fn try_matvec_q4k_w4a8_dev_resident(
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_gate_up_fused_cuda(
     device_index: u32,
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     g_key: usize,
     g_bytes: &[u8],
     u_key: usize,
@@ -543,28 +562,6 @@ fn try_matvec_gate_up_fused_cuda(
     )
 }
 
-/// Batched (`n`-row) packed matvec via the native CUDA backend.
-#[allow(clippy::too_many_arguments)]
-fn try_matvec_packed_cuda_batched(
-    device: u32,
-    kind: ck::CudaPackedKind,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    guard.matvec_packed_batched(kind, weight_key, w_bytes, x, out, m, k, n)
-}
-
 /// Device-resident batched packed matvec (MoE tiered-expert prefill fast path):
 /// the weight already lives in CUDA device memory (a promoted expert). The
 /// prefill-path analogue of [`try_matvec_packed_cuda_dev_resident`] — feeds the
@@ -578,7 +575,7 @@ fn try_matvec_packed_cuda_batched(
 /// owning `Tensor`'s `Storage::Device` allocation outliving it.
 #[allow(clippy::too_many_arguments)]
 unsafe fn try_matvec_packed_cuda_batched_dev_resident(
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     w_ptr_dev: *const core::ffi::c_void,
     w_nbytes: usize,
     x: &[f32],
@@ -593,241 +590,11 @@ unsafe fn try_matvec_packed_cuda_batched_dev_resident(
     let Ok(mut guard) = cache.lock() else {
         return false;
     };
+    sync_cuda_prefill_flags(&mut guard);
     // SAFETY: caller guarantees `w_ptr_dev` is a live device buffer of
     // `>= w_nbytes` bytes on this cache's (default) device for the call.
     let ok = unsafe {
         guard.matvec_packed_batched_dev_resident(kind, w_ptr_dev, w_nbytes, x, out, m, k, n)
-    };
-    if ok {
-        note_moe_dev_resident_hit();
-    }
-    ok
-}
-
-/// Device-resident Q4_K prefill GEMM (MoE tiered-expert): a promoted Q4_K expert
-/// already in CUDA device memory, run through the bit-exact weight-reuse GEMM
-/// (`gemm:q4_k_f32`) WITHOUT re-upload — so a promoted expert keeps the prefill
-/// GEMM win. Returns false on any miss (caller falls through).
-///
-/// # Safety
-/// `w_ptr_dev` must be a live device-accessible pointer of at least `w_nbytes`
-/// bytes on the default CUDA device, valid for the call.
-#[allow(clippy::too_many_arguments)]
-unsafe fn try_gemm_q4k_f32_batched_dev_resident(
-    w_ptr_dev: *const core::ffi::c_void,
-    w_nbytes: usize,
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache() else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    // SAFETY: caller guarantees `w_ptr_dev` is a live device buffer of
-    // `>= w_nbytes` bytes on this cache's (default) device for the call.
-    let ok = unsafe {
-        guard.gemm_packed_batched_q4k_f32_dev_resident(w_ptr_dev, w_nbytes, x, out, m, k, n)
-    };
-    if ok {
-        note_moe_dev_resident_hit();
-    }
-    ok
-}
-
-/// Device-resident lossy Q4_K W8A8 int8 tensor-core prefill GEMM (MoE
-/// tiered-expert): a promoted Q4_K expert already in CUDA device memory, run
-/// through the faster int8-TC prefill GEMM (verdict+perf-gated,
-/// `q4k_w8a8_tc_enabled`) WITHOUT re-upload. Returns false on any miss (caller
-/// falls to the bit-exact f32 dev-resident GEMM).
-///
-/// # Safety
-/// `w_ptr_dev` must be a live device-accessible pointer of at least `w_nbytes`
-/// bytes on the default CUDA device, valid for the call.
-#[allow(clippy::too_many_arguments)]
-unsafe fn try_gemm_q4k_w8a8_tc_batched_dev_resident(
-    w_ptr_dev: *const core::ffi::c_void,
-    w_nbytes: usize,
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache() else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    // SAFETY: caller guarantees `w_ptr_dev` is a live device buffer of
-    // `>= w_nbytes` bytes on this cache's (default) device for the call.
-    let ok = unsafe {
-        guard.gemm_packed_batched_q4k_w8a8_tc_dev_resident(w_ptr_dev, w_nbytes, x, out, m, k, n)
-    };
-    if ok {
-        note_moe_dev_resident_hit();
-    }
-    ok
-}
-
-/// Batched Q4_K matvec via the native CUDA prefill GEMM (verdict `gemm:q4_k_f32`,
-/// bit-exact). Weights are the SAME packed Q4_K bytes; the kernel stages a
-/// dequantized weight super-block in shared memory and reuses it across the
-/// token tile (the weight-reuse fix for the re-streaming batched matvec).
-#[allow(clippy::too_many_arguments)]
-fn try_gemm_q4k_f32_batched(
-    device: u32,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    guard.gemm_packed_batched_q4k_f32(weight_key, w_bytes, x, out, m, k, n)
-}
-
-/// Batched Q4_K matvec via the native CUDA int8 tensor-core GEMM (verdict
-/// `gemm:q4_k_w8a8_tc`, W8A8/lossy). Weights are the SAME packed Q4_K bytes.
-#[allow(clippy::too_many_arguments)]
-fn try_gemm_q4k_w8a8_tc_batched(
-    device: u32,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    // Push the verdict-driven direct-vs-repack decision (gemm:q4_k_direct_faster), like
-    // the q8_0 64x128 tile override below. Default-on; a measured no-win falls to repack.
-    ck::set_q4k_direct(Some(q4k_direct_enabled()));
-    guard.gemm_packed_batched_q4k_w8a8_tc(weight_key, w_bytes, x, out, m, k, n)
-}
-
-/// Batched Q6_K prefill GEMM via a one-time Q6_K → Q8_0 re-quant + the optimized
-/// Q8_0 int8-TC 64x128 GEMM. Q6_K has NO native TC GEMM, so its tensors (ffn_down +
-/// attn_v in Q4_K_M) otherwise fall to the slow re-streaming batched matvec — ncu
-/// measured that at ~87% of the 4B prefill. Weights are the SAME packed Q6_K bytes;
-/// the Q8_0 pack is cached device-side. `false` on any miss → the matvec runs.
-#[allow(clippy::too_many_arguments)]
-fn try_gemm_q6_k_via_q8_0_batched(
-    device: u32,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    guard.gemm_packed_batched_q6_k_via_q8_0(weight_key, w_bytes, x, out, m, k, n)
-}
-
-/// T3c — batched Q8_0 prefill GEMM via the native CUDA int8 tensor-core kernel
-/// (verdict `gemm:q8_0_w8a8_tc`, W8A8/lossy). Weights are the SAME packed Q8_0
-/// bytes. Mirrors [`try_gemm_q4k_w8a8_tc_batched`].
-#[allow(clippy::too_many_arguments)]
-fn try_gemm_q8_0_w8a8_tc_batched(
-    device: u32,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    // Pick the 64x128 fragment-direct tile (2.05x, bit-exact) when its verdicts
-    // pass, else the 64x64; resolved once, pushed as the capture-safe override.
-    ck::set_gemm_64x128(Some(gemm_q8_0_64x128_enabled()));
-    guard.gemm_packed_batched_q8_0_w8a8_tc(weight_key, w_bytes, x, out, m, k, n)
-}
-
-/// Batched Q8_0 matvec via the native CUDA f32-reuse prefill GEMM (verdict
-/// `gemm:q8_0_f32`, bit-exact/LOSSLESS). The Q8_0 analog of
-/// [`try_gemm_q4k_f32_batched`]: the kernel stages a dequantized weight block in
-/// shared memory and reuses it across the token tile (the weight-reuse fix for the
-/// re-streaming batched matvec). Weights are the SAME packed Q8_0 bytes.
-#[allow(clippy::too_many_arguments)]
-fn try_gemm_q8_0_f32_batched(
-    device: u32,
-    weight_key: usize,
-    w_bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache_for(device) else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    guard.gemm_packed_batched_q8_0_f32(weight_key, w_bytes, x, out, m, k, n)
-}
-
-/// Device-resident bit-exact Q8_0 f32-reuse prefill GEMM (MoE tiered-expert): a
-/// promoted Q8_0 expert already in CUDA device memory, run through the lossless
-/// f32 GEMM WITHOUT re-upload. The Q8_0 twin of
-/// [`try_gemm_q4k_f32_batched_dev_resident`]. Returns false on any miss.
-///
-/// # Safety
-/// `w_ptr_dev` must be a live device-accessible pointer of at least `w_nbytes`
-/// bytes on the default CUDA device, valid for the call.
-#[allow(clippy::too_many_arguments)]
-unsafe fn try_gemm_q8_0_f32_batched_dev_resident(
-    w_ptr_dev: *const core::ffi::c_void,
-    w_nbytes: usize,
-    x: &[f32],
-    out: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> bool {
-    let Some(cache) = cuda_cache() else {
-        return false;
-    };
-    let Ok(mut guard) = cache.lock() else {
-        return false;
-    };
-    // SAFETY: caller guarantees `w_ptr_dev` is a live device buffer of
-    // `>= w_nbytes` bytes on this cache's (default) device for the call.
-    let ok = unsafe {
-        guard.gemm_packed_batched_q8_0_f32_dev_resident(w_ptr_dev, w_nbytes, x, out, m, k, n)
     };
     if ok {
         note_moe_dev_resident_hit();
@@ -2014,59 +1781,12 @@ fn mlx_fast_mask() -> u32 {
     mask
 }
 
-/// Map a weight [`Dtype`] to the MLX cache's packed kind, or `None` for
-/// dtypes the MLX backend doesn't dispatch — those fall through to the
-/// SYCL/CPU ladder. Byte-for-byte mirror of [`dtype_to_cuda_kind`]: every
-/// packed-quant `*Raw` dtype the loader produces has an MLX arm (the kernel
-/// surface + `MlxMatvecCache` cover all of them; `k_alignment`/`row_bytes`
-/// on `MlxPackedKind` gate each shape).
-fn dtype_to_mlx_kind(dtype: Dtype) -> Option<mk::MlxPackedKind> {
-    match dtype {
-        Dtype::PTQ1_0Raw => Some(mk::MlxPackedKind::Ptq1_0),
-        Dtype::Q8_0Raw => Some(mk::MlxPackedKind::Q8_0),
-        Dtype::Q4_KRaw => Some(mk::MlxPackedKind::Q4_K),
-        Dtype::Q6_KRaw => Some(mk::MlxPackedKind::Q6_K),
-        Dtype::Q5_KRaw => Some(mk::MlxPackedKind::Q5_K),
-        Dtype::Q2_KRaw => Some(mk::MlxPackedKind::Q2_K),
-        Dtype::Q8_KRaw => Some(mk::MlxPackedKind::Q8_K),
-        Dtype::Q4_0Raw => Some(mk::MlxPackedKind::Q4_0),
-        Dtype::Q5_0Raw => Some(mk::MlxPackedKind::Q5_0),
-        Dtype::Q4_1Raw => Some(mk::MlxPackedKind::Q4_1),
-        Dtype::Q5_1Raw => Some(mk::MlxPackedKind::Q5_1),
-        Dtype::IQ4_NLRaw => Some(mk::MlxPackedKind::Iq4_Nl),
-        Dtype::IQ4_XSRaw => Some(mk::MlxPackedKind::Iq4_Xs),
-        Dtype::IQ2_XXSRaw => Some(mk::MlxPackedKind::Iq2_Xxs),
-        Dtype::IQ2_XSRaw => Some(mk::MlxPackedKind::Iq2_Xs),
-        Dtype::IQ2_SRaw => Some(mk::MlxPackedKind::Iq2_S),
-        Dtype::IQ3_XXSRaw => Some(mk::MlxPackedKind::Iq3_Xxs),
-        Dtype::IQ3_SRaw => Some(mk::MlxPackedKind::Iq3_S),
-        Dtype::IQ1_SRaw => Some(mk::MlxPackedKind::Iq1_S),
-        Dtype::IQ1_MRaw => Some(mk::MlxPackedKind::Iq1_M),
-        Dtype::Nvfp4Raw => Some(mk::MlxPackedKind::Nvfp4),
-        Dtype::Q3_KRaw => Some(mk::MlxPackedKind::Q3_K),
-        Dtype::PQ2_0Raw => Some(mk::MlxPackedKind::Pq2_0),
-        Dtype::Mxfp4Raw => Some(mk::MlxPackedKind::Mxfp4),
-        Dtype::Mxfp6Raw => Some(mk::MlxPackedKind::Mxfp6),
-        Dtype::Mxfp8Raw => Some(mk::MlxPackedKind::Mxfp8),
-        // TODO(mlx-metal): `Dtype::MlxAffineRaw` (Apple MLX affine, kept
-        // packed) would route here to a native `mlx_quantized_matmul`
-        // (Metal `qmv`/`qmm`) on Apple Silicon — the whole point of the
-        // packed-residency format. Until that kernel lands it falls to
-        // `None` → the CPU `matvec_mlx_affine_blob_*` path (the must-have,
-        // and the only path on this Windows/Intel box where MLX runs on
-        // CPU). The SYCL/CUDA ladders likewise have no native MLX-affine
-        // kernel; they leave it to CPU (a dequant-to-f16-on-upload GPU
-        // shim is a separate follow-up).
-        _ => None,
-    }
-}
-
 /// Single-row packed matvec via the native MLX backend. Returns `false` on
 /// any miss (no device, over budget, kernel failure) so the caller falls
 /// through to the SYCL/CPU ladder; leaves `out` untouched on failure.
 /// Mirror of [`try_matvec_packed_cuda`].
 fn try_matvec_packed_mlx(
-    kind: mk::MlxPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -2088,7 +1808,7 @@ fn try_matvec_packed_mlx(
 /// without a fused kernel, which the cache rejects internally).
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_gate_up_fused_mlx(
-    kind: mk::MlxPackedKind,
+    kind: PackedKind,
     g_key: usize,
     g_bytes: &[u8],
     u_key: usize,
@@ -2114,7 +1834,7 @@ fn try_matvec_gate_up_fused_mlx(
 /// [`try_matvec_packed_cuda_batched`].
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_packed_mlx_batched(
-    kind: mk::MlxPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -2435,6 +2155,13 @@ pub fn multi_gpu_mode_is_pipeline() -> bool {
     multi_gpu_mode_code() == 2
 }
 
+/// Is the multi-GPU mode left on AUTO (neither config nor env, nor a tuner winner, names
+/// one)? The MoE expert placement then spreads a model larger than one GPU over every
+/// usable GPU as a pipeline split.
+pub fn multi_gpu_mode_is_auto() -> bool {
+    multi_gpu_mode_code() == 0
+}
+
 /// CP — is CONTEXT-parallel mode selected (config or env)? Read by the serve
 /// placement path to install the position-split plan, and by the ctx-cap +
 /// decode forward. Context parallelism replicates the weights on every device and
@@ -2683,12 +2410,18 @@ pub fn usable_cuda_device_count() -> usize {
     usable_cuda_devices().len()
 }
 
+/// The usable (enabled, non-disabled) CUDA device indices, ascending — the GPUs a
+/// pipeline split takes stages on, in stage order.
+pub fn usable_cuda_device_indices() -> Vec<u32> {
+    usable_cuda_devices()
+}
+
 /// Column-parallel multi-GPU tensor-parallel packed matvec. Returns `false`
 /// (leaving `out` possibly partial — the caller then overwrites it on the
 /// single-device path) when fewer than 2 devices are usable or any band fails.
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_tp_cuda(
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -2746,7 +2479,7 @@ fn tp_cuda_usable() -> bool {
         if !cuda_active() || usable_cuda_devices().len() < 2 {
             return false;
         }
-        let kind = ck::CudaPackedKind::Q8_0;
+        let kind = PackedKind::Q8_0;
         let (m, k) = (512usize, 256usize);
         // Valid Q8_0 weight from synthetic f32 (row-major 32-blocks).
         let wf: Vec<f32> = (0..m * k)
@@ -2850,7 +2583,7 @@ pub fn tp_row_slice_cache_reset() {
 #[allow(clippy::too_many_arguments)]
 fn tp_row_matvec_on(
     devices: &[u32],
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -2932,7 +2665,7 @@ fn tp_row_matvec_on(
 /// devices or any miss.
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_tp_row_cuda(
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -2957,7 +2690,7 @@ fn try_matvec_tp_row_cuda(
 /// single-device matvec. `(passed, worst_abs)` or `None` on a kernel miss. Used by
 /// both the dispatch gate (real devices) and the write-blind self-check (`[0, 0]`).
 fn tp_row_parity(devices: &[u32]) -> Option<(bool, f32)> {
-    let kind = ck::CudaPackedKind::Q8_0;
+    let kind = PackedKind::Q8_0;
     let (m, k) = (256usize, 512usize); // k = 512 = 2*256; block-32 → splits cleanly
     let wf: Vec<f32> = (0..m * k)
         .map(|i| (((i as i64 * 2_654_435_761) % 101) as f32 - 50.0) * 0.02)
@@ -3404,7 +3137,7 @@ pub fn try_cp_decode_attention(
 #[allow(clippy::too_many_arguments)]
 fn try_matvec_packed_cuda_dev(
     device_index: u32,
-    kind: ck::CudaPackedKind,
+    kind: PackedKind,
     weight_key: usize,
     w_bytes: &[u8],
     x: &[f32],
@@ -3801,14 +3534,14 @@ pub fn cuda_set_stream_window(k: u32) {
 /// transfer with the CURRENT layer's compute. The forward loop calls this with
 /// `encode(layer+1)` and the next block's weight tensors; pair it with
 /// [`cuda_wait_prefetch`] at the top of the next layer. Owned-F16 / norm tensors
-/// (no `dtype_to_cuda_kind`) are skipped. No-op off streaming / off CUDA.
+/// (no `dtype_to_packed_kind`) are skipped. No-op off streaming / off CUDA.
 pub fn cuda_prefetch_layer(tag: u32, tensors: &[&rustllama_tensor::Tensor]) {
     let Some(cache) = cuda_cache() else {
         return;
     };
     let mut specs: Vec<(usize, &[u8])> = Vec::with_capacity(tensors.len());
     for t in tensors {
-        if weight_forced_to_cpu(&t) || dtype_to_cuda_kind(t.dtype).is_none() {
+        if weight_forced_to_cpu(&t) || dtype_to_packed_kind(t.dtype).is_none() {
             continue;
         }
         let wb = as_bytes(t);
@@ -4929,7 +4662,10 @@ pub fn sycl_tier_self_check() -> SyclTierCheck {
 /// simply re-uploads on its next matvec (correctness preserved; minor churn).
 pub fn reset_device_caches_for_new_model() {
     apply_cpu_w8a8_verdicts();
-    if let Some(cache) = cuda_cache() {
+    // EVERY device's cache, not just the default one: a cached weight is keyed by host
+    // address + size, so a new model's tensor at an address the last one used would be
+    // served the old weights on a pipeline stage's (or TP / EP) GPU.
+    for cache in cuda_caches_built() {
         if let Ok(mut g) = cache.lock() {
             g.clear();
         }
@@ -4964,13 +4700,7 @@ pub fn reset_device_caches_for_new_model() {
 /// nothing loaded, everything goes: weights, mirrors, scratch, captured graphs, the
 /// paged / attention device state.
 pub fn release_device_memory(others_loaded: bool) {
-    let mut caches: Vec<&'static Mutex<ck::CudaMatvecCache>> = cuda_cache().into_iter().collect();
-    if let Some(map) = CUDA_CACHE_MAP.get() {
-        if let Ok(g) = map.lock() {
-            caches.extend(g.values().flatten().copied());
-        }
-    }
-    for cache in caches {
+    for cache in cuda_caches_built() {
         if let Ok(mut g) = cache.lock() {
             if others_loaded {
                 g.clear();
@@ -5062,7 +4792,11 @@ pub fn paged_mirror_init(
     page_size: u32,
     head_dim: u32,
 ) -> bool {
-    if !cuda_active() {
+    // Only where the block-table decode that reads it is on: the mirror costs a slab the
+    // size of the host pool and 2 x n_kv_heads synchronous copies per token and layer, and
+    // without the verdict nothing reads it (the SYCL / MLX mirrors gate the same way). The
+    // parity probe drives the kernel directly, so the verdict does not need the mirror.
+    if !cuda_active() || !dev_attn_paged_enabled() {
         return false;
     }
     if total_pages == 0 || n_layers == 0 || n_kv_heads == 0 || page_size == 0 || head_dim == 0 {
@@ -5398,7 +5132,9 @@ pub fn try_flash_attn_decode_paged_cuda_f32(
             softcap,
         )
     };
-    if launched.is_err() {
+    // A launch error, or one the kernel latched (read and reset — the MLX twin does the
+    // same): the caller keeps the CPU result.
+    if launched.is_err() || ck::consume_error_count() != 0 {
         return false;
     }
     // Read the attention output back into the caller's host buffer.
@@ -6195,11 +5931,11 @@ pub fn try_flash_attn_decode_paged_gpu_f32(
 /// `--cuda-parity` verdict-cache name for the grouped FFN kernel of `kind`, or
 /// `None` for a kind without a grouped kernel (only the warp-cooperative quants
 /// Q4_K/Q8_0/Q6_K have one).
-fn moe_ffn_grouped_verdict_name(kind: ck::CudaPackedKind) -> Option<&'static str> {
+fn moe_ffn_grouped_verdict_name(kind: PackedKind) -> Option<&'static str> {
     match kind {
-        ck::CudaPackedKind::Q4_K => Some("moe:ffn_grouped_q4k"),
-        ck::CudaPackedKind::Q8_0 => Some("moe:ffn_grouped_q8_0"),
-        ck::CudaPackedKind::Q6_K => Some("moe:ffn_grouped_q6_k"),
+        PackedKind::Q4_K => Some("moe:ffn_grouped_q4k"),
+        PackedKind::Q8_0 => Some("moe:ffn_grouped_q8_0"),
+        PackedKind::Q6_K => Some("moe:ffn_grouped_q6_k"),
         _ => None,
     }
 }
@@ -6209,7 +5945,7 @@ fn moe_ffn_grouped_verdict_name(kind: ck::CudaPackedKind) -> Option<&'static str
 /// matched the CPU reference. Fail-closed (off until validated, or for a kind
 /// with no grouped kernel); the per-expert dispatch is the always-correct
 /// fallback.
-fn moe_ffn_grouped_enabled(kind: ck::CudaPackedKind) -> bool {
+fn moe_ffn_grouped_enabled(kind: PackedKind) -> bool {
     cuda_active()
         && moe_ffn_grouped_verdict_name(kind)
             .map(kernel_verdict)
@@ -6297,21 +6033,7 @@ pub fn try_moe_ffn_prefill_cuda(
         return false;
     };
     // The prefill-GEMM selection every other prefill path makes.
-    ck::set_gemm_64x128(Some(gemm_q8_0_64x128_enabled()));
-    ck::set_q4k_direct(Some(q4k_direct_enabled()));
-    g.set_prefill_gemm(
-        q8_0_w8a8_tc_enabled(),
-        q8_0_gemm_f32_enabled(),
-        q4k_w8a8_tc_enabled(),
-        q4k_gemm_f32_enabled(),
-    );
-    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
-    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
-    g.set_prefill_q5_k(q5k_w8a8_tc_enabled());
-    g.set_prefill_raw_w8a8(raw_w8a8_tc_enabled());
-    g.set_prefill_moe_grouped(moe_grouped_enabled());
-    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
-    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
+    sync_cuda_prefill_flags(&mut g);
     g.moe_ffn_prefill(
         h,
         n,
@@ -6383,7 +6105,7 @@ pub fn try_moe_ffn_grouped_dev_resident_on(
     if first >= gate.len() {
         return false;
     }
-    let Some(kind) = dtype_to_cuda_kind(gate[first].dtype) else {
+    let Some(kind) = dtype_to_packed_kind(gate[first].dtype) else {
         return false;
     };
     if !moe_ffn_grouped_enabled(kind) {
@@ -6402,7 +6124,7 @@ pub fn try_moe_ffn_grouped_dev_resident_on(
         match (
             t.storage.device_backend(),
             t.storage.device_ptr(),
-            dtype_to_cuda_kind(t.dtype),
+            dtype_to_packed_kind(t.dtype),
         ) {
             (Some((rustllama_tensor::DeviceBackend::Cuda, _)), Some(p), Some(k))
                 if k == kind && t.storage.len_bytes() == expected =>
@@ -6503,11 +6225,11 @@ pub fn try_moe_ffn_ep(
     let mut up_buf = vec![0f32; d_ff];
     let mut ff_buf = vec![0f32; d_ff];
     let mut down_buf = vec![0f32; d_model];
-    let dev_wptr = |t: &Tensor| -> Option<(ck::CudaPackedKind, *const core::ffi::c_void, usize)> {
+    let dev_wptr = |t: &Tensor| -> Option<(PackedKind, *const core::ffi::c_void, usize)> {
         match (
             t.storage.device_backend(),
             t.storage.device_ptr(),
-            dtype_to_cuda_kind(t.dtype),
+            dtype_to_packed_kind(t.dtype),
         ) {
             (Some((rustllama_tensor::DeviceBackend::Cuda, _)), Some(p), Some(k)) => {
                 Some((k, p as *const core::ffi::c_void, t.storage.len_bytes()))
@@ -8059,49 +7781,63 @@ pub fn weight_forced_to_cpu(t: &Tensor) -> bool {
     moe_host_expert_weight(t) || tensor_forced_to_cpu(&t.name)
 }
 
-/// The prefill staging buffer's claims (`ck::CudaMatvecCache::reserve_moe_stage`): each
+/// The prefill staging buffers' claims (`ck::CudaMatvecCache::reserve_moe_stage`): each
 /// loaded model with host-expert layers holds one for its life — its largest layer's
-/// staging bytes, and whether its experts are page-locked — and the buffer is the
-/// largest claim's size, its copies DMA'd straight from host memory only where every
-/// claimant's experts are page-locked (else through the stager's ring). Entries:
-/// (claim id, bytes, direct).
-static MOE_STAGE_CLAIMS: Mutex<Vec<(u64, usize, bool)>> = Mutex::new(Vec::new());
+/// staging bytes, whether its experts are page-locked, and the CUDA devices whose layers
+/// stream them (one under the single-GPU placement; every pipeline stage that holds a
+/// host-expert layer). Each device's buffer is the largest claim on it, its copies DMA'd
+/// straight from host memory only where every claimant there is page-locked (else
+/// through the stager's ring). Entries: (claim id, bytes, direct, device bit mask).
+static MOE_STAGE_CLAIMS: Mutex<Vec<(u64, usize, bool, u64)>> = Mutex::new(Vec::new());
 
-/// A model's claim on the prefill staging buffer (see `MOE_STAGE_CLAIMS`); dropping it
-/// shrinks or frees the buffer to the remaining claims.
+/// A model's claim on the prefill staging buffers (see `MOE_STAGE_CLAIMS`); dropping it
+/// shrinks or frees each of its devices' buffers to the remaining claims.
 pub struct MoeStageClaim {
     id: u64,
+    mask: u64,
 }
 
-/// The staging size + direct mode the live claims need.
-fn moe_stage_claimed() -> (usize, bool) {
+fn device_bit(device: u32) -> u64 {
+    1u64 << device.min(63)
+}
+
+/// The staging size + direct mode the live claims need on CUDA `device`.
+fn moe_stage_claimed(device: u32) -> (usize, bool) {
     let g = MOE_STAGE_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-    (
-        g.iter().map(|c| c.1).max().unwrap_or(0),
-        g.iter().all(|c| c.2),
-    )
+    let on = || g.iter().filter(|c| c.3 & device_bit(device) != 0);
+    (on().map(|c| c.1).max().unwrap_or(0), on().all(|c| c.2))
 }
 
-/// Claim `bytes` of the prefill staging buffer (`direct`: the claimant's experts are
-/// page-locked), growing it if needed. `None` when the buffer cannot be had (no CUDA, or
-/// no room): the claimant's host layers then run their prefill FFN on the CPU.
-pub fn cuda_claim_moe_stage(bytes: usize, direct: bool) -> Option<MoeStageClaim> {
-    if bytes == 0 || !cuda_active() {
+/// Size `device`'s staging buffer to its live claims: shrink (free, then re-reserve) or
+/// grow. `false` = growing failed (no room).
+fn moe_stage_settle(device: u32) -> bool {
+    let (need, direct) = moe_stage_claimed(device);
+    // Waits out any copy still in flight before a shrink frees the buffer.
+    if need < cuda_moe_stage_bytes_on(device) {
+        cuda_reserve_moe_stage(device, 0, false);
+    }
+    need == 0 || cuda_reserve_moe_stage(device, need, direct)
+}
+
+/// Claim `bytes` of a prefill staging buffer on each CUDA device in `devices` (`direct`:
+/// the claimant's experts are page-locked), growing them if needed. `None` when a buffer
+/// cannot be had (no CUDA, or no room on one of them): the claimant's host layers then
+/// run their prefill FFN on the CPU.
+pub fn cuda_claim_moe_stage(bytes: usize, direct: bool, devices: &[u32]) -> Option<MoeStageClaim> {
+    if bytes == 0 || devices.is_empty() || !cuda_active() {
         return None;
     }
     let id = MOE_REG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mask = devices.iter().fold(0u64, |m, &d| m | device_bit(d));
     MOE_STAGE_CLAIMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((id, bytes, direct));
-    let (need, all_direct) = moe_stage_claimed();
-    if cuda_reserve_moe_stage(need, all_direct) {
-        return Some(MoeStageClaim { id });
+        .push((id, bytes, direct, mask));
+    if devices.iter().all(|&d| moe_stage_settle(d)) {
+        return Some(MoeStageClaim { id, mask });
     }
-    MOE_STAGE_CLAIMS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|c| c.0 != id);
+    // Back out: every device returns to what the other claims need.
+    drop(MoeStageClaim { id, mask });
     None
 }
 
@@ -8111,14 +7847,8 @@ impl Drop for MoeStageClaim {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|c| c.0 != self.id);
-        let (need, direct) = moe_stage_claimed();
-        // Waits out any copy still in flight, then holds just what is still claimed
-        // (nothing: freed).
-        if need < cuda_moe_stage_bytes() {
-            cuda_reserve_moe_stage(0, false);
-        }
-        if need > 0 {
-            cuda_reserve_moe_stage(need, direct);
+        for d in (0..64u32).filter(|&d| self.mask & device_bit(d) != 0) {
+            moe_stage_settle(d);
         }
     }
 }
@@ -8814,8 +8544,8 @@ struct UsmAttnContext {
     // -------- Quantized-KV flash-attention decode mirror --------
     //
     // A SECOND, fully independent per-layer KV mirror used by the
-    // quantized-KV decode helpers (`try_flash_attn_decode_usm_q4_0`
-    // and friends). Where the f16 `k_caches` / `v_caches` above hold
+    // quantized-KV decode path (`try_flash_attn_decode_usm_quant`,
+    // every packed K/V format). Where the f16 `k_caches` / `v_caches` above hold
     // an f16 copy of the KV rows for the F32 path, these hold the
     // format-specific PACKED bytes (Q4_0 blocks / Q8_0 i8 slab /
     // NVFP4 blocks / TurboQuant levels) that the quant kernels read
@@ -11552,148 +11282,6 @@ fn try_flash_attn_decode_usm_quant(
     })
 }
 
-/// Quantized-KV (Q4_0) flash-attention decode. See
-/// [`try_flash_attn_decode_usm_quant`]. `false` ⇒ caller uses CPU.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_usm_q4_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_usm_quant(
-        QuantKv::Q4_0,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Quantized-KV (Q8_0 i8 slab + per-row absmax) flash-attention decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_usm_q8_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_usm_quant(
-        QuantKv::Q8_0,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Quantized-KV (NVFP4) flash-attention decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_usm_nvfp4(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_usm_quant(
-        QuantKv::Nvfp4,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Quantized-KV (TurboQuant, `bits` ∈ {1,2,4,8}) flash-attention decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_usm_tq(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    bits: u8,
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_usm_quant(
-        QuantKv::Tq { bits },
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
 // ==================================================================
 // CUDA-resident flash-attention decode (F32 + 4 quant KV dtypes)
 // ==================================================================
@@ -11738,140 +11326,28 @@ pub fn try_flash_attn_decode_usm_tq(
 // byte-for-byte unchanged; a stray call on one backend can never validate
 // a row the other backend wrote.
 
-/// Sized parameters for the CUDA attention context. A mismatch forces a
-/// rebuild (different model loaded in the same process/thread). Slimmer
-/// than [`UsmAttnConfig`] — the CUDA path only does attention decode, so
-/// there are no rmsnorm/silu (`d` / `d_ff`) fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CudaAttnConfig {
-    n_layers: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
+/// The CUDA and Metal/MLX per-op attention contexts: one generic body (`dev_attn`).
+mod dev_attn;
+use dev_attn::MLX_ATTN;
+type MlxAttnConfig = dev_attn::AttnConfig;
+type MlxAttnContext = dev_attn::AttnContext<dev_attn::MlxAttn>;
+
+/// [`dev_attn::ensure_dev`] on CUDA (the paged mirror's scratch too).
+fn ensure_cuda_dev(
+    slot: &mut Option<ck::CudaDeviceBuffer<'static>>,
+    stream: &ck::CudaStream,
+    need_bytes: usize,
+) -> bool {
+    dev_attn::ensure_dev::<dev_attn::CudaAttn>(slot, stream, need_bytes)
 }
 
-/// Per-thread CUDA attention context. Holds a CUDA stream, PER-LAYER
-/// persistent device-resident K/V mirrors (each written one row at a time
-/// via an offset H2D copy — no host shadow, no full re-upload), a small
-/// reusable host staging buffer for the quant path's new row, shared
-/// Q / out device scratch, and disjoint F32 / quant staleness gates.
-///
-/// FIELD ORDER MATTERS: every `CudaDeviceBuffer<'static>` here — including
-/// the ones held inside the per-layer `Vec<Option<..>>` mirrors — actually
-/// borrows `self.stream` (the `'static` is the same lifetime lie the SYCL
-/// context tells). They are declared BEFORE `stream` so Rust's
-/// declaration-order field drop frees them while the stream is still
-/// alive — exactly how `CudaMatvecCache` orders its buffers. Dropping a
-/// `Vec<Option<CudaDeviceBuffer>>` drops each element (freeing it on the
-/// still-live stream) before `stream` itself, so no manual `Drop` is
-/// needed as a result.
-struct CudaAttnContext {
-    cfg: CudaAttnConfig,
-    // ---- per-layer persistent F32 K/V device mirrors ----
-    /// F32 path: per-layer `[n_kv_heads, max_ctx, head_dim]` f32 device
-    /// mirror (`n_kv_heads*max_ctx*head_dim*4` bytes). Allocated lazily on
-    /// the layer's first decode step; the new row is written at `pos` with
-    /// an offset H2D copy and stays resident across steps.
-    dev_k_mirror: Vec<Option<ck::CudaDeviceBuffer<'static>>>,
-    dev_v_mirror: Vec<Option<ck::CudaDeviceBuffer<'static>>>,
-    // ---- per-layer persistent quant K/V device mirrors (+ scales) ----
-    /// Quant path: per-layer packed-byte device mirror
-    /// (`n_kv_heads*max_ctx*bytes_per_row` bytes), lazily allocated and
-    /// re-allocated on a per-layer format change (see `q_bytes_per_row`).
-    dev_qk_mirror: Vec<Option<ck::CudaDeviceBuffer<'static>>>,
-    dev_qv_mirror: Vec<Option<ck::CudaDeviceBuffer<'static>>>,
-    /// Per-layer per-row f32 scale mirror — allocated only for the formats
-    /// that carry out-of-band scales (Q8_0, TurboQuant).
-    /// `[n_kv_heads, max_ctx]` f32.
-    dev_qk_scales: Vec<Option<ck::CudaDeviceBuffer<'static>>>,
-    dev_qv_scales: Vec<Option<ck::CudaDeviceBuffer<'static>>>,
-    // ---- shared per-step device scratch (reused across layers) ----
-    /// Q input / attention output device scratch, `n_heads*head_dim` f32.
-    dev_q: Option<ck::CudaDeviceBuffer<'static>>,
-    dev_out: Option<ck::CudaDeviceBuffer<'static>>,
-    // ---- reusable host staging for ONE new KV row (quant path only) ----
-    /// One position's packed bytes across all kv-heads
-    /// (`n_kv_heads*bytes_per_row`), reused for K then V each step: the
-    /// new row is quantized here, then offset-copied into the device
-    /// mirror. The F32 path needs no staging (it uploads `k_row`/`v_row`
-    /// straight into the mirror). Sized lazily; never holds KV history.
-    stage_row: Vec<u8>,
-    /// One position's per-kv-head f32 scales (`n_kv_heads`), reused for K
-    /// then V; only the scale-carrying quant formats touch it.
-    stage_scales: Vec<f32>,
-    // ---- disjoint staleness gates (F32 vs quant; independent of SYCL) --
-    kv_valid_len_f32: Vec<u32>,
-    kv_epoch_f32: u64,
-    /// Per-layer packed `bytes_per_row` last used, so a format change
-    /// (never in practice) re-allocates that layer's quant mirror.
-    q_bytes_per_row: Vec<u32>,
-    kv_valid_len_q: Vec<u32>,
-    kv_epoch_q: u64,
-    // ---- prefill device scratch (batched flash-prefill) ----
-    // Independent of the decode scratch above: prefill's Q/out are the
-    // batched `[n_new, n_heads, head_dim]` shape (not decode's single
-    // `[n_heads, head_dim]` row), and prefill uploads the WHOLE K/V slab
-    // provided by the caller each call (no per-layer host shadow — the
-    // engine already holds the packed/f32 slab, so there is nothing to
-    // accumulate). `dev_prefill_k` / `dev_prefill_v` hold either the f32
-    // slab (F32 path) or the packed byte slab (quant path); the scales
-    // pair is used only by Q8_0 / TurboQuant. Reused across layers — one
-    // prefill runs at a time. Declared BEFORE `stream` so field-drop order
-    // frees them while the stream is still alive.
-    dev_prefill_k: Option<ck::CudaDeviceBuffer<'static>>,
-    dev_prefill_v: Option<ck::CudaDeviceBuffer<'static>>,
-    dev_prefill_k_scales: Option<ck::CudaDeviceBuffer<'static>>,
-    dev_prefill_v_scales: Option<ck::CudaDeviceBuffer<'static>>,
-    dev_prefill_q: Option<ck::CudaDeviceBuffer<'static>>,
-    dev_prefill_out: Option<ck::CudaDeviceBuffer<'static>>,
-    // ---- owning stream (declared LAST so the buffers above free first) --
-    stream: ck::CudaStream,
-}
-
-impl CudaAttnContext {
-    /// Build a fresh CUDA attention context for the given model shape.
-    /// `None` when no CUDA device / stream creation fails (callers fall
-    /// back to SYCL or CPU). Uses device 0 — the same device the CUDA
-    /// matvec cache binds to (`CudaMatvecCache::new(0, ...)`).
-    fn try_new(cfg: CudaAttnConfig) -> Option<Self> {
-        let stream = ck::CudaStream::create(0)?;
-        let n = cfg.n_layers as usize;
-        Some(Self {
-            cfg,
-            dev_k_mirror: (0..n).map(|_| None).collect(),
-            dev_v_mirror: (0..n).map(|_| None).collect(),
-            dev_qk_mirror: (0..n).map(|_| None).collect(),
-            dev_qv_mirror: (0..n).map(|_| None).collect(),
-            dev_qk_scales: (0..n).map(|_| None).collect(),
-            dev_qv_scales: (0..n).map(|_| None).collect(),
-            dev_q: None,
-            dev_out: None,
-            stage_row: Vec::new(),
-            stage_scales: Vec::new(),
-            kv_valid_len_f32: vec![0; n],
-            kv_epoch_f32: 0,
-            q_bytes_per_row: vec![0; n],
-            kv_valid_len_q: vec![0; n],
-            kv_epoch_q: 0,
-            dev_prefill_k: None,
-            dev_prefill_v: None,
-            dev_prefill_k_scales: None,
-            dev_prefill_v_scales: None,
-            dev_prefill_q: None,
-            dev_prefill_out: None,
-            stream,
-        })
-    }
-}
-
-thread_local! {
-    /// Per-thread CUDA attention context. Built lazily on the first
-    /// `try_flash_attn_decode_cuda_*` call once `cuda_active()` is true
-    /// and a matching config is presented; rebuilt on a config change.
-    /// Independent of [`USM_ATTN`] — the two backends never share state.
-    static CUDA_ATTN: std::cell::RefCell<Option<CudaAttnContext>> =
-        const { std::cell::RefCell::new(None) };
+/// [`dev_attn::ensure_dev`] on Metal/MLX.
+fn ensure_mlx_dev(
+    slot: &mut Option<mk::MlxDeviceBuffer<'static>>,
+    stream: &mk::MlxStream,
+    need_bytes: usize,
+) -> bool {
+    dev_attn::ensure_dev::<dev_attn::MlxAttn>(slot, stream, need_bytes)
 }
 
 /// Ensure `buf` is a `len`-element zero-initialized `Vec<u8>`, allocating
@@ -11903,36 +11379,6 @@ fn ensure_cuda_shadow_f32(buf: &mut Vec<f32>, len: usize) -> bool {
     }
     buf.resize(len, 0.0);
     true
-}
-
-/// Ensure `slot` holds a device buffer of at least `need_bytes`. Grows
-/// (free-before-alloc) on a size increase, reused otherwise. Returns
-/// false on alloc failure so the caller can fall back to CPU. `need_bytes`
-/// must be `> 0` (the sole caller only passes attention slabs, which are).
-fn ensure_cuda_dev(
-    slot: &mut Option<ck::CudaDeviceBuffer<'static>>,
-    stream: &ck::CudaStream,
-    need_bytes: usize,
-) -> bool {
-    if slot.as_ref().map_or(false, |b| b.len_bytes() >= need_bytes) {
-        return true;
-    }
-    // Free the too-small buffer before allocating its replacement so peak
-    // device memory doesn't double.
-    *slot = None;
-    match ck::CudaDeviceBuffer::alloc(stream, need_bytes) {
-        Some(b) => {
-            // SAFETY: the `'_`→`'static` widening is the same lifetime lie
-            // the SYCL context tells — the buffer borrows `stream` (a field
-            // of the owning context), which is declared last and so
-            // outlives every buffer via declaration-order field drop.
-            *slot = Some(unsafe {
-                std::mem::transmute::<ck::CudaDeviceBuffer<'_>, ck::CudaDeviceBuffer<'static>>(b)
-            });
-            true
-        }
-        None => false,
-    }
 }
 
 /// Quantize the NEW K/V row (`src_row`, `[n_kv, head_dim]` f32) into the
@@ -12028,63 +11474,7 @@ fn cuda_quantize_row_into_stage(
     }
 }
 
-/// Offset-upload ONE staged position's packed K (or V) row (+ optional
-/// per-row scales) into its persistent device mirror at `pos`. The mirror
-/// is head-major `[n_kv, max_ctx, bytes_per_row]`, so each kv-head's new
-/// row lands at `(h*max_ctx + pos)*bytes_per_row` — a separate bounds-
-/// checked `copy_from_host_at` per head (heads are `max_ctx*bytes_per_row`
-/// apart, so they can't be coalesced). Scales go to `(h*max_ctx+pos)` in
-/// the `[n_kv, max_ctx]` f32 scale mirror. Returns false on any H2D error
-/// (→ caller falls back to CPU) — and, crucially, WITHOUT the caller having
-/// extended `kv_valid_len`, so a half-written row is never marked valid.
-#[allow(clippy::too_many_arguments)]
-fn cuda_upload_staged_row(
-    mirror: &mut ck::CudaDeviceBuffer<'static>,
-    scales_mirror: Option<&mut ck::CudaDeviceBuffer<'static>>,
-    stage_row: &[u8],
-    stage_scales: &[f32],
-    n_kv: usize,
-    mc: usize,
-    pos: usize,
-    bytes_per_row: usize,
-    has_scales: bool,
-) -> bool {
-    for h in 0..n_kv {
-        let off = (h * mc + pos) * bytes_per_row;
-        if mirror
-            .copy_from_host_at(off, &stage_row[h * bytes_per_row..(h + 1) * bytes_per_row])
-            .is_err()
-        {
-            return false;
-        }
-    }
-    if has_scales {
-        let sm = match scales_mirror {
-            Some(s) => s,
-            None => return false,
-        };
-        let sb: &[u8] =
-            unsafe { std::slice::from_raw_parts(stage_scales.as_ptr() as *const u8, n_kv * 4) };
-        for h in 0..n_kv {
-            let off = (h * mc + pos) * 4;
-            if sm.copy_from_host_at(off, &sb[h * 4..(h + 1) * 4]).is_err() {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Try to run F32 KV flash-attention decode on the native CUDA backend.
-/// Same public signature as [`try_flash_attn_decode_usm_f32`], so the two
-/// are interchangeable at the call site. Returns `true` iff the GPU
-/// produced the attention output (written to `out`); `false` for any gate
-/// / shape / alloc / kernel failure, on which the caller runs SYCL or CPU.
-///
-/// `k_row` / `v_row` are the NEW K/V rows for `pos` (`n_kv_heads*head_dim`
-/// f32). Only that row is written — one offset H2D copy per kv-head — into
-/// this layer's PERSISTENT device-resident f32 mirror; the kernel then runs
-/// over `[0, pos+1)` against the mirror. No host shadow, no full re-upload.
+/// [`dev_attn::flash_attn_decode_f32`] on CUDA.
 #[allow(clippy::too_many_arguments)]
 pub fn try_flash_attn_decode_cuda_f32(
     q: &[f32],
@@ -12102,167 +11492,10 @@ pub fn try_flash_attn_decode_cuda_f32(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !cuda_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = CudaAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    let q_len = (n_heads as usize) * hd;
-    let kv_row_len = n_kv * hd;
-    if q.len() != q_len
-        || k_row.len() != kv_row_len
-        || v_row.len() != kv_row_len
-        || out.len() != q_len
-        || layer_idx >= n_layers as usize
-        || pos >= max_ctx
-        || n_kv_heads == 0
-        || n_heads % n_kv_heads != 0
-    {
-        return false;
-    }
-    let mirror_bytes = n_kv * mc * hd * 4; // full f32 device-mirror bytes
-    let row_bytes = hd * 4; // one kv-head's f32 row
-    let q_bytes = q_len * 4;
-    let kv_len = pos + 1;
-
-    CUDA_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = CudaAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("cuda ctx just built");
-
-        // F32 staleness gate (independent of the quant gate + of SYCL).
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_f32 != epoch {
-            for v in ctx.kv_valid_len_f32.iter_mut() {
-                *v = 0;
-            }
-            ctx.kv_epoch_f32 = epoch;
-        }
-        let valid = ctx.kv_valid_len_f32[layer_idx];
-        if pos > valid {
-            log_usm_kv_gap_once(layer_idx, pos, valid);
-            return false;
-        }
-
-        // Ensure this layer's persistent F32 device mirror (survives
-        // across steps; lazily allocated on the layer's first use) plus the
-        // shared Q / out scratch. Each `[layer_idx]` mut-borrows a distinct
-        // Vec field, disjoint from the `&ctx.stream` borrow.
-        if !ensure_cuda_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_q, &ctx.stream, q_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_out, &ctx.stream, q_bytes)
-        {
-            return false;
-        }
-
-        // Write ONLY the new K/V row into the resident mirror at `pos`, one
-        // kv-head at a time (head-major layout ⇒ heads are `max_ctx*head_dim`
-        // apart, so they can't be coalesced). The mirror stores raw f32
-        // identical to `k_row`/`v_row`, so those rows upload straight in —
-        // no host staging, no shadow, no full re-upload.
-        {
-            let k_bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(k_row.as_ptr() as *const u8, kv_row_len * 4) };
-            let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap();
-            for h in 0..n_kv {
-                let off = (h * mc + posu) * row_bytes;
-                if kmir
-                    .copy_from_host_at(off, &k_bytes[h * row_bytes..(h + 1) * row_bytes])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        {
-            let v_bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(v_row.as_ptr() as *const u8, kv_row_len * 4) };
-            let vmir = ctx.dev_v_mirror[layer_idx].as_mut().unwrap();
-            for h in 0..n_kv {
-                let off = (h * mc + posu) * row_bytes;
-                if vmir
-                    .copy_from_host_at(off, &v_bytes[h * row_bytes..(h + 1) * row_bytes])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        // Extend the valid range ONLY after the row is fully resident, so a
-        // half-written row is never marked valid (a contiguous append at
-        // `pos == valid`; an in-place overwrite at `pos < valid` leaves it).
-        if pos == valid {
-            ctx.kv_valid_len_f32[layer_idx] = pos + 1;
-        }
-
-        // Upload Q into the shared scratch.
-        {
-            let q_src: &[u8] =
-                unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx.dev_q.as_mut().unwrap().copy_from_host(q_src).is_err() {
-                return false;
-            }
-        }
-
-        // Gather raw device pointers (disjoint fields) and launch over
-        // `[0, pos+1)` against the persistent mirror. No full re-upload.
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_k_mirror[layer_idx].as_ref().unwrap().as_ptr() as *const f32;
-        let v_ptr = ctx.dev_v_mirror[layer_idx].as_ref().unwrap().as_ptr() as *const f32;
-        let out_ptr = ctx.dev_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        // SAFETY: all four are live device pointers on `stream`, sized for
-        // the shapes below; the wrapper synchronizes before returning so
-        // the read-back doesn't race the kernel.
-        let launched = unsafe {
-            ck::flash_attn_decode_f32(
-                stream,
-                q_ptr,
-                k_ptr,
-                v_ptr,
-                out_ptr,
-                n_heads as usize,
-                n_kv,
-                hd,
-                mc,
-                kv_len as usize,
-                window as i32,
-                softcap,
-            )
-        }
-        .is_ok();
-        if !launched || ck::consume_error_count() != 0 {
-            return false;
-        }
-
-        // Read the result back into the caller's f32 buffer.
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, q_bytes) };
-        ctx.dev_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_bytes)
-            .is_ok()
-    })
+    dev_attn::flash_attn_decode_f32::<dev_attn::CudaAttn>(
+        q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
+        window, softcap,
+    )
 }
 
 /// Tuner-only runtime override for the `tune --dev-attn` A/B: -1 = unset (use
@@ -12452,10 +11685,18 @@ pub(crate) fn q4k_direct_enabled() -> bool {
     // (it spawns `model bench` with RUSTLLAMA_GEMM_Q4K_DIRECT=0/1). Checked before the
     // cached verdict so it always wins; the C++ launcher honors the same env on its own,
     // but accel pushes the decision explicitly, so it must re-honor it here.
-    match std::env::var("RUSTLLAMA_GEMM_Q4K_DIRECT").ok().as_deref() {
-        Some("0") => return false,
-        Some("1") => return true,
-        _ => {}
+    // Read once (a child's env is fixed at spawn): this gate is asked on every GEMM call.
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let env =
+        *ENV.get_or_init(
+            || match std::env::var("RUSTLLAMA_GEMM_Q4K_DIRECT").ok().as_deref() {
+                Some("0") => Some(false),
+                Some("1") => Some(true),
+                _ => None,
+            },
+        );
+    if let Some(on) = env {
+        return on;
     }
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| {
@@ -12815,7 +12056,7 @@ pub fn kv_mirror_f16_enabled() -> bool {
 /// per model (both inner gates are process-global / dim-fixed), so no flag flip
 /// mid-request that would realloc the mirror.
 pub fn kv_mirror_f16_active(head_dim: usize) -> bool {
-    let on = kv_mirror_f16_enabled() && head_dim % 16 == 0 && prefill_flash_tc_enabled();
+    let on = kv_mirror_f16_for(head_dim);
     if on {
         // Engagement confirmation for the `tune --kv-mirror-f16` A/B — counts every
         // prefill + decode attention block that runs with an f16 mirror (a "did the
@@ -12829,11 +12070,16 @@ pub fn kv_mirror_f16_active(head_dim: usize) -> bool {
 /// (2 = f16, 4 = f32) — the same decision as [`kv_mirror_f16_active`] without its
 /// engagement counter, for sizing code (the auto-context fit).
 pub fn kv_mirror_elem_bytes(head_dim: usize) -> usize {
-    if kv_mirror_f16_enabled() && head_dim % 16 == 0 && prefill_flash_tc_enabled() {
+    if kv_mirror_f16_for(head_dim) {
         2
     } else {
         4
     }
+}
+
+/// The one f16-mirror decision both of the above read.
+fn kv_mirror_f16_for(head_dim: usize) -> bool {
+    kv_mirror_f16_enabled() && head_dim % 16 == 0 && prefill_flash_tc_enabled()
 }
 
 /// Available physical RAM in bytes (`u64::MAX` when it cannot be queried) — the
@@ -13090,8 +12336,8 @@ pub fn dev_step_cuda_graph_allowed() -> bool {
 /// is updated (residual done), `h_norm2` holds the post-attn RMSNorm (the FFN
 /// input), and `k_buf`/`v_buf` hold the post-RoPE K/V (caller appends them to the
 /// host KV cache). Returns false — caller runs the host attention path — unless:
-/// the flag is on, CUDA is active, there are no qkv biases, and q/k/v/o are all
-/// packed-quant dispatchable. F32 KV only. `k_cache`/`v_cache` are the layer's
+/// the flag is on, CUDA is active, and q/k/v/o are all packed-quant dispatchable
+/// (q/k/v biases ride the block). F32 KV only. `k_cache`/`v_cache` are the layer's
 /// host KV slabs (head-major) for seeding the mirror's prefill history.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
@@ -13104,7 +12350,8 @@ pub fn try_decode_attn_block_cuda_f32(
     post_norm: &[f32],
     q_norm: Option<&[f32]>,
     k_norm: Option<&[f32]>,
-    has_qkv_bias: bool,
+    // The layer's q / k / v biases (all three, or None).
+    qkv_bias: Option<(&[f32], &[f32], &[f32])>,
     inv_freq: &[f32],
     hidden: &mut [f32],
     h_norm2: &mut [f32],
@@ -13151,14 +12398,14 @@ pub fn try_decode_attn_block_cuda_f32(
     // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
     rope_il: bool,
 ) -> (bool, bool) {
-    if (!pipeline && !dev_attn_enabled()) || !cuda_active() || has_qkv_bias {
+    if (!pipeline && !dev_attn_enabled()) || !cuda_active() {
         return (false, false);
     }
     let (Some(kq), Some(kk), Some(kv), Some(ko)) = (
-        dtype_to_cuda_kind(w_q.dtype),
-        dtype_to_cuda_kind(w_k.dtype),
-        dtype_to_cuda_kind(w_v.dtype),
-        dtype_to_cuda_kind(w_o.dtype),
+        dtype_to_packed_kind(w_q.dtype),
+        dtype_to_packed_kind(w_k.dtype),
+        dtype_to_packed_kind(w_v.dtype),
+        dtype_to_packed_kind(w_o.dtype),
     ) else {
         return (false, false);
     };
@@ -13173,14 +12420,14 @@ pub fn try_decode_attn_block_cuda_f32(
     // (the caller then runs the host FFN). The byte-slices borrow the Tensors,
     // which outlive this call.
     let ffn_dev: Option<(
-        (ck::CudaPackedKind, usize, &[u8]),
-        (ck::CudaPackedKind, usize, &[u8]),
-        (ck::CudaPackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
         usize,
     )> = dense_ffn.and_then(|(wg, wu, wd, d_ff)| {
-        let kg = dtype_to_cuda_kind(wg.dtype)?;
-        let ku = dtype_to_cuda_kind(wu.dtype)?;
-        let kd = dtype_to_cuda_kind(wd.dtype)?;
+        let kg = dtype_to_packed_kind(wg.dtype)?;
+        let ku = dtype_to_packed_kind(wu.dtype)?;
+        let kd = dtype_to_packed_kind(wd.dtype)?;
         let gb = wg.storage.as_bytes();
         let ub = wu.storage.as_bytes();
         let db = wd.storage.as_bytes();
@@ -13232,6 +12479,7 @@ pub fn try_decode_attn_block_cuda_f32(
                 post_norm,
                 q_norm,
                 k_norm,
+                qkv_bias,
                 inv_freq,
                 hidden,
                 h_norm2,
@@ -13349,10 +12597,10 @@ pub fn try_prefill_attn_block_cuda_f32(
         return (false, false);
     }
     let (Some(kq), Some(kk), Some(kv), Some(ko)) = (
-        dtype_to_cuda_kind(w_q.dtype),
-        dtype_to_cuda_kind(w_k.dtype),
-        dtype_to_cuda_kind(w_v.dtype),
-        dtype_to_cuda_kind(w_o.dtype),
+        dtype_to_packed_kind(w_q.dtype),
+        dtype_to_packed_kind(w_k.dtype),
+        dtype_to_packed_kind(w_v.dtype),
+        dtype_to_packed_kind(w_o.dtype),
     ) else {
         return (false, false);
     };
@@ -13366,14 +12614,14 @@ pub fn try_prefill_attn_block_cuda_f32(
     // whole layer (prefill is whole-layer-or-nothing — see the doc note).
     let ffn_requested = dense_ffn.is_some();
     let ffn_dev: Option<(
-        (ck::CudaPackedKind, usize, &[u8]),
-        (ck::CudaPackedKind, usize, &[u8]),
-        (ck::CudaPackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
         usize,
     )> = dense_ffn.and_then(|(wg, wu, wd, d_ff)| {
-        let kg = dtype_to_cuda_kind(wg.dtype)?;
-        let ku = dtype_to_cuda_kind(wu.dtype)?;
-        let kd = dtype_to_cuda_kind(wd.dtype)?;
+        let kg = dtype_to_packed_kind(wg.dtype)?;
+        let ku = dtype_to_packed_kind(wu.dtype)?;
+        let kd = dtype_to_packed_kind(wd.dtype)?;
         let gb = wg.storage.as_bytes();
         let ub = wu.storage.as_bytes();
         let db = wd.storage.as_bytes();
@@ -13405,28 +12653,8 @@ pub fn try_prefill_attn_block_cuda_f32(
         return (false, false);
     };
     g.set_rope_il(rope_il);
-    // Select the batched device-I/O GEMM path from the per-model prefill-GEMM
-    // verdicts — the SAME selection the host-in/host-out prefill path makes.
-    // Within the Q8_0 W8A8 TC path, pick the 64x128 fragment-direct tile (2.05x,
-    // bit-exact) when its verdicts pass — this device-resident prefill path is the
-    // one that actually runs (not try_gemm_q8_0_w8a8_tc_batched).
-    ck::set_gemm_64x128(Some(gemm_q8_0_64x128_enabled()));
-    g.set_prefill_gemm(
-        q8_0_w8a8_tc_enabled(),
-        q8_0_gemm_f32_enabled(),
-        q4k_w8a8_tc_enabled(),
-        q4k_gemm_f32_enabled(),
-    );
-    // Q6_K prefill GEMM (via Q6_K->Q8_0 re-quant + the Q8_0 int8-TC GEMM) — Q6_K has
-    // no native TC GEMM, so without this the device-resident block runs the slow
-    // re-streaming matvec for ffn_down/attn_v (~87% of Q4_K_M prefill per ncu).
-    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
-    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
-    g.set_prefill_q5_k(q5k_w8a8_tc_enabled());
-    g.set_prefill_raw_w8a8(raw_w8a8_tc_enabled());
-    g.set_prefill_moe_grouped(moe_grouped_enabled());
-    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
-    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
+    // The per-model prefill-GEMM selection (the same one every batched path makes).
+    sync_cuda_prefill_flags(&mut g);
     // Tensor-core (fp16) vs scalar flash-attn for this block's attention.
     g.set_prefill_flash_tc(prefill_flash_tc_enabled());
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
@@ -13542,7 +12770,8 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     post_norm: &[f32],
     q_norm: Option<&[f32]>,
     k_norm: Option<&[f32]>,
-    has_qkv_bias: bool,
+    // The layer's q / k / v biases (all three, or None).
+    qkv_bias: Option<(&[f32], &[f32], &[f32])>,
     inv_freq: &[f32],
     hidden: &mut [f32],
     h_norm2: &mut [f32],
@@ -13569,7 +12798,7 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
     rope_il: bool,
 ) -> (bool, bool) {
-    if !dev_attn_cuda_graph_enabled() || !cuda_active() || has_qkv_bias {
+    if !dev_attn_cuda_graph_enabled() || !cuda_active() {
         return (false, false);
     }
     // Fail-closed on the whole-layer verdict: only fuse the dense FFN into the
@@ -13583,10 +12812,10 @@ pub fn try_decode_attn_block_cuda_graph_f32(
         None
     };
     let (Some(kq), Some(kk), Some(kv), Some(ko)) = (
-        dtype_to_cuda_kind(w_q.dtype),
-        dtype_to_cuda_kind(w_k.dtype),
-        dtype_to_cuda_kind(w_v.dtype),
-        dtype_to_cuda_kind(w_o.dtype),
+        dtype_to_packed_kind(w_q.dtype),
+        dtype_to_packed_kind(w_k.dtype),
+        dtype_to_packed_kind(w_v.dtype),
+        dtype_to_packed_kind(w_o.dtype),
     ) else {
         return (false, false);
     };
@@ -13599,14 +12828,14 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // Device dense-FFN arg: only when asked AND all three weights are packed
     // (else attention-only; the caller runs the host FFN). Mirrors the eager fn.
     let ffn_dev: Option<(
-        (ck::CudaPackedKind, usize, &[u8]),
-        (ck::CudaPackedKind, usize, &[u8]),
-        (ck::CudaPackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
+        (PackedKind, usize, &[u8]),
         usize,
     )> = dense_ffn.and_then(|(wg, wu, wd, d_ff)| {
-        let kg = dtype_to_cuda_kind(wg.dtype)?;
-        let ku = dtype_to_cuda_kind(wu.dtype)?;
-        let kd = dtype_to_cuda_kind(wd.dtype)?;
+        let kg = dtype_to_packed_kind(wg.dtype)?;
+        let ku = dtype_to_packed_kind(wu.dtype)?;
+        let kd = dtype_to_packed_kind(wd.dtype)?;
         let gb = wg.storage.as_bytes();
         let ub = wu.storage.as_bytes();
         let db = wd.storage.as_bytes();
@@ -13664,6 +12893,7 @@ pub fn try_decode_attn_block_cuda_graph_f32(
                 post_norm,
                 q_norm,
                 k_norm,
+                qkv_bias,
                 inv_freq,
                 hidden,
                 h_norm2,
@@ -13740,9 +12970,9 @@ pub fn make_step_layer<'a>(
 
 /// `(kind, key, bytes)` of a packed CUDA weight — the form the step graph takes —
 /// or `None` for a dtype the CUDA matvecs don't take.
-fn packed_weight(t: &Tensor) -> Option<(ck::CudaPackedKind, usize, &[u8])> {
+fn packed_weight(t: &Tensor) -> Option<(PackedKind, usize, &[u8])> {
     let b = t.storage.as_bytes();
-    Some((dtype_to_cuda_kind(t.dtype)?, b.as_ptr() as usize, b))
+    Some((dtype_to_packed_kind(t.dtype)?, b.as_ptr() as usize, b))
 }
 
 /// `(key, bytes)` of an f32 tensor (router rows, gate rows) for the step graph.
@@ -13764,9 +12994,9 @@ pub fn make_step_layer_with<'a>(
     w_o: &'a Tensor,
     qkv_bias: Option<(&'a [f32], &'a [f32], &'a [f32])>,
     dense_ffn: Option<(
-        (ck::CudaPackedKind, usize, &'a [u8]),
-        (ck::CudaPackedKind, usize, &'a [u8]),
-        (ck::CudaPackedKind, usize, &'a [u8]),
+        (PackedKind, usize, &'a [u8]),
+        (PackedKind, usize, &'a [u8]),
+        (PackedKind, usize, &'a [u8]),
         usize,
     )>,
     moe: Option<ck::StepMoe<'a>>,
@@ -13914,9 +13144,9 @@ pub fn cuda_moe_stream_prefill(
     if !cuda_active() {
         return false;
     }
-    // Read before the cache lock (a claim takes them in the other order).
-    let (claimed, direct) = moe_stage_claimed();
     let device = pipeline_layer_cuda_device(layer_idx).unwrap_or(CUDA_DEFAULT_DEVICE);
+    // Read before the cache lock (a claim takes them in the other order).
+    let (claimed, direct) = moe_stage_claimed(device);
     let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
@@ -13929,28 +13159,19 @@ pub fn cuda_moe_stream_prefill(
         return false;
     }
     // The flags the block sets before it runs (try_prefill_attn_block_cuda_f32).
-    g.set_prefill_gemm(
-        q8_0_w8a8_tc_enabled(),
-        q8_0_gemm_f32_enabled(),
-        q4k_w8a8_tc_enabled(),
-        q4k_gemm_f32_enabled(),
-    );
-    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
-    g.set_prefill_moe_grouped(moe_grouped_enabled());
-    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
-    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
+    sync_cuda_prefill_flags(&mut g);
     g.moe_stage_ready(m, d_model)
 }
 
-/// Size the default CUDA device's staging buffer for host-expert MoE layers' prefill
-/// (`bytes` = the live claims' largest [`ck::moe_stage_need`]; 0 frees it). `direct`:
-/// every claimant's experts are page-locked (else a stager bounces them, see
+/// Size CUDA `device`'s staging buffer for host-expert MoE layers' prefill (`bytes` =
+/// the largest claim on it, [`ck::moe_stage_need`]; 0 frees it). `direct`: every
+/// claimant's experts are page-locked (else a stager bounces them, see
 /// `ck::CudaMatvecCache::reserve_moe_stage`). `false` = no room (or no CUDA).
-fn cuda_reserve_moe_stage(bytes: usize, direct: bool) -> bool {
+fn cuda_reserve_moe_stage(device: u32, bytes: usize, direct: bool) -> bool {
     if !cuda_active() {
         return bytes == 0;
     }
-    let Some(cache) = cuda_cache_for(CUDA_DEFAULT_DEVICE) else {
+    let Some(cache) = cuda_cache_for(device) else {
         return false;
     };
     let Ok(mut g) = cache.lock() else {
@@ -13959,26 +13180,40 @@ fn cuda_reserve_moe_stage(bytes: usize, direct: bool) -> bool {
     g.reserve_moe_stage(bytes, direct)
 }
 
-/// The default CUDA device's staging buffer bytes now held (0 = none): the engine's
-/// expert placement counts them as free, since a new claim reuses the buffer.
-pub fn cuda_moe_stage_bytes() -> usize {
+/// CUDA `device`'s staging buffer bytes now held (0 = none; its cache is not created).
+fn cuda_moe_stage_bytes_on(device: u32) -> usize {
     if !cuda_active() {
         return 0;
     }
-    cuda_cache_for(CUDA_DEFAULT_DEVICE)
+    let cache = if device == CUDA_DEFAULT_DEVICE {
+        cuda_cache()
+    } else {
+        CUDA_CACHE_MAP.get().and_then(|m| {
+            m.lock()
+                .ok()
+                .and_then(|g| g.get(&device).copied().flatten())
+        })
+    };
+    cache
         .and_then(|c| c.lock().ok().map(|g| g.moe_stage_bytes()))
         .unwrap_or(0)
 }
 
-/// Wait until no MoE staging copy reads host memory any more (see
+/// CUDA `device`'s staging buffer bytes now held (0 = none): the engine's expert
+/// placement counts them as free on that device, since a new claim reuses the buffer.
+pub fn cuda_moe_stage_bytes(device: u32) -> usize {
+    cuda_moe_stage_bytes_on(device)
+}
+
+/// Wait until no MoE staging copy reads host memory any more, on every CUDA device (see
 /// `ck::CudaMatvecCache::moe_stage_quiesce`) — before a model whose experts were staged
 /// goes away.
 pub fn cuda_moe_stage_quiesce() {
     if !cuda_active() {
         return;
     }
-    if let Some(cache) = cuda_cache_for(CUDA_DEFAULT_DEVICE) {
-        if let Ok(mut g) = cache.lock() {
+    for c in cuda_caches_built() {
+        if let Ok(mut g) = c.lock() {
             g.moe_stage_quiesce();
         }
     }
@@ -14192,19 +13427,9 @@ pub fn try_prefill_step_cuda_graph_f32(
         g.bind_attn_kv(i, kc.addr());
     }
     // Same batched device-I/O GEMM selection the eager prefill block makes, so the
-    // captured GEMMs take the per-model-verdict-selected path (W8A8-TC / f32), incl.
-    // the 64x128 fragment-direct tile (its override must be set before capture).
-    ck::set_gemm_64x128(Some(gemm_q8_0_64x128_enabled()));
-    g.set_prefill_gemm(
-        q8_0_w8a8_tc_enabled(),
-        q8_0_gemm_f32_enabled(),
-        q4k_w8a8_tc_enabled(),
-        q4k_gemm_f32_enabled(),
-    );
-    // Q6_K prefill GEMM (via Q6_K->Q8_0 re-quant + the Q8_0 int8-TC GEMM) — Q6_K has
-    // no native TC GEMM, so without this the device-resident block runs the slow
-    // re-streaming matvec for ffn_down/attn_v (~87% of Q4_K_M prefill per ncu).
-    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
+    // captured GEMMs take the per-model-verdict-selected path, incl. the 64x128
+    // fragment-direct tile (its override must be set before capture).
+    sync_cuda_prefill_flags(&mut g);
     // And the FP16 tensor-core flash-attn selection — WITHOUT this the captured chain
     // would fall back to the ~2.7x-slower scalar flash while the eager block uses TC,
     // which alone made the graph a net prefill REGRESSION in the first on-pod A/B.
@@ -14283,43 +13508,24 @@ pub(crate) fn half_split_rope_device() -> bool {
     !cuda_active() && (usm_attn_enabled() || mlx_active())
 }
 
-/// The SYCL blocks' weight format codes past Q4_K / Q8_0 / Q6_K (0..2), with their
-/// parity-probe names: these run the generic sub-group matvec (`RslMmvqGen`) and tiled
-/// GEMM (`rsl_gemm_tiled<RslDeq*>`), graded per format by the `matvec:<fmt>` /
-/// `matvecb:<fmt>` probes (the same kernels the single-row / batched FFIs run).
-const SYCL_BLOCK_GEN_FORMATS: [(&str, i32); 10] = [
-    ("q4_0", 3),
-    ("q4_1", 4),
-    ("q5_0", 5),
-    ("q5_1", 6),
-    ("iq4_nl", 7),
-    ("iq4_xs", 8),
-    ("q5_k", 9),
-    ("q3_k", 10),
-    ("q2_k", 11),
-    ("iq3_s", 12),
-];
+/// The device blocks' format of a weight dtype — one numbering for every backend
+/// (`BlockFmt`, emitted to the kernels as `rsl_formats.h`).
+fn block_fmt(dtype: Dtype) -> Option<BlockFmt> {
+    dtype_to_packed_kind(dtype).and_then(BlockFmt::of_packed_kind)
+}
+
+/// The SYCL blocks' formats past Q4_K / Q8_0 / Q6_K (codes 3..=18): these run the generic
+/// sub-group matvec (`RslMmvqGen`) and tiled GEMM (`rsl_gemm_tiled<RslDeq*>`), graded per
+/// format by the `matvec:<fmt>` / `matvecb:<fmt>` probes (the same kernels the single-row /
+/// batched FFIs run).
+fn sycl_block_gen_formats() -> impl Iterator<Item = BlockFmt> {
+    BlockFmt::ALL[BlockFmt::Q4_0 as usize..].iter().copied()
+}
 
 /// The C++ blocks' weight format code of a packed quant `Dtype` + its block length (the
-/// K alignment), before any verdict: 0 Q4_K, 1 Q8_0, 2 Q6_K, then
-/// [`SYCL_BLOCK_GEN_FORMATS`]. Must match `rsl_block_kind_mmvq` / `_deq` in C++.
+/// K alignment), before any verdict: Q4_K / Q8_0 / Q6_K and [`sycl_block_gen_formats`].
 fn sycl_block_weight_code(dtype: Dtype) -> Option<(i32, usize)> {
-    Some(match dtype {
-        Dtype::Q4_KRaw => (0, 256),
-        Dtype::Q8_0Raw => (1, 32),
-        Dtype::Q6_KRaw => (2, 256),
-        Dtype::Q4_0Raw => (3, 32),
-        Dtype::Q4_1Raw => (4, 32),
-        Dtype::Q5_0Raw => (5, 32),
-        Dtype::Q5_1Raw => (6, 32),
-        Dtype::IQ4_NLRaw => (7, 32),
-        Dtype::IQ4_XSRaw => (8, 256),
-        Dtype::Q5_KRaw => (9, 256),
-        Dtype::Q3_KRaw => (10, 256),
-        Dtype::Q2_KRaw => (11, 256),
-        Dtype::IQ3_SRaw => (12, 256),
-        _ => return None,
-    })
+    block_fmt(dtype).map(|f| (f.code(), f.block_len()))
 }
 
 /// Bit `c` = block code `c` may run in the SYCL decode block (`prefill == false`: its
@@ -14334,15 +13540,13 @@ fn sycl_block_codes_ok(prefill: bool) -> u32 {
         (&DEC, "matvec")
     };
     *cell.get_or_init(|| {
-        SYCL_BLOCK_GEN_FORMATS
-            .iter()
-            .fold(0b111, |m, &(name, code)| {
-                if kernel_verdict(&format!("{probe}:{name}")) {
-                    m | (1 << code)
-                } else {
-                    m
-                }
-            })
+        sycl_block_gen_formats().fold(0b111, |m, f| {
+            if kernel_verdict(&format!("{probe}:{}", f.name())) {
+                m | (1 << f.code())
+            } else {
+                m
+            }
+        })
     })
 }
 
@@ -14377,6 +13581,101 @@ fn resolve_block_weight_usm(ctx: &mut UsmAttnContext, w: &Tensor) -> Option<*con
     Some(ctx.packed_weight_cache[&key].as_ptr())
 }
 
+/// One host K/V slab as a device block reads it: f32, or f16 bits (`kv_dtype = "f16"`).
+#[derive(Clone, Copy)]
+pub enum KvSrc<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+}
+
+impl KvSrc<'_> {
+    fn len(&self) -> usize {
+        match self {
+            KvSrc::F32(s) => s.len(),
+            KvSrc::F16(s) => s.len(),
+        }
+    }
+}
+
+/// A layer's host K/V slabs (head-major `[n_kv_heads][max_ctx][head_dim]`), as the SYCL
+/// and Metal per-layer device blocks seed their mirrors from them and write each token's
+/// rows back: f32, or f16 bits (`KvLayer::Half { bf16: false }`). They took f32 alone, so
+/// a model whose K/V type is f16 ran its attention on the CPU there (Qwen3-0.6B Q8_0 on
+/// an Iris Xe: ~11 tok/s decode vs 33-37). An f16 row is written as `half`'s
+/// round-to-nearest-even of the block's f32 row — what the host attention path writes,
+/// and what the SYCL f16 mirror holds.
+pub enum HostKvRows<'a> {
+    F32 { k: &'a mut [f32], v: &'a mut [f32] },
+    F16 { k: &'a mut [u16], v: &'a mut [u16] },
+}
+
+/// [`HostKvRows`] as raw pointers, for a layer the SYCL decode chain writes back later.
+#[derive(Clone, Copy)]
+enum HostKvRaw {
+    F32(*mut f32, *mut f32),
+    F16(*mut u16, *mut u16),
+}
+
+impl HostKvRows<'_> {
+    pub fn reborrow(&mut self) -> HostKvRows<'_> {
+        match self {
+            HostKvRows::F32 { k, v } => HostKvRows::F32 { k, v },
+            HostKvRows::F16 { k, v } => HostKvRows::F16 { k, v },
+        }
+    }
+
+    fn src(&self) -> (KvSrc<'_>, KvSrc<'_>) {
+        match self {
+            HostKvRows::F32 { k, v } => (KvSrc::F32(k), KvSrc::F32(v)),
+            HostKvRows::F16 { k, v } => (KvSrc::F16(k), KvSrc::F16(v)),
+        }
+    }
+
+    /// Both slabs hold at least `n` elements.
+    fn holds(&self, n: usize) -> bool {
+        let (k, v) = self.src();
+        k.len() >= n && v.len() >= n
+    }
+
+    fn raw(&mut self) -> HostKvRaw {
+        match self {
+            HostKvRows::F32 { k, v } => HostKvRaw::F32(k.as_mut_ptr(), v.as_mut_ptr()),
+            HostKvRows::F16 { k, v } => HostKvRaw::F16(k.as_mut_ptr(), v.as_mut_ptr()),
+        }
+    }
+
+    /// Write one token's K and V rows (`k_row` / `v_row`: `n_kv_heads · head_dim`, head
+    /// after head) at `pos`.
+    fn write_token(
+        &mut self,
+        k_row: &[f32],
+        v_row: &[f32],
+        pos: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx: usize,
+    ) {
+        for h in 0..n_kv_heads {
+            let dst = (h * max_ctx + pos) * head_dim;
+            let s = h * head_dim..(h + 1) * head_dim;
+            match self {
+                HostKvRows::F32 { k, v } => {
+                    k[dst..dst + head_dim].copy_from_slice(&k_row[s.clone()]);
+                    v[dst..dst + head_dim].copy_from_slice(&v_row[s]);
+                }
+                HostKvRows::F16 { k, v } => {
+                    for (d, &x) in k[dst..dst + head_dim].iter_mut().zip(&k_row[s.clone()]) {
+                        *d = half::f16::from_f32(x).to_bits();
+                    }
+                    for (d, &x) in v[dst..dst + head_dim].iter_mut().zip(&v_row[s]) {
+                        *d = half::f16::from_f32(x).to_bits();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Feature 1a: run the WHOLE DECODE attention block for one token on the SYCL
 /// in-order queue as a single submit-chain (one sync per layer), the SYCL twin of
 /// [`try_decode_attn_block_cuda_f32`]. Collapses the per-token flood of
@@ -14389,9 +13688,9 @@ fn resolve_block_weight_usm(ctx: &mut UsmAttnContext, w: &Tensor) -> Option<*con
 /// runs the per-op SYCL/CPU ladder, host buffers untouched) unless: the perf
 /// verdict is on, USM/SYCL is active, head_dim is a multiple of 16 up to 256 (the
 /// sub-group flash-decode), and q/k/v/o are all Q4_K, Q8_0 or Q6_K. The q/k/v
-/// biases (Qwen2) and the per-head q/k RMSNorm (Qwen3) run inside the block. F32 KV
-/// only. `k_cache`/`v_cache` are the layer's host KV slabs (head-major), used to
-/// seed the mirror's prefill history.
+/// biases (Qwen2) and the per-head q/k RMSNorm (Qwen3) run inside the block.
+/// `host_kv` is the layer's host K/V slabs (f32 or f16), used to seed the mirror's
+/// prefill history and given this token's rows.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 pub fn try_decode_attn_block_sycl_f32(
@@ -14410,8 +13709,7 @@ pub fn try_decode_attn_block_sycl_f32(
     h_norm2: &mut [f32],
     k_buf: &mut [f32],
     v_buf: &mut [f32],
-    k_cache: &mut [f32],
-    v_cache: &mut [f32],
+    mut host_kv: HostKvRows<'_>,
     // Optional dense SwiGLU FFN `(w_gate, w_up, w_down, d_ff)` to run
     // device-resident right after the attention block (#2 Phase 1, SYCL sibling
     // of the CUDA block). `None` ⇒ attention-only (MoE / hybrid layers keep the
@@ -14481,8 +13779,7 @@ pub fn try_decode_attn_block_sycl_f32(
         || n_heads % n_kv_heads != 0
         || layer_idx >= n_layers
         || pos >= max_ctx
-        || k_cache.len() < d_kv * max_ctx
-        || v_cache.len() < d_kv * max_ctx
+        || !host_kv.holds(d_kv * max_ctx)
     {
         return (false, false, false);
     }
@@ -14531,9 +13828,10 @@ pub fn try_decode_attn_block_sycl_f32(
     // borrow. After it, `kv_valid_len[layer_idx] == pos` (so the gap check passes)
     // and the context exists with the matching cfg. Identical to the seed the
     // per-op SYCL flash-decode path runs.
-    usm_decode_seed_kv_f32(
-        k_cache,
-        v_cache,
+    let (k_src, v_src) = host_kv.src();
+    usm_decode_seed_kv_rows(
+        k_src,
+        v_src,
         layer_idx,
         pos as u32,
         n_heads as u32,
@@ -14683,8 +13981,7 @@ pub fn try_decode_attn_block_sycl_f32(
                     // This layer's K / V row stays in its block slot until the drain.
                     ctx.blk_pending.push(SyclBlkPending {
                         layer: layer_idx,
-                        k_cache: k_cache.as_mut_ptr(),
-                        v_cache: v_cache.as_mut_ptr(),
+                        host: host_kv.raw(),
                         pos,
                         n_kv_heads,
                         head_dim,
@@ -14709,12 +14006,7 @@ pub fn try_decode_attn_block_sycl_f32(
         // by the block) into the host KV cache at `pos` (head-major), so the host
         // cache stays coherent for a later CPU fallback / the next mirror seed. (A
         // chained layer's row is written by the drain.)
-        for h in 0..n_kv_heads {
-            let dst = (h * max_ctx + pos) * head_dim;
-            let src = h * head_dim;
-            k_cache[dst..dst + head_dim].copy_from_slice(&k_buf[src..src + head_dim]);
-            v_cache[dst..dst + head_dim].copy_from_slice(&v_buf[src..src + head_dim]);
-        }
+        host_kv.write_token(k_buf, v_buf, pos, n_kv_heads, head_dim, max_ctx);
     }
     // Chained or not, the block ran this layer (`tune --dev-attn` reads this count to
     // know its ON arm engaged).
@@ -14748,12 +14040,226 @@ pub fn sycl_block_chain_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("RUSTLLAMA_SYCL_BLOCK_CHAIN").map_or(true, |v| v != "0"))
 }
 
+/// Whether a MoE layer's decode FFN runs on the SYCL device after the decode block ran
+/// its attention ([`try_moe_ffn_sycl`]): the `moe:dev_ffn_sycl` parity verdict
+/// (fail-closed), `RUSTLLAMA_SYCL_MOE_FFN=0|1` overriding.
+pub fn sycl_moe_ffn_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(
+        || match std::env::var("RUSTLLAMA_SYCL_MOE_FFN").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => kernel_verdict(rustllama_tuner::VERDICT_MOE_DEV_FFN_SYCL),
+        },
+    )
+}
+
+/// One set of experts for [`try_moe_ffn_sycl`]: each expert's `[d_ff][d_model]` gate and
+/// up and `[d_model][d_ff]` down (gate / up one format, down one format) and its weight.
+pub struct SyclMoeExperts<'a> {
+    pub gate: &'a [&'a Tensor],
+    pub up: &'a [&'a Tensor],
+    pub down: &'a [&'a Tensor],
+    pub weights: &'a [f32],
+    pub d_ff: usize,
+}
+
+/// The block format codes of a set of experts' gate / up and down, where the SYCL MoE FFN
+/// takes them: every gate and up one format and every down one format, each a decode
+/// block format whose matvec passed its verdict, K-aligned, at most
+/// [`sk::MOE_FFN_MAX_EXPERTS`] experts.
+fn sycl_moe_codes(e: &SyclMoeExperts<'_>, d_model: usize) -> Option<(i32, i32)> {
+    let n = e.gate.len();
+    if n == 0
+        || n > sk::MOE_FFN_MAX_EXPERTS
+        || e.up.len() != n
+        || e.down.len() != n
+        || e.weights.len() != n
+        || e.d_ff == 0
+    {
+        return None;
+    }
+    let dg = e.gate[0].dtype;
+    let dd = e.down[0].dtype;
+    if e.gate.iter().chain(e.up).any(|t| t.dtype != dg) || e.down.iter().any(|t| t.dtype != dd) {
+        return None;
+    }
+    let (kgu, agu) = sycl_block_weight_kind(dg)?;
+    let (kd, ad) = sycl_block_weight_kind(dd)?;
+    (d_model % agu == 0 && e.d_ff % ad == 0).then_some((kgu, kd))
+}
+
+/// Whether [`try_moe_ffn_sycl`] can take a layer whose experts are of these formats and
+/// widths — checked BEFORE the token is routed (routing records expert usage). `shared`:
+/// the shared expert's gate / down formats and width.
+pub fn sycl_moe_ffn_ready(
+    expert_gu: Dtype,
+    expert_down: Dtype,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+    shared: Option<(Dtype, Dtype, usize)>,
+) -> bool {
+    let fits = |gu: Dtype, dn: Dtype, ff: usize| {
+        matches!(
+            (sycl_block_weight_kind(gu), sycl_block_weight_kind(dn)),
+            (Some((_, agu)), Some((_, ad))) if d_model % agu == 0 && ff > 0 && ff % ad == 0
+        )
+    };
+    sycl_moe_ffn_enabled()
+        && usm_attn_enabled()
+        && (1..=sk::MOE_FFN_MAX_EXPERTS).contains(&top_k)
+        && fits(expert_gu, expert_down, d_ff)
+        && shared.is_none_or(|(g, dn, ff)| fits(g, dn, ff))
+}
+
+/// What [`try_moe_ffn_sycl`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyclMoeOutcome {
+    /// Nothing queued: run the host FFN (the device residual, if any, is unchanged).
+    Declined,
+    /// Every expert ran; the residual (FFN added) stays on the device, chained — the next
+    /// layer's block reads it resident, [`sycl_decode_chain_drain`] fetches it.
+    Chained,
+    /// The routed experts ran but the shared expert could not be queued (an allocation
+    /// failure): the residual is on the device without it — drain it, add the shared
+    /// expert on the host.
+    RoutedOnly,
+}
+
+/// A MoE layer's decode FFN on the SYCL device, queued right after
+/// [`try_decode_attn_block_sycl_f32`] ran the layer's attention alone (which left the
+/// post-attention residual in its slab and returned `x`, the FFN input, to the host for
+/// routing): `routed` (the picked experts and their routing weights) in two launches —
+/// every gate / up pair, then every weighted down summed into the residual — and `shared`
+/// (one expert, its own width and weight) the same way over the same staged input. No
+/// host sync: the next layer's block chains on the residual. The host path ran each
+/// expert's three matvecs as their own submit + wait (`top_k · 3 + 3` syncs a layer).
+/// Weights resolve like the block's (preloaded USM, else a cached upload).
+pub fn try_moe_ffn_sycl(
+    x: &[f32],
+    d_model: usize,
+    routed: &SyclMoeExperts<'_>,
+    shared: Option<&SyclMoeExperts<'_>>,
+) -> SyclMoeOutcome {
+    if x.len() != d_model || !sycl_moe_ffn_enabled() || !usm_attn_enabled() {
+        return SyclMoeOutcome::Declined;
+    }
+    let Some((kgu, kd)) = sycl_moe_codes(routed, d_model) else {
+        return SyclMoeOutcome::Declined;
+    };
+    let shared_codes = match shared {
+        Some(s) => match sycl_moe_codes(s, d_model) {
+            Some(c) => Some(c),
+            None => return SyclMoeOutcome::Declined,
+        },
+        None => None,
+    };
+    type Ptrs = (
+        Vec<*const std::ffi::c_void>,
+        Vec<*const std::ffi::c_void>,
+        Vec<*const std::ffi::c_void>,
+    );
+    let resolve = |ctx: &mut UsmAttnContext, e: &SyclMoeExperts<'_>| -> Option<Ptrs> {
+        let mut out: Ptrs = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..e.gate.len() {
+            out.0
+                .push(resolve_block_weight_usm(ctx, e.gate[i])? as *const std::ffi::c_void);
+            out.1
+                .push(resolve_block_weight_usm(ctx, e.up[i])? as *const std::ffi::c_void);
+            out.2
+                .push(resolve_block_weight_usm(ctx, e.down[i])? as *const std::ffi::c_void);
+        }
+        Some(out)
+    };
+    let outcome = USM_ATTN.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return SyclMoeOutcome::Declined;
+        };
+        let Some(ctx) = slot.as_mut() else {
+            return SyclMoeOutcome::Declined;
+        };
+        // Every pointer before anything is queued: a half-run FFN cannot be undone.
+        let Some(rp) = resolve(ctx, routed) else {
+            return SyclMoeOutcome::Declined;
+        };
+        let sp = match shared {
+            Some(s) => match resolve(ctx, s) {
+                Some(p) => Some(p),
+                None => return SyclMoeOutcome::Declined,
+            },
+            None => None,
+        };
+        // SAFETY: the pointers are this context's cached uploads (or preloaded USM) of
+        // the experts' weights, in the formats and shapes `sycl_moe_codes` checked; they
+        // live as long as the context, past the stream's next sync.
+        let first = unsafe {
+            sk::moe_ffn_usm(
+                &ctx.stream,
+                Some(x),
+                d_model,
+                routed.d_ff,
+                &rp.0,
+                &rp.1,
+                kgu,
+                &rp.2,
+                kd,
+                routed.weights,
+            )
+        };
+        match first {
+            Ok(true) => {}
+            Ok(false) => return SyclMoeOutcome::Declined,
+            Err(_) => {
+                note_sycl_failure();
+                return SyclMoeOutcome::Declined;
+            }
+        }
+        let (Some(s), Some(sp), Some((sgu, sd))) = (shared, sp, shared_codes) else {
+            return SyclMoeOutcome::Chained;
+        };
+        // SAFETY: as above; `None` reuses the input the first call staged.
+        let second = unsafe {
+            sk::moe_ffn_usm(
+                &ctx.stream,
+                None,
+                d_model,
+                s.d_ff,
+                &sp.0,
+                &sp.1,
+                sgu,
+                &sp.2,
+                sd,
+                s.weights,
+            )
+        };
+        match second {
+            Ok(true) => SyclMoeOutcome::Chained,
+            Ok(false) => SyclMoeOutcome::RoutedOnly,
+            Err(_) => {
+                note_sycl_failure();
+                SyclMoeOutcome::RoutedOnly
+            }
+        }
+    });
+    if outcome != SyclMoeOutcome::Declined {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "SYCL MoE decode FFN ENGAGED — a layer's picked experts run as two launches \
+                 on the decode block's residual, no host sync (verdict moe:dev_ffn_sycl) \
+                 (logged once)"
+            );
+        });
+    }
+    outcome
+}
+
 /// A layer the SYCL decode block chained: where its K / V row (in the block's slot
 /// `layer`) goes in the host caches once the queue has run it.
 struct SyclBlkPending {
     layer: usize,
-    k_cache: *mut f32,
-    v_cache: *mut f32,
+    host: HostKvRaw,
     pos: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -14810,14 +14316,25 @@ fn sycl_blk_scatter_pending(ctx: &mut UsmAttnContext, hidden: Option<&mut [f32]>
         // chained it is still running (it drains before returning).
         unsafe {
             let src = std::slice::from_raw_parts(base.add(p.layer * stride), 2 * d_kv);
-            let kc = std::slice::from_raw_parts_mut(p.k_cache, d_kv * p.max_ctx);
-            let vc = std::slice::from_raw_parts_mut(p.v_cache, d_kv * p.max_ctx);
-            for h in 0..p.n_kv_heads {
-                let dst = (h * p.max_ctx + p.pos) * p.head_dim;
-                let s = h * p.head_dim;
-                kc[dst..dst + p.head_dim].copy_from_slice(&src[s..s + p.head_dim]);
-                vc[dst..dst + p.head_dim].copy_from_slice(&src[d_kv + s..d_kv + s + p.head_dim]);
-            }
+            let n = d_kv * p.max_ctx;
+            let mut rows = match p.host {
+                HostKvRaw::F32(k, v) => HostKvRows::F32 {
+                    k: std::slice::from_raw_parts_mut(k, n),
+                    v: std::slice::from_raw_parts_mut(v, n),
+                },
+                HostKvRaw::F16(k, v) => HostKvRows::F16 {
+                    k: std::slice::from_raw_parts_mut(k, n),
+                    v: std::slice::from_raw_parts_mut(v, n),
+                },
+            };
+            rows.write_token(
+                &src[..d_kv],
+                &src[d_kv..],
+                p.pos,
+                p.n_kv_heads,
+                p.head_dim,
+                p.max_ctx,
+            );
         }
     }
     true
@@ -14876,7 +14393,7 @@ pub fn sycl_prefill_w8a8_codes() -> u32 {
     static CODES: OnceLock<u32> = OnceLock::new();
     *CODES.get_or_init(
         || match std::env::var("RUSTLLAMA_SYCL_W8A8").ok().as_deref() {
-            Some("1") => 0x1FFF,
+            Some("1") => 0x7FFFF,
             Some("0") => 0,
             _ => {
                 let base =
@@ -14885,15 +14402,13 @@ pub fn sycl_prefill_w8a8_codes() -> u32 {
                     } else {
                         0
                     };
-                SYCL_BLOCK_GEN_FORMATS
-                    .iter()
-                    .fold(base, |m, &(name, code)| {
-                        if kernel_verdict(&format!("gemm:w8a8_sycl:{name}")) {
-                            m | (1 << code)
-                        } else {
-                            m
-                        }
-                    })
+                sycl_block_gen_formats().fold(base, |m, f| {
+                    if kernel_verdict(&format!("gemm:w8a8_sycl:{}", f.name())) {
+                        m | (1 << f.code())
+                    } else {
+                        m
+                    }
+                })
             }
         },
     )
@@ -14937,8 +14452,7 @@ pub fn try_prefill_block_sycl_f32(
     qkv_bias: (Option<&[f32]>, Option<&[f32]>, Option<&[f32]>),
     inv_freq: &[f32],
     hidden: &mut [f32],
-    k_cache: &mut [f32],
-    v_cache: &mut [f32],
+    mut host_kv: HostKvRows<'_>,
     dense_ffn: (&Tensor, &Tensor, &Tensor, usize),
     n_heads: usize,
     n_kv_heads: usize,
@@ -14982,8 +14496,7 @@ pub fn try_prefill_block_sycl_f32(
         || n_heads % n_kv_heads != 0
         || layer_idx >= n_layers
         || kv_len_base + n_new > max_ctx
-        || k_cache.len() < d_kv * max_ctx
-        || v_cache.len() < d_kv * max_ctx
+        || !host_kv.holds(d_kv * max_ctx)
         || d_ff == 0
     {
         return false;
@@ -15015,9 +14528,10 @@ pub fn try_prefill_block_sycl_f32(
     };
     // Mirror rows [valid, kv_len_base) from the host cache (a no-op once resident) —
     // before borrowing the context: the seed borrows it itself.
-    usm_decode_seed_kv_f32(
-        k_cache,
-        v_cache,
+    let (k_src, v_src) = host_kv.src();
+    usm_decode_seed_kv_rows(
+        k_src,
+        v_src,
         layer_idx,
         kv_len_base as u32,
         n_heads as u32,
@@ -15098,7 +14612,7 @@ pub fn try_prefill_block_sycl_f32(
         let w8a8 = sycl_prefill_w8a8_codes();
         // SAFETY: the weight pointers are this context's USM uploads (or preloaded USM
         // tensors) of the validated shapes; the norms / inv_freq / extras / `hidden` are
-        // host slices sized above; `k_cache` / `v_cache` hold `d_kv · max_ctx` floats;
+        // host slices sized above; the host K/V slabs hold `d_kv · max_ctx` elements;
         // the mirrors are this context's layer `layer_idx` f16 caches (same geometry),
         // seeded through `kv_len_base`. The call waits before returning.
         let r = unsafe {
@@ -15110,8 +14624,10 @@ pub fn try_prefill_block_sycl_f32(
                 inv_freq.as_ptr(),
                 extras,
                 hidden.as_mut_ptr(),
-                k_cache.as_mut_ptr(),
-                v_cache.as_mut_ptr(),
+                match host_kv.raw() {
+                    HostKvRaw::F32(k, v) => sk::HostKvPtr::F32 { k, v },
+                    HostKvRaw::F16(k, v) => sk::HostKvPtr::F16 { k, v },
+                },
                 kmir,
                 vmir,
                 shape,
@@ -15199,73 +14715,29 @@ fn dev_attn_mlx_enabled() -> bool {
     *ON.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_MLX))
 }
 
-/// Feature-1c weight-format support gate: map a packed quant `Dtype` to the
-/// Metal orchestrator's weight format code (0 = Q4_K, 1 = Q8_0) + its K
-/// alignment. `None` = a format the device-resident block doesn't dispatch (the
-/// caller then declines → the per-op MLX/CPU ladder runs). Curated-small on
-/// purpose, mirroring the SYCL block's [`sycl_block_weight_kind`] 1:1 — these two
-/// cover the overwhelming majority of real models, and every other weight format
-/// fail-closes to the proven per-op path.
+/// Feature-1c weight-format support gate: the Metal decode block's format code
+/// ([`block_fmt`], the codes every backend shares) + K alignment of a weight. `None` = a
+/// format the device-resident block doesn't dispatch (the caller then declines → the
+/// per-op MLX/CPU ladder runs). `mlx_block_matvec_kernel` in rsl_mlx.mm maps each code to
+/// its base packed matvec; every base packed matvec shares the block's bindings.
 fn mlx_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
-    // Mirrors `mlx_block_matvec_kernel` in rsl_mlx.mm (code -> base packed matvec + K
-    // alignment); every base packed matvec shares the block's bindings and dispatch.
-    Some(match dtype {
-        Dtype::Q4_KRaw => (0, 256),
-        Dtype::Q8_0Raw => (1, 32),
-        Dtype::Q6_KRaw => (2, 256),
-        Dtype::Q4_0Raw => (3, 32),
-        Dtype::Q5_KRaw => (4, 256),
-        Dtype::Q5_0Raw => (5, 32),
-        Dtype::Q4_1Raw => (6, 32),
-        Dtype::Q5_1Raw => (7, 32),
-        Dtype::Q2_KRaw => (8, 256),
-        Dtype::Q3_KRaw => (9, 256),
-        Dtype::IQ4_NLRaw => (10, 32),
-        Dtype::IQ4_XSRaw => (11, 256),
-        Dtype::IQ3_SRaw => (12, 256),
-        Dtype::IQ3_XXSRaw => (13, 256),
-        Dtype::IQ2_XXSRaw => (14, 256),
-        Dtype::IQ2_XSRaw => (15, 256),
-        Dtype::IQ2_SRaw => (16, 256),
-        Dtype::IQ1_SRaw => (17, 256),
-        Dtype::IQ1_MRaw => (18, 256),
-        _ => return None,
-    })
+    block_fmt(dtype).map(|f| (f.code(), f.block_len()))
 }
 
 /// Resolve a weight tensor to a live MLX device pointer for the device-resident
-/// block: a cached per-block upload (keyed on the host bytes' address, uploaded
-/// once into a StorageModeShared MTLBuffer). `None` ⇒ the upload was declined
-/// (alloc) and the caller must fall back. Mirrors the SYCL block's
-/// [`resolve_block_weight_usm`]; the returned `*const c_void` points at the
-/// STABLE device allocation (MTLBuffer contents), not into the cache map, so a
-/// later insert's rehash can't invalidate it.
+/// block: the per-op matvec cache's upload of it (`MlxMatvecCache::weight_device_ptr`,
+/// keyed on the host bytes' address) — the block kept a private upload of every
+/// q/k/v/o weight before, a second, unbudgeted copy beside the cache's. `None` ⇒ the
+/// cache declined (budget, layer streaming) and the caller falls back. The pointer is
+/// a registry-owned buffer's base, stable until the cache clears (model unload /
+/// reload, which drops this context too).
 fn resolve_block_weight_mlx(
-    ctx: &mut MlxAttnContext,
+    _ctx: &mut MlxAttnContext,
     w: &Tensor,
 ) -> Option<*const std::ffi::c_void> {
     let wb = as_bytes(w);
-    let key = wb.as_ptr() as usize;
-    if let Some(buf) = ctx.block_weights.get(&key) {
-        // Size-match guard: a host address reused across a model reload for a
-        // different-sized weight must not serve a stale buffer (the per-entry
-        // safety net; a clean reload drops the whole ctx).
-        if buf.len_bytes() == wb.len() {
-            return Some(buf.as_ptr());
-        }
-        ctx.block_weights.remove(&key);
-    }
-    let buf = mk::MlxDeviceBuffer::from_host(&ctx.stream, wb)?;
-    // SAFETY: the `'_`→`'static` widening is the same lifetime lie the MLX
-    // mirrors tell (`ensure_mlx_dev`): the buffer borrows `ctx.stream`, declared
-    // LAST in `MlxAttnContext`, so declaration-order field drop frees every
-    // `block_weights` entry while the stream is still alive.
-    let buf: mk::MlxDeviceBuffer<'static> = unsafe {
-        std::mem::transmute::<mk::MlxDeviceBuffer<'_>, mk::MlxDeviceBuffer<'static>>(buf)
-    };
-    let ptr = buf.as_ptr();
-    ctx.block_weights.insert(key, buf);
-    Some(ptr)
+    let mut guard = mlx_cache()?.lock().ok()?;
+    guard.weight_device_ptr(wb.as_ptr() as usize, wb)
 }
 
 /// Feature 1c: run the WHOLE DECODE attention block for one token on the Apple
@@ -15282,8 +14754,11 @@ fn resolve_block_weight_mlx(
 /// ladder, host buffers untouched) unless the perf verdict is on, MLX is active and
 /// q/k/v/o are block formats the Metal block has a matvec for (`mlx_block_weight_kind`:
 /// every GGUF block format). q/k/v biases and the Qwen3 q/k head RMSNorm run in the
-/// block (bias, head norm, RoPE — the host order). F32 KV only. `k_cache`/`v_cache` are the layer's host KV slabs (head-major), used to
-/// seed the mirror's prefill history. Optional fused dense SwiGLU FFN (`dense_ffn
+/// block (bias, head norm, RoPE — the host order). `host_kv` is the layer's host K/V
+/// slabs (f32 or f16), used to seed the mirror's prefill history and given this token's
+/// rows. The mirror is f32: under f16 host K/V it holds the rows this sequence computed
+/// unrounded and a rebuilt mirror their f16 copies — the same values to f16 rounding, as
+/// a CUDA mirror rebuilt from packed host K/V. Optional fused dense SwiGLU FFN (`dense_ffn
 /// = Some((w_gate, w_up, w_down, d_ff))`) runs the whole dense layer in the one
 /// command buffer, matching the CUDA/SYCL blocks; `None` ⇒ attention-only (MoE /
 /// hybrid layers keep the host FFN). Returns `(attn_ran, ffn_ran)`.
@@ -15304,8 +14779,7 @@ pub fn try_decode_attn_block_mlx_f32(
     h_norm2: &mut [f32],
     k_buf: &mut [f32],
     v_buf: &mut [f32],
-    k_cache: &mut [f32],
-    v_cache: &mut [f32],
+    mut host_kv: HostKvRows<'_>,
     // Optional dense SwiGLU FFN `(w_gate, w_up, w_down, d_ff)`; `None` ⇒
     // attention-only. Mirrors `try_decode_attn_block_cuda_f32`'s `dense_ffn`.
     dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
@@ -15352,8 +14826,7 @@ pub fn try_decode_attn_block_mlx_f32(
         || n_heads % n_kv_heads != 0
         || layer_idx >= n_layers
         || pos >= max_ctx
-        || k_cache.len() < d_kv * max_ctx
-        || v_cache.len() < d_kv * max_ctx
+        || !host_kv.holds(d_kv * max_ctx)
     {
         return (false, false);
     }
@@ -15399,9 +14872,10 @@ pub fn try_decode_attn_block_mlx_f32(
     // borrow. After it, `kv_valid_len_f32[layer_idx] == pos` (so the gap check
     // passes) and the context exists with the matching cfg. Identical to the seed
     // the per-op MLX flash-decode path runs.
-    mlx_decode_seed_kv_f32(
-        k_cache,
-        v_cache,
+    let (k_src, v_src) = host_kv.src();
+    dev_attn::decode_seed_kv_rows::<dev_attn::MlxAttn>(
+        k_src,
+        v_src,
         layer_idx,
         pos as u32,
         n_heads as u32,
@@ -15547,12 +15021,7 @@ pub fn try_decode_attn_block_mlx_f32(
         // Append this token's post-RoPE K / plain V (just written into k_buf/v_buf
         // by the block) into the host KV cache at `pos` (head-major), so the host
         // cache stays coherent for a later CPU fallback / the next mirror seed.
-        for h in 0..n_kv_heads {
-            let dst = (h * max_ctx + pos) * head_dim;
-            let src = h * head_dim;
-            k_cache[dst..dst + head_dim].copy_from_slice(&k_buf[src..src + head_dim]);
-            v_cache[dst..dst + head_dim].copy_from_slice(&v_buf[src..src + head_dim]);
-        }
+        host_kv.write_token(k_buf, v_buf, pos, n_kv_heads, head_dim, max_ctx);
         if DEV_ATTN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             if ffn_ran {
                 tracing::info!(
@@ -15621,17 +15090,7 @@ pub fn fetch_resident_prefill_hidden_cuda_f32(
     g.download_prefill_resident_hidden_f32(hidden, n_new, d_model)
 }
 
-/// Seed the native-CUDA F32 decode KV mirror with the prefill history for a
-/// layer — upload the rows `[valid..pos)` that aren't resident yet from the
-/// host KV cache. Without this, [`try_flash_attn_decode_cuda_f32`]'s
-/// resident-mirror gap check (`pos > valid`) declines for the WHOLE
-/// generation after a prefill: decode starts at `pos = prompt_len` against an
-/// empty mirror (`valid == 0`), so attention silently falls back to the CPU
-/// every step (the matvec stays on the GPU, so it reads like a slow,
-/// context-scaling decode). Call once per layer at the prefill→decode boundary;
-/// a no-op once the mirror is current (`valid >= pos`). `k`/`v` are the host
-/// KV cache buffers, head-major `[n_kv_heads, max_ctx, head_dim]` (same layout
-/// as the mirror), so each head's missing rows upload as one contiguous copy.
+/// [`dev_attn::decode_seed_kv_f32`] on CUDA.
 #[allow(clippy::too_many_arguments)]
 pub fn cuda_decode_seed_kv_f32(
     k: &[f32],
@@ -15644,115 +15103,12 @@ pub fn cuda_decode_seed_kv_f32(
     max_ctx: u32,
     n_layers: u32,
 ) -> bool {
-    if !cuda_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = CudaAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    if n_kv == 0
-        || layer_idx >= n_layers as usize
-        || posu > mc
-        || k.len() < n_kv * mc * hd
-        || v.len() < n_kv * mc * hd
-    {
-        return false;
-    }
-    let mirror_bytes = n_kv * mc * hd * 4;
-    let row_bytes = hd * 4;
-    CUDA_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = CudaAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("cuda ctx just built");
-        // Same F32 staleness gate as the decode path: a new sequence (epoch
-        // bump) invalidates every layer's resident length.
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_f32 != epoch {
-            for vl in ctx.kv_valid_len_f32.iter_mut() {
-                *vl = 0;
-            }
-            ctx.kv_epoch_f32 = epoch;
-        }
-        let valid = ctx.kv_valid_len_f32[layer_idx] as usize;
-        if valid >= posu {
-            return true; // already resident up to here — nothing to seed
-        }
-        if !ensure_cuda_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
-        {
-            return false;
-        }
-        // Upload the missing history rows [valid..pos) per kv-head. Head-major
-        // layout ⇒ a head's rows are contiguous, so one copy per head.
-        let nrows = posu - valid;
-        let len_bytes = nrows * row_bytes;
-        for h in 0..n_kv {
-            let off_floats = (h * mc + valid) * hd;
-            let off_bytes = off_floats * 4;
-            let k_src: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    k[off_floats..off_floats + nrows * hd].as_ptr() as *const u8,
-                    len_bytes,
-                )
-            };
-            if ctx.dev_k_mirror[layer_idx]
-                .as_mut()
-                .unwrap()
-                .copy_from_host_at(off_bytes, k_src)
-                .is_err()
-            {
-                return false;
-            }
-            let v_src: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    v[off_floats..off_floats + nrows * hd].as_ptr() as *const u8,
-                    len_bytes,
-                )
-            };
-            if ctx.dev_v_mirror[layer_idx]
-                .as_mut()
-                .unwrap()
-                .copy_from_host_at(off_bytes, v_src)
-                .is_err()
-            {
-                return false;
-            }
-        }
-        ctx.kv_valid_len_f32[layer_idx] = pos;
-        true
-    })
+    dev_attn::decode_seed_kv_f32::<dev_attn::CudaAttn>(
+        k, v, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
+    )
 }
 
-/// Seed the native-CUDA QUANTIZED-KV decode mirror with the prefill history
-/// for a layer — upload the already-quantized rows `[valid..pos)` straight from
-/// the host KV cache. The quant decode path re-quantizes each new row into its
-/// device mirror with the SAME CPU quantizer the host slab uses, so the host
-/// packed bytes (+ per-row scales, for formats that have them) are
-/// BYTE-IDENTICAL to the mirror — a direct copy, no re-quantize. Without this,
-/// the quant decode path's gap check (`pos > valid`) declines for the whole
-/// generation after a prefill (the same trap the F32 path had), so quant-KV
-/// decode attention runs on the CPU. Call once per layer at the prefill→decode
-/// boundary; a no-op once resident. `k_packed`/`v_packed` are the host packed
-/// slabs (`[n_kv_heads, max_ctx, fmt.bytes_per_row(head_dim)]`);
-/// `k_scales`/`v_scales` are the host per-row scale slabs
-/// (`[n_kv_heads, max_ctx]` f32) and MUST be `Some` iff `fmt.has_scales()`.
+/// [`dev_attn::decode_seed_kv_quant`] on CUDA.
 #[allow(clippy::too_many_arguments)]
 fn cuda_decode_seed_kv_quant(
     fmt: QuantKv,
@@ -15768,135 +15124,10 @@ fn cuda_decode_seed_kv_quant(
     max_ctx: u32,
     n_layers: u32,
 ) -> bool {
-    if !cuda_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = CudaAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    if n_kv == 0 || layer_idx >= n_layers as usize || posu > mc {
-        return false;
-    }
-    let bytes_per_row = fmt.bytes_per_row(hd);
-    let mirror_len = n_kv * mc * bytes_per_row;
-    let scales_len = n_kv * mc;
-    let has_scales = fmt.has_scales();
-    if k_packed.len() < mirror_len || v_packed.len() < mirror_len {
-        return false;
-    }
-    if has_scales {
-        match (k_scales, v_scales) {
-            (Some(ks), Some(vs)) if ks.len() >= scales_len && vs.len() >= scales_len => {}
-            _ => return false,
-        }
-    }
-    CUDA_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = CudaAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("cuda ctx just built");
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_q != epoch {
-            for vl in ctx.kv_valid_len_q.iter_mut() {
-                *vl = 0;
-            }
-            ctx.kv_epoch_q = epoch;
-        }
-        // A format change for this layer re-allocates the packed mirror (+
-        // scales) and resets its valid range, mirroring the decode path's gate
-        // — so the decode call that follows won't realloc and wipe the seeded
-        // rows.
-        if ctx.q_bytes_per_row[layer_idx] as usize != bytes_per_row {
-            ctx.dev_qk_mirror[layer_idx] = None;
-            ctx.dev_qv_mirror[layer_idx] = None;
-            ctx.dev_qk_scales[layer_idx] = None;
-            ctx.dev_qv_scales[layer_idx] = None;
-            ctx.kv_valid_len_q[layer_idx] = 0;
-            ctx.q_bytes_per_row[layer_idx] = bytes_per_row as u32;
-        }
-        let valid = ctx.kv_valid_len_q[layer_idx] as usize;
-        if valid >= posu {
-            return true; // already resident up to here
-        }
-        if !ensure_cuda_dev(&mut ctx.dev_qk_mirror[layer_idx], &ctx.stream, mirror_len)
-            || !ensure_cuda_dev(&mut ctx.dev_qv_mirror[layer_idx], &ctx.stream, mirror_len)
-        {
-            return false;
-        }
-        if has_scales
-            && (!ensure_cuda_dev(
-                &mut ctx.dev_qk_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ) || !ensure_cuda_dev(
-                &mut ctx.dev_qv_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ))
-        {
-            return false;
-        }
-        // Upload the missing history rows [valid..pos) per kv-head: a contiguous
-        // run of packed rows, plus the matching per-row scales when present.
-        let nrows = posu - valid;
-        for h in 0..n_kv {
-            let off_b = (h * mc + valid) * bytes_per_row;
-            let len_b = nrows * bytes_per_row;
-            if ctx.dev_qk_mirror[layer_idx]
-                .as_mut()
-                .unwrap()
-                .copy_from_host_at(off_b, &k_packed[off_b..off_b + len_b])
-                .is_err()
-                || ctx.dev_qv_mirror[layer_idx]
-                    .as_mut()
-                    .unwrap()
-                    .copy_from_host_at(off_b, &v_packed[off_b..off_b + len_b])
-                    .is_err()
-            {
-                return false;
-            }
-            if has_scales {
-                let off_s = h * mc + valid; // f32 element index
-                let ks = &k_scales.unwrap()[off_s..off_s + nrows];
-                let vs = &v_scales.unwrap()[off_s..off_s + nrows];
-                let ks_b: &[u8] =
-                    unsafe { std::slice::from_raw_parts(ks.as_ptr() as *const u8, nrows * 4) };
-                let vs_b: &[u8] =
-                    unsafe { std::slice::from_raw_parts(vs.as_ptr() as *const u8, nrows * 4) };
-                if ctx.dev_qk_scales[layer_idx]
-                    .as_mut()
-                    .unwrap()
-                    .copy_from_host_at(off_s * 4, ks_b)
-                    .is_err()
-                    || ctx.dev_qv_scales[layer_idx]
-                        .as_mut()
-                        .unwrap()
-                        .copy_from_host_at(off_s * 4, vs_b)
-                        .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        ctx.kv_valid_len_q[layer_idx] = pos;
-        true
-    })
+    dev_attn::decode_seed_kv_quant::<dev_attn::CudaAttn>(
+        fmt, k_packed, v_packed, k_scales, v_scales, layer_idx, pos, n_heads, n_kv_heads, head_dim,
+        max_ctx, n_layers,
+    )
 }
 
 /// Seed the CUDA Q8_0 (per-row int8 + per-row f32 scale) decode mirror. See
@@ -16145,6 +15376,33 @@ pub fn usm_decode_seed_kv_f32(
     max_ctx: u32,
     n_layers: u32,
 ) -> bool {
+    usm_decode_seed_kv_rows(
+        KvSrc::F32(k),
+        KvSrc::F32(v),
+        layer_idx,
+        pos,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        n_layers,
+    )
+}
+
+/// [`usm_decode_seed_kv_f32`] from f32 or f16 host slabs: an f16 slab's rows are the
+/// mirror's bits already (copied), an f32 slab's are rounded.
+#[allow(clippy::too_many_arguments)]
+fn usm_decode_seed_kv_rows(
+    k: KvSrc<'_>,
+    v: KvSrc<'_>,
+    layer_idx: usize,
+    pos: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    max_ctx: u32,
+    n_layers: u32,
+) -> bool {
     if !usm_attn_enabled() || !gpu_active_for_current_layer() {
         return false;
     }
@@ -16195,30 +15453,23 @@ pub fn usm_decode_seed_kv_f32(
             return true; // already resident up to here — nothing to seed
         }
         // Mirror layout == host layout ((h*mc+row)*hd + d), so src and dst
-        // indices coincide; convert f32 -> f16-bits the same way the per-pos
-        // decode fill does.
-        {
-            let kc = ctx.k_caches[layer_idx].as_mut_slice();
+        // indices coincide and a head's rows [valid, pos) are one run; f32 is
+        // converted to f16 bits the same way the per-pos decode fill does.
+        let fill = |dst: &mut [u16], src: KvSrc<'_>| {
             for h in 0..n_kv {
-                for row in valid..posu {
-                    let base = (h * mc + row) * hd;
-                    for d in 0..hd {
-                        kc[base + d] = half::f16::from_f32(k[base + d]).to_bits();
+                let r = (h * mc + valid) * hd..(h * mc + posu) * hd;
+                match src {
+                    KvSrc::F16(s) => dst[r.clone()].copy_from_slice(&s[r]),
+                    KvSrc::F32(s) => {
+                        for (d, &x) in dst[r.clone()].iter_mut().zip(&s[r]) {
+                            *d = half::f16::from_f32(x).to_bits();
+                        }
                     }
                 }
             }
-        }
-        {
-            let vc = ctx.v_caches[layer_idx].as_mut_slice();
-            for h in 0..n_kv {
-                for row in valid..posu {
-                    let base = (h * mc + row) * hd;
-                    for d in 0..hd {
-                        vc[base + d] = half::f16::from_f32(v[base + d]).to_bits();
-                    }
-                }
-            }
-        }
+        };
+        fill(ctx.k_caches[layer_idx].as_mut_slice(), k);
+        fill(ctx.v_caches[layer_idx].as_mut_slice(), v);
         ctx.kv_valid_len[layer_idx] = pos;
         true
     })
@@ -16375,8 +15626,7 @@ fn usm_decode_seed_kv_quant(
     })
 }
 
-/// MLX twin of [`cuda_decode_seed_kv_f32`] (f32 device mirror, raw byte copy).
-/// Write-blind like the rest of the MLX surface — validated on Apple HW.
+/// [`dev_attn::decode_seed_kv_f32`] on Metal/MLX.
 #[allow(clippy::too_many_arguments)]
 pub fn mlx_decode_seed_kv_f32(
     k: &[f32],
@@ -16389,100 +15639,12 @@ pub fn mlx_decode_seed_kv_f32(
     max_ctx: u32,
     n_layers: u32,
 ) -> bool {
-    if !mlx_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = MlxAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    if n_kv == 0
-        || layer_idx >= n_layers as usize
-        || posu > mc
-        || k.len() < n_kv * mc * hd
-        || v.len() < n_kv * mc * hd
-    {
-        return false;
-    }
-    let mirror_bytes = n_kv * mc * hd * 4;
-    let row_bytes = hd * 4;
-    MLX_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = MlxAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("mlx ctx just built");
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_f32 != epoch {
-            for vl in ctx.kv_valid_len_f32.iter_mut() {
-                *vl = 0;
-            }
-            ctx.kv_epoch_f32 = epoch;
-        }
-        let valid = ctx.kv_valid_len_f32[layer_idx] as usize;
-        if valid >= posu {
-            return true;
-        }
-        if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
-        {
-            return false;
-        }
-        let nrows = posu - valid;
-        let len_bytes = nrows * row_bytes;
-        for h in 0..n_kv {
-            let off_floats = (h * mc + valid) * hd;
-            let off_bytes = off_floats * 4;
-            let k_src: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    k[off_floats..off_floats + nrows * hd].as_ptr() as *const u8,
-                    len_bytes,
-                )
-            };
-            if ctx.dev_k_mirror[layer_idx]
-                .as_mut()
-                .unwrap()
-                .copy_from_host_at(off_bytes, k_src)
-                .is_err()
-            {
-                return false;
-            }
-            let v_src: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    v[off_floats..off_floats + nrows * hd].as_ptr() as *const u8,
-                    len_bytes,
-                )
-            };
-            if ctx.dev_v_mirror[layer_idx]
-                .as_mut()
-                .unwrap()
-                .copy_from_host_at(off_bytes, v_src)
-                .is_err()
-            {
-                return false;
-            }
-        }
-        ctx.kv_valid_len_f32[layer_idx] = pos;
-        true
-    })
+    dev_attn::decode_seed_kv_f32::<dev_attn::MlxAttn>(
+        k, v, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
+    )
 }
 
-/// MLX twin of [`cuda_decode_seed_kv_quant`] (byte-copy host packed rows +
-/// scales into the device mirror). Write-blind; validated on Apple HW.
+/// [`dev_attn::decode_seed_kv_quant`] on Metal/MLX.
 #[allow(clippy::too_many_arguments)]
 fn mlx_decode_seed_kv_quant(
     fmt: QuantKv,
@@ -16498,129 +15660,10 @@ fn mlx_decode_seed_kv_quant(
     max_ctx: u32,
     n_layers: u32,
 ) -> bool {
-    if !mlx_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = MlxAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    if n_kv == 0 || layer_idx >= n_layers as usize || posu > mc {
-        return false;
-    }
-    let bytes_per_row = fmt.bytes_per_row(hd);
-    let mirror_len = n_kv * mc * bytes_per_row;
-    let scales_len = n_kv * mc;
-    let has_scales = fmt.has_scales();
-    if k_packed.len() < mirror_len || v_packed.len() < mirror_len {
-        return false;
-    }
-    if has_scales {
-        match (k_scales, v_scales) {
-            (Some(ks), Some(vs)) if ks.len() >= scales_len && vs.len() >= scales_len => {}
-            _ => return false,
-        }
-    }
-    MLX_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = MlxAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("mlx ctx just built");
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_q != epoch {
-            for vl in ctx.kv_valid_len_q.iter_mut() {
-                *vl = 0;
-            }
-            ctx.kv_epoch_q = epoch;
-        }
-        if ctx.q_bytes_per_row[layer_idx] as usize != bytes_per_row {
-            ctx.dev_qk_mirror[layer_idx] = None;
-            ctx.dev_qv_mirror[layer_idx] = None;
-            ctx.dev_qk_scales[layer_idx] = None;
-            ctx.dev_qv_scales[layer_idx] = None;
-            ctx.kv_valid_len_q[layer_idx] = 0;
-            ctx.q_bytes_per_row[layer_idx] = bytes_per_row as u32;
-        }
-        let valid = ctx.kv_valid_len_q[layer_idx] as usize;
-        if valid >= posu {
-            return true;
-        }
-        if !ensure_mlx_dev(&mut ctx.dev_qk_mirror[layer_idx], &ctx.stream, mirror_len)
-            || !ensure_mlx_dev(&mut ctx.dev_qv_mirror[layer_idx], &ctx.stream, mirror_len)
-        {
-            return false;
-        }
-        if has_scales
-            && (!ensure_mlx_dev(
-                &mut ctx.dev_qk_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ) || !ensure_mlx_dev(
-                &mut ctx.dev_qv_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ))
-        {
-            return false;
-        }
-        let nrows = posu - valid;
-        for h in 0..n_kv {
-            let off_b = (h * mc + valid) * bytes_per_row;
-            let len_b = nrows * bytes_per_row;
-            if ctx.dev_qk_mirror[layer_idx]
-                .as_mut()
-                .unwrap()
-                .copy_from_host_at(off_b, &k_packed[off_b..off_b + len_b])
-                .is_err()
-                || ctx.dev_qv_mirror[layer_idx]
-                    .as_mut()
-                    .unwrap()
-                    .copy_from_host_at(off_b, &v_packed[off_b..off_b + len_b])
-                    .is_err()
-            {
-                return false;
-            }
-            if has_scales {
-                let off_s = h * mc + valid;
-                let ks = &k_scales.unwrap()[off_s..off_s + nrows];
-                let vs = &v_scales.unwrap()[off_s..off_s + nrows];
-                let ks_b: &[u8] =
-                    unsafe { std::slice::from_raw_parts(ks.as_ptr() as *const u8, nrows * 4) };
-                let vs_b: &[u8] =
-                    unsafe { std::slice::from_raw_parts(vs.as_ptr() as *const u8, nrows * 4) };
-                if ctx.dev_qk_scales[layer_idx]
-                    .as_mut()
-                    .unwrap()
-                    .copy_from_host_at(off_s * 4, ks_b)
-                    .is_err()
-                    || ctx.dev_qv_scales[layer_idx]
-                        .as_mut()
-                        .unwrap()
-                        .copy_from_host_at(off_s * 4, vs_b)
-                        .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        ctx.kv_valid_len_q[layer_idx] = pos;
-        true
-    })
+    dev_attn::decode_seed_kv_quant::<dev_attn::MlxAttn>(
+        fmt, k_packed, v_packed, k_scales, v_scales, layer_idx, pos, n_heads, n_kv_heads, head_dim,
+        max_ctx, n_layers,
+    )
 }
 
 // ---- Backend-selecting decode-KV seed combinators -------------------------
@@ -16889,14 +15932,7 @@ pub fn decode_seed_kv_tq(
     )
 }
 
-/// Shared body for every native-CUDA quantized-KV decode helper. Mirrors
-/// [`try_flash_attn_decode_usm_quant`] (same shape gate, same CPU
-/// quantizers, same epoch/valid-len gate): quantizes ONLY the new row into
-/// a tiny reusable host staging buffer and offset-uploads it into this
-/// layer's PERSISTENT device-resident packed mirror at `pos` (see the
-/// module note) — no host shadow, no full re-upload. Returns `true` iff the
-/// GPU produced the output (in `out`); `false` for any gate / shape / alloc
-/// / kernel failure, on which the caller runs SYCL or CPU.
+/// [`dev_attn::flash_attn_decode_quant`] on CUDA.
 #[allow(clippy::too_many_arguments)]
 fn try_flash_attn_decode_cuda_quant(
     fmt: QuantKv,
@@ -16917,700 +15953,32 @@ fn try_flash_attn_decode_cuda_quant(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !cuda_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = CudaAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    let q_len = (n_heads as usize) * hd;
-    let kv_row_len = n_kv * hd;
-    if q.len() != q_len
-        || k_row.len() != kv_row_len
-        || v_row.len() != kv_row_len
-        || out.len() != q_len
-        || layer_idx >= n_layers as usize
-        || pos >= max_ctx
-        || n_kv_heads == 0
-        || n_heads % n_kv_heads != 0
-    {
-        return false;
-    }
-    // Per-format block constraint (same rules as the SYCL quant helper).
-    let ok_shape = match fmt {
-        QuantKv::Q4_0 => hd % 32 == 0,
-        QuantKv::Q8_0 => true,
-        QuantKv::Nvfp4 => hd % 16 == 0,
-        QuantKv::Tq { bits } => matches!(bits, 1 | 2 | 4 | 8) && hd.is_power_of_two(),
-        QuantKv::Mxfp4 | QuantKv::Mxfp6 | QuantKv::Mxfp8 => hd % 32 == 0,
-    };
-    if !ok_shape {
-        return false;
-    }
-    let bytes_per_row = fmt.bytes_per_row(hd);
-    let mirror_len = n_kv * mc * bytes_per_row; // packed bytes
-    let scales_len = n_kv * mc; // f32 elements
-    let q_bytes = q_len * 4;
-    let kv_len = pos + 1;
-    let has_scales = fmt.has_scales();
-
-    CUDA_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = CudaAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("cuda ctx just built");
-
-        // Quant staleness gate (independent of the F32 gate + of SYCL).
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_q != epoch {
-            for v in ctx.kv_valid_len_q.iter_mut() {
-                *v = 0;
-            }
-            ctx.kv_epoch_q = epoch;
-        }
-        let valid = ctx.kv_valid_len_q[layer_idx];
-        if pos > valid {
-            log_usm_kv_gap_once(layer_idx, pos, valid);
-            return false;
-        }
-
-        // A format change for this layer (never in practice) re-allocates
-        // the device mirror (+ scales) and resets its valid range — mirrors
-        // the SYCL quant gate.
-        if ctx.q_bytes_per_row[layer_idx] as usize != bytes_per_row {
-            ctx.dev_qk_mirror[layer_idx] = None;
-            ctx.dev_qv_mirror[layer_idx] = None;
-            ctx.dev_qk_scales[layer_idx] = None;
-            ctx.dev_qv_scales[layer_idx] = None;
-            ctx.kv_valid_len_q[layer_idx] = 0;
-            ctx.q_bytes_per_row[layer_idx] = bytes_per_row as u32;
-        }
-
-        // Ensure this layer's persistent packed device mirror (+ scales),
-        // the shared Q / out scratch, and the reusable one-row host staging.
-        // Each `[layer_idx]` mut-borrows a distinct Vec field, disjoint from
-        // the `&ctx.stream` borrow. Any alloc failure → CPU.
-        if !ensure_cuda_dev(&mut ctx.dev_qk_mirror[layer_idx], &ctx.stream, mirror_len)
-            || !ensure_cuda_dev(&mut ctx.dev_qv_mirror[layer_idx], &ctx.stream, mirror_len)
-            || !ensure_cuda_dev(&mut ctx.dev_q, &ctx.stream, q_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_out, &ctx.stream, q_bytes)
-        {
-            return false;
-        }
-        if has_scales
-            && (!ensure_cuda_dev(
-                &mut ctx.dev_qk_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ) || !ensure_cuda_dev(
-                &mut ctx.dev_qv_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ))
-        {
-            return false;
-        }
-        // Host staging for ONE position's new row (all kv-heads), reused for
-        // K then V. Packed: `n_kv*bytes_per_row` bytes; scales: `n_kv` f32.
-        let stage_bytes = n_kv * bytes_per_row;
-        if !ensure_cuda_shadow_u8(&mut ctx.stage_row, stage_bytes) {
-            return false;
-        }
-        if has_scales && !ensure_cuda_shadow_f32(&mut ctx.stage_scales, n_kv) {
-            return false;
-        }
-
-        // Quantize + offset-upload the new K row, then the new V row,
-        // reusing the one staging buffer. The SAME CPU quantizers the
-        // engine's host slab uses keep each mirror row byte-identical, so
-        // the GPU output equals the CPU flash-decode result to the
-        // fp-reduction tolerance the F32 path already tolerates. Only ONE
-        // row moves host→device per call — no full re-upload, no host
-        // shadow. `cuda_upload_staged_row` writes the packed row (+ scales)
-        // at `pos` via per-kv-head `copy_from_host_at`, and returns false
-        // (→ CPU) on any H2D error BEFORE the valid range is extended, so a
-        // half-written row is never marked valid.
-        cuda_quantize_row_into_stage(
-            fmt,
-            k_row,
-            &mut ctx.stage_row,
-            &mut ctx.stage_scales,
-            n_kv,
-            hd,
-            bytes_per_row,
-        );
-        if !cuda_upload_staged_row(
-            ctx.dev_qk_mirror[layer_idx].as_mut().unwrap(),
-            ctx.dev_qk_scales[layer_idx].as_mut(),
-            &ctx.stage_row,
-            &ctx.stage_scales,
-            n_kv,
-            mc,
-            posu,
-            bytes_per_row,
-            has_scales,
-        ) {
-            return false;
-        }
-        cuda_quantize_row_into_stage(
-            fmt,
-            v_row,
-            &mut ctx.stage_row,
-            &mut ctx.stage_scales,
-            n_kv,
-            hd,
-            bytes_per_row,
-        );
-        if !cuda_upload_staged_row(
-            ctx.dev_qv_mirror[layer_idx].as_mut().unwrap(),
-            ctx.dev_qv_scales[layer_idx].as_mut(),
-            &ctx.stage_row,
-            &ctx.stage_scales,
-            n_kv,
-            mc,
-            posu,
-            bytes_per_row,
-            has_scales,
-        ) {
-            return false;
-        }
-        // Extend the valid range ONLY after both rows are fully resident
-        // (contiguous append at `pos == valid`; in-place overwrite at
-        // `pos < valid` leaves it). Same rule as the SYCL quant path.
-        if pos == valid {
-            ctx.kv_valid_len_q[layer_idx] = pos + 1;
-        }
-
-        // Upload Q into the shared scratch.
-        {
-            let q_src: &[u8] =
-                unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx.dev_q.as_mut().unwrap().copy_from_host(q_src).is_err() {
-                return false;
-            }
-        }
-
-        // Gather raw device pointers (disjoint fields) and launch the
-        // format-matching kernel against the persistent packed mirror.
-        // Packed K/V are passed as `*const c_void` (the kernel's type);
-        // scales / q / out as f32 pointers.
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_qk_mirror[layer_idx].as_ref().unwrap().as_ptr();
-        let v_ptr = ctx.dev_qv_mirror[layer_idx].as_ref().unwrap().as_ptr();
-        let out_ptr = ctx.dev_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        let (ks_ptr, vs_ptr) = if has_scales {
-            (
-                ctx.dev_qk_scales[layer_idx].as_ref().unwrap().as_ptr() as *const f32,
-                ctx.dev_qv_scales[layer_idx].as_ref().unwrap().as_ptr() as *const f32,
-            )
-        } else {
-            (std::ptr::null::<f32>(), std::ptr::null::<f32>())
-        };
-        // SAFETY: every pointer is a live device allocation on `stream`,
-        // sized for the shapes below; the wrappers synchronize before
-        // returning so the read-back doesn't race the kernel.
-        let launched = unsafe {
-            match fmt {
-                QuantKv::Q4_0 => ck::flash_attn_decode_q4_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Q8_0 => ck::flash_attn_decode_q8_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Nvfp4 => ck::flash_attn_decode_nvfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Tq { bits } => ck::flash_attn_decode_tq(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    bits as u32,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp4 => ck::flash_attn_decode_mxfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp6 => ck::flash_attn_decode_mxfp6(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp8 => ck::flash_attn_decode_mxfp8(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-            }
-        }
-        .is_ok();
-        if !launched || ck::consume_error_count() != 0 {
-            return false;
-        }
-
-        // Read the f32 result back into the caller's buffer.
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, q_bytes) };
-        ctx.dev_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_bytes)
-            .is_ok()
-    })
-}
-
-/// Native-CUDA quantized-KV (Q4_0) flash-attention decode. Same signature
-/// as [`try_flash_attn_decode_usm_q4_0`]. `false` ⇒ caller uses SYCL/CPU.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_cuda_q4_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_cuda_quant(
-        QuantKv::Q4_0,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
+    dev_attn::flash_attn_decode_quant::<dev_attn::CudaAttn>(
+        fmt, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
+        n_layers, window, softcap,
     )
 }
 
-/// Native-CUDA quantized-KV (Q8_0 i8 slab + per-row absmax) decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_cuda_q8_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_cuda_quant(
-        QuantKv::Q8_0,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Native-CUDA quantized-KV (NVFP4) flash-attention decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_cuda_nvfp4(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_cuda_quant(
-        QuantKv::Nvfp4,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Native-CUDA quantized-KV (TurboQuant, `bits` ∈ {1,2,4,8}) decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_cuda_tq(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    bits: u8,
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_cuda_quant(
-        QuantKv::Tq { bits },
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Diagnostic: clear the per-thread CUDA attention context. Sibling of
-/// [`clear_usm_attn_context`].
+/// [`dev_attn::clear_attn_context`] on CUDA.
 pub fn clear_cuda_attn_context() {
-    CUDA_ATTN.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
+    dev_attn::clear_attn_context::<dev_attn::CudaAttn>()
 }
 
 // ==================================================================
 // MLX-resident flash-attention decode + prefill (Apple Metal)
 // ==================================================================
 //
-// The Apple-Metal analogue of the CUDA-resident flash-attention path above.
-// It mirrors that design EXACTLY — a per-thread context that keeps K/V
-// resident on the accelerator, an epoch/valid-len staleness gate, "write
-// the new row, run the kernel over `[0, pos+1)`, read the output back" — and
-// keeps CUDA's explicit H2D/D2H shape even though Apple Silicon is UNIFIED
-// MEMORY (the CPU and GPU share one physical pool). Keeping the identical
-// shape makes this a mechanical mirror; Phase 1 may collapse the offset H2D
-// copies into direct writes of the shared MTLBuffer page (like the SYCL USM
-// path). The staleness gate is fully INDEPENDENT of both the SYCL and CUDA
-// contexts: its own thread-local (`MLX_ATTN`), its own `kv_valid_len_*` /
-// `kv_epoch_*`. Everything is INERT off Apple Silicon (`mlx_active()` ==
-// false → these are never called), so the SYCL/CUDA/CPU paths are unchanged.
-//
-// The backend-agnostic HOST helpers are reused from the CUDA block above:
-// `cuda_quantize_row_into_stage` (pure CPU quantization into host staging)
-// and `ensure_cuda_shadow_u8` / `ensure_cuda_shadow_f32` (plain `Vec`
-// growth) touch no device state, so duplicating them under `mlx_` names
-// would only add drift. The device-typed helpers (`ensure_mlx_dev`,
-// `mlx_upload_staged_row`) mirror their CUDA peers 1:1 over the `mk::` API.
+// The Apple-Metal analogue of the CUDA-resident flash-attention path above —
+// the SAME code: `dev_attn`'s generic context and entry points instantiated for
+// `MlxAttn` (a per-thread context keeping K/V resident on the accelerator, an
+// epoch / valid-len staleness gate, "write the new row, run the kernel over
+// `[0, pos+1)`, read the output back"). It keeps CUDA's explicit H2D/D2H shape
+// even though Apple Silicon is UNIFIED MEMORY; a later step may collapse the
+// offset copies into direct writes of the shared MTLBuffer page (like the SYCL
+// USM path). Its staleness gate is its own (`MLX_ATTN`). Everything is INERT
+// off Apple Silicon (`mlx_active()` == false → never called).
 
-/// Sized parameters for the MLX attention context. Mirror of
-/// [`CudaAttnConfig`]; a mismatch forces a rebuild.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MlxAttnConfig {
-    n_layers: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-}
-
-/// Per-thread MLX attention context. Byte-for-byte mirror of
-/// [`CudaAttnContext`] over the `mk::` device API: a Metal/MLX stream,
-/// per-layer persistent device-resident K/V mirrors (written one row at a
-/// time via an offset H2D copy — no host shadow, no full re-upload), a small
-/// reusable host staging buffer for the quant path's new row, shared Q / out
-/// device scratch, and disjoint F32 / quant staleness gates.
-///
-/// FIELD ORDER MATTERS: every `mk::MlxDeviceBuffer<'static>` here actually
-/// borrows `self.stream` (the `'static` is the same lifetime lie the SYCL /
-/// CUDA contexts tell); they are declared BEFORE `stream` so declaration-
-/// order field drop frees them while the stream is still alive.
-struct MlxAttnContext {
-    cfg: MlxAttnConfig,
-    // ---- per-layer persistent F32 K/V device mirrors ----
-    dev_k_mirror: Vec<Option<mk::MlxDeviceBuffer<'static>>>,
-    dev_v_mirror: Vec<Option<mk::MlxDeviceBuffer<'static>>>,
-    // ---- per-layer persistent quant K/V device mirrors (+ scales) ----
-    dev_qk_mirror: Vec<Option<mk::MlxDeviceBuffer<'static>>>,
-    dev_qv_mirror: Vec<Option<mk::MlxDeviceBuffer<'static>>>,
-    dev_qk_scales: Vec<Option<mk::MlxDeviceBuffer<'static>>>,
-    dev_qv_scales: Vec<Option<mk::MlxDeviceBuffer<'static>>>,
-    // ---- shared per-step device scratch (reused across layers) ----
-    dev_q: Option<mk::MlxDeviceBuffer<'static>>,
-    dev_out: Option<mk::MlxDeviceBuffer<'static>>,
-    // ---- reusable host staging for ONE new KV row (quant path only) ----
-    stage_row: Vec<u8>,
-    stage_scales: Vec<f32>,
-    // ---- disjoint staleness gates (F32 vs quant; independent of SYCL/CUDA) -
-    kv_valid_len_f32: Vec<u32>,
-    kv_epoch_f32: u64,
-    q_bytes_per_row: Vec<u32>,
-    kv_valid_len_q: Vec<u32>,
-    kv_epoch_q: u64,
-    // ---- prefill device scratch (batched flash-prefill) ----
-    dev_prefill_k: Option<mk::MlxDeviceBuffer<'static>>,
-    dev_prefill_v: Option<mk::MlxDeviceBuffer<'static>>,
-    dev_prefill_k_scales: Option<mk::MlxDeviceBuffer<'static>>,
-    dev_prefill_v_scales: Option<mk::MlxDeviceBuffer<'static>>,
-    dev_prefill_q: Option<mk::MlxDeviceBuffer<'static>>,
-    dev_prefill_out: Option<mk::MlxDeviceBuffer<'static>>,
-    // ---- Feature-1c device-resident block weight residency ----
-    // q/k/v/o weight bytes uploaded ONCE (keyed by host byte address) for the
-    // `try_decode_attn_block_mlx_f32` chain. Separate from `MlxMatvecCache` (the
-    // per-op path's cache) exactly as the SYCL block carries its own
-    // `packed_weight_cache` on `UsmAttnContext` — the block passes these device
-    // pointers straight into `rsl_mlx_decode_attn_block_f32`. A size-mismatched
-    // entry (host address reused across a model reload) is evicted + re-uploaded
-    // in `resolve_block_weight_mlx` (the per-entry safety net; a clean reload
-    // drops the whole context via `clear_mlx_attn_context`).
-    block_weights: HashMap<usize, mk::MlxDeviceBuffer<'static>>,
-    // ---- owning stream (declared LAST so the buffers above free first) --
-    stream: mk::MlxStream,
-}
-
-impl MlxAttnContext {
-    /// Build a fresh MLX attention context for the given model shape.
-    /// `None` when no Metal device / stream creation fails (callers fall
-    /// back to SYCL or CPU). Uses device 0 — the same device the MLX matvec
-    /// cache binds to (`MlxMatvecCache::new(0, ...)`).
-    fn try_new(cfg: MlxAttnConfig) -> Option<Self> {
-        let stream = mk::MlxStream::create(0)?;
-        let n = cfg.n_layers as usize;
-        Some(Self {
-            cfg,
-            dev_k_mirror: (0..n).map(|_| None).collect(),
-            dev_v_mirror: (0..n).map(|_| None).collect(),
-            dev_qk_mirror: (0..n).map(|_| None).collect(),
-            dev_qv_mirror: (0..n).map(|_| None).collect(),
-            dev_qk_scales: (0..n).map(|_| None).collect(),
-            dev_qv_scales: (0..n).map(|_| None).collect(),
-            dev_q: None,
-            dev_out: None,
-            stage_row: Vec::new(),
-            stage_scales: Vec::new(),
-            kv_valid_len_f32: vec![0; n],
-            kv_epoch_f32: 0,
-            q_bytes_per_row: vec![0; n],
-            kv_valid_len_q: vec![0; n],
-            kv_epoch_q: 0,
-            dev_prefill_k: None,
-            dev_prefill_v: None,
-            dev_prefill_k_scales: None,
-            dev_prefill_v_scales: None,
-            dev_prefill_q: None,
-            dev_prefill_out: None,
-            block_weights: HashMap::new(),
-            stream,
-        })
-    }
-}
-
-thread_local! {
-    /// Per-thread MLX attention context. Built lazily on the first
-    /// `try_flash_attn_decode_mlx_*` call once `mlx_active()` is true and a
-    /// matching config is presented; rebuilt on a config change. Independent
-    /// of [`USM_ATTN`] and `CUDA_ATTN` — the three backends never share state.
-    static MLX_ATTN: std::cell::RefCell<Option<MlxAttnContext>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Ensure `slot` holds a device buffer of at least `need_bytes`. Mirror of
-/// [`ensure_cuda_dev`] over the `mk::` API (grows free-before-alloc, reused
-/// otherwise). `need_bytes` must be `> 0`.
-fn ensure_mlx_dev(
-    slot: &mut Option<mk::MlxDeviceBuffer<'static>>,
-    stream: &mk::MlxStream,
-    need_bytes: usize,
-) -> bool {
-    if slot.as_ref().map_or(false, |b| b.len_bytes() >= need_bytes) {
-        return true;
-    }
-    // Free the too-small buffer before allocating its replacement so peak
-    // device memory doesn't double.
-    *slot = None;
-    match mk::MlxDeviceBuffer::alloc(stream, need_bytes) {
-        Some(b) => {
-            // SAFETY: the `'_`→`'static` widening is the same lifetime lie
-            // the CUDA/SYCL contexts tell — the buffer borrows `stream` (a
-            // field of the owning context), which is declared last and so
-            // outlives every buffer via declaration-order field drop.
-            *slot = Some(unsafe {
-                std::mem::transmute::<mk::MlxDeviceBuffer<'_>, mk::MlxDeviceBuffer<'static>>(b)
-            });
-            true
-        }
-        None => false,
-    }
-}
-
-/// Offset-upload ONE staged position's packed K (or V) row (+ optional
-/// per-row scales) into its persistent device mirror at `pos`. Mirror of
-/// [`cuda_upload_staged_row`] over the `mk::` API — the head-major
-/// `[n_kv, max_ctx, bytes_per_row]` layout means each kv-head's new row
-/// lands at `(h*max_ctx + pos)*bytes_per_row` (a separate `copy_from_host_at`
-/// per head). Returns false on any H2D error BEFORE the caller extends
-/// `kv_valid_len`, so a half-written row is never marked valid.
-#[allow(clippy::too_many_arguments)]
-fn mlx_upload_staged_row(
-    mirror: &mut mk::MlxDeviceBuffer<'static>,
-    scales_mirror: Option<&mut mk::MlxDeviceBuffer<'static>>,
-    stage_row: &[u8],
-    stage_scales: &[f32],
-    n_kv: usize,
-    mc: usize,
-    pos: usize,
-    bytes_per_row: usize,
-    has_scales: bool,
-) -> bool {
-    for h in 0..n_kv {
-        let off = (h * mc + pos) * bytes_per_row;
-        if mirror
-            .copy_from_host_at(off, &stage_row[h * bytes_per_row..(h + 1) * bytes_per_row])
-            .is_err()
-        {
-            return false;
-        }
-    }
-    if has_scales {
-        let sm = match scales_mirror {
-            Some(s) => s,
-            None => return false,
-        };
-        let sb: &[u8] =
-            unsafe { std::slice::from_raw_parts(stage_scales.as_ptr() as *const u8, n_kv * 4) };
-        for h in 0..n_kv {
-            let off = (h * mc + pos) * 4;
-            if sm.copy_from_host_at(off, &sb[h * 4..(h + 1) * 4]).is_err() {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Try to run F32 KV flash-attention decode on the native MLX backend.
-/// Mirror of [`try_flash_attn_decode_cuda_f32`]; same public signature as
-/// [`try_flash_attn_decode_usm_f32`]. `true` iff the GPU produced `out`.
+/// [`dev_attn::flash_attn_decode_f32`] on Metal/MLX.
 #[allow(clippy::too_many_arguments)]
 pub fn try_flash_attn_decode_mlx_f32(
     q: &[f32],
@@ -17628,166 +15996,13 @@ pub fn try_flash_attn_decode_mlx_f32(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !mlx_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = MlxAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    let q_len = (n_heads as usize) * hd;
-    let kv_row_len = n_kv * hd;
-    if q.len() != q_len
-        || k_row.len() != kv_row_len
-        || v_row.len() != kv_row_len
-        || out.len() != q_len
-        || layer_idx >= n_layers as usize
-        || pos >= max_ctx
-        || n_kv_heads == 0
-        || n_heads % n_kv_heads != 0
-    {
-        return false;
-    }
-    let mirror_bytes = n_kv * mc * hd * 4; // full f32 device-mirror bytes
-    let row_bytes = hd * 4; // one kv-head's f32 row
-    let q_bytes = q_len * 4;
-    let kv_len = pos + 1;
-
-    MLX_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = MlxAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("mlx ctx just built");
-
-        // F32 staleness gate (independent of the quant gate + of SYCL/CUDA).
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_f32 != epoch {
-            for v in ctx.kv_valid_len_f32.iter_mut() {
-                *v = 0;
-            }
-            ctx.kv_epoch_f32 = epoch;
-        }
-        let valid = ctx.kv_valid_len_f32[layer_idx];
-        if pos > valid {
-            log_usm_kv_gap_once(layer_idx, pos, valid);
-            return false;
-        }
-
-        // Ensure this layer's persistent F32 device mirror + shared Q / out
-        // scratch (each `[layer_idx]` mut-borrows a distinct Vec field,
-        // disjoint from the `&ctx.stream` borrow).
-        if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_q, &ctx.stream, q_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_out, &ctx.stream, q_bytes)
-        {
-            return false;
-        }
-
-        // Write ONLY the new K/V row into the resident mirror at `pos`, one
-        // kv-head at a time (head-major ⇒ heads are `max_ctx*head_dim` apart).
-        {
-            let k_bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(k_row.as_ptr() as *const u8, kv_row_len * 4) };
-            let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap();
-            for h in 0..n_kv {
-                let off = (h * mc + posu) * row_bytes;
-                if kmir
-                    .copy_from_host_at(off, &k_bytes[h * row_bytes..(h + 1) * row_bytes])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        {
-            let v_bytes: &[u8] =
-                unsafe { std::slice::from_raw_parts(v_row.as_ptr() as *const u8, kv_row_len * 4) };
-            let vmir = ctx.dev_v_mirror[layer_idx].as_mut().unwrap();
-            for h in 0..n_kv {
-                let off = (h * mc + posu) * row_bytes;
-                if vmir
-                    .copy_from_host_at(off, &v_bytes[h * row_bytes..(h + 1) * row_bytes])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        // Extend the valid range ONLY after the row is fully resident.
-        if pos == valid {
-            ctx.kv_valid_len_f32[layer_idx] = pos + 1;
-        }
-
-        // Upload Q into the shared scratch.
-        {
-            let q_src: &[u8] =
-                unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx.dev_q.as_mut().unwrap().copy_from_host(q_src).is_err() {
-                return false;
-            }
-        }
-
-        // Gather raw device pointers (disjoint fields) and launch over
-        // `[0, pos+1)` against the persistent mirror. No full re-upload.
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_k_mirror[layer_idx].as_ref().unwrap().as_ptr() as *const f32;
-        let v_ptr = ctx.dev_v_mirror[layer_idx].as_ref().unwrap().as_ptr() as *const f32;
-        let out_ptr = ctx.dev_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        // SAFETY: all four are live device pointers on `stream`, sized for
-        // the shapes below; the wrapper synchronizes before returning so
-        // the read-back doesn't race the kernel.
-        let launched = unsafe {
-            mk::flash_attn_decode_f32(
-                stream,
-                q_ptr,
-                k_ptr,
-                v_ptr,
-                out_ptr,
-                n_heads as usize,
-                n_kv,
-                hd,
-                mc,
-                kv_len as usize,
-                window as i32,
-                softcap,
-            )
-        }
-        .is_ok();
-        if !launched || mk::consume_error_count() != 0 {
-            return false;
-        }
-
-        // Read the result back into the caller's f32 buffer.
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, q_bytes) };
-        ctx.dev_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_bytes)
-            .is_ok()
-    })
+    dev_attn::flash_attn_decode_f32::<dev_attn::MlxAttn>(
+        q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
+        window, softcap,
+    )
 }
 
-/// Shared body for every native-MLX quantized-KV decode helper. Mirror of
-/// [`try_flash_attn_decode_cuda_quant`] over the `mk::` API. `true` iff the
-/// GPU produced `out`.
+/// [`dev_attn::flash_attn_decode_quant`] on Metal/MLX.
 #[allow(clippy::too_many_arguments)]
 fn try_flash_attn_decode_mlx_quant(
     fmt: QuantKv,
@@ -17808,475 +16023,15 @@ fn try_flash_attn_decode_mlx_quant(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !mlx_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    let cfg = MlxAttnConfig {
-        n_layers,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-    };
-    let hd = head_dim as usize;
-    let n_kv = n_kv_heads as usize;
-    let mc = max_ctx as usize;
-    let posu = pos as usize;
-    let q_len = (n_heads as usize) * hd;
-    let kv_row_len = n_kv * hd;
-    if q.len() != q_len
-        || k_row.len() != kv_row_len
-        || v_row.len() != kv_row_len
-        || out.len() != q_len
-        || layer_idx >= n_layers as usize
-        || pos >= max_ctx
-        || n_kv_heads == 0
-        || n_heads % n_kv_heads != 0
-    {
-        return false;
-    }
-    // Per-format block constraint (same rules as the CUDA/SYCL quant helper).
-    let ok_shape = match fmt {
-        QuantKv::Q4_0 => hd % 32 == 0,
-        QuantKv::Q8_0 => true,
-        QuantKv::Nvfp4 => hd % 16 == 0,
-        QuantKv::Tq { bits } => matches!(bits, 1 | 2 | 4 | 8) && hd.is_power_of_two(),
-        QuantKv::Mxfp4 | QuantKv::Mxfp6 | QuantKv::Mxfp8 => hd % 32 == 0,
-    };
-    if !ok_shape {
-        return false;
-    }
-    let bytes_per_row = fmt.bytes_per_row(hd);
-    let mirror_len = n_kv * mc * bytes_per_row; // packed bytes
-    let scales_len = n_kv * mc; // f32 elements
-    let q_bytes = q_len * 4;
-    let kv_len = pos + 1;
-    let has_scales = fmt.has_scales();
-
-    MLX_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_rebuild = match slot.as_ref() {
-            Some(ctx) => ctx.cfg != cfg,
-            None => true,
-        };
-        if needs_rebuild {
-            *slot = MlxAttnContext::try_new(cfg);
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("mlx ctx just built");
-
-        // Quant staleness gate (independent of the F32 gate + of SYCL/CUDA).
-        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if ctx.kv_epoch_q != epoch {
-            for v in ctx.kv_valid_len_q.iter_mut() {
-                *v = 0;
-            }
-            ctx.kv_epoch_q = epoch;
-        }
-        let valid = ctx.kv_valid_len_q[layer_idx];
-        if pos > valid {
-            log_usm_kv_gap_once(layer_idx, pos, valid);
-            return false;
-        }
-
-        // A format change for this layer re-allocates the device mirror (+
-        // scales) and resets its valid range — mirrors the CUDA quant gate.
-        if ctx.q_bytes_per_row[layer_idx] as usize != bytes_per_row {
-            ctx.dev_qk_mirror[layer_idx] = None;
-            ctx.dev_qv_mirror[layer_idx] = None;
-            ctx.dev_qk_scales[layer_idx] = None;
-            ctx.dev_qv_scales[layer_idx] = None;
-            ctx.kv_valid_len_q[layer_idx] = 0;
-            ctx.q_bytes_per_row[layer_idx] = bytes_per_row as u32;
-        }
-
-        // Ensure this layer's persistent packed device mirror (+ scales),
-        // the shared Q / out scratch, and the reusable one-row host staging.
-        if !ensure_mlx_dev(&mut ctx.dev_qk_mirror[layer_idx], &ctx.stream, mirror_len)
-            || !ensure_mlx_dev(&mut ctx.dev_qv_mirror[layer_idx], &ctx.stream, mirror_len)
-            || !ensure_mlx_dev(&mut ctx.dev_q, &ctx.stream, q_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_out, &ctx.stream, q_bytes)
-        {
-            return false;
-        }
-        if has_scales
-            && (!ensure_mlx_dev(
-                &mut ctx.dev_qk_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ) || !ensure_mlx_dev(
-                &mut ctx.dev_qv_scales[layer_idx],
-                &ctx.stream,
-                scales_len * 4,
-            ))
-        {
-            return false;
-        }
-        // Host staging for ONE position's new row (all kv-heads), reused for
-        // K then V. Reuses the backend-agnostic `cuda_`-named host helpers.
-        let stage_bytes = n_kv * bytes_per_row;
-        if !ensure_cuda_shadow_u8(&mut ctx.stage_row, stage_bytes) {
-            return false;
-        }
-        if has_scales && !ensure_cuda_shadow_f32(&mut ctx.stage_scales, n_kv) {
-            return false;
-        }
-
-        // Quantize + offset-upload the new K row, then the new V row, reusing
-        // the one staging buffer. The SAME CPU quantizers the engine's host
-        // slab uses keep each mirror row byte-identical, so the GPU output
-        // equals the CPU flash-decode result. Only ONE row moves host→device
-        // per call. `mlx_upload_staged_row` returns false (→ CPU) on any H2D
-        // error BEFORE the valid range is extended.
-        cuda_quantize_row_into_stage(
-            fmt,
-            k_row,
-            &mut ctx.stage_row,
-            &mut ctx.stage_scales,
-            n_kv,
-            hd,
-            bytes_per_row,
-        );
-        if !mlx_upload_staged_row(
-            ctx.dev_qk_mirror[layer_idx].as_mut().unwrap(),
-            ctx.dev_qk_scales[layer_idx].as_mut(),
-            &ctx.stage_row,
-            &ctx.stage_scales,
-            n_kv,
-            mc,
-            posu,
-            bytes_per_row,
-            has_scales,
-        ) {
-            return false;
-        }
-        cuda_quantize_row_into_stage(
-            fmt,
-            v_row,
-            &mut ctx.stage_row,
-            &mut ctx.stage_scales,
-            n_kv,
-            hd,
-            bytes_per_row,
-        );
-        if !mlx_upload_staged_row(
-            ctx.dev_qv_mirror[layer_idx].as_mut().unwrap(),
-            ctx.dev_qv_scales[layer_idx].as_mut(),
-            &ctx.stage_row,
-            &ctx.stage_scales,
-            n_kv,
-            mc,
-            posu,
-            bytes_per_row,
-            has_scales,
-        ) {
-            return false;
-        }
-        // Extend the valid range ONLY after both rows are fully resident.
-        if pos == valid {
-            ctx.kv_valid_len_q[layer_idx] = pos + 1;
-        }
-
-        // Upload Q into the shared scratch.
-        {
-            let q_src: &[u8] =
-                unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx.dev_q.as_mut().unwrap().copy_from_host(q_src).is_err() {
-                return false;
-            }
-        }
-
-        // Gather raw device pointers (disjoint fields) and launch the
-        // format-matching kernel against the persistent packed mirror.
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_qk_mirror[layer_idx].as_ref().unwrap().as_ptr();
-        let v_ptr = ctx.dev_qv_mirror[layer_idx].as_ref().unwrap().as_ptr();
-        let out_ptr = ctx.dev_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        let (ks_ptr, vs_ptr) = if has_scales {
-            (
-                ctx.dev_qk_scales[layer_idx].as_ref().unwrap().as_ptr() as *const f32,
-                ctx.dev_qv_scales[layer_idx].as_ref().unwrap().as_ptr() as *const f32,
-            )
-        } else {
-            (std::ptr::null::<f32>(), std::ptr::null::<f32>())
-        };
-        // SAFETY: every pointer is a live device allocation on `stream`,
-        // sized for the shapes below; the wrappers synchronize before
-        // returning so the read-back doesn't race the kernel.
-        let launched = unsafe {
-            match fmt {
-                QuantKv::Q4_0 => mk::flash_attn_decode_q4_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Q8_0 => mk::flash_attn_decode_q8_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Nvfp4 => mk::flash_attn_decode_nvfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Tq { bits } => mk::flash_attn_decode_tq(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    bits as u32,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp4 => mk::flash_attn_decode_mxfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp6 => mk::flash_attn_decode_mxfp6(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp8 => mk::flash_attn_decode_mxfp8(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads as usize,
-                    n_kv,
-                    hd,
-                    mc,
-                    kv_len as usize,
-                    window as i32,
-                    softcap,
-                ),
-            }
-        }
-        .is_ok();
-        if !launched || mk::consume_error_count() != 0 {
-            return false;
-        }
-
-        // Read the f32 result back into the caller's buffer.
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, q_bytes) };
-        ctx.dev_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_bytes)
-            .is_ok()
-    })
-}
-
-/// Native-MLX quantized-KV (Q4_0) flash-attention decode. Same signature as
-/// [`try_flash_attn_decode_usm_q4_0`]. `false` ⇒ caller uses SYCL/CPU.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_mlx_q4_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_mlx_quant(
-        QuantKv::Q4_0,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
+    dev_attn::flash_attn_decode_quant::<dev_attn::MlxAttn>(
+        fmt, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
+        n_layers, window, softcap,
     )
 }
 
-/// Native-MLX quantized-KV (Q8_0 i8 slab + per-row absmax) decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_mlx_q8_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_mlx_quant(
-        QuantKv::Q8_0,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Native-MLX quantized-KV (NVFP4) flash-attention decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_mlx_nvfp4(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_mlx_quant(
-        QuantKv::Nvfp4,
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Native-MLX quantized-KV (TurboQuant, `bits` ∈ {1,2,4,8}) decode.
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_mlx_tq(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    bits: u8,
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    window: u32,
-    softcap: f32,
-) -> bool {
-    try_flash_attn_decode_mlx_quant(
-        QuantKv::Tq { bits },
-        q,
-        k_row,
-        v_row,
-        out,
-        layer_idx,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        n_layers,
-        window,
-        softcap,
-    )
-}
-
-/// Diagnostic: clear the per-thread MLX attention context. Sibling of
-/// [`clear_cuda_attn_context`].
+/// [`dev_attn::clear_attn_context`] on Metal/MLX.
 pub fn clear_mlx_attn_context() {
-    MLX_ATTN.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
+    dev_attn::clear_attn_context::<dev_attn::MlxAttn>()
 }
 
 // ------------------------------------------------------------------
@@ -18334,9 +16089,12 @@ pub fn try_flash_attn_decode_gpu_f32(
     )
 }
 
-/// Q4_0 KV flash-attention decode: CUDA → SYCL → (caller's CPU).
+/// A quantized-K/V flash-attention decode on the active GPU: CUDA, else Metal, else SYCL
+/// (`false`: none ran it — the caller takes the CPU path). Each K/V format's public entry
+/// (`try_flash_attn_decode_gpu_<fmt>`) is this with its [`QuantKv`].
 #[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_gpu_q4_0(
+fn try_flash_attn_decode_gpu_quant(
+    kv: QuantKv,
     q: &[f32],
     k_row: &[f32],
     v_row: &[f32],
@@ -18348,120 +16106,32 @@ pub fn try_flash_attn_decode_gpu_q4_0(
     head_dim: u32,
     max_ctx: u32,
     n_layers: u32,
-    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off),
-    // threaded into whichever backend runs. Passthrough no-ops at 0.
+    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off), threaded
+    // into whichever backend runs. Passthrough no-ops at 0.
     window: u32,
     softcap: f32,
 ) -> bool {
-    if cuda_active()
-        && try_flash_attn_decode_cuda_q4_0(
-            q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-            window, softcap,
+    (cuda_active()
+        && try_flash_attn_decode_cuda_quant(
+            kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
+            n_layers, window, softcap,
+        ))
+        || (mlx_active()
+            && try_flash_attn_decode_mlx_quant(
+                kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
+                n_layers, window, softcap,
+            ))
+        || try_flash_attn_decode_usm_quant(
+            kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
+            n_layers, window, softcap,
         )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_decode_mlx_q4_0(
-            q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-            window, softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_decode_usm_q4_0(
-        q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-        window, softcap,
-    )
 }
 
-/// Q8_0 KV flash-attention decode: CUDA → SYCL → (caller's CPU).
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_gpu_q8_0(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off),
-    // threaded into whichever backend runs. Passthrough no-ops at 0.
-    window: u32,
-    softcap: f32,
-) -> bool {
-    if cuda_active()
-        && try_flash_attn_decode_cuda_q8_0(
-            q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-            window, softcap,
-        )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_decode_mlx_q8_0(
-            q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-            window, softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_decode_usm_q8_0(
-        q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-        window, softcap,
-    )
-}
-
-/// NVFP4 KV flash-attention decode: CUDA → SYCL → (caller's CPU).
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_decode_gpu_nvfp4(
-    q: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out: &mut [f32],
-    layer_idx: usize,
-    pos: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    max_ctx: u32,
-    n_layers: u32,
-    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off),
-    // threaded into whichever backend runs. Passthrough no-ops at 0.
-    window: u32,
-    softcap: f32,
-) -> bool {
-    if cuda_active()
-        && try_flash_attn_decode_cuda_nvfp4(
-            q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-            window, softcap,
-        )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_decode_mlx_nvfp4(
-            q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-            window, softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_decode_usm_nvfp4(
-        q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers,
-        window, softcap,
-    )
-}
-
-/// MXFP4/6/8 KV flash-attention decode: CUDA → SYCL → (caller's CPU).
-/// These call the generic quant dispatch directly (no per-format
-/// intermediate wrappers), same as the prefill combinators below.
-macro_rules! mxfp_decode_gpu_combinator {
-    ($name:ident, $kv:expr) => {
+/// The public quantized-K/V decode entries, one a format (packed K/V rows: Q4_0 blocks,
+/// Q8_0 as a raw i8 slab + per-row absmax, NVFP4, OCP MXFP4/6/8).
+macro_rules! quant_decode_gpu_entry {
+    ($(#[$doc:meta])* $name:ident, $kv:expr) => {
+        $(#[$doc])*
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             q: &[f32],
@@ -18475,37 +16145,31 @@ macro_rules! mxfp_decode_gpu_combinator {
             head_dim: u32,
             max_ctx: u32,
             n_layers: u32,
-            // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap
-            // (0=off), threaded into whichever backend runs. Passthrough no-ops at 0.
             window: u32,
             softcap: f32,
         ) -> bool {
-            if cuda_active()
-                && try_flash_attn_decode_cuda_quant(
-                    $kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim,
-                    max_ctx, n_layers, window, softcap,
-                )
-            {
-                return true;
-            }
-            if mlx_active()
-                && try_flash_attn_decode_mlx_quant(
-                    $kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim,
-                    max_ctx, n_layers, window, softcap,
-                )
-            {
-                return true;
-            }
-            try_flash_attn_decode_usm_quant(
-                $kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
-                n_layers, window, softcap,
-            )
+            try_flash_attn_decode_gpu_quant($kv, q, k_row, v_row, out, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx, n_layers, window, softcap)
         }
     };
 }
-mxfp_decode_gpu_combinator!(try_flash_attn_decode_gpu_mxfp4, QuantKv::Mxfp4);
-mxfp_decode_gpu_combinator!(try_flash_attn_decode_gpu_mxfp6, QuantKv::Mxfp6);
-mxfp_decode_gpu_combinator!(try_flash_attn_decode_gpu_mxfp8, QuantKv::Mxfp8);
+quant_decode_gpu_entry!(
+    /// Q4_0 K/V flash-attention decode on the active GPU.
+    try_flash_attn_decode_gpu_q4_0,
+    QuantKv::Q4_0
+);
+quant_decode_gpu_entry!(
+    /// Q8_0 K/V (i8 slab + per-row absmax) flash-attention decode on the active GPU.
+    try_flash_attn_decode_gpu_q8_0,
+    QuantKv::Q8_0
+);
+quant_decode_gpu_entry!(
+    /// NVFP4 K/V flash-attention decode on the active GPU.
+    try_flash_attn_decode_gpu_nvfp4,
+    QuantKv::Nvfp4
+);
+quant_decode_gpu_entry!(try_flash_attn_decode_gpu_mxfp4, QuantKv::Mxfp4);
+quant_decode_gpu_entry!(try_flash_attn_decode_gpu_mxfp6, QuantKv::Mxfp6);
+quant_decode_gpu_entry!(try_flash_attn_decode_gpu_mxfp8, QuantKv::Mxfp8);
 
 /// TurboQuant KV flash-attention decode: CUDA → SYCL → (caller's CPU).
 #[allow(clippy::too_many_arguments)]
@@ -18527,25 +16191,21 @@ pub fn try_flash_attn_decode_gpu_tq(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if cuda_active()
-        && try_flash_attn_decode_cuda_tq(
-            q, k_row, v_row, out, bits, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
-            n_layers, window, softcap,
-        )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_decode_mlx_tq(
-            q, k_row, v_row, out, bits, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
-            n_layers, window, softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_decode_usm_tq(
-        q, k_row, v_row, out, bits, layer_idx, pos, n_heads, n_kv_heads, head_dim, max_ctx,
-        n_layers, window, softcap,
+    try_flash_attn_decode_gpu_quant(
+        QuantKv::Tq { bits },
+        q,
+        k_row,
+        v_row,
+        out,
+        layer_idx,
+        pos,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        n_layers,
+        window,
+        softcap,
     )
 }
 
@@ -19337,10 +16997,10 @@ fn try_folded_ffn_rmsfold_smfold_cuda(
     // Folded Bonsai formats PTQ1_0 or PQ2_0 (both have a CUDA device-ptr matvec);
     // gate/up/down must agree on dtype. Anything else ⇒ CPU path.
     let dt = w_gate.dtype;
-    let Some(kind) = dtype_to_cuda_kind(dt) else {
+    let Some(kind) = dtype_to_packed_kind(dt) else {
         return false;
     };
-    if !matches!(kind, ck::CudaPackedKind::Ptq1_0 | ck::CudaPackedKind::Pq2_0)
+    if !matches!(kind, PackedKind::Ptq1_0 | PackedKind::Pq2_0)
         || w_up.dtype != dt
         || w_down.dtype != dt
     {
@@ -19411,10 +17071,10 @@ fn try_folded_ffn_rmsfold_smfold_mlx(
     // Folded Bonsai formats PTQ1_0 or PQ2_0 (both have an MLX device-ptr matvec);
     // gate/up/down must agree on dtype. Anything else ⇒ CPU path.
     let dt = w_gate.dtype;
-    let Some(kind) = dtype_to_mlx_kind(dt) else {
+    let Some(kind) = dtype_to_packed_kind(dt) else {
         return false;
     };
-    if !matches!(kind, mk::MlxPackedKind::Ptq1_0 | mk::MlxPackedKind::Pq2_0)
+    if !matches!(kind, PackedKind::Ptq1_0 | PackedKind::Pq2_0)
         || w_up.dtype != dt
         || w_down.dtype != dt
     {
@@ -19545,10 +17205,10 @@ fn try_folded_qkv_rmsfold_cuda(
     }
     // Folded Bonsai formats PTQ1_0 or PQ2_0 (both have a CUDA device-ptr matvec);
     // q/k/v must agree on dtype. Anything else ⇒ CPU path.
-    let Some(kind) = dtype_to_cuda_kind(wq.dtype) else {
+    let Some(kind) = dtype_to_packed_kind(wq.dtype) else {
         return false;
     };
-    if !matches!(kind, ck::CudaPackedKind::Ptq1_0 | ck::CudaPackedKind::Pq2_0)
+    if !matches!(kind, PackedKind::Ptq1_0 | PackedKind::Pq2_0)
         || wk.dtype != wq.dtype
         || wv.dtype != wq.dtype
     {
@@ -19697,10 +17357,10 @@ fn try_folded_qkv_rmsfold_mlx(
     }
     // Folded Bonsai formats PTQ1_0 or PQ2_0 (both have an MLX device-ptr matvec);
     // q/k/v must agree on dtype. Anything else ⇒ CPU path.
-    let Some(kind) = dtype_to_mlx_kind(wq.dtype) else {
+    let Some(kind) = dtype_to_packed_kind(wq.dtype) else {
         return false;
     };
-    if !matches!(kind, mk::MlxPackedKind::Ptq1_0 | mk::MlxPackedKind::Pq2_0)
+    if !matches!(kind, PackedKind::Ptq1_0 | PackedKind::Pq2_0)
         || wk.dtype != wq.dtype
         || wv.dtype != wq.dtype
     {
@@ -20324,7 +17984,7 @@ pub fn try_matvec_tensor_usm_f32(
                     && out.len() == m
                     && matvec_above_min_flops(2u64 * m as u64 * k as u64)
                 {
-                    if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
+                    if let Some(ck_kind) = dtype_to_packed_kind(w.dtype) {
                         let wb = as_bytes(w);
                         if try_matvec_packed_cuda_dev(
                             t.device_index,
@@ -20371,7 +18031,7 @@ pub fn try_matvec_tensor_usm_f32(
     {
         if let Some((rustllama_tensor::DeviceBackend::Cuda, _dev)) = w.storage.device_backend() {
             if let Some(dptr) = w.storage.device_ptr() {
-                if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
+                if let Some(ck_kind) = dtype_to_packed_kind(w.dtype) {
                     let w_nbytes = w.storage.len_bytes();
                     let dptr = dptr as *const core::ffi::c_void;
                     // Q4_K decode: lossy W4A8 int8-activation matvec FIRST where
@@ -20380,7 +18040,7 @@ pub fn try_matvec_tensor_usm_f32(
                     // bit-exact f32 matvec. A miss falls through to f32 below.
                     // SAFETY: the `Storage::Device` allocation backing `w`
                     // outlives this call; `len_bytes()` is its true length.
-                    if matches!(ck_kind, ck::CudaPackedKind::Q4_K)
+                    if matches!(ck_kind, PackedKind::Q4_K)
                         && q4k_w4a8_enabled()
                         && unsafe { try_matvec_q4k_w4a8_dev_resident(dptr, w_nbytes, x, out, m, k) }
                     {
@@ -20414,12 +18074,12 @@ pub fn try_matvec_tensor_usm_f32(
         && matvec_above_min_flops(2u64 * m as u64 * k as u64)
         && !plan_routes_off_default(&w.name)
     {
-        if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
+        if let Some(ck_kind) = dtype_to_packed_kind(w.dtype) {
             let wb = as_bytes(w);
             // Q4_K decode: try the lossy W4A8 int8-activation matvec FIRST where
             // its verdict+perf gate passed (faster than the bit-exact f32 warp
             // matvec); a miss falls straight through to that f32 matvec below.
-            if matches!(ck_kind, ck::CudaPackedKind::Q4_K)
+            if matches!(ck_kind, PackedKind::Q4_K)
                 && q4k_w4a8_enabled()
                 && try_matvec_q4k_w4a8_cuda(wb.as_ptr() as usize, wb, x, out, m, k)
             {
@@ -20429,7 +18089,7 @@ pub fn try_matvec_tensor_usm_f32(
             // verdict+perf gate passed (T3a, MMVQ-style); a miss falls straight
             // through to the bit-exact f32 warp matvec below. K % 32 handled by
             // the kernel wrapper.
-            if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
+            if matches!(ck_kind, PackedKind::Q8_0)
                 && q8_0_w8a8_enabled()
                 && try_matvec_q8_0_w8a8_cuda(wb.as_ptr() as usize, wb, x, out, m, k)
             {
@@ -20438,13 +18098,13 @@ pub fn try_matvec_tensor_usm_f32(
             // Q4_0 / Q5_0 decode: the lossy W8A8 int-dot matvecs (T3b) FIRST where
             // their verdict+perf gate passed; a miss falls through to the f32 warp
             // matvec below. K % 32 handled by the kernel wrapper.
-            if matches!(ck_kind, ck::CudaPackedKind::Q4_0)
+            if matches!(ck_kind, PackedKind::Q4_0)
                 && q4_0_w8a8_enabled()
                 && try_matvec_q4_0_w8a8_cuda(wb.as_ptr() as usize, wb, x, out, m, k)
             {
                 return true;
             }
-            if matches!(ck_kind, ck::CudaPackedKind::Q5_0)
+            if matches!(ck_kind, PackedKind::Q5_0)
                 && q5_0_w8a8_enabled()
                 && try_matvec_q5_0_w8a8_cuda(wb.as_ptr() as usize, wb, x, out, m, k)
             {
@@ -20501,7 +18161,7 @@ pub fn try_matvec_tensor_usm_f32(
         && out.len() == m
         && matvec_above_min_flops(2u64 * m as u64 * k as u64)
     {
-        if let Some(mk_kind) = dtype_to_mlx_kind(w.dtype) {
+        if let Some(mk_kind) = dtype_to_packed_kind(w.dtype) {
             let wb = as_bytes(w);
             if try_matvec_packed_mlx(mk_kind, wb.as_ptr() as usize, wb, x, out, m, k) {
                 return true;
@@ -21036,7 +18696,7 @@ pub fn try_matvec_tensor_gate_up_fused_cuda_f32(
     if !matvec_above_min_flops(4u64 * m as u64 * k as u64) {
         return false;
     }
-    let Some(kind) = dtype_to_cuda_kind(w_gate.dtype) else {
+    let Some(kind) = dtype_to_packed_kind(w_gate.dtype) else {
         return false;
     };
     // The GPU the plan puts this layer's weights on (the default device without a
@@ -21093,7 +18753,7 @@ pub fn try_matvec_tensor_gate_up_fused_mlx_f32(
     if !matvec_above_min_flops(4u64 * m as u64 * k as u64) {
         return false;
     }
-    let Some(kind) = dtype_to_mlx_kind(w_gate.dtype) else {
+    let Some(kind) = dtype_to_packed_kind(w_gate.dtype) else {
         return false;
     };
     let g_bytes = as_bytes(w_gate);
@@ -22388,15 +20048,41 @@ pub fn try_matvec_f16_usm_f32(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, 
     })
 }
 
-/// The CUDA batched (prefill) ladder on `device`: the verdict-gated GEMMs for the
-/// weight's kind (Q4_K int8-TC then f32; Q8_0 int8-TC then f32; Q6_K via the Q8_0
-/// repack), then the re-streaming batched matvec. The default device and a
-/// multi-GPU plan's other devices run the same ladder, so a pipeline stage on GPU 1
-/// gets the same prefill GEMMs as GPU 0 (it used to get only the batched matvec).
+/// Push the per-model prefill-GEMM verdicts into a CUDA cache, with the process-wide GEMM
+/// overrides — the ONE selection every prefill path makes: the device-resident prefill
+/// block and its captured graph, the MoE layer, the MoE staging, and the host-in /
+/// host-out batched matvec every per-layer forward prefills through (all of which route
+/// through the cache's one batched ladder).
+fn sync_cuda_prefill_flags(g: &mut ck::CudaMatvecCache) {
+    // The 64x128 fragment-direct Q8_0 tile and the Q4_K direct-vs-repack choice:
+    // capture-safe overrides, resolved before any launch.
+    ck::set_gemm_64x128(Some(gemm_q8_0_64x128_enabled()));
+    ck::set_q4k_direct(Some(q4k_direct_enabled()));
+    g.set_prefill_gemm(
+        q8_0_w8a8_tc_enabled(),
+        q8_0_gemm_f32_enabled(),
+        q4k_w8a8_tc_enabled(),
+        q4k_gemm_f32_enabled(),
+    );
+    g.set_prefill_q6k(q6_k_via_q8_0_tc_enabled());
+    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
+    g.set_prefill_q5_k(q5k_w8a8_tc_enabled());
+    g.set_prefill_raw_w8a8(raw_w8a8_tc_enabled());
+    g.set_prefill_moe_grouped(moe_grouped_enabled());
+    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
+    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
+}
+
+/// The CUDA batched (prefill) path on `device`: the cache's one batched routing
+/// (`CudaMatvecCache::matvec_packed_batched` — the verdict-gated prefill GEMMs for the
+/// weight's kind, then the re-streaming batched matvec) with this model's prefill-GEMM
+/// verdicts pushed first. The default device and a multi-GPU plan's other devices run
+/// the same routing, so a pipeline stage on GPU 1 gets the same prefill GEMMs as GPU 0,
+/// and a per-layer forward (`gen_arch` and kin) the same as the device-resident block.
 #[allow(clippy::too_many_arguments)]
 fn cuda_batched_ladder(
     device: u32,
-    ck_kind: ck::CudaPackedKind,
+    ck_kind: PackedKind,
     wb: &[u8],
     x: &[f32],
     out: &mut [f32],
@@ -22404,64 +20090,14 @@ fn cuda_batched_ladder(
     k: usize,
     n: usize,
 ) -> bool {
-    let q4k = matches!(ck_kind, ck::CudaPackedKind::Q4_K);
-    // Q4_K int8 tensor-core GEMM (W8A8, lossy) — tried FIRST: its verdict
-    // requires beating the lossless f32 GEMM on-device, so when it's on it
-    // is the fastest Q4_K prefill path. A miss falls through.
-    if q4k
-        && q4k_w8a8_tc_enabled()
-        && n >= 16
-        && k % 256 == 0
-        && try_gemm_q4k_w8a8_tc_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
-    {
-        return true;
-    }
-    // Q4_K prefill GEMM (bit-exact, shared-mem weight reuse) — the lossless
-    // path: fixes the O(M·K·N) weight re-streaming of the batched matvec.
-    if q4k
-        && q4k_gemm_f32_enabled()
-        && n >= 16
-        && k % 256 == 0
-        && try_gemm_q4k_f32_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
-    {
-        return true;
-    }
-    // Q8_0 int8 tensor-core GEMM (W8A8, lossy; T3c) — tried for Q8_0 prefill
-    // batches; its verdict requires beating the f32 batched path on-device,
-    // so when on it is the fastest Q8_0 prefill path. A miss falls through to
-    // the batched matvec below. K % 32 (per the kernel).
-    if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
-        && q8_0_w8a8_tc_enabled()
-        && n >= 16
-        && k % 32 == 0
-        && try_gemm_q8_0_w8a8_tc_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
-    {
-        return true;
-    }
-    // Q8_0 f32-reuse prefill GEMM (bit-exact, LOSSLESS) — the lossless
-    // fallback below the lossy int8-TC GEMM: fixes the O(M·K·N) weight
-    // re-streaming of the batched matvec for Q8_0 when the TC GEMM is off.
-    if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
-        && q8_0_gemm_f32_enabled()
-        && n >= 16
-        && k % 32 == 0
-        && try_gemm_q8_0_f32_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
-    {
-        return true;
-    }
-    // Q6_K prefill GEMM via Q6_K→Q8_0 re-quant + the Q8_0 int8-TC 64x128 GEMM.
-    // Q6_K has no native TC GEMM, so without this its tensors (ffn_down, attn_v
-    // in Q4_K_M) fall to the slow re-streaming batched matvec below — ncu
-    // measured that at ~87% of the 4B prefill. A miss falls through.
-    if matches!(ck_kind, ck::CudaPackedKind::Q6_K)
-        && q6_k_via_q8_0_tc_enabled()
-        && n >= 16
-        && k % 256 == 0
-        && try_gemm_q6_k_via_q8_0_batched(device, wb.as_ptr() as usize, wb, x, out, m, k, n)
-    {
-        return true;
-    }
-    try_matvec_packed_cuda_batched(device, ck_kind, wb.as_ptr() as usize, wb, x, out, m, k, n)
+    let Some(cache) = cuda_cache_for(device) else {
+        return false;
+    };
+    let Ok(mut guard) = cache.lock() else {
+        return false;
+    };
+    sync_cuda_prefill_flags(&mut guard);
+    guard.matvec_packed_batched(ck_kind, wb.as_ptr() as usize, wb, x, out, m, k, n)
 }
 
 /// Batched analogue of [`try_matvec_tensor_usm_f32`] — computes
@@ -22510,7 +20146,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
                     && out.len() == n * m
                     && matvec_above_min_flops(2u64 * n as u64 * m as u64 * k as u64)
                 {
-                    if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
+                    if let Some(ck_kind) = dtype_to_packed_kind(w.dtype) {
                         if cuda_batched_ladder(
                             t.device_index,
                             ck_kind,
@@ -22560,63 +20196,17 @@ pub fn try_matvec_tensor_batched_usm_f32(
     {
         if let Some((rustllama_tensor::DeviceBackend::Cuda, _dev)) = w.storage.device_backend() {
             if let Some(dptr) = w.storage.device_ptr() {
-                if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
+                if let Some(ck_kind) = dtype_to_packed_kind(w.dtype) {
                     let w_nbytes = w.storage.len_bytes();
                     let dptr = dptr as *const core::ffi::c_void;
-                    let q4k = matches!(ck_kind, ck::CudaPackedKind::Q4_K);
-                    // Q4_K prefill, same order as the uploading arm:
-                    //   1. lossy int8 W8A8 TC GEMM (where its verdict/perf gate
-                    //      passed — the fastest Q4_K prefill),
-                    //   2. bit-exact f32 weight-reuse GEMM,
-                    //   3. plain batched matvec (any format).
-                    // So a promoted Q4_K expert gets the SAME fast prefill path a
-                    // non-promoted one would, minus the re-upload. A miss at each
-                    // step falls through.
-                    // SAFETY: the Device(Cuda) allocation backing `w` outlives
-                    // this call; `len_bytes()` is its true length.
-                    if q4k
-                        && q4k_w8a8_tc_enabled()
-                        && n >= 16
-                        && k % 256 == 0
-                        && unsafe {
-                            try_gemm_q4k_w8a8_tc_batched_dev_resident(
-                                dptr, w_nbytes, x, out, m, k, n,
-                            )
-                        }
-                    {
-                        return true;
-                    }
-                    // SAFETY: as above.
-                    if q4k
-                        && q4k_gemm_f32_enabled()
-                        && n >= 16
-                        && k % 256 == 0
-                        && unsafe {
-                            try_gemm_q4k_f32_batched_dev_resident(dptr, w_nbytes, x, out, m, k, n)
-                        }
-                    {
-                        return true;
-                    }
-                    // Promoted Q8_0 expert → the lossless f32-reuse GEMM
-                    // dev-resident (there is no Q8_0 TC dev-resident path; the f32
-                    // GEMM is the fast lossless Q8_0 prefill). Verdict-gated,
-                    // fail-closed. SAFETY: as above.
-                    if matches!(ck_kind, ck::CudaPackedKind::Q8_0)
-                        && q8_0_gemm_f32_enabled()
-                        && n >= 16
-                        && k % 32 == 0
-                        && unsafe {
-                            try_gemm_q8_0_f32_batched_dev_resident(dptr, w_nbytes, x, out, m, k, n)
-                        }
-                    {
-                        return true;
-                    }
                     // Tensor-core prefill GEMMs for the TC formats, same gates +
                     // order as the uploading arm — so a promoted NVFP4/MXFP4/
                     // MXFP8/MXFP6 expert on a GPU-placed layer keeps its TC GEMM
                     // (closes the last batched tradeoff). All verdict-gated
                     // (fail-closed) + batch-gated (n>=16); a miss falls through
-                    // to the plain batched matvec. SAFETY: as above.
+                    // to the cache's batched routing below. SAFETY (each call): the
+                    // Device(Cuda) allocation backing `w` outlives this call;
+                    // `len_bytes()` is its true length.
                     if n >= 16 {
                         if let Some(tc_kind) = dtype_to_fp4_tc_kind(w.dtype) {
                             if fp4_tc_enabled()
@@ -22664,7 +20254,11 @@ pub fn try_matvec_tensor_batched_usm_f32(
                             return true;
                         }
                     }
-                    // SAFETY: as above.
+                    // The cache's batched routing — the prefill GEMMs for the weight's kind
+                    // (Q4_K / Q5_K / Q5_0 / Q8_0 f32 / the raw-block int8 formats; not the
+                    // two that keep a repacked copy), then the batched matvec — so a
+                    // promoted expert gets the same prefill a non-promoted one would, minus
+                    // the re-upload. SAFETY: as the TC GEMMs above.
                     if unsafe {
                         try_matvec_packed_cuda_batched_dev_resident(
                             ck_kind, dptr, w_nbytes, x, out, m, k, n,
@@ -22820,7 +20414,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
         && matvec_above_min_flops(2u64 * n as u64 * m as u64 * k as u64)
         && !plan_routes_off_default(&w.name)
     {
-        if let Some(ck_kind) = dtype_to_cuda_kind(w.dtype) {
+        if let Some(ck_kind) = dtype_to_packed_kind(w.dtype) {
             if cuda_batched_ladder(CUDA_DEFAULT_DEVICE, ck_kind, as_bytes(w), x, out, m, k, n) {
                 return true;
             }
@@ -22838,7 +20432,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
         && out.len() == n * m
         && matvec_above_min_flops(2u64 * n as u64 * m as u64 * k as u64)
     {
-        if let Some(mk_kind) = dtype_to_mlx_kind(w.dtype) {
+        if let Some(mk_kind) = dtype_to_packed_kind(w.dtype) {
             let wb = as_bytes(w);
             if try_matvec_packed_mlx_batched(mk_kind, wb.as_ptr() as usize, wb, x, out, m, k, n) {
                 return true;
@@ -22984,372 +20578,394 @@ pub fn try_matvec_tensor_batched_usm_f32(
         };
         let x_ptr = ctx.matvec_x_f32.as_ref().unwrap().as_ptr();
         let out_ptr = ctx.matvec_out_f32.as_mut().unwrap().as_mut_ptr();
+        // The prefill block's int8 GEMM where this format's W8A8 verdict is on (the f32
+        // entries below run the block's tiled GEMM): the host path — every per-layer
+        // forward's prefill projections, a pipeline stage's — now takes the block's whole
+        // ladder, not just its f32 half.
+        let w8_code = sycl_block_weight_code(w.dtype)
+            .map(|(c, _)| c)
+            .filter(|&c| sycl_prefill_w8a8_codes() & (1u32 << c) != 0);
+        // SAFETY: all USM pointers on `stream`; sizes validated above; the call waits.
+        let w8_done = w8_code.is_some_and(|c| unsafe {
+            sk::batched_gemm_w8a8_usm_raw(
+                &*stream_raw,
+                c,
+                w_ptr,
+                x_ptr,
+                out_ptr,
+                m as u32,
+                k as u32,
+                n as u32,
+            )
+            .unwrap_or(false)
+        });
         // Batched reuses the single-row kernel's tuned LWS — the M-dim
         // work distribution per work-group is identical (each work-item
         // still produces one output row), so the LWS sweet spot is
         // (M, K)-driven and doesn't shift with N. Avoids a parallel
         // batched-only cache.
-        let ok = match kind {
-            // SAFETY: all USM pointers on `stream`; sizes validated
-            // above; the kernel `.wait()`s before returning.
-            PackedMatvecKind::Q8_0 => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q8_0_PACKED_USM, m, k);
-                sk::matvec_q8_0_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q4_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q4K_PACKED_USM, m, k);
-                sk::matvec_q4_k_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q5_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q5K_PACKED_USM, m, k);
-                sk::matvec_q5_k_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            // F4 follow-up: batched IQ4_NL / IQ4_XS prefill kernels.
-            // Same M/K/N shape as the K-family batched matvecs.
-            PackedMatvecKind::IQ4_NL => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM, m, k);
-                sk::matvec_iq4_nl_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ4_XS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM, m, k);
-                sk::matvec_iq4_xs_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            // Q4_0 batched prefill (no dedicated tuner LWS key yet → 0 = the
-            // kernel's RSL_LWS default); same per-row work distribution as the
-            // single-row q4_0 decode kernel.
-            PackedMatvecKind::Q4_0 => unsafe {
-                sk::matvec_q4_0_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q6_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q6K_PACKED_USM, m, k);
-                sk::matvec_q6_k_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            // G1: IQ-quant + PTQ1_0 batched USM kernels — same
-            // arithmetic as the single-row paths above, just iterating
-            // over N input activations in one kernel launch. With the
-            // dtype→kind gate above now mapping these 8 formats (see the
-            // note there), batched PREFILL reaches these GPU arms, so
-            // the prior GPU-decode / CPU-prefill asymmetry is closed for
-            // every packed format — not just the K-quants.
-            PackedMatvecKind::PTQ1_0 => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
-                sk::matvec_ptq1_0_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ1_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_S_PACKED_USM, m, k);
-                sk::matvec_iq1_s_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_XXS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM, m, k);
-                sk::matvec_iq2_xxs_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ1_M => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_M_PACKED_USM, m, k);
-                sk::matvec_iq1_m_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_XS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM, m, k);
-                sk::matvec_iq2_xs_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_S_PACKED_USM, m, k);
-                sk::matvec_iq2_s_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ3_XXS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM, m, k);
-                sk::matvec_iq3_xxs_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ3_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_S_PACKED_USM, m, k);
-                sk::matvec_iq3_s_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            // The remaining CPU-parity + MX packed formats: batched prefill
-            // twins of the single-row decode kernels above. None has a
-            // dedicated tuner LWS key (same as their single-row arms), so they
-            // pass lws=0 = the kernel's RSL_LWS default. With the dtype gate
-            // above now mapping these, batched PREFILL reaches the GPU for every
-            // packed format — the GPU-decode / CPU-prefill asymmetry is closed.
-            PackedMatvecKind::Q5_0 => unsafe {
-                sk::matvec_q5_0_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q4_1 => unsafe {
-                sk::matvec_q4_1_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q5_1 => unsafe {
-                sk::matvec_q5_1_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q2_K => unsafe {
-                sk::matvec_q2_k_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q3_K => unsafe {
-                sk::matvec_q3_k_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q8_K => unsafe {
-                sk::matvec_q8_k_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::PQ2_0 => unsafe {
-                sk::matvec_pq2_0_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Mxfp4 => unsafe {
-                sk::matvec_mxfp4_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Mxfp6 => unsafe {
-                sk::matvec_mxfp6_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Mxfp8 => unsafe {
-                sk::matvec_mxfp8_packed_f32_batched_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    n as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-        };
+        let ok = w8_done
+            || match kind {
+                // SAFETY: all USM pointers on `stream`; sizes validated
+                // above; the kernel `.wait()`s before returning.
+                PackedMatvecKind::Q8_0 => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q8_0_PACKED_USM, m, k);
+                    sk::matvec_q8_0_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q4_K => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q4K_PACKED_USM, m, k);
+                    sk::matvec_q4_k_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q5_K => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q5K_PACKED_USM, m, k);
+                    sk::matvec_q5_k_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                // F4 follow-up: batched IQ4_NL / IQ4_XS prefill kernels.
+                // Same M/K/N shape as the K-family batched matvecs.
+                PackedMatvecKind::IQ4_NL => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM, m, k);
+                    sk::matvec_iq4_nl_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ4_XS => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM, m, k);
+                    sk::matvec_iq4_xs_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                // Q4_0 batched prefill (no dedicated tuner LWS key yet → 0 = the
+                // kernel's RSL_LWS default); same per-row work distribution as the
+                // single-row q4_0 decode kernel.
+                PackedMatvecKind::Q4_0 => unsafe {
+                    sk::matvec_q4_0_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q6_K => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q6K_PACKED_USM, m, k);
+                    sk::matvec_q6_k_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                // G1: IQ-quant + PTQ1_0 batched USM kernels — same
+                // arithmetic as the single-row paths above, just iterating
+                // over N input activations in one kernel launch. With the
+                // dtype→kind gate above now mapping these 8 formats (see the
+                // note there), batched PREFILL reaches these GPU arms, so
+                // the prior GPU-decode / CPU-prefill asymmetry is closed for
+                // every packed format — not just the K-quants.
+                PackedMatvecKind::PTQ1_0 => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
+                    sk::matvec_ptq1_0_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ1_S => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_S_PACKED_USM, m, k);
+                    sk::matvec_iq1_s_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ2_XXS => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM, m, k);
+                    sk::matvec_iq2_xxs_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ1_M => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_M_PACKED_USM, m, k);
+                    sk::matvec_iq1_m_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ2_XS => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM, m, k);
+                    sk::matvec_iq2_xs_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ2_S => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_S_PACKED_USM, m, k);
+                    sk::matvec_iq2_s_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ3_XXS => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM, m, k);
+                    sk::matvec_iq3_xxs_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::IQ3_S => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_S_PACKED_USM, m, k);
+                    sk::matvec_iq3_s_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                // The remaining CPU-parity + MX packed formats: batched prefill
+                // twins of the single-row decode kernels above. None has a
+                // dedicated tuner LWS key (same as their single-row arms), so they
+                // pass lws=0 = the kernel's RSL_LWS default. With the dtype gate
+                // above now mapping these, batched PREFILL reaches the GPU for every
+                // packed format — the GPU-decode / CPU-prefill asymmetry is closed.
+                PackedMatvecKind::Q5_0 => unsafe {
+                    sk::matvec_q5_0_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q4_1 => unsafe {
+                    sk::matvec_q4_1_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q5_1 => unsafe {
+                    sk::matvec_q5_1_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q2_K => unsafe {
+                    sk::matvec_q2_k_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q3_K => unsafe {
+                    sk::matvec_q3_k_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q8_K => unsafe {
+                    sk::matvec_q8_k_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::PQ2_0 => unsafe {
+                    sk::matvec_pq2_0_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Mxfp4 => unsafe {
+                    sk::matvec_mxfp4_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Mxfp6 => unsafe {
+                    sk::matvec_mxfp6_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Mxfp8 => unsafe {
+                    sk::matvec_mxfp8_packed_f32_batched_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+            };
         note_packed_kind_result(kind, ok);
         if !ok {
             log_matvec_batched_skip_once("kernel call returned Err");
@@ -23818,12 +21434,7 @@ fn try_flash_attn_prefill_usm_quant(
     })
 }
 
-/// Try to run F32 KV flash-attention PREFILL on the native CUDA backend.
-/// Same public signature as [`try_flash_attn_prefill_usm_f32`]. `k` / `v`
-/// are the full f32 slab `[n_kv_heads, max_ctx, head_dim]` the caller
-/// already holds; the whole slab + Q are uploaded and the kernel walks each
-/// query's causal window. `true` iff the GPU produced `out`; else the
-/// combinator falls through to SYCL / CPU.
+/// [`dev_attn::flash_attn_prefill_f32`] on CUDA.
 #[allow(clippy::too_many_arguments)]
 pub fn try_flash_attn_prefill_cuda_f32(
     q: &[f32],
@@ -23840,150 +21451,23 @@ pub fn try_flash_attn_prefill_cuda_f32(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !cuda_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || max_ctx == 0 || n_new == 0 {
-        return false;
-    }
-    if n_heads % n_kv_heads != 0 || kv_len_base + n_new > max_ctx {
-        return false;
-    }
-    let need_q = n_new * n_heads * head_dim;
-    let need_kv = n_kv_heads * max_ctx * head_dim;
-    if q.len() != need_q || k.len() != need_kv || v.len() != need_kv || out.len() != need_q {
-        return false;
-    }
-    let mirror_bytes = need_kv * 4;
-    let q_bytes = need_q * 4;
-    let out_bytes = need_q * 4;
-    // Drain any stale per-thread CUDA last-error before this path's launches so a
-    // bad-ordinal latch from an earlier enumeration probe on this (paged) worker
-    // thread can't surface misattributed at our post-launch check → a spurious
-    // "invalid device ordinal" + a needless fallback. (Fail-soft either way.)
-    ck::clear_last_error();
-    CUDA_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        // Prefill runs before any decode, so the context is normally None
-        // here. Build a minimal one (n_layers = 1: prefill never indexes
-        // the per-layer decode shadows) purely to own a stream + the shared
-        // prefill scratch. A later decode with the real per-model config
-        // rebuilds harmlessly (prefill's scratch is done with by then).
-        if slot.is_none() {
-            *slot = CudaAttnContext::try_new(CudaAttnConfig {
-                n_layers: 1,
-                n_heads: n_heads as u32,
-                n_kv_heads: n_kv_heads as u32,
-                head_dim: head_dim as u32,
-                max_ctx: max_ctx as u32,
-            });
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("cuda ctx just built");
-        if !ensure_cuda_dev(&mut ctx.dev_prefill_k, &ctx.stream, mirror_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_prefill_v, &ctx.stream, mirror_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_prefill_q, &ctx.stream, q_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_prefill_out, &ctx.stream, out_bytes)
-        {
-            return false;
-        }
-        // A3: upload ONLY the valid [0, kv_len) positions of each kv-head, not
-        // the whole `max_ctx`-strided cache slab (`k`/`v` are the KvCache F32
-        // backing store, laid out `[n_kv_heads, max_ctx, head_dim]`, valid only
-        // up to `kv_len_base + n_new`). The flash-prefill kernel reads each
-        // query's causal window ⊆ [0, kv_len), so the tail [kv_len, max_ctx) is
-        // never read on-device — leaving it stale is bit-exact in the output.
-        // For a short prompt on a large-ctx model (256 tokens, 32768 ctx) this
-        // cuts the per-layer H2D transfer ~100×. The device buffer stays
-        // `mirror_bytes` (full max_ctx) so the kernel's `max_ctx`-stride
-        // indexing is unchanged; only the copied range shrinks.
-        let kv_len = kv_len_base + n_new;
-        let head_stride = max_ctx * head_dim; // f32 elems per kv-head
-        let valid_elems = kv_len * head_dim; // valid f32 elems per kv-head
-        {
-            let buf = ctx.dev_prefill_k.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * head_stride;
-                let src = &k[base..base + valid_elems];
-                let s: &[u8] = unsafe {
-                    std::slice::from_raw_parts(src.as_ptr() as *const u8, valid_elems * 4)
-                };
-                if buf.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-        }
-        {
-            let buf = ctx.dev_prefill_v.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * head_stride;
-                let src = &v[base..base + valid_elems];
-                let s: &[u8] = unsafe {
-                    std::slice::from_raw_parts(src.as_ptr() as *const u8, valid_elems * 4)
-                };
-                if buf.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-        }
-        {
-            let s: &[u8] = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx
-                .dev_prefill_q
-                .as_mut()
-                .unwrap()
-                .copy_from_host(s)
-                .is_err()
-            {
-                return false;
-            }
-        }
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_prefill_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_prefill_k.as_ref().unwrap().as_ptr() as *const f32;
-        let v_ptr = ctx.dev_prefill_v.as_ref().unwrap().as_ptr() as *const f32;
-        let out_ptr = ctx.dev_prefill_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        // SAFETY: live device pointers on `stream`, sized above; the wrapper
-        // synchronizes before returning so the read-back doesn't race.
-        let launched = unsafe {
-            ck::flash_attn_prefill_f32(
-                stream,
-                q_ptr,
-                k_ptr,
-                v_ptr,
-                out_ptr,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                max_ctx,
-                kv_len_base,
-                n_new,
-                window as i32,
-                softcap,
-            )
-        }
-        .is_ok();
-        if !launched || ck::consume_error_count() != 0 {
-            return false;
-        }
-        let out_b: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes) };
-        ctx.dev_prefill_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_b)
-            .is_ok()
-    })
+    dev_attn::flash_attn_prefill_f32::<dev_attn::CudaAttn>(
+        q,
+        k,
+        v,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+        window,
+        softcap,
+    )
 }
 
-/// Shared body for every native-CUDA quantized-KV prefill helper. Mirrors
-/// [`try_flash_attn_prefill_usm_quant`] (packed slab in, f32 out) but
-/// uploads to device scratch instead of USM-shared. `k_packed` / `v_packed`
-/// are the packed slab bytes; `k_scales` / `v_scales` the per-row f32
-/// scales (empty for scale-embedded formats). `true` iff the GPU produced
-/// `out`.
+/// [`dev_attn::flash_attn_prefill_quant`] on CUDA.
 #[allow(clippy::too_many_arguments)]
 fn try_flash_attn_prefill_cuda_quant(
     fmt: QuantKv,
@@ -24005,290 +21489,26 @@ fn try_flash_attn_prefill_cuda_quant(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !cuda_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || max_ctx == 0 || n_new == 0 {
-        return false;
-    }
-    if n_heads % n_kv_heads != 0 || kv_len_base + n_new > max_ctx {
-        return false;
-    }
-    let ok_shape = match fmt {
-        QuantKv::Q4_0 => head_dim % 32 == 0,
-        QuantKv::Q8_0 => true,
-        QuantKv::Nvfp4 => head_dim % 16 == 0,
-        QuantKv::Tq { bits } => matches!(bits, 1 | 2 | 4 | 8) && head_dim.is_power_of_two(),
-        QuantKv::Mxfp4 | QuantKv::Mxfp6 | QuantKv::Mxfp8 => head_dim % 32 == 0,
-    };
-    if !ok_shape {
-        return false;
-    }
-    let bytes_per_row = fmt.bytes_per_row(head_dim);
-    let need_q = n_new * n_heads * head_dim;
-    let need_kv = n_kv_heads * max_ctx * bytes_per_row;
-    let need_scales = n_kv_heads * max_ctx;
-    let has_scales = fmt.has_scales();
-    if q.len() != need_q
-        || k_packed.len() != need_kv
-        || v_packed.len() != need_kv
-        || out.len() != need_q
-    {
-        return false;
-    }
-    if has_scales && (k_scales.len() != need_scales || v_scales.len() != need_scales) {
-        return false;
-    }
-    let q_bytes = need_q * 4;
-    let out_bytes = need_q * 4;
-    let scales_bytes = need_scales * 4;
-    // See the f32 twin: drain a stale bad-ordinal latch so it isn't misattributed
-    // to this path's post-launch check (fail-soft either way).
-    ck::clear_last_error();
-    CUDA_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = CudaAttnContext::try_new(CudaAttnConfig {
-                n_layers: 1,
-                n_heads: n_heads as u32,
-                n_kv_heads: n_kv_heads as u32,
-                head_dim: head_dim as u32,
-                max_ctx: max_ctx as u32,
-            });
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("cuda ctx just built");
-        if !ensure_cuda_dev(&mut ctx.dev_prefill_k, &ctx.stream, need_kv)
-            || !ensure_cuda_dev(&mut ctx.dev_prefill_v, &ctx.stream, need_kv)
-            || !ensure_cuda_dev(&mut ctx.dev_prefill_q, &ctx.stream, q_bytes)
-            || !ensure_cuda_dev(&mut ctx.dev_prefill_out, &ctx.stream, out_bytes)
-        {
-            return false;
-        }
-        if has_scales
-            && (!ensure_cuda_dev(&mut ctx.dev_prefill_k_scales, &ctx.stream, scales_bytes)
-                || !ensure_cuda_dev(&mut ctx.dev_prefill_v_scales, &ctx.stream, scales_bytes))
-        {
-            return false;
-        }
-        // A3: upload ONLY the valid [0, kv_len) positions of each kv-head (packed
-        // rows + their per-row scales), not the whole max_ctx-strided slab. Every
-        // quant flash-prefill kernel reads K/V only within [t_start, kv_len_for_q)
-        // ⊆ [0, kv_len) (the packed + TQ kernels bound the t-loop at kv_len_for_q),
-        // so the stale tail is never dequantized — bit-exact in the output. Cuts
-        // the per-layer H2D the same way the f32 path does on a short prompt /
-        // large-ctx model. Device buffers stay full-size (max_ctx stride) so the
-        // kernels' `kv_h * max_ctx + t` indexing is unchanged. `k_packed` etc. are
-        // caller-owned slices, so there is no aliasing with the device buffers.
-        let kv_len = kv_len_base + n_new;
-        {
-            let kb = ctx.dev_prefill_k.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx * bytes_per_row;
-                let len = kv_len * bytes_per_row;
-                if kb
-                    .copy_from_host_at(base, &k_packed[base..base + len])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        {
-            let vb = ctx.dev_prefill_v.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx * bytes_per_row;
-                let len = kv_len * bytes_per_row;
-                if vb
-                    .copy_from_host_at(base, &v_packed[base..base + len])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        if has_scales {
-            let ks = ctx.dev_prefill_k_scales.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx; // f32 scales, one per position
-                let src = &k_scales[base..base + kv_len];
-                let s: &[u8] =
-                    unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, kv_len * 4) };
-                if ks.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-            let vs = ctx.dev_prefill_v_scales.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx;
-                let src = &v_scales[base..base + kv_len];
-                let s: &[u8] =
-                    unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, kv_len * 4) };
-                if vs.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-        }
-        {
-            let s: &[u8] = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx
-                .dev_prefill_q
-                .as_mut()
-                .unwrap()
-                .copy_from_host(s)
-                .is_err()
-            {
-                return false;
-            }
-        }
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_prefill_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_prefill_k.as_ref().unwrap().as_ptr();
-        let v_ptr = ctx.dev_prefill_v.as_ref().unwrap().as_ptr();
-        let out_ptr = ctx.dev_prefill_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        let (ks_ptr, vs_ptr) = if has_scales {
-            (
-                ctx.dev_prefill_k_scales.as_ref().unwrap().as_ptr() as *const f32,
-                ctx.dev_prefill_v_scales.as_ref().unwrap().as_ptr() as *const f32,
-            )
-        } else {
-            (std::ptr::null::<f32>(), std::ptr::null::<f32>())
-        };
-        // SAFETY: live device pointers on `stream`, sized above; the
-        // wrappers synchronize before returning.
-        let launched = unsafe {
-            match fmt {
-                QuantKv::Q4_0 => ck::flash_attn_prefill_q4_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Q8_0 => ck::flash_attn_prefill_q8_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Nvfp4 => ck::flash_attn_prefill_nvfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Tq { bits } => ck::flash_attn_prefill_tq(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    bits as u32,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp4 => ck::flash_attn_prefill_mxfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp6 => ck::flash_attn_prefill_mxfp6(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp8 => ck::flash_attn_prefill_mxfp8(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-            }
-        }
-        .is_ok();
-        if !launched || ck::consume_error_count() != 0 {
-            return false;
-        }
-        let out_b: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes) };
-        ctx.dev_prefill_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_b)
-            .is_ok()
-    })
+    dev_attn::flash_attn_prefill_quant::<dev_attn::CudaAttn>(
+        fmt,
+        q,
+        k_packed,
+        v_packed,
+        k_scales,
+        v_scales,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+        window,
+        softcap,
+    )
 }
 
-/// F32 KV flash-attention prefill on the native MLX backend. Mirror of
-/// [`try_flash_attn_prefill_cuda_f32`] over the `mk::` API. `true` iff the
-/// GPU produced `out`.
+/// [`dev_attn::flash_attn_prefill_f32`] on Metal/MLX.
 #[allow(clippy::too_many_arguments)]
 pub fn try_flash_attn_prefill_mlx_f32(
     q: &[f32],
@@ -24305,139 +21525,23 @@ pub fn try_flash_attn_prefill_mlx_f32(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !mlx_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || max_ctx == 0 || n_new == 0 {
-        return false;
-    }
-    if n_heads % n_kv_heads != 0 || kv_len_base + n_new > max_ctx {
-        return false;
-    }
-    let need_q = n_new * n_heads * head_dim;
-    let need_kv = n_kv_heads * max_ctx * head_dim;
-    if q.len() != need_q || k.len() != need_kv || v.len() != need_kv || out.len() != need_q {
-        return false;
-    }
-    let mirror_bytes = need_kv * 4;
-    let q_bytes = need_q * 4;
-    let out_bytes = need_q * 4;
-    MLX_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        // Prefill runs before any decode, so the context is normally None
-        // here. Build a minimal one (n_layers = 1: prefill never indexes the
-        // per-layer decode shadows) purely to own a stream + prefill scratch.
-        if slot.is_none() {
-            *slot = MlxAttnContext::try_new(MlxAttnConfig {
-                n_layers: 1,
-                n_heads: n_heads as u32,
-                n_kv_heads: n_kv_heads as u32,
-                head_dim: head_dim as u32,
-                max_ctx: max_ctx as u32,
-            });
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("mlx ctx just built");
-        if !ensure_mlx_dev(&mut ctx.dev_prefill_k, &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_prefill_v, &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_prefill_q, &ctx.stream, q_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_prefill_out, &ctx.stream, out_bytes)
-        {
-            return false;
-        }
-        // A3 (MLX twin): upload ONLY the valid [0, kv_len) positions of each
-        // kv-head, not the whole max_ctx-strided slab. Every MLX flash-prefill
-        // kernel bounds its t-loop at kv_len_for_q = kv_len_base + q_pos + 1 ≤
-        // kv_len (rsl_mlx.metal), so the tail is never read — bit-exact. On
-        // Apple unified memory the win is smaller (intra-RAM memcpy, not PCIe)
-        // but it still copies less. Device buffer stays full max_ctx so the
-        // kernel's stride indexing is unchanged.
-        let kv_len = kv_len_base + n_new;
-        let head_stride = max_ctx * head_dim; // f32 elems per kv-head
-        let valid_elems = kv_len * head_dim; // valid f32 elems per kv-head
-        {
-            let buf = ctx.dev_prefill_k.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * head_stride;
-                let src = &k[base..base + valid_elems];
-                let s: &[u8] = unsafe {
-                    std::slice::from_raw_parts(src.as_ptr() as *const u8, valid_elems * 4)
-                };
-                if buf.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-        }
-        {
-            let buf = ctx.dev_prefill_v.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * head_stride;
-                let src = &v[base..base + valid_elems];
-                let s: &[u8] = unsafe {
-                    std::slice::from_raw_parts(src.as_ptr() as *const u8, valid_elems * 4)
-                };
-                if buf.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-        }
-        {
-            let s: &[u8] = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx
-                .dev_prefill_q
-                .as_mut()
-                .unwrap()
-                .copy_from_host(s)
-                .is_err()
-            {
-                return false;
-            }
-        }
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_prefill_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_prefill_k.as_ref().unwrap().as_ptr() as *const f32;
-        let v_ptr = ctx.dev_prefill_v.as_ref().unwrap().as_ptr() as *const f32;
-        let out_ptr = ctx.dev_prefill_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        // SAFETY: live device pointers on `stream`, sized above; the wrapper
-        // synchronizes before returning so the read-back doesn't race.
-        let launched = unsafe {
-            mk::flash_attn_prefill_f32(
-                stream,
-                q_ptr,
-                k_ptr,
-                v_ptr,
-                out_ptr,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                max_ctx,
-                kv_len_base,
-                n_new,
-                window as i32,
-                softcap,
-            )
-        }
-        .is_ok();
-        if !launched || mk::consume_error_count() != 0 {
-            return false;
-        }
-        let out_b: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes) };
-        ctx.dev_prefill_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_b)
-            .is_ok()
-    })
+    dev_attn::flash_attn_prefill_f32::<dev_attn::MlxAttn>(
+        q,
+        k,
+        v,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+        window,
+        softcap,
+    )
 }
 
-/// Shared body for every native-MLX quantized-KV prefill helper. Mirror of
-/// [`try_flash_attn_prefill_cuda_quant`] over the `mk::` API. `k_packed` /
-/// `v_packed` are the packed slab bytes; `k_scales` / `v_scales` the per-row
-/// f32 scales (empty for scale-embedded formats). `true` iff the GPU
-/// produced `out`.
+/// [`dev_attn::flash_attn_prefill_quant`] on Metal/MLX.
 #[allow(clippy::too_many_arguments)]
 fn try_flash_attn_prefill_mlx_quant(
     fmt: QuantKv,
@@ -24459,280 +21563,23 @@ fn try_flash_attn_prefill_mlx_quant(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if !mlx_active() || !gpu_active_for_current_layer() {
-        return false;
-    }
-    if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || max_ctx == 0 || n_new == 0 {
-        return false;
-    }
-    if n_heads % n_kv_heads != 0 || kv_len_base + n_new > max_ctx {
-        return false;
-    }
-    let ok_shape = match fmt {
-        QuantKv::Q4_0 => head_dim % 32 == 0,
-        QuantKv::Q8_0 => true,
-        QuantKv::Nvfp4 => head_dim % 16 == 0,
-        QuantKv::Tq { bits } => matches!(bits, 1 | 2 | 4 | 8) && head_dim.is_power_of_two(),
-        QuantKv::Mxfp4 | QuantKv::Mxfp6 | QuantKv::Mxfp8 => head_dim % 32 == 0,
-    };
-    if !ok_shape {
-        return false;
-    }
-    let bytes_per_row = fmt.bytes_per_row(head_dim);
-    let need_q = n_new * n_heads * head_dim;
-    let need_kv = n_kv_heads * max_ctx * bytes_per_row;
-    let need_scales = n_kv_heads * max_ctx;
-    let has_scales = fmt.has_scales();
-    if q.len() != need_q
-        || k_packed.len() != need_kv
-        || v_packed.len() != need_kv
-        || out.len() != need_q
-    {
-        return false;
-    }
-    if has_scales && (k_scales.len() != need_scales || v_scales.len() != need_scales) {
-        return false;
-    }
-    let q_bytes = need_q * 4;
-    let out_bytes = need_q * 4;
-    let scales_bytes = need_scales * 4;
-    MLX_ATTN.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = MlxAttnContext::try_new(MlxAttnConfig {
-                n_layers: 1,
-                n_heads: n_heads as u32,
-                n_kv_heads: n_kv_heads as u32,
-                head_dim: head_dim as u32,
-                max_ctx: max_ctx as u32,
-            });
-            if slot.is_none() {
-                return false;
-            }
-        }
-        let ctx = slot.as_mut().expect("mlx ctx just built");
-        if !ensure_mlx_dev(&mut ctx.dev_prefill_k, &ctx.stream, need_kv)
-            || !ensure_mlx_dev(&mut ctx.dev_prefill_v, &ctx.stream, need_kv)
-            || !ensure_mlx_dev(&mut ctx.dev_prefill_q, &ctx.stream, q_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_prefill_out, &ctx.stream, out_bytes)
-        {
-            return false;
-        }
-        if has_scales
-            && (!ensure_mlx_dev(&mut ctx.dev_prefill_k_scales, &ctx.stream, scales_bytes)
-                || !ensure_mlx_dev(&mut ctx.dev_prefill_v_scales, &ctx.stream, scales_bytes))
-        {
-            return false;
-        }
-        // A3 (MLX twin): upload only the valid [0, kv_len) positions of each
-        // kv-head (packed rows + per-row scales), not the whole max_ctx-strided
-        // slab. Every MLX quant flash-prefill kernel bounds its t-loop at
-        // kv_len_for_q ≤ kv_len (rsl_mlx.metal), so the stale tail is never
-        // dequantized — bit-exact. Device buffers stay full max_ctx stride so
-        // the kernels' `kv_h * max_ctx + t` indexing is unchanged. `k_packed`
-        // etc. are caller-owned slices (no aliasing with the device buffers).
-        let kv_len = kv_len_base + n_new;
-        {
-            let kb = ctx.dev_prefill_k.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx * bytes_per_row;
-                let len = kv_len * bytes_per_row;
-                if kb
-                    .copy_from_host_at(base, &k_packed[base..base + len])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        {
-            let vb = ctx.dev_prefill_v.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx * bytes_per_row;
-                let len = kv_len * bytes_per_row;
-                if vb
-                    .copy_from_host_at(base, &v_packed[base..base + len])
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        if has_scales {
-            let ks = ctx.dev_prefill_k_scales.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx; // f32 scales, one per position
-                let src = &k_scales[base..base + kv_len];
-                let s: &[u8] =
-                    unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, kv_len * 4) };
-                if ks.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-            let vs = ctx.dev_prefill_v_scales.as_mut().unwrap();
-            for h in 0..n_kv_heads {
-                let base = h * max_ctx;
-                let src = &v_scales[base..base + kv_len];
-                let s: &[u8] =
-                    unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, kv_len * 4) };
-                if vs.copy_from_host_at(base * 4, s).is_err() {
-                    return false;
-                }
-            }
-        }
-        {
-            let s: &[u8] = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q_bytes) };
-            if ctx
-                .dev_prefill_q
-                .as_mut()
-                .unwrap()
-                .copy_from_host(s)
-                .is_err()
-            {
-                return false;
-            }
-        }
-        let stream = &ctx.stream;
-        let q_ptr = ctx.dev_prefill_q.as_ref().unwrap().as_ptr() as *const f32;
-        let k_ptr = ctx.dev_prefill_k.as_ref().unwrap().as_ptr();
-        let v_ptr = ctx.dev_prefill_v.as_ref().unwrap().as_ptr();
-        let out_ptr = ctx.dev_prefill_out.as_mut().unwrap().as_mut_ptr() as *mut f32;
-        let (ks_ptr, vs_ptr) = if has_scales {
-            (
-                ctx.dev_prefill_k_scales.as_ref().unwrap().as_ptr() as *const f32,
-                ctx.dev_prefill_v_scales.as_ref().unwrap().as_ptr() as *const f32,
-            )
-        } else {
-            (std::ptr::null::<f32>(), std::ptr::null::<f32>())
-        };
-        // SAFETY: live device pointers on `stream`, sized above; the wrappers
-        // synchronize before returning.
-        let launched = unsafe {
-            match fmt {
-                QuantKv::Q4_0 => mk::flash_attn_prefill_q4_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Q8_0 => mk::flash_attn_prefill_q8_0(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Nvfp4 => mk::flash_attn_prefill_nvfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Tq { bits } => mk::flash_attn_prefill_tq(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    ks_ptr,
-                    vs_ptr,
-                    bits as u32,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp4 => mk::flash_attn_prefill_mxfp4(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp6 => mk::flash_attn_prefill_mxfp6(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-                QuantKv::Mxfp8 => mk::flash_attn_prefill_mxfp8(
-                    stream,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    out_ptr,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window as i32,
-                    softcap,
-                ),
-            }
-        }
-        .is_ok();
-        if !launched || mk::consume_error_count() != 0 {
-            return false;
-        }
-        let out_b: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes) };
-        ctx.dev_prefill_out
-            .as_ref()
-            .unwrap()
-            .copy_to_host(out_b)
-            .is_ok()
-    })
+    dev_attn::flash_attn_prefill_quant::<dev_attn::MlxAttn>(
+        fmt,
+        q,
+        k_packed,
+        v_packed,
+        k_scales,
+        v_scales,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_ctx,
+        kv_len_base,
+        n_new,
+        window,
+        softcap,
+    )
 }
 
 // ------------------------------------------------------------------
@@ -24815,85 +21662,6 @@ pub fn try_flash_attn_prefill_gpu_f32(
     )
 }
 
-/// Q4_0 KV flash-attention prefill: CUDA → SYCL → (caller's CPU).
-#[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_prefill_gpu_q4_0(
-    q: &[f32],
-    k_packed: &[u8],
-    v_packed: &[u8],
-    out: &mut [f32],
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    max_ctx: usize,
-    kv_len_base: usize,
-    n_new: usize,
-    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off),
-    // threaded into whichever backend runs. Passthrough no-ops at 0.
-    window: u32,
-    softcap: f32,
-) -> bool {
-    if cuda_active()
-        && try_flash_attn_prefill_cuda_quant(
-            QuantKv::Q4_0,
-            q,
-            k_packed,
-            v_packed,
-            &[],
-            &[],
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_prefill_mlx_quant(
-            QuantKv::Q4_0,
-            q,
-            k_packed,
-            v_packed,
-            &[],
-            &[],
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_prefill_usm_quant(
-        QuantKv::Q4_0,
-        q,
-        k_packed,
-        v_packed,
-        &[],
-        &[],
-        out,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        kv_len_base,
-        n_new,
-        window,
-        softcap,
-    )
-}
-
 /// Q8_0 KV flash-attention prefill: CUDA → SYCL → (caller's CPU). The i8
 /// KV slabs are reinterpreted as raw bytes (identical layout — the kernels
 /// read them back as i8 internally).
@@ -24916,53 +21684,12 @@ pub fn try_flash_attn_prefill_gpu_q8_0(
     window: u32,
     softcap: f32,
 ) -> bool {
+    // The i8 slabs as raw bytes (the same layout; the kernels read them back as i8).
     let k_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(k_q.as_ptr() as *const u8, k_q.len()) };
     let v_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(v_q.as_ptr() as *const u8, v_q.len()) };
-    if cuda_active()
-        && try_flash_attn_prefill_cuda_quant(
-            QuantKv::Q8_0,
-            q,
-            k_bytes,
-            v_bytes,
-            k_scales,
-            v_scales,
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_prefill_mlx_quant(
-            QuantKv::Q8_0,
-            q,
-            k_bytes,
-            v_bytes,
-            k_scales,
-            v_scales,
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_prefill_usm_quant(
+    try_flash_attn_prefill_gpu_quant(
         QuantKv::Q8_0,
         q,
         k_bytes,
@@ -24981,12 +21708,19 @@ pub fn try_flash_attn_prefill_gpu_q8_0(
     )
 }
 
-/// NVFP4 KV flash-attention prefill: CUDA → SYCL → (caller's CPU).
+/// A quantized-K/V flash-attention prefill on the active GPU: CUDA, else Metal, else SYCL
+/// (`false`: none ran it — the caller takes the CPU path). `k` / `v` are the packed K/V
+/// slabs, `k_scales` / `v_scales` the per-row scales of the formats that keep them apart
+/// (Q8_0, TurboQuant; empty otherwise). Each format's public entry
+/// (`try_flash_attn_prefill_gpu_<fmt>`) is this with its [`QuantKv`].
 #[allow(clippy::too_many_arguments)]
-pub fn try_flash_attn_prefill_gpu_nvfp4(
+fn try_flash_attn_prefill_gpu_quant(
+    kv: QuantKv,
     q: &[f32],
-    k_packed: &[u8],
-    v_packed: &[u8],
+    k: &[u8],
+    v: &[u8],
+    k_scales: &[f32],
+    v_scales: &[f32],
     out: &mut [f32],
     n_heads: usize,
     n_kv_heads: usize,
@@ -24994,19 +21728,54 @@ pub fn try_flash_attn_prefill_gpu_nvfp4(
     max_ctx: usize,
     kv_len_base: usize,
     n_new: usize,
-    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off),
-    // threaded into whichever backend runs. Passthrough no-ops at 0.
+    // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off), threaded
+    // into whichever backend runs. Passthrough no-ops at 0.
     window: u32,
     softcap: f32,
 ) -> bool {
-    if cuda_active()
+    (cuda_active()
         && try_flash_attn_prefill_cuda_quant(
-            QuantKv::Nvfp4,
+            kv,
             q,
-            k_packed,
-            v_packed,
-            &[],
-            &[],
+            k,
+            v,
+            k_scales,
+            v_scales,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            kv_len_base,
+            n_new,
+            window,
+            softcap,
+        ))
+        || (mlx_active()
+            && try_flash_attn_prefill_mlx_quant(
+                kv,
+                q,
+                k,
+                v,
+                k_scales,
+                v_scales,
+                out,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                max_ctx,
+                kv_len_base,
+                n_new,
+                window,
+                softcap,
+            ))
+        || try_flash_attn_prefill_usm_quant(
+            kv,
+            q,
+            k,
+            v,
+            k_scales,
+            v_scales,
             out,
             n_heads,
             n_kv_heads,
@@ -25017,52 +21786,12 @@ pub fn try_flash_attn_prefill_gpu_nvfp4(
             window,
             softcap,
         )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_prefill_mlx_quant(
-            QuantKv::Nvfp4,
-            q,
-            k_packed,
-            v_packed,
-            &[],
-            &[],
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_prefill_usm_quant(
-        QuantKv::Nvfp4,
-        q,
-        k_packed,
-        v_packed,
-        &[],
-        &[],
-        out,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        kv_len_base,
-        n_new,
-        window,
-        softcap,
-    )
 }
 
-/// MXFP4/6/8 KV flash-attention prefill: CUDA → SYCL → (caller's CPU).
-macro_rules! mxfp_prefill_gpu_combinator {
-    ($name:ident, $kv:expr) => {
+/// The public prefill entries of the packed K/V formats with no separate scales.
+macro_rules! quant_prefill_gpu_entry {
+    ($(#[$doc:meta])* $name:ident, $kv:expr) => {
+        $(#[$doc])*
         #[allow(clippy::too_many_arguments)]
         pub fn $name(
             q: &[f32],
@@ -25075,76 +21804,26 @@ macro_rules! mxfp_prefill_gpu_combinator {
             max_ctx: usize,
             kv_len_base: usize,
             n_new: usize,
-            // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap
-            // (0=off), threaded into whichever backend runs. Passthrough no-ops at 0.
             window: u32,
             softcap: f32,
         ) -> bool {
-            if cuda_active()
-                && try_flash_attn_prefill_cuda_quant(
-                    $kv,
-                    q,
-                    k_packed,
-                    v_packed,
-                    &[],
-                    &[],
-                    out,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window,
-                    softcap,
-                )
-            {
-                return true;
-            }
-            if mlx_active()
-                && try_flash_attn_prefill_mlx_quant(
-                    $kv,
-                    q,
-                    k_packed,
-                    v_packed,
-                    &[],
-                    &[],
-                    out,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    max_ctx,
-                    kv_len_base,
-                    n_new,
-                    window,
-                    softcap,
-                )
-            {
-                return true;
-            }
-            try_flash_attn_prefill_usm_quant(
-                $kv,
-                q,
-                k_packed,
-                v_packed,
-                &[],
-                &[],
-                out,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                max_ctx,
-                kv_len_base,
-                n_new,
-                window,
-                softcap,
-            )
+            try_flash_attn_prefill_gpu_quant($kv, q, k_packed, v_packed, &[], &[], out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len_base, n_new, window, softcap)
         }
     };
 }
-mxfp_prefill_gpu_combinator!(try_flash_attn_prefill_gpu_mxfp4, QuantKv::Mxfp4);
-mxfp_prefill_gpu_combinator!(try_flash_attn_prefill_gpu_mxfp6, QuantKv::Mxfp6);
-mxfp_prefill_gpu_combinator!(try_flash_attn_prefill_gpu_mxfp8, QuantKv::Mxfp8);
+quant_prefill_gpu_entry!(
+    /// Q4_0 K/V flash-attention prefill on the active GPU.
+    try_flash_attn_prefill_gpu_q4_0,
+    QuantKv::Q4_0
+);
+quant_prefill_gpu_entry!(
+    /// NVFP4 K/V flash-attention prefill on the active GPU.
+    try_flash_attn_prefill_gpu_nvfp4,
+    QuantKv::Nvfp4
+);
+quant_prefill_gpu_entry!(try_flash_attn_prefill_gpu_mxfp4, QuantKv::Mxfp4);
+quant_prefill_gpu_entry!(try_flash_attn_prefill_gpu_mxfp6, QuantKv::Mxfp6);
+quant_prefill_gpu_entry!(try_flash_attn_prefill_gpu_mxfp8, QuantKv::Mxfp8);
 
 /// TurboQuant KV flash-attention prefill: CUDA → SYCL → (caller's CPU).
 #[allow(clippy::too_many_arguments)]
@@ -25167,49 +21846,7 @@ pub fn try_flash_attn_prefill_gpu_tq(
     window: u32,
     softcap: f32,
 ) -> bool {
-    if cuda_active()
-        && try_flash_attn_prefill_cuda_quant(
-            QuantKv::Tq { bits },
-            q,
-            k_packed,
-            v_packed,
-            k_scales,
-            v_scales,
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    if mlx_active()
-        && try_flash_attn_prefill_mlx_quant(
-            QuantKv::Tq { bits },
-            q,
-            k_packed,
-            v_packed,
-            k_scales,
-            v_scales,
-            out,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            max_ctx,
-            kv_len_base,
-            n_new,
-            window,
-            softcap,
-        )
-    {
-        return true;
-    }
-    try_flash_attn_prefill_usm_quant(
+    try_flash_attn_prefill_gpu_quant(
         QuantKv::Tq { bits },
         q,
         k_packed,

@@ -199,6 +199,7 @@ struct Meta {
     parallel_tool_calls: Value,
     user: Value,
     top_logprobs: Value,
+    truncation: String,
 }
 
 /// An `mcp_approval_response` input item: answered with a tool message at `msg_index`.
@@ -714,6 +715,15 @@ fn prepare(state: &AppState, body: Value) -> Result<Prepared, Response> {
     if wants_logprobs {
         chat.insert("logprobs".into(), Value::Bool(true));
     }
+    // `truncation: "auto"` = drop the oldest turns when the input outgrows the window
+    // (the chat path's compaction, `crate::compaction`); "disabled" (the default) = a
+    // context-full 400.
+    let truncation = req
+        .get("truncation")
+        .and_then(Value::as_str)
+        .unwrap_or("disabled")
+        .to_string();
+    chat.insert("truncation".into(), Value::String(truncation.clone()));
     // Validate the chat fields once, here, so a bad one is this request's 400.
     let mut probe = chat.clone();
     probe.insert("messages".into(), json!([]));
@@ -750,6 +760,7 @@ fn prepare(state: &AppState, body: Value) -> Result<Prepared, Response> {
             .unwrap_or(Value::Bool(true)),
         user: req.get("user").cloned().unwrap_or(Value::Null),
         top_logprobs: req.get("top_logprobs").cloned().unwrap_or(Value::Null),
+        truncation,
     };
     Ok(Prepared {
         meta,
@@ -1508,7 +1519,7 @@ fn response_json(
         "tools": meta.tools,
         "top_logprobs": meta.top_logprobs,
         "top_p": meta.top_p,
-        "truncation": "disabled",
+        "truncation": meta.truncation,
         "usage": usage,
         "user": meta.user,
     })

@@ -1533,8 +1533,9 @@ fn bpe_pretokenizer_json(pre: Option<&str>) -> Value {
         // --- M3-tail: digit-split then GPT-2 ByteLevel (ByteLevel re-applies
         // its own regex, so use_regex:true). command-r + starcoder/2 share
         // this exact 2-stage pre-tokenizer in their tokenizer.json. ---
-        // SmolLM's vocabulary (Ouro) carries the same two stages.
-        Some("command-r" | "starcoder" | "starcoder2" | "smollm") => {
+        // SmolLM's vocabulary (Ouro) carries the same two stages, and so does the
+        // StarCoder-derived one `refact` names (Granite 3.x).
+        Some("command-r" | "starcoder" | "starcoder2" | "smollm" | "refact") => {
             vec![digits_stage(), byte_level_stage(true)]
         }
         // --- M3-tail: DeepSeek-Coder multi-Split sequence ---

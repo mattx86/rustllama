@@ -92,12 +92,16 @@ pub struct LlamaConfig {
     pub final_logit_softcapping: Option<f32>,
     /// Final-logit multiplier (`{arch}.logit_scale`), Cohere Command-R/R+.
     /// When `Some(s)`, LM-head logits are multiplied by `s`. `None` = 1.0.
+    /// Granite's key is a DIVISOR; its reciprocal is stored here.
     pub logit_scale: Option<f32>,
-    /// Token-embedding multiplier (`{arch}.embedding_scale`), Gemma
-    /// (`√d_model`). When `Some(s)`, the embedding lookup is scaled by `s`.
+    /// Token-embedding multiplier (`{arch}.embedding_scale`, Granite / MiniCPM):
+    /// every row entering the layer stack is scaled by it
+    /// (`LlamaModel::scale_embed_rows`). For Granite it is also divided by the
+    /// folded residual scale (see `from_gguf`).
     pub embedding_scale: Option<f32>,
     /// Attention-score scale override (`{arch}.attention.scale`). When `Some`,
-    /// replaces the default `1/√head_dim` QK scale (some Gemma/OLMo variants).
+    /// replaces the default `1/√head_dim` QK scale: MLA reads it, every other
+    /// forward has it folded into the queries at load (`attn_q_row_scale`).
     pub attention_scale: Option<f32>,
     /// Sliding-window attention span (`{arch}.attention.sliding_window`),
     /// Mistral / Gemma2 / gpt-oss. When `Some(w)`, SWA layers attend only the
@@ -775,9 +779,30 @@ impl LlamaConfig {
         // `None` on models that don't declare it → no behavior change.
         let attn_logit_softcapping = f32_optional(gguf, &key("attn_logit_softcapping"));
         let final_logit_softcapping = f32_optional(gguf, &key("final_logit_softcapping"));
-        let logit_scale = f32_optional(gguf, &key("logit_scale"));
-        let embedding_scale = f32_optional(gguf, &key("embedding_scale"));
+        let mut logit_scale = f32_optional(gguf, &key("logit_scale"));
+        let mut embedding_scale = f32_optional(gguf, &key("embedding_scale"));
         let attention_scale = f32_optional(gguf, &key("attention.scale"));
+        // Granite 3.x (dense / MoE; HF `GraniteForCausalLM` / `GraniteMoeForCausalLM`):
+        // `residual_multiplier` scales each block's output before it is added
+        // (`x += r · block(x)`), `logits_scaling` DIVIDES the logits (Cohere's
+        // `logit_scale` multiplies), `embedding_multiplier` scales the embedding and
+        // `attention_multiplier` replaces 1/√head_dim (folded into W_q at load,
+        // `LlamaWeights::fold_attention_scale`). The residual scale is folded so that no
+        // forward or device block carries it: the stream is held as x / r. Every block
+        // reads the stream only through an RMSNorm (Granite has no q / k head norms), and
+        // RMSNorm(x / r, eps / r²) = RMSNorm(x, eps), so the embedding enters as
+        // embedding_scale / r and every norm takes eps / r²; each block's output then
+        // adds unscaled. (MiniCPM writes the same keys with other meanings; not folded.)
+        let mut rms_eps = rms_eps;
+        if matches!(arch.as_str(), "granite" | "granitemoe" | "granitemoeshared") {
+            logit_scale = logit_scale.filter(|&s| s > 0.0).map(|s| 1.0 / s);
+            if let Some(r) = f32_optional(gguf, &key("residual_scale"))
+                .filter(|&r| r.is_finite() && r > 0.0 && r != 1.0)
+            {
+                rms_eps /= r * r;
+                embedding_scale = Some(embedding_scale.unwrap_or(1.0) / r);
+            }
+        }
         // Sliding-window attention span (Mistral/Gemma2/gpt-oss). `0` ⇒ none.
         let sliding_window =
             u32_optional(gguf, &key("attention.sliding_window")).filter(|&w| w > 0);
@@ -834,9 +859,11 @@ impl LlamaConfig {
             // backends, not on the file.
             rope_interleaved: false,
         };
-        // Diagnostic: print key config values at load time so hybrid
+        // Diagnostic: log key config values at load time so hybrid
         // model bugs can be quickly localized to a wrong-loaded constant.
-        eprintln!(
+        // (A log line, not stderr: the chat clients' built-in server prints
+        // its load to the console the prompt then takes over.)
+        tracing::debug!(
             "[CFG DUMP] arch={} n_layers={} d_model={} n_heads={} n_kv_heads={} \
              head_dim={} rope_dim={} rope_theta={} d_ff={} vocab={} moe={:?} mla={:?} hybrid={:?}",
             cfg.arch,

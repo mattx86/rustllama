@@ -2327,34 +2327,32 @@ impl ContiguousEngine {
         let pipeline_holds_all = rustllama_models::accel::cuda_active()
             && rustllama_models::accel::multi_gpu_mode_is_pipeline()
             && rustllama_models::accel::usable_cuda_device_count() >= 2;
-        // MoE expert placement on ONE CUDA GPU — in place of the managed-memory tier
-        // there. Every layer runs on the GPU (serve / bench put them all there, LM head
-        // included); the routed experts of as many layers as free VRAM holds — after
-        // everything else, the K/V mirror and a working reserve — are device weights
-        // like any other (in the weight arena, read by the decode step graph and the
-        // grouped prefill GEMMs), and the remaining layers' experts stay in host memory
-        // and run on the CPU: in the decode step graph's host nodes (one graph launch a
-        // token still), in prefill after the device block's attention. The managed tier
-        // promoted experts in layer order into unified memory that the step graph
-        // cannot read, so a model one layer too big ran every MoE layer on the per-token
-        // host path (Qwen1.5-MoE on an 8 GB card: 15 tok/s decode, 53 tok/s prefill).
+        // MoE expert placement — in place of the managed-memory tier on CUDA. Every layer
+        // runs on a GPU (serve / bench put them all there, LM head included); the routed
+        // experts of as many layers as free VRAM holds — after everything else, the K/V
+        // mirror and a working reserve — are device weights like any other (in the weight
+        // arena, read by the decode step graph and the grouped prefill GEMMs), and the
+        // remaining layers' experts stay in host memory and run on the CPU: in the decode
+        // step graph's host nodes (one graph launch a token still), in prefill after the
+        // device block's attention or streamed through a staging buffer. The managed tier
+        // promoted experts in layer order into unified memory that the step graph cannot
+        // read, so a model one layer too big ran every MoE layer on the per-token host
+        // path (Qwen1.5-MoE on an 8 GB card: 15 tok/s decode, 53 tok/s prefill).
+        // With >= 2 usable GPUs (`moe_pipeline_placement_may_apply`: mode `pp`, or auto
+        // with a model one GPU cannot hold) the layers are a PIPELINE split over all of
+        // them, and only what no GPU holds stays on the host (`plan_moe_pipeline`).
         // `RUSTLLAMA_MOE_DEVICE_PLAN=0` restores the tier; `RUSTLLAMA_MOE_HOST_LAYERS=<n>`
         // pins the host prefix to n layers. The plan is this model's own
         // (`LlamaModel::set_moe_host_experts`): another model loaded beside it keeps its.
         let mut moe_device_planned = false;
         if crate::moe_expert_placement_applies() {
-            if let Some((per_layer, non_expert)) = model.weights.moe_device_bytes() {
-                // A staging buffer that loaded models' host layers hold is reused (sized
-                // to the largest claim), so it counts as free here.
-                let free = rustllama_runtime::gpu_detect::nvidia_free_vram_bytes(0).unwrap_or(0)
-                    + rustllama_models::accel::cuda_moe_stage_bytes() as u64;
+            if let Some(mdb) = model.weights.moe_device_bytes() {
+                let per_layer = &mdb.experts;
+                let non_expert = mdb.non_expert();
                 let elem = rustllama_models::accel::kv_mirror_elem_bytes(model.cfg.head_dim) as u64;
-                let kv_mirror = model.cfg.n_layers as u64
-                    * 2
-                    * model.cfg.n_kv_heads as u64
-                    * ctx as u64
-                    * model.cfg.head_dim as u64
-                    * elem;
+                let kv_layer =
+                    2 * model.cfg.n_kv_heads as u64 * ctx as u64 * model.cfg.head_dim as u64 * elem;
+                let kv_mirror = model.cfg.n_layers as u64 * kv_layer;
                 let reserve = std::env::var("RUSTLLAMA_MOE_DEVICE_RESERVE_MB")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
@@ -2364,15 +2362,62 @@ impl ContiguousEngine {
                     .and_then(|v| v.parse::<usize>().ok());
                 // A host layer's prefill streams its experts through one staging buffer
                 // the size of a layer's experts (+ alignment): charged once any layer
-                // stays on the host.
+                // stays on the host (on each GPU holding one, under a pipeline).
                 let stage = per_layer.iter().copied().max().unwrap_or(0) + 4096;
-                let plan = match forced {
-                    Some(n) => Some((0..per_layer.len()).map(|l| l < n).collect()),
-                    None => plan_moe_host_experts(
-                        free, &per_layer, non_expert, kv_mirror, reserve, stage,
-                    ),
+                // Free VRAM of a device; a staging buffer that loaded models' host layers
+                // hold there is reused (sized to the largest claim), so it counts as free.
+                let free_on = |d: u32| {
+                    rustllama_runtime::gpu_detect::nvidia_free_vram_bytes(d).unwrap_or(0)
+                        + rustllama_models::accel::cuda_moe_stage_bytes(d) as u64
                 };
-                if let Some(host) = plan {
+                let one_gpu = || -> Option<Vec<bool>> {
+                    match forced {
+                        Some(n) => Some((0..per_layer.len()).map(|l| l < n).collect()),
+                        None => plan_moe_host_experts(
+                            free_on(0),
+                            per_layer,
+                            non_expert,
+                            kv_mirror,
+                            reserve,
+                            stage,
+                        ),
+                    }
+                };
+                let devices = rustllama_models::accel::usable_cuda_device_indices();
+                let single = if rustllama_models::accel::multi_gpu_mode_is_pipeline() {
+                    None
+                } else {
+                    one_gpu()
+                };
+                // Auto mode spreads only a model that one GPU cannot hold whole.
+                let spread = crate::moe_pipeline_placement_may_apply()
+                    && (rustllama_models::accel::multi_gpu_mode_is_pipeline()
+                        || single.as_ref().is_none_or(|h| h.iter().any(|&x| x)));
+                let pipeline = spread
+                    .then(|| {
+                        let budgets: Vec<u64> = devices
+                            .iter()
+                            .map(|&d| free_on(d).saturating_sub(reserve))
+                            .collect();
+                        crate::multi_gpu::plan_moe_pipeline(
+                            &budgets,
+                            per_layer,
+                            &mdb.layers,
+                            kv_layer,
+                            mdb.head,
+                            stage,
+                            forced,
+                        )
+                    })
+                    .flatten();
+                let plan: Option<(Vec<bool>, Option<Vec<u32>>)> = match pipeline {
+                    Some((host, stage_of)) => {
+                        Some((host, Some(stage_of.iter().map(|&s| devices[s]).collect())))
+                    }
+                    None if rustllama_models::accel::multi_gpu_mode_is_pipeline() => None,
+                    None => single.map(|h| (h, None)),
+                };
+                if let Some((host, stages)) = plan {
                     let n_host = host.iter().filter(|&&h| h).count();
                     let dev_expert: u64 = per_layer
                         .iter()
@@ -2388,22 +2433,43 @@ impl ContiguousEngine {
                         let copy_ok = |bytes: u64| copy && moe_host_copy_fits(bytes);
                         model.huge_page_moe_host_experts(&host, in_place, &copy_ok)
                     };
+                    // The GPUs whose layers stream host experts in prefill: each holds a
+                    // staging buffer.
+                    let stage_devices: Vec<u32> = match &stages {
+                        Some(s) => {
+                            let mut v: Vec<u32> = s
+                                .iter()
+                                .zip(&host)
+                                .filter(|(_, &h)| h)
+                                .map(|(&d, _)| d)
+                                .collect();
+                            v.dedup();
+                            v
+                        }
+                        None => vec![0],
+                    };
                     // Before anything else sizes itself by the free VRAM (the K/V mirror,
-                    // the AUTO prefill chunk): the staging buffer, and the host layers'
-                    // expert bytes page-locked for its copies.
-                    let (stage_bytes, pinned) = model.set_moe_host_experts(&host);
+                    // the AUTO prefill chunk): the staging buffers, and the host layers'
+                    // expert bytes page-locked for their copies.
+                    let (stage_bytes, pinned) = model.set_moe_host_experts(&host, &stage_devices);
+                    let gpus = stages.as_ref().map_or(1, |s| {
+                        let mut d = s.clone();
+                        d.dedup();
+                        d.len()
+                    });
+                    model.set_moe_pipeline_stages(stages);
                     tracing::info!(
                         host_expert_layers = n_host,
                         gpu_expert_layers = host.len() - n_host,
+                        gpus,
                         gpu_expert_mb = dev_expert / (1024 * 1024),
                         non_expert_mb = non_expert / (1024 * 1024),
                         kv_mirror_mb = kv_mirror / (1024 * 1024),
-                        free_vram_mb = free / (1024 * 1024),
                         prefill_stage_mb = stage_bytes / (1024 * 1024),
                         pinned_mb = pinned / (1024 * 1024),
                         host_huge_mapped_mb = huge_mb / (1024 * 1024),
                         host_copy_mb = copied / (1024 * 1024),
-                        "moe expert placement: every layer on the GPU, the first {n_host} \
+                        "moe expert placement: every layer on {gpus} GPU(s), the first {n_host} \
                          layers' routed experts on the CPU"
                     );
                 }
@@ -5239,6 +5305,12 @@ impl ContiguousEngine {
         self.model.moe_expert_placement()
     }
 
+    /// Whether the MoE expert placement split this model over several GPUs (a pipeline):
+    /// the placement step then installs that split ([`Self::auto_place_heat`]).
+    pub fn moe_pipeline(&self) -> bool {
+        self.model.moe_pipeline_stages().is_some()
+    }
+
     /// Run the auto-placement planner against the currently loaded
     /// model + the active CPU-force patterns, and set
     /// `self.n_gpu_layers` to the planner's choice.
@@ -5332,6 +5404,47 @@ impl ContiguousEngine {
                 .map(|t| t.per_device_perf)
                 .unwrap_or_default();
 
+        // The MoE expert placement already split this model over its GPUs at load (with
+        // the experts no GPU holds in host memory): install that split, measured perf or
+        // not — it is the load's own VRAM arithmetic, and the staging buffers and the
+        // K/V mirrors were sized to it.
+        if let Some(stages) = self.model.moe_pipeline_stages() {
+            let n = stages.len();
+            let host: Vec<bool> = (0..n)
+                .map(|l| self.model.moe_host_expert_layer(l))
+                .collect();
+            let by_layer: Vec<rustllama_models::accel::DeviceTarget> = stages
+                .iter()
+                .map(|&d| rustllama_models::accel::DeviceTarget {
+                    backend: rustllama_models::accel::GpuBackend::Cuda,
+                    device_index: d,
+                })
+                .collect();
+            let hp = crate::multi_gpu::pipeline_plan_from_layers(
+                &self.model.weights,
+                by_layer,
+                &host,
+                true,
+            );
+            let d = crate::placement_auto::AutoPlacementDecision {
+                n_gpu_layers: n as u32,
+                total_layers: n as u32,
+                effective_budget_bytes: 0,
+                gpu_resident_bytes: hp.gpu_resident_bytes,
+                device_global_mem_bytes: 0,
+                reason: hp.reason.clone(),
+                placement_error: hp.placement_error.clone(),
+                vram_only_noop: false,
+                stream_window: None,
+            };
+            if hp.placement_error.is_none() {
+                self.n_gpu_layers = n as u32;
+                rustllama_models::accel::set_multi_gpu_plan(Some(std::sync::Arc::new(
+                    hp.to_multi_gpu_plan(),
+                )));
+            }
+            return d;
+        }
         // PP-1: pipeline-stage mode splits the transformer layers into contiguous
         // per-GPU stages (run a model bigger than one GPU's VRAM). Selected by
         // `[inference].multi_gpu = "pp"` or the `RUSTLLAMA_MULTI_GPU=pp` env override
@@ -5398,21 +5511,15 @@ impl ContiguousEngine {
                 rustllama_models::accel::set_multi_gpu_plan(Some(plan));
                 outcome.decision
             }
-            // Measured perf absent. With mandatory first-load autotune this
-            // should never happen at serve — so DON'T silently degrade to an
-            // all-CPU/VRAM-fit placement. Surface a hard placement_error so the
-            // serve path refuses and the operator re-runs the (mandatory) tune.
-            // (The tune's own measurement loads use explicit `set_n_gpu_layers`,
-            // not this path, so nothing in the sweep depends on a fallback here.)
+            // Measured perf absent (the model, or this machine, has not been tuned):
+            // the VRAM-fit planner — the model + its K/V into the GPU, the coldest
+            // layers spilled to the CPU — which enforces the device-tier constraints
+            // itself (a `cpu_enabled = false` / `vram_only` overflow is its own
+            // placement_error). A load is never refused for want of a tune.
             None => {
-                let mut d = crate::placement_auto::auto_n_gpu_layers(&self.model.weights, opts);
-                d.placement_error = Some(
-                    "no measured per-device performance in the tuner cache — this \
-                     model has not been autotuned. First-load autotune is mandatory; \
-                     re-run `rustllama tune` for this model (or delete the tuner cache \
-                     and reload to force a fresh sweep)."
-                        .to_string(),
-                );
+                let mut d =
+                    crate::placement_auto::auto_n_gpu_layers(&self.model.weights, &effective);
+                d.reason = format!("{} (no measured device perf: VRAM-fit)", d.reason);
                 d
             }
         }

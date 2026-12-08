@@ -941,6 +941,11 @@ pub struct OllamaChatRequest {
     /// template; the thinking comes back apart from the answer (`thinking`).
     #[serde(default)]
     pub think: Option<Value>,
+    /// Shorten this conversation if it no longer fits the context window — a rustllama
+    /// extension: `"off"` | `"truncate"` | `"summarize"`; unset = `[server].compaction`
+    /// (off). See [`crate::compaction`].
+    #[serde(default)]
+    pub compaction: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1071,7 +1076,7 @@ fn ollama_messages_to_engine(
 pub async fn chat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<OllamaChatRequest>,
+    Json(mut req): Json<OllamaChatRequest>,
 ) -> Response {
     if req.messages.is_empty() {
         return load_or_unload(&state, req.model.as_deref(), req.keep_alive.as_ref(), true).await;
@@ -1114,6 +1119,75 @@ pub async fn chat(
         )
             .into_response();
     }
+    // A conversation that no longer fits the context window is shortened here only when
+    // this request or the server asks for it (`crate::compaction`); else the context-full
+    // 400 below. On the wire messages, so the tools path gets it too.
+    let compacted = {
+        let mode = crate::compaction::request_mode(req.compaction.as_deref(), None);
+        let json: Vec<Value> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let mut v = json!({ "role": m.role, "content": m.content });
+                if let Some(tc) = &m.tool_calls {
+                    v["tool_calls"] = tc.clone();
+                }
+                v
+            })
+            .collect();
+        let tools = req.tools.clone().filter(|t| !t.is_null());
+        let num_predict = req
+            .options
+            .as_ref()
+            .and_then(|o| o.num_predict)
+            .filter(|&n| n > 0)
+            .unwrap_or(0) as usize;
+        match crate::compaction::decide(
+            &serving,
+            sched.priority(),
+            &json,
+            tools.as_ref(),
+            think_kwargs(req.think.as_ref()).as_ref(),
+            num_predict,
+            mode,
+        )
+        .await
+        {
+            Some(outcome) => {
+                crate::compaction::apply(
+                    &mut req.messages,
+                    &outcome,
+                    |m, block| crate::compaction::append_text(&mut m.content, block),
+                    |block| OllamaMessage {
+                        role: "system".into(),
+                        content: block,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                        images: None,
+                    },
+                );
+                Some(outcome.report)
+            }
+            None => None,
+        }
+    };
+    let mut resp = ollama_chat_inner(state, serving, req, sched, lora_model_adapter, vision).await;
+    if let Some(report) = compacted {
+        report.annotate(&mut resp);
+    }
+    resp
+}
+
+/// The tools / plain arms of [`chat`], after model resolution and compaction.
+async fn ollama_chat_inner(
+    state: AppState,
+    serving: crate::ServingModel,
+    req: OllamaChatRequest,
+    sched: ReqSchedule,
+    lora_model_adapter: Option<String>,
+    vision: bool,
+) -> Response {
     // Tools present → dedicated non-streaming tool path: render the tools
     // into the prompt, engage the tool-call grammar, and return parsed
     // `message.tool_calls`. Ollama clients that send tools expect the
@@ -1168,10 +1242,10 @@ pub async fn chat(
     );
     // E2-ingress: clamp the generation budget to the context window.
     if let Some(max_ctx) = serving.cpu_engine.as_ref().map(|e| e.max_ctx()) {
-        if let Some((code, msg)) =
+        if let Some(overflow) =
             crate::clamp_max_tokens_to_ctx(&mut sampling, prompt_eval_count as usize, max_ctx)
         {
-            return (code, msg).into_response();
+            return overflow.ollama();
         }
     }
 
@@ -1318,12 +1392,12 @@ async fn ollama_chat_with_tools(
         .map(|ids| ids.len() as u32)
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
-    if let Some((code, msg)) = crate::clamp_max_tokens_to_ctx(
+    if let Some(overflow) = crate::clamp_max_tokens_to_ctx(
         &mut sampling,
         prompt_eval_count as usize,
         serving.engine.max_ctx(),
     ) {
-        return (code, Json(json!({ "error": msg }))).into_response();
+        return overflow.ollama();
     }
 
     // P14-http: ollama tools path is ContiguousEngine-only; carry the admission
@@ -1962,10 +2036,10 @@ pub async fn generate(
         PreparedGenerate::Chat { count, .. } | PreparedGenerate::Raw { count } => *count,
     };
     if let Some(max_ctx) = shared_cpu.as_ref().map(|e| e.max_ctx()) {
-        if let Some((code, msg)) =
+        if let Some(overflow) =
             crate::clamp_max_tokens_to_ctx(&mut sampling, prompt_count as usize, max_ctx)
         {
-            return (code, Json(json!({ "error": msg }))).into_response();
+            return overflow.ollama();
         }
     }
 

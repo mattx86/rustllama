@@ -1624,9 +1624,7 @@ impl GenModel {
             let l = &lg[row * ne..(row + 1) * ne];
             let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let p: Vec<f32> = l.iter().map(|&v| (v - mx).exp()).collect();
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-            idx.truncate(m.top_k);
+            let idx = crate::moe::top_k_desc(&p, m.top_k);
             let t: f32 = idx.iter().map(|&e| p[e]).sum();
             for e in idx {
                 rows[e].push((row, p[e] / t * m.expert_scale[e]));
@@ -1732,12 +1730,7 @@ impl GenModel {
 /// One row's router picks `(expert, weight)`; ties go to the lower index.
 fn route(m: &GenMoe, lg: &[f32]) -> Vec<(usize, f32)> {
     let ne = lg.len();
-    let pick = |key: &dyn Fn(usize) -> f32| {
-        let mut idx: Vec<usize> = (0..ne).collect();
-        idx.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
-        idx.truncate(m.top_k);
-        idx
-    };
+    let pick = |key: &dyn Fn(usize) -> f32| crate::moe::top_k_by(ne, m.top_k, key);
     let sig = |z: f32| 1.0 / (1.0 + (-z).exp());
     let mut out: Vec<(usize, f32)> = match m.kind {
         Router::Softmax { norm } => {

@@ -1,0 +1,14 @@
+[package]
+name = "rustllama-kernels-common"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "What every GPU kernel backend shares: the packed weight kinds, the device blocks' format codes (and their C header), and the kernel build scripts' helpers."
+
+# std only, no toolchain: a normal dependency of the kernel crates and rustllama-models,
+# and a BUILD dependency of the kernel crates (their build.rs emit its header and tables).
+[dependencies]

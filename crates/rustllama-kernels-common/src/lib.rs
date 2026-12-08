@@ -1,0 +1,282 @@
+//! What every GPU kernel backend shares, in one place instead of one copy a backend.
+//!
+//! - [`PackedKind`]: the packed (GGUF block) weight kinds a device matvec cache uploads
+//!   and dispatches — CUDA's and Metal's caches had byte-identical copies of the enum
+//!   and its layout math (`CudaPackedKind`, `MlxPackedKind`, now aliases of this one).
+//! - [`BlockFmt`]: the format codes the device-resident decode / prefill blocks take
+//!   across the FFI. SYCL and Metal had numbered them differently past code 3; one table
+//!   now, and its C header ([`formats_header`], `rsl_formats.h`) is what the C++ / ObjC++
+//!   sources switch on, so the numbers cannot drift apart again.
+//! - [`build_support`]: the kernel crates' build-script helpers (the IQ codebook tables
+//!   generated from rustllama-gguf's sources, the kernel-source hash, the shared-library
+//!   copy) — three copies of each before.
+//!
+//! std only and toolchain-free: a normal dependency of the kernel crates and of
+//! rustllama-models, and a build dependency of the kernel crates.
+
+pub mod build_support;
+
+/// A packed quant a device matvec cache can upload and dispatch. Variant names match the
+/// GGUF quant names; each backend maps them to its own kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(non_camel_case_types)]
+pub enum PackedKind {
+    Ptq1_0,
+    Q8_0,
+    Q4_K,
+    Q6_K,
+    // K-quants
+    Q5_K,
+    Q2_K,
+    Q8_K,
+    // Legacy (per-block scale) quants
+    Q4_0,
+    Q5_0,
+    Q4_1,
+    Q5_1,
+    // IQ codebook / grid quants
+    Iq4_Nl,
+    Iq4_Xs,
+    Iq2_Xxs,
+    Iq2_Xs,
+    Iq2_S,
+    Iq3_Xxs,
+    Iq3_S,
+    Iq1_S,
+    Iq1_M,
+    // NVIDIA FP4 (E2M1 + FP8 E4M3 per-16 scale)
+    Nvfp4,
+    // OCP Microscaling FP4/FP6/FP8 (E8M0 shared scale, 32-elem blocks)
+    Mxfp4,
+    Mxfp6,
+    Mxfp8,
+    // 3-bit K-quant
+    Q3_K,
+    // PrismML Bonsai 2-bit
+    Pq2_0,
+}
+
+impl PackedKind {
+    /// K must be a multiple of this for the kernel's block layout.
+    pub fn k_alignment(self) -> usize {
+        use PackedKind::*;
+        match self {
+            Nvfp4 => 16,
+            Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4_Nl | Mxfp4 | Mxfp6 | Mxfp8 => 32,
+            Ptq1_0 | Pq2_0 => 128,
+            Q4_K | Q6_K | Q5_K | Q2_K | Q8_K | Q3_K | Iq4_Xs | Iq2_Xxs | Iq2_Xs | Iq2_S
+            | Iq3_Xxs | Iq3_S | Iq1_S | Iq1_M => 256,
+        }
+    }
+
+    /// Bytes per row for a K-wide weight row in this quant's layout.
+    pub fn row_bytes(self, k: usize) -> usize {
+        use PackedKind::*;
+        match self {
+            Ptq1_0 => (k / 128) * 28,
+            Q8_0 => (k / 32) * 34,
+            Q4_K => (k / 256) * 144,
+            Q6_K => (k / 256) * 210,
+            Q5_K => (k / 256) * 176,
+            Q2_K => (k / 256) * 84,
+            Q8_K => (k / 256) * 292,
+            Q4_0 => (k / 32) * 18,
+            Q5_0 => (k / 32) * 22,
+            Q4_1 => (k / 32) * 20,
+            Q5_1 => (k / 32) * 24,
+            Iq4_Nl => (k / 32) * 18,
+            Iq4_Xs => (k / 256) * 136,
+            Iq2_Xxs => (k / 256) * 66,
+            Iq2_Xs => (k / 256) * 74,
+            Iq2_S => (k / 256) * 82,
+            Iq3_Xxs => (k / 256) * 98,
+            Iq3_S => (k / 256) * 110,
+            Iq1_S => (k / 256) * 50,
+            Iq1_M => (k / 256) * 56,
+            Nvfp4 => (k / 16) * 9,
+            Mxfp4 => (k / 32) * 17,
+            Mxfp6 => (k / 32) * 25,
+            Mxfp8 => (k / 32) * 33,
+            Q3_K => (k / 256) * 110,
+            Pq2_0 => (k / 128) * 34,
+        }
+    }
+}
+
+/// A weight format of the device-resident decode / prefill blocks, by the code passed to
+/// them across the FFI (`RSL_FMT_*` in `rsl_formats.h`). SYCL's blocks take codes
+/// `0..=12` (each where its verdict passed), Metal's every code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum BlockFmt {
+    Q4K = 0,
+    Q8_0 = 1,
+    Q6K = 2,
+    Q4_0 = 3,
+    Q4_1 = 4,
+    Q5_0 = 5,
+    Q5_1 = 6,
+    Iq4Nl = 7,
+    Iq4Xs = 8,
+    Q5K = 9,
+    Q3K = 10,
+    Q2K = 11,
+    Iq3S = 12,
+    Iq3Xxs = 13,
+    Iq2Xxs = 14,
+    Iq2Xs = 15,
+    Iq2S = 16,
+    Iq1S = 17,
+    Iq1M = 18,
+}
+
+impl BlockFmt {
+    /// Every format, in code order (`ALL[c].code() == c`).
+    pub const ALL: [BlockFmt; 19] = [
+        BlockFmt::Q4K,
+        BlockFmt::Q8_0,
+        BlockFmt::Q6K,
+        BlockFmt::Q4_0,
+        BlockFmt::Q4_1,
+        BlockFmt::Q5_0,
+        BlockFmt::Q5_1,
+        BlockFmt::Iq4Nl,
+        BlockFmt::Iq4Xs,
+        BlockFmt::Q5K,
+        BlockFmt::Q3K,
+        BlockFmt::Q2K,
+        BlockFmt::Iq3S,
+        BlockFmt::Iq3Xxs,
+        BlockFmt::Iq2Xxs,
+        BlockFmt::Iq2Xs,
+        BlockFmt::Iq2S,
+        BlockFmt::Iq1S,
+        BlockFmt::Iq1M,
+    ];
+
+    /// The code the blocks take.
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+
+    /// The format with this code.
+    pub fn from_code(code: i32) -> Option<BlockFmt> {
+        usize::try_from(code)
+            .ok()
+            .and_then(|c| Self::ALL.get(c).copied())
+    }
+
+    /// The packed kind of this format's weights.
+    pub fn packed_kind(self) -> PackedKind {
+        match self {
+            BlockFmt::Q4K => PackedKind::Q4_K,
+            BlockFmt::Q8_0 => PackedKind::Q8_0,
+            BlockFmt::Q6K => PackedKind::Q6_K,
+            BlockFmt::Q4_0 => PackedKind::Q4_0,
+            BlockFmt::Q4_1 => PackedKind::Q4_1,
+            BlockFmt::Q5_0 => PackedKind::Q5_0,
+            BlockFmt::Q5_1 => PackedKind::Q5_1,
+            BlockFmt::Iq4Nl => PackedKind::Iq4_Nl,
+            BlockFmt::Iq4Xs => PackedKind::Iq4_Xs,
+            BlockFmt::Q5K => PackedKind::Q5_K,
+            BlockFmt::Q3K => PackedKind::Q3_K,
+            BlockFmt::Q2K => PackedKind::Q2_K,
+            BlockFmt::Iq3S => PackedKind::Iq3_S,
+            BlockFmt::Iq3Xxs => PackedKind::Iq3_Xxs,
+            BlockFmt::Iq2Xxs => PackedKind::Iq2_Xxs,
+            BlockFmt::Iq2Xs => PackedKind::Iq2_Xs,
+            BlockFmt::Iq2S => PackedKind::Iq2_S,
+            BlockFmt::Iq1S => PackedKind::Iq1_S,
+            BlockFmt::Iq1M => PackedKind::Iq1_M,
+        }
+    }
+
+    /// The format of a packed kind, where the blocks have one.
+    pub fn of_packed_kind(kind: PackedKind) -> Option<BlockFmt> {
+        Self::ALL.into_iter().find(|f| f.packed_kind() == kind)
+    }
+
+    /// Weights a block (the K alignment the blocks need).
+    pub fn block_len(self) -> usize {
+        self.packed_kind().k_alignment()
+    }
+
+    /// The lower-case GGUF name — the suffix of the per-format verdicts
+    /// (`matvec:<name>`, `matvecb:<name>`, `gemm:w8a8_sycl:<name>`).
+    pub fn name(self) -> &'static str {
+        match self {
+            BlockFmt::Q4K => "q4_k",
+            BlockFmt::Q8_0 => "q8_0",
+            BlockFmt::Q6K => "q6_k",
+            BlockFmt::Q4_0 => "q4_0",
+            BlockFmt::Q4_1 => "q4_1",
+            BlockFmt::Q5_0 => "q5_0",
+            BlockFmt::Q5_1 => "q5_1",
+            BlockFmt::Iq4Nl => "iq4_nl",
+            BlockFmt::Iq4Xs => "iq4_xs",
+            BlockFmt::Q5K => "q5_k",
+            BlockFmt::Q3K => "q3_k",
+            BlockFmt::Q2K => "q2_k",
+            BlockFmt::Iq3S => "iq3_s",
+            BlockFmt::Iq3Xxs => "iq3_xxs",
+            BlockFmt::Iq2Xxs => "iq2_xxs",
+            BlockFmt::Iq2Xs => "iq2_xs",
+            BlockFmt::Iq2S => "iq2_s",
+            BlockFmt::Iq1S => "iq1_s",
+            BlockFmt::Iq1M => "iq1_m",
+        }
+    }
+}
+
+/// `rsl_formats.h`: one `#define RSL_FMT_<NAME> <code>` a [`BlockFmt`] (+ `RSL_FMT_COUNT`),
+/// valid C, C++, ObjC++, SYCL and Metal. The kernel crates' build scripts write it into
+/// their `OUT_DIR`, which every kernel compile has on its include path.
+pub fn formats_header() -> String {
+    let mut h = String::from(
+        "// AUTO-GENERATED from rustllama-kernels-common's BlockFmt by the kernel crate's\n\
+         // build.rs. Do not edit: the device blocks' weight format codes, one numbering\n\
+         // for every backend.\n#pragma once\n",
+    );
+    for f in BlockFmt::ALL {
+        h.push_str(&format!(
+            "#define RSL_FMT_{} {}\n",
+            f.name().to_ascii_uppercase(),
+            f.code()
+        ));
+    }
+    h.push_str(&format!("#define RSL_FMT_COUNT {}\n", BlockFmt::ALL.len()));
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_codes_are_dense_and_round_trip() {
+        for (i, f) in BlockFmt::ALL.into_iter().enumerate() {
+            assert_eq!(f.code(), i as i32);
+            assert_eq!(BlockFmt::from_code(i as i32), Some(f));
+            assert_eq!(BlockFmt::of_packed_kind(f.packed_kind()), Some(f));
+        }
+        assert_eq!(BlockFmt::from_code(-1), None);
+        assert_eq!(BlockFmt::from_code(BlockFmt::ALL.len() as i32), None);
+        assert_eq!(BlockFmt::of_packed_kind(PackedKind::Nvfp4), None);
+    }
+
+    #[test]
+    fn header_defines_every_code() {
+        let h = formats_header();
+        assert!(h.contains("#define RSL_FMT_Q4_K 0\n"));
+        assert!(h.contains("#define RSL_FMT_IQ3_S 12\n"));
+        assert!(h.contains("#define RSL_FMT_IQ1_M 18\n"));
+        assert!(h.contains("#define RSL_FMT_COUNT 19\n"));
+    }
+
+    #[test]
+    fn layouts() {
+        assert_eq!(PackedKind::Q4_K.row_bytes(2560), 10 * 144);
+        assert_eq!(BlockFmt::Q8_0.block_len(), 32);
+        assert_eq!(BlockFmt::Iq3S.block_len(), 256);
+    }
+}

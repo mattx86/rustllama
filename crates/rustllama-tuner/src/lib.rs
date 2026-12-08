@@ -389,6 +389,14 @@ pub const VERDICT_ATTN_DEV_RESIDENT_BLOCK_SYCL: &str = "attn:dev_resident_block_
 /// reference; resident-across-layers bit-identical to host round trips).
 pub const VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL: &str = "attn:dev_prefill_block_sycl";
 
+/// The SYCL MoE decode FFN (`rsl_moe_ffn_usm`: a token's picked experts' gate / up in
+/// one launch and their weighted downs summed into the decode block's on-device residual
+/// in another, the shared expert after them) — CORRECTNESS, banked by `tune
+/// --validate-kernels` from the `doctor --sycl-parity` probe of the same name.
+/// `accel::sycl_moe_ffn_enabled` reads it (fail-closed); it replaces three matvecs a
+/// picked expert, each a submit + wait, with no sync at all.
+pub const VERDICT_MOE_DEV_FFN_SYCL: &str = "moe:dev_ffn_sycl";
+
 /// The same block's PERF verdict: `tune --dev-prefill` on a SYCL GPU, set where the
 /// block's prefill beat the host prefill path by the clear-win margin. The dispatch
 /// (`accel::sycl_prefill_block_enabled`) needs both.
@@ -1326,8 +1334,15 @@ impl TuningResult {
 
     /// This cache as model `model` ([`model_key`]) sees it: each winner the
     /// model's own tune banked replaces the system-wide value; a field it never
-    /// banked (or a model never tuned here) keeps the system-wide one.
+    /// banked (or a model never tuned here) keeps the system-wide one — except
+    /// the K/V storage type (`kv_dtype`, `kv_dtype_groups`), which is never
+    /// inherited: the K/V stage grades it on the tuned model alone (exact vs f32
+    /// with the mirror rebuilt, the coherence guardrail), so another model's
+    /// pick — possibly lossy — would reach this one ungraded, and a model whose
+    /// own tune banked none keeps the configured type.
     pub fn for_model(mut self, model: &str) -> Self {
+        self.kv_dtype = None;
+        self.kv_dtype_groups = None;
         if let Some(w) = self.model_winners.get(model).cloned() {
             macro_rules! overlay {
                 ($t:ident, $w:ident; $($f:ident),*) => {
@@ -2561,7 +2576,8 @@ mod tests {
 
     /// Per-model winners: a model sees its own banked values over the system-wide
     /// ones, an untuned model (or a field its tune never banked) the system-wide
-    /// value; the map survives the TOML round-trip; and a persister inside a
+    /// value — but never another model's K/V type; the map survives the TOML
+    /// round-trip; and a persister inside a
     /// `tune` run records into the tuned model's entry. (The only test that sets
     /// the process-wide tune model.)
     #[test]
@@ -2591,7 +2607,9 @@ mod tests {
         assert_eq!(va.batch_size, Some(512));
 
         let vb = back.for_model("B");
-        assert_eq!(vb.kv_dtype.as_deref(), Some("q4_0"));
+        // The K/V type is graded per model: B never inherits A's (or the
+        // system-wide) pick.
+        assert_eq!(vb.kv_dtype, None);
         assert_eq!(vb.multi_gpu_mode.as_deref(), Some("tp"));
         assert!(vb.threads.is_none());
 

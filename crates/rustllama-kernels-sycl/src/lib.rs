@@ -385,6 +385,24 @@ mod imp {
             kv_stride: *mut i64,
         ) -> c_int;
 
+        // The routed MoE FFN of one decode token on the decode block's residual (see
+        // `moe_ffn_usm`).
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn rsl_moe_ffn_usm(
+            s: *mut rsl_stream,
+            x: *const f32,
+            d_model: c_int,
+            d_ff: c_int,
+            n: c_int,
+            wg: *const *const std::ffi::c_void,
+            wu: *const *const std::ffi::c_void,
+            kgu: c_int,
+            wd: *const *const std::ffi::c_void,
+            kd: c_int,
+            weights: *const f32,
+            stage_x: c_int,
+        ) -> c_int;
+
         // Device-resident PREFILL layer block (see `prefill_block_usm_raw`).
         #[allow(clippy::too_many_arguments)]
         pub(super) fn rsl_prefill_block_usm(
@@ -413,8 +431,8 @@ mod imp {
             b_k: *const f32,
             b_v: *const f32,
             hidden: *mut f32,
-            k_cache: *mut f32,
-            v_cache: *mut f32,
+            k_cache: *mut std::ffi::c_void,
+            v_cache: *mut std::ffi::c_void,
             k_mirror: *mut u16,
             v_mirror: *mut u16,
             n_heads: c_int,
@@ -449,6 +467,18 @@ mod imp {
             n: c_int,
             w8a8: c_int,
             iters: c_int,
+        ) -> c_int;
+
+        // The host-batched int8 GEMM (see `batched_gemm_w8a8_usm_raw`).
+        pub(super) fn rsl_batched_gemm_w8a8_usm(
+            s: *mut rsl_stream,
+            kind: c_int,
+            w_usm: *const u8,
+            x_usm: *const f32,
+            out_usm: *mut f32,
+            m: c_int,
+            k: c_int,
+            n: c_int,
         ) -> c_int;
 
         pub(super) fn rsl_flash_attn_decode_v2_usm(
@@ -7154,6 +7184,66 @@ pub unsafe fn decode_block_drain(
     Ok((ok == 1).then_some((base, stride.max(0) as usize)))
 }
 
+/// Most experts [`moe_ffn_usm`] takes in one call.
+pub const MOE_FFN_MAX_EXPERTS: usize = 16;
+
+/// The routed MoE FFN of one decode token, queued on `stream` right after
+/// [`decode_attn_block_usm_raw`] ran the layer's attention alone: `x` (`d_model`) is
+/// the post-attention norm that block returned, routed on the host. One launch runs
+/// every expert's gate / up pair (silu(gate)·up), one adds `Σ_e weights[e] · W_down_e ·
+/// act_e` into the residual the block left on the device — where it STAYS, chained, for
+/// the next layer's block (`flags` bit 0) or [`decode_block_drain`]. `stage_x = false`
+/// adds more experts over the x the previous call staged (a shared expert: one, its own
+/// `d_ff` and weight). Each expert's gate and up are `[d_ff][d_model]` of format `kgu`,
+/// its down `[d_model][d_ff]` of format `kd` (USM pointers, the block's format codes).
+/// `Ok(false)`: nothing queued (a shape, format or alignment the kernels do not take, more
+/// than [`MOE_FFN_MAX_EXPERTS`], or no residual on the device).
+///
+/// # Safety
+///
+/// Every pointer must be a live USM weight of its stated format and shape on `stream`'s
+/// device, and stay so until the stream next syncs.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn moe_ffn_usm(
+    stream: &SyclStream,
+    x: Option<&[f32]>,
+    d_model: usize,
+    d_ff: usize,
+    gate: &[*const std::ffi::c_void],
+    up: &[*const std::ffi::c_void],
+    kgu: i32,
+    down: &[*const std::ffi::c_void],
+    kd: i32,
+    weights: &[f32],
+) -> Result<bool> {
+    let n = gate.len();
+    if n == 0
+        || n > MOE_FFN_MAX_EXPERTS
+        || up.len() != n
+        || down.len() != n
+        || weights.len() != n
+        || x.is_some_and(|x| x.len() != d_model)
+    {
+        return Ok(false);
+    }
+    let ok = imp::rsl_moe_ffn_usm(
+        stream.raw,
+        x.map_or(std::ptr::null(), |x| x.as_ptr()),
+        d_model as std::os::raw::c_int,
+        d_ff as std::os::raw::c_int,
+        n as std::os::raw::c_int,
+        gate.as_ptr(),
+        up.as_ptr(),
+        kgu,
+        down.as_ptr(),
+        kd,
+        weights.as_ptr(),
+        x.is_some() as std::os::raw::c_int,
+    );
+    imp::consume_error()?;
+    Ok(ok == 1)
+}
+
 /// One weight of a device-resident block: USM packed bytes + format code (0 = Q4_K,
 /// 1 = Q8_0, 2 = Q6_K).
 #[derive(Clone, Copy, Debug)]
@@ -7193,6 +7283,15 @@ pub struct PrefillBlockShape {
     pub softcap: f32,
 }
 
+/// The host K/V caches [`prefill_block_usm_raw`] writes a chunk's rows into (head-major
+/// `[n_kv_heads][max_ctx][head_dim]`): f32, or f16 bits — those are the f16 mirror's rows,
+/// copied (the same round-to-nearest-even of the same f32 values).
+#[derive(Clone, Copy, Debug)]
+pub enum HostKvPtr {
+    F32 { k: *mut f32, v: *mut f32 },
+    F16 { k: *mut u16, v: *mut u16 },
+}
+
 /// Run one DENSE layer (attention + SwiGLU FFN) over an `n_new`-token prefill chunk on
 /// the SYCL in-order queue with ONE wait (the C++ `rsl_prefill_block_usm`): rmsnorm, the
 /// q/k/v tiled GEMMs, bias / head norm / RoPE with the K / V rows written into the f16
@@ -7216,8 +7315,8 @@ pub struct PrefillBlockShape {
 /// shapes (q `[n_heads·head_dim × d_model]`, k / v `[n_kv_heads·head_dim × d_model]`, o
 /// `[d_model × n_heads·head_dim]`, gate / up `[d_ff × d_model]`, down `[d_model × d_ff]`);
 /// `attn_norm` / `ffn_norm` `d_model`, `inv_freq` `head_dim/2` and the `extras` their
-/// sizes (host); `hidden` `n_new·d_model` (host); `k_cache` / `v_cache` the host
-/// head-major caches, `n_kv_heads·max_ctx·head_dim`; `k_mirror` / `v_mirror` the f16
+/// sizes (host); `hidden` `n_new·d_model` (host); `host_kv` the host
+/// head-major caches, `n_kv_heads·max_ctx·head_dim` elements each; `k_mirror` / `v_mirror` the f16
 /// USM mirrors of the same size, rows `[0, kv_len_base)` seeded. The call waits before
 /// returning.
 #[allow(clippy::too_many_arguments)]
@@ -7229,8 +7328,7 @@ pub unsafe fn prefill_block_usm_raw(
     inv_freq: *const f32,
     extras: DecodeBlockExtras,
     hidden: *mut f32,
-    k_cache: *mut f32,
-    v_cache: *mut f32,
+    host_kv: HostKvPtr,
     k_mirror: *mut u16,
     v_mirror: *mut u16,
     shape: PrefillBlockShape,
@@ -7239,6 +7337,10 @@ pub unsafe fn prefill_block_usm_raw(
     w8a8_codes: u32,
 ) -> Result<bool> {
     use std::os::raw::c_int;
+    let (k_cache, v_cache, host_f16) = match host_kv {
+        HostKvPtr::F32 { k, v } => (k.cast(), v.cast(), false),
+        HostKvPtr::F16 { k, v } => (k.cast(), v.cast(), true),
+    };
     let ran = imp::rsl_prefill_block_usm(
         stream.raw,
         w.q.ptr,
@@ -7281,7 +7383,8 @@ pub unsafe fn prefill_block_usm_raw(
         shape.softcap,
         (hidden_resident as c_int)
             | ((keep_hidden as c_int) << 1)
-            | (((w8a8_codes & 0x1FFF) as c_int) << 8),
+            | ((host_f16 as c_int) << 2)
+            | (((w8a8_codes & 0x7FFFF) as c_int) << 8),
     );
     imp::consume_error()?;
     Ok(ran == 1)
@@ -7323,6 +7426,43 @@ pub unsafe fn block_gemm_probe_usm_raw(
         n as c_int,
         w8a8 as c_int,
         iters.max(1) as c_int,
+    );
+    imp::consume_error()?;
+    Ok(ran == 1)
+}
+
+/// One batched GEMM for block weight code `kind` on the prefill block's int8 GEMM:
+/// `out[n·m + r] = Σ_j W[r, j]·x[n·k + j]` with `x` quantized per 32 into the stream's
+/// own scratch (grown on demand), then waited for. The host-batched dispatch's W8A8 route
+/// (its f32 entries run the block's tiled GEMM). LOSSY (int8 activations): callers gate
+/// it on the format's W8A8 verdict. `Ok(false)` = declined (a code / shape / alignment the
+/// block would not take, or a format with no int8 form) — run the f32 GEMM.
+///
+/// # Safety
+///
+/// `w` must be USM packed bytes of an `[m × k]` matrix of that format, `x` USM
+/// `n·k` floats and `out` USM `n·m` floats, all live on `stream` for the call.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn batched_gemm_w8a8_usm_raw(
+    stream: &SyclStream,
+    kind: i32,
+    w: *const u8,
+    x: *const f32,
+    out: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+) -> Result<bool> {
+    use std::os::raw::c_int;
+    let ran = imp::rsl_batched_gemm_w8a8_usm(
+        stream.raw,
+        kind as c_int,
+        w,
+        x,
+        out,
+        m as c_int,
+        k as c_int,
+        n as c_int,
     );
     imp::consume_error()?;
     Ok(ran == 1)

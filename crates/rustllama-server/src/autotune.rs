@@ -404,6 +404,17 @@ pub fn run_autotune_blocking(
     }
 }
 
+/// Set once a chat client's built-in server is up ([`quiet_console`]).
+static CONSOLE_QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop echoing first-load autotune progress to stdout: the process's terminal now
+/// belongs to a chat (the `chat` REPL / TUI running a built-in server), and a model loaded
+/// on demand later must not print over it. Its progress still reaches the log and
+/// `/v1/tune/progress`.
+pub fn quiet_console() {
+    CONSOLE_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Shared MANDATORY first-load auto-tune for BOTH the HTTP `/v1/models/load`
 /// handler (GUI) and the CLI `serve` startup load. Runs the full 10-stage
 /// sweep (blocking) whenever no tune is already in flight and this model has
@@ -418,6 +429,7 @@ pub fn run_autotune_blocking(
 /// proceeds to load the model with config + coherence-guardrail defaults.
 /// Blocking — callers on an async runtime wrap this in `spawn_blocking`.
 pub fn maybe_first_load_autotune(model_path: &Path, console: bool) {
+    let console = console && !CONSOLE_QUIET.load(std::sync::atomic::Ordering::Relaxed);
     let key = model_path
         .file_stem()
         .and_then(|s| s.to_str())

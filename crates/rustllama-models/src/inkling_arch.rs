@@ -1602,11 +1602,7 @@ impl InklingModel {
             let l = &lg[r * nr..(r + 1) * nr];
             let s: Vec<f32> = l[..ne].iter().map(|&z| sigmoid(z)).collect();
             let choice: Vec<f32> = s.iter().zip(&m.bias).map(|(a, b)| a + b).collect();
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.select_nth_unstable_by(m.top_k - 1, |&a, &b| {
-                choice[b].total_cmp(&choice[a]).then(a.cmp(&b))
-            });
-            idx.truncate(m.top_k);
+            let idx = crate::moe::top_k_desc(&choice, m.top_k);
             if self.v2 {
                 let t = idx.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
                 for e in idx {

@@ -1129,15 +1129,12 @@ impl Glm5NextModel {
                         v.iter().take(2).sum()
                     })
                     .collect();
-                let mut gi: Vec<usize> = (0..m.n_group).collect();
-                gi.sort_by(|&a, &b| gs[b].total_cmp(&gs[a]).then(a.cmp(&b)));
-                for &g in &gi[m.topk_group..] {
+                let keep = crate::moe::top_k_desc(&gs, m.topk_group);
+                for g in (0..m.n_group).filter(|g| !keep.contains(g)) {
                     choice[g * per_group..(g + 1) * per_group].fill(f32::NEG_INFINITY);
                 }
             }
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| choice[b].total_cmp(&choice[a]).then(a.cmp(&b)));
-            idx.truncate(m.top_k);
+            let idx = crate::moe::top_k_desc(&choice, m.top_k);
             let t: f32 = if m.norm {
                 idx.iter().map(|&e| sc[e]).sum::<f32>() + 1e-20
             } else {

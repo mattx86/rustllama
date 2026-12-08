@@ -499,18 +499,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 /// The `k` best of `scores` (ties to the lower index), ascending.
 fn top_groups(scores: &[f32], k: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..scores.len()).collect();
-    if k == 0 {
-        return Vec::new();
-    }
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k - 1, |&a, &b| {
-            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
-        });
-        idx.truncate(k);
-    }
-    idx.sort_unstable();
-    idx
+    crate::moe::top_k_ascending(scores, k)
 }
 
 /// V4.1's first selection level (DeepSeek's `select_candidate_blocks`) over one query's
@@ -1692,10 +1681,7 @@ impl DeepSeekV4Model {
                     Route::Bias(b) => sc.iter().zip(b).map(|(a, b)| a + b).collect(),
                     Route::Hash { .. } => sc.clone(),
                 };
-                let mut idx: Vec<usize> = (0..ne).collect();
-                idx.sort_by(|&a, &b| choice[b].total_cmp(&choice[a]).then(a.cmp(&b)));
-                idx.truncate(self.top_k.min(ne));
-                idx
+                crate::moe::top_k_desc(&choice, self.top_k)
             });
             let t: f32 = if self.w_norm {
                 idx.iter().map(|&e| sc[e]).sum()

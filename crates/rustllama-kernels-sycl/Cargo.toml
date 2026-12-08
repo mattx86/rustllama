@@ -44,3 +44,4 @@ rustllama-kernels-cpu = { path = "../rustllama-kernels-cpu" }
 
 [build-dependencies]
 cc.workspace = true
+rustllama-kernels-common = { path = "../rustllama-kernels-common" }

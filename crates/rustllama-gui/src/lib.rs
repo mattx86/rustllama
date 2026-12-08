@@ -33,13 +33,14 @@ mod app;
 
 use app::GuiApp;
 
-/// Launch the native GUI against `base_url` (e.g. `http://127.0.0.1:11434`).
+/// Launch the native GUI against `base_url` (e.g. `http://127.0.0.1:11434`, or any
+/// OpenAI-compatible server), sending `api_key` as a bearer token where given.
 ///
 /// Blocks until the window closes. Builds a multi-thread tokio runtime up front
 /// and hands its [`Handle`](tokio::runtime::Handle) to the app; the runtime is
 /// kept alive on this stack for the whole `run_native` call so in-flight tasks
 /// keep running.
-pub fn run_ui(base_url: String) -> anyhow::Result<()> {
+pub fn run_ui(base_url: String, api_key: Option<String>) -> anyhow::Result<()> {
     // Multi-thread runtime so a streaming chat and a list/load call can overlap
     // without one starving the other.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -61,7 +62,7 @@ pub fn run_ui(base_url: String) -> anyhow::Result<()> {
         // eframe 0.29's app-creator returns `Result<Box<dyn App>, _>`. The `?`
         // converts our `anyhow::Error` into the boxed error the creator expects.
         Box::new(move |cc| {
-            let app = GuiApp::new(cc, base_url, handle)?;
+            let app = GuiApp::new(cc, base_url, api_key, handle)?;
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )

@@ -7,6 +7,8 @@ use futures::stream::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+pub mod project_context;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("http: {0}")]
@@ -146,6 +148,13 @@ pub struct ChatRequest {
     /// the user toggle it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_clarify: Option<bool>,
+    /// What the server does with this conversation once it no longer fits the
+    /// model's context window: `"summarize"` | `"truncate"` | `"off"` (a rustllama
+    /// extension; `None` = the server's `[server].compaction`, off). The chat
+    /// frontends (REPL/TUI/GUI) send `[ui].compaction` — they keep no history of their
+    /// own to shorten, unlike an agent client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -701,6 +710,9 @@ pub struct PullProgress {
 pub struct ConfigEnvelope {
     #[serde(default)]
     pub config: AppConfig,
+    /// The server's config.toml: its directory holds the user's own RUSTLLAMA.md.
+    #[serde(default)]
+    pub config_path: String,
 }
 
 /// Read-only slice of the server's `Config` the GUI consumes.
@@ -711,6 +723,38 @@ pub struct AppConfig {
     /// `[[system_prompts]]` library. Empty → the chat hides its dropdown.
     #[serde(default)]
     pub system_prompts: Vec<SystemPrompt>,
+    #[serde(default)]
+    pub ui: UiConfigView,
+}
+
+/// The `[ui]` fields the GUI reads.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UiConfigView {
+    /// `[ui].compaction`, sent as each chat request's `compaction`. Empty when the
+    /// server's config predates it (the server default then applies).
+    #[serde(default)]
+    pub compaction: String,
+    /// `[ui].rustllama_md`: add the RUSTLLAMA.md files to the chat's system prompt
+    /// (on unless the server's config says otherwise).
+    #[serde(default = "default_true")]
+    pub rustllama_md: bool,
+    /// `[ui].rustllama_md_max_tokens` (0 = a quarter of the context window).
+    #[serde(default)]
+    pub rustllama_md_max_tokens: u32,
+}
+
+impl Default for UiConfigView {
+    fn default() -> Self {
+        Self {
+            compaction: String::new(),
+            rustllama_md: true,
+            rustllama_md_max_tokens: 0,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// The `[inference]` fields the GUI reads (just the context budget today).
@@ -1086,19 +1130,137 @@ struct ConversationsEnvelope {
 pub struct Client {
     base: reqwest::Url,
     http: reqwest::Client,
+    /// What answers at `base`, probed once ([`Self::server_kind`]).
+    kind: tokio::sync::OnceCell<ServerKind>,
+}
+
+/// What a [`Client`] is talking to. rustllama's own clients default to their built-in
+/// rustllama server, but may be pointed at any OpenAI-compatible server (llama.cpp's
+/// `llama-server`, vLLM, Ollama's `/v1`, LM Studio, a hosted API): there only the
+/// standard OpenAI routes exist, and the rustllama extensions of a chat request
+/// (`compaction`, `allow_clarify`) are left out — a strict server rejects fields it does
+/// not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerKind {
+    Rustllama,
+    OpenAiCompatible,
+}
+
+/// [`Client::probe`]: the server's kind and the model it serves by default (rustllama:
+/// `/healthz`'s `model_id`; another server: the first of `/v1/models`, empty if none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub kind: ServerKind,
+    pub model_id: String,
 }
 
 impl Client {
     pub fn new(base: impl reqwest::IntoUrl) -> Result<Self> {
+        Self::with_api_key(base, None)
+    }
+
+    /// A client that sends `Authorization: Bearer <api_key>` with every request (a
+    /// rustllama server with `[server].api_key`, or a hosted OpenAI-compatible API).
+    /// `base` may carry a path prefix (`https://host/api/v1`): every route is resolved
+    /// under it, the `/v1` counted once.
+    pub fn with_api_key(base: impl reqwest::IntoUrl, api_key: Option<&str>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            let mut v =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|e| {
+                    ClientError::Server {
+                        status: 0,
+                        body: format!("invalid api key: {e}"),
+                    }
+                })?;
+            v.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, v);
+            builder = builder.default_headers(headers);
+        }
         Ok(Self {
             base: base.into_url()?,
-            http: reqwest::Client::new(),
+            http: builder.build()?,
+            kind: tokio::sync::OnceCell::new(),
         })
     }
 
+    /// The server's base URL as given.
+    pub fn base_url(&self) -> &str {
+        self.base.as_str()
+    }
+
+    /// What answers at the base URL: rustllama where `/healthz` returns rustllama's health
+    /// object, else an OpenAI-compatible server. Probed once; a server that cannot be
+    /// reached at all counts as rustllama (the default target) so a transient failure
+    /// never strips a request.
+    pub async fn server_kind(&self) -> ServerKind {
+        *self
+            .kind
+            .get_or_init(|| async {
+                match self.healthz().await {
+                    Ok(v) if is_rustllama_health(&v) => ServerKind::Rustllama,
+                    Ok(_) => ServerKind::OpenAiCompatible,
+                    Err(_) => match self.list_models().await {
+                        Ok(_) => ServerKind::OpenAiCompatible,
+                        Err(_) => ServerKind::Rustllama,
+                    },
+                }
+            })
+            .await
+    }
+
+    /// Reach the server and say what it is: rustllama's `/healthz`, else the standard
+    /// `/v1/models`. An error means neither answered.
+    pub async fn probe(&self) -> Result<ServerInfo> {
+        let health = self.healthz().await;
+        if let Ok(v) = &health {
+            if is_rustllama_health(v) {
+                let _ = self.kind.set(ServerKind::Rustllama);
+                let model_id = v
+                    .get("model_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                return Ok(ServerInfo {
+                    kind: ServerKind::Rustllama,
+                    model_id,
+                });
+            }
+        }
+        match self.list_models().await {
+            Ok(v) => {
+                let _ = self.kind.set(ServerKind::OpenAiCompatible);
+                let model_id = v
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|m| m.get("id"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(ServerInfo {
+                    kind: ServerKind::OpenAiCompatible,
+                    model_id,
+                })
+            }
+            Err(e) => Err(health.err().unwrap_or(e)),
+        }
+    }
+
+    /// `req` as this server takes it: the rustllama extensions dropped for another kind.
+    async fn compat_request(&self, mut req: ChatRequest) -> ChatRequest {
+        if self.server_kind().await != ServerKind::Rustllama {
+            req.compaction = None;
+            req.allow_clarify = None;
+        }
+        req
+    }
+
     pub async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        let req = self.compat_request(req.clone()).await;
         let url = join(&self.base, "/v1/chat/completions")?;
-        let resp = self.http.post(url).json(req).send().await?;
+        let resp = self.http.post(url).json(&req).send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -1112,7 +1274,7 @@ impl Client {
 
     pub async fn healthz(&self) -> Result<serde_json::Value> {
         let url = join(&self.base, "/healthz")?;
-        Ok(self.http.get(url).send().await?.json().await?)
+        json_or_err(self.http.get(url).send().await?).await
     }
 
     /// `POST /v1/completions` — legacy completions / FIM endpoint. When
@@ -1161,7 +1323,7 @@ impl Client {
     /// switches.
     pub async fn list_models(&self) -> Result<serde_json::Value> {
         let url = join(&self.base, "/v1/models")?;
-        Ok(self.http.get(url).send().await?.json().await?)
+        json_or_err(self.http.get(url).send().await?).await
     }
 
     /// `POST /v1/embeddings` — single-shot embedding request. Server
@@ -1569,8 +1731,9 @@ impl Client {
     /// `Finish` or `Error`, then completes.
     pub async fn chat_stream(
         &self,
-        mut req: ChatRequest,
+        req: ChatRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Send>>> {
+        let mut req = self.compat_request(req).await;
         req.stream = true;
         let url = join(&self.base, "/v1/chat/completions")?;
         let resp = self.http.post(url).json(&req).send().await?;
@@ -1598,8 +1761,13 @@ impl Client {
         &self,
         mut body: serde_json::Value,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Send>>> {
+        let foreign = self.server_kind().await != ServerKind::Rustllama;
         if let Some(obj) = body.as_object_mut() {
             obj.insert("stream".into(), serde_json::Value::Bool(true));
+            if foreign {
+                obj.remove("compaction");
+                obj.remove("allow_clarify");
+            }
         }
         let url = join(&self.base, "/v1/chat/completions")?;
         let resp = self.http.post(url).json(&body).send().await?;
@@ -1756,15 +1924,41 @@ impl From<reqwest::Url> for Client {
         Self {
             base,
             http: reqwest::Client::new(),
+            kind: tokio::sync::OnceCell::new(),
         }
     }
 }
 
+/// `path` (absolute, e.g. `/v1/models`) under `base`'s own path: `http://h:1/` +
+/// `/v1/models` = `http://h:1/v1/models`, and a base that already ends in `/v1` (the
+/// usual way to write an OpenAI-compatible endpoint: `https://host/api/v1`) does not
+/// get a second one.
 fn join(base: &reqwest::Url, path: &str) -> Result<reqwest::Url> {
-    base.join(path).map_err(|e| ClientError::Server {
-        status: 0,
-        body: format!("url join failed: {e}"),
-    })
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let mut prefix = base.path().trim_end_matches('/');
+    if path == "/v1" || path.starts_with("/v1/") {
+        prefix = prefix.strip_suffix("/v1").unwrap_or(prefix);
+    }
+    let mut url = base.clone();
+    if url.cannot_be_a_base() {
+        return Err(ClientError::Server {
+            status: 0,
+            body: format!("url join failed: {base} cannot be a base"),
+        });
+    }
+    url.set_path(&format!("{prefix}{path}"));
+    url.set_query(query);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// rustllama's `/healthz` object (`status` + `model_id` + `version`), as opposed to
+/// another server's health route (or a 404 page that happens to parse).
+fn is_rustllama_health(v: &serde_json::Value) -> bool {
+    v.get("status").is_some() && v.get("model_id").is_some() && v.get("version").is_some()
 }
 
 /// Deserialize a JSON response, mapping a non-2xx status to
@@ -2834,6 +3028,48 @@ mod tests {
         assert!(env.config.system_prompts.is_empty());
     }
 
+    #[test]
+    fn join_keeps_a_base_path_prefix() {
+        let j = |b: &str, p: &str| {
+            join(&reqwest::Url::parse(b).unwrap(), p)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            j("http://127.0.0.1:11434", "/v1/models"),
+            "http://127.0.0.1:11434/v1/models"
+        );
+        assert_eq!(j("http://h:8080/", "/healthz"), "http://h:8080/healthz");
+        // An OpenAI-style base ending in /v1 does not get a second one.
+        assert_eq!(
+            j("http://h:11434/v1", "/v1/chat/completions"),
+            "http://h:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            j("https://h/api/v1/", "/v1/models"),
+            "https://h/api/v1/models"
+        );
+        // Other routes stay under the prefix as given.
+        assert_eq!(
+            j("https://h/api/v1", "/healthz"),
+            "https://h/api/v1/healthz"
+        );
+        assert_eq!(
+            j("http://h:1", "/v1/lora?model=x"),
+            "http://h:1/v1/lora?model=x"
+        );
+    }
+
+    #[test]
+    fn recognizes_rustllama_health() {
+        let ours = serde_json::json!({"status": "ok", "model_id": "m", "version": "0.1.1"});
+        assert!(is_rustllama_health(&ours));
+        assert!(!is_rustllama_health(&serde_json::json!({"status": "ok"})));
+        assert!(!is_rustllama_health(
+            &serde_json::json!({"error": "not found"})
+        ));
+    }
+
     /// `/v1/tokenize` response → the composer counter reads `count`.
     #[test]
     fn tokenize_result_deserializes_count() {
@@ -2861,8 +3097,13 @@ mod tests {
             stream: true,
             stream_options: None,
             allow_clarify: None,
+            compaction: None,
         };
         let v = serde_json::to_value(&base).unwrap();
+        assert!(
+            v.get("compaction").is_none(),
+            "unset compaction must be omitted"
+        );
         assert!(v.get("seed").is_none(), "unset seed must be omitted");
         assert!(
             v.get("presence_penalty").is_none(),

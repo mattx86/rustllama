@@ -68,6 +68,8 @@ enum StreamMsg {
     ToolCalls {
         calls: Vec<ToolCall>,
     },
+    /// RUSTLLAMA.md re-read and re-fitted (`/rustllama-md reload`, a model switch).
+    RustllamaMd(Box<rustllama_client::project_context::Fitted>),
 }
 
 /// TUI state.
@@ -106,6 +108,16 @@ struct App {
     /// with selectable options instead of guessing. Toggled with Ctrl-K or
     /// `/clarify`. OFF sends the plain (no-tool) request path.
     clarify_enabled: bool,
+    /// `[ui].compaction`, sent with every request: the server shortens this chat once
+    /// it outgrows the context window (the TUI keeps no history of its own to shorten).
+    compaction: Option<String>,
+    /// RUSTLLAMA.md in the system prompt (`[ui].rustllama_md`, `--no-rustllama-md`,
+    /// `/rustllama-md on|off`) and the fitted text, added to each request only.
+    md_on: bool,
+    md: rustllama_client::project_context::Fitted,
+    /// `[ui].rustllama_md_max_tokens` and config.toml's path, for a re-read.
+    md_max: u32,
+    config_path: std::path::PathBuf,
     /// CLARIFY: a pending `ask_user` question `(prompt, options)`. While set,
     /// a digit / Enter answers it instead of sending a normal message.
     pending_question: Option<(String, Vec<String>)>,
@@ -173,9 +185,13 @@ impl App {
     }
 
     fn request(&self) -> ChatRequest {
+        let mut messages = self.messages();
+        if self.md_on {
+            rustllama_client::project_context::apply(&mut messages, &self.md.text);
+        }
         ChatRequest {
             model: self.model_label.clone(),
-            messages: self.messages(),
+            messages,
             // Send a sampling field ONLY when the user explicitly set it;
             // otherwise pass `None` so it is omitted and the server applies its
             // per-model recommendation. `max_tokens` is always sent (hard cap).
@@ -193,6 +209,7 @@ impl App {
             // `None` (not `Some(false)`) when off, so the OFF request is
             // wire-identical to the plain path (no `ask_user` tool).
             allow_clarify: self.clarify_enabled.then_some(true),
+            compaction: self.compaction.clone(),
         }
     }
 }
@@ -201,26 +218,26 @@ pub async fn run(
     config_path: &std::path::Path,
     system: Option<String>,
     model: Option<String>,
-    base_url: Option<String>,
+    target: crate::ChatTarget,
     initial: Vec<ChatMessage>,
     sampling: crate::ChatSampling,
+    rustllama_md: bool,
 ) -> Result<()> {
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
-    let server_url = crate::resolve_base_url(&cfg, base_url.as_deref());
-    let client = Arc::new(Client::new(server_url.as_str())?);
-
-    // Fail fast if no server is reachable (same contract as the REPL).
-    let model_id = match client.healthz().await {
-        Ok(v) => v
-            .get("model_id")
-            .and_then(|s| s.as_str())
-            .unwrap_or("(unknown)")
-            .to_string(),
-        Err(e) => anyhow::bail!(
-            "no rustllama server reachable at {server_url}: {e}\n\
-             run `rustllama serve` in another terminal first."
-        ),
+    // The server (`resolve_chat_target`): reached, or the built-in one started and waited
+    // for — before the screen takes over, so its startup output reads normally.
+    let (client, info) = target.connect(|m| println!("{m}")).await?;
+    let client = Arc::new(client);
+    let server_url = target.url.clone();
+    let foreign = info.kind != rustllama_client::ServerKind::Rustllama;
+    let model_id = if info.model_id.is_empty() {
+        "(none loaded)".to_string()
+    } else {
+        info.model_id.clone()
     };
+    // Another server needs a model name: the first it lists.
+    let model =
+        model.or_else(|| (foreign && !info.model_id.is_empty()).then(|| info.model_id.clone()));
 
     // The loaded model's context length, for the stats footer's context-usage
     // readout. `/v1/metrics.ctx_size` is the live value (engine `n_ctx()`);
@@ -229,7 +246,27 @@ pub async fn run(
     // the chat.
     let ctx_size: u32 = match client.metrics().await {
         Ok(m) if m.ctx_size > 0 => m.ctx_size as u32,
+        _ if foreign => 0,
         _ => cfg.inference.ctx_size,
+    };
+
+    // RUSTLLAMA.md, read and fitted before the screen takes over.
+    let md_on = cfg.ui.rustllama_md && rustllama_md;
+    let md_max = cfg.ui.rustllama_md_max_tokens;
+    let md = if md_on {
+        let m = model.as_deref().unwrap_or("");
+        crate::load_rustllama_md(&client, m, ctx_size, md_max, config_path).await
+    } else {
+        Default::default()
+    };
+    let session = Session {
+        compaction: Some(cfg.ui.compaction.clone()).filter(|c| !c.trim().is_empty()),
+        md_on,
+        md,
+        md_max,
+        config_path: config_path.to_path_buf(),
+        // CLARIFY runs through rustllama's `ask_user` tool: off on another server.
+        clarify: !foreign,
     };
 
     // Terminal setup (alternate screen + raw mode).
@@ -249,6 +286,7 @@ pub async fn run(
         initial,
         ctx_size,
         sampling,
+        session,
     )
     .await;
 
@@ -257,6 +295,46 @@ pub async fn run(
     execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
     terminal.show_cursor().ok();
     res
+}
+
+/// Per-session settings `run` reads from config.toml for the event loop.
+struct Session {
+    clarify: bool,
+    compaction: Option<String>,
+    md_on: bool,
+    md: rustllama_client::project_context::Fitted,
+    md_max: u32,
+    config_path: std::path::PathBuf,
+}
+
+/// The transcript note for a fitted RUSTLLAMA.md: its summary and every cut / left-out
+/// file. `None` when there is nothing to say (no file found).
+fn md_note(md: &rustllama_client::project_context::Fitted) -> Option<String> {
+    if md.files.is_empty() {
+        return None;
+    }
+    let mut s = format!("RUSTLLAMA.md: {}", md.summary());
+    for w in md.warnings() {
+        s.push_str("\n  ");
+        s.push_str(&w);
+    }
+    Some(s)
+}
+
+/// Re-read and re-fit RUSTLLAMA.md for the chat's current model on a task; the result
+/// comes back as [`StreamMsg::RustllamaMd`].
+fn spawn_md_reload(app: &App, client: &Arc<Client>, tx: &UnboundedSender<StreamMsg>) {
+    let (client, tx) = (client.clone(), tx.clone());
+    let (model, ctx, max, cfg) = (
+        app.model_label.clone(),
+        app.ctx_size,
+        app.md_max,
+        app.config_path.clone(),
+    );
+    tokio::spawn(async move {
+        let md = crate::load_rustllama_md(&client, &model, ctx, max, &cfg).await;
+        let _ = tx.send(StreamMsg::RustllamaMd(Box::new(md)));
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,6 +348,7 @@ async fn event_loop<B: Backend>(
     initial: Vec<ChatMessage>,
     ctx_size: u32,
     sampling: crate::ChatSampling,
+    session: Session,
 ) -> Result<()> {
     // Seed a resumed transcript (`chat --resume`): a leading system
     // message fills the system slot when `--system` wasn't given; the
@@ -312,7 +391,12 @@ async fn event_loop<B: Backend>(
         presence_penalty: sampling.presence_penalty,
         should_quit: false,
         auto_tools: false,
-        clarify_enabled: true,
+        clarify_enabled: session.clarify,
+        compaction: session.compaction,
+        md_on: session.md_on,
+        md: session.md,
+        md_max: session.md_max,
+        config_path: session.config_path,
         pending_question: None,
         pending_tools: None,
         stats_timer: None,
@@ -320,6 +404,14 @@ async fn event_loop<B: Backend>(
         last_stats: None,
         ctx_size,
     };
+    if app.md_on {
+        if let Some(note) = md_note(&app.md) {
+            app.turns.push(Turn {
+                role: "info".into(),
+                content: note,
+            });
+        }
+    }
 
     // Dedicated blocking input reader → channel, so the async loop never
     // blocks on `event::poll`. A stop flag lets it exit on teardown.
@@ -635,6 +727,14 @@ fn apply_stream_msg(app: &mut App, msg: StreamMsg) {
                 content: note,
             });
         }
+        StreamMsg::RustllamaMd(md) => {
+            app.md = *md;
+            let note = md_note(&app.md).unwrap_or_else(|| "RUSTLLAMA.md: none found".into());
+            app.turns.push(Turn {
+                role: "info".into(),
+                content: note,
+            });
+        }
         StreamMsg::AskUser { prompt, options } => {
             // Reuse the streaming placeholder (it never got content) as the
             // question turn — so it's part of the transcript once answered —
@@ -855,6 +955,19 @@ fn handle_command(
             };
             app.status = format!("auto-tools: {}", if app.auto_tools { "ON" } else { "OFF" });
         }
+        // RUSTLLAMA.md in the system prompt: `on` / `off`, or re-read the files.
+        "rustllama-md" | "rustllama_md" => match arg.as_str() {
+            "off" => {
+                app.md_on = false;
+                app.status = "RUSTLLAMA.md: off".into();
+            }
+            "on" | "reload" | "" => {
+                app.md_on = true;
+                app.status = "RUSTLLAMA.md: reading".into();
+                spawn_md_reload(app, client, tx);
+            }
+            other => app.status = format!("usage: /rustllama-md [on|off|reload] (got `{other}`)"),
+        },
         // Toggle CLARIFY (same as Ctrl-K). `on`/`off` force a state.
         "clarify" => {
             app.clarify_enabled = match arg.as_str() {
@@ -885,6 +998,7 @@ fn handle_command(
                      /max_tokens <n>         per-turn output cap\n\
                      /auto [on|off]          auto-run proposed tool calls\n\
                      /clarify [on|off]       let the model ask clarifying questions\n\
+                     /rustllama-md [on|off|reload]  RUSTLLAMA.md in the system prompt\n\
                      /help                   show this help\n\
                      /quit                   exit the chat\n\
                      \n\
@@ -1048,6 +1162,10 @@ fn handle_model_command(
         _ => {
             app.model_label = arg.to_string();
             app.status = format!("model → {arg}");
+            // Another model counts RUSTLLAMA.md with its own tokenizer.
+            if app.md_on {
+                spawn_md_reload(app, client, tx);
+            }
         }
     }
 }
@@ -1646,6 +1764,11 @@ mod tests {
             should_quit: false,
             auto_tools: false,
             clarify_enabled: true,
+            compaction: None,
+            md_on: false,
+            md: Default::default(),
+            md_max: 0,
+            config_path: std::path::PathBuf::new(),
             pending_question: None,
             pending_tools: None,
             stats_timer: None,

@@ -26,11 +26,12 @@ mod autotune;
 // Shared first-load auto-tune gate, called by both the `/v1/models/load`
 // handler below and the CLI `serve` startup load so both paths auto-tune a
 // never-seen model exactly once before loading it.
-pub use autotune::maybe_first_load_autotune;
+pub use autotune::{maybe_first_load_autotune, quiet_console};
 // The "inside a tune sweep" marker the CLI's stage runner sets on its children so
 // their measurement subprocesses never start a nested sweep.
 pub use autotune::{inside_tune_tree, TUNE_CHILD_ENV};
 mod chat;
+pub mod compaction;
 mod completions;
 mod decide;
 mod embeddings;
@@ -1132,28 +1133,83 @@ pub(crate) fn new_request_id(prefix: &str) -> String {
 /// here, at the handler boundary where the prompt-token count and the loaded
 /// engine's `max_ctx` are both known, keeps every generation arm consistent.
 ///
-/// Returns `Some((status, msg))` for the caller to send when the prompt alone
-/// is too long; otherwise mutates `sampling.max_tokens` in place and returns
-/// `None`.
+/// Returns `Some(overflow)` when the prompt alone is too long — the caller sends
+/// it in its API's error shape ([`ContextOverflow::openai`] / `anthropic` /
+/// `ollama`); otherwise mutates `sampling.max_tokens` in place and returns `None`.
 pub(crate) fn clamp_max_tokens_to_ctx(
     sampling: &mut rustllama_engine::SamplingParams,
     prompt_len: usize,
     max_ctx: usize,
-) -> Option<(StatusCode, String)> {
+) -> Option<ContextOverflow> {
     if prompt_len >= max_ctx {
-        return Some((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "prompt is {prompt_len} tokens but the model's context window is \
-                 {max_ctx}; shorten the prompt or messages"
-            ),
-        ));
+        return Some(ContextOverflow {
+            prompt_len,
+            max_ctx,
+        });
     }
     let room = (max_ctx - prompt_len) as u32;
     if sampling.max_tokens > room {
         sampling.max_tokens = room;
     }
     None
+}
+
+/// A prompt longer than the model's context window. The server does not shorten a
+/// conversation unless `[server].compaction` asks it to (off by default: an agent
+/// client — opencode, Claude Code — compacts its own history), so the error must be
+/// the one each API's clients recognize as "context full" and act on: OpenAI's
+/// `context_length_exceeded` code and message, Anthropic's "prompt is too long".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextOverflow {
+    pub prompt_len: usize,
+    pub max_ctx: usize,
+}
+
+impl ContextOverflow {
+    /// OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`).
+    pub(crate) fn openai(&self) -> Response {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "This model's maximum context length is {} tokens. However, your                  messages resulted in {} tokens. Please reduce the length of the messages.",
+                self.max_ctx, self.prompt_len
+            ),
+            "invalid_request_error",
+            Some("context_length_exceeded"),
+        )
+    }
+
+    /// Anthropic Messages (`/v1/messages`).
+    pub(crate) fn anthropic(&self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": format!(
+                        "prompt is too long: {} tokens > {} maximum",
+                        self.prompt_len, self.max_ctx
+                    ),
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    /// Ollama (`/api/*`): its flat `{"error": …}` shape.
+    pub(crate) fn ollama(&self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "prompt is too long: {} tokens exceeds the context window of {}                      tokens (num_ctx)",
+                    self.prompt_len, self.max_ctx
+                )
+            })),
+        )
+            .into_response()
+    }
 }
 
 /// RAII handle that removes a request's cancellation entry on drop.
@@ -3017,13 +3073,28 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
             .auto_apply_placement
             .then(|| tuner_cached_placement(&model_key))
             .flatten();
-        if let Some(n_gpu) = override_n {
+        if cpu.moe_pipeline() {
+            // The MoE expert placement split the model over every usable GPU at load:
+            // install that split (as the CLI serve path does).
+            let decision = cpu.auto_place_heat(&Default::default());
+            tracing::info!(
+                model = %model_key,
+                n_gpu_layers = decision.n_gpu_layers,
+                reason = %decision.reason,
+                "load_model: moe expert placement over every GPU"
+            );
+            cpu.set_n_gpu_layers(decision.n_gpu_layers);
+        } else if let Some(n_gpu) = override_n {
             tracing::info!(
                 model = %model_key,
                 applied = n_gpu,
                 "load_model: explicit [inference].n_gpu_layers override"
             );
             cpu.set_n_gpu_layers(n_gpu);
+        } else if cpu.moe_expert_placement().is_some() {
+            // The engine split this MoE model's experts between the GPU and the host;
+            // every layer and the LM head run on the GPU (as on the CLI serve path).
+            cpu.set_n_gpu_layers(cpu.n_layers() as u32 + 1);
         } else if let Some(n_gpu) = cached_n {
             tracing::info!(
                 model = %model_key,

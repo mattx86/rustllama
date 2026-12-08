@@ -4,11 +4,11 @@
 //!   - `rustllama gui` → the native egui GUI (feature `gui` required)
 //!   - everything else → `rustllama_cli::run`
 //!
-//! When the `gui` feature is built, the GUI subcommand also runs the
-//! local HTTP server in-process on a tokio runtime thread before the
-//! egui window opens — so the GUI's HTTP client (rustllama-client)
-//! finds a live server out of the box. Standalone CLI use (`serve`,
-//! `chat`, `pull`, etc.) doesn't touch the GUI code path.
+//! When the `gui` feature is built, the GUI subcommand starts its built-in
+//! server in-process (`rustllama_cli::start_builtin_server`) before the
+//! egui window opens — unless a rustllama server is already running here
+//! or `--base-url` / `[ui].server_url` names another server
+//! (`rustllama_cli::resolve_chat_target`, shared with `chat`).
 
 use clap::Parser;
 use rustllama_cli::{Cli, Command};
@@ -38,7 +38,12 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Gui => {
+        Command::Gui {
+            base_url,
+            ip,
+            port,
+            api_key,
+        } => {
             #[cfg(feature = "gui")]
             {
                 // `run_gui` owns the calling thread for the lifetime of
@@ -46,10 +51,24 @@ fn main() -> anyhow::Result<()> {
                 // embedded server runs on a dedicated tokio runtime
                 // spawned on a worker thread. We don't return from
                 // `run_ui` until the window closes.
-                return run_gui();
+                let config_path = cli
+                    .config
+                    .clone()
+                    .or_else(rustllama_config::default_config_path)
+                    .ok_or_else(|| anyhow::anyhow!("cannot resolve config path"))?;
+                let target = rustllama_cli::resolve_chat_target(
+                    &config_path,
+                    base_url,
+                    ip,
+                    port,
+                    api_key,
+                    cli.profile.clone(),
+                );
+                return run_gui(target);
             }
             #[cfg(not(feature = "gui"))]
             {
+                let _ = (base_url, ip, port, api_key);
                 anyhow::bail!(
                     "this binary was built without the `gui` feature; \
                      rebuild with `cargo build --release --features gui`"
@@ -70,7 +89,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "gui")]
-fn run_gui() -> anyhow::Result<()> {
+fn run_gui(target: rustllama_cli::ChatTarget) -> anyhow::Result<()> {
     use tracing_subscriber::fmt::writer::MakeWriterExt;
 
     // GUI processes have no console attached when launched from File
@@ -86,7 +105,6 @@ fn run_gui() -> anyhow::Result<()> {
         .append(true)
         .open(&log_path)
         .ok();
-    let log_path_for_panic = log_path.clone();
     if let Some(f) = log_file {
         let writer = std::sync::Mutex::new(f).with_max_level(tracing::Level::INFO);
         tracing_subscriber::fmt()
@@ -152,135 +170,30 @@ fn run_gui() -> anyhow::Result<()> {
         }
     }
 
-    // Resolve the port the embedded server will bind. The embedded
-    // `serve` below passes `port: None`, so it binds `[server].port`
-    // from the default (binary-relative) config — mirror that exact
-    // resolution here so the pre-flight probe and the GUI client both
-    // target the right socket (a non-default `[server].port` otherwise
-    // left the GUI polling 11434 forever, showing "offline"). On a
-    // config-load miss, fall back to the schema default (11434). Always
-    // connect over loopback regardless of `[server].bind_addr` (which
-    // may be `0.0.0.0`): the GUI talks to its own local server.
-    let server_port = rustllama_config::default_config_path()
-        .and_then(|p| rustllama_config::load(&p).ok())
-        .map(|c| c.server.port)
-        .unwrap_or(11434);
-    let loopback = format!("127.0.0.1:{server_port}");
-
-    // Pre-flight: if a `rustllama serve` is already running and bound to
-    // the loopback server port, attach to it as a client instead of
-    // spawning a second server (which would fail with WSAEADDRINUSE
-    // / os error 10048 and leave the GUI showing "offline"). A
-    // short TCP-connect probe is enough — we don't need to hit
-    // /healthz since any listener on that port is presumably ours.
-    let preflight = std::net::TcpStream::connect_timeout(
-        &loopback.parse().expect("loopback socket addr"),
-        std::time::Duration::from_millis(500),
-    );
-    let external_server_running = preflight.is_ok();
+    // The server (`resolve_chat_target`): `--base-url` / `--ip` / `--port` or
+    // `[ui].server_url`, else the built-in one — a rustllama server already running here
+    // (attached as a client: one model in memory, not two), else one started now on its
+    // own thread, BEFORE the window opens so the GUI's first health poll finds it. It
+    // lives until the process exits (the window closing).
     tracing::info!(
-        external_server_running,
-        server_port,
-        preflight_err = preflight.as_ref().err().map(|e| e.to_string()),
-        "pre-flight TCP probe to {loopback}"
+        url = %target.url,
+        builtin = target.builtin,
+        start = target.start_builtin,
+        "GUI server target"
     );
-    if external_server_running {
-        tracing::info!(
-            "found existing rustllama server on {loopback}; \
-             attaching as client (skipping embedded server)"
-        );
-    } else {
-        // Signal to the embedded server (via env var, since we route
-        // through `rustllama_cli::run` which loads config from disk
-        // independently of this process) that it is GUI-embedded: the
-        // embedded start then skips the blocking first-load autotune
-        // (that autotune runs as a separate subprocess with a progress
-        // modal instead — see rustllama-server's autotune gate).
-        std::env::set_var("RUSTLLAMA_GUI_EMBEDDED", "1");
-
-        // Start the local HTTP server on a worker thread BEFORE the egui
-        // window opens, so the GUI's first health poll succeeds. The
-        // server stays alive for the lifetime of the process; the egui
-        // window closing triggers process exit, which tears the server
-        // down.
-        //
-        // The worker thread catches any panic from the runtime + `run`
-        // and writes it to the GUI log; the main thread keeps running so
-        // the egui window still comes up even if the server dies.
-        let _server_handle = std::thread::Builder::new()
-            .name("rustllama-embedded-server".to_string())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let rt = tokio::runtime::Builder::new_multi_thread()
-                        .enable_all()
-                        .build()
-                        .expect("build tokio runtime");
-                    rt.block_on(async {
-                        // Reuse the CLI's `serve` path so the embedded server
-                        // sees the same config + model load logic as the
-                        // standalone `rustllama serve` binary.
-                        let serve = Cli {
-                            config: None,
-                            profile: None,
-                            // Empty model list: the embedded server binds
-                            // the configured host/port and loads `[model].path`
-                            // if set; the GUI otherwise loads models on demand
-                            // via its Models page (`POST /v1/models/load`).
-                            command: Command::Serve {
-                                model: Vec::new(),
-                                ip: None,
-                                port: None,
-                                // No CLI api-key override: the embedded server
-                                // honors `[server].api_key` (and the
-                                // RUSTLLAMA_API_KEY env) from config load, so
-                                // bearer auth applies in GUI mode too when set.
-                                api_key: None,
-                                // Device-tier flags default off: the embedded
-                                // server honors the `[inference]` config keys
-                                // (cpu_enabled / gpu_enabled / disabled_cpus /
-                                // vram_only) rather than CLI overrides.
-                                no_cpu: false,
-                                no_gpu: false,
-                                disabled_cpus: None,
-                                vram_only: false,
-                                // No CLI LoRA / EAGLE-head overrides: the
-                                // embedded server honors `[model].lora` /
-                                // `[model].eagle_head` from config load (the
-                                // serve path only overrides these when the CLI
-                                // flag is `Some`).
-                                lora: None,
-                                eagle_head: None,
-                            },
-                        };
-                        if let Err(e) = rustllama_cli::run(serve).await {
-                            tracing::error!("embedded server exited: {e}");
-                        }
-                    });
-                }));
-                if let Err(payload) = result {
-                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "<non-string panic payload>".to_string()
-                    };
-                    tracing::error!(
-                        panic = msg,
-                        log_path = %log_path_for_panic.display(),
-                        "embedded server thread panicked"
-                    );
-                }
-            })
-            .map_err(|e| anyhow::anyhow!("spawn server thread: {e}"))?;
+    if target.start_builtin {
+        // Started GUI-embedded: its first-load autotune runs as a subprocess behind a
+        // progress modal instead of blocking the start. A start that fails is logged
+        // (gui.log) and the GUI shows the server as offline.
+        let _server = rustllama_cli::start_builtin_server(
+            target.config_path.clone(),
+            target.profile.clone(),
+            true,
+        )?;
     }
 
-    // Native egui GUI. The embedded server spawned above serves the API
-    // on the config port; the egui app drives it over HTTP via
-    // rustllama-client. The server thread keeps running until process
-    // exit (the OS reaps it when the window closes).
-    let base_url = format!("http://{loopback}");
-    rustllama_gui::run_ui(base_url)?;
+    // Native egui GUI, driving the server over HTTP via rustllama-client.
+    rustllama_gui::run_ui(target.url, target.api_key)?;
 
     tracing::info!("rustllama GUI exiting cleanly");
     Ok(())

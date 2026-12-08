@@ -22,3 +22,7 @@ build = "build.rs"
 tracing.workspace = true
 thiserror.workspace = true
 half.workspace = true
+rustllama-kernels-common = { path = "../rustllama-kernels-common" }
+
+[build-dependencies]
+rustllama-kernels-common = { path = "../rustllama-kernels-common" }

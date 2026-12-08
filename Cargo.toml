@@ -7,6 +7,7 @@ members = [
     "crates/rustllama-tensor",
     "crates/rustllama-tokenizer",
     "crates/rustllama-kernels-cpu",
+    "crates/rustllama-kernels-common",
     "crates/rustllama-kernels-sycl",
     "crates/rustllama-kernels-cuda",
     "crates/rustllama-kernels-mlx",
@@ -53,7 +54,6 @@ axum = { version = "0.7", features = ["macros"] }
 tower = "0.5"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-eventsource-stream = "0.2"
 
 # data
 serde = { version = "1", features = ["derive"] }
@@ -108,7 +108,6 @@ minijinja = "2"
 # minijinja-contrib's pycompat callback implements that method
 # surface; without it, most modern model templates 500 at render.
 minijinja-contrib = { version = "2", features = ["pycompat"] }
-hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls"] }
 # Image decode for the VLM preprocessor. `default-features = false` so we
 # don't pull every codec; PNG + JPEG cover the OpenAI / Anthropic
 # image_url shape (data:image/png;base64,... and data:image/jpeg;base64,...).
@@ -130,7 +129,6 @@ safetensors = "0.4"
 
 # native build
 cc = "1"
-bindgen = "0.69"
 
 # Parallel CPU matmul + threads sweep. Used by `rustllama-kernels-cpu`
 # to par_chunks over the M axis on shapes large enough to amortize

@@ -340,10 +340,10 @@ pub async fn completions(
     let prompt_tokens = prompt_ids.len() as u32;
     // E2-ingress: clamp the generation budget to the context window (OpenAI
     // semantics) now that the prompt length + engine max_ctx are both known.
-    if let Some((code, msg)) =
+    if let Some(overflow) =
         crate::clamp_max_tokens_to_ctx(&mut sampling, prompt_ids.len(), shared_cpu.max_ctx())
     {
-        return (code, msg).into_response();
+        return overflow.openai();
     }
     // Now wait on the gate; tokenization is already done.
     let permit = match pregate_permit.acquire_gate().await {

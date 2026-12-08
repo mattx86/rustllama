@@ -19,8 +19,8 @@ use futures::StreamExt;
 use rustllama_client::{
     Capabilities, ChatEvent, ChatMessage, ChatRequest, Client, ConversationSummary, DecideResult,
     HfFile, HfModel, InferenceStats, LoadModelParams, MetricsSnapshot, MultimodalMessage,
-    StatsTimer, StoredMessage, StreamOptions, SystemPrompt, TagsModel, ToolCall, TuneProgress,
-    TuningRecommendations, TuningSummary, Usage,
+    ServerKind, StatsTimer, StoredMessage, StreamOptions, SystemPrompt, TagsModel, ToolCall,
+    TuneProgress, TuningRecommendations, TuningSummary, Usage,
 };
 
 /// How many `/v1/metrics` samples the Status sparklines retain. At the ~1 Hz
@@ -274,6 +274,8 @@ struct SettingsDraft {
     theme: String,
     font_size: u32,
     code_theme: String,
+    rustllama_md: bool,
+    server_url: String,
 }
 
 /// A pending CLARIFY (`ask_user`) question rendered as clickable option
@@ -351,13 +353,24 @@ enum UiMsg {
     Metrics(Box<MetricsSnapshot>),
     /// The metrics poll failed (server unreachable) → offline dot.
     MetricsError,
+    /// No metrics, but the server is up (an OpenAI-compatible server, not rustllama).
+    MetricsUnavailable,
 
     // --- chat config / token counter / export ---
     /// `/v1/config` returned: the system-prompt library + a fallback ctx budget.
     Config {
         system_prompts: Vec<SystemPrompt>,
         ctx_size: u64,
+        /// `[ui].compaction` (empty from a config that predates it).
+        compaction: String,
+        /// `[ui].rustllama_md` / `[ui].rustllama_md_max_tokens`.
+        rustllama_md: bool,
+        rustllama_md_max_tokens: u32,
+        /// The server's config.toml (its directory holds the user's RUSTLLAMA.md).
+        config_path: String,
     },
+    /// RUSTLLAMA.md read and fitted for the current model (see `maybe_reload_md`).
+    RustllamaMd(Box<rustllama_client::project_context::Fitted>),
     /// A debounced `/v1/tokenize` count for the composer text (tagged with the
     /// text it answered so a stale response is dropped).
     DraftTokens { text: String, count: u32 },
@@ -560,6 +573,21 @@ pub struct GuiApp {
     /// Fallback context budget from `[inference].ctx_size` (used when
     /// `/v1/metrics.ctx_size` is 0).
     config_ctx_size: u64,
+    /// `[ui].compaction`, sent as every chat request's `compaction`: the server shortens
+    /// a chat that outgrows the context window (the GUI keeps no history of its own to
+    /// shorten). `"summarize"` until `/v1/config` says otherwise.
+    ui_compaction: String,
+    /// RUSTLLAMA.md in the chat's system prompt: `[ui].rustllama_md` at start, the
+    /// composer's checkbox after. `md` is the fitted text (added to each request only),
+    /// `md_key` the (model, context) it was fitted for — a change re-reads it.
+    md_on: bool,
+    md_max: u32,
+    md_dir: Option<std::path::PathBuf>,
+    md: rustllama_client::project_context::Fitted,
+    md_key: Option<(String, u64)>,
+    md_inflight: bool,
+    /// `/v1/config` has answered: until then the toggle and the directory are unknown.
+    md_ready: bool,
 
     // --- chat: sampling ---
     sampling: Sampling,
@@ -697,11 +725,12 @@ impl GuiApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         base_url: String,
+        api_key: Option<String>,
         rt: tokio::runtime::Handle,
     ) -> anyhow::Result<Self> {
         configure_style(&cc.egui_ctx);
         // Borrow `base_url` for the client before it moves into the struct.
-        let client = Client::new(base_url.as_str())
+        let client = Client::with_api_key(base_url.as_str(), api_key.as_deref())
             .map_err(|e| anyhow::anyhow!("invalid base url {base_url:?}: {e}"))?;
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -763,6 +792,14 @@ impl GuiApp {
             selected_prompt: String::new(),
             user_picked_prompt: false,
             config_ctx_size: 0,
+            ui_compaction: "summarize".to_string(),
+            md_on: true,
+            md_max: 0,
+            md_dir: None,
+            md: Default::default(),
+            md_key: None,
+            md_inflight: false,
+            md_ready: false,
             sampling: Sampling::default(),
             draft_tokens: Some(0),
             tok_dirty_since: None,
@@ -902,6 +939,14 @@ impl GuiApp {
                 Ok(m) => {
                     let _ = tx.send(UiMsg::Metrics(Box::new(m)));
                 }
+                // Another (OpenAI-compatible) server has no metrics: it is up if it
+                // answers the standard model list.
+                Err(_)
+                    if client.server_kind().await != ServerKind::Rustllama
+                        && client.list_models().await.is_ok() =>
+                {
+                    let _ = tx.send(UiMsg::MetricsUnavailable);
+                }
                 Err(_) => {
                     let _ = tx.send(UiMsg::MetricsError);
                 }
@@ -920,6 +965,10 @@ impl GuiApp {
                 let _ = tx.send(UiMsg::Config {
                     system_prompts: env.config.system_prompts,
                     ctx_size: env.config.inference.ctx_size,
+                    compaction: env.config.ui.compaction,
+                    rustllama_md: env.config.ui.rustllama_md,
+                    rustllama_md_max_tokens: env.config.ui.rustllama_md_max_tokens,
+                    config_path: env.config_path,
                 });
                 ctx.request_repaint();
             }
@@ -1582,6 +1631,19 @@ impl GuiApp {
         allow_clarify: bool,
     ) {
         let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), self.ctx.clone());
+        let compaction = Some(self.ui_compaction.clone());
+        // RUSTLLAMA.md rides the outgoing system message only — the transcript (and the
+        // saved history) keep the conversation as typed.
+        let mut messages = messages;
+        if self.md_on && !self.md.is_empty() {
+            match messages.first_mut() {
+                Some(m) if m.role == "system" => {
+                    m.content.push_str("\n\n");
+                    m.content.push_str(&self.md.text);
+                }
+                _ => messages.insert(0, MultimodalMessage::text("system", self.md.text.clone())),
+            }
+        }
         let handle = self.rt.spawn(async move {
             let has_images = messages.iter().any(|m| !m.images.is_empty());
             // The typed request carries the plain-text messages; the sampling
@@ -1616,6 +1678,7 @@ impl GuiApp {
                 // wire-identical to the plain path (mirrors the web client
                 // sending the flag only when the toggle is on).
                 allow_clarify: if allow_clarify { Some(true) } else { None },
+                compaction,
             };
             // Fold in the sampling panel (each field stays None at its default).
             sampling.apply(&mut req);
@@ -1940,6 +2003,35 @@ impl GuiApp {
         self.clear_chat();
         self.current_conv = None;
         self.saved_msgs = 0;
+        // A new chat reads RUSTLLAMA.md again (it may have been edited).
+        self.md_key = None;
+    }
+
+    /// Read and fit RUSTLLAMA.md where it is on and has not been fitted for the current
+    /// model and context window (`md_key`), on a task; one read at a time. Called every
+    /// frame — a no-op unless something changed.
+    fn maybe_reload_md(&mut self) {
+        if !self.md_on || !self.md_ready || self.md_inflight {
+            return;
+        }
+        let ctx_size = self.ctx_budget().unwrap_or(0);
+        let key = (self.current_model(), ctx_size);
+        if self.md_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.md_key = Some(key.clone());
+        self.md_inflight = true;
+        let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), self.ctx.clone());
+        let (dir, max) = (self.md_dir.clone(), self.md_max);
+        self.rt.spawn(async move {
+            use rustllama_client::project_context as pc;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let budget = pc::budget_tokens(u32::try_from(key.1).unwrap_or(u32::MAX), max);
+            let model = (!key.0.is_empty()).then_some(key.0.as_str());
+            let md = pc::load(&client, model, &cwd, dir.as_deref(), budget).await;
+            let _ = tx.send(UiMsg::RustllamaMd(Box::new(md)));
+            ctx.request_repaint();
+        });
     }
 
     /// Select-to-load: fetch a saved conversation and replace the transcript
@@ -2241,14 +2333,38 @@ impl GuiApp {
                 self.health = Some(false);
                 self.metrics = None;
             }
+            UiMsg::MetricsUnavailable => {
+                self.metrics_inflight = false;
+                self.health = Some(true);
+                self.metrics = None;
+            }
             UiMsg::Config {
                 system_prompts,
                 ctx_size,
+                compaction,
+                rustllama_md,
+                rustllama_md_max_tokens,
+                config_path,
             } => {
                 self.system_prompts = system_prompts;
                 self.config_ctx_size = ctx_size;
+                if !compaction.trim().is_empty() {
+                    self.ui_compaction = compaction;
+                }
+                self.md_on = rustllama_md;
+                self.md_max = rustllama_md_max_tokens;
+                self.md_dir = std::path::Path::new(&config_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf);
+                self.md_ready = true;
+                self.md_key = None;
                 // Auto-pick a default-for-model prompt now that we have the list.
                 self.maybe_autoselect_prompt();
+            }
+            UiMsg::RustllamaMd(md) => {
+                self.md_inflight = false;
+                self.md = *md;
             }
             UiMsg::DraftTokens { text, count } => {
                 self.tok_inflight = false;
@@ -2322,8 +2438,10 @@ impl GuiApp {
                     "Saved. Changes hot-applied via the watcher."
                 };
                 self.settings_status = Some((false, msg.into()));
-                // Re-fetch so the form (and its dirty snapshot) tracks disk.
+                // Re-fetch so the form (and its dirty snapshot) tracks disk, and the chat
+                // picks up the `[ui]` keys it reads (compaction, RUSTLLAMA.md).
                 self.spawn_settings_config();
+                self.spawn_config();
             }
             UiMsg::SettingsSaveError(e) => {
                 self.settings_saving = false;
@@ -2445,6 +2563,7 @@ impl eframe::App for GuiApp {
         // Track the active model for system-prompt auto-selection (no-op once
         // the user has picked a prompt or when nothing matches).
         self.maybe_autoselect_prompt();
+        self.maybe_reload_md();
 
         let now = Instant::now();
 
@@ -2626,7 +2745,7 @@ impl eframe::App for GuiApp {
                 egui::Frame::default()
                     .fill(SIDEBAR)
                     .inner_margin(Margin::symmetric(12.0, 6.0))
-                    .stroke(Stroke::new(1.0, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 render_status_bar(
@@ -2957,7 +3076,7 @@ impl GuiApp {
                     egui::Frame::default()
                         .fill(SIDEBAR)
                         .inner_margin(Margin::symmetric(8.0, 10.0))
-                        .stroke(Stroke::new(1.0, BORDER)),
+                        .stroke(Stroke::new(1.0_f32, BORDER)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -3025,7 +3144,7 @@ impl GuiApp {
                 egui::Frame::default()
                     .fill(BG)
                     .inner_margin(Margin::symmetric(12.0, 8.0))
-                    .stroke(Stroke::new(1.0, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -3114,7 +3233,7 @@ impl GuiApp {
                 egui::Frame::default()
                     .fill(BG)
                     .inner_margin(Margin::symmetric(12.0, 6.0))
-                    .stroke(Stroke::new(1.0, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -3350,6 +3469,46 @@ impl GuiApp {
                     for (i, (name, bytes)) in pending_imgs.iter().enumerate() {
                         image_chip(ui, name, *bytes, &mut remove_image, i);
                     }
+                    // RUSTLLAMA.md: on / off for this session, what it adds, and any cut.
+                    if self.md_ready {
+                        let mut hover = String::from(
+                            "Add the RUSTLLAMA.md files (beside config.toml, then each \
+                             folder from the root down to the working folder) to the \
+                             system prompt.",
+                        );
+                        if self.md_on {
+                            hover.push_str(&format!("\n\n{}", self.md.summary()));
+                            for f in self.md.files.iter().filter(|f| f.kept_tokens > 0) {
+                                hover.push_str(&format!(
+                                    "\n{} ({} tokens)",
+                                    f.path.display(),
+                                    f.kept_tokens
+                                ));
+                            }
+                        }
+                        let was = self.md_on;
+                        ui.checkbox(&mut self.md_on, "RUSTLLAMA.md")
+                            .on_hover_text(hover);
+                        if self.md_on && !was {
+                            self.md_key = None;
+                        }
+                        if self.md_on && !self.md.files.is_empty() {
+                            ui.label(
+                                RichText::new(format!("{} tok", self.md.tokens))
+                                    .color(MUTED)
+                                    .small(),
+                            );
+                        }
+                        let warns = if self.md_on {
+                            self.md.warnings()
+                        } else {
+                            Vec::new()
+                        };
+                        if !warns.is_empty() {
+                            ui.label(RichText::new("cut to fit").color(WARN).small())
+                                .on_hover_text(warns.join("\n"));
+                        }
+                    }
                 });
                 ui.add_space(6.0);
 
@@ -3509,7 +3668,7 @@ impl GuiApp {
                             egui::Frame::none()
                                 .fill(ELEVATED)
                                 .rounding(Rounding::same(8.0))
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .stroke(Stroke::new(1.0_f32, BORDER))
                                 .inner_margin(Margin::same(12.0))
                                 .show(ui, |ui| {
                                     let prompt = if q.prompt.is_empty() {
@@ -3540,7 +3699,7 @@ impl GuiApp {
                             egui::Frame::none()
                                 .fill(WARN.gamma_multiply(0.12))
                                 .rounding(Rounding::same(8.0))
-                                .stroke(Stroke::new(1.0, WARN))
+                                .stroke(Stroke::new(1.0_f32, WARN))
                                 .inner_margin(Margin::same(12.0))
                                 .show(ui, |ui| {
                                     ui.label(
@@ -3878,7 +4037,7 @@ impl GuiApp {
                                 egui::Frame::none()
                                     .fill(ELEVATED)
                                     .rounding(Rounding::same(8.0))
-                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .stroke(Stroke::new(1.0_f32, BORDER))
                                     .inner_margin(Margin::same(6.0))
                                     .show(ui, |ui| {
                                         egui::ScrollArea::vertical()
@@ -4362,7 +4521,7 @@ impl GuiApp {
                                     egui::Frame::none()
                                         .fill(WARN.gamma_multiply(0.12))
                                         .rounding(Rounding::same(8.0))
-                                        .stroke(Stroke::new(1.0, WARN))
+                                        .stroke(Stroke::new(1.0_f32, WARN))
                                         .inner_margin(Margin::same(10.0))
                                         .show(ui, |ui| {
                                             ui.label(
@@ -4546,7 +4705,7 @@ impl GuiApp {
                             egui::Frame::none()
                                 .fill(col.gamma_multiply(0.12))
                                 .rounding(Rounding::same(8.0))
-                                .stroke(Stroke::new(1.0, col))
+                                .stroke(Stroke::new(1.0_f32, col))
                                 .inner_margin(Margin::same(10.0))
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(msg).color(col).small());
@@ -4707,6 +4866,20 @@ impl GuiApp {
                                     "Code theme",
                                     "Syntax-highlight palette name for assistant code blocks.",
                                     &mut draft.code_theme,
+                                );
+                                form_bool(
+                                    ui,
+                                    "RUSTLLAMA.md",
+                                    "Add the RUSTLLAMA.md files (beside config.toml, then each \
+                                     folder from the root down to the working folder) to every \
+                                     chat's system prompt, within a quarter of the context window.",
+                                    &mut draft.rustllama_md,
+                                );
+                                form_text(
+                                    ui,
+                                    "Chat server URL",
+                                    "Empty: the built-in server. Or another `rustllama serve`                                      / any OpenAI-compatible server (http://host:8080,                                      http://host:11434/v1). Takes effect when the GUI restarts.",
+                                    &mut draft.server_url,
                                 );
                             });
 
@@ -5371,7 +5544,7 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::none()
         .fill(ELEVATED)
         .rounding(Rounding::same(10.0))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(Margin::same(14.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -5407,7 +5580,7 @@ fn error_banner(ui: &mut egui::Ui, text: &str) {
     egui::Frame::none()
         .fill(DANGER.gamma_multiply(0.12))
         .rounding(Rounding::same(8.0))
-        .stroke(Stroke::new(1.0, DANGER))
+        .stroke(Stroke::new(1.0_f32, DANGER))
         .inner_margin(Margin::same(10.0))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(DANGER).small());
@@ -5420,7 +5593,7 @@ fn cached_row(ui: &mut egui::Ui, m: &TagsModel, is_busy: bool, actions: &mut Vec
     egui::Frame::none()
         .fill(ELEVATED2)
         .rounding(Rounding::same(10.0))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -5671,7 +5844,7 @@ fn nav_item(ui: &mut egui::Ui, icon: NavIcon, label: &str, active: bool, enabled
 
 /// Draw a minimal line-icon into `rect` for a nav item.
 fn draw_nav_icon(painter: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
-    let s = Stroke::new(1.7, color);
+    let s = Stroke::new(1.7_f32, color);
     match icon {
         NavIcon::Chat => {
             // Speech bubble: rounded rect + a small tail.
@@ -5935,6 +6108,8 @@ fn draft_from_config(cfg: &serde_json::Value) -> SettingsDraft {
         theme: cfg_str(cfg, "ui", "theme", "system"),
         font_size: cfg_u64(cfg, "ui", "font_size", 14) as u32,
         code_theme: cfg_str(cfg, "ui", "code_theme", ""),
+        rustllama_md: cfg_bool(cfg, "ui", "rustllama_md", true),
+        server_url: cfg_str(cfg, "ui", "server_url", ""),
     }
 }
 
@@ -6025,6 +6200,13 @@ fn apply_draft_to_config(cfg: &mut serde_json::Value, d: &SettingsDraft) {
     set_path(cfg, "ui", "theme", Value::String(d.theme.clone()));
     set_path(cfg, "ui", "font_size", Value::from(d.font_size));
     set_path(cfg, "ui", "code_theme", Value::String(d.code_theme.clone()));
+    set_path(cfg, "ui", "rustllama_md", Value::Bool(d.rustllama_md));
+    set_path(
+        cfg,
+        "ui",
+        "server_url",
+        Value::String(d.server_url.trim().to_string()),
+    );
 }
 
 /// Set `cfg[section][key] = val`, creating the section object if the config (or
@@ -6182,7 +6364,7 @@ fn inventory_row(
     egui::Frame::none()
         .fill(ELEVATED2)
         .rounding(Rounding::same(8.0))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -6240,8 +6422,8 @@ fn sparkline(
                 .collect();
             let line = egui_plot::Line::new(points)
                 .color(color)
-                .width(1.5)
-                .fill(0.0);
+                .width(1.5_f32)
+                .fill(0.0_f32);
             let mut plot = egui_plot::Plot::new(id.to_string())
                 .height(40.0)
                 .width(180.0)
@@ -6716,7 +6898,7 @@ fn image_chip(ui: &mut egui::Ui, name: &str, bytes: u64, remove: &mut Option<usi
     egui::Frame::none()
         .fill(ELEVATED2)
         .rounding(Rounding::same(6.0))
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .inner_margin(Margin::symmetric(7.0, 3.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -6881,32 +7063,32 @@ fn configure_style(ctx: &egui::Context) {
     v.extreme_bg_color = FIELD_BG; // TextEdit / scroll troughs
     v.faint_bg_color = ELEVATED;
     v.hyperlink_color = ACCENT;
-    v.window_stroke = egui::Stroke::new(1.0, BORDER);
+    v.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
     v.selection.bg_fill = SELECT_BG;
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
 
     let round = Rounding::same(8.0);
 
     v.widgets.noninteractive.bg_fill = ELEVATED;
     v.widgets.noninteractive.weak_bg_fill = ELEVATED;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, MUTED);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, MUTED);
     v.widgets.noninteractive.rounding = round;
 
     v.widgets.inactive.bg_fill = ELEVATED;
     v.widgets.inactive.weak_bg_fill = ELEVATED;
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.rounding = round;
 
     v.widgets.hovered.bg_fill = ELEVATED2;
     v.widgets.hovered.weak_bg_fill = ELEVATED2;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
     v.widgets.hovered.rounding = round;
 
     v.widgets.active.bg_fill = ACCENT;
     v.widgets.active.weak_bg_fill = ACCENT;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
     v.widgets.active.rounding = round;
 
     v.widgets.open.bg_fill = ELEVATED2;

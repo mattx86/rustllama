@@ -33,6 +33,9 @@
 //! swappable `.dylib` so the Phase-1 Metal kernels can be bundled + relinked
 //! via `@rpath`.)
 
+use rustllama_kernels_common::build_support::{
+    self as kc, command_ok, copy_shared_lib_next_to_binaries,
+};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -48,21 +51,27 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=MLX_INCLUDE_DIR");
 
-    // T4: emit RSL_MLX_KERNEL_HASH on EVERY target (real + stub paths), so the
-    // crate's `KERNEL_HASH` const is always defined and the tuner's
-    // `kernel_build_id()` self-heals on a Metal/MLX kernel edit.
-    emit_kernel_hash();
+    // IQ codebook grids for the Metal IQ1/IQ2/IQ3 kernels — generated from the gguf
+    // crate's Rust grid sources into $OUT/iq_grids_metal.h (Metal `constant` arrays; the
+    // same tables every backend gets, rustllama-kernels-common) — and $OUT/rsl_formats.h,
+    // the device blocks' format codes the `.mm` switches on. Written UNCONDITIONALLY so
+    // the parse runs on every host (the stub build too) and the headers exist for the
+    // macOS compiles, which include them through `-I$OUT`.
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let iq = kc::IqTables::load(&kc::gguf_src_dir(&manifest));
+    let iq_text = iq.write(&kc::IqStyle::METAL, &out_path.join("iq_grids_metal.h"));
+    let fmt_text = kc::write_formats_header(&out_path);
 
-    // IQ codebook grids for the Metal IQ1/IQ2/IQ3 kernels — generated from the
-    // gguf crate's Rust grid sources into $OUT/iq_grids_metal.h (a Metal header
-    // of `constant` arrays). Emitted UNCONDITIONALLY so the parse is exercised
-    // on every host (the stub build too) and the header exists for the macOS
-    // metal compile, which #includes it (via the `-I$OUT` the real path adds to
-    // the `xcrun metal` invocation). Mirrors rustllama-kernels-sycl's
-    // generate_iq_grids_inl, but emits Metal `constant` arrays.
-    println!("cargo:rerun-if-changed=../rustllama-gguf/src/iq1_grid.rs");
-    println!("cargo:rerun-if-changed=../rustllama-gguf/src/dequant.rs");
-    generate_iq_grids_metal(&out_path.join("iq_grids_metal.h"));
+    // T4: emit RSL_MLX_KERNEL_HASH on EVERY target (real + stub paths), so the crate's
+    // `KERNEL_HASH` const is always defined and the tuner's `kernel_build_id()`
+    // self-heals on a Metal/MLX kernel edit — of `mlx/*.mm|metal|h` or the generated
+    // tables / codes they include.
+    let hash = kc::kernel_hash(
+        &manifest,
+        &[("mlx", &["mm", "metal", "h"])],
+        &[iq_text.as_bytes(), fmt_text.as_bytes()],
+    );
+    println!("cargo:rustc-env=RSL_MLX_KERNEL_HASH={hash}");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -74,263 +83,6 @@ fn main() {
     } else {
         build_mlx_stub(&out_path);
     }
-}
-
-/// T4 (kernel-source-hash verdict self-heal): FNV-1a-64 hash of this backend's
-/// kernel sources (`mlx/*.mm` + `mlx/*.metal` + `mlx/*.h`), emitted as
-/// `cargo:rustc-env=RSL_MLX_KERNEL_HASH=<hex>` (read by this crate's
-/// `KERNEL_HASH` const, folded into `rustllama_tuner::kernel_build_id()`). Sorted
-/// file list for determinism; the file NAME is hashed before its bytes so a
-/// rename changes the hash; a `rerun-if-changed` per file re-runs this script on
-/// an edit. Runs on every target so `env!("RSL_MLX_KERNEL_HASH")` always resolves.
-fn emit_kernel_hash() {
-    let hash = fnv1a_kernel_sources(&[("mlx", &["mm", "metal", "h"])]);
-    println!("cargo:rustc-env=RSL_MLX_KERNEL_HASH={hash}");
-}
-
-/// Collect the source files under each `(dir, extensions)` pair (relative to the
-/// crate root, cargo's build-script cwd), sort them for determinism, emit a
-/// `rerun-if-changed` per file, and fold their names + bytes into one FNV-1a-64
-/// hash returned as a 16-hex string.
-fn fnv1a_kernel_sources(dirs: &[(&str, &[&str])]) -> String {
-    let mut files: Vec<PathBuf> = Vec::new();
-    for (dir, exts) in dirs {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                    if exts.contains(&ext) {
-                        files.push(p);
-                    }
-                }
-            }
-        }
-    }
-    files.sort();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let fold = |bytes: &[u8], h: &mut u64| {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    for f in &files {
-        println!("cargo:rerun-if-changed={}", f.display());
-        let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        fold(name.as_bytes(), &mut h);
-        if let Ok(bytes) = std::fs::read(f) {
-            fold(&bytes, &mut h);
-        }
-    }
-    format!("{h:016x}")
-}
-
-// ============================================================
-// IQ codebook grid staging (Metal) — copied-in parser from the SYCL crate's
-// build.rs (generate_iq_grids_inl), emitting Metal `constant` arrays instead of
-// C++ constexpr. Pure string processing: runs + is verifiable on any host.
-// ============================================================
-
-/// Generate `$OUT/iq_grids_metal.h` with the IQ1/IQ2/IQ3 codebook grids +
-/// KSIGNS/KMASK sign tables as Metal `constant` arrays, parsed from the gguf
-/// crate's Rust sources. The `.metal` kernels #include this on the macOS path.
-fn generate_iq_grids_metal(out_path: &std::path::Path) {
-    let iq1_src = std::path::Path::new("../rustllama-gguf/src/iq1_grid.rs");
-    let iq1_text = std::fs::read_to_string(iq1_src).unwrap_or_else(|e| {
-        panic!("rustllama-kernels-mlx build.rs: failed to read {iq1_src:?}: {e}")
-    });
-    let dequant_src = std::path::Path::new("../rustllama-gguf/src/dequant.rs");
-    let dequant_text = std::fs::read_to_string(dequant_src).unwrap_or_else(|e| {
-        panic!("rustllama-kernels-mlx build.rs: failed to read {dequant_src:?}: {e}")
-    });
-
-    let iq1s_grid = iq_extract_suffixed_hex_u64s(&iq1_text);
-    assert_eq!(
-        iq1s_grid.len(),
-        2048,
-        "iq1_grid.rs: expected 2048 IQ1S_GRID entries, found {}",
-        iq1s_grid.len()
-    );
-    let iq2xxs_grid = iq_parse_const_array_hex_u64(&dequant_text, "IQ2XXS_GRID", 256);
-    let iq2xs_grid = iq_parse_const_array_hex_u64(&dequant_text, "IQ2XS_GRID", 512);
-    let iq2s_grid = iq_parse_const_array_hex_u64(&dequant_text, "IQ2S_GRID", 1024);
-    let iq3xxs_grid = iq_parse_const_array_hex_u32(&dequant_text, "IQ3XXS_GRID", 256);
-    let iq3s_grid = iq_parse_const_array_hex_u32(&dequant_text, "IQ3S_GRID", 512);
-    let ksigns_iq2xs = iq_parse_const_array_dec_u8(&dequant_text, "KSIGNS_IQ2XS", 128);
-    let kmask_iq2xs = iq_parse_const_array_dec_u8(&dequant_text, "KMASK_IQ2XS", 8);
-
-    let mut out = String::with_capacity(160 * 1024);
-    out.push_str("// AUTO-GENERATED by rustllama-kernels-mlx/build.rs — do not edit.\n");
-    out.push_str("// Sources: rustllama-gguf::iq1_grid::IQ1S_GRID + ::dequant::{IQ2*_GRID,\n");
-    out.push_str("// IQ3*_GRID, KSIGNS_IQ2XS, KMASK_IQ2XS}. Metal `constant` arrays for the\n");
-    out.push_str("// IQ1/IQ2/IQ3 matvec kernels. The u8 grid bytes are reinterpreted as the\n");
-    out.push_str("// signed/unsigned grid values inside each kernel, matching the SYCL ports.\n\n");
-    iq_emit_u64_array(&mut out, "IQ1S_GRID_MLX", &iq1s_grid);
-    iq_emit_u64_array(&mut out, "IQ2XXS_GRID_MLX", &iq2xxs_grid);
-    iq_emit_u64_array(&mut out, "IQ2XS_GRID_MLX", &iq2xs_grid);
-    iq_emit_u64_array(&mut out, "IQ2S_GRID_MLX", &iq2s_grid);
-    iq_emit_u32_array(&mut out, "IQ3XXS_GRID_MLX", &iq3xxs_grid);
-    iq_emit_u32_array(&mut out, "IQ3S_GRID_MLX", &iq3s_grid);
-    iq_emit_u8_array(&mut out, "KSIGNS_IQ2XS_MLX", &ksigns_iq2xs);
-    iq_emit_u8_array(&mut out, "KMASK_IQ2XS_MLX", &kmask_iq2xs);
-    std::fs::write(out_path, out).expect("write iq_grids_metal.h");
-}
-
-fn iq_extract_suffixed_hex_u64s(src: &str) -> Vec<u64> {
-    let mut out = Vec::new();
-    for line in src.lines() {
-        let line = line.split("//").next().unwrap_or(line);
-        let mut rest = line;
-        while let Some(start) = rest.find("0x") {
-            rest = &rest[start + 2..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_hexdigit())
-                .unwrap_or(rest.len());
-            if end == 0 {
-                continue;
-            }
-            let hex = &rest[..end];
-            let after = &rest[end..];
-            if after.starts_with("u64") {
-                out.push(u64::from_str_radix(hex, 16).expect("hex u64"));
-            }
-            rest = &rest[end..];
-        }
-    }
-    out
-}
-
-fn iq_extract_const_array_body(src: &str, name: &str) -> Option<String> {
-    let needle = format!("pub const {name}");
-    let start = src.find(&needle)?;
-    let after = &src[start..];
-    let eq_bracket = after.find("= [")?;
-    let body_start = start + eq_bracket + 3;
-    let rest = &src[body_start..];
-    let mut depth = 1;
-    for (i, c) in rest.char_indices() {
-        if c == '[' {
-            depth += 1;
-        } else if c == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(rest[..i].to_string());
-            }
-        }
-    }
-    None
-}
-
-fn iq_parse_const_array_hex_u64(src: &str, name: &str, expected: usize) -> Vec<u64> {
-    let body = iq_extract_const_array_body(src, name)
-        .unwrap_or_else(|| panic!("could not locate `pub const {name}` array body"));
-    let mut out = Vec::new();
-    let mut rest = body.as_str();
-    while let Some(start) = rest.find("0x") {
-        rest = &rest[start + 2..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_hexdigit())
-            .unwrap_or(rest.len());
-        if end == 0 {
-            continue;
-        }
-        out.push(u64::from_str_radix(&rest[..end], 16).expect("hex u64"));
-        rest = &rest[end..];
-    }
-    assert_eq!(
-        out.len(),
-        expected,
-        "{name}: expected {expected}, found {}",
-        out.len()
-    );
-    out
-}
-
-fn iq_parse_const_array_hex_u32(src: &str, name: &str, expected: usize) -> Vec<u32> {
-    let body = iq_extract_const_array_body(src, name)
-        .unwrap_or_else(|| panic!("could not locate `pub const {name}` array body"));
-    let mut out = Vec::new();
-    let mut rest = body.as_str();
-    while let Some(start) = rest.find("0x") {
-        rest = &rest[start + 2..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_hexdigit())
-            .unwrap_or(rest.len());
-        if end == 0 {
-            continue;
-        }
-        out.push(u32::from_str_radix(&rest[..end], 16).expect("hex u32"));
-        rest = &rest[end..];
-    }
-    assert_eq!(
-        out.len(),
-        expected,
-        "{name}: expected {expected}, found {}",
-        out.len()
-    );
-    out
-}
-
-fn iq_parse_const_array_dec_u8(src: &str, name: &str, expected: usize) -> Vec<u8> {
-    let body = iq_extract_const_array_body(src, name)
-        .unwrap_or_else(|| panic!("could not locate `pub const {name}` array body"));
-    let mut cleaned = String::with_capacity(body.len());
-    for line in body.lines() {
-        cleaned.push_str(line.split("//").next().unwrap_or(line));
-        cleaned.push('\n');
-    }
-    let out: Vec<u8> = cleaned
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.parse::<u32>().expect("dec u8") as u8)
-        .collect();
-    assert_eq!(
-        out.len(),
-        expected,
-        "{name}: expected {expected}, found {}",
-        out.len()
-    );
-    out
-}
-
-fn iq_emit_u64_array(out: &mut String, name: &str, values: &[u64]) {
-    out.push_str(&format!("constant ulong {name}[{}] = {{\n", values.len()));
-    for (i, v) in values.iter().enumerate() {
-        if i % 4 == 0 {
-            out.push_str("    ");
-        }
-        out.push_str(&format!("0x{:016x}ul,", v));
-        out.push(if i % 4 == 3 { '\n' } else { ' ' });
-    }
-    out.push_str("\n};\n\n");
-}
-
-fn iq_emit_u32_array(out: &mut String, name: &str, values: &[u32]) {
-    out.push_str(&format!("constant uint {name}[{}] = {{\n", values.len()));
-    for (i, v) in values.iter().enumerate() {
-        if i % 8 == 0 {
-            out.push_str("    ");
-        }
-        out.push_str(&format!("0x{:08x}u,", v));
-        out.push(if i % 8 == 7 { '\n' } else { ' ' });
-    }
-    out.push_str("\n};\n\n");
-}
-
-fn iq_emit_u8_array(out: &mut String, name: &str, values: &[u8]) {
-    out.push_str(&format!(
-        "constant uchar {name}[{}] = {{\n    ",
-        values.len()
-    ));
-    for (i, v) in values.iter().enumerate() {
-        out.push_str(&format!("{},", v));
-        if i % 16 == 15 {
-            out.push_str("\n    ");
-        } else {
-            out.push(' ');
-        }
-    }
-    out.push_str("\n};\n\n");
 }
 
 /// REAL path (Apple Silicon). Phase-0 SKELETON.
@@ -679,47 +431,4 @@ fn parse_def_exports(def_path: &str) -> Vec<String> {
         }
     }
     names
-}
-
-/// True if `<cmd> --version` runs and succeeds (i.e. the tool is on PATH).
-fn command_ok(cmd: &str) -> bool {
-    Command::new(cmd)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Copy the freshly built shared library into `target/{profile}/`,
-/// `.../examples/` and `.../deps/` so every binary this workspace produces
-/// can resolve it at runtime (Windows' DLL search + Unix's `$ORIGIN` /
-/// `@loader_path` rpath all start from the executable's directory).
-///
-/// The profile directory is the parent of the `build` directory OUT_DIR sits under:
-/// `target/{profile}/build/<crate>-<hash>/out` in cargo's classic layout,
-/// `target/{profile}/build/<crate>/<hash>/out` in the newer one — a fixed ancestor
-/// count picked `build/` itself there, and the binary kept loading a stale library.
-fn copy_shared_lib_next_to_binaries(out_path: &std::path::Path, name: &str) {
-    let src = out_path.join(name);
-    let profile_dir = out_path
-        .ancestors()
-        .find(|p| p.file_name().is_some_and(|n| n == "build"))
-        .and_then(|b| b.parent());
-    if let Some(profile_dir) = profile_dir {
-        for sub in &["", "examples", "deps"] {
-            let dest_dir = profile_dir.join(sub);
-            if !dest_dir.exists() {
-                let _ = std::fs::create_dir_all(&dest_dir);
-            }
-            if dest_dir.exists() {
-                let dest = dest_dir.join(name);
-                if let Err(e) = std::fs::copy(&src, &dest) {
-                    println!(
-                        "cargo:warning=could not copy {name} to {}: {e}",
-                        dest.display()
-                    );
-                }
-            }
-        }
-    }
 }

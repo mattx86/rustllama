@@ -409,6 +409,11 @@ fn probe_names() -> Vec<String> {
     // norm) as one in-order submit-chain, vs the CPU reference end to end. The one
     // orchestration probe that isn't covered by the per-op kernels above.
     v.push("attn:dev_resident_block_sycl".to_string());
+    // The MoE decode FFN on the block's residual (`rsl_moe_ffn_usm`: every picked
+    // expert's gate / up in one launch, their weighted downs summed into the residual in
+    // another, a wider shared expert after them), vs the CPU reference, over several
+    // format pairs. Backs `accel::sycl_moe_ffn_enabled`.
+    v.push("moe:dev_ffn_sycl".to_string());
     // The device-resident PREFILL layer block (tiled GEMMs, batched qkv post into the
     // f16 mirror, flash prefill over it, SwiGLU FFN) over a chunk with a seeded history,
     // vs the CPU reference; two layers with the residual kept on the device must be
@@ -420,7 +425,7 @@ fn probe_names() -> Vec<String> {
     // f32 GEMMs at a 128-token chunk. Backs `accel::sycl_prefill_w8a8_enabled`.
     v.push("attn:dev_prefill_block_w8a8_sycl".to_string());
     // The prefill block's int8 GEMM for each other format with an int8 form (Q4_0 ..
-    // Q3_K): graded per format, so a format takes int8 in the block only where its own
+    // IQ1_M): graded per format, so a format takes int8 in the block only where its own
     // GEMM matched the fair W8A8 reference AND beat the f32 tiled GEMM. Backs
     // `accel::sycl_prefill_w8a8_codes`.
     for l in LAYOUTS {
@@ -1160,6 +1165,7 @@ pub fn run_probe(name: &str) -> anyhow::Result<()> {
         // C-A: `moe:gate_up_coherent:<dtype>` — real-MoE-forward coherence.
         "moe" => match rest.strip_prefix("gate_up_coherent:") {
             Some(dt) => probe_moe_gate_up_coherent(&stream, name, dt, started),
+            None if rest == "dev_ffn_sycl" => probe_moe_ffn_sycl(&stream, name, started),
             None => emit(name, "SKIP", "unknown-moe-probe"),
         },
         "attn" => probe_attn(&stream, name, rest, started),
@@ -1496,10 +1502,6 @@ fn probe_matvec(stream: &sk::SyclStream, name: &str, dtype: &str, started: Insta
 /// batch and keeps buffers modest (16×2048 f32 x, 16×512 f32 out).
 const MV_N: usize = 16;
 
-/// Batched (prefill) packed-matvec probe: `out[n*M + m] = W[m,:]·x[n,:]` over N
-/// activation rows in one launch, graded against the CPU matvec run per-row.
-/// The single-row `probe_matvec` never touches the batched kernels, so this is
-/// their only parity check.
 /// The SYCL prefill / decode blocks' weight code (`accel::sycl_block_weight_kind`) of a
 /// format whose int8 prefill GEMM is graded per format — every block format past Q4_K /
 /// Q8_0 / Q6_K.
@@ -1515,6 +1517,12 @@ fn sycl_block_w8_code(dtype: &str) -> Option<i32> {
         "q3_k" => 10,
         "q2_k" => 11,
         "iq3_s" => 12,
+        "iq3_xxs" => 13,
+        "iq2_xxs" => 14,
+        "iq2_xs" => 15,
+        "iq2_s" => 16,
+        "iq1_s" => 17,
+        "iq1_m" => 18,
         _ => return None,
     })
 }
@@ -1633,11 +1641,15 @@ fn probe_block_gemm_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, start
         name,
         verdict,
         &format!(
-            "cos={worst_cos:.6} scale_err={worst_nerr:.2e} f32_ms={f32_ms:.3}              w8a8_ms={w8_ms:.3} n={N} ms={ms}"
+            "cos={worst_cos:.6} scale_err={worst_nerr:.2e} f32_ms={f32_ms:.3} w8a8_ms={w8_ms:.3} n={N} ms={ms}"
         ),
     );
 }
 
+/// Batched (prefill) packed-matvec probe: `out[n*M + m] = W[m,:]·x[n,:]` over N
+/// activation rows in one launch, graded against the CPU matvec run per-row.
+/// The single-row `probe_matvec` never touches the batched kernels, so this is
+/// their only parity check.
 fn probe_matvec_batched(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
     let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
     let Some(gpu) = gpu_matvec_batched_for(dtype) else {
@@ -2999,6 +3011,289 @@ const TQ_PROBE_BITS: u8 = 2;
 /// It also passes q/k/v biases (Qwen2) and per-head q/k RMSNorm weights (Qwen3), so
 /// the reference applies them in the forward's order — projection, bias, head
 /// norm, RoPE — and the block's handling of both is graded with everything else.
+/// `moe:dev_ffn_sycl` — the MoE decode FFN (`sk::moe_ffn_usm`) on the residual an
+/// attention-only decode block left on the device: `top_k` routed experts (gate / up one
+/// format, down another) and then a WIDER shared expert over the same staged input (its
+/// call grows the slab, which must keep that input), the residual read back by the drain.
+/// Graded as the layer's FFN DELTA against the CPU reference `Σ_e w_e · W_down_e ·
+/// (silu(W_gate_e x) ⊙ W_up_e x)` over the block's own returned `h_norm2`, for several
+/// format pairs and a single-expert call.
+fn probe_moe_ffn_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
+    use std::ffi::c_void;
+    const HEAD_DIM: usize = 64;
+    const N_HEADS: usize = 4;
+    const N_KV: usize = 2;
+    const D_MODEL: usize = 512;
+    const D_FF: usize = 512;
+    const D_FF_SHARED: usize = 2560;
+    const TOP_K: usize = 4;
+    const MAX_CTX: usize = 8;
+    const EPS: f32 = 1e-5;
+    let d_q = N_HEADS * HEAD_DIM;
+    let d_kv = N_KV * HEAD_DIM;
+    let code = |n: &str| match n {
+        "q4_k" => Some(0),
+        "q8_0" => Some(1),
+        "q6_k" => Some(2),
+        o => sycl_block_w8_code(o),
+    };
+    let layout = |n: &str| LAYOUTS.iter().find(|l| l.name == n).expect("layout");
+    // Attention weights (Q4_K) for the block that leaves the residual on the device.
+    let q4k = layout("q4_k");
+    let wq = gen_quant_bytes(q4k, d_q, D_MODEL, 0x0101);
+    let wk = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x0202);
+    let wv = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x0303);
+    let wo = gen_quant_bytes(q4k, D_MODEL, d_q, 0x0404);
+    let mut rng = XorShift(0x0E0F);
+    let hidden0: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
+    let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let inv_freq: Vec<f32> = (0..HEAD_DIM / 2)
+        .map(|j| 1.0f32 / 10000f32.powf(2.0 * j as f32 / HEAD_DIM as f32))
+        .collect();
+    let up = |b: &[u8]| -> sk::Result<sk::SyclSharedBuffer<u8>> {
+        let mut x = sk::SyclSharedBuffer::<u8>::alloc(stream, b.len())?;
+        x.as_mut_slice().copy_from_slice(b);
+        Ok(x)
+    };
+    let attn = (|| -> sk::Result<_> {
+        Ok((
+            up(&wq)?,
+            up(&wk)?,
+            up(&wv)?,
+            up(&wo)?,
+            sk::SyclSharedBuffer::<u16>::alloc(stream, N_KV * MAX_CTX * HEAD_DIM)?,
+            sk::SyclSharedBuffer::<u16>::alloc(stream, N_KV * MAX_CTX * HEAD_DIM)?,
+        ))
+    })();
+    let Ok((wqb, wkb, wvb, wob, mut kmir, mut vmir)) = attn else {
+        emit(name, "KERNEL_ERR", "usm-alloc-failed");
+        return;
+    };
+    // (gate / up format, down format): the K-quant pair real MoE GGUFs ship, the legacy
+    // pairs (Qwen1.5-MoE's Q5_0 / Q8_0 downs) and a generic-lane format.
+    let pairs: [(&str, &str); 4] = [
+        ("q4_k", "q6_k"),
+        ("q4_k", "q5_0"),
+        ("q8_0", "q8_0"),
+        ("iq4_xs", "q4_k"),
+    ];
+    let mut worst_cos = 1.0f64;
+    let mut worst_rel = 0.0f64;
+    let mut ok_all = true;
+    let mut cases = 0usize;
+    for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
+        let (Some(kgu), Some(kd)) = (code(fgu), code(fd)) else {
+            emit(name, "KERNEL_ERR", &format!("no-block-code {fgu}/{fd}"));
+            return;
+        };
+        let (lgu, ld) = (layout(fgu), layout(fd));
+        let (mv_gu, mv_d) = (cpu_matvec_for(fgu), cpu_matvec_for(fd));
+        let seed = 0x1000 * (pi as u32 + 1);
+        let n_exp = TOP_K + 1;
+        let g: Vec<Vec<u8>> = (0..n_exp)
+            .map(|e| {
+                let ff = if e == TOP_K { D_FF_SHARED } else { D_FF };
+                gen_quant_bytes(lgu, ff, D_MODEL, seed + 3 * e as u32)
+            })
+            .collect();
+        let u: Vec<Vec<u8>> = (0..n_exp)
+            .map(|e| {
+                let ff = if e == TOP_K { D_FF_SHARED } else { D_FF };
+                gen_quant_bytes(lgu, ff, D_MODEL, seed + 3 * e as u32 + 1)
+            })
+            .collect();
+        let dn: Vec<Vec<u8>> = (0..n_exp)
+            .map(|e| {
+                let ff = if e == TOP_K { D_FF_SHARED } else { D_FF };
+                gen_quant_bytes(ld, D_MODEL, ff, seed + 3 * e as u32 + 2)
+            })
+            .collect();
+        let bufs = (|| -> sk::Result<Vec<_>> {
+            (0..n_exp)
+                .map(|e| Ok((up(&g[e])?, up(&u[e])?, up(&dn[e])?)))
+                .collect()
+        })();
+        let Ok(bufs) = bufs else {
+            emit(name, "KERNEL_ERR", "usm-alloc-failed");
+            return;
+        };
+        let routed_w: Vec<f32> = (0..TOP_K).map(|e| 0.1 + 0.2 * e as f32).collect();
+        let shared_w = 0.7f32;
+        // Every routed expert, then one alone (a top-1 call).
+        for n_routed in [TOP_K, 1] {
+            kmir.as_mut_slice().fill(0);
+            vmir.as_mut_slice().fill(0);
+            let mut hidden = hidden0.clone();
+            let mut hnorm2 = vec![0f32; D_MODEL];
+            let (mut k_row, mut v_row) = (vec![0f32; d_kv], vec![0f32; d_kv]);
+            // SAFETY: the weights and mirrors are USM on `stream`; the host slices are
+            // sized to the dims; the unchained block syncs before returning.
+            let res = unsafe {
+                sk::decode_attn_block_usm_raw(
+                    stream,
+                    wqb.as_ptr() as *const c_void,
+                    0,
+                    wkb.as_ptr() as *const c_void,
+                    0,
+                    wvb.as_ptr() as *const c_void,
+                    0,
+                    wob.as_ptr() as *const c_void,
+                    0,
+                    None,
+                    attn_norm.as_ptr(),
+                    ffn_norm.as_ptr(),
+                    inv_freq.as_ptr(),
+                    hidden.as_mut_ptr(),
+                    hnorm2.as_mut_ptr(),
+                    k_row.as_mut_ptr(),
+                    v_row.as_mut_ptr(),
+                    kmir.as_mut_ptr(),
+                    vmir.as_mut_ptr(),
+                    N_HEADS as u32,
+                    N_KV as u32,
+                    HEAD_DIM as u32,
+                    D_MODEL as u32,
+                    0,
+                    MAX_CTX as u32,
+                    1,
+                    EPS,
+                    0,
+                    0.0,
+                    sk::DecodeBlockExtras {
+                        q_norm: std::ptr::null(),
+                        k_norm: std::ptr::null(),
+                        b_q: std::ptr::null(),
+                        b_k: std::ptr::null(),
+                        b_v: std::ptr::null(),
+                    },
+                    sk::DecodeBlockChain {
+                        slot: 0,
+                        n_slots: 1,
+                        hidden_resident: false,
+                        defer: false,
+                    },
+                )
+            };
+            match res {
+                Ok((true, _)) => {}
+                Ok((false, _)) => {
+                    emit(name, "SKIP", "attention-block-declined");
+                    return;
+                }
+                Err(e) => {
+                    emit(name, "KERNEL_ERR", &format!("attn-block {e}"));
+                    return;
+                }
+            }
+            let hidden_a = hidden.clone();
+            let ptrs = |sel: usize, r: std::ops::Range<usize>| -> Vec<*const c_void> {
+                r.map(|e| {
+                    let b = match sel {
+                        0 => &bufs[e].0,
+                        1 => &bufs[e].1,
+                        _ => &bufs[e].2,
+                    };
+                    b.as_ptr() as *const c_void
+                })
+                .collect()
+            };
+            // SAFETY: every pointer is a USM weight of its stated format and shape on
+            // `stream`, alive until the drain below syncs.
+            let ran = unsafe {
+                sk::moe_ffn_usm(
+                    stream,
+                    Some(&hnorm2),
+                    D_MODEL,
+                    D_FF,
+                    &ptrs(0, 0..n_routed),
+                    &ptrs(1, 0..n_routed),
+                    kgu,
+                    &ptrs(2, 0..n_routed),
+                    kd,
+                    &routed_w[..n_routed],
+                )
+                .and_then(|a| {
+                    Ok(a && sk::moe_ffn_usm(
+                        stream,
+                        None,
+                        D_MODEL,
+                        D_FF_SHARED,
+                        &ptrs(0, TOP_K..TOP_K + 1),
+                        &ptrs(1, TOP_K..TOP_K + 1),
+                        kgu,
+                        &ptrs(2, TOP_K..TOP_K + 1),
+                        kd,
+                        &[shared_w],
+                    )?)
+                })
+            };
+            match ran {
+                Ok(true) => {}
+                Ok(false) => {
+                    emit(name, "SKIP", &format!("moe-ffn-declined {fgu}/{fd}"));
+                    return;
+                }
+                Err(e) => {
+                    emit(name, "KERNEL_ERR", &format!("moe-ffn {e}"));
+                    return;
+                }
+            }
+            // SAFETY: the stream's block slab holds the residual (the calls above).
+            match unsafe { sk::decode_block_drain(stream, Some(&mut hidden)) } {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    emit(name, "KERNEL_ERR", "drain-no-residual");
+                    return;
+                }
+                Err(e) => {
+                    emit(name, "KERNEL_ERR", &format!("drain {e}"));
+                    return;
+                }
+            }
+            // CPU reference over the block's own h_norm2.
+            let mut delta_ref = vec![0f32; D_MODEL];
+            let experts = (0..n_routed)
+                .map(|e| (e, routed_w[e], D_FF))
+                .chain(std::iter::once((TOP_K, shared_w, D_FF_SHARED)));
+            for (e, w, ff) in experts {
+                let (mut gv, mut uv, mut av) = (vec![0f32; ff], vec![0f32; ff], vec![0f32; ff]);
+                mv_gu(&g[e], &hnorm2, &mut gv, ff, D_MODEL);
+                mv_gu(&u[e], &hnorm2, &mut uv, ff, D_MODEL);
+                k::silu_mul_f32(&gv, &uv, &mut av);
+                let mut o = vec![0f32; D_MODEL];
+                mv_d(&dn[e], &av, &mut o, D_MODEL, ff);
+                for (d, x) in delta_ref.iter_mut().zip(&o) {
+                    *d += w * x;
+                }
+            }
+            if !delta_ref.iter().all(|v| v.is_finite()) {
+                emit(name, "SKIP", "cpu-reference-nonfinite");
+                return;
+            }
+            let delta_dev: Vec<f32> = hidden.iter().zip(&hidden_a).map(|(h, a)| h - a).collect();
+            // Only the f32 summation order differs from the reference: scale-relative.
+            let (cos, _) = compare(&delta_dev, &delta_ref);
+            let rel = scale_err(&delta_dev, &delta_ref);
+            cases += 1;
+            worst_cos = worst_cos.min(cos);
+            worst_rel = worst_rel.max(rel);
+            if !(cos > 0.99999 && rel < 1e-3) {
+                ok_all = false;
+            }
+        }
+    }
+    let ms = started.elapsed().as_millis();
+    emit(
+        name,
+        if ok_all { "OK" } else { "MISCOMPUTE" },
+        &format!(
+            "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={cases} \
+             (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k, top{TOP_K}+top1, shared {D_FF_SHARED}) ms={ms}"
+        ),
+    );
+}
+
 fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     use std::ffi::c_void;
     const HEAD_DIM: usize = 128;
@@ -3007,7 +3302,9 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     const D_MODEL: usize = 1024;
     const D_FF: usize = 2048; // SwiGLU FFN inner dim (256-aligned for Q4_K)
     const MAX_CTX: usize = 64;
-    const POS: usize = 5; // 5 seeded history rows + this token => kv_len = 6
+    // 37 seeded history rows + this token => kv_len = 38: three splits of 13 positions, so the
+    // flash decode's split merge and its 4-position steps' masked tail are both graded
+    const POS: usize = 37;
     const EPS: f32 = 1e-5;
     const THETA: f32 = 10000.0;
     let d_q = N_HEADS * HEAD_DIM;
@@ -3154,9 +3451,8 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     // Three cases drive the ONE `attn:dev_resident_block_sycl` verdict:
     //   (0, 0.0)          passthrough — MUST stay bit-identical to the
     //                     pre-feature block (window=0/softcap=0 fold away).
-    //   (DEV_WINDOW, 0.0) sliding-window — kv_len is only 6 here, so a small
-    //                     window=3 genuinely trims (unlike the flash probes'
-    //                     window=16; the block's seeded history is tiny).
+    //   (DEV_WINDOW, 0.0) sliding-window — a small window=3 of the 38 positions
+    //                     (one partly masked 4-position step).
     //   (0, 50.0)         Gemma2 attention-logit softcap (the real value).
     // The CPU reference applies the SAME (window, softcap) via the fused
     // `gqa_attention_one_step_capped_windowed`, so a block whose internal
@@ -3662,15 +3958,19 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
     let (kmir_p, vmir_p) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
     // (chunk, flags): `(base, n, window, softcap)` + (residual resident, keep it).
     type Chunk = (usize, usize, u32, f32);
+    let f32_host = |kc: &mut [f32], vc: &mut [f32]| sk::HostKvPtr::F32 {
+        k: kc.as_mut_ptr(),
+        v: vc.as_mut_ptr(),
+    };
     let call = |hidden: &mut [f32],
-                kc: &mut [f32],
-                vc: &mut [f32],
+                host: sk::HostKvPtr,
                 (base, n, window, softcap): Chunk,
                 (resident, keep): (bool, bool),
                 w8: bool| {
         // SAFETY: the weights and mirrors are USM on `stream`, sized to the shapes;
         // norms / inv_freq / extras / `hidden` (n·D_MODEL) / caches (N_KV·MAX_CTX·
-        // HEAD_DIM) are host slices of their sizes; the call waits before returning.
+        // HEAD_DIM elements, live across the call) are host slices of their sizes;
+        // the call waits before returning.
         unsafe {
             sk::prefill_block_usm_raw(
                 stream,
@@ -3680,8 +3980,7 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
                 inv_freq.as_ptr(),
                 extras,
                 hidden.as_mut_ptr(),
-                kc.as_mut_ptr(),
-                vc.as_mut_ptr(),
+                host,
                 kmir_p,
                 vmir_p,
                 sk::PrefillBlockShape {
@@ -3718,6 +4017,9 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
     let mut kv_rel = 0.0f64;
     let mut any_decline = false;
     let mut kernel_err: Option<String> = None;
+    // f16 host caches (kv_dtype f16): the same chunk again, the residual bit-identical
+    // and each host row the f32 row's round-to-nearest-even f16.
+    let mut f16_host_exact = true;
     for case in cases {
         let (base, n, window, softcap) = case;
         let mut hrng = XorShift(0xDEC0DE ^ (n as u32 * 977 + base as u32));
@@ -3732,8 +4034,48 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
         let mut h_dev = hidden0.clone();
         let mut kc = vec![0f32; hist_elems];
         let mut vc = vec![0f32; hist_elems];
-        match call(&mut h_dev, &mut kc, &mut vc, case, (false, false), w8a8) {
+        match call(
+            &mut h_dev,
+            f32_host(&mut kc, &mut vc),
+            case,
+            (false, false),
+            w8a8,
+        ) {
             Ok(true) => {
+                kmir.as_mut_slice().copy_from_slice(&k_hist);
+                vmir.as_mut_slice().copy_from_slice(&v_hist);
+                let mut h16 = hidden0.clone();
+                let mut kc16 = vec![0u16; hist_elems];
+                let mut vc16 = vec![0u16; hist_elems];
+                let host16 = sk::HostKvPtr::F16 {
+                    k: kc16.as_mut_ptr(),
+                    v: vc16.as_mut_ptr(),
+                };
+                match call(&mut h16, host16, case, (false, false), w8a8) {
+                    Ok(true) => {
+                        let rows = |c32: &[f32], c16: &[u16]| {
+                            (0..N_KV).all(|h| {
+                                let r = (h * MAX_CTX + base) * HEAD_DIM
+                                    ..(h * MAX_CTX + base + n) * HEAD_DIM;
+                                c32[r.clone()]
+                                    .iter()
+                                    .zip(&c16[r])
+                                    .all(|(&x, &b)| half::f16::from_f32(x).to_bits() == b)
+                            })
+                        };
+                        f16_host_exact &= h16
+                            .iter()
+                            .zip(&h_dev)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                            && rows(&kc, &kc16)
+                            && rows(&vc, &vc16);
+                    }
+                    Ok(false) => any_decline = true,
+                    Err(e) => {
+                        kernel_err = Some(format!("{e}"));
+                        break;
+                    }
+                }
                 let delta = |h: &[f32]| -> Vec<f32> {
                     h.iter().zip(&hidden0).map(|(a, b)| a - b).collect()
                 };
@@ -3793,10 +4135,22 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
             let mut h = hidden0.clone();
             let mut kc = vec![0f32; hist_elems];
             let mut vc = vec![0f32; hist_elems];
-            if !call(&mut h, &mut kc, &mut vc, chunk, (false, kept), w8a8)? {
+            if !call(
+                &mut h,
+                f32_host(&mut kc, &mut vc),
+                chunk,
+                (false, kept),
+                w8a8,
+            )? {
                 return Ok(None);
             }
-            if !call(&mut h, &mut kc, &mut vc, chunk, (kept, false), w8a8)? {
+            if !call(
+                &mut h,
+                f32_host(&mut kc, &mut vc),
+                chunk,
+                (kept, false),
+                w8a8,
+            )? {
                 return Ok(None);
             }
             h.extend_from_slice(&kc);
@@ -3829,7 +4183,13 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
                 let mut kc = vec![0f32; hist_elems];
                 let mut vc = vec![0f32; hist_elems];
                 let t0 = Instant::now();
-                match call(&mut h, &mut kc, &mut vc, chunk, (false, false), w8) {
+                match call(
+                    &mut h,
+                    f32_host(&mut kc, &mut vc),
+                    chunk,
+                    (false, false),
+                    w8,
+                ) {
                     Ok(true) => {}
                     Ok(false) => {
                         any_decline = true;
@@ -3852,7 +4212,7 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
     } else if any_decline {
         emit(name, "SKIP", &format!("block-declined ms={ms}"));
     } else {
-        let verdict = if !(ok_all && resident_exact) {
+        let verdict = if !(ok_all && resident_exact && f16_host_exact) {
             "MISCOMPUTE"
         } else if !faster {
             "SLOW"
@@ -3865,7 +4225,7 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
             &format!(
                 "cos={worst_cos:.6} scale_err={worst_nerr:.2e} max_rel={worst_rel:.4} \
                  kv_cos={kv_cos:.6} kv_rel={kv_rel:.4} resident_exact={resident_exact} \
-                 (n37+n20@0+swa7+cap50@n9){speed} ms={ms}"
+                 f16_host_exact={f16_host_exact} (n37+n20@0+swa7+cap50@n9){speed} ms={ms}"
             ),
         );
     }
@@ -5473,8 +5833,8 @@ fn mk_download_f32(buf: &mk::MlxDeviceBuffer<'_>, n: usize) -> Vec<f32> {
 /// The separate decode matvec (`out = W·x`) of a generic-family format or Q4_K.
 ///
 /// # Safety
-/// As the `ck::matvec_*_packed_f32` wrappers: `w` a live (m, k) device matrix of `kind`,
-/// `x` k f32, `out` m f32, all on `stream`'s device.
+/// As [`ck::launch_packed_matvec`]: `w` a live (m, k) device matrix of `kind`, `x` k f32,
+/// `out` m f32, all on `stream`'s device.
 unsafe fn gen_sep_matvec(
     stream: &ck::CudaStream,
     kind: ck::CudaPackedKind,
@@ -5484,14 +5844,7 @@ unsafe fn gen_sep_matvec(
     m: usize,
     k: usize,
 ) -> Result<(), ck::CudaError> {
-    unsafe {
-        match kind {
-            ck::CudaPackedKind::Q3_K => ck::matvec_q3_k_packed_f32(stream, w, x, out, m, k),
-            ck::CudaPackedKind::Iq3_S => ck::matvec_iq3_s_packed_f32(stream, w, x, out, m, k),
-            ck::CudaPackedKind::Q4_K => ck::matvec_q4_k_packed_f32(stream, w, x, out, m, k),
-            _ => ck::matvec_q2_k_packed_f32(stream, w, x, out, m, k),
-        }
-    }
+    unsafe { ck::launch_packed_matvec(stream, kind, w, x, out, m, k) }
 }
 
 /// One format of the `matvec:gen_w8a8:<fmt>` probe → (verdict, detail). Sets the backend's
@@ -5505,12 +5858,20 @@ unsafe fn gen_sep_matvec(
 /// decode shapes of these
 /// models — q/k + a Q4_K v (one mixed launch), gate/up (fused), o (K 4096) and down (K 9728,
 /// accumulating) — timed queued, W8 vs f32, interleaved, min of 3: OK only where the sum is
-/// at least 3% faster and no shape more than 2% slower, else SLOW.
+/// at least 3% faster and no shape more than 2% slower, else SLOW. The int8-only formats
+/// (IQ3_XXS / IQ2_* / IQ1_*) have no f32 body: off, their fused and accumulating launches
+/// decline and the dispatch runs the row-dot kernel a matrix at a time — what "f32" times.
 fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static str, String) {
     use std::ffi::c_void;
     let kind = match dt {
         "q3_k" => ck::CudaPackedKind::Q3_K,
         "iq3_s" => ck::CudaPackedKind::Iq3_S,
+        "iq3_xxs" => ck::CudaPackedKind::Iq3_Xxs,
+        "iq2_xxs" => ck::CudaPackedKind::Iq2_Xxs,
+        "iq2_xs" => ck::CudaPackedKind::Iq2_Xs,
+        "iq2_s" => ck::CudaPackedKind::Iq2_S,
+        "iq1_s" => ck::CudaPackedKind::Iq1_S,
+        "iq1_m" => ck::CudaPackedKind::Iq1_M,
         _ => ck::CudaPackedKind::Q2_K,
     };
     let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
@@ -5705,12 +6066,13 @@ fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static 
         xo.as_ptr() as *const f32,
         xf.as_ptr() as *const f32,
     );
-    // Shape i's launch; Ok(false) = not applicable (nothing launched).
+    // Shape i's launch; where its fused / accumulating form declines (nothing launched), the
+    // separate matvecs the dispatch then runs.
     // SAFETY (each call): the buffers above are live on `stream`, sized for the shape; `ob`
     // holds 2 x 9728 f32, enough for every shape's rows.
     let launch = |i: usize| -> Result<bool, ck::CudaError> {
         unsafe {
-            match i {
+            let done = match i {
                 0 => ck::matvec_gen_mixed_multi_f32(
                     stream,
                     &[
@@ -5730,7 +6092,30 @@ fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static 
                 ),
                 2 => gen_sep_matvec(stream, kind, wo.as_ptr(), xop, op, D, 4096).map(|()| true),
                 _ => ck::matvec_gen_accum_f32(stream, fmt, wd.as_ptr(), xfp, op, D, 9728),
+            }?;
+            if !done {
+                match i {
+                    0 => {
+                        gen_sep_matvec(stream, kind, wq.as_ptr(), xdp, op, 4096, D)?;
+                        gen_sep_matvec(stream, kind, wk.as_ptr(), xdp, op.add(4096), 1024, D)?;
+                        gen_sep_matvec(
+                            stream,
+                            ck::CudaPackedKind::Q4_K,
+                            wv.as_ptr(),
+                            xdp,
+                            op.add(5120),
+                            1024,
+                            D,
+                        )?;
+                    }
+                    1 => {
+                        gen_sep_matvec(stream, kind, wg.as_ptr(), xdp, op, 9728, D)?;
+                        gen_sep_matvec(stream, kind, wu.as_ptr(), xdp, op.add(9728), 9728, D)?;
+                    }
+                    _ => gen_sep_matvec(stream, kind, wd.as_ptr(), xfp, op, D, 9728)?,
+                }
             }
+            Ok(true)
         }
     };
     const LABELS: [&str; 4] = ["qkv", "gate/up", "o", "down"];
@@ -8120,12 +8505,23 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // ---- Generic-format W8A8 decode matvecs (verdict matvec:gen_w8a8:<fmt>, LOSSY +
     // perf-gated) ----
     // Q3_K / Q2_K / IQ3_S decode matvecs over int8 activations, one scale a 128 (each lane's 16
-    // weights of a super-block lie in one 128-half, so a row's super-block is one integer dot).
-    // Graded and timed per format with only its bit of the backend mask set
-    // (`gen_w8a8_probe`); the mask the dispatch pushed is restored after each.
+    // weights of a super-block lie in one 128-half, so a row's super-block is one integer dot),
+    // and the int8-only IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M ones (their row-dot
+    // kernels where off). Graded and timed per format with only its bit of the backend mask
+    // set (`gen_w8a8_probe`); the mask the dispatch pushed is restored after each.
     {
         let saved_mask = ck::gen_w8a8_mask();
-        for &(dt, fmt_bit) in &[("q3_k", 6u32), ("q2_k", 7), ("iq3_s", 8)] {
+        for &(dt, fmt_bit) in &[
+            ("q3_k", 6u32),
+            ("q2_k", 7),
+            ("iq3_s", 8),
+            ("iq3_xxs", 9),
+            ("iq2_xxs", 10),
+            ("iq2_xs", 11),
+            ("iq2_s", 12),
+            ("iq1_s", 13),
+            ("iq1_m", 14),
+        ] {
             let name = format!("{}{dt}", rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX);
             if !ck::gen_mmvq_on() || std::env::var_os("RUSTLLAMA_QX_W8A8").is_some() {
                 cu_emit(
@@ -10615,15 +11011,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     *v /= sum;
                 }
             }
-            let mut order: Vec<usize> = (0..NE).collect();
             let sel = |e: usize| score[e] + if has_bias { bias[e] } else { 0.0 };
-            order.sort_by(|&a, &b| {
-                sel(b)
-                    .partial_cmp(&sel(a))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.cmp(&b))
-            });
-            let picks: Vec<usize> = order[..TK].to_vec();
+            let picks = rustllama_models::moe::top_k_by(NE, TK, sel);
             let mut wts: Vec<f32> = picks.iter().map(|&e| score[e]).collect();
             if norm_topk {
                 let s: f32 = wts.iter().sum();
@@ -11240,8 +11629,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     }
 
     // ---- raw-block int8 tensor-core GEMM (verdict: gemm:raw_w8a8_tc, W8A8 LOSSY) ----
-    // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K prefill straight off the GGUF
-    // blocks
+    // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K / IQ3_XXS / IQ2_XXS /
+    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M prefill straight off the GGUF blocks
     // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
     // add their block minimum times the activation sum in the fold). Per format: (1) every
     // batch-size class — the register-direct kernel's one, two and three token fragments and
@@ -11250,7 +11639,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // and with its tail tiles stream-K split — at a full
     // and a ragged (200-row) shape, within the fair W8A8 reference's tolerance
     // (int8-round-tripped activations through the format's CPU matvec); (2) faster than the
-    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the nine formats.
+    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the fifteen formats.
     #[allow(clippy::never_loop)]
     'raw: for _tc in 0..1usize {
         let name = "gemm:raw_w8a8_tc";
@@ -11266,7 +11655,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             usize,
             usize,
         ) -> Result<(), ck::CudaError>;
-        let fmts: [(&str, ck::CudaPackedKind, Bmv); 9] = [
+        let fmts: [(&str, ck::CudaPackedKind, Bmv); 15] = [
             (
                 "q4_0",
                 ck::CudaPackedKind::Q4_0,
@@ -11311,6 +11700,36 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 "q2_k",
                 ck::CudaPackedKind::Q2_K,
                 ck::matvec_q2_k_packed_f32_batched,
+            ),
+            (
+                "iq3_xxs",
+                ck::CudaPackedKind::Iq3_Xxs,
+                ck::matvec_iq3_xxs_packed_f32_batched,
+            ),
+            (
+                "iq2_xxs",
+                ck::CudaPackedKind::Iq2_Xxs,
+                ck::matvec_iq2_xxs_packed_f32_batched,
+            ),
+            (
+                "iq1_s",
+                ck::CudaPackedKind::Iq1_S,
+                ck::matvec_iq1_s_packed_f32_batched,
+            ),
+            (
+                "iq2_xs",
+                ck::CudaPackedKind::Iq2_Xs,
+                ck::matvec_iq2_xs_packed_f32_batched,
+            ),
+            (
+                "iq2_s",
+                ck::CudaPackedKind::Iq2_S,
+                ck::matvec_iq2_s_packed_f32_batched,
+            ),
+            (
+                "iq1_m",
+                ck::CudaPackedKind::Iq1_M,
+                ck::matvec_iq1_m_packed_f32_batched,
             ),
         ];
         let mut failed: Option<(&str, String)> = None;
@@ -11544,6 +11963,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 ("q4_1", ck::CudaPackedKind::Q4_1),
                 ("q3_k", ck::CudaPackedKind::Q3_K),
                 ("iq4_xs", ck::CudaPackedKind::Iq4_Xs),
+                ("iq2_xxs", ck::CudaPackedKind::Iq2_Xxs),
+                ("iq2_s", ck::CudaPackedKind::Iq2_S),
+                ("iq1_m", ck::CudaPackedKind::Iq1_M),
             ] {
                 let lay = LAYOUTS.iter().find(|l| l.name == tag).expect("layout");
                 let ld = LAYOUTS.iter().find(|l| l.name == "q4_0").expect("layout");
@@ -11638,7 +12060,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ck::set_gemm_ws_sk(None);
             if failed.is_none() {
                 gdetail =
-                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs); ".into();
+                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m); ".into();
             }
         }
         if let Some((status, detail)) = failed {
@@ -15392,17 +15814,34 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         cpu_mv(&wq, &hnorm, &mut q_ref, d_q, D_MODEL);
         cpu_mv(&wk, &hnorm, &mut k_ref, d_kv, D_MODEL);
         cpu_mv(&wv, &hnorm, &mut v_ref, d_kv, D_MODEL);
+        // The 4th case's q / k / v biases (Qwen2-style), added before RoPE.
+        let bias_of = |n: usize, m: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * m % 101) as f32 - 50.0) * 0.01)
+                .collect()
+        };
+        let (bq, bk, bv) = (bias_of(d_q, 37), bias_of(d_kv, 53), bias_of(d_kv, 29));
+        let add =
+            |r: &[f32], b: &[f32]| -> Vec<f32> { r.iter().zip(b).map(|(x, y)| x + y).collect() };
+        let (mut qb_ref, mut kb_ref, vb_ref) =
+            (add(&q_ref, &bq), add(&k_ref, &bk), add(&v_ref, &bv));
         rope(&mut q_ref, N_HEADS);
         rope(&mut k_ref, N_KV);
+        rope(&mut qb_ref, N_HEADS);
+        rope(&mut kb_ref, N_KV);
         // Reference KV cache: the f32 history + the new post-RoPE K / plain V at
         // POS, exactly what the device mirror holds after the scatter.
         let mut ref_k = kcache.clone();
         let mut ref_v = vcache.clone();
+        let mut ref_kb = kcache.clone();
+        let mut ref_vb = vcache.clone();
         for h in 0..N_KV {
             for dd in 0..HEAD_DIM {
                 let idx = (h * MAX_CTX + POS) * HEAD_DIM + dd;
                 ref_k[idx] = k_ref[h * HEAD_DIM + dd];
                 ref_v[idx] = v_ref[h * HEAD_DIM + dd];
+                ref_kb[idx] = kb_ref[h * HEAD_DIM + dd];
+                ref_vb[idx] = vb_ref[h * HEAD_DIM + dd];
             }
         }
         // Three cases drive the ONE `attn:dev_resident_block_cuda_graph` verdict
@@ -15415,8 +15854,14 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // windowed`; `hidden` is graded as a DELTA (so the shared input residual
         // can't mask a window/cap miscompute) + `hnorm2` raw. WRITE-BLIND here (no
         // NVIDIA GPU) — validated on-device later via `--cuda-parity`.
+        //   (0, 0.0, biased)   q / k / v biases (Qwen1.5 / 2 / 2.5) added in the block.
         const GRAPH_DEV_WINDOW: usize = 3;
-        let cases: [(u32, f32); 3] = [(0, 0.0), (GRAPH_DEV_WINDOW as u32, 0.0), (0, 50.0)];
+        let cases: [(u32, f32, bool); 4] = [
+            (0, 0.0, false),
+            (GRAPH_DEV_WINDOW as u32, 0.0, false),
+            (0, 50.0, false),
+            (0, 0.0, true),
+        ];
         match ck::CudaMatvecCache::new(0, 16 << 20) {
             None => {
                 cu_emit(name, "KERNEL_ERR", "cache-create-failed");
@@ -15432,13 +15877,18 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 let mut all_within = true;
                 // None = all ran OK; Some(reason) = a SKIP condition broke the loop.
                 let mut skip: Option<&'static str> = None;
-                for (window, softcap) in cases {
+                for (window, softcap, biased) in cases {
                     // CPU reference attention + o-proj + residual + post-norm.
+                    let (q_c, rk_c, rv_c) = if biased {
+                        (&qb_ref, &ref_kb, &ref_vb)
+                    } else {
+                        (&q_ref, &ref_k, &ref_v)
+                    };
                     let mut attn_ref = vec![0f32; d_q];
                     k::gqa_attention_one_step_capped_windowed(
-                        &q_ref,
-                        &ref_k,
-                        &ref_v,
+                        q_c,
+                        rk_c,
+                        rv_c,
                         &mut attn_ref,
                         N_HEADS,
                         N_KV,
@@ -15491,6 +15941,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             &ffn_norm,
                             None,
                             None,
+                            if biased {
+                                Some((&bq[..], &bk[..], &bv[..]))
+                            } else {
+                                None
+                            },
                             &inv_freq,
                             &mut hidden_dev,
                             &mut hnorm2_dev,
@@ -15725,6 +16180,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         (ck::CudaPackedKind::Q4_K, wo.as_ptr() as usize, &wo),
                         &attn_norm,
                         &ffn_norm,
+                        None,
                         None,
                         None,
                         &inv_freq,

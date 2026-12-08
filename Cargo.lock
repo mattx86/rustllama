@@ -4231,6 +4231,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustllama-kernels-common"
+version = "0.1.1"
+
+[[package]]
 name = "rustllama-kernels-cpu"
 version = "0.1.1"
 dependencies = [
@@ -4247,6 +4251,7 @@ name = "rustllama-kernels-cuda"
 version = "0.1.1"
 dependencies = [
  "half",
+ "rustllama-kernels-common",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -4257,6 +4262,7 @@ version = "0.1.1"
 dependencies = [
  "cc",
  "half",
+ "rustllama-kernels-common",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -4269,6 +4275,7 @@ dependencies = [
  "half",
  "libc",
  "rustllama-gguf",
+ "rustllama-kernels-common",
  "rustllama-kernels-cpu",
  "thiserror 1.0.69",
  "tracing",
@@ -4305,6 +4312,7 @@ dependencies = [
  "libc",
  "rayon",
  "rustllama-gguf",
+ "rustllama-kernels-common",
  "rustllama-kernels-cpu",
  "rustllama-kernels-cuda",
  "rustllama-kernels-mlx",

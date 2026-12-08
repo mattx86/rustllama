@@ -44,6 +44,7 @@ rustllama-kernels-sycl = { path = "../rustllama-kernels-sycl", default-features 
 # to an NVIDIA GPU when one is present; inert (never constructed) when
 # device_count()==0, so non-NVIDIA hosts are unaffected.
 rustllama-kernels-cuda = { path = "../rustllama-kernels-cuda" }
+rustllama-kernels-common = { path = "../rustllama-kernels-common" }
 # kernels-mlx: real-only, always compiled (Apple Metal/MLX). The 4th GPU
 # tier — the native packed-matvec dispatch (MlxMatvecCache) routes the
 # dominant matmuls to an Apple Metal GPU when one is present; inert (never

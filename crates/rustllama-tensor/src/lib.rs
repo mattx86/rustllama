@@ -1274,6 +1274,97 @@ impl Tensor {
         })
     }
 
+    /// Every weight of `self` times `f`, as a new owned tensor of the same dtype (interned
+    /// like a loaded tensor). A block format is scaled through its f16 block scales — `d`,
+    /// and the minimum / offset (`dmin`, `m`) where it has one, every weight being linear
+    /// in them — so the codes are untouched; F32 / F16 / BF16 element by element. Exact
+    /// where `f` is a power of two and no scale leaves f16's normal range; otherwise each
+    /// scale is rounded once (2^-11 relative), far below the format's own step. `None`
+    /// for a format without such scales (IQ1_M packs its scale into the sub-scales' high
+    /// bits; the FP4 / FP8 and ternary formats), or a non-finite `f`.
+    pub fn scaled(&self, f: f32) -> Option<Tensor> {
+        if !f.is_finite() {
+            return None;
+        }
+        // (block bytes, byte offsets of the f16 scales to multiply)
+        let (block, at): (usize, &[usize]) = match self.dtype {
+            Dtype::F32 => (4, &[]),
+            Dtype::F16 | Dtype::Bf16 | Dtype::Bf16Raw => (2, &[]),
+            Dtype::Q8_0Raw => (34, &[0]),
+            Dtype::Q4_0Raw | Dtype::IQ4_NLRaw => (18, &[0]),
+            Dtype::Q4_1Raw => (20, &[0, 2]),
+            Dtype::Q5_0Raw => (22, &[0]),
+            Dtype::Q5_1Raw => (24, &[0, 2]),
+            Dtype::Q2_KRaw => (84, &[80, 82]),
+            Dtype::Q3_KRaw => (110, &[108]),
+            Dtype::Q4_KRaw => (144, &[0, 2]),
+            Dtype::Q5_KRaw => (176, &[0, 2]),
+            Dtype::Q6_KRaw => (210, &[208]),
+            Dtype::IQ4_XSRaw => (136, &[0]),
+            Dtype::IQ3_SRaw => (110, &[0]),
+            Dtype::IQ3_XXSRaw => (98, &[0]),
+            Dtype::IQ2_XXSRaw => (66, &[0]),
+            Dtype::IQ2_XSRaw => (74, &[0]),
+            Dtype::IQ2_SRaw => (82, &[0]),
+            Dtype::IQ1_SRaw => (50, &[0]),
+            _ => return None,
+        };
+        let src = self.storage.as_bytes();
+        if !src.len().is_multiple_of(block) {
+            return None;
+        }
+        let f16_mul = |b: &mut [u8; 2]| {
+            let v = half::f16::from_le_bytes(*b).to_f32() * f;
+            *b = half::f16::from_f32(v).to_le_bytes();
+        };
+        // Written straight into the Arc's allocation, as `permute_rows` does.
+        let mut buf = huge::alloc_uninit(src.len());
+        {
+            let dst = Arc::get_mut(&mut buf).expect("fresh Arc is unique");
+            // SAFETY: dst and src are distinct allocations of src.len() bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr() as *mut u8, src.len());
+            }
+        }
+        // SAFETY: every byte was written by the copy above.
+        let mut buf = unsafe { buf.assume_init() };
+        let out = Arc::get_mut(&mut buf).expect("fresh Arc is unique");
+        match self.dtype {
+            Dtype::F32 => {
+                for c in out.as_chunks_mut::<4>().0 {
+                    *c = (f32::from_le_bytes(*c) * f).to_le_bytes();
+                }
+            }
+            Dtype::F16 => out.as_chunks_mut::<2>().0.iter_mut().for_each(f16_mul),
+            Dtype::Bf16 | Dtype::Bf16Raw => {
+                for c in out.as_chunks_mut::<2>().0 {
+                    *c = half::bf16::from_f32(half::bf16::from_le_bytes(*c).to_f32() * f)
+                        .to_le_bytes();
+                }
+            }
+            _ => {
+                for b in out.chunks_exact_mut(block) {
+                    for &o in at {
+                        let d: &mut [u8; 2] =
+                            (&mut b[o..o + 2]).try_into().expect("2-byte scale field");
+                        f16_mul(d);
+                    }
+                }
+            }
+        }
+        let tag = dedup_tag(&(
+            std::mem::discriminant(&self.dtype),
+            &self.shape,
+            "scaled",
+            f.to_bits(),
+        ));
+        Some(Tensor {
+            device: Device::Cpu,
+            storage: intern_storage(tag, Storage::CpuOwned(buf)),
+            ..self.clone()
+        })
+    }
+
     /// Allocate a zero-initialized owned CPU tensor of unquantized dtype.
     pub fn zeros_cpu(dtype: Dtype, shape: Shape) -> Self {
         let n = shape.iter().copied().product::<u64>() as usize;
@@ -2055,6 +2146,40 @@ mod tests {
         assert!(t.permute_rows(&[0, 0, 1, 2]).is_none());
         assert!(t.permute_rows(&[0, 1, 2]).is_none());
         assert!(t.permute_rows(&[0, 1, 2, 4]).is_none());
+    }
+
+    #[test]
+    fn scaled_multiplies_block_scales_only() {
+        let t = Tensor::from_vec_f32("w", vec![2, 2], vec![1.0, -2.0, 0.5, 4.0]);
+        let s = t.scaled(0.125).expect("f32");
+        assert_eq!(as_slice_f32(&s), &[0.125, -0.25, 0.0625, 0.5]);
+        // One Q4_K super-block: d = 0.5, dmin = 0.25, codes / sub-scales arbitrary.
+        let mut blk = vec![0u8; 144];
+        blk[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_le_bytes());
+        blk[2..4].copy_from_slice(&half::f16::from_f32(0.25).to_le_bytes());
+        for (i, b) in blk[4..].iter_mut().enumerate() {
+            *b = (i * 37 + 11) as u8;
+        }
+        let q = Tensor {
+            dtype: Dtype::Q4_KRaw,
+            shape: vec![1, 256],
+            strides: contiguous_strides(&[1, 256]),
+            storage: Storage::CpuOwned(blk.clone().into()),
+            ..t.clone()
+        };
+        let qs = q.scaled(0.125).expect("q4_k");
+        let got = qs.storage.as_bytes();
+        assert_eq!(half::f16::from_le_bytes([got[0], got[1]]).to_f32(), 0.0625);
+        assert_eq!(half::f16::from_le_bytes([got[2], got[3]]).to_f32(), 0.03125);
+        assert_eq!(&got[4..], &blk[4..], "codes and sub-scales untouched");
+        // A format without plain f16 block scales is refused.
+        let m = Tensor {
+            dtype: Dtype::IQ1_MRaw,
+            storage: Storage::CpuOwned(vec![0u8; 56].into()),
+            ..q.clone()
+        };
+        assert!(m.scaled(0.5).is_none());
+        assert!(t.scaled(f32::NAN).is_none());
     }
 
     #[test]

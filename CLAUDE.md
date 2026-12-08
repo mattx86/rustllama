@@ -23,7 +23,7 @@ quantization tooling.
 ## Repo layout
 
 ```
-crates/                         (22-crate Cargo workspace)
+crates/                         (23-crate Cargo workspace)
   rustllama-tensor              tensor types / dtype defs
   rustllama-gguf                GGUF read/write, quant encode/decode (26 formats)
   rustllama-safetensors         AWQ/GPTQ safetensors load path
@@ -32,6 +32,9 @@ crates/                         (22-crate Cargo workspace)
   rustllama-kernels-sycl        SYCL kernels (icx/icpx; x86 only — no-op stub on aarch64)
   rustllama-kernels-cuda        native CUDA kernels (nvcc; inert off-NVIDIA; Blackwell/Hopper TC)
   rustllama-kernels-mlx         Metal/MLX kernels (xcrun metal + ObjC++; inert off Apple)
+  rustllama-kernels-common      what the GPU backends share: PackedKind, the device blocks'
+                                format codes (BlockFmt -> generated rsl_formats.h), and the
+                                kernel build scripts' helpers (IQ tables, kernel hash)
   rustllama-l0-sys              Level-Zero Sysman FFI (power/energy telemetry)
   rustllama-npu                 Intel OpenVINO / AMD XRT NPU compute offload (dlopen'd, default-on)
   rustllama-models              model archs, forward pass, device dispatch (accel.rs)
@@ -77,11 +80,11 @@ mangles long batch strings):
 | Arbitrary cargo cmd with the full toolchain env | `scripts\build-env.bat build --release …` |
 | Check a **toolchain-free** crate (no env needed) | `cargo check -p rustllama-runtime` |
 
-The **9 toolchain-free crates** (no transitive `kernels-sycl`/`kernels-cuda`
+The **10 toolchain-free crates** (no transitive `kernels-sycl`/`kernels-cuda`
 dep) can be built/checked/tested with plain cargo, and are what CI's
 `cargo-check` job builds/tests on a plain Windows runner: `rustllama-config`,
 `-tensor`, `-tokenizer`, `-gguf`, `-kernels-cpu`, `-l0-sys`, `-runtime`,
-`-hub`, `-npu`. Everything else (models, engine, server, cli, tuner, app, and
+`-hub`, `-npu`, `-kernels-common`. Everything else (models, engine, server, cli, tuner, app, and
 the crates that pull them) needs the GPU toolchains; CI now also validates these
 via the `gpu-tests` Docker job (`continue-on-error`, builds
 `scripts/Dockerfile.linux-gpu` and tests models/engine/server/tuner/cli inside
@@ -165,6 +168,16 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   enabled only where it beats the f32 GEMM) then the **register-blocked f32 GEMM**
   (`gemm_q4_k_f32`, BIT-EXACT, `kernel_verdict("gemm:q4_k_f32")`, the lossless
   fallback that still beats the re-streaming matvec). No env var.
+- **Shared device attention context** (`rustllama-models/src/accel/dev_attn.rs`): the
+  per-op CUDA and Metal/MLX attention paths — device K/V mirrors written a row a step, the
+  epoch / valid-length staleness gate, Q / out and batched-prefill scratch, flash decode /
+  prefill over f32 and every packed K/V format — are ONE generic body over `AttnDev`
+  (buffer type, active gate, stream, error latch, per-thread context slot) and
+  `AttnKernels` (the 16 flash kernels, listed once in the `attn_kernels!` macro; each
+  backend forwards to its own crate's function of the same name and signature). They were
+  two copies of ~2500 lines. `accel.rs` keeps the public `try_*_cuda_*` / `try_*_mlx_*`
+  names as one-line wrappers. A kernel added to one backend goes in the macro list, so
+  the other must have it too. SYCL keeps its own USM context (a different API shape).
 - VRAM-fit placement (`rustllama-engine/src/placement_auto.rs`,
   `auto_n_gpu_layers`) budgets **CUDA-first** (mirrors dispatch), else SYCL,
   else all-CPU.
@@ -200,8 +213,9 @@ commands in the chat REPL/TUI mirror this verb set):
   `--eagle-head <gguf>` attaches an EAGLE draft head to it (overrides
   `[model].eagle_head`). Auto-tunes each model on first load.
 - `chat` — interactive REPL, or full-screen `--tui`. `--resume <id|name>`,
-  `--model`, `--system`, `--base-url`/`--ip`/`--port`. History subcommands:
-  `chat list|show|export|delete|search`.
+  `--model`, `--system`, `--base-url`/`--ip`/`--port`/`--api-key` (default: the
+  built-in server — see "Chat clients' server" below), `--no-rustllama-md`. History
+  subcommands: `chat list|show|export|delete|search`.
 - `generate` / `embed` — one-shot `/v1/completions` / `/v1/embeddings`.
 - `model` — `list|pull|rm|use|inspect|load|unload|default|bench`. `use` sets the
   config default; `load`/`unload`/`default` manage the *running server's* loaded
@@ -242,7 +256,8 @@ commands in the chat REPL/TUI mirror this verb set):
   weight format's decode matvec and `--tokens` prefill GEMM on synthetic 4096x4096
   weights through the forward pass's own dispatch, plus the CPU attention kernels
   (µs, GB/s, GOPS); `--backend` / `--formats` / `--threads` select.
-- `gui` — launch the native egui GUI. `lsp` — LSP bridge over stdio. `version`.
+- `gui` — launch the native egui GUI (`--base-url`/`--ip`/`--port`/`--api-key`, as
+  `chat`). `lsp` — LSP bridge over stdio. `version`.
 
 ## Config & server
 
@@ -252,7 +267,8 @@ commands in the chat REPL/TUI mirror this verb set):
   moe_placement, lock_ram_mb, `[inference.placement]`), `[server]`
   (bind_addr, **port 11434** default, api_key, require_auth_loopback,
   max_loaded_models, `concurrency`, `max_pending_per_model`, `result_cache_mb`,
-  `reasoning_format`, `keep_alive`, `mcp_request_urls`), `[ui]`,
+  `reasoning_format`, `keep_alive`, `mcp_request_urls`, `compaction`), `[ui]` (`compaction`,
+  `rustllama_md`, `rustllama_md_max_tokens`, `server_url`, `api_key`),
   `[tuning]` (auto_apply_* flags, opportunistic_refine),
   `[embeddings]`, `[reranker]`, `[[mcp_servers]]` (MCP servers for `/v1/responses`).
 - **Auto context size:** `[inference].ctx_size` defaults to `0` = **AUTO**
@@ -280,7 +296,10 @@ commands in the chat REPL/TUI mirror this verb set):
   the whole-model fit where that is larger (`AutoCtxFit::flex_weights`). Counted as
   device weights, a model larger than the GPU always got the 2048-token floor:
   Qwen1.5-MoE Q4_K_M (trained 32768) on an 8 GB RTX 3070 Ti now opens 11264, with 13
-  of 24 layers' experts on the host (9 at ctx 4096: decode ~72 vs ~89 tok/s).
+  of 24 layers' experts on the host (9 at ctx 4096: decode ~72 vs ~89 tok/s). Where that
+  placement spreads over several GPUs (`moe_pipeline_placement_may_apply` and the model
+  does not fit the first), the same fit runs over the sum of their free VRAM, the fixed
+  overhead counted once per GPU.
   On a UNIFIED-memory NVIDIA GPU (DGX Spark / GB10: `integrated`, or aarch64 with the
   device total within 10% of MemTotal — `device_is_unified` / `rsl_cuda_device_unified`,
   `accel::unified_memory_gpu_active`) the window takes the host-memory fit instead (one
@@ -320,7 +339,20 @@ commands in the chat REPL/TUI mirror this verb set):
   the block (pp512 under q8_0: Qwen3-0.6B 19 -> 86 ms, Qwen3-4B Q4_K_M +35 ms) — graded
   on decode alone, the stage picked q8_0 for that. `RUSTLLAMA_HOST_KV_PACKED=0` puts
   those two dtypes back on the host attention path. Other KV dtypes take the host
-  attention path; the per-layer (non-step-graph) decode blocks are f32-host only.
+  attention path; the per-layer (non-step-graph) CUDA decode blocks are f32-host only. The SYCL decode and
+  prefill blocks and the Metal decode block take f32 OR f16 host K/V (`accel::HostKvRows`;
+  the SYCL mirror is f16, so an f16 host row is its bits — the prefill block copies the
+  chunk's mirror rows down, flags bit 2; the Metal mirror is f32, an f16 history widened as
+  it is seeded): they took f32 alone, so `kv_dtype = "f16"` put attention on the CPU there
+  (Iris Xe, f16 K/V — the tuner had banked it from another model's tune as the system-wide
+  K/V type — decode at depth 16 / 512: Qwen3-0.6B Q8_0 ~11 / ~9.5 -> 28-31 / 25-28 tok/s,
+  Q4_K_M ~9-13 / ~7.6-10.5 -> 41-43 / 34; the prefill block's pp512 ~2.9 s on the host path ->
+  0.8-1.3 s on a throttling laptop). `doctor --sycl-parity`'s prefill-block probe runs every
+  case again into f16 host caches: residual bit-identical, each host row the f32 row's f16
+  (`f16_host_exact`). The per-layer
+  CUDA decode block (`decode_attn_block_f32{,_graph}`) takes q / k / v biases (Qwen1.5 /
+  2 / 2.5: added after the q/k/v matvec, before the head norms and RoPE, eager and
+  per-layer graph alike; all three or none); it declined every biased model before.
 - **VLM / vision:** set `[model].mmproj` to a paired vision-tower (mmproj) GGUF
   to enable image inputs on `/v1/chat/completions` (OpenAI `image_url` content
   blocks) and `chat --image`; the loader verifies projector/decoder dims and
@@ -382,6 +414,19 @@ commands in the chat REPL/TUI mirror this verb set):
   own); the generic forward below folds the same way. Both GLM-4.x layouts are half-split
   (row norm vs frequency index, Spearman: 0.82 / 0.94 half-split vs 0.41 / 0.43
   interleaved, GLM-4.7 / GLM-4.6V-Flash attn_k).
+- **Granite 3.x (`granite`, `granitemoe`, `granitemoeshared`):** its four multipliers are
+  FOLDED at load so no forward or device block carries them (`LlamaConfig::from_gguf`):
+  `logits_scaling` DIVIDES the logits (stored as `logit_scale = 1/s`; Cohere's
+  multiplies); the residual multiplier r (`x += r · block(x)`) holds the stream as x / r —
+  every block reads it only through an RMSNorm and RMSNorm(x / r, eps / r²) = RMSNorm(x,
+  eps) — so the embedding enters as `embedding_scale / r` (`LlamaModel::scale_embed_rows`,
+  at every place token rows enter the stack) and every norm takes eps / r²;
+  `attention_multiplier` replaces 1/√head_dim by scaling W_q's rows through their block
+  scales (`Tensor::scaled`, `LlamaWeights::fold_attention_scale`, `attn_q_row_scale`; a
+  LoRA's q delta the same). Pre-tokenizer `refact` is StarCoder's. All of them were
+  ignored before: the output was garbage. Granite 3.1 3B-A800M Q4_K_M vs llama.cpp, top-5
+  next-token logprobs teacher-forced over three texts: top-1 108 / 110, 58 / 58, 43 / 44
+  (the misses near-ties), mean |Δ| on the top token 0.03-0.04.
 - **Generic per-layer forward (`rustllama-models/src/gen_arch.rs`, `GenModel`):** the
   families whose layers differ in ways the `LlamaModel` fast paths do not carry — `ouro`
   (LOOPED: the whole stack `num_loops` times, K/V per (pass, layer), the output norm
@@ -670,6 +715,42 @@ commands in the chat REPL/TUI mirror this verb set):
   nothing left loaded the K/V mirrors and scratch go too (`CudaMatvecCache::release_all`).
   Other contiguous models' requests are held off (all their gate permits) while their
   weights are cleared; they re-upload on their next request.
+- **Context overflow + compaction** (`rustllama-server/src/compaction.rs`): the server
+  does NOT shorten a conversation by default (`[server].compaction = "off"`, env
+  `RUSTLLAMA_COMPACTION`) — an agent client (opencode, Claude Code) compacts its own
+  history, and does so on the error its API's clients recognize: a prompt that does not
+  fit is a 400 `ContextOverflow` in that API's shape (OpenAI `context_length_exceeded` +
+  "This model's maximum context length is …", Anthropic "prompt is too long: N tokens > M
+  maximum", Ollama `{"error"}`; it was plain text, and `/v1/messages` had no check).
+  `"truncate"` drops the oldest turns after the system messages until prompt + generation
+  room fit; `"summarize"` also appends the loaded model's summary of them to the system
+  message (greedy, thinking off, in pieces folded into a running summary when the dropped
+  turns outgrow the window; a failed summary falls back to dropping). The kept run starts
+  at a user message (a tool call is never parted from its result) and is the longest that
+  fits — counted as the template renders it, tools included; a latest turn too long alone
+  is still the 400. A request's own `compaction` field (a rustllama extension on OpenAI
+  chat, Anthropic, Ollama chat) or Responses `truncation` (`"auto"` / `"disabled"`, also
+  accepted on chat; the response object now reports it) wins for that request.
+  rustllama's GUI / `chat` REPL / TUI send `[ui].compaction` (default `"summarize"`):
+  they keep no history of their own to shorten. A compacted response carries
+  `x-rustllama-compaction: <mode>; dropped_messages=<n>; prompt_tokens=<before>`. (The
+  K/V-level `context_shift` / `kv_heavy_hitter` knobs are separate and off by default.)
+- **RUSTLLAMA.md** (`rustllama-client/src/project_context.rs`): standing instructions for
+  rustllama's OWN chat clients (the `chat` REPL, the TUI, the GUI), as CLAUDE.md is to
+  Claude Code — on by default (`[ui].rustllama_md`; `chat --no-rustllama-md`,
+  `/rustllama-md on|off|reload`, the GUI composer's checkbox and Settings). Sources, most
+  general first: the `RUSTLLAMA.md` beside config.toml, then each one from the filesystem
+  root down to the working directory (a file reached twice is read once). The text is added
+  to each REQUEST's system message (`project_context::apply`), never to the stored
+  history or saved chats. Sizing: it rides every request, so it is held to
+  `[ui].rustllama_md_max_tokens` (0 = AUTO: a quarter of the context window, 4096 where the
+  window is unknown; never over half), counted with the loaded model's tokenizer
+  (`/v1/tokenize`; a token per 3 bytes if that fails). The file nearest the working
+  directory gets the budget first; one that does not fit is cut at a line break with a
+  note in the prompt and a warning in the client, one with no room is left out. A model
+  switch or a new GUI chat re-reads and re-fits it. Being system text, it is in every
+  `prompt_tokens` / context meter and survives the server's compaction. API requests never
+  get it (their client owns the prompt).
 - **Multi-LoRA (P11):** resident adapters attach at runtime via
   `POST /v1/lora/load` (UNMERGED) and list via `GET /v1/lora[?model=<id>]`. A
   request selects an adapter either with the explicit `lora` field or the
@@ -788,9 +869,27 @@ commands in the chat REPL/TUI mirror this verb set):
   ratio) — a right table fits within a fraction of a level step, a wrong entry is off by
   whole levels. Every IQ grid (IQ1_S, IQ2_XXS / XS / S, IQ3_XXS / S) now fits with no
   entry off; `iq3_grids_are_well_formed` checks the IQ3 tables' bytes and ordering.
-- The GUI embeds the server in-process; it sets `RUSTLLAMA_GUI_EMBEDDED=1` so
-  the embedded start skips the blocking first-load autotune (that autotune runs
-  as a separate subprocess with a progress modal instead).
+- **Chat clients' server** (`rustllama_cli::resolve_chat_target` / `ChatTarget::connect` /
+  `start_builtin_server`, shared by the `chat` REPL, the TUI and the GUI): by default each
+  talks to its BUILT-IN server — the live server record's (a `serve`, or another client's
+  built-in server, already running here: attached, so one model is in memory, not two),
+  else whatever listens on `[server].port`, else a `serve` from this config started
+  IN-PROCESS on a thread with its own tokio runtime. `--base-url` / `--ip` / `--port`
+  (on `chat` and `gui`) or `[ui].server_url` name another server instead: a remote
+  `rustllama serve`, or ANY OpenAI-compatible endpoint (`http://host:8080`,
+  `http://host:11434/v1`, `https://host/api/v1` — the client resolves every route under
+  the URL's path, `/v1` counted once). `Client::probe` / `server_kind` tells rustllama
+  (its `/healthz` object) from another server (`/v1/models` answers): there the requests
+  drop the rustllama fields (`compaction`, `allow_clarify`), CLARIFY starts off, a chat
+  with no `--model` takes the first listed model, the context window is unknown, and the
+  GUI shows the server as up without metrics (its model / tuning / settings panels are
+  rustllama's). API key: `--api-key` > `[ui].api_key`, and for the built-in server
+  `[server].api_key` (`RUSTLLAMA_API_KEY`) — a local key is never sent elsewhere. The REPL
+  / TUI log to `logs/chat-server.log` (the built-in server logs every request); its
+  startup output (load, first-load autotune) prints before the prompt / screen, after
+  which `rustllama_server::quiet_console` stops an on-demand load's autotune echo. The GUI
+  starts its server with `RUSTLLAMA_GUI_EMBEDDED=1`: the start skips the blocking
+  first-load autotune (that runs as a subprocess behind a progress modal instead).
 
 ## Autotuner
 
@@ -805,7 +904,10 @@ threads, MoE placement, the flash/SSM/spec knobs — is also kept per model
 (`TuningResult.model_winners`, keyed by file stem; `tune` names its model via
 `rustllama_tuner::set_tune_model`, persisters write through `set_winner`), and
 every reader takes the model key (`load_cache_for` / `for_model`): a model reads
-its own winner, else the system-wide value (the last tune of any model). Only
+its own winner, else the system-wide value (the last tune of any model) — but never another
+model's K/V type (`kv_dtype` / `kv_dtype_groups`): the K/V stage grades it on the tuned
+model alone, so an untuned model keeps the configured type (a laptop's Qwen3-0.6B had
+picked up f16 from another model's tune this way). Only
 machine properties — kernel verdicts, per-device perf, the host matvec
 crossovers — are system-wide alone. Stages that cannot apply to a model are skipped
 off GGUF capability peeks before they load it; a model that runs on a per-layer
@@ -815,6 +917,23 @@ device-resident attention / prefill block A/Bs, multi-GPU mode, K/V type and lay
 CacheBlend, flash attention, batching engine, MoE VRAM margin, prefill chunk, the
 speculative sweeps, the SSM / DeltaNet chunk lengths) with a `(skipped: per-layer
 forward …)` line — each had loaded a multi-GB model to measure a setting nothing used.
+The f32-mirror decode-flash A/Bs (stages 1e-d/e/f: pipe, split-fused, pipe4) are skipped where
+the model attends over the f16 K/V mirror (`f16_kv_mirror_on`: its verdicts, head_dim % 16)
+— both arms ran the same f16 kernel, 133 s of noise — and force the f32 mirror where they run
+(`set_kv_mirror_f16_force`); the K/V layout stage skips a candidate's repeats when its warmup
+decode is under half the best median. A cold `tune --all` (Qwen3-4B Q4_K_M, the 2x RTX 3070 Ti
+box): 621 -> 414 s — per system / build: per-device perf 68, kernel verdicts 32, the device
+attention / prefill A/Bs ~80; per model: K/V type 58, K/V layout 44 (the paged candidate's
+warmup alone 25: 18 vs 158 tok/s), batching engine 42, drafter 21, matvec crossovers 24. The
+per-device perf stage (1b, once per system) now runs after the kernel verdicts and the device
+block A/Bs, just before the multi-GPU stage that reads it: run first, on a cold machine it
+timed every GPU on its fail-closed kernels (an RTX 3070 Ti 23 tok/s on Qwen3-4B, serving 160),
+and took 68 s; after them, ~8 s. And
+where decode attention runs in a GPU device block (the CUDA step graph or per-layer block, the
+SYCL or Metal block, by the verdicts this run banked; not an MLA model), the K/V layout and
+batching stages are skipped with contiguous banked (`paged_cannot_win`): the paged layout and
+engine attend on the host and lost every such A/B (decode 18 vs 158 tok/s, effective 23 vs
+32) — ~85 s a model. With both: 414 -> 265 s.
 
 The sweep's `--validate-kernels` stage runs the GPU kernel parity probes and
 caches a pass/fail **verdict** per kernel (`TuningResult.kernel_verdicts`); the
@@ -834,10 +953,10 @@ without the user clearing any cache.
 
 ## Testing & validation
 
-- `cargo test --tests --lib -p <crate>` for the 9 toolchain-free crates (what
+- `cargo test --tests --lib -p <crate>` for the 10 toolchain-free crates (what
   CI's `cargo-check` job runs — the `--tests` half pulls in each crate's `tests/`
   integration suites, e.g. gguf's + tokenizer's, alongside the lib unit tests).
-- CI (`.github/workflows/ci.yml`) also enforces, on the 9 free crates:
+- CI (`.github/workflows/ci.yml`) also enforces, on the 10 free crates:
   `cargo fmt --all -- --check` (all crates), `cargo clippy --all-targets … -- -D
   warnings` as a **hard gate**, plus the `gpu-tests` Docker job
   (`continue-on-error`) that builds `scripts/Dockerfile.linux-gpu` and tests the
@@ -916,6 +1035,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_SYSTEM_DIRS` — use OS dirs instead of binary-relative paths.
 - `RUSTLLAMA_KEEP_ALIVE` — `[server].keep_alive` (env wins): how long an idle model
   stays loaded (see On-demand loading + keep-alive).
+- `RUSTLLAMA_COMPACTION=off|truncate|summarize` — `[server].compaction` (env wins): what
+  the server does with a conversation longer than the context window for requests that
+  do not ask themselves (see Context overflow + compaction).
 - `RUSTLLAMA_API_KEY` — bearer token for `[server].api_key` (env tier: flag >
   env > config). Non-empty ⇒ `Authorization: Bearer` required (loopback exempt
   unless `[server].require_auth_loopback`).
@@ -945,7 +1067,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   huge folios: 0.6B 42.8 vs 39.6 (the one loss, unexplained), 4B 14.4 vs 14.6, Llama-3.2-3B
   15.4 vs 18.1. A raw-passthrough tensor loads as ONE copy (it went through an f32
   dequantize stage first). GOTCHA: folios persist in the page cache across processes —
-  an A/B of small vs huge must evict the file between runs.
+  an A/B of small vs huge must evict the file between runs. GOTCHA (where pages land): re-measured
+  later on the same Broadwell, one 3 GB read ran ~31 GB/s from fresh anonymous 2 MiB pages,
+  ~34 from anonymous 4 KiB pages and 39-46 from page-cache file mappings (`FilePmdMapped`),
+  run to run — the ~44 for anonymous 2 MiB pages above did not reproduce. Bandwidth follows
+  the pages' physical placement, so an owned-copy vs mapped A/B on one box is confounded by
+  it: compare the same kind of memory, several fresh processes each.
 - `RUSTLLAMA_CPU_W8A8=0|1` — CPU int8-activation (W8A8) matvecs + prefill GEMMs off / on
   for every format they cover (default: per format from the `cpu:w8a8:<fmt>` verdict — the
   `tune --validate-kernels` probe grades each against the fair W8A8 reference and enables it
@@ -1063,8 +1190,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_SYCL_MMVQ_ROWS=1|2|4` (rows a work-group, default 2) /
   `RUSTLLAMA_SYCL_MMVQ_NW=1|2|4` (sub-groups a work-group; default 4 for rows of >= 32
   sub-group passes, else 2 — the fixed 4 spent short rows on the barrier + combine) — the
-  SYCL MMVQ decode matvecs (Q4_K / Q8_0 / Q6_K). The ten other block formats (Q4_0 /
-  Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q5_K / Q3_K / Q2_K / IQ3_S, block codes 3..12) run one
+  SYCL MMVQ decode matvecs (Q4_K / Q8_0 / Q6_K). The sixteen other block formats (Q4_0 /
+  Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q5_K / Q3_K / Q2_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS
+  / IQ2_S / IQ1_S / IQ1_M, block codes 3..18) run one
   generic sub-group matvec (`RslMmvqGen<lane>`): each format's lane decodes its 8 codes a
   step with WORD-WIDE masks (a u32 of nibbles, `rsl_u8x4_f`, not a byte loop) into floats
   plus 1, 2 or 4 scale groups' (scale, offset) pairs, and the dot is Σ_g sc_g·Σ q·a +
@@ -1077,7 +1205,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   bytes one 2-byte-aligned word, its 16 sign bits one halfword, each grid word's signs
   applied as int8 by `rsl_iq3s_sword` — a negative odd magnitude is the byte XOR 0xFE, the
   four sign bits spread to each byte's bit 0 by one multiply, times 0xFE (no carries); the
-  same word feeds its int8 GEMM form (`RslW8IQ3S`). Qwen3-0.6B IQ3_M on the Iris Xe (it ran
+  same word feeds its int8 GEMM form (`RslW8IQ3S`). The six 2- / 3- / 1-bit IQ formats share
+  ONE decode (`RslIqIQ*::oct`: an 8-weight entry as int8 bytes, the signs applied by a mask
+  XOR + add — `KSIGN_MASK`, IQ2_S's raw sign byte spread by two multiplies — IQ1's `8g ± 1`
+  from `IQ1S_NIB` by a multiply-add + XOR; `dl` the half's scale in those units) behind the
+  matvec lanes, the tiled GEMM's `deq8` and the int8 GEMM's words (`RslDeqIQ` / `RslW8IQ`);
+  they ran a work-item a row (and a row and token in prefill) before. Qwen3-0.6B IQ3_M on the Iris Xe (it ran
   the host path before): pp128 5795 -> 226-325 ms, pp512 20965 -> ~1150 ms, decode at
   depth 16 7.5 -> 14-23 tok/s (llama.cpp SYCL 309-491 ms, 1069-1235 ms, 13.2-13.4). Graded per
   format by `matvec:<fmt>` (decode block) / `matvecb:<fmt>` (prefill block);
@@ -1094,7 +1227,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (`rsl_prefill_block_usm`, `accel::try_prefill_block_sycl_f32`: one DENSE layer over the
   chunk on the in-order queue — GEMMs, batched qkv post writing the f16 K/V mirror, flash
   prefill over the mirror, one wait; the residual stays on the device between layers; F32
-  KV; Q4_K / Q8_0 / Q6_K weights plus the ten generic block formats, each where its
+  KV; Q4_K / Q8_0 / Q6_K weights plus the sixteen generic block formats, each where its
   `matvecb:<fmt>` verdict passed) off / forced. Default: its parity verdict
   (`attn:dev_prefill_block_sycl`, `tune --validate-kernels`) AND its perf verdict
   (`prefill:dev_resident_block_sycl`, `tune --dev-prefill`, build-stamped — re-run both
@@ -1103,10 +1236,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `RUSTLLAMA_SYCL_W8A8=0|1` — the block's GEMMs on f32 activations again / force int8
   for every format (default, PER FORMAT: Q4_K / Q8_0 / Q6_K from the
   `attn:dev_prefill_block_w8a8_sycl` verdict — LOSSY, the layer graded vs the f32 path
-  fed the same int8-round-tripped activations, AND faster — and each of the ten generic
+  fed the same int8-round-tripped activations, AND faster — and each of the sixteen generic
   formats from its own `gemm:w8a8_sycl:<fmt>` verdict, the GEMM vs the fair W8A8
   reference AND faster than its f32 tiled GEMM; `sycl_prefill_w8a8_codes`, bit c = block
-  code c, passed to C++ in flag bits 8..20). Every format has an int8 form
+  code c, passed to C++ in flag bits 8..26). The host-batched dispatch (every per-layer
+  `SeqModel` forward's and pipeline stage's prefill projections) runs the same int8 GEMM
+  where the format's bit is set (`rsl_batched_gemm_w8a8_usm`, its own activation scratch on
+  the stream) — it had only the f32 tiled half. Every format has an int8 form
   (`RslW8*`: a word of four int8 codes + per-32 or per-16 scales and offsets; Q2_K's
   per-16 minimums take per-16 activation sums the staging computes in-kernel, `MIN16`,
   one dp4a against 0x01010101 + two sub-group XOR shuffles; Q3_K / Q2_K take each 16's
@@ -1126,6 +1262,26 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   a layer, 1.8 in a microbench). A select (`in ? v : U(0)`) and constant tables are fine.
   If a kernel is slower in the module than alone, compile it into a microbench WITH its
   module neighbours and bisect.
+  **GOTCHA (IGC, same module effect):** a table passed BY VALUE as a kernel argument and
+  indexed by a runtime value (the MoE FFN's per-expert weight pointers, `t.g[e]`) goes to
+  private memory, and with those kernels in the module the prefill block ran ~2x slower
+  in-model (Qwen3-0.6B Q8_0 pp512 ~575 -> ~1420 ms), though every probe-level kernel
+  timing was unchanged. Such a table lives in USM and the kernel reads it through a pointer
+  (`RslMoeTab` in `moe_tab`): back to 564-627 ms. After adding kernels to
+  `rsl_kernels.cpp`, re-bench the prefill block in-model, not just the new probe.
+- `RUSTLLAMA_SYCL_MOE_FFN=0|1` — a MoE layer's decode FFN on the host again / forced onto
+  the SYCL device (default: the `moe:dev_ffn_sycl` verdict, `tune --validate-kernels`;
+  fail-closed). Where the SYCL decode block ran the layer's attention, `rsl_moe_ffn_usm`
+  runs the routed experts as TWO launches — every picked expert's gate / up as one
+  MMVQ launch storing `silu(gate) * up` (`rsl_moe_gu_submit`, work-groups expert-major),
+  then every expert's down summing `w_e · dot` straight into the block's residual slab
+  (`rsl_moe_down_submit`) — and the shared expert as a second call over the same staged
+  input; the router stays on the host (`moe::try_moe_ffn_sycl_decode`, the picks feed the
+  usage sidecar as before), and the residual stays CHAINED on the device for the next
+  layer. Every MMVQ format pair the decode block takes; up to 16 picked experts. Graded
+  vs the CPU reference over four format pairs, top-4 and top-1, with a shared expert
+  (`probe_moe_ffn_sycl`). Granite 3.1 3B-A800M Q4_K_M on the Iris Xe: decode 6.4-7.4 ->
+  21-27 tok/s (llama.cpp SYCL tg64 18.1-19.4; at depth 512 17.5-21.9 vs 11.9).
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.
@@ -1153,7 +1309,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   copies far more (~1.5 GiB for Qwen1.5-MoE, simulated). Not under layer streaming (its
   evictions free single weights). Same speed, same bits. Peak VRAM at ctx 4096 vs
   llama.cpp, with the raw Q6_K / Q8_0 GEMMs above: Qwen3-4B Q4_K_M 3986 -> 3258 MiB
-  (3230), Llama-3.2-3B 3224 -> 2654 (2634), Qwen3-0.6B Q8_0 2012 -> 1272 (1278).
+  (3230), Llama-3.2-3B 3224 -> 2654 (2634), Qwen3-0.6B Q8_0 2012 -> 1272 (1278). The CUDA
+  prefill block's activation slab (`prefill_act`, one per chunk) lays the FFN's gate | act
+  over the attention half's h_norm | q | k | v | attn_out, dead by then (hidden | o | h_norm2
+  stay apart: `o` is the FFN add left pending into the next layer's norm) — Qwen3-4B 39936
+  -> 27136 floats a token, 103 -> 70 MiB at a 677-token prompt (llama.cpp's compute buffer
+  at its 512-token batch: 81): 3254 -> 3222 MiB after that request (llama.cpp 3230), same
+  speed, parity probes bit-identical.
 - `RUSTLLAMA_HEAP_TRIM=0` — leave freed heap pages resident (Linux glibc; default:
   `malloc_trim(0)` after a model load, after an unload, and once a server's requests have
   finished with none finishing in the next 2 s — `rustllama_engine::trim_host_heap`).
@@ -1318,8 +1480,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   chunk's four sub-blocks into the warp's slab, folded as Q4_1's with the sub-block's -dmin * m
   times the activation sums; float order only; `RUSTLLAMA_GEMM_Q5K_RAW=0` = the Q4_K kernel's Q5
   form): 9728x2560 at 24 tokens 70.9 -> 67.6 us; pp20 10.92 -> 10.49 ms, pp24 11.21 -> 10.84
-  (llama.cpp 9.83 / 9.98) — still behind: at three fragments either form is register-bound
-  (67.6 us vs Q4_K's 52.1 for 22% more bytes). At one / two fragments the raw form lost 10-30%.
+  (llama.cpp 9.83 / 9.98); with the later launch fusions and prefill graphs below, pp17 / pp20
+  / pp24 9.38 / 9.69 / 10.13 ms (llama.cpp 10.05 / 9.81 / 9.97, its spread ±9%) — pp24 the last
+  step behind: at three fragments either form is register-bound (67.6 us vs Q4_K's 52.1 for
+  22% more bytes). At one / two fragments the raw form lost 10-30%.
 - `RUSTLLAMA_QX_MMVQ=0` — the decode matvecs of the formats with no MMVQ kernel of their
   own (Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / Q2_K / IQ3_S) on the row-dot kernels
   again (default: one generic MMVQ family over the raw blocks, `RslGen<FMT>` — the Q4_K
@@ -1377,8 +1541,42 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   d0 / d512 vs llama.cpp: Q2_K 185.8 / 179.4 -> 206.3 / 197.5 -> (T8, its Q3_K tensors) 216.6
   / 206.8 (194.3 / 189.2), IQ3_M 150.1 / 145.2 -> 173.5 / 166.9 (157.4 / 154.2), Q3_K_M
   171.8 / 166.7 -> 184.8 / 178.1 (157.1 / 153.7).
-- `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K
-  prefill on the batched matvec again (default on sm_80+, K % 256 == 0 — Q3_K / IQ3_S: % 512: int8 tensor
+  The six other IQ formats (IQ3_XXS 9, IQ2_XXS 10, IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14 —
+  the gen codes, mask bit = code) are generic MMVQ members with an int8 body ONLY: their f32
+  form is the old row-dot kernel, so with the verdict off (or `=0`) the launcher reports "not
+  launched" and the row-dot kernel runs (`rsl_cuda_gen_runs` tells the Rust side which, for
+  the fused gate/up guard). Each decodes through a table rustllama-kernels-common derives from
+  the codebook into every backend's iq_grids include (`build_support`): IQ2's grid entries as
+  eight 2-bit codes OR'd with the KSIGNS sign flags as nibbles, four signed values {8, 25, 43}
+  one PRMT; IQ3_XXS's magnitudes negated by KSIGNS byte masks (`(g ^ m) + (m & 0x01010101)`);
+  IQ1's codes g + 1 as nibbles, `8c + 121` (or + 119) XOR 0x80 a byte = the int8 8g ± 1, the
+  1/8 in the float scale — staged in shared memory once a block (`rsl_gen_tab_stage`). Per
+  layer of Qwen3-4B's shapes, us summed (row-dot -> int8, RTX 3070 Ti): IQ3_XXS 1251 -> 131,
+  IQ2_XXS 1072 -> 104, IQ2_XS 1316 -> 108, IQ2_S 1073 -> 119, IQ1_S 896 -> 103, IQ1_M 997 -> 113.
+  In model (Qwen3-4B IQ3_XXS: q / k IQ2_S, v Q4_K, o IQ3_S, FFN IQ3_XXS; with the raw IQ
+  GEMMs below), vs llama.cpp: decode 174.7 / 166.1 tok/s at depth 8 / 512 (165.9 at tg64), pp8
+  8.6 ms (12.8), pp32 12.1 (14.1), pp512 72.9 (87.0); teacher-forced top-5 over 195 tokens,
+  top-1 191 / 192 (the miss a 0.1-margin tie), mean |d| on the top token 0.006-0.024, the decode
+  path's 120 generated positions 120 / 120. With these verdicts stale (a rebuild, no tune) the
+  same model decodes 26.7 tok/s on the row-dot kernels: run `tune --validate-kernels` first.
+- (No env var) **CUDA batched routing — one ladder for every caller.** A batched (prefill)
+  matvec of a packed weight goes through `CudaMatvecCache::packed_batched_launch` whoever
+  calls it: the device-resident blocks (`matvec_packed_batched_dev_io`), the host-in / host-out
+  path every `SeqModel` forward and every pipeline stage's host hop use
+  (`matvec_packed_batched`), and promoted MoE experts (`_dev_resident`, `repack_ok = false`:
+  no GEMM that keeps a repacked copy). Order: the raw-block int8 GEMM (`raw_w8a8_fmt`), then
+  Q8_0 int8-TC / f32, Q4_K int8-TC / f32, Q6_K, Q5_0, Q5_K, else the format's batched matvec
+  (`launch_packed_matvec_batched`). `accel::sync_cuda_prefill_flags` pushes the GEMM
+  verdicts into the cache before every batched path (the cfg setters bump the graph epoch
+  only on a change). Before this the host path had its own shorter ladder with no raw-block,
+  Q5_K or Q5_0 GEMM — every Gemma / GLM / Qwen4 / DeepSeek V4 / Inkling projection in
+  prefill, and every pipeline stage's: kernel-bench 4096x4096x512 (host dispatch, RTX 3070
+  Ti), ms: Q5_K 533.7 -> 2.28, IQ4_XS 268.9 -> 2.18, IQ3_S 140.3 -> 2.19, Q4_0 59.8 -> 2.19,
+  Q2_K 27.5 -> 2.32, Q3_K 23.7 -> 2.19 (Q4_K / Q6_K already 2.2).
+- `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K and
+  the six other IQ formats' prefill on the batched matvec again (default on sm_80+, K % 256
+  == 0 — the 2-byte-aligned super-blocks, Q3_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S /
+  IQ1_S: % 512: int8 tensor
   cores straight off the GGUF blocks, each kernel decoding them into its int8 slab as it
   stages — NO repacked copy; register-direct to 32 tokens, 25..32 in ONE pass of four 8-token
   fragments a warp (no spill; two 16-token chunks each decoded every weight — one layer of
@@ -1403,7 +1601,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   minimum copied into every byte of the group's operand registers, its integer dot folded
   with -dmin (a SPLIT format: the lane that decodes an A chunk consumes it, so the
   minimums stay in its registers; the warp-specialized producers stage them in the f16
-  scale space). LOSSY (int8 activations): verdict `gemm:raw_w8a8_tc`, fair W8A8
+  scale space). IQ3_XXS / IQ2_XXS / IQ1_S (per-32 scales) and IQ2_XS / IQ2_S / IQ1_M (per-16,
+  `S16`: two m16n8k16 MMAs a sub-block, as Q6_K) decode a 256-weight chunk's four 8-weight
+  entries a lane (`GT`) through their int8 decode matvecs' tables (rustllama-kernels-common's
+  `*_NIB` / `KSIGN_MASK`), staged in shared memory each block: an IQ2 entry one byte permute,
+  IQ3_XXS's signs a mask XOR + add, IQ1's `8g ± 1` one multiply-add + XOR. 2048x4096 vs the
+  batched matvec (RTX 3070 Ti), ms: 8 tokens 0.023-0.029 vs 0.19-0.29, 512 tokens 0.17-0.23 vs
+  9.4-14.9; the grouped SwiGLU form bit-identical too (IQ2_XXS / IQ2_S / IQ1_M graded). LOSSY (int8 activations): verdict `gemm:raw_w8a8_tc`, fair W8A8
   reference across batch sizes AND faster than the matvec. Qwen3-4B pp512: Q4_0 8.5 s ->
   75.3 ms (llama.cpp 79.9), IQ4_XS 26.9 s -> 77.0 ms (73.9), Q3_K_M 80.1 (92.4), IQ3_M
   41.9 s -> 76.1 ms (87.3; pp8 270 -> 10.3 ms vs 9.3, pp2048 323 vs 365), Q2_K 3.48 s ->
@@ -1424,7 +1628,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   been 9.19 ms, slower than pp20's 8.56; it was 20
   at <= 8 tokens for Q3_K / Q2_K / IQ3_S, 9728x2560 Q3_K at 8 tokens 76 -> 67 us, and 5
   past 8 tokens, the 2560-row shapes at 32 tokens IQ4_XS 79 -> 67 us, Q3_K 81 -> 73, Q2_K
-  85 -> 75): IQ4_XS pp8 10.70 -> 8.23 ms (llama.cpp 7.59), pp32 13.9 -> 13.35; Q4_0 pp16
+  85 -> 75): IQ4_XS pp8 10.70 -> 8.23 ms (llama.cpp 7.59), pp32 13.9 -> 13.35 (with the
+  launch fusions and prefill graphs below, pp8 / pp16 / pp32 6.30 / 7.88 / 9.31 vs llama.cpp
+  7.60 / 8.36 / 12.20); Q4_0 pp16
   11.42 -> 10.77, pp32 14.35 -> 13.83.
   (No env var; `-DRSL_RAW_CL=0` A/B build) The 32-weight-block formats at one / two token
   fragments and Q2_K at one take their weights through a COALESCED loader (CL,
@@ -1787,11 +1993,27 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   with the autotuner's 100%-coherence-gated q4_0 KV). (Removed env var:
   `RUSTLLAMA_MOE_VRAM_EXPERT_MB` — the tier is unconditional now.) Skipped under
   a ≥2-GPU pipeline split: the stages hold every expert of their layers already,
-  and the tier's promotion would land on GPU 0 alone. On ONE CUDA GPU the expert
-  placement below takes its place.
-- `RUSTLLAMA_MOE_DEVICE_PLAN=0` — put a MoE model on ONE CUDA GPU through the managed
-  tier above again (default there, not under a ≥2-GPU pipeline split or expert-parallel
-  mode: **MoE expert placement**, `plan_moe_host_experts` in the engine). Every layer
+  and the tier's promotion would land on GPU 0 alone. Wherever the expert placement
+  below applies (CUDA, not expert-parallel mode) it takes its place.
+- `RUSTLLAMA_MOE_DEVICE_PLAN=0` — put a MoE model on CUDA through the managed tier above
+  again (default, not in expert-parallel mode: **MoE expert placement**,
+  `plan_moe_host_experts` in the engine; over SEVERAL GPUs `plan_moe_pipeline` in
+  `multi_gpu.rs`). OVER EVERY ALLOWED GPU (the CUDA devices `RUSTLLAMA_DISABLED_GPUS` /
+  `[inference].disabled_gpus` leave, ≥2; `multi_gpu` unset / `auto` / `pp`): where the
+  model does not fit one GPU (or `pp` asks), the load splits the layers into contiguous
+  per-GPU stages AND keeps the fewest leading layers' experts on the host that make the
+  split fit (each GPU's budget = its free VRAM − the 512 MiB reserve; a layer costs its
+  dense weights + its K/V mirror + its experts unless they are host-side; the head stage
+  holds the LM head, the host layers' stage the one staging buffer). The split is
+  budget-proportional (`balance_stages`), else a greedy fill where that is what fits.
+  The engine installs it as the pipeline plan (`auto_place_heat`, measured perf or not);
+  host layers run exactly as on one GPU, on their stage's GPU (the staging claim is per
+  device). Qwen1.5-MoE Q4_K_M on 2× RTX 3070 Ti: no host layers needed — pp512 7076,
+  decode 222 tok/s, 4978 / 5224 MiB; 6 host layers pinned: pp512 1899, decode 104.7,
+  4444 / 4080 MiB; greedy text the same as the old pipeline path (all experts on GPU)
+  and as one GPU's (CPU experts), respectively — the two differ at a W8A8 near-tie, as
+  CPU vs GPU experts always did. The AUTO window then sums the GPUs' free VRAM
+  (`AutoCtxFit::devices`: the fixed overhead once per GPU). ON ONE GPU: every layer
   runs on the GPU — serve and `model bench` put all of them there, LM head included
   (`accel::moe_device_plan`) — and the routed experts of as many layers as fit are plain
   device weights in the weight arena: free VRAM − every non-expert weight − the K/V
@@ -1959,9 +2181,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - (Removed env gating, T4-related) the verdict self-heal now keys on
   `rustllama_tuner::kernel_build_id()` = `{version}+{sycl}+{cuda}+{mlx}` kernel-
   source FNV hashes (each kernel `build.rs` emits `RSL_<B>_KERNEL_HASH` →
-  `KERNEL_HASH` const), so an **intra-version kernel source edit auto-re-runs**
+  `KERNEL_HASH` const, through `rustllama_kernels_common::build_support::
+  kernel_hash`), so an **intra-version kernel source edit auto-re-runs**
   `tune --validate-kernels` on next load — no manual `tune --validate-kernels`
-  (the GOTCHA that it keyed on `CARGO_PKG_VERSION` alone is fixed).
+  (the GOTCHA that it keyed on `CARGO_PKG_VERSION` alone is fixed). The hash also
+  covers the GENERATED headers the kernels include (the IQ tables from
+  rustllama-gguf's sources, `rsl_formats.h`): an IQ grid fix there changed every
+  backend's kernels but not their hash before.
 - Perf levers (production CPU-path recipe): `SYCL_DISPATCH=0`, `LOCK_RAM_MB`
   (also an `[inference]` key), `TERNARY_FASTDOT=1`, `PROFILE_HYBRID_PREFILL`.
 

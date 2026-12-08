@@ -57,6 +57,14 @@ fn apply_measurement_placement(cpu: &mut ContiguousEngine, configured: u32) {
 /// (decode_ms/1000)`. Factored out of ~half a dozen copy-pasted sweep loops;
 /// the caller keeps its own warmup + sort + median/max + result shaping (which
 /// differ between sweeps — simple vs even-averaged median, etc.).
+/// The decode rate of the engine's last request (its warmup, when called after one):
+/// forwards over decode time, `None` where it decoded nothing.
+fn warmup_decode_tps(cpu: &ContiguousEngine) -> Option<f64> {
+    let stats = cpu.last_request_stats();
+    (stats.decode_ms > 0.0 && stats.decode_forwards() > 0)
+        .then(|| stats.decode_forwards() as f64 / (stats.decode_ms / 1000.0))
+}
+
 fn collect_decode_tok_s(
     cpu: &mut ContiguousEngine,
     prompt_ids: &[i32],
@@ -1424,6 +1432,9 @@ pub struct KvLayoutCandidateResult {
     pub warmup_ms: f64,
     pub median_tps: Option<f64>,
     pub max_tps: Option<f64>,
+    /// Measured by its warmup alone: that already decoded at under half the best
+    /// median, so the repeats were skipped (`median_tps` / `max_tps` = the warmup's).
+    pub abandoned: bool,
     pub error: Option<String>,
 }
 
@@ -1474,6 +1485,7 @@ pub fn measure_kv_layout_candidates(
                     warmup_ms: 0.0,
                     median_tps: None,
                     max_tps: None,
+                    abandoned: false,
                     error: Some(format!("load failed: {e}")),
                 });
                 continue;
@@ -1511,11 +1523,26 @@ pub fn measure_kv_layout_candidates(
                 warmup_ms,
                 median_tps: None,
                 max_tps: None,
+                abandoned: false,
                 error: Some(format!("warmup failed: {e}")),
             });
             continue;
         }
 
+        // A layout whose warmup already decodes at under half the best median cannot
+        // win: keep the warmup's rate and skip the repeats (paged on a CUDA box runs off
+        // the device-resident blocks — 18 vs 158 tok/s, ~60 s of repeats for nothing).
+        if let Some(w) = warmup_decode_tps(&cpu).filter(|&w| best_tps > 0.0 && w * 2.0 < best_tps) {
+            report_candidates.push(KvLayoutCandidateResult {
+                kv_cache_layout: layout.clone(),
+                warmup_ms,
+                median_tps: Some(w),
+                max_tps: Some(w),
+                abandoned: true,
+                error: None,
+            });
+            continue;
+        }
         let (mut runs, last_err) =
             collect_decode_tok_s(&mut cpu, &prompt_ids, decode_tokens, repeats, &sampling);
         if runs.is_empty() {
@@ -1524,6 +1551,7 @@ pub fn measure_kv_layout_candidates(
                 warmup_ms,
                 median_tps: None,
                 max_tps: None,
+                abandoned: false,
                 error: Some(last_err.unwrap_or_else(|| "every measurement run failed".into())),
             });
             continue;
@@ -1540,6 +1568,7 @@ pub fn measure_kv_layout_candidates(
             warmup_ms,
             median_tps: Some(median),
             max_tps: Some(max),
+            abandoned: false,
             error: None,
         });
         if median > best_tps {
@@ -5143,11 +5172,15 @@ pub fn measure_decode_pipeline(
 
     // Force the whole-decode step graph ON for both arms (the pipelining win is
     // in-graph only) and confirm it actually engaged — else the A/B is meaningless.
+    // Both arms on the f32 K/V mirror: these kernels read only that one, and with the
+    // f16 mirror on (its verdicts banked) both arms ran the f16 kernel and measured noise.
+    rustllama_models::accel::set_kv_mirror_f16_force(Some(false));
     rustllama_models::accel::set_dev_step_force(Some(true));
     let hits0 = rustllama_models::accel::dev_step_hits();
     let (off_tps, off_err) = load_and_bench(false);
     let (on_tps, on_err) = load_and_bench(true);
     let engaged = rustllama_models::accel::dev_step_hits() > hits0;
+    rustllama_models::accel::set_kv_mirror_f16_force(None);
 
     // Clear the overrides → serve-time env/verdicts decide from here.
     rustllama_models::accel::set_decode_pipe_force(None);
@@ -5301,11 +5334,15 @@ pub fn measure_decode_split_fused(
 
     // Force the whole-decode step graph ON for both arms (the SM-fill win is in-graph
     // only) and confirm it actually engaged — else the A/B is meaningless.
+    // Both arms on the f32 K/V mirror: these kernels read only that one, and with the
+    // f16 mirror on (its verdicts banked) both arms ran the f16 kernel and measured noise.
+    rustllama_models::accel::set_kv_mirror_f16_force(Some(false));
     rustllama_models::accel::set_dev_step_force(Some(true));
     let hits0 = rustllama_models::accel::dev_step_hits();
     let (off_tps, off_err) = load_and_bench(false);
     let (on_tps, on_err) = load_and_bench(true);
     let engaged = rustllama_models::accel::dev_step_hits() > hits0;
+    rustllama_models::accel::set_kv_mirror_f16_force(None);
 
     // Clear the overrides → serve-time env/verdicts decide from here.
     rustllama_models::accel::set_decode_split_fused_force(None);
@@ -5467,11 +5504,15 @@ pub fn measure_decode_flash_pipe4(
 
     // Force the whole-decode step graph ON for both arms (the latency-hiding win is
     // in-graph only) and confirm it actually engaged — else the A/B is meaningless.
+    // Both arms on the f32 K/V mirror: these kernels read only that one, and with the
+    // f16 mirror on (its verdicts banked) both arms ran the f16 kernel and measured noise.
+    rustllama_models::accel::set_kv_mirror_f16_force(Some(false));
     rustllama_models::accel::set_dev_step_force(Some(true));
     let hits0 = rustllama_models::accel::dev_step_hits();
     let (off_tps, off_err) = load_and_bench(false);
     let (on_tps, on_err) = load_and_bench(true);
     let engaged = rustllama_models::accel::dev_step_hits() > hits0;
+    rustllama_models::accel::set_kv_mirror_f16_force(None);
 
     // Clear the overrides → serve-time env/verdicts decide from here.
     rustllama_models::accel::set_decode_flash_pipe4_force(None);

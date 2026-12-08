@@ -15,14 +15,13 @@
 //! LESS than the CPU; a fast dGPU measured faster gets MORE.
 //!
 //! # Gating (two code paths, no third heuristic path)
-//! Autotune is a hard requirement before a model is served, so at planner time
-//! measured `per_device_perf` is ALWAYS present. Concretely:
 //!   - **measured perf present** ⇒ compute + apply the heat plan (this module).
-//!   - **measured perf absent** ⇒ only ever happens INSIDE the tune's own
-//!     measurement loads (which must load the model to measure tok/s); those
-//!     use the existing VRAM-fit [`crate::placement_auto::auto_n_gpu_layers`].
-//!     [`plan_heat_placement`] returns `None` in that case so the caller keeps
-//!     the VRAM-fit loader. There is NO speculative perf-prior heuristic.
+//!   - **measured perf absent** (the tune's own measurement loads, or a model /
+//!     machine not tuned yet — a load never waits on a tune to be placed) ⇒ the
+//!     VRAM-fit [`crate::placement_auto::auto_n_gpu_layers`]: [`plan_heat_placement`]
+//!     returns `None` and the caller keeps it. There is NO speculative perf-prior
+//!     heuristic. The pipeline stage split ([`plan_pipeline_stages`]) reads budgets,
+//!     not perf, so it splits an untuned model the same as a tuned one.
 //!
 //! # Tier set from the device-tier flags
 //! Target tiers = {ENABLED GPUs, only if `gpu_enabled`} ∪ ({CPU} only if
@@ -463,7 +462,12 @@ pub fn plan_pipeline_stages(
         reserve_bytes: opts.reserve_bytes.min(512 << 20),
         ..opts.clone()
     };
-    let tiers = build_tiers(per_device_perf, &stage_opts, false)?;
+    // A stage split reads no perf: the stages follow device order and each holds a
+    // share of the layers proportional to its VRAM budget. So every usable GPU is a
+    // stage whether or not the tune has measured it (a GPU it has not gets a
+    // placeholder score) — an untuned model splits the same as a tuned one.
+    let perf = with_placeholder_gpu_perf(per_device_perf, &stage_opts);
+    let tiers = build_tiers(&perf, &stage_opts, false)?;
     // GPU tiers in the order build_tiers emits them (CUDA by index, then SYCL) —
     // stage 0 = the first GPU. (device, budget_bytes)
     let gpu_tiers: Vec<(DeviceTarget, u64)> = tiers
@@ -514,63 +518,223 @@ pub fn plan_pipeline_stages(
         last_extra,
     );
     let by_layer: Vec<DeviceTarget> = stage_of.iter().map(|&s| gpu_tiers[s].0).collect();
-
-    let mut assignments: HashMap<String, TierKind> = HashMap::new();
-    for ti in &tensors {
-        if let Some(l) = layer_index_of(&ti.name) {
-            if l < by_layer.len() {
-                assignments.insert(ti.name.clone(), TierKind::Gpu(by_layer[l]));
-            }
-        }
-    }
-    let first = by_layer[0];
-    let last = *by_layer.last().unwrap();
-    for ti in &non_layer {
-        // Embedding on the first stage (its input), LM head / final norm on the last.
-        let dev = if ti.heat == Heat::Embedding {
-            first
-        } else {
-            last
-        };
-        assignments.insert(ti.name.clone(), TierKind::Gpu(dev));
-    }
-
-    let gpu_resident_bytes: u64 =
-        layer_bytes.values().sum::<u64>() + non_layer.iter().map(|t| t.bytes).sum::<u64>();
-    let distinct = {
-        let mut s: std::collections::HashSet<DeviceTarget> = std::collections::HashSet::new();
-        for d in &by_layer {
-            s.insert(*d);
-        }
-        s.len()
-    };
-    let placement_error = overflow.then(|| {
+    let total_budget: u64 = gpu_tiers.iter().map(|(_, b)| *b).sum();
+    let mut hp = pipeline_plan_from_layers(weights, by_layer, &[], false);
+    hp.placement_error = overflow.then(|| {
         // The per-stage cost is dominated by the per-layer KV mirror, which scales
         // with ctx_size — so an overflow is almost always "ctx too big for the
         // combined VRAM", not the (fixed) weights. Guide the user at the real lever.
-        let total_budget: u64 = gpu_tiers.iter().map(|(_, b)| *b).sum();
         format!(
             "pipeline: model needs ~{} MiB ({} MiB weights + per-layer KV at this ctx) \
              across {} GPUs but their combined budget is only ~{} MiB. Lower \
              [inference].ctx_size (the KV mirror scales with it) or choose a smaller \
              kv_dtype.",
-            (gpu_resident_bytes + per_layer_kv_bytes * n_layers as u64) / (1 << 20),
-            gpu_resident_bytes / (1 << 20),
+            (hp.gpu_resident_bytes + per_layer_kv_bytes * n_layers as u64) / (1 << 20),
+            hp.gpu_resident_bytes / (1 << 20),
             gpu_tiers.len(),
             total_budget / (1 << 20),
         )
     });
+    Some(hp)
+}
 
-    Some(HeatPlan {
+/// The routed-expert tensors of a MoE layer (`blk.N.ffn_{gate,up,down}_exps`), which a
+/// host-expert layer keeps in host memory.
+fn is_routed_expert_tensor(name: &str) -> bool {
+    name.contains("ffn_gate_exps") || name.contains("ffn_up_exps") || name.contains("ffn_down_exps")
+}
+
+/// A pipeline [`HeatPlan`] from a per-layer device map: every tensor of layer `l` on
+/// `by_layer[l]` — but the routed experts of a layer with `host_experts[l]`, absent from
+/// the plan (they run on the CPU, see `accel::weight_forced_to_cpu`) — the token
+/// embedding on the first stage and the LM head + final norm on the last. `tied_head_last`:
+/// a tied embedding IS the LM head (the MoE placement charges it to the last stage), so it
+/// goes there too.
+pub fn pipeline_plan_from_layers(
+    weights: &LlamaWeights,
+    by_layer: Vec<DeviceTarget>,
+    host_experts: &[bool],
+    tied_head_last: bool,
+) -> HeatPlan {
+    let tensors = collect_tensors(weights);
+    let n_layers = by_layer.len();
+    let mut assignments: HashMap<String, TierKind> = HashMap::new();
+    let mut gpu_resident_bytes = 0u64;
+    let mut cpu_resident_bytes = 0u64;
+    let (first, last) = match (by_layer.first(), by_layer.last()) {
+        (Some(f), Some(l)) => (*f, *l),
+        _ => {
+            return HeatPlan {
+                assignments,
+                attn_device: None,
+                placement_error: Some("pipeline: no layers".into()),
+                gpu_resident_bytes: 0,
+                cpu_resident_bytes: 0,
+                reason: String::new(),
+                distinct_gpu_count: 0,
+                by_layer,
+            }
+        }
+    };
+    let tied = weights.output.is_none();
+    for ti in &tensors {
+        let dev = match layer_index_of(&ti.name) {
+            Some(l) if l < n_layers => {
+                if host_experts.get(l).copied().unwrap_or(false)
+                    && is_routed_expert_tensor(&ti.name)
+                {
+                    cpu_resident_bytes += ti.bytes;
+                    continue;
+                }
+                by_layer[l]
+            }
+            Some(_) => continue,
+            // Embedding on the first stage (its input), LM head / final norm on the last.
+            None if ti.heat == Heat::Embedding && !(tied && tied_head_last) => first,
+            None => last,
+        };
+        gpu_resident_bytes += ti.bytes;
+        assignments.insert(ti.name.clone(), TierKind::Gpu(dev));
+    }
+    let distinct = by_layer.iter().collect::<HashSet<_>>().len();
+    let n_host = host_experts.iter().filter(|&&h| h).count();
+    let reason = if n_host > 0 {
+        format!(
+            "pipeline: {n_layers} layers across {distinct} GPU stages, the first {n_host} \
+             layers' routed experts on the CPU"
+        )
+    } else {
+        format!("pipeline: {n_layers} layers across {distinct} GPU stages")
+    };
+    HeatPlan {
         assignments,
         attn_device: Some(first),
-        placement_error,
+        placement_error: None,
         gpu_resident_bytes,
-        cpu_resident_bytes: 0,
-        reason: format!("pipeline: {n_layers} layers across {distinct} GPU stages"),
+        cpu_resident_bytes,
+        reason,
         distinct_gpu_count: distinct,
         by_layer,
-    })
+    }
+}
+
+/// The MoE expert placement over a pipeline split of >= 2 GPUs (a model larger than its
+/// GPUs, or `multi_gpu = "pp"`): every layer runs on a GPU, a contiguous run of layers a
+/// GPU, and the routed experts of the layers that do not fit stay in host memory — the
+/// one-GPU placement (`plan_moe_host_experts` in `inference.rs`) spread over every usable
+/// GPU instead of the first. `budgets[g]`: GPU g's room (free VRAM less its working
+/// reserve), in stage order. Layer `l` costs `rest[l]` (attention, router, shared expert)
+/// + `kv` (its K/V mirror) on its GPU, plus `experts[l]` unless its experts stay on the
+/// host; `head` (the LM head) sits on the last layer's GPU, and `stage` (the prefill's
+/// expert staging buffer) on every GPU holding a host-expert layer. The host keeps the
+/// FEWEST layers' experts, a prefix — the stage's first GPU takes them — found by a
+/// greedy fill (a contiguous split fits iff the greedy one does); the split itself is the
+/// budget-proportional one ([`balance_stages`]) where that fits too, else the greedy.
+/// `forced`: the host prefix pinned (`RUSTLLAMA_MOE_HOST_LAYERS`). Returns `(host[l],
+/// stage_of[l])`; `None` when nothing fits, even with every expert on the host.
+pub fn plan_moe_pipeline(
+    budgets: &[u64],
+    experts: &[u64],
+    rest: &[u64],
+    kv: u64,
+    head: u64,
+    stage: u64,
+    forced: Option<usize>,
+) -> Option<(Vec<bool>, Vec<usize>)> {
+    let n_layers = experts.len();
+    if budgets.len() < 2 || n_layers == 0 || rest.len() != n_layers {
+        return None;
+    }
+    let costs = |host: &[bool]| -> Vec<u64> {
+        (0..n_layers)
+            .map(|l| rest[l] + kv + if host[l] { 0 } else { experts[l] })
+            .collect()
+    };
+    let try_host = |n_host: usize| -> Option<(Vec<bool>, Vec<usize>)> {
+        let host: Vec<bool> = (0..n_layers).map(|l| l < n_host).collect();
+        let c = costs(&host);
+        let greedy = greedy_stage_fill(&c, &host, budgets, head, stage)?;
+        // The even split, charged with the staging buffer where it puts host layers.
+        let mut adj = budgets.to_vec();
+        for (s, b) in adj.iter_mut().enumerate() {
+            if (0..n_layers).any(|l| host[l] && greedy[l] == s) || (s == 0 && n_host > 0) {
+                *b = b.saturating_sub(stage);
+            }
+        }
+        let (even, _) = balance_stages(&c, &adj, 0, 0, head);
+        let split = if stage_split_fits(&c, &host, &even, budgets, head, stage) {
+            even
+        } else {
+            greedy
+        };
+        Some((host, split))
+    };
+    match forced {
+        Some(n) => try_host(n.min(n_layers)),
+        None => (0..=n_layers).find_map(try_host),
+    }
+}
+
+/// Greedy contiguous fill for [`plan_moe_pipeline`]: each GPU takes layers until the next
+/// does not fit (charging the staging buffer once on a GPU that takes a host layer, and
+/// the LM head with the last layer), then the next GPU. `None` when the layers run out of
+/// GPUs.
+fn greedy_stage_fill(
+    costs: &[u64],
+    host: &[bool],
+    budgets: &[u64],
+    head: u64,
+    stage: u64,
+) -> Option<Vec<usize>> {
+    let n = costs.len();
+    let mut stage_of = Vec::with_capacity(n);
+    let (mut g, mut used, mut has_host) = (0usize, 0u64, false);
+    for l in 0..n {
+        loop {
+            let need = costs[l]
+                + if host[l] && !has_host { stage } else { 0 }
+                + if l + 1 == n { head } else { 0 };
+            if used.saturating_add(need) <= budgets[g] {
+                used += need;
+                has_host |= host[l];
+                break;
+            }
+            if g + 1 == budgets.len() {
+                return None;
+            }
+            (g, used, has_host) = (g + 1, 0, false);
+        }
+        stage_of.push(g);
+    }
+    Some(stage_of)
+}
+
+/// Whether a per-layer split fits every GPU's budget (layers + the staging buffer where a
+/// host layer sits + the LM head with the last layer).
+fn stage_split_fits(
+    costs: &[u64],
+    host: &[bool],
+    stage_of: &[usize],
+    budgets: &[u64],
+    head: u64,
+    stage: u64,
+) -> bool {
+    if stage_of.len() != costs.len() || stage_of.windows(2).any(|w| w[1] < w[0]) {
+        return false;
+    }
+    let mut used = vec![0u64; budgets.len()];
+    let mut has_host = vec![false; budgets.len()];
+    for (l, &s) in stage_of.iter().enumerate() {
+        let Some(u) = used.get_mut(s) else {
+            return false;
+        };
+        *u += costs[l];
+        has_host[s] |= host[l];
+    }
+    if let Some(&s) = stage_of.last() {
+        used[s] += head;
+    }
+    (0..budgets.len()).all(|s| used[s] + if has_host[s] { stage } else { 0 } <= budgets[s])
 }
 
 /// PURE heat-ranked first-fit placement over pre-built, pre-measured tiers.
@@ -887,6 +1051,31 @@ fn build_tiers(
     Some(tiers)
 }
 
+/// `per_device_perf` with a placeholder score (1.0) for every GPU the tiers would
+/// offer that has no measured entry — for the planners that read budgets, not perf.
+fn with_placeholder_gpu_perf(
+    per_device_perf: &HashMap<String, f32>,
+    opts: &AutoPlacementOpts,
+) -> HashMap<String, f32> {
+    let mut perf = per_device_perf.clone();
+    if !opts.gpu_enabled {
+        return perf;
+    }
+    for i in 0..rustllama_kernels_cuda::device_count() {
+        if let Ok(info) = rustllama_kernels_cuda::device_info(i) {
+            perf.entry(rustllama_tuner::cuda_gpu_key(&info))
+                .or_insert(1.0);
+        }
+    }
+    if let Some(idx) = rustllama_models::accel::first_enabled_sycl_device_index() {
+        if let Ok(info) = rustllama_kernels_sycl::device_info(idx) {
+            perf.entry(rustllama_tuner::sycl_gpu_key(&info))
+                .or_insert(1.0);
+        }
+    }
+    perf
+}
+
 /// `RUSTLLAMA_DISABLED_GPUS` as a set of unified GPU indices. The CLI promotes
 /// `[inference].disabled_gpus` into this env, so it is the single source of
 /// truth for both.
@@ -1036,6 +1225,77 @@ mod tests {
             total_bytes: budget,
             label: format!("gpu{idx}"),
         }
+    }
+
+    /// The MoE pipeline placement keeps the fewest layers' experts on the host (a
+    /// prefix), spreads the rest over every GPU, and charges the staging buffer only to
+    /// the GPUs that hold a host layer.
+    #[test]
+    fn moe_pipeline_plan() {
+        // Six layers: 10 of experts + 2 of the rest each; kv 1; head 3; staging 4.
+        let experts = [10u64; 6];
+        let rest = [2u64; 6];
+        let costs = |host: &[bool]| -> Vec<u64> {
+            (0..6).map(|l| 3 + if host[l] { 0 } else { 10 }).collect()
+        };
+        // Two GPUs of 40: 6 * 13 + 3 = 81 > 80. One host layer would fit by the bytes
+        // (75 + the staging buffer) but not in whole layers; two do.
+        let (host, split) = plan_moe_pipeline(&[40, 40], &experts, &rest, 1, 3, 4, None).unwrap();
+        assert_eq!(host, vec![true, true, false, false, false, false]);
+        assert!(stage_split_fits(
+            &costs(&host),
+            &host,
+            &split,
+            &[40, 40],
+            3,
+            4
+        ));
+        assert_eq!(split, vec![0, 0, 0, 0, 1, 1]);
+        // Room for every expert: no host layer, an even split.
+        let (host, split) = plan_moe_pipeline(&[50, 50], &experts, &rest, 1, 3, 4, None).unwrap();
+        assert_eq!(host, vec![false; 6]);
+        assert_eq!(split, vec![0, 0, 0, 1, 1, 1]);
+        // Two small GPUs: most experts on the host; the second GPU holds a host layer too
+        // and so its own staging buffer.
+        let (host, split) = plan_moe_pipeline(&[16, 24], &experts, &rest, 1, 3, 4, None).unwrap();
+        assert_eq!(host, vec![true, true, true, true, true, false]);
+        assert_eq!(split, vec![0, 0, 0, 0, 1, 1]);
+        assert!(stage_split_fits(
+            &costs(&host),
+            &host,
+            &split,
+            &[16, 24],
+            3,
+            4
+        ));
+        // Nothing fits even with every expert on the host.
+        assert_eq!(
+            plan_moe_pipeline(&[5, 5], &experts, &rest, 1, 3, 4, None),
+            None
+        );
+        // A pinned host prefix.
+        let (host, _) = plan_moe_pipeline(&[50, 50], &experts, &rest, 1, 3, 4, Some(2)).unwrap();
+        assert_eq!(host, vec![true, true, false, false, false, false]);
+        // One GPU is not a pipeline.
+        assert_eq!(
+            plan_moe_pipeline(&[500], &experts, &rest, 1, 3, 4, None),
+            None
+        );
+    }
+
+    /// The greedy fill charges the staging buffer once per GPU holding a host layer and
+    /// the head with the last layer.
+    #[test]
+    fn greedy_stage_fill_charges_stage_and_head() {
+        // costs 5 each; host on the first two; stage 2; head 1; budgets 12, 11.
+        let c = [5u64; 4];
+        let host = [true, true, false, false];
+        // GPU 0: 5 + 2 (stage) + 5 = 12; GPU 1: 5 + 5 + 1 (head) = 11.
+        assert_eq!(
+            greedy_stage_fill(&c, &host, &[12, 11], 1, 2),
+            Some(vec![0, 0, 1, 1])
+        );
+        assert_eq!(greedy_stage_fill(&c, &host, &[12, 10], 1, 2), None);
     }
 
     #[test]

@@ -677,6 +677,7 @@ extern "C" {
         k: c_int,
     ) -> c_int;
     fn rsl_cuda_gen_mmvq_on() -> c_int;
+    fn rsl_cuda_gen_runs(fmt: c_int) -> c_int;
     // The W8A8 bodies of that family (Q2_K / Q3_K / IQ3_S): bit `fmt` on = int8 activations.
     fn rsl_cuda_set_gen_w8a8_mask(mask: c_uint);
     // Fused multi-matrix MMVQ decode matvec (≤3 Q4_K/Q6_K matrices sharing x, or ≤3
@@ -4194,12 +4195,13 @@ fn prefill_kv_drain_event() -> bool {
 }
 
 /// Launch the single-row packed matvec kernel of `kind`: `out[M] = W(M,K) · x[K]`, all
-/// device pointers on `stream`.
+/// device pointers on `stream` — each format's public entry, so the generic MMVQ family
+/// (and its W8A8 bodies, per the mask) where that applies.
 ///
 /// # Safety
 /// `w_ptr` holds `m` rows of `kind` at `k` columns; `x_ptr` / `out_ptr` hold `k` / `m`
 /// floats.
-unsafe fn launch_packed_matvec(
+pub unsafe fn launch_packed_matvec(
     stream: &CudaStream,
     kind: CudaPackedKind,
     w_ptr: *const c_void,
@@ -4240,6 +4242,109 @@ unsafe fn launch_packed_matvec(
             CudaPackedKind::Mxfp8 => matvec_mxfp8_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Q3_K => matvec_q3_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Pq2_0 => matvec_pq2_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+        }
+    }
+}
+
+/// Launch the batched packed matvec kernel of `kind` over `n` rows — the bit-exact
+/// per-kind form that re-streams the weight a token: `out[N,M] = x[N,K] · W(M,K)ᵀ`, all
+/// device pointers on `stream`. [`CudaMatvecCache`]'s batched paths run it where no
+/// prefill GEMM takes the weight.
+///
+/// # Safety
+/// `w_ptr` holds `m` rows of `kind` at `k` columns; `x_ptr` / `out_ptr` hold `n * k` /
+/// `n * m` floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_packed_matvec_batched(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    w_ptr: *const c_void,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<(), CudaError> {
+    unsafe {
+        match kind {
+            CudaPackedKind::Ptq1_0 => {
+                matvec_ptq1_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q8_0 => {
+                matvec_q8_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q4_K => {
+                matvec_q4_k_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q6_K => {
+                matvec_q6_k_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q5_K => {
+                matvec_q5_k_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q2_K => {
+                matvec_q2_k_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q8_K => {
+                matvec_q8_k_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q4_0 => {
+                matvec_q4_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q5_0 => {
+                matvec_q5_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q4_1 => {
+                matvec_q4_1_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q5_1 => {
+                matvec_q5_1_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq4_Nl => {
+                matvec_iq4_nl_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq4_Xs => {
+                matvec_iq4_xs_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq2_Xxs => {
+                matvec_iq2_xxs_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq2_Xs => {
+                matvec_iq2_xs_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq2_S => {
+                matvec_iq2_s_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq3_Xxs => {
+                matvec_iq3_xxs_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq3_S => {
+                matvec_iq3_s_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq1_S => {
+                matvec_iq1_s_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Iq1_M => {
+                matvec_iq1_m_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Nvfp4 => {
+                matvec_nvfp4_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Mxfp4 => {
+                matvec_mxfp4_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Mxfp6 => {
+                matvec_mxfp6_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Mxfp8 => {
+                matvec_mxfp8_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Q3_K => {
+                matvec_q3_k_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Pq2_0 => {
+                matvec_pq2_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
         }
     }
 }
@@ -5038,6 +5143,13 @@ pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
         CudaPackedKind::Q3_K => Some(6),
         CudaPackedKind::Q2_K => Some(7),
         CudaPackedKind::Iq3_S => Some(8),
+        // int8-only: a W8A8 body and no f32 one (their row-dot kernels where it is off).
+        CudaPackedKind::Iq3_Xxs => Some(9),
+        CudaPackedKind::Iq2_Xxs => Some(10),
+        CudaPackedKind::Iq2_Xs => Some(11),
+        CudaPackedKind::Iq2_S => Some(12),
+        CudaPackedKind::Iq1_S => Some(13),
+        CudaPackedKind::Iq1_M => Some(14),
         _ => None,
     }
 }
@@ -5047,11 +5159,18 @@ pub fn gen_mmvq_on() -> bool {
     unsafe { rsl_cuda_gen_mmvq_on() != 0 }
 }
 
+/// Whether a decode matvec of `kind` runs the generic MMVQ family: the family is on and,
+/// for the int8-only formats (IQ3_XXS / IQ2_* / IQ1_*), their W8A8 body too — where it is
+/// off they keep their row-dot kernels, fused gate/up included.
+pub fn gen_mmvq_runs(kind: CudaPackedKind) -> bool {
+    gen_mmvq_fmt(kind).is_some_and(|f| unsafe { rsl_cuda_gen_runs(f as c_int) != 0 })
+}
+
 static GEN_W8A8_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Which formats of the generic MMVQ family decode with int8 activations (bit
-/// [`gen_mmvq_fmt`]; Q2_K / Q3_K / IQ3_S have the W8A8 body — LOSSY, so the dispatch sets
-/// this from their `matvec:gen_w8a8:<fmt>` verdicts). Process-wide: every stream's
+/// [`gen_mmvq_fmt`]; Q2_K / Q3_K / IQ3_S and the int8-only IQ3_XXS / IQ2_* / IQ1_* have the
+/// W8A8 body — LOSSY, so the dispatch sets this from their `matvec:gen_w8a8:<fmt>` verdicts). Process-wide: every stream's
 /// standalone, accumulating and fused launches of those formats. `RUSTLLAMA_QX_W8A8=0|1`
 /// overrides it inside the kernels.
 pub fn set_gen_w8a8_mask(mask: u32) {
@@ -5081,7 +5200,7 @@ pub unsafe fn matvec_gen_multi_f32(
     x: *const f32,
     k: usize,
 ) -> Result<bool, CudaError> {
-    if mats.is_empty() || mats.len() > 3 || !(0..9).contains(&fmt) {
+    if mats.is_empty() || mats.len() > 3 || !(0..15).contains(&fmt) {
         return Ok(false);
     }
     let mut w = [std::ptr::null::<c_void>(); 3];
@@ -5862,8 +5981,10 @@ pub unsafe fn gemm_q5_k_w8a8_tc(
 
 /// The kinds the raw-block int8 prefill GEMM ([`gemm_raw_w8a8`]) takes, as its format code:
 /// the formats whose every value (Q3_K: times its per-16 scale; Q4_1 / Q5_1: less the
-/// block minimum; IQ3_S: a signed grid magnitude; Q2_K: times its per-16 scale, the per-16
-/// minimums through a second MMA) is an exact int8.
+/// block minimum; IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S: a signed grid magnitude; IQ1_S /
+/// IQ1_M: 8 times its grid value plus or minus 1; Q2_K: times its per-16 scale, the per-16
+/// minimums through a second MMA; IQ2_XS / IQ2_S / IQ1_M with their per-16 scales through two
+/// k16 MMAs a sub-block, as the raw Q6_K kernel's) is an exact int8.
 pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
     match kind {
         CudaPackedKind::Q4_0
@@ -5874,7 +5995,13 @@ pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
         | CudaPackedKind::Iq4_Xs
         | CudaPackedKind::Q3_K
         | CudaPackedKind::Q2_K
-        | CudaPackedKind::Iq3_S => gen_mmvq_fmt(kind),
+        | CudaPackedKind::Iq3_S
+        | CudaPackedKind::Iq3_Xxs
+        | CudaPackedKind::Iq2_Xxs
+        | CudaPackedKind::Iq2_Xs
+        | CudaPackedKind::Iq2_S
+        | CudaPackedKind::Iq1_S
+        | CudaPackedKind::Iq1_M => gen_mmvq_fmt(kind),
         _ => None,
     }
 }
@@ -8981,111 +9108,11 @@ pub unsafe fn argmax_f32(
 // dominant compute (packed matvecs) routes here; attention / norms stay
 // on the proven CPU path in v1.
 
-/// Which packed quant the CUDA matvec cache can dispatch. Mirrors the
-/// `rsl_cuda_matvec_*_packed_f32` kernels. Variant names match the GGUF
-/// quant names (and `PackedMatvecKind` in rustllama-models). Every arm
-/// has a byte-exact CPU-parity port in `cuda/rsl_cuda.cu`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(non_camel_case_types)]
-pub enum CudaPackedKind {
-    Ptq1_0,
-    Q8_0,
-    Q4_K,
-    Q6_K,
-    // K-quants
-    Q5_K,
-    Q2_K,
-    Q8_K,
-    // Legacy (per-block scale) quants
-    Q4_0,
-    Q5_0,
-    Q4_1,
-    Q5_1,
-    // IQ codebook / grid quants
-    Iq4_Nl,
-    Iq4_Xs,
-    Iq2_Xxs,
-    Iq2_Xs,
-    Iq2_S,
-    Iq3_Xxs,
-    Iq3_S,
-    Iq1_S,
-    Iq1_M,
-    // NVIDIA FP4 (E2M1 + FP8 E4M3 per-16 scale)
-    Nvfp4,
-    // OCP Microscaling FP4/FP6/FP8 (E8M0 shared scale, 32-elem blocks)
-    Mxfp4,
-    Mxfp6,
-    Mxfp8,
-    // 3-bit K-quant (parity-gap close)
-    Q3_K,
-    // PrismML Bonsai 2-bit (parity-gap close)
-    Pq2_0,
-}
-
-impl CudaPackedKind {
-    /// K must be a multiple of this for the kernel's block layout.
-    pub fn k_alignment(self) -> usize {
-        match self {
-            CudaPackedKind::Nvfp4 => 16,
-            CudaPackedKind::Q8_0
-            | CudaPackedKind::Q4_0
-            | CudaPackedKind::Q5_0
-            | CudaPackedKind::Q4_1
-            | CudaPackedKind::Q5_1
-            | CudaPackedKind::Iq4_Nl
-            | CudaPackedKind::Mxfp4
-            | CudaPackedKind::Mxfp6
-            | CudaPackedKind::Mxfp8 => 32,
-            CudaPackedKind::Ptq1_0 | CudaPackedKind::Pq2_0 => 128,
-            CudaPackedKind::Q4_K
-            | CudaPackedKind::Q6_K
-            | CudaPackedKind::Q5_K
-            | CudaPackedKind::Q2_K
-            | CudaPackedKind::Q8_K
-            | CudaPackedKind::Q3_K
-            | CudaPackedKind::Iq4_Xs
-            | CudaPackedKind::Iq2_Xxs
-            | CudaPackedKind::Iq2_Xs
-            | CudaPackedKind::Iq2_S
-            | CudaPackedKind::Iq3_Xxs
-            | CudaPackedKind::Iq3_S
-            | CudaPackedKind::Iq1_S
-            | CudaPackedKind::Iq1_M => 256,
-        }
-    }
-    /// Bytes per row for a K-wide weight row in this quant's layout.
-    pub fn row_bytes(self, k: usize) -> usize {
-        match self {
-            CudaPackedKind::Ptq1_0 => (k / 128) * 28,
-            CudaPackedKind::Q8_0 => (k / 32) * 34,
-            CudaPackedKind::Q4_K => (k / 256) * 144,
-            CudaPackedKind::Q6_K => (k / 256) * 210,
-            CudaPackedKind::Q5_K => (k / 256) * 176,
-            CudaPackedKind::Q2_K => (k / 256) * 84,
-            CudaPackedKind::Q8_K => (k / 256) * 292,
-            CudaPackedKind::Q4_0 => (k / 32) * 18,
-            CudaPackedKind::Q5_0 => (k / 32) * 22,
-            CudaPackedKind::Q4_1 => (k / 32) * 20,
-            CudaPackedKind::Q5_1 => (k / 32) * 24,
-            CudaPackedKind::Iq4_Nl => (k / 32) * 18,
-            CudaPackedKind::Iq4_Xs => (k / 256) * 136,
-            CudaPackedKind::Iq2_Xxs => (k / 256) * 66,
-            CudaPackedKind::Iq2_Xs => (k / 256) * 74,
-            CudaPackedKind::Iq2_S => (k / 256) * 82,
-            CudaPackedKind::Iq3_Xxs => (k / 256) * 98,
-            CudaPackedKind::Iq3_S => (k / 256) * 110,
-            CudaPackedKind::Iq1_S => (k / 256) * 50,
-            CudaPackedKind::Iq1_M => (k / 256) * 56,
-            CudaPackedKind::Nvfp4 => (k / 16) * 9,
-            CudaPackedKind::Mxfp4 => (k / 32) * 17,
-            CudaPackedKind::Mxfp6 => (k / 32) * 25,
-            CudaPackedKind::Mxfp8 => (k / 32) * 33,
-            CudaPackedKind::Q3_K => (k / 256) * 110,
-            CudaPackedKind::Pq2_0 => (k / 128) * 34,
-        }
-    }
-}
+/// Which packed quant the CUDA matvec cache can dispatch — the shared
+/// [`rustllama_kernels_common::PackedKind`] (one enum for every device cache; each
+/// variant maps to a `rsl_cuda_matvec_*_packed_f32` kernel with a CPU-parity port in
+/// `cuda/rsl_cuda.cu`).
+pub use rustllama_kernels_common::PackedKind as CudaPackedKind;
 
 /// An owned device allocation (raw pointer + capacity), freed on drop
 /// via its owning stream. Not tied to the stream by lifetime so it can
@@ -12789,7 +12816,38 @@ impl CudaMatvecCache {
         if !self.ensure_weight(weight_key, w_bytes) {
             return false;
         }
-        let w_ptr = self.weights[&weight_key].ptr;
+        let w_ptr = self.weights[&weight_key].ptr as *const c_void;
+        // SAFETY: w is cached device memory of the right size; x_dev/out_dev are
+        // caller-guaranteed live device pointers on this stream.
+        unsafe { self.packed_batched_launch(kind, w_ptr, x_dev, out_dev, m, k, n, true) }
+    }
+
+    /// The batched packed matvec of `n` rows on device pointers — the ONE prefill
+    /// routing every batched path takes (the device-resident prefill block, the
+    /// host-in / host-out path every per-layer forward prefills through, promoted
+    /// experts): the prefill GEMMs where their verdicts enabled them
+    /// ([`Self::set_prefill_gemm`] and kin — the raw-block int8 GEMM for Q4_0 / Q4_1 /
+    /// Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K, then Q8_0 / Q4_K / Q6_K /
+    /// Q5_0 / Q5_K), else the bit-exact per-kind batched matvec
+    /// ([`launch_packed_matvec_batched`]). `repack_ok = false` skips the two GEMMs that
+    /// keep a repacked copy of the weight where their raw-block forms do not apply (Q8_0
+    /// int8-TC, Q6_K): a promoted expert's second copy would not fit.
+    ///
+    /// # Safety
+    /// `w_ptr` is a live device matrix of `kind`, `m` rows by `k`; `x_dev` (>= `n*k`) /
+    /// `out_dev` (>= `n*m`) are live device pointers on this cache's stream.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn packed_batched_launch(
+        &mut self,
+        kind: CudaPackedKind,
+        w_ptr: *const c_void,
+        x_dev: *const f32,
+        out_dev: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+        repack_ok: bool,
+    ) -> bool {
         // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K: the raw-block int8 GEMM
         // where it applies (sm_80+, K % 256 — Q3_K / IQ3_S: % 512); `Ok(false)` launched nothing,
         // so the per-kind arms below run.
@@ -12801,13 +12859,10 @@ impl CudaMatvecCache {
                 Err(_) => return false,
             }
         }
-        // SAFETY: w is cached device memory of the right size; x_dev/out_dev are
-        // caller-guaranteed live device pointers on this stream. Same per-format
-        // kernels as the host-in/host-out `matvec_packed_batched` /
-        // `gemm_packed_batched_q8_0_*`, so bit-identical where they overlap.
+        // SAFETY: the caller's contract; every arm launches on this stream.
         let res = unsafe {
             match kind {
-                CudaPackedKind::Q8_0 if self.prefill_q8_0_w8a8_tc && k % 32 == 0 => {
+                CudaPackedKind::Q8_0 if repack_ok && self.prefill_q8_0_w8a8_tc && k % 32 == 0 => {
                     gemm_q8_0_w8a8_tc(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
                 }
                 CudaPackedKind::Q8_0 if self.prefill_q8_0_f32 && k % 32 == 0 => {
@@ -12819,21 +12874,22 @@ impl CudaMatvecCache {
                 CudaPackedKind::Q4_K if self.prefill_q4_k_f32 && k % 256 == 0 => {
                     gemm_q4_k_f32(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
                 }
-                // Q6_K via Q6_K->Q8_0 re-quant + Q8_0 int8-TC GEMM (no native Q6_K TC
-                // GEMM). Otherwise ffn_down/attn_v fall to the slow matvec below
-                // (~87% of Q4_K_M prefill per ncu).
-                CudaPackedKind::Q6_K if self.prefill_q6_k_via_q8_0 && k % 256 == 0 => {
+                // Q6_K: the raw-block int8 GEMM where it applies, else via a Q8_0 repack.
+                // Otherwise ffn_down/attn_v fall to the slow matvec (~87% of Q4_K_M prefill
+                // per ncu).
+                CudaPackedKind::Q6_K if repack_ok && self.prefill_q6_k_via_q8_0 && k % 256 == 0 => {
                     gemm_q6_k_via_q8_0(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
                 }
                 CudaPackedKind::Q5_0 if self.prefill_q5_0_f32 && k % 32 == 0 => {
                     gemm_q5_0_f32(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
                 }
-                // Not handled (pre-sm_80): the batched matvec below.
+                // Not handled (pre-sm_80): the batched matvec.
                 CudaPackedKind::Q5_K if self.prefill_q5_k_w8a8_tc && k % 256 == 0 => {
                     match gemm_q5_k_w8a8_tc(&self.stream, w_ptr, x_dev, out_dev, m, k, n) {
                         Ok(true) => Ok(()),
-                        Ok(false) => matvec_q5_k_packed_f32_batched(
+                        Ok(false) => launch_packed_matvec_batched(
                             &self.stream,
+                            kind,
                             w_ptr,
                             x_dev,
                             out_dev,
@@ -12844,83 +12900,8 @@ impl CudaMatvecCache {
                         Err(e) => Err(e),
                     }
                 }
-                CudaPackedKind::Ptq1_0 => {
-                    matvec_ptq1_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q8_0 => {
-                    matvec_q8_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q4_K => {
-                    matvec_q4_k_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q6_K => {
-                    matvec_q6_k_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q5_K => {
-                    matvec_q5_k_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q2_K => {
-                    matvec_q2_k_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q8_K => {
-                    matvec_q8_k_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q4_0 => {
-                    matvec_q4_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q5_0 => {
-                    matvec_q5_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q4_1 => {
-                    matvec_q4_1_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q5_1 => {
-                    matvec_q5_1_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq4_Nl => {
-                    matvec_iq4_nl_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq4_Xs => {
-                    matvec_iq4_xs_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq2_Xxs => {
-                    matvec_iq2_xxs_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq2_Xs => {
-                    matvec_iq2_xs_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq2_S => {
-                    matvec_iq2_s_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq3_Xxs => {
-                    matvec_iq3_xxs_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq3_S => {
-                    matvec_iq3_s_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq1_S => {
-                    matvec_iq1_s_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Iq1_M => {
-                    matvec_iq1_m_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Nvfp4 => {
-                    matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Mxfp4 => {
-                    matvec_mxfp4_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Mxfp6 => {
-                    matvec_mxfp6_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Mxfp8 => {
-                    matvec_mxfp8_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Q3_K => {
-                    matvec_q3_k_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
-                }
-                CudaPackedKind::Pq2_0 => {
-                    matvec_pq2_0_packed_f32_batched(&self.stream, w_ptr, x_dev, out_dev, m, k, n)
+                _ => {
+                    launch_packed_matvec_batched(&self.stream, kind, w_ptr, x_dev, out_dev, m, k, n)
                 }
             }
         };
@@ -12941,7 +12922,7 @@ impl CudaMatvecCache {
     /// on bad shape / a mirror gap (`pos > valid` — caller must seed) / any
     /// kernel failure. NOT bit-exact (device rmsnorm/attn parallel reduce) —
     /// verdict + fallback gated by the caller. F32 KV only (quant-KV residency is
-    /// a follow-up). No qkv bias (caller falls back if biases are present).
+    /// a follow-up). q/k/v biases ride the block (added right after the projections).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn decode_attn_block_f32(
         &mut self,
@@ -12953,6 +12934,9 @@ impl CudaMatvecCache {
         post_norm: &[f32],
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
+        // The layer's q / k / v biases (Qwen1.5 / 2 / 2.5), all three or none: added to
+        // the projections before the head norms and RoPE, as on the host.
+        qkv_bias: Option<(&[f32], &[f32], &[f32])>,
         inv_freq: &[f32],
         hidden: &mut [f32],
         h_norm2: &mut [f32],
@@ -13016,6 +13000,8 @@ impl CudaMatvecCache {
             || pos >= max_ctx
             || n_kv_heads == 0
             || n_heads % n_kv_heads != 0
+            || qkv_bias
+                .is_some_and(|(bq, bk, bv)| bq.len() != d_q || bk.len() != d_kv || bv.len() != d_kv)
         {
             return false;
         }
@@ -13036,7 +13022,15 @@ impl CudaMatvecCache {
         // +3·d_ff when a dense FFN follows (gate|up|act appended after h_norm2;
         // ffn_out reuses the now-free `o` region). d_ff = 0 ⇒ attention-only size.
         let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * 4;
-        let norm_bytes = (2 * d_model + 2 * head_dim + head_dim / 2) * 4;
+        // attn_norm|post_norm|q_norm|k_norm|inv_freq, then the q|k|v biases (when the
+        // layer has them) — one run matching q|k|v in the act slab, so one add.
+        let no_bias = 2 * d_model + 2 * head_dim + head_dim / 2;
+        let bias_floats = if qkv_bias.is_some() {
+            d_q + 2 * d_kv
+        } else {
+            0
+        };
+        let norm_bytes = (no_bias + bias_floats) * 4;
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
         if !Self::ensure_scratch(&mut self.attn_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.attn_norms, &self.stream, norm_bytes)
@@ -13102,6 +13096,14 @@ impl CudaMatvecCache {
                     return false;
                 }
             }
+            if let Some((bq, bk, bv)) = qkv_bias {
+                if !nrm.upload_at(no_bias * 4, fb(bq))
+                    || !nrm.upload_at((no_bias + d_q) * 4, fb(bk))
+                    || !nrm.upload_at((no_bias + d_q + d_kv) * 4, fb(bv))
+                {
+                    return false;
+                }
+            }
         }
         // Raw device pointers into the two slabs (copied out → no borrow held).
         let (ph, phn, pq, pk, pv, pat, po, phn2, p_gate, p_up, p_act) = {
@@ -13130,6 +13132,11 @@ impl CudaMatvecCache {
                 n.f32_ptr_at(no_kn),
                 n.f32_ptr_at(no_if),
             )
+        };
+        let pbias = if qkv_bias.is_some() {
+            self.attn_norms.as_ref().unwrap().f32_ptr_at(no_bias)
+        } else {
+            std::ptr::null_mut()
         };
         // Decode-block phase profiler (RUSTLLAMA_PHASE_PROFILE): per-layer
         // matvec / attn / glue / xfer split, sync-isolated (abs is perturbed; the
@@ -13173,6 +13180,12 @@ impl CudaMatvecCache {
             (wv.0, wv.1, wv.2, pv, d_kv),
         ];
         if !unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) } {
+            return false;
+        }
+        // 2b. q/k/v biases: q, k and v sit back to back in the act slab and so do the
+        //     biases, so one add covers all three (before the norms / RoPE).
+        if !pbias.is_null() && unsafe { add_f32(&self.stream, pq, pbias, d_q + 2 * d_kv) }.is_err()
+        {
             return false;
         }
         if prof {
@@ -13414,7 +13427,7 @@ impl CudaMatvecCache {
                 let fused = decode_fused_gate_up_enabled()
                     && !(wg.0 == CudaPackedKind::Q8_0 && q8_0_mmvq_on())
                     && !(wg.0 == CudaPackedKind::Q5_K && q5_k_mmvq_on())
-                    && !(gen_mmvq_fmt(wg.0).is_some() && gen_mmvq_on())
+                    && !gen_mmvq_runs(wg.0)
                     && self.matvec_gate_up_fused_dev_io(
                         wg.0, wg.1, wg.2, wu.1, wu.2, phn2, p_gate, p_up, d_ff, d_model,
                     );
@@ -13828,11 +13841,18 @@ impl CudaMatvecCache {
         if (self.attn_valid_len[layer_idx] as usize) < kv_len_base {
             return false; // mirror gap: caller falls back / seeds the history
         }
-        // Prefill activation slab (×n_new): hidden|h_norm|q|k|v|attn_out|o|h_norm2
-        // [|gate|act]. +2·n·d_ff when a dense FFN follows: `up` is computed into `act`
-        // (the SwiGLU then runs in place, or in the up GEMM's epilogue), so it has no
-        // region of its own (it had one, never written: 37 MiB a 1000 tokens of a 4B).
-        let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 2 * d_ff) * n_new * 4;
+        // Prefill activation slab (×n_new): hidden|o|h_norm2, then ONE region shared by
+        // the attention half's h_norm|q|k|v|attn_out and the FFN's gate|act. The FFN runs
+        // after the o projection has read attn_out, so those five are dead by then; `o`
+        // (the down projection's output, left pending into the next layer's norm) and
+        // `h_norm2` (gate / up's input) are live across it and stay apart. `up` is computed
+        // into `act` (the SwiGLU then runs in place, or in the up GEMM's epilogue), so it
+        // has no region of its own. The slab was the sum of all of them: Qwen3-4B 39936
+        // floats a token -> 27136 (103 -> 70 MiB at 677 tokens; llama.cpp's compute buffer
+        // at its 512-token batch is 81).
+        let attn_span = d_model + 2 * d_q + 2 * d_kv;
+        // (d_ff 0: no dense FFN.)
+        let act_bytes = (3 * d_model + attn_span.max(2 * d_ff)) * n_new * 4;
         // N-layer resident norm slab (this block's own; see `prefill_norms`).
         let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2;
         let norm_bytes = norm_floats * n_layers * 4;
@@ -13881,18 +13901,17 @@ impl CudaMatvecCache {
             self.prefill_norm_ident = vec![0; n_layers];
         }
         // Activation-slab f32 offsets (each region is n_new rows wide).
-        let (o_hidden, o_hnorm, o_q, o_k, o_v, o_attn, o_o, o_hn2) = (
-            0,
-            n_new * d_model,
-            2 * n_new * d_model,
-            n_new * (2 * d_model + d_q),
-            n_new * (2 * d_model + d_q + d_kv),
-            n_new * (2 * d_model + d_q + 2 * d_kv),
-            n_new * (2 * d_model + 2 * d_q + 2 * d_kv),
-            n_new * (3 * d_model + 2 * d_q + 2 * d_kv),
+        // hidden | o | h_norm2 | (h_norm | q | k | v | attn_out) over (gate | act).
+        let (o_hidden, o_o, o_hn2) = (0, n_new * d_model, 2 * n_new * d_model);
+        let shared = 3 * n_new * d_model;
+        let (o_hnorm, o_q, o_k, o_v, o_attn) = (
+            shared,
+            shared + n_new * d_model,
+            shared + n_new * (d_model + d_q),
+            shared + n_new * (d_model + d_q + d_kv),
+            shared + n_new * (d_model + d_q + 2 * d_kv),
         );
-        let ffn_base = n_new * (4 * d_model + 2 * d_q + 2 * d_kv);
-        let (o_gate, o_act) = (ffn_base, ffn_base + n_new * d_ff);
+        let (o_gate, o_act) = (shared, shared + n_new * d_ff);
         // Norm-slab offsets: this layer's block of the N-layer slab.
         let nb = layer_idx * norm_floats;
         let (no_attn, no_post, no_qn, no_kn, no_if) = (
@@ -15304,6 +15323,9 @@ impl CudaMatvecCache {
         post_norm: &[f32],
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
+        // The layer's q / k / v biases (Qwen1.5 / 2 / 2.5), all three or none: added to
+        // the projections before the head norms and RoPE, as on the host.
+        qkv_bias: Option<(&[f32], &[f32], &[f32])>,
         inv_freq: &[f32],
         hidden: &mut [f32],
         h_norm2: &mut [f32],
@@ -15341,6 +15363,7 @@ impl CudaMatvecCache {
                 post_norm,
                 q_norm,
                 k_norm,
+                qkv_bias,
                 inv_freq,
                 hidden,
                 h_norm2,
@@ -15385,6 +15408,9 @@ impl CudaMatvecCache {
         post_norm: &[f32],
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
+        // The layer's q / k / v biases (Qwen1.5 / 2 / 2.5), all three or none: added to
+        // the projections before the head norms and RoPE, as on the host.
+        qkv_bias: Option<(&[f32], &[f32], &[f32])>,
         inv_freq: &[f32],
         hidden: &mut [f32],
         h_norm2: &mut [f32],
@@ -15431,6 +15457,8 @@ impl CudaMatvecCache {
             || pos >= max_ctx
             || n_kv_heads == 0
             || n_heads % n_kv_heads != 0
+            || qkv_bias
+                .is_some_and(|(bq, bk, bv)| bq.len() != d_q || bk.len() != d_kv || bv.len() != d_kv)
         {
             return false;
         }
@@ -15477,7 +15505,15 @@ impl CudaMatvecCache {
             }
         }
         let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff) * 4;
-        let norm_bytes = (2 * d_model + 2 * head_dim + head_dim / 2) * 4;
+        // attn_norm|post_norm|q_norm|k_norm|inv_freq, then the q|k|v biases (when the
+        // layer has them) — one run matching q|k|v in the act slab, so one add.
+        let no_bias = 2 * d_model + 2 * head_dim + head_dim / 2;
+        let bias_floats = if qkv_bias.is_some() {
+            d_q + 2 * d_kv
+        } else {
+            0
+        };
+        let norm_bytes = (no_bias + bias_floats) * 4;
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
         if !Self::ensure_scratch(&mut self.attn_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.attn_norms, &self.stream, norm_bytes)
@@ -15562,6 +15598,14 @@ impl CudaMatvecCache {
                     return false;
                 }
             }
+            if let Some((bq, bk, bv)) = qkv_bias {
+                if !nrm.upload_at_async(no_bias * 4, fb(bq))
+                    || !nrm.upload_at_async((no_bias + d_q) * 4, fb(bk))
+                    || !nrm.upload_at_async((no_bias + d_q + d_kv) * 4, fb(bv))
+                {
+                    return false;
+                }
+            }
         }
         if !stream_sync(&self.stream) {
             return false;
@@ -15594,6 +15638,11 @@ impl CudaMatvecCache {
                 n.f32_ptr_at(no_kn),
                 n.f32_ptr_at(no_if),
             )
+        };
+        let pbias = if qkv_bias.is_some() {
+            self.attn_norms.as_ref().unwrap().f32_ptr_at(no_bias)
+        } else {
+            std::ptr::null_mut()
         };
         let km_base = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr as *mut f32;
         let vm_base = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr as *mut f32;
@@ -15641,6 +15690,7 @@ impl CudaMatvecCache {
                 pif,
                 km_base,
                 vm_base,
+                pbias,
                 wq,
                 wk,
                 wv,
@@ -16770,6 +16820,9 @@ impl CudaMatvecCache {
         pif: *mut f32,
         km_base: *mut f32,
         vm_base: *mut f32,
+        // The layer's q|k|v biases on the device (one run matching q|k|v in the act
+        // slab), or null.
+        qkv_bias: *mut f32,
         wq: (CudaPackedKind, usize, &[u8]),
         wk: (CudaPackedKind, usize, &[u8]),
         wv: (CudaPackedKind, usize, &[u8]),
@@ -16807,6 +16860,11 @@ impl CudaMatvecCache {
             (wv.0, wv.1, wv.2, pv, d_kv),
         ];
         chain_ok = chain_ok && unsafe { self.matvec_packed_dev_io_multi(&qkv, phn, d_model) };
+        // 2b. q/k/v biases (one add: q|k|v and the biases are each one run).
+        if !qkv_bias.is_null() {
+            chain_ok =
+                chain_ok && unsafe { add_f32(&self.stream, pq, qkv_bias, d_q + 2 * d_kv).is_ok() };
+        }
         // 3+4. qk-head-norm then RoPE. Fuse into ONE kernel per tensor when both q/k are
         //       normed (Qwen3) — this graph path previously always ran 4 separate glue
         //       kernels, ~4.6% of decode; the fused kernel is bit-exact (same body the
@@ -19532,89 +19590,9 @@ impl CudaMatvecCache {
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
         let t_ker = prof.then(std::time::Instant::now);
         // SAFETY: as `matvec_packed`, with x/out sized for N rows.
-        let res = unsafe {
-            match kind {
-                CudaPackedKind::Ptq1_0 => {
-                    matvec_ptq1_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q8_0 => {
-                    matvec_q8_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q4_K => {
-                    matvec_q4_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q6_K => {
-                    matvec_q6_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q5_K => {
-                    matvec_q5_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q2_K => {
-                    matvec_q2_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q8_K => {
-                    matvec_q8_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q4_0 => {
-                    matvec_q4_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q5_0 => {
-                    matvec_q5_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q4_1 => {
-                    matvec_q4_1_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q5_1 => {
-                    matvec_q5_1_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq4_Nl => {
-                    matvec_iq4_nl_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq4_Xs => {
-                    matvec_iq4_xs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq2_Xxs => {
-                    matvec_iq2_xxs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq2_Xs => {
-                    matvec_iq2_xs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq2_S => {
-                    matvec_iq2_s_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq3_Xxs => {
-                    matvec_iq3_xxs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq3_S => {
-                    matvec_iq3_s_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq1_S => {
-                    matvec_iq1_s_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq1_M => {
-                    matvec_iq1_m_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Nvfp4 => {
-                    matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Mxfp4 => {
-                    matvec_mxfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Mxfp6 => {
-                    matvec_mxfp6_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Mxfp8 => {
-                    matvec_mxfp8_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q3_K => {
-                    matvec_q3_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Pq2_0 => {
-                    matvec_pq2_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-            }
-        };
-        if res.is_err() || consume_error_count() != 0 {
+        if !unsafe {
+            self.packed_batched_launch(kind, w_ptr as *const c_void, x_ptr, out_ptr, m, k, n, true)
+        } {
             return false;
         }
         if prof {
@@ -19682,531 +19660,9 @@ impl CudaMatvecCache {
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
         // SAFETY: w is a caller-guaranteed live device buffer; x/out are live
-        // device scratch on `self.stream` sized for N rows; dispatch mirrors
-        // `matvec_packed_batched` exactly (same per-format kernels → bit-exact).
-        let res = unsafe {
-            match kind {
-                CudaPackedKind::Ptq1_0 => {
-                    matvec_ptq1_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q8_0 => {
-                    matvec_q8_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q4_K => {
-                    matvec_q4_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q6_K => {
-                    matvec_q6_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q5_K => {
-                    matvec_q5_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q2_K => {
-                    matvec_q2_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q8_K => {
-                    matvec_q8_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q4_0 => {
-                    matvec_q4_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q5_0 => {
-                    matvec_q5_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q4_1 => {
-                    matvec_q4_1_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q5_1 => {
-                    matvec_q5_1_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq4_Nl => {
-                    matvec_iq4_nl_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq4_Xs => {
-                    matvec_iq4_xs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq2_Xxs => {
-                    matvec_iq2_xxs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq2_Xs => {
-                    matvec_iq2_xs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq2_S => {
-                    matvec_iq2_s_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq3_Xxs => {
-                    matvec_iq3_xxs_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq3_S => {
-                    matvec_iq3_s_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq1_S => {
-                    matvec_iq1_s_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Iq1_M => {
-                    matvec_iq1_m_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Nvfp4 => {
-                    matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Mxfp4 => {
-                    matvec_mxfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Mxfp6 => {
-                    matvec_mxfp6_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Mxfp8 => {
-                    matvec_mxfp8_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Q3_K => {
-                    matvec_q3_k_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-                CudaPackedKind::Pq2_0 => {
-                    matvec_pq2_0_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
-                }
-            }
-        };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// Q4_K prefill GEMM (Phase 1): tiled, shared-mem weight reuse, f32 (bit-
-    /// exact). Same device-buffer lifecycle as `matvec_packed_batched` — the
-    /// weight is the SAME packed Q4_K bytes — but the kernel stages a dequantized
-    /// weight super-block in shared memory and reuses it across the token tile,
-    /// so each weight is read from global once (vs once per token). Selected by
-    /// accel.rs on the prefill (batched) path when the `gemm:q4_k_f32` verdict
-    /// passed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_packed_batched_q4k_f32(
-        &mut self,
-        weight_key: usize,
-        w_bytes: &[u8],
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q4_K;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_bytes.len() < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !self.ensure_weight(weight_key, w_bytes) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = self.weights[&weight_key].ptr;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: device buffers sized for N rows, as `matvec_packed_batched`.
-        let res = unsafe { gemm_q4_k_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// Q8_0 f32-reuse prefill GEMM — the LOSSLESS Q8_0 analogue of
-    /// [`Self::gemm_packed_batched_q4k_f32`] (same device-buffer lifecycle, same
-    /// shared-mem weight-reuse tiled GEMM; only the packed dtype differs). Selected
-    /// by accel.rs on the prefill (batched) path when the `gemm:q8_0_f32` verdict
-    /// passed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_packed_batched_q8_0_f32(
-        &mut self,
-        weight_key: usize,
-        w_bytes: &[u8],
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q8_0;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_bytes.len() < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !self.ensure_weight(weight_key, w_bytes) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = self.weights[&weight_key].ptr;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: device buffers sized for N rows, as `matvec_packed_batched`.
-        let res = unsafe { gemm_q8_0_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// Device-resident Q4_K prefill GEMM — the promoted-expert analogue of
-    /// [`Self::gemm_packed_batched_q4k_f32`]. The weight already lives on the
-    /// device (`w_ptr_dev`, managed memory): no `weight_key` / no upload. The
-    /// SAME bit-exact tiled GEMM (shared-mem weight reuse), so a promoted Q4_K
-    /// expert keeps the prefill-GEMM win AND skips the re-upload — no prefill
-    /// regression vs the uploading GEMM. Returns false (caller falls through) on
-    /// bad shape / scratch / kernel failure; leaves `out` untouched.
-    ///
-    /// # Safety
-    /// `w_ptr_dev` must be a live device-accessible pointer of at least
-    /// `w_nbytes` bytes on this cache's device, valid for the call.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm_packed_batched_q4k_f32_dev_resident(
-        &mut self,
-        w_ptr_dev: *const c_void,
-        w_nbytes: usize,
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q4_K;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if w_ptr_dev.is_null() {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_nbytes < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = w_ptr_dev;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: w is a caller-guaranteed live device buffer; x/out are device
-        // scratch sized for N rows; same kernel as the uploading GEMM → bit-exact.
-        let res = unsafe { gemm_q4_k_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// Device-resident Q8_0 f32-reuse prefill GEMM — the promoted-expert analogue
-    /// of [`Self::gemm_packed_batched_q8_0_f32`] and the Q8_0 twin of
-    /// [`Self::gemm_packed_batched_q4k_f32_dev_resident`]. The weight already lives
-    /// on the device (`w_ptr_dev`, managed memory): no `weight_key` / no upload.
-    /// LOSSLESS (bit-exact) and keeps the prefill-GEMM win for a promoted Q8_0
-    /// expert. Returns false (caller falls through) on bad shape / scratch / kernel
-    /// failure; leaves `out` untouched.
-    ///
-    /// # Safety
-    /// `w_ptr_dev` must be a live device-accessible pointer of at least
-    /// `w_nbytes` bytes on this cache's device, valid for the call.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm_packed_batched_q8_0_f32_dev_resident(
-        &mut self,
-        w_ptr_dev: *const c_void,
-        w_nbytes: usize,
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q8_0;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if w_ptr_dev.is_null() {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_nbytes < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = w_ptr_dev;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: w is a caller-guaranteed live device buffer; x/out are device
-        // scratch sized for N rows; same kernel as the uploading GEMM → bit-exact.
-        let res = unsafe { gemm_q8_0_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// Q4_K int8 tensor-core prefill GEMM (W8A8, lossy). Identical device-buffer
-    /// lifecycle to [`gemm_packed_batched_q4k_f32`](Self::gemm_packed_batched_q4k_f32)
-    /// — the weight is the SAME packed Q4_K bytes — but the kernel int8-quantizes
-    /// the activations and runs the s8 tensor-core MMA. Selected by accel.rs on
-    /// the prefill path when the `gemm:q4_k_w8a8_tc` verdict passed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_packed_batched_q4k_w8a8_tc(
-        &mut self,
-        weight_key: usize,
-        w_bytes: &[u8],
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q4_K;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_bytes.len() < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !self.ensure_weight(weight_key, w_bytes) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = self.weights[&weight_key].ptr;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: device buffers sized for N rows, as `gemm_packed_batched_q4k_f32`.
-        let res = unsafe { gemm_q4_k_w8a8_tc(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// Q6_K prefill GEMM via a one-time Q6_K -> Q8_0 re-quant + the optimized Q8_0
-    /// int8-TC 64x128 GEMM (Q6_K has no native TC GEMM; its tensors otherwise fall to
-    /// the slow re-streaming batched matvec). Mirrors
-    /// [`Self::gemm_packed_batched_q4k_w8a8_tc`]; the device-side Q8_0 pack is cached
-    /// keyed by the weight device ptr. `false` on any miss → caller uses the matvec.
-    pub fn gemm_packed_batched_q6_k_via_q8_0(
-        &mut self,
-        weight_key: usize,
-        w_bytes: &[u8],
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q6_K;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if k % 256 != 0 || w_bytes.len() < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !self.ensure_weight(weight_key, w_bytes) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = self.weights[&weight_key].ptr;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: device buffers sized for N rows; the FFI re-quantizes the weight to
-        // a cached Q8_0 pack (keyed by `w_ptr`) and runs the Q8_0 int8-TC GEMM.
-        let rc = unsafe {
-            rsl_cuda_gemm_q6_k_via_q8_0(
-                self.stream.raw(),
-                w_ptr,
-                x_ptr,
-                out_ptr,
-                m as c_int,
-                k as c_int,
-                n as c_int,
-            )
-        };
-        if rc != 0 || consume_error_count() != 0 {
-            return false;
-        }
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        self.out_scratch.as_ref().unwrap().download(out_bytes)
-    }
-
-    /// T3c — batched Q8_0 prefill GEMM via the int8 tensor-core kernel (verdict
-    /// `gemm:q8_0_w8a8_tc`, W8A8/lossy). Weights are the SAME packed Q8_0 bytes;
-    /// the kernel int8-quantizes activations internally. Mirrors
-    /// [`Self::gemm_packed_batched_q4k_w8a8_tc`].
-    pub fn gemm_packed_batched_q8_0_w8a8_tc(
-        &mut self,
-        weight_key: usize,
-        w_bytes: &[u8],
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q8_0;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_bytes.len() < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !self.ensure_weight(weight_key, w_bytes) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let prof = phase_prof::enabled();
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        let t_h2d = prof.then(std::time::Instant::now);
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let h2d_ns = t_h2d.map_or(0, |t| t.elapsed().as_nanos() as u64);
-        let w_ptr = self.weights[&weight_key].ptr;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        let t_ker = prof.then(std::time::Instant::now);
-        // SAFETY: device buffers sized for N rows, as `gemm_packed_batched_q4k_w8a8_tc`.
-        let res = unsafe { gemm_q8_0_w8a8_tc(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
-            return false;
-        }
-        if prof {
-            unsafe { rsl_cuda_stream_sync(self.stream.raw()) };
-        }
-        let ker_ns = t_ker.map_or(0, |t| t.elapsed().as_nanos() as u64);
-        let out_bytes: &mut [u8] =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * m * 4) };
-        let t_d2h = prof.then(std::time::Instant::now);
-        let ok = self.out_scratch.as_ref().unwrap().download(out_bytes);
-        if prof {
-            phase_prof::add_batched(
-                h2d_ns,
-                ker_ns,
-                t_d2h.map_or(0, |t| t.elapsed().as_nanos() as u64),
-            );
-        }
-        ok
-    }
-
-    /// Device-resident Q4_K int8 tensor-core prefill GEMM (W8A8, lossy) — the
-    /// promoted-expert analogue of [`Self::gemm_packed_batched_q4k_w8a8_tc`].
-    /// Weight already on the device (`w_ptr_dev`, managed memory): no
-    /// `weight_key` / no upload. Same lossy W8A8 TC kernel, so a promoted Q4_K
-    /// expert gets the faster prefill path (where its verdict/perf gate passed)
-    /// without re-upload. Returns false (caller falls through to the f32 GEMM /
-    /// matvec) on any miss.
-    ///
-    /// # Safety
-    /// `w_ptr_dev` must be a live device-accessible pointer of at least
-    /// `w_nbytes` bytes on this cache's device, valid for the call.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn gemm_packed_batched_q4k_w8a8_tc_dev_resident(
-        &mut self,
-        w_ptr_dev: *const c_void,
-        w_nbytes: usize,
-        x: &[f32],
-        out: &mut [f32],
-        m: usize,
-        k: usize,
-        n: usize,
-    ) -> bool {
-        let kind = CudaPackedKind::Q4_K;
-        if m == 0 || k == 0 || n == 0 || x.len() != n * k || out.len() != n * m {
-            return false;
-        }
-        if w_ptr_dev.is_null() {
-            return false;
-        }
-        if k % kind.k_alignment() != 0 || w_nbytes < m * kind.row_bytes(k) {
-            return false;
-        }
-        if !Self::ensure_scratch(&mut self.x_scratch, &self.stream, n * k * 4)
-            || !Self::ensure_scratch(&mut self.out_scratch, &self.stream, n * m * 4)
-        {
-            return false;
-        }
-        let x_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
-        if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
-            return false;
-        }
-        let w_ptr = w_ptr_dev;
-        let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
-        let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
-        // SAFETY: w caller-guaranteed live device buffer; x/out device scratch
-        // sized for N rows; same kernel as the uploading W8A8 TC GEMM.
-        let res = unsafe { gemm_q4_k_w8a8_tc(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n) };
-        if res.is_err() || consume_error_count() != 0 {
+        // device scratch on `self.stream` sized for N rows; the routing is
+        // `matvec_packed_batched`'s, minus the GEMMs that keep a repacked copy.
+        if !unsafe { self.packed_batched_launch(kind, w_ptr, x_ptr, out_ptr, m, k, n, false) } {
             return false;
         }
         let out_bytes: &mut [u8] =

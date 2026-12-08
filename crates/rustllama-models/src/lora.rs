@@ -230,10 +230,17 @@ impl LoraAdapter {
     /// order. Call ONCE, with the base's config, before the adapter is merged or
     /// attached; a no-op for every other family.
     pub fn align_to_base(&mut self, cfg: &crate::llama_config::LlamaConfig) {
+        // A base whose queries carry its attention scale (`attn_q_row_scale`) takes the
+        // same factor on the q delta.
+        let q_scale = crate::llama_arch::attn_q_row_scale(cfg);
         for (name, f) in self.factors.iter_mut() {
-            let qk = name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight");
+            let is_q = name.ends_with(".attn_q.weight");
+            let qk = is_q || name.ends_with(".attn_k.weight");
             if !qk || f.b.len() != f.out_dim * f.rank {
                 continue;
+            }
+            if let (true, Some(r)) = (is_q, q_scale) {
+                f.b.iter_mut().for_each(|v| *v *= r);
             }
             let Some(perm) = crate::llama_arch::qk_load_perm(cfg, f.out_dim) else {
                 continue;

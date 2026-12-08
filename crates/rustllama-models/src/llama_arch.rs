@@ -1726,6 +1726,25 @@ impl EagleHead {
     }
 }
 
+/// [`LlamaWeights::moe_device_bytes`]: a MoE model's weight bytes as the expert
+/// placement prices them, per layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoeDeviceBytes {
+    /// Layer `l`'s routed experts (gate + up + down).
+    pub experts: Vec<u64>,
+    /// The rest of layer `l` a GPU holds: attention, router, shared expert.
+    pub layers: Vec<u64>,
+    /// The LM head (the embedding table where tied).
+    pub head: u64,
+}
+
+impl MoeDeviceBytes {
+    /// Everything that is not a routed expert.
+    pub fn non_expert(&self) -> u64 {
+        self.layers.iter().sum::<u64>() + self.head
+    }
+}
+
 #[derive(Debug)]
 pub struct LlamaWeights {
     pub token_embd: Tensor, // [vocab, d_model] F32
@@ -2045,6 +2064,38 @@ impl LlamaWeights {
         true
     }
 
+    /// For the MoE expert placement (one GPU, or a pipeline split over several): each MoE
+    /// layer's routed-expert bytes and the rest of that layer that a GPU holds when the
+    /// layer runs there (attention, router, shared expert; the norms aside), and the
+    /// LM head — the embedding table only where it IS the head (tied), as it is otherwise
+    /// looked up on the host. `None` for a dense model.
+    pub fn moe_device_bytes(&self) -> Option<MoeDeviceBytes> {
+        let b = |t: &Tensor| t.storage.len_bytes() as u64;
+        let blocks = self.moe_blocks.as_ref()?;
+        let head = match self.output.as_ref() {
+            Some(out) => b(out),
+            None => b(&self.token_embd),
+        };
+        let mut experts = Vec::with_capacity(blocks.len());
+        let mut layers = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            let mut rest = b(&blk.w_q) + b(&blk.w_k) + b(&blk.w_v) + b(&blk.w_o) + b(&blk.router);
+            for sh in [&blk.w_gate_shared, &blk.w_up_shared, &blk.w_down_shared]
+                .into_iter()
+                .flatten()
+            {
+                rest += b(sh);
+            }
+            layers.push(rest);
+            experts.push(b(&blk.w_gate_exps) + b(&blk.w_up_exps) + b(&blk.w_down_exps));
+        }
+        Some(MoeDeviceBytes {
+            experts,
+            layers,
+            head,
+        })
+    }
+
     /// Byte split for the MoE VRAM-budget projection (Phase 4): `(expert_bytes,
     /// non_expert_bytes)`.
     ///
@@ -2059,32 +2110,6 @@ impl LlamaWeights {
     /// norms are omitted (negligible). The auto budget reserves this (assuming it
     /// is all GPU-resident — conservative) plus a margin, and gives the rest to
     /// experts. Non-MoE models report `(0, …)`.
-    /// For the MoE expert placement on one GPU: each MoE layer's routed-expert bytes,
-    /// and the bytes of everything else the GPU holds when every layer runs there —
-    /// attention, router, shared expert, norms aside, and the LM head; the embedding
-    /// table only where it IS the head (tied), as it is otherwise looked up on the
-    /// host. `None` for a dense model.
-    pub fn moe_device_bytes(&self) -> Option<(Vec<u64>, u64)> {
-        let b = |t: &Tensor| t.storage.len_bytes() as u64;
-        let blocks = self.moe_blocks.as_ref()?;
-        let mut non_expert = match self.output.as_ref() {
-            Some(out) => b(out),
-            None => b(&self.token_embd),
-        };
-        let mut per_layer = Vec::with_capacity(blocks.len());
-        for blk in blocks {
-            non_expert += b(&blk.w_q) + b(&blk.w_k) + b(&blk.w_v) + b(&blk.w_o) + b(&blk.router);
-            for sh in [&blk.w_gate_shared, &blk.w_up_shared, &blk.w_down_shared]
-                .into_iter()
-                .flatten()
-            {
-                non_expert += b(sh);
-            }
-            per_layer.push(b(&blk.w_gate_exps) + b(&blk.w_up_exps) + b(&blk.w_down_exps));
-        }
-        Some((per_layer, non_expert))
-    }
-
     pub fn vram_byte_breakdown(&self) -> (u64, u64) {
         let b = |t: &Tensor| t.storage.len_bytes() as u64;
         let mut expert = 0u64;
@@ -2414,7 +2439,7 @@ impl LlamaWeights {
             );
         }
 
-        Ok(Self {
+        let mut w = Self {
             token_embd,
             blocks,
             moe_blocks,
@@ -2425,8 +2450,59 @@ impl LlamaWeights {
             mtp_heads,
             nextn_head,
             hadamard,
-        })
+        };
+        if let Some(r) = attn_q_row_scale(cfg) {
+            w.fold_attention_scale(r)?;
+        }
+        Ok(w)
     }
+
+    /// Multiply every layer's queries by `r` ([`attn_q_row_scale`]): W_q's rows (through
+    /// their block scales, `Tensor::scaled`), the q bias, and the q head norm's weight
+    /// where there is one (the norm would undo the W_q scale; scaling both keeps a LoRA
+    /// delta on W_q, scaled by `LoraAdapter::align_to_base`, consistent either way). An
+    /// F32 fused q|k|v copy is rebuilt from the scaled W_q.
+    fn fold_attention_scale(&mut self, r: f32) -> Result<(), LlamaLoadError> {
+        let scale_q = |w_q: &mut Tensor,
+                       b_q: &mut Option<Vec<f32>>,
+                       q_norm: &mut Option<Vec<f32>>|
+         -> Result<(), LlamaLoadError> {
+            *w_q = w_q
+                .scaled(r)
+                .ok_or(LlamaLoadError::Config(ConfigError::Missing(
+                    "attn_q in a format with block scales (attention.scale fold)",
+                )))?;
+            for v in b_q.iter_mut().chain(q_norm.iter_mut()).flatten() {
+                *v *= r;
+            }
+            Ok(())
+        };
+        for b in self.blocks.iter_mut() {
+            scale_q(&mut b.w_q, &mut b.b_q, &mut b.q_norm)?;
+            if b.w_qkv_fused.is_some() {
+                b.w_qkv_fused = concat_qkv_f32(&b.w_q, &b.w_k, &b.w_v);
+            }
+        }
+        for b in self.moe_blocks.iter_mut().flatten() {
+            scale_q(&mut b.w_q, &mut b.b_q, &mut b.q_norm)?;
+        }
+        Ok(())
+    }
+}
+
+/// The factor every query is multiplied by at load where the GGUF's
+/// `{arch}.attention.scale` (Granite's `attention_multiplier`) replaces 1/√head_dim: each
+/// attention kernel on every backend scales by 1/√head_dim, so the ratio rides the
+/// queries instead (`LlamaWeights::fold_attention_scale`). Exact where it is a power of
+/// two (Granite 3.x MoE: 1/64 at head_dim 64, a ratio of 1/8). `None` where the key is
+/// absent or already 1/√head_dim, and on MLA (which reads `attention_scale` itself) and
+/// hybrid models (their gated q rows would scale the gate too).
+pub fn attn_q_row_scale(cfg: &LlamaConfig) -> Option<f32> {
+    if cfg.mla.is_some() || cfg.hybrid.is_some() {
+        return None;
+    }
+    let r = cfg.attention_scale? * (cfg.head_dim as f32).sqrt();
+    (r.is_finite() && r > 0.0 && (r - 1.0).abs() > 1e-6).then_some(r)
 }
 
 /// Validate `prism.hadamard.*` against the model's actual tensor
@@ -6517,13 +6593,15 @@ pub struct LlamaModel {
     rope_cs: RopeCsCache,
 }
 
-/// MoE expert placement on one CUDA GPU, per model: whether the engine placed this
-/// model so (every layer on the GPU), and which layers' routed experts stay in host
-/// memory (bit `l` = layer `l`, up to 512 layers).
+/// MoE expert placement, per model: whether the engine placed this model so (every
+/// layer on a GPU), which layers' routed experts stay in host memory (bit `l` = layer
+/// `l`, up to 512 layers), and — spread over several GPUs — the CUDA device each layer's
+/// pipeline stage runs on.
 #[derive(Default)]
 struct MoeHostPlan {
     planned: std::sync::atomic::AtomicBool,
     layers: [std::sync::atomic::AtomicU64; 8],
+    stages: std::sync::Mutex<Option<Vec<u32>>>,
 }
 
 /// What [`LlamaModel::set_moe_host_experts`] holds for the model's life, dropped in this
@@ -8267,16 +8345,18 @@ impl LlamaModel {
     }
 
     /// Install the engine's MoE expert placement for this model: every layer runs on
-    /// the GPU, and `host[l]` = layer `l`'s routed experts stay in host memory. Those
+    /// a GPU, and `host[l]` = layer `l`'s routed experts stay in host memory. Those
     /// experts are registered with the dispatch by address (never uploaded, whatever
-    /// else is loaded), and their prefill is prepared: a claim on the device staging
-    /// buffer their experts stream through on a long chunk (the largest such layer's),
-    /// and those experts' host bytes page-locked where the driver can, so the copy
-    /// engine reads them in place — else a stager thread bounces them through a small
-    /// page-locked ring. Returns `(staging bytes, page-locked bytes)`; `(0, 0)` with no
-    /// host layer or no room for the buffer (the layers' prefill then runs their FFN on
-    /// the CPU). Re-callable: the previous setup is released first.
-    pub fn set_moe_host_experts(&self, host: &[bool]) -> (usize, usize) {
+    /// else is loaded), and their prefill is prepared: a claim on the staging buffer
+    /// their experts stream through on a long chunk (the largest such layer's), on each
+    /// CUDA device in `stage_devices` (the GPU, or every pipeline stage holding a host
+    /// layer), and those experts' host bytes page-locked (portable: every device's copy
+    /// engine) where the driver can, so the copy engine reads them in place — else a
+    /// stager thread bounces them through a small page-locked ring. Returns `(staging
+    /// bytes, page-locked bytes)`; `(0, 0)` with no host layer or no room for a buffer
+    /// (the layers' prefill then runs their FFN on the CPU). Re-callable: the previous
+    /// setup is released first.
+    pub fn set_moe_host_experts(&self, host: &[bool], stage_devices: &[u32]) -> (usize, usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let mut staging = self.host_staging.lock().unwrap_or_else(|e| e.into_inner());
         *staging = None;
@@ -8328,7 +8408,7 @@ impl LlamaModel {
         let mut stage = None;
         if need > 0 {
             pins = rustllama_kernels_cuda::HostRegistration::register_ranges(&ranges);
-            stage = crate::accel::cuda_claim_moe_stage(need, !pins.is_empty());
+            stage = crate::accel::cuda_claim_moe_stage(need, !pins.is_empty(), stage_devices);
             if stage.is_none() {
                 pins.clear();
             }
@@ -8453,8 +8533,29 @@ impl LlamaModel {
         (in_place_bytes, copied)
     }
 
-    /// Whether the engine's MoE expert placement put this model on one CUDA GPU — every
-    /// layer there — with `Some(n)` of its layers' routed experts in host memory.
+    /// Record the MoE expert placement's pipeline split for this model: `devices[l]` =
+    /// the CUDA device layer `l` runs on (`None` = one GPU). The engine's placement
+    /// installs the stage plan from it ([`LlamaModel::moe_pipeline_stages`]).
+    pub fn set_moe_pipeline_stages(&self, devices: Option<Vec<u32>>) {
+        *self
+            .moe_plan
+            .stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = devices;
+    }
+
+    /// The MoE expert placement's pipeline split (see
+    /// [`LlamaModel::set_moe_pipeline_stages`]); `None` on one GPU or without it.
+    pub fn moe_pipeline_stages(&self) -> Option<Vec<u32>> {
+        self.moe_plan
+            .stages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether the engine's MoE expert placement put this model on its GPU(s) — every
+    /// layer on one — with `Some(n)` of its layers' routed experts in host memory.
     pub fn moe_expert_placement(&self) -> Option<usize> {
         use std::sync::atomic::Ordering::Relaxed;
         self.moe_plan.planned.load(Relaxed).then(|| {
@@ -9150,9 +9251,11 @@ impl LlamaModel {
     /// ```
     ///
     /// Routes through the same `embed_lookup_tensor` kernel the
-    /// per-token forward uses, so the output is bit-for-bit
-    /// identical to a `forward_one` call's internal `hidden` for
-    /// each id.
+    /// per-token forward uses, so the output is bit-for-bit the
+    /// table row a `forward_one` call looks up for each id. The model's
+    /// embedding multiplier ([`Self::scale_embed_rows`]) is NOT applied:
+    /// it applies where rows enter the layer stack, to spliced image rows
+    /// as much as to these (HF Granite scales its whole `inputs_embeds`).
     pub fn embed_tokens(&self, token_ids: &[i32]) -> Vec<f32> {
         let d = self.cfg.d_model;
         let mut out = vec![0.0f32; token_ids.len() * d];
@@ -9175,6 +9278,16 @@ impl LlamaModel {
             }
         }
         out
+    }
+
+    /// Multiply rows entering the layer stack by the model's embedding multiplier
+    /// (`{arch}.embedding_scale`: Granite, MiniCPM; for Granite divided by its residual
+    /// scale, see `LlamaConfig::from_gguf`). Every forward applies it right after its
+    /// lookup or its caller's rows; a no-op where the model has none.
+    pub(crate) fn scale_embed_rows(&self, rows: &mut [f32]) {
+        if let Some(m) = self.cfg.embedding_scale.filter(|&m| m != 1.0) {
+            rows.iter_mut().for_each(|v| *v *= m);
+        }
     }
 
     /// Forward pass on **one** token. Caller advances position via the KV cache.
@@ -9368,6 +9481,7 @@ impl LlamaModel {
                 hidden.copy_from_slice(row);
             }
         }
+        self.scale_embed_rows(&mut hidden);
 
         // Reusable per-layer scratch.
         let mut h_norm = vec![0.0f32; d];
@@ -9693,14 +9807,7 @@ impl LlamaModel {
             score_span(0, &mut s.scores);
         }
         // The top_k highest (ties to the earlier position), in position order.
-        let scores = &s.scores;
-        let mut order: Vec<usize> = (0..kv_len).collect();
-        order.select_nth_unstable_by(icfg.top_k - 1, |&a, &b| {
-            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
-        });
-        order.truncate(icfg.top_k);
-        order.sort_unstable();
-        Some(order)
+        Some(crate::moe::top_k_ascending(&s.scores, icfg.top_k))
     }
 
     /// Phase 3.7b: single-token forward for hybrid attention+DeltaNet
@@ -9893,6 +10000,7 @@ impl LlamaModel {
                 k::hadamard::hadamard_inverse_inplace(&mut hidden, h.signs_for(d), h.block_size);
             }
         }
+        self.scale_embed_rows(&mut hidden);
         if debug_hybrid_enabled() {
             let h_rms = (hidden.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
                 / hidden.len() as f64)
@@ -11541,6 +11649,7 @@ impl LlamaModel {
                 }
             }
         }
+        self.scale_embed_rows(&mut hidden_rows);
 
         // Per-token scratch, hoisted out of the token loops. (The
         // projection inputs/outputs that used to live here — tmp_d,
@@ -13853,6 +13962,7 @@ impl LlamaModel {
                 hidden.extend_from_slice(row);
             }
         }
+        self.scale_embed_rows(&mut hidden);
 
         // Pre-computed RoPE inv_freq table is cached on the scratch
         // by `prepare` keyed on (head_dim, rope_theta) — invariant
@@ -14283,7 +14393,17 @@ impl LlamaModel {
                 && !is_ring_l
                 && !crate::accel::multi_gpu_mode_is_context()
             {
-                if let KvLayer::F32 { k, v } = &mut kv.layers.host()[layer_idx] {
+                // The host K/V the blocks seed from and write back to: f32 for every block,
+                // f16 for the SYCL and Metal ones (the CUDA per-layer blocks are f32-only;
+                // f16 K/V on CUDA runs in the decode step graph).
+                let host_kv = match &mut kv.layers.host()[layer_idx] {
+                    KvLayer::F32 { k, v } => Some(crate::accel::HostKvRows::F32 { k, v }),
+                    KvLayer::Half { bf16: false, k, v } => {
+                        Some(crate::accel::HostKvRows::F16 { k, v })
+                    }
+                    _ => None,
+                };
+                if let Some(mut host_kv) = host_kv {
                     // Per-layer SWA window (0 ⇒ full causal) + Gemma2 attention-logit
                     // soft-cap (0.0 ⇒ no cap), threaded into every device block's
                     // internal flash-decode (see the block fns). Before this, an SWA
@@ -14308,46 +14428,58 @@ impl LlamaModel {
                     // below re-reads the cache's CURRENT device pointers every call,
                     // so it is safe under eviction; fall straight through to it.
                     // (Neither CUDA block while the SYCL chain holds the residual.)
-                    let (mut attn_ran, mut ffn_ran) = if crate::accel::stream_window() > 0
-                        || hidden_on_sycl
-                    {
-                        (false, false)
-                    } else {
-                        crate::accel::try_decode_attn_block_cuda_graph_f32(
-                            block.w_q(),
-                            block.w_k(),
-                            block.w_v(),
-                            block.w_o(),
-                            block.attn_norm(),
-                            block.ffn_norm(),
-                            block.q_norm(),
-                            block.k_norm(),
-                            block.b_q().is_some() || block.b_k().is_some() || block.b_v().is_some(),
-                            &self.rope_inv_freq,
-                            &mut hidden,
-                            &mut h_norm,
-                            &mut k_buf,
-                            &mut v_buf,
-                            k,
-                            v,
-                            dense_ffn_arg,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            d,
-                            cur_pos,
-                            kv_max_ctx,
-                            cfg.n_layers,
-                            layer_idx,
-                            cfg.rms_eps,
-                            dev_window,
-                            dev_softcap,
-                            upload_hidden,
-                            download_hidden,
-                            self.cfg.rope_interleaved,
-                        )
+                    // The q / k / v biases ride the CUDA blocks: all three or none (a
+                    // partial set stays on the host path).
+                    let (dev_bias, dev_bias_ok) = match (block.b_q(), block.b_k(), block.b_v()) {
+                        (None, None, None) => (None, true),
+                        (Some(q), Some(k), Some(v)) => (Some((&q[..], &k[..], &v[..])), true),
+                        _ => (None, false),
                     };
-                    if !attn_ran && !hidden_on_sycl {
+                    let (mut attn_ran, mut ffn_ran) = match &mut host_kv {
+                        crate::accel::HostKvRows::F32 { k, v }
+                            if crate::accel::stream_window() == 0
+                                && !hidden_on_sycl
+                                && dev_bias_ok =>
+                        {
+                            crate::accel::try_decode_attn_block_cuda_graph_f32(
+                                block.w_q(),
+                                block.w_k(),
+                                block.w_v(),
+                                block.w_o(),
+                                block.attn_norm(),
+                                block.ffn_norm(),
+                                block.q_norm(),
+                                block.k_norm(),
+                                dev_bias,
+                                &self.rope_inv_freq,
+                                &mut hidden,
+                                &mut h_norm,
+                                &mut k_buf,
+                                &mut v_buf,
+                                k,
+                                v,
+                                dense_ffn_arg,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                d,
+                                cur_pos,
+                                kv_max_ctx,
+                                cfg.n_layers,
+                                layer_idx,
+                                cfg.rms_eps,
+                                dev_window,
+                                dev_softcap,
+                                upload_hidden,
+                                download_hidden,
+                                self.cfg.rope_interleaved,
+                            )
+                        }
+                        _ => (false, false),
+                    };
+                    if let (false, false, true, crate::accel::HostKvRows::F32 { k, v }) =
+                        (attn_ran, hidden_on_sycl, dev_bias_ok, &mut host_kv)
+                    {
                         let (a_eager, f_eager) = crate::accel::try_decode_attn_block_cuda_f32(
                             block.w_q(),
                             block.w_k(),
@@ -14357,7 +14489,7 @@ impl LlamaModel {
                             block.ffn_norm(),
                             block.q_norm(),
                             block.k_norm(),
-                            block.b_q().is_some() || block.b_k().is_some() || block.b_v().is_some(),
+                            dev_bias,
                             &self.rope_inv_freq,
                             &mut hidden,
                             &mut h_norm,
@@ -14429,8 +14561,7 @@ impl LlamaModel {
                                 &mut h_norm,
                                 &mut k_buf,
                                 &mut v_buf,
-                                k,
-                                v,
+                                host_kv.reborrow(),
                                 dense_ffn_arg,
                                 n_heads,
                                 n_kv_heads,
@@ -14495,8 +14626,7 @@ impl LlamaModel {
                                     &mut h_norm,
                                     &mut k_buf,
                                     &mut v_buf,
-                                    k,
-                                    v,
+                                    host_kv.reborrow(),
                                     dense_ffn_arg,
                                     n_heads,
                                     n_kv_heads,
@@ -15705,23 +15835,56 @@ impl LlamaModel {
                 // below is replaced by adopting it — byte-identical to the two
                 // ops when the verdict is off/absent.
                 let mut down_residual_fused = false;
+                // The MoE FFN ran on the SYCL device and already added into the residual
+                // (on the device, or back in `hidden`): no host add below.
+                let mut moe_ffn_device = false;
                 if let Some(moe) = moe_cfg.as_ref() {
                     let mb = &self.weights.moe_blocks.as_ref().unwrap()[layer_idx];
-                    crate::moe::moe_ffn_one_into(
-                        &h_norm,
-                        mb,
-                        d,
-                        d_ff,
-                        moe.n_experts as usize,
-                        moe.n_experts_used as usize,
-                        &mut ffn_out,
-                        &mut gate_buf,
-                        &mut up_buf,
-                        &mut ffn_buf,
-                        &mut moe_down,
-                        &mut moe_expert_logits,
-                        &mut moe_routed_picks,
-                    );
+                    // After the SYCL decode block ran this layer's attention alone, the
+                    // picked experts run on the device too, on the residual it left there
+                    // (no host sync; the next layer's block chains on it).
+                    let sycl_moe = if device_attn_is_sycl && !skip_ffn_enabled() {
+                        crate::moe::try_moe_ffn_sycl_decode(
+                            &h_norm,
+                            mb,
+                            d,
+                            d_ff,
+                            moe.n_experts as usize,
+                            moe.n_experts_used as usize,
+                            &mut hidden,
+                            &mut gate_buf,
+                            &mut up_buf,
+                            &mut ffn_buf,
+                            &mut moe_down,
+                            &mut moe_expert_logits,
+                            &mut moe_routed_picks,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(on_device) = sycl_moe {
+                        moe_ffn_device = true;
+                        if on_device {
+                            hidden_on_sycl = true;
+                            hidden_dev_resident = true;
+                        }
+                    } else {
+                        crate::moe::moe_ffn_one_into(
+                            &h_norm,
+                            mb,
+                            d,
+                            d_ff,
+                            moe.n_experts as usize,
+                            moe.n_experts_used as usize,
+                            &mut ffn_out,
+                            &mut gate_buf,
+                            &mut up_buf,
+                            &mut ffn_buf,
+                            &mut moe_down,
+                            &mut moe_expert_logits,
+                            &mut moe_routed_picks,
+                        );
+                    }
                 } else {
                     let dense_block = &self.weights.blocks[layer_idx];
                     matvec_tensor_dispatch(&dense_block.w_gate, &h_norm, &mut gate_buf, d_ff, d);
@@ -15756,11 +15919,13 @@ impl LlamaModel {
                     }
                 }
 
-                debug::ffn_stats(
-                    layer_idx, &hidden, &h_norm, &gate_buf, &up_buf, &ffn_buf, &ffn_out,
-                );
+                if !moe_ffn_device {
+                    debug::ffn_stats(
+                        layer_idx, &hidden, &h_norm, &gate_buf, &up_buf, &ffn_buf, &ffn_out,
+                    );
+                }
 
-                if !skip_ffn_enabled() {
+                if !skip_ffn_enabled() && !moe_ffn_device {
                     if down_residual_fused {
                         // `ffn_out` already carries `hidden + W_down·ffn_buf`
                         // (the P6 down+residual fusion), so adopt it as the new
@@ -15988,6 +16153,7 @@ impl LlamaModel {
                 d,
             );
         }
+        self.scale_embed_rows(&mut hidden[..slots.len() * d]);
 
         // MoE per-token scratch (continuous-batching decode loops the
         // MoE FFN per slot because routing is per-token).
@@ -16566,6 +16732,7 @@ impl LlamaModel {
                 }
             }
         }
+        self.scale_embed_rows(&mut hidden[..total * d]);
 
         // MoE per-token scratch (per-token routing ⇒ a per-row loop, exactly
         // like the batched decoder).
@@ -17116,6 +17283,7 @@ impl LlamaModel {
                 d,
             );
         }
+        self.scale_embed_rows(&mut hidden[..tokens.len() * d]);
 
         let moe_cfg = cfg.moe.clone();
         let (mut moe_gate_one, mut moe_up_one, mut moe_ff_one, mut moe_down_one) =
@@ -17811,6 +17979,7 @@ impl LlamaModel {
         let mut paged_v_slab = std::mem::take(&mut scratch.paged_v_slab);
 
         k::embed_lookup_tensor(&self.weights.token_embd, &[token_id], &mut hidden, d);
+        self.scale_embed_rows(&mut hidden);
 
         // MoE per-layer scratch is taken from ForwardScratch above;
         // `with_forward_scratch` sized it via `n_experts` / `top_k`.
@@ -18436,6 +18605,7 @@ impl LlamaModel {
                 d,
             );
         }
+        self.scale_embed_rows(&mut h_r);
 
         for layer_idx in 0..n_layers {
             crate::accel::set_current_layer_idx(layer_idx as u32);
@@ -18856,6 +19026,7 @@ impl LlamaModel {
                 d,
             );
         }
+        self.scale_embed_rows(&mut hidden);
 
         // Scratch for the HOST batched layer body, sized on its first use (below).
         // The device-resident path never touches it, and zero-filling it up front
@@ -19215,8 +19386,8 @@ impl LlamaModel {
             // The SYCL device-resident prefill block (no CUDA GPU): a DENSE layer over
             // the chunk on one in-order chain, the residual kept on the device across
             // consecutive layers (`hidden_on_sycl`) and read back before a host layer
-            // and after the loop. Same RoPE / tree / F32-KV conditions as the CUDA
-            // block; no MoE / hybrid / MLA (their FFN or attention is not the block's).
+            // and after the loop. Same RoPE / tree conditions as the CUDA block, f32 or
+            // f16 host K/V; no MoE / hybrid / MLA (their FFN or attention is not the block's).
             let sycl_ran = 'sycl: {
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
@@ -19237,8 +19408,10 @@ impl LlamaModel {
                 let Some(dense_block) = self.weights.blocks.get(layer_idx) else {
                     break 'sycl false;
                 };
-                let KvLayer::F32 { k, v } = &mut kv.layers.host()[layer_idx] else {
-                    break 'sycl false;
+                let host_kv = match &mut kv.layers.host()[layer_idx] {
+                    KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
+                    KvLayer::Half { bf16: false, k, v } => crate::accel::HostKvRows::F16 { k, v },
+                    _ => break 'sycl false,
                 };
                 crate::accel::try_prefill_block_sycl_f32(
                     block.w_q(),
@@ -19256,8 +19429,7 @@ impl LlamaModel {
                     ),
                     &self.rope_inv_freq,
                     &mut hidden,
-                    k,
-                    v,
+                    host_kv,
                     (
                         &dense_block.w_gate,
                         &dense_block.w_up,
@@ -19607,6 +19779,7 @@ impl LlamaModel {
                 d,
             );
         }
+        self.scale_embed_rows(&mut hidden);
 
         let mut h_norm = vec![0f32; n_new * d];
         let mut q_buf = vec![0f32; n_new * d_q];

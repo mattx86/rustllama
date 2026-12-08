@@ -542,18 +542,29 @@ pub fn auto_ctx_from_train(ctx_train: u32) -> u32 {
     train.min(CTX_AUTO_CAP)
 }
 
-/// Whether a MoE model loaded now takes the MoE expert placement on one CUDA GPU
-/// (every layer on the GPU, the routed experts that do not fit in host memory — see
-/// `ContiguousEngine`'s load): a CUDA GPU, no pipeline split over >= 2 GPUs (its stages
-/// hold every expert), not the expert-parallel mode, and not switched off
-/// (`RUSTLLAMA_MOE_DEVICE_PLAN=0`). The AUTO context fit reads it too: under it the
+/// Whether a MoE model loaded now takes the MoE expert placement (every layer on a CUDA
+/// GPU, the routed experts that do not fit in host memory — see `ContiguousEngine`'s
+/// load): a CUDA GPU, not the expert-parallel mode, and not switched off
+/// (`RUSTLLAMA_MOE_DEVICE_PLAN=0`). Over every usable GPU where
+/// [`moe_pipeline_placement_may_apply`]. The AUTO context fit reads it too: under it the
 /// routed experts do not bound the window.
 pub fn moe_expert_placement_applies() -> bool {
     use rustllama_models::accel;
     accel::cuda_active()
-        && !(accel::multi_gpu_mode_is_pipeline() && accel::usable_cuda_device_count() >= 2)
         && !accel::multi_gpu_mode_is_expert()
         && std::env::var("RUSTLLAMA_MOE_DEVICE_PLAN").map_or(true, |v| v != "0")
+}
+
+/// Whether the MoE expert placement may spread a model over EVERY usable CUDA GPU as a
+/// pipeline split (each GPU a contiguous run of layers, the experts that fit none of them
+/// in host memory): >= 2 usable GPUs (`[inference].disabled_gpus` /
+/// `RUSTLLAMA_DISABLED_GPUS` leave them), and the multi-GPU mode `pp`, or left on auto —
+/// where a model that fits one GPU stays on it.
+pub fn moe_pipeline_placement_may_apply() -> bool {
+    use rustllama_models::accel;
+    moe_expert_placement_applies()
+        && accel::usable_cuda_device_count() >= 2
+        && (accel::multi_gpu_mode_is_pipeline() || accel::multi_gpu_mode_is_auto())
 }
 
 /// Built-in per-architecture recommended sampling profile, keyed on the

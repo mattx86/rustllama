@@ -14,6 +14,7 @@
 //   the build working without SYCL headers.
 
 #include "../include/rsl_kernels.h"
+#include "rsl_formats.h" // RSL_FMT_*: the blocks' weight format codes (OUT_DIR)
 
 #include <algorithm>
 #include <cmath> // INFINITY — MSVC leaks it via <windows.h>; clang/icpx needs this
@@ -91,6 +92,22 @@ struct rsl_stream {
     std::size_t pf_slab_cap = 0;
     std::size_t pf_hidden_elems = 0;
     bool pf_hidden_ok = false;
+    // The MoE decode FFN's shared-USM slab (`rsl_moe_ffn_usm`): the staged router input,
+    // then each picked expert's silu(gate)·up row. Grown on demand.
+    float* moe_slab = nullptr;
+    std::size_t moe_slab_cap = 0;
+    // Its expert tables (`RslMoeTab`, shared USM): slot 0 for a call that stages x, slot 1
+    // for one that reuses it (the shared expert), so the second never overwrites a table
+    // the first call's kernels are reading.
+    void* moe_tab = nullptr;
+    // Calls reusing the staged x since it was staged (see `rsl_moe_ffn_usm`).
+    int moe_reuse_calls = 0;
+    // The host-batched int8 GEMM's activation scratch (`rsl_batched_gemm_w8a8_usm`): N·K
+    // codes and the per-32 scales / sums, grown on demand.
+    int8_t* bg_xq = nullptr;
+    float* bg_xd = nullptr;
+    float* bg_xs = nullptr;
+    std::size_t bg_cap = 0;
 };
 
 // Intel XMX/DPAS joint_matrix bf16 GEMM, gated on RSL_SYCL_XMX (build.rs sets it
@@ -224,26 +241,9 @@ inline void deq_q4_0_row(const uint8_t* p, float* row, int head_dim) {
     }
 }
 
-// FP8 E4M3 -> f32 (byte-exact port of nvfp4::e4m3_to_f32). Named
-// distinctly from the NVFP4 matvec TU's `e4m3_to_f32_dev` (same
-// anonymous namespace) to avoid a redefinition; uses `ldexp` (exact
-// 2^e scaling) to match the CPU reference's `powi(2, e)` bit-for-bit.
-// The 0x7F/0xFF NaN slot never occurs for real KV scales.
-inline float rsl_flash_e4m3_to_f32(uint8_t b) {
-    bool sign = (b & 0x80) != 0;
-    int exp = (b >> 3) & 0x0F;
-    int mant = b & 0x07;
-    float val;
-    if (exp == 0x0F && mant == 0x07) {
-        val = sycl::nan(0u);
-    } else if (exp == 0) {
-        val = (float)mant * (1.0f / 512.0f);  // subnormal: mant * 2^-9
-    } else {
-        float m = 1.0f + (float)mant / 8.0f;  // normal: (1 + mant/8) * 2^(exp-7)
-        val = sycl::ldexp(m, exp - 7);
-    }
-    return sign ? -val : val;
-}
+// FP8 E4M3 -> f32 for the K/V scale bytes: the one decoder, `rsl_mx_e4m3_to_f32`
+// (exact 2^e by ldexp, the CPU reference's bits).
+inline float rsl_flash_e4m3_to_f32(uint8_t b) { return rsl_mx_e4m3_to_f32(b); }
 
 // NVFP4 KV row: 9 B / 16 elems, interleaved nibbles (lo->2j, hi->2j+1)
 // + FP8 E4M3 scale byte. Codebook = E2M1 signed table.
@@ -570,8 +570,20 @@ void rsl_stream_destroy(rsl_stream* s) RSL_FFI_BODY_VOID("rsl_stream_destroy", {
             s->embed_ids_scratch = nullptr;
             s->embed_ids_capacity = 0;
         }
-        if (s->blk_slab != nullptr || s->blk_lslab != nullptr || s->pf_slab != nullptr)
+        if (s->blk_slab != nullptr || s->blk_lslab != nullptr || s->pf_slab != nullptr
+            || s->bg_xq != nullptr || s->moe_slab != nullptr || s->moe_tab != nullptr)
             s->q.wait();
+        if (s->moe_slab != nullptr) sycl::free(s->moe_slab, s->q);
+        s->moe_slab = nullptr;
+        s->moe_slab_cap = 0;
+        if (s->moe_tab != nullptr) sycl::free(s->moe_tab, s->q);
+        s->moe_tab = nullptr;
+        if (s->bg_xq != nullptr) sycl::free(s->bg_xq, s->q);
+        if (s->bg_xd != nullptr) sycl::free(s->bg_xd, s->q);
+        if (s->bg_xs != nullptr) sycl::free(s->bg_xs, s->q);
+        s->bg_xq = nullptr;
+        s->bg_xd = s->bg_xs = nullptr;
+        s->bg_cap = 0;
         if (s->pf_slab != nullptr) {
             sycl::free(s->pf_slab, s->q);
             s->pf_slab = nullptr;
@@ -4391,6 +4403,170 @@ struct RslDeqIQ3S {
     }
 };
 
+// The 2-, 3- and 1-bit IQ formats (block codes 13..18): 256-weight super-blocks of eight
+// 32-groups, elements 8l..8l+7 of a group one codebook entry (IQ3_XXS: two) with their
+// signs. `X::oct(blk, ib, l)` = those eight elements as int8 bytes — the grid values with
+// their signs applied; IQ1's `g ± 1/8` as `8g ± 1` — and `X::dl(blk, ib, h)` the scale of
+// 16-half h of group ib in those units (both halves the same unless the format scales per
+// 16, `X::G16`). One decode serves the tiled f32 GEMM (`deq8`), the sub-group matvec (lane
+// t = half t & 1 of group t >> 1: one scale) and the int8 GEMM (`RslW8IQ`'s words) — the
+// int8 forms CUDA's IQ decoders use, from the tables rustllama-kernels-common derives
+// (`KSIGN_MASK`, `IQ1S_NIB`). These ran a work-item a row (a work-item a row and token in
+// prefill), every lane re-reading the row's bytes strided.
+//
+// Negate the bytes of `g` under the 0xFF bytes of `m`: −v = (v ^ 0xFF) + 1, and every grid
+// magnitude is >= 1, so no carry crosses a byte.
+inline uint64_t rsl_iq_sign8(uint64_t g, uint64_t m) {
+    return (g ^ m) + (m & 0x0101010101010101ull);
+}
+// A sign byte's bits as byte masks (bit j -> 0xFF in byte j): rsl_iq3s_sword's spread, twice.
+inline uint64_t rsl_iq_spread8(uint32_t s) {
+    const uint64_t lo = ((s & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint64_t hi = (((s >> 4) & 0xFu) * 0x00204081u) & 0x01010101u;
+    return (lo | (hi << 32)) * 0xFFull;
+}
+// IQ1 codes c = g + 1 (0..2, four a word's bytes) as the int8 8g + 1 (`neg`: 8g − 1): one
+// multiply-add and an XOR of 0x80 a byte — 8c + 121 (119) is 8g ± 1 + 128, at most 137.
+inline uint32_t rsl_iq1_word(uint32_t c, bool neg) {
+    return (c * 8u + (neg ? 0x77777777u : 0x79797979u)) ^ 0x80808080u;
+}
+inline uint64_t rsl_iq1_oct(uint32_t nib, bool neg) {
+    return static_cast<uint64_t>(rsl_iq1_word(nib & 0x0F0F0F0Fu, neg)) |
+           (static_cast<uint64_t>(rsl_iq1_word((nib >> 4) & 0x0F0F0F0Fu, neg)) << 32);
+}
+inline float rsl_iq_d(const uint8_t* blk) {
+    return bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+}
+// IQ2_XXS: 66 bytes — f16 d, then per group two words: four 8-bit grid indices, four 7-bit
+// sign indices + the 4-bit scale s on top; value d·(2s + 1)/8 · grid (8 / 25 / 43).
+struct RslIqIQ2XXS {
+    static constexpr int BYTES = 66;
+    static constexpr bool G16 = false;
+    static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
+        const uint32_t a1 = rsl_ld_u32_a2(blk + 6 + 8 * ib);
+        return rsl_iq_sign8(rsl::IQ2XXS_GRID_SYCL[blk[2 + 8 * ib + l]],
+                            rsl::KSIGN_MASK_SYCL[(a1 >> (7 * l)) & 127u]);
+    }
+    static inline float dl(const uint8_t* blk, int ib, int) {
+        const uint32_t a1 = rsl_ld_u32_a2(blk + 6 + 8 * ib);
+        return rsl_iq_d(blk) * 0.125f * static_cast<float>(2 * (a1 >> 28) + 1);
+    }
+};
+// IQ3_XXS: 98 bytes — f16 d, 64 grid-index bytes (two 4-value entries an 8), then a word a
+// group: four 7-bit sign indices + the scale on top; value d·(2s + 1)/4 · grid.
+struct RslIqIQ3XXS {
+    static constexpr int BYTES = 98;
+    static constexpr bool G16 = false;
+    static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
+        const uint32_t aux = rsl_ld_u32_a2(blk + 66 + 4 * ib);
+        const uint32_t q2 = *reinterpret_cast<const uint16_t*>(blk + 2 + 8 * ib + 2 * l);
+        const uint64_t g = static_cast<uint64_t>(rsl::IQ3XXS_GRID_SYCL[q2 & 0xFFu]) |
+                           (static_cast<uint64_t>(rsl::IQ3XXS_GRID_SYCL[q2 >> 8]) << 32);
+        return rsl_iq_sign8(g, rsl::KSIGN_MASK_SYCL[(aux >> (7 * l)) & 127u]);
+    }
+    static inline float dl(const uint8_t* blk, int ib, int) {
+        const uint32_t aux = rsl_ld_u32_a2(blk + 66 + 4 * ib);
+        return rsl_iq_d(blk) * 0.25f * static_cast<float>(2 * (aux >> 28) + 1);
+    }
+};
+// IQ2_XS: 74 bytes — f16 d, a halfword an 8 (9-bit grid index, 7-bit sign index), a scale
+// byte a group (low nibble for elements 0..15, high for 16..31).
+struct RslIqIQ2XS {
+    static constexpr int BYTES = 74;
+    static constexpr bool G16 = true;
+    static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
+        const uint32_t q = *reinterpret_cast<const uint16_t*>(blk + 2 + 8 * ib + 2 * l);
+        return rsl_iq_sign8(rsl::IQ2XS_GRID_SYCL[q & 511u], rsl::KSIGN_MASK_SYCL[q >> 9]);
+    }
+    static inline float dl(const uint8_t* blk, int ib, int h) {
+        return rsl_iq_d(blk) * 0.125f *
+               static_cast<float>(2 * ((blk[66 + ib] >> (4 * h)) & 15) + 1);
+    }
+};
+// IQ2_S: 82 bytes — f16 d, 32 low index bytes, 32 sign bytes (raw, bit j = element j),
+// 8 qh bytes (two index bits an 8), 8 scale bytes (IQ2_XS's nibbles).
+struct RslIqIQ2S {
+    static constexpr int BYTES = 82;
+    static constexpr bool G16 = true;
+    static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
+        const uint32_t idx = blk[2 + 4 * ib + l] | (((blk[66 + ib] >> (2 * l)) & 3u) << 8);
+        return rsl_iq_sign8(rsl::IQ2S_GRID_SYCL[idx], rsl_iq_spread8(blk[34 + 4 * ib + l]));
+    }
+    static inline float dl(const uint8_t* blk, int ib, int h) {
+        return rsl_iq_d(blk) * 0.125f *
+               static_cast<float>(2 * ((blk[74 + ib] >> (4 * h)) & 15) + 1);
+    }
+};
+// IQ1_S: 50 bytes — f16 d, 32 low index bytes, a halfword a group (3 index bits an 8, the
+// 3-bit scale s at bit 12, the delta's sign at 15); value d·(2s + 1)·(g ± 1/8).
+struct RslIqIQ1S {
+    static constexpr int BYTES = 50;
+    static constexpr bool G16 = false;
+    static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
+        const uint32_t qh = *reinterpret_cast<const uint16_t*>(blk + 34 + 2 * ib);
+        const uint32_t idx = blk[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8);
+        return rsl_iq1_oct(rsl::IQ1S_NIB_SYCL[idx], (qh & 0x8000u) != 0);
+    }
+    static inline float dl(const uint8_t* blk, int ib, int) {
+        const uint32_t qh = *reinterpret_cast<const uint16_t*>(blk + 34 + 2 * ib);
+        return rsl_iq_d(blk) * 0.125f * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+    }
+};
+// IQ1_M: 56 bytes — 32 low index bytes, 16 qh bytes (an 8's 3 index bits + delta sign in
+// one nibble), 8 scale bytes: four halfwords of 3-bit scales a 16 under the f16 d spread
+// over their top nibbles.
+struct RslIqIQ1M {
+    static constexpr int BYTES = 56;
+    static constexpr bool G16 = true;
+    static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
+        const uint32_t qn = blk[32 + 2 * ib + (l >> 1)] >> (4 * (l & 1));
+        const uint32_t idx = blk[4 * ib + l] | ((qn & 7u) << 8);
+        return rsl_iq1_oct(rsl::IQ1S_NIB_SYCL[idx], (qn & 8u) != 0);
+    }
+    static inline float dl(const uint8_t* blk, int ib, int h) {
+        const uint32_t s01 = *reinterpret_cast<const uint32_t*>(blk + 48);
+        const uint32_t s23 = *reinterpret_cast<const uint32_t*>(blk + 52);
+        const uint32_t db = ((s01 >> 12) & 0xFu) | ((s01 >> 24) & 0xF0u) |
+                            ((s23 >> 4) & 0xF00u) | ((s23 >> 16) & 0xF000u);
+        const uint32_t sw = (((ib >> 1) < 2) ? s01 : s23) >> (16 * ((ib >> 1) & 1));
+        const uint32_t sc = (sw >> (6 * (ib & 1) + 3 * h)) & 7u;
+        return bits_to_f32(static_cast<uint16_t>(db)) * 0.125f * static_cast<float>(2 * sc + 1);
+    }
+};
+template <typename X>
+struct RslDeqIQ {
+    static constexpr int QK = 256, BYTES = X::BYTES, LE = 16;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 8) * BYTES;
+        const int i = k0 & 255, ib = i >> 5, l = (i & 31) >> 3;
+        const float d = X::dl(blk, ib, l >> 1);
+        const uint64_t o = X::oct(blk, ib, l);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) w[e] = d * static_cast<float>(static_cast<int8_t>(o >> (8 * e)));
+    }
+    static constexpr int NG = 1;
+    static constexpr bool HAS_M = false;
+    static inline int xi(int t, int k) { return 16 * t + k; }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        const int ib = t >> 1, h = t & 1;
+        const uint64_t a = X::oct(blk, ib, 2 * h);
+        const uint64_t b = X::oct(blk, ib, 2 * h + 1);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            q[e] = static_cast<float>(static_cast<int8_t>(a >> (8 * e)));
+            q[8 + e] = static_cast<float>(static_cast<int8_t>(b >> (8 * e)));
+        }
+        sc[0] = X::dl(blk, ib, h);
+        mo[0] = 0.0f;
+    }
+};
+using RslDeqIQ3XXS = RslDeqIQ<RslIqIQ3XXS>;
+using RslDeqIQ2XXS = RslDeqIQ<RslIqIQ2XXS>;
+using RslDeqIQ2XS = RslDeqIQ<RslIqIQ2XS>;
+using RslDeqIQ2S = RslDeqIQ<RslIqIQ2S>;
+using RslDeqIQ1S = RslDeqIQ<RslIqIQ1S>;
+using RslDeqIQ1M = RslDeqIQ<RslIqIQ1M>;
+
 template <typename D>
 struct RslMmvqGen {
     static constexpr int QK = D::QK, BYTES = D::BYTES;
@@ -5267,6 +5443,7 @@ void rsl_matvec_iq4_xs_packed_f32_batched_usm(rsl_stream* s,
 
 }  // extern "C" — temporary close for the IQ1_S template
 
+// The sub-group kernel (`RslMmvqGen<RslDeqIQ1S>`).
 template <std::size_t LWS_T>
 inline void matvec_iq1_s_packed_f32_usm_impl(
     sycl::queue& q,
@@ -5274,62 +5451,8 @@ inline void matvec_iq1_s_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 50;
-    constexpr int QK_K = 256;
-    // IQ1_S delta from rustllama-gguf::dequant::IQ1S_DELTA.
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs = blk + 2;       // 32 bytes
-                    const uint8_t* qh_bytes = blk + 34; // 16 bytes
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const uint16_t qh =
-                            static_cast<uint16_t>(qh_bytes[ib32 * 2])
-                            | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
-                        const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
-                        const float delta = (qh & 0x8000)
-                            ? (-IQ1S_DELTA)
-                            : (IQ1S_DELTA);
-                        const int x_off = x_base + ib32 * 32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint32_t idx =
-                                static_cast<std::uint32_t>(qs[ib32 * 4 + l])
-                                | ((static_cast<std::uint32_t>(qh >> (3 * l)) & 7u) << 8);
-                            const std::uint64_t grid_bits =
-                                rsl::IQ1S_GRID_SYCL[idx];
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::int8_t gi = static_cast<std::int8_t>(
-                                    (grid_bits >> (j * 8)) & 0xFFu);
-                                acc += dl
-                                     * (static_cast<float>(gi) + delta)
-                                     * x_usm[x_off + l * 8 + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1S>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -5375,79 +5498,9 @@ inline void matvec_iq1_s_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 50;
-    constexpr int QK_K = 256;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * BLOCK_BYTES;
-                    const uint8_t* u_blk = u_row + b * BLOCK_BYTES;
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[0])
-                                                   | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[0])
-                                                   | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const uint8_t* g_qs = g_blk + 2;
-                    const uint8_t* g_qh_bytes = g_blk + 34;
-                    const uint8_t* u_qs = u_blk + 2;
-                    const uint8_t* u_qh_bytes = u_blk + 34;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const uint16_t g_qh =
-                            static_cast<uint16_t>(g_qh_bytes[ib32 * 2])
-                            | (static_cast<uint16_t>(g_qh_bytes[ib32 * 2 + 1]) << 8);
-                        const uint16_t u_qh =
-                            static_cast<uint16_t>(u_qh_bytes[ib32 * 2])
-                            | (static_cast<uint16_t>(u_qh_bytes[ib32 * 2 + 1]) << 8);
-                        const float g_dl = g_d * (2.0f * static_cast<float>((g_qh >> 12) & 7) + 1.0f);
-                        const float u_dl = u_d * (2.0f * static_cast<float>((u_qh >> 12) & 7) + 1.0f);
-                        const float g_delta = (g_qh & 0x8000)
-                            ? (-IQ1S_DELTA) : (IQ1S_DELTA);
-                        const float u_delta = (u_qh & 0x8000)
-                            ? (-IQ1S_DELTA) : (IQ1S_DELTA);
-                        const int x_off = x_base + ib32 * 32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint32_t g_idx =
-                                static_cast<std::uint32_t>(g_qs[ib32 * 4 + l])
-                                | ((static_cast<std::uint32_t>(g_qh >> (3 * l)) & 7u) << 8);
-                            const std::uint32_t u_idx =
-                                static_cast<std::uint32_t>(u_qs[ib32 * 4 + l])
-                                | ((static_cast<std::uint32_t>(u_qh >> (3 * l)) & 7u) << 8);
-                            const std::uint64_t g_grid_bits = rsl::IQ1S_GRID_SYCL[g_idx];
-                            const std::uint64_t u_grid_bits = rsl::IQ1S_GRID_SYCL[u_idx];
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const float xv = x_usm[x_off + l * 8 + j];
-                                const std::int8_t g_gi = static_cast<std::int8_t>(
-                                    (g_grid_bits >> (j * 8)) & 0xFFu);
-                                const std::int8_t u_gi = static_cast<std::int8_t>(
-                                    (u_grid_bits >> (j * 8)) & 0xFFu);
-                                gate_acc += g_dl * (static_cast<float>(g_gi) + g_delta) * xv;
-                                up_acc   += u_dl * (static_cast<float>(u_gi) + u_delta) * xv;
-                            }
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1S>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
+                                  up_out_usm, M, K, true);
 }
 extern "C" {
 
@@ -5486,6 +5539,7 @@ void rsl_matvec_iq1_s_gate_up_fused_usm(rsl_stream* s,
 // activations (`x_usm` is `[N × K]`) and writing to `out_usm[n*M+m]`.
 // Replaces the CPU-rayon fallback in `try_matvec_tensor_batched_usm_f32`
 // for IQ1_S, closing the GPU-decode/CPU-prefill asymmetry.
+// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ1S>`).
 template <std::size_t LWS_T>
 inline void matvec_iq1_s_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -5493,65 +5547,8 @@ inline void matvec_iq1_s_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 50;
-    constexpr int QK_K = 256;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs = blk + 2;
-                    const uint8_t* qh_bytes = blk + 34;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const uint16_t qh =
-                            static_cast<uint16_t>(qh_bytes[ib32 * 2])
-                            | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
-                        const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
-                        const float delta = (qh & 0x8000)
-                            ? (-IQ1S_DELTA)
-                            : (IQ1S_DELTA);
-                        const int x_off = x_base + ib32 * 32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint32_t idx =
-                                static_cast<std::uint32_t>(qs[ib32 * 4 + l])
-                                | ((static_cast<std::uint32_t>(qh >> (3 * l)) & 7u) << 8);
-                            const std::uint64_t grid_bits =
-                                rsl::IQ1S_GRID_SYCL[idx];
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::int8_t gi = static_cast<std::int8_t>(
-                                    (grid_bits >> (j * 8)) & 0xFFu);
-                                acc += dl
-                                     * (static_cast<float>(gi) + delta)
-                                     * x_row[x_off + l * 8 + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqIQ1S>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -5603,6 +5600,7 @@ void rsl_matvec_iq1_s_packed_f32_batched_usm(rsl_stream* s,
 //
 // One thread per output row — matches the IQ1_S kernel topology.
 
+// The sub-group kernel (`RslMmvqGen<RslDeqIQ2XXS>`).
 template <std::size_t LWS_T>
 inline void matvec_iq2_xxs_packed_f32_usm_impl(
     sycl::queue& q,
@@ -5610,69 +5608,8 @@ inline void matvec_iq2_xxs_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 66;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs = blk + 2;  // 64 bytes
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint32_t aux0 =
-                            static_cast<std::uint32_t>(qs[8 * ib32])
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 3]) << 24);
-                        const std::uint32_t aux1 =
-                            static_cast<std::uint32_t>(qs[8 * ib32 + 4])
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 5]) << 8)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 6]) << 16)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 7]) << 24);
-                        const float db =
-                            d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t grid_idx =
-                                (aux0 >> (8 * l)) & 0xFFu;
-                            const std::uint64_t grid_bits =
-                                rsl::IQ2XXS_GRID_SYCL[grid_idx];
-                            const std::uint8_t signs =
-                                rsl::KSIGNS_IQ2XS_SYCL[(aux1 >> (7 * l)) & 127u];
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::uint8_t gi =
-                                    static_cast<std::uint8_t>(
-                                        (grid_bits >> (j * 8)) & 0xFFu);
-                                const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(gi)
-                                     * s
-                                     * x_usm[x_off + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XXS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -5717,86 +5654,9 @@ inline void matvec_iq2_xxs_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 66;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * BLOCK_BYTES;
-                    const uint8_t* u_blk = u_row + b * BLOCK_BYTES;
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[0])
-                                                   | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[0])
-                                                   | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const uint8_t* g_qs = g_blk + 2;
-                    const uint8_t* u_qs = u_blk + 2;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint32_t g_aux0 =
-                            static_cast<std::uint32_t>(g_qs[8 * ib32])
-                            | (static_cast<std::uint32_t>(g_qs[8 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(g_qs[8 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(g_qs[8 * ib32 + 3]) << 24);
-                        const std::uint32_t g_aux1 =
-                            static_cast<std::uint32_t>(g_qs[8 * ib32 + 4])
-                            | (static_cast<std::uint32_t>(g_qs[8 * ib32 + 5]) << 8)
-                            | (static_cast<std::uint32_t>(g_qs[8 * ib32 + 6]) << 16)
-                            | (static_cast<std::uint32_t>(g_qs[8 * ib32 + 7]) << 24);
-                        const std::uint32_t u_aux0 =
-                            static_cast<std::uint32_t>(u_qs[8 * ib32])
-                            | (static_cast<std::uint32_t>(u_qs[8 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(u_qs[8 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(u_qs[8 * ib32 + 3]) << 24);
-                        const std::uint32_t u_aux1 =
-                            static_cast<std::uint32_t>(u_qs[8 * ib32 + 4])
-                            | (static_cast<std::uint32_t>(u_qs[8 * ib32 + 5]) << 8)
-                            | (static_cast<std::uint32_t>(u_qs[8 * ib32 + 6]) << 16)
-                            | (static_cast<std::uint32_t>(u_qs[8 * ib32 + 7]) << 24);
-                        const float g_db = g_d * (0.5f + static_cast<float>(g_aux1 >> 28)) * 0.25f;
-                        const float u_db = u_d * (0.5f + static_cast<float>(u_aux1 >> 28)) * 0.25f;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t g_grid_idx = (g_aux0 >> (8 * l)) & 0xFFu;
-                            const std::size_t u_grid_idx = (u_aux0 >> (8 * l)) & 0xFFu;
-                            const std::uint64_t g_grid_bits = rsl::IQ2XXS_GRID_SYCL[g_grid_idx];
-                            const std::uint64_t u_grid_bits = rsl::IQ2XXS_GRID_SYCL[u_grid_idx];
-                            const std::uint8_t g_signs = rsl::KSIGNS_IQ2XS_SYCL[(g_aux1 >> (7 * l)) & 127u];
-                            const std::uint8_t u_signs = rsl::KSIGNS_IQ2XS_SYCL[(u_aux1 >> (7 * l)) & 127u];
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const float xv = x_usm[x_off + j];
-                                const std::uint8_t g_gi =
-                                    static_cast<std::uint8_t>((g_grid_bits >> (j * 8)) & 0xFFu);
-                                const std::uint8_t u_gi =
-                                    static_cast<std::uint8_t>((u_grid_bits >> (j * 8)) & 0xFFu);
-                                const float g_s = (g_signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                const float u_s = (u_signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                gate_acc += g_db * static_cast<float>(g_gi) * g_s * xv;
-                                up_acc   += u_db * static_cast<float>(u_gi) * u_s * xv;
-                            }
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XXS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
+                                  up_out_usm, M, K, true);
 }
 extern "C" {
 
@@ -5832,6 +5692,7 @@ void rsl_matvec_iq2_xxs_gate_up_fused_usm(rsl_stream* s,
 
 // Batched IQ2_XXS packed-USM matvec. See `matvec_iq2_xxs_packed_f32_usm_impl`
 // for the per-block math; this variant iterates over N input rows.
+// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ2XXS>`).
 template <std::size_t LWS_T>
 inline void matvec_iq2_xxs_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -5839,73 +5700,8 @@ inline void matvec_iq2_xxs_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 66;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs = blk + 2;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint32_t aux0 =
-                            static_cast<std::uint32_t>(qs[8 * ib32])
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 3]) << 24);
-                        const std::uint32_t aux1 =
-                            static_cast<std::uint32_t>(qs[8 * ib32 + 4])
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 5]) << 8)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 6]) << 16)
-                            | (static_cast<std::uint32_t>(qs[8 * ib32 + 7]) << 24);
-                        const float db =
-                            d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t grid_idx =
-                                (aux0 >> (8 * l)) & 0xFFu;
-                            const std::uint64_t grid_bits =
-                                rsl::IQ2XXS_GRID_SYCL[grid_idx];
-                            const std::uint8_t signs =
-                                rsl::KSIGNS_IQ2XS_SYCL[(aux1 >> (7 * l)) & 127u];
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::uint8_t gi =
-                                    static_cast<std::uint8_t>(
-                                        (grid_bits >> (j * 8)) & 0xFFu);
-                                const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(gi)
-                                     * s
-                                     * x_row[x_off + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqIQ2XXS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -5961,6 +5757,7 @@ void rsl_matvec_iq2_xxs_packed_f32_batched_usm(rsl_stream* s,
 //
 // One thread per output row — matches the IQ1_S kernel topology.
 
+// The sub-group kernel (`RslMmvqGen<RslDeqIQ1M>`).
 template <std::size_t LWS_T>
 inline void matvec_iq1_m_packed_f32_usm_impl(
     sycl::queue& q,
@@ -5968,96 +5765,8 @@ inline void matvec_iq1_m_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 56;
-    constexpr int QK_K = 256;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    const uint8_t* qs = blk;             // 32 bytes
-                    const uint8_t* qh = blk + 32;        // 16 bytes
-                    const uint8_t* sc_bytes = blk + 48;  // 8 bytes
-                    std::uint16_t sc[4];
-                    for (int ii = 0; ii < 4; ++ii) {
-                        sc[ii] = static_cast<std::uint16_t>(sc_bytes[ii * 2])
-                            | (static_cast<std::uint16_t>(sc_bytes[ii * 2 + 1]) << 8);
-                    }
-                    const std::uint16_t d_bits =
-                        (std::uint16_t)((sc[0] >> 12)
-                        | ((sc[1] >> 8) & 0x00F0u)
-                        | ((sc[2] >> 4) & 0x0F00u)
-                        | (sc[3] & 0xF000u));
-                    const float d = bits_to_f32(d_bits);
-                    const int x_base = b * QK_K;
-                    int x_off = 0;
-                    for (int ib = 0; ib < 8; ++ib) {
-                        const std::uint16_t s_word = sc[ib / 2];
-                        const int shift0 = 6 * (ib % 2);
-                        const int shift1 = 6 * (ib % 2) + 3;
-                        const float dl1 =
-                            d * (2.0f * static_cast<float>((s_word >> shift0) & 0x7u) + 1.0f);
-                        const float dl2 =
-                            d * (2.0f * static_cast<float>((s_word >> shift1) & 0x7u) + 1.0f);
-                        const std::uint8_t qh0 = qh[ib * 2];
-                        const std::uint8_t qh1 = qh[ib * 2 + 1];
-                        const float delta_l[4] = {
-                            (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                        };
-                        const std::size_t idx_l[4] = {
-                            static_cast<std::size_t>(qs[ib * 4 + 0])
-                                | (static_cast<std::size_t>(qh0 & 0x07u) << 8),
-                            static_cast<std::size_t>(qs[ib * 4 + 1])
-                                | (static_cast<std::size_t>((qh0 >> 4) & 0x07u) << 8),
-                            static_cast<std::size_t>(qs[ib * 4 + 2])
-                                | (static_cast<std::size_t>(qh1 & 0x07u) << 8),
-                            static_cast<std::size_t>(qs[ib * 4 + 3])
-                                | (static_cast<std::size_t>((qh1 >> 4) & 0x07u) << 8),
-                        };
-                        const float dl_l[4] = { dl1, dl1, dl2, dl2 };
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint64_t grid_bits = rsl::IQ1S_GRID_SYCL[idx_l[l]];
-                            const float dl = dl_l[l];
-                            const float delta_val = delta_l[l];
-                            // Match the CPU AVX-512 reduction shape:
-                            //   val = dl * gi + dl_delta  (FMA-friendly)
-                            //   acc = acc + val * x       (compiler-FMA-able)
-                            // Pre-computing dl_delta outside the j loop and
-                            // splitting val from the x-multiply ensures the
-                            // compiler can emit `mad.f32` and matches CPU FP
-                            // precision. The prior `dl*(gi+delta)*x` shape
-                            // accumulated ~0.02 error vs CPU AVX-512.
-                            const float dl_delta = dl * delta_val;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::int8_t gi = static_cast<std::int8_t>(
-                                    (grid_bits >> (j * 8)) & 0xFFu);
-                                const float val = dl * static_cast<float>(gi) + dl_delta;
-                                acc = acc + val * x_usm[x_base + x_off + 8 * l + j];
-                            }
-                        }
-                        x_off += 32;
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1M>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -6101,135 +5810,9 @@ inline void matvec_iq1_m_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 56;
-    constexpr int QK_K = 256;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * BLOCK_BYTES;
-                    const uint8_t* u_blk = u_row + b * BLOCK_BYTES;
-                    const uint8_t* g_qs = g_blk;
-                    const uint8_t* g_qh = g_blk + 32;
-                    const uint8_t* g_sc_bytes = g_blk + 48;
-                    const uint8_t* u_qs = u_blk;
-                    const uint8_t* u_qh = u_blk + 32;
-                    const uint8_t* u_sc_bytes = u_blk + 48;
-                    std::uint16_t g_sc[4], u_sc[4];
-                    for (int ii = 0; ii < 4; ++ii) {
-                        g_sc[ii] = static_cast<std::uint16_t>(g_sc_bytes[ii * 2])
-                            | (static_cast<std::uint16_t>(g_sc_bytes[ii * 2 + 1]) << 8);
-                        u_sc[ii] = static_cast<std::uint16_t>(u_sc_bytes[ii * 2])
-                            | (static_cast<std::uint16_t>(u_sc_bytes[ii * 2 + 1]) << 8);
-                    }
-                    const std::uint16_t g_d_bits =
-                        (std::uint16_t)((g_sc[0] >> 12)
-                        | ((g_sc[1] >> 8) & 0x00F0u)
-                        | ((g_sc[2] >> 4) & 0x0F00u)
-                        | (g_sc[3] & 0xF000u));
-                    const std::uint16_t u_d_bits =
-                        (std::uint16_t)((u_sc[0] >> 12)
-                        | ((u_sc[1] >> 8) & 0x00F0u)
-                        | ((u_sc[2] >> 4) & 0x0F00u)
-                        | (u_sc[3] & 0xF000u));
-                    const float g_d = bits_to_f32(g_d_bits);
-                    const float u_d = bits_to_f32(u_d_bits);
-                    const int x_base = b * QK_K;
-                    int x_off = 0;
-                    for (int ib = 0; ib < 8; ++ib) {
-                        const std::uint16_t g_s_word = g_sc[ib / 2];
-                        const std::uint16_t u_s_word = u_sc[ib / 2];
-                        const int shift0 = 6 * (ib % 2);
-                        const int shift1 = 6 * (ib % 2) + 3;
-                        const float g_dl1 =
-                            g_d * (2.0f * static_cast<float>((g_s_word >> shift0) & 0x7u) + 1.0f);
-                        const float g_dl2 =
-                            g_d * (2.0f * static_cast<float>((g_s_word >> shift1) & 0x7u) + 1.0f);
-                        const float u_dl1 =
-                            u_d * (2.0f * static_cast<float>((u_s_word >> shift0) & 0x7u) + 1.0f);
-                        const float u_dl2 =
-                            u_d * (2.0f * static_cast<float>((u_s_word >> shift1) & 0x7u) + 1.0f);
-                        const std::uint8_t g_qh0 = g_qh[ib * 2];
-                        const std::uint8_t g_qh1 = g_qh[ib * 2 + 1];
-                        const std::uint8_t u_qh0 = u_qh[ib * 2];
-                        const std::uint8_t u_qh1 = u_qh[ib * 2 + 1];
-                        const float g_delta_l[4] = {
-                            (g_qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (g_qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (g_qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (g_qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                        };
-                        const float u_delta_l[4] = {
-                            (u_qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (u_qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (u_qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (u_qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                        };
-                        const std::size_t g_idx_l[4] = {
-                            static_cast<std::size_t>(g_qs[ib * 4 + 0])
-                                | (static_cast<std::size_t>(g_qh0 & 0x07u) << 8),
-                            static_cast<std::size_t>(g_qs[ib * 4 + 1])
-                                | (static_cast<std::size_t>((g_qh0 >> 4) & 0x07u) << 8),
-                            static_cast<std::size_t>(g_qs[ib * 4 + 2])
-                                | (static_cast<std::size_t>(g_qh1 & 0x07u) << 8),
-                            static_cast<std::size_t>(g_qs[ib * 4 + 3])
-                                | (static_cast<std::size_t>((g_qh1 >> 4) & 0x07u) << 8),
-                        };
-                        const std::size_t u_idx_l[4] = {
-                            static_cast<std::size_t>(u_qs[ib * 4 + 0])
-                                | (static_cast<std::size_t>(u_qh0 & 0x07u) << 8),
-                            static_cast<std::size_t>(u_qs[ib * 4 + 1])
-                                | (static_cast<std::size_t>((u_qh0 >> 4) & 0x07u) << 8),
-                            static_cast<std::size_t>(u_qs[ib * 4 + 2])
-                                | (static_cast<std::size_t>(u_qh1 & 0x07u) << 8),
-                            static_cast<std::size_t>(u_qs[ib * 4 + 3])
-                                | (static_cast<std::size_t>((u_qh1 >> 4) & 0x07u) << 8),
-                        };
-                        const float g_dl_l[4] = { g_dl1, g_dl1, g_dl2, g_dl2 };
-                        const float u_dl_l[4] = { u_dl1, u_dl1, u_dl2, u_dl2 };
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint64_t g_grid_bits = rsl::IQ1S_GRID_SYCL[g_idx_l[l]];
-                            const std::uint64_t u_grid_bits = rsl::IQ1S_GRID_SYCL[u_idx_l[l]];
-                            const float g_dl = g_dl_l[l];
-                            const float u_dl = u_dl_l[l];
-                            const float g_dl_delta = g_dl * g_delta_l[l];
-                            const float u_dl_delta = u_dl * u_delta_l[l];
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const float xv = x_usm[x_base + x_off + 8 * l + j];
-                                const std::int8_t g_gi = static_cast<std::int8_t>(
-                                    (g_grid_bits >> (j * 8)) & 0xFFu);
-                                const std::int8_t u_gi = static_cast<std::int8_t>(
-                                    (u_grid_bits >> (j * 8)) & 0xFFu);
-                                const float g_val = g_dl * static_cast<float>(g_gi) + g_dl_delta;
-                                const float u_val = u_dl * static_cast<float>(u_gi) + u_dl_delta;
-                                gate_acc = gate_acc + g_val * xv;
-                                up_acc   = up_acc   + u_val * xv;
-                            }
-                        }
-                        x_off += 32;
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1M>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
+                                  up_out_usm, M, K, true);
 }
 extern "C" {
 
@@ -6265,6 +5848,7 @@ void rsl_matvec_iq1_m_gate_up_fused_usm(rsl_stream* s,
 
 // Batched IQ1_M packed-USM matvec. Same per-block math as the single-row
 // kernel above; iterates over N input rows.
+// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ1M>`).
 template <std::size_t LWS_T>
 inline void matvec_iq1_m_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -6272,93 +5856,8 @@ inline void matvec_iq1_m_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 56;
-    constexpr int QK_K = 256;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    const uint8_t* qs = blk;
-                    const uint8_t* qh = blk + 32;
-                    const uint8_t* sc_bytes = blk + 48;
-                    std::uint16_t sc[4];
-                    for (int ii = 0; ii < 4; ++ii) {
-                        sc[ii] = static_cast<std::uint16_t>(sc_bytes[ii * 2])
-                            | (static_cast<std::uint16_t>(sc_bytes[ii * 2 + 1]) << 8);
-                    }
-                    const std::uint16_t d_bits =
-                        (std::uint16_t)((sc[0] >> 12)
-                        | ((sc[1] >> 8) & 0x00F0u)
-                        | ((sc[2] >> 4) & 0x0F00u)
-                        | (sc[3] & 0xF000u));
-                    const float d = bits_to_f32(d_bits);
-                    const int x_base = b * QK_K;
-                    int x_off = 0;
-                    for (int ib = 0; ib < 8; ++ib) {
-                        const std::uint16_t s_word = sc[ib / 2];
-                        const int shift0 = 6 * (ib % 2);
-                        const int shift1 = 6 * (ib % 2) + 3;
-                        const float dl1 =
-                            d * (2.0f * static_cast<float>((s_word >> shift0) & 0x7u) + 1.0f);
-                        const float dl2 =
-                            d * (2.0f * static_cast<float>((s_word >> shift1) & 0x7u) + 1.0f);
-                        const std::uint8_t qh0 = qh[ib * 2];
-                        const std::uint8_t qh1 = qh[ib * 2 + 1];
-                        const float delta_l[4] = {
-                            (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                            (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                        };
-                        const std::size_t idx_l[4] = {
-                            static_cast<std::size_t>(qs[ib * 4 + 0])
-                                | (static_cast<std::size_t>(qh0 & 0x07u) << 8),
-                            static_cast<std::size_t>(qs[ib * 4 + 1])
-                                | (static_cast<std::size_t>((qh0 >> 4) & 0x07u) << 8),
-                            static_cast<std::size_t>(qs[ib * 4 + 2])
-                                | (static_cast<std::size_t>(qh1 & 0x07u) << 8),
-                            static_cast<std::size_t>(qs[ib * 4 + 3])
-                                | (static_cast<std::size_t>((qh1 >> 4) & 0x07u) << 8),
-                        };
-                        const float dl_l[4] = { dl1, dl1, dl2, dl2 };
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint64_t grid_bits = rsl::IQ1S_GRID_SYCL[idx_l[l]];
-                            const float dl = dl_l[l];
-                            const float delta_val = delta_l[l];
-                            // See single-row kernel for FMA-shape rationale.
-                            const float dl_delta = dl * delta_val;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::int8_t gi = static_cast<std::int8_t>(
-                                    (grid_bits >> (j * 8)) & 0xFFu);
-                                const float val = dl * static_cast<float>(gi) + dl_delta;
-                                acc = acc + val * x_row[x_base + x_off + 8 * l + j];
-                            }
-                        }
-                        x_off += 32;
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqIQ1M>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -6407,6 +5906,7 @@ void rsl_matvec_iq1_m_packed_f32_batched_usm(rsl_stream* s,
 //
 // One thread per output row — matches the IQ1_S/IQ2_XXS topology.
 
+// The sub-group kernel (`RslMmvqGen<RslDeqIQ2XS>`).
 template <std::size_t LWS_T>
 inline void matvec_iq2_xs_packed_f32_usm_impl(
     sycl::queue& q,
@@ -6414,70 +5914,8 @@ inline void matvec_iq2_xs_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 74;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs = blk + 2;          // 64 bytes
-                    const uint8_t* scales = blk + 2 + 64; // 8 bytes
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint8_t scale_byte = scales[ib32];
-                        const float db_lo =
-                            d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                        const float db_hi =
-                            d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                        const int base = 8 * ib32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint16_t q =
-                                static_cast<std::uint16_t>(qs[base + 2 * l])
-                                | (static_cast<std::uint16_t>(qs[base + 2 * l + 1]) << 8);
-                            const std::size_t grid_idx =
-                                static_cast<std::size_t>(q & 0x1FFu);
-                            const std::size_t sign_idx =
-                                static_cast<std::size_t>(q >> 9);
-                            const std::uint64_t grid_bits =
-                                rsl::IQ2XS_GRID_SYCL[grid_idx];
-                            const std::uint8_t signs =
-                                rsl::KSIGNS_IQ2XS_SYCL[sign_idx];
-                            const float db = (l < 2) ? db_lo : db_hi;
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::uint8_t gi =
-                                    static_cast<std::uint8_t>(
-                                        (grid_bits >> (j * 8)) & 0xFFu);
-                                const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(gi)
-                                     * s
-                                     * x_usm[x_off + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -6521,83 +5959,9 @@ inline void matvec_iq2_xs_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 74;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * BLOCK_BYTES;
-                    const uint8_t* u_blk = u_row + b * BLOCK_BYTES;
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[0])
-                                                   | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[0])
-                                                   | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const uint8_t* g_qs = g_blk + 2;
-                    const uint8_t* g_scales = g_blk + 2 + 64;
-                    const uint8_t* u_qs = u_blk + 2;
-                    const uint8_t* u_scales = u_blk + 2 + 64;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint8_t g_scale_byte = g_scales[ib32];
-                        const std::uint8_t u_scale_byte = u_scales[ib32];
-                        const float g_db_lo = g_d * (0.5f + static_cast<float>(g_scale_byte & 0x0Fu)) * 0.25f;
-                        const float g_db_hi = g_d * (0.5f + static_cast<float>(g_scale_byte >> 4)) * 0.25f;
-                        const float u_db_lo = u_d * (0.5f + static_cast<float>(u_scale_byte & 0x0Fu)) * 0.25f;
-                        const float u_db_hi = u_d * (0.5f + static_cast<float>(u_scale_byte >> 4)) * 0.25f;
-                        const int base = 8 * ib32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint16_t g_q =
-                                static_cast<std::uint16_t>(g_qs[base + 2 * l])
-                                | (static_cast<std::uint16_t>(g_qs[base + 2 * l + 1]) << 8);
-                            const std::uint16_t u_q =
-                                static_cast<std::uint16_t>(u_qs[base + 2 * l])
-                                | (static_cast<std::uint16_t>(u_qs[base + 2 * l + 1]) << 8);
-                            const std::size_t g_grid_idx = static_cast<std::size_t>(g_q & 0x1FFu);
-                            const std::size_t g_sign_idx = static_cast<std::size_t>(g_q >> 9);
-                            const std::size_t u_grid_idx = static_cast<std::size_t>(u_q & 0x1FFu);
-                            const std::size_t u_sign_idx = static_cast<std::size_t>(u_q >> 9);
-                            const std::uint64_t g_grid_bits = rsl::IQ2XS_GRID_SYCL[g_grid_idx];
-                            const std::uint64_t u_grid_bits = rsl::IQ2XS_GRID_SYCL[u_grid_idx];
-                            const std::uint8_t g_signs = rsl::KSIGNS_IQ2XS_SYCL[g_sign_idx];
-                            const std::uint8_t u_signs = rsl::KSIGNS_IQ2XS_SYCL[u_sign_idx];
-                            const float g_db = (l < 2) ? g_db_lo : g_db_hi;
-                            const float u_db = (l < 2) ? u_db_lo : u_db_hi;
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const float xv = x_usm[x_off + j];
-                                const std::uint8_t g_gi =
-                                    static_cast<std::uint8_t>((g_grid_bits >> (j * 8)) & 0xFFu);
-                                const std::uint8_t u_gi =
-                                    static_cast<std::uint8_t>((u_grid_bits >> (j * 8)) & 0xFFu);
-                                const float g_s = (g_signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                const float u_s = (u_signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                gate_acc += g_db * static_cast<float>(g_gi) * g_s * xv;
-                                up_acc   += u_db * static_cast<float>(u_gi) * u_s * xv;
-                            }
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
+                                  up_out_usm, M, K, true);
 }
 extern "C" {
 
@@ -6632,6 +5996,7 @@ void rsl_matvec_iq2_xs_gate_up_fused_usm(rsl_stream* s,
 }  // extern "C" — close before the IQ2_XS batched template
 
 // Batched IQ2_XS packed-USM matvec. Iterates over N input rows.
+// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ2XS>`).
 template <std::size_t LWS_T>
 inline void matvec_iq2_xs_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -6639,74 +6004,8 @@ inline void matvec_iq2_xs_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 74;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs = blk + 2;
-                    const uint8_t* scales = blk + 2 + 64;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint8_t scale_byte = scales[ib32];
-                        const float db_lo =
-                            d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                        const float db_hi =
-                            d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                        const int base = 8 * ib32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::uint16_t q =
-                                static_cast<std::uint16_t>(qs[base + 2 * l])
-                                | (static_cast<std::uint16_t>(qs[base + 2 * l + 1]) << 8);
-                            const std::size_t grid_idx =
-                                static_cast<std::size_t>(q & 0x1FFu);
-                            const std::size_t sign_idx =
-                                static_cast<std::size_t>(q >> 9);
-                            const std::uint64_t grid_bits =
-                                rsl::IQ2XS_GRID_SYCL[grid_idx];
-                            const std::uint8_t signs =
-                                rsl::KSIGNS_IQ2XS_SYCL[sign_idx];
-                            const float db = (l < 2) ? db_lo : db_hi;
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::uint8_t gi =
-                                    static_cast<std::uint8_t>(
-                                        (grid_bits >> (j * 8)) & 0xFFu);
-                                const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(gi)
-                                     * s
-                                     * x_row[x_off + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqIQ2XS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -6756,6 +6055,7 @@ void rsl_matvec_iq2_xs_packed_f32_batched_usm(rsl_stream* s,
 //
 // One thread per output row.
 
+// The sub-group kernel (`RslMmvqGen<RslDeqIQ2S>`).
 template <std::size_t LWS_T>
 inline void matvec_iq2_s_packed_f32_usm_impl(
     sycl::queue& q,
@@ -6763,69 +6063,8 @@ inline void matvec_iq2_s_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 82;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs_lo = blk + 2;            // 32 bytes
-                    const uint8_t* signs = blk + 2 + 32;       // 32 bytes
-                    const uint8_t* qh     = blk + 2 + 64;      // 8 bytes
-                    const uint8_t* scales = blk + 2 + 64 + 8;  // 8 bytes
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint8_t scale_byte = scales[ib32];
-                        const float db_lo =
-                            d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                        const float db_hi =
-                            d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                        const int qs_off = ib32 * 4;
-                        const std::uint8_t qh_byte = qh[ib32];
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t high_bits =
-                                (static_cast<std::size_t>(qh_byte) << (8 - 2 * l)) & 0x300u;
-                            const std::size_t grid_idx =
-                                static_cast<std::size_t>(qs_lo[qs_off + l]) | high_bits;
-                            const std::uint8_t sign_byte = signs[qs_off + l];
-                            const std::uint64_t grid_bits =
-                                rsl::IQ2S_GRID_SYCL[grid_idx];
-                            const float db = (l < 2) ? db_lo : db_hi;
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::uint8_t gi =
-                                    static_cast<std::uint8_t>(
-                                        (grid_bits >> (j * 8)) & 0xFFu);
-                                const float s = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(gi)
-                                     * s
-                                     * x_usm[x_off + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2S>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -6869,87 +6108,9 @@ inline void matvec_iq2_s_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 82;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * BLOCK_BYTES;
-                    const uint8_t* u_blk = u_row + b * BLOCK_BYTES;
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[0])
-                                                   | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[0])
-                                                   | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const uint8_t* g_qs_lo  = g_blk + 2;
-                    const uint8_t* g_signs  = g_blk + 2 + 32;
-                    const uint8_t* g_qh     = g_blk + 2 + 64;
-                    const uint8_t* g_scales = g_blk + 2 + 64 + 8;
-                    const uint8_t* u_qs_lo  = u_blk + 2;
-                    const uint8_t* u_signs  = u_blk + 2 + 32;
-                    const uint8_t* u_qh     = u_blk + 2 + 64;
-                    const uint8_t* u_scales = u_blk + 2 + 64 + 8;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint8_t g_scale_byte = g_scales[ib32];
-                        const std::uint8_t u_scale_byte = u_scales[ib32];
-                        const float g_db_lo = g_d * (0.5f + static_cast<float>(g_scale_byte & 0x0Fu)) * 0.25f;
-                        const float g_db_hi = g_d * (0.5f + static_cast<float>(g_scale_byte >> 4)) * 0.25f;
-                        const float u_db_lo = u_d * (0.5f + static_cast<float>(u_scale_byte & 0x0Fu)) * 0.25f;
-                        const float u_db_hi = u_d * (0.5f + static_cast<float>(u_scale_byte >> 4)) * 0.25f;
-                        const int qs_off = ib32 * 4;
-                        const std::uint8_t g_qh_byte = g_qh[ib32];
-                        const std::uint8_t u_qh_byte = u_qh[ib32];
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t g_high_bits =
-                                (static_cast<std::size_t>(g_qh_byte) << (8 - 2 * l)) & 0x300u;
-                            const std::size_t u_high_bits =
-                                (static_cast<std::size_t>(u_qh_byte) << (8 - 2 * l)) & 0x300u;
-                            const std::size_t g_grid_idx =
-                                static_cast<std::size_t>(g_qs_lo[qs_off + l]) | g_high_bits;
-                            const std::size_t u_grid_idx =
-                                static_cast<std::size_t>(u_qs_lo[qs_off + l]) | u_high_bits;
-                            const std::uint8_t g_sign_byte = g_signs[qs_off + l];
-                            const std::uint8_t u_sign_byte = u_signs[qs_off + l];
-                            const std::uint64_t g_grid_bits = rsl::IQ2S_GRID_SYCL[g_grid_idx];
-                            const std::uint64_t u_grid_bits = rsl::IQ2S_GRID_SYCL[u_grid_idx];
-                            const float g_db = (l < 2) ? g_db_lo : g_db_hi;
-                            const float u_db = (l < 2) ? u_db_lo : u_db_hi;
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const float xv = x_usm[x_off + j];
-                                const std::uint8_t g_gi =
-                                    static_cast<std::uint8_t>((g_grid_bits >> (j * 8)) & 0xFFu);
-                                const std::uint8_t u_gi =
-                                    static_cast<std::uint8_t>((u_grid_bits >> (j * 8)) & 0xFFu);
-                                const float g_s = (g_sign_byte & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                const float u_s = (u_sign_byte & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                gate_acc += g_db * static_cast<float>(g_gi) * g_s * xv;
-                                up_acc   += u_db * static_cast<float>(u_gi) * u_s * xv;
-                            }
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2S>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
+                                  up_out_usm, M, K, true);
 }
 extern "C" {
 
@@ -6984,6 +6145,7 @@ void rsl_matvec_iq2_s_gate_up_fused_usm(rsl_stream* s,
 }  // extern "C" — close before the IQ2_S batched template
 
 // Batched IQ2_S packed-USM matvec. Iterates over N input rows.
+// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ2S>`).
 template <std::size_t LWS_T>
 inline void matvec_iq2_s_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -6991,73 +6153,8 @@ inline void matvec_iq2_s_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 82;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs_lo = blk + 2;
-                    const uint8_t* signs = blk + 2 + 32;
-                    const uint8_t* qh     = blk + 2 + 64;
-                    const uint8_t* scales = blk + 2 + 64 + 8;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint8_t scale_byte = scales[ib32];
-                        const float db_lo =
-                            d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                        const float db_hi =
-                            d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                        const int qs_off = ib32 * 4;
-                        const std::uint8_t qh_byte = qh[ib32];
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t high_bits =
-                                (static_cast<std::size_t>(qh_byte) << (8 - 2 * l)) & 0x300u;
-                            const std::size_t grid_idx =
-                                static_cast<std::size_t>(qs_lo[qs_off + l]) | high_bits;
-                            const std::uint8_t sign_byte = signs[qs_off + l];
-                            const std::uint64_t grid_bits =
-                                rsl::IQ2S_GRID_SYCL[grid_idx];
-                            const float db = (l < 2) ? db_lo : db_hi;
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 8; ++j) {
-                                const std::uint8_t gi =
-                                    static_cast<std::uint8_t>(
-                                        (grid_bits >> (j * 8)) & 0xFFu);
-                                const float s = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(gi)
-                                     * s
-                                     * x_row[x_off + j];
-                            }
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqIQ2S>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -7110,6 +6207,7 @@ void rsl_matvec_iq2_s_packed_f32_batched_usm(rsl_stream* s,
 //
 // One thread per output row.
 
+// The sub-group kernel (`RslMmvqGen<RslDeqIQ3XXS>`).
 template <std::size_t LWS_T>
 inline void matvec_iq3_xxs_packed_f32_usm_impl(
     sycl::queue& q,
@@ -7117,79 +6215,8 @@ inline void matvec_iq3_xxs_packed_f32_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 98;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs_grid = blk + 2;       // 64 bytes
-                    const uint8_t* qs_sas  = blk + 2 + 64;  // 32 bytes
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint32_t aux32 =
-                            static_cast<std::uint32_t>(qs_sas[4 * ib32])
-                            | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 3]) << 24);
-                        const float db =
-                            d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-                        const int qs_off = 8 * ib32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t g1_idx =
-                                static_cast<std::size_t>(qs_grid[qs_off + 2 * l]);
-                            const std::size_t g2_idx =
-                                static_cast<std::size_t>(qs_grid[qs_off + 2 * l + 1]);
-                            const std::uint32_t grid1_bits =
-                                rsl::IQ3XXS_GRID_SYCL[g1_idx];
-                            const std::uint32_t grid2_bits =
-                                rsl::IQ3XXS_GRID_SYCL[g2_idx];
-                            const std::uint8_t signs =
-                                rsl::KSIGNS_IQ2XS_SYCL[(aux32 >> (7 * l)) & 127u];
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const std::uint8_t g1 =
-                                    static_cast<std::uint8_t>(
-                                        (grid1_bits >> (j * 8)) & 0xFFu);
-                                const std::uint8_t g2 =
-                                    static_cast<std::uint8_t>(
-                                        (grid2_bits >> (j * 8)) & 0xFFu);
-                                const float s_lo = (signs & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                const float s_hi = (signs & rsl::KMASK_IQ2XS_SYCL[j + 4])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(g1)
-                                     * s_lo
-                                     * x_usm[x_off + j];
-                                acc += db
-                                     * static_cast<float>(g2)
-                                     * s_hi
-                                     * x_usm[x_off + j + 4];
-                            }
-                        }
-                    }
-                }
-                out_usm[m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ3XXS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
 }
 
 extern "C" {
@@ -7233,96 +6260,9 @@ inline void matvec_iq3_xxs_gate_up_fused_usm_impl(
     float* gate_out_usm,
     float* up_out_usm,
     int M, int K) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 98;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* gate_w_bytes = static_cast<const uint8_t*>(gate_w_bytes_usm);
-    const uint8_t* up_w_bytes   = static_cast<const uint8_t*>(up_w_bytes_usm);
-    const std::size_t global =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                if (m >= M) return;
-                const uint8_t* g_row = gate_w_bytes + m * bytes_per_row;
-                const uint8_t* u_row = up_w_bytes   + m * bytes_per_row;
-                float gate_acc = 0.0f;
-                float up_acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* g_blk = g_row + b * BLOCK_BYTES;
-                    const uint8_t* u_blk = u_row + b * BLOCK_BYTES;
-                    const float g_d = bits_to_f32(static_cast<uint16_t>(g_blk[0])
-                                                   | (static_cast<uint16_t>(g_blk[1]) << 8));
-                    const float u_d = bits_to_f32(static_cast<uint16_t>(u_blk[0])
-                                                   | (static_cast<uint16_t>(u_blk[1]) << 8));
-                    const uint8_t* g_qs_grid = g_blk + 2;
-                    const uint8_t* g_qs_sas  = g_blk + 2 + 64;
-                    const uint8_t* u_qs_grid = u_blk + 2;
-                    const uint8_t* u_qs_sas  = u_blk + 2 + 64;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint32_t g_aux32 =
-                            static_cast<std::uint32_t>(g_qs_sas[4 * ib32])
-                            | (static_cast<std::uint32_t>(g_qs_sas[4 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(g_qs_sas[4 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(g_qs_sas[4 * ib32 + 3]) << 24);
-                        const std::uint32_t u_aux32 =
-                            static_cast<std::uint32_t>(u_qs_sas[4 * ib32])
-                            | (static_cast<std::uint32_t>(u_qs_sas[4 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(u_qs_sas[4 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(u_qs_sas[4 * ib32 + 3]) << 24);
-                        const float g_db = g_d * (0.5f + static_cast<float>(g_aux32 >> 28)) * 0.5f;
-                        const float u_db = u_d * (0.5f + static_cast<float>(u_aux32 >> 28)) * 0.5f;
-                        const int qs_off = 8 * ib32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t g_g1_idx =
-                                static_cast<std::size_t>(g_qs_grid[qs_off + 2 * l]);
-                            const std::size_t g_g2_idx =
-                                static_cast<std::size_t>(g_qs_grid[qs_off + 2 * l + 1]);
-                            const std::size_t u_g1_idx =
-                                static_cast<std::size_t>(u_qs_grid[qs_off + 2 * l]);
-                            const std::size_t u_g2_idx =
-                                static_cast<std::size_t>(u_qs_grid[qs_off + 2 * l + 1]);
-                            const std::uint32_t g_grid1 = rsl::IQ3XXS_GRID_SYCL[g_g1_idx];
-                            const std::uint32_t g_grid2 = rsl::IQ3XXS_GRID_SYCL[g_g2_idx];
-                            const std::uint32_t u_grid1 = rsl::IQ3XXS_GRID_SYCL[u_g1_idx];
-                            const std::uint32_t u_grid2 = rsl::IQ3XXS_GRID_SYCL[u_g2_idx];
-                            const std::uint8_t g_signs = rsl::KSIGNS_IQ2XS_SYCL[(g_aux32 >> (7 * l)) & 127u];
-                            const std::uint8_t u_signs = rsl::KSIGNS_IQ2XS_SYCL[(u_aux32 >> (7 * l)) & 127u];
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const float xv_lo = x_usm[x_off + j];
-                                const float xv_hi = x_usm[x_off + j + 4];
-                                const std::uint8_t g_g1b =
-                                    static_cast<std::uint8_t>((g_grid1 >> (j * 8)) & 0xFFu);
-                                const std::uint8_t g_g2b =
-                                    static_cast<std::uint8_t>((g_grid2 >> (j * 8)) & 0xFFu);
-                                const std::uint8_t u_g1b =
-                                    static_cast<std::uint8_t>((u_grid1 >> (j * 8)) & 0xFFu);
-                                const std::uint8_t u_g2b =
-                                    static_cast<std::uint8_t>((u_grid2 >> (j * 8)) & 0xFFu);
-                                const float g_s_lo = (g_signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                const float g_s_hi = (g_signs & rsl::KMASK_IQ2XS_SYCL[j + 4]) ? -1.0f : 1.0f;
-                                const float u_s_lo = (u_signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                                const float u_s_hi = (u_signs & rsl::KMASK_IQ2XS_SYCL[j + 4]) ? -1.0f : 1.0f;
-                                gate_acc += g_db * static_cast<float>(g_g1b) * g_s_lo * xv_lo;
-                                gate_acc += g_db * static_cast<float>(g_g2b) * g_s_hi * xv_hi;
-                                up_acc   += u_db * static_cast<float>(u_g1b) * u_s_lo * xv_lo;
-                                up_acc   += u_db * static_cast<float>(u_g2b) * u_s_hi * xv_hi;
-                            }
-                        }
-                    }
-                }
-                gate_out_usm[m] = gate_acc;
-                up_out_usm[m] = up_acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_mmvq_run<RslMmvqGen<RslDeqIQ3XXS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
+                                  up_out_usm, M, K, true);
 }
 extern "C" {
 
@@ -7357,6 +6297,7 @@ void rsl_matvec_iq3_xxs_gate_up_fused_usm(rsl_stream* s,
 }  // extern "C" — close before the IQ3_XXS batched template
 
 // Batched IQ3_XXS packed-USM matvec. Iterates over N input rows.
+// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ3XXS>`).
 template <std::size_t LWS_T>
 inline void matvec_iq3_xxs_packed_f32_batched_usm_impl(
     sycl::queue& q,
@@ -7364,83 +6305,8 @@ inline void matvec_iq3_xxs_packed_f32_batched_usm_impl(
     const float* x_usm,
     float* out_usm,
     int M, int K, int N) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr int BLOCK_BYTES = 98;
-    constexpr int QK_K = 256;
-    const int blocks_per_row = K / QK_K;
-    const int bytes_per_row = blocks_per_row * BLOCK_BYTES;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    const std::size_t global_m =
-        ((static_cast<std::size_t>(M) + LWS - 1) / LWS) * LWS;
-    sycl::range<2> global(global_m, static_cast<std::size_t>(N));
-    sycl::range<2> local(LWS, 1);
-    q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<2>(global, local),
-            [=](sycl::nd_item<2> it) {
-                const int m = static_cast<int>(it.get_global_id(0));
-                const int n = static_cast<int>(it.get_global_id(1));
-                if (m >= M || n >= N) return;
-                const uint8_t* row = w_bytes + m * bytes_per_row;
-                const float* x_row = x_usm + n * K;
-                float acc = 0.0f;
-                for (int b = 0; b < blocks_per_row; ++b) {
-                    const uint8_t* blk = row + b * BLOCK_BYTES;
-                    uint16_t d_bits = static_cast<uint16_t>(blk[0])
-                                      | (static_cast<uint16_t>(blk[1]) << 8);
-                    const float d = bits_to_f32(d_bits);
-                    const uint8_t* qs_grid = blk + 2;
-                    const uint8_t* qs_sas  = blk + 2 + 64;
-                    const int x_base = b * QK_K;
-                    for (int ib32 = 0; ib32 < 8; ++ib32) {
-                        const std::uint32_t aux32 =
-                            static_cast<std::uint32_t>(qs_sas[4 * ib32])
-                            | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 1]) << 8)
-                            | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 2]) << 16)
-                            | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 3]) << 24);
-                        const float db =
-                            d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-                        const int qs_off = 8 * ib32;
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const std::size_t g1_idx =
-                                static_cast<std::size_t>(qs_grid[qs_off + 2 * l]);
-                            const std::size_t g2_idx =
-                                static_cast<std::size_t>(qs_grid[qs_off + 2 * l + 1]);
-                            const std::uint32_t grid1_bits =
-                                rsl::IQ3XXS_GRID_SYCL[g1_idx];
-                            const std::uint32_t grid2_bits =
-                                rsl::IQ3XXS_GRID_SYCL[g2_idx];
-                            const std::uint8_t signs =
-                                rsl::KSIGNS_IQ2XS_SYCL[(aux32 >> (7 * l)) & 127u];
-                            const int x_off = x_base + ib32 * 32 + l * 8;
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const std::uint8_t g1 =
-                                    static_cast<std::uint8_t>(
-                                        (grid1_bits >> (j * 8)) & 0xFFu);
-                                const std::uint8_t g2 =
-                                    static_cast<std::uint8_t>(
-                                        (grid2_bits >> (j * 8)) & 0xFFu);
-                                const float s_lo = (signs & rsl::KMASK_IQ2XS_SYCL[j])
-                                    ? -1.0f : 1.0f;
-                                const float s_hi = (signs & rsl::KMASK_IQ2XS_SYCL[j + 4])
-                                    ? -1.0f : 1.0f;
-                                acc += db
-                                     * static_cast<float>(g1)
-                                     * s_lo
-                                     * x_row[x_off + j];
-                                acc += db
-                                     * static_cast<float>(g2)
-                                     * s_hi
-                                     * x_row[x_off + j + 4];
-                            }
-                        }
-                    }
-                }
-                out_usm[n * M + m] = acc;
-            });
-    }).wait();
+    (void)LWS_T;
+    rsl_gemm_tiled<RslDeqIQ3XXS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
 }
 
 extern "C" {
@@ -13066,26 +11932,10 @@ constexpr float kNvfp4Codebook[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
-// FP8 E4M3 → f32. Mirrors the CPU implementation exactly so the
-// per-block scales decode bit-identically.
-inline float e4m3_to_f32_dev(uint8_t b) {
-    const bool sign = (b & 0x80) != 0;
-    const uint8_t exp = (b >> 3) & 0x0F;
-    const uint8_t mant = b & 0x07;
-    if (exp == 0x0F && mant == 0x07) {
-        // NaN — propagate. SYCL math handles NaN propagation natively.
-        return sycl::nan(0u);
-    }
-    float val;
-    if (exp == 0) {
-        val = static_cast<float>(mant) * (1.0f / 512.0f);
-    } else {
-        const float m = 1.0f + static_cast<float>(mant) / 8.0f;
-        const int e = static_cast<int>(exp) - 7;
-        val = m * sycl::native::powr(2.0f, static_cast<float>(e));
-    }
-    return sign ? -val : val;
-}
+// FP8 E4M3 → f32 for the NVFP4 block scales: the one decoder, `rsl_mx_e4m3_to_f32`.
+// (This one had computed 2^e by `native::powr`, which is not exact — the scales could
+// differ from the CPU reference's in the last bits.)
+inline float e4m3_to_f32_dev(uint8_t b) { return rsl_mx_e4m3_to_f32(b); }
 
 }  // namespace
 
@@ -13645,6 +12495,129 @@ static inline sycl::event rsl_flash_decode_split_submit(
     });
 }
 
+
+// The TILED form (CUDA's `RUSTLLAMA_DECODE_F16_TILE` design, on a sub-group of 16): a
+// sub-group takes 4 positions a step — their 4 partial dots reduced together in ONE
+// transposed butterfly (each lane ends holding one position's full dot: 5 shuffles for the
+// four, where four `reduce_over_group`s took 16 and each position waited on its own), then
+// broadcast; one rescale a step, not a position. A work-group is one KV head's whole query
+// group (a sub-group a head, the split the same), so the group's K / V rows are read at
+// the same time and come from L1 after the first head — the per-head launch read them once
+// per head, n_split work-groups apart. RUSTLLAMA_SYCL_DECODE_TILE=0 = the form above.
+static bool rsl_sycl_decode_tile() {
+    static const bool on = [] {
+        const char* e = std::getenv("RUSTLLAMA_SYCL_DECODE_TILE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+template <int DPL>
+static inline sycl::event rsl_flash_decode_tiled_submit(
+    sycl::queue& q, const float* q_in, const uint16_t* k_mir, const uint16_t* v_mir,
+    float* out, float* part, int n_heads, int n_gqa, int head_dim, int max_ctx,
+    int t_start, int kv_len, int per, int n_split, float scale, float softcap) {
+    constexpr int P = 4;  // positions a step
+    const int n_kv = n_heads / n_gqa;
+    const int wg = 16 * n_gqa;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(n_kv) * n_split * wg),
+                              sycl::range<1>(wg)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int g = static_cast<int>(it.get_group(0));
+            const int kv_h = g / n_split;
+            const int sp = g % n_split;
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int hh = kv_h * n_gqa + lid / 16;
+            const int lane = lid % 16;
+            const int d0 = lane * DPL;
+            float qv[DPL], acc[DPL];
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) {
+                qv[i] = q_in[hh * head_dim + d0 + i];
+                acc[i] = 0.0f;
+            }
+            const int t0 = t_start + sp * per;
+            const int t1 = (t0 + per < kv_len) ? (t0 + per) : kv_len;
+            const std::size_t hb = static_cast<std::size_t>(kv_h) * max_ctx;
+            const bool hi8 = (lane & 8) != 0, hi4 = (lane & 4) != 0;
+            float m = -INFINITY;
+            float l = 0.0f;
+            for (int tb = t0; tb < t1; tb += P) {
+                // past t1 a step re-reads row t1 − 1 (a live row: the mirror past the window
+                // is not written) and its weight is 0
+                float sv[P];
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const int t = (tb + p < t1) ? (tb + p) : (t1 - 1);
+                    const uint16_t* kr = k_mir + (hb + t) * head_dim + d0;
+                    float pd = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < DPL; ++i) pd += qv[i] * bits_to_f32(kr[i]);
+                    sv[p] = pd;
+                }
+                // transposed butterfly: lanes with bit 8 keep positions 2, 3, the rest 0, 1;
+                // then bit 4 halves again — lane L holds position L >> 2's sum over 4 lanes,
+                // and two plain steps finish it
+                {
+                    const float s0 = sycl::permute_group_by_xor(sg, hi8 ? sv[0] : sv[2], 8);
+                    const float s1 = sycl::permute_group_by_xor(sg, hi8 ? sv[1] : sv[3], 8);
+                    sv[0] = (hi8 ? sv[2] : sv[0]) + s0;
+                    sv[1] = (hi8 ? sv[3] : sv[1]) + s1;
+                    const float s2 = sycl::permute_group_by_xor(sg, hi4 ? sv[0] : sv[1], 4);
+                    sv[0] = (hi4 ? sv[1] : sv[0]) + s2;
+                    sv[0] += sycl::permute_group_by_xor(sg, sv[0], 2);
+                    sv[0] += sycl::permute_group_by_xor(sg, sv[0], 1);
+                }
+                float sc[P];
+                float mstep = -INFINITY;
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    float v = sycl::select_from_group(sg, sv[0], 4 * p) * scale;
+                    if (softcap > 0.0f) v = softcap * sycl::tanh(v / softcap);
+                    sc[p] = v;
+                    if (tb + p < t1) mstep = sycl::fmax(mstep, v);
+                }
+                const float m_new = sycl::fmax(m, mstep);
+                const float rescale = sycl::isfinite(m) ? sycl::exp(m - m_new) : 0.0f;
+                float e[P];
+                float es = 0.0f;
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    e[p] = (tb + p < t1) ? sycl::exp(sc[p] - m_new) : 0.0f;
+                    es += e[p];
+                }
+                l = l * rescale + es;
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) acc[i] *= rescale;
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const int t = (tb + p < t1) ? (tb + p) : (t1 - 1);
+                    const uint16_t* vr = v_mir + (hb + t) * head_dim + d0;
+#pragma unroll
+                    for (int i = 0; i < DPL; ++i) acc[i] += e[p] * bits_to_f32(vr[i]);
+                }
+                m = m_new;
+            }
+            if (n_split == 1) {
+                const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) out[hh * head_dim + d0 + i] = acc[i] * inv_l;
+            } else {
+                float* pp = part + (static_cast<std::size_t>(hh) * n_split + sp) * (head_dim + 2);
+                if (lane == 0) {
+                    pp[0] = m;
+                    pp[1] = l;
+                }
+#pragma unroll
+                for (int i = 0; i < DPL; ++i) pp[2 + d0 + i] = acc[i];
+            }
+        });
+    });
+}
+
 // Returns false (nothing submitted) for a head_dim the sub-group layout does not take
 // (head_dim % 16 != 0 or > 256) — the caller then declines the block.
 static inline bool rsl_flash_decode_f32q_f16kv_nowait(
@@ -13661,12 +12634,19 @@ static inline bool rsl_flash_decode_f32q_f16kv_nowait(
     if (n_split > RSL_FD_MAX_SPLIT) n_split = RSL_FD_MAX_SPLIT;
     const int per = (span + n_split - 1) / n_split;
     n_split = (span + per - 1) / per;
+    // a query group of at most 16 heads a work-group (256 work-items)
+    const bool tile = rsl_sycl_decode_tile() && n_gqa <= 16 && n_heads % n_kv_heads == 0;
     switch (head_dim / 16) {
 #define RSL_FD_CASE(D)                                                                      \
         case D:                                                                             \
-            rsl_flash_decode_split_submit<D>(q, q_in, k_mir, v_mir, out, part, n_heads,     \
-                                             n_gqa, head_dim, max_ctx, t_start, kv_len,     \
-                                             per, n_split, scale, softcap);                 \
+            if (tile)                                                                       \
+                rsl_flash_decode_tiled_submit<D>(q, q_in, k_mir, v_mir, out, part, n_heads, \
+                                                 n_gqa, head_dim, max_ctx, t_start, kv_len, \
+                                                 per, n_split, scale, softcap);             \
+            else                                                                            \
+                rsl_flash_decode_split_submit<D>(q, q_in, k_mir, v_mir, out, part, n_heads, \
+                                                 n_gqa, head_dim, max_ctx, t_start, kv_len, \
+                                                 per, n_split, scale, softcap);             \
             break;
         RSL_FD_CASE(4) RSL_FD_CASE(5) RSL_FD_CASE(6) RSL_FD_CASE(7) RSL_FD_CASE(8)
         RSL_FD_CASE(16)
@@ -13742,45 +12722,58 @@ static inline sycl::event rsl_add_f32_nowait(
 }
 
 // The decode / prefill blocks' weight formats, by the code the Rust side passes
-// (`sycl_block_weight_kind`): 0 Q4_K, 1 Q8_0, 2 Q6_K, 3 Q4_0, 4 Q4_1, 5 Q5_0, 6 Q5_1,
-// 7 IQ4_NL, 8 IQ4_XS, 9 Q5_K, 10 Q3_K, 11 Q2_K, 12 IQ3_S. `f(RslTag<T>{})` with the format's
+// (`sycl_block_weight_kind`): the `RSL_FMT_*` codes of rsl_formats.h (generated from
+// rustllama-kernels-common's BlockFmt — one numbering for every backend), Q4_K .. IQ1_M
+// here. `f(RslTag<T>{})` with the format's
 // sub-group matvec (`_mmvq`) or GEMM dequant (`_deq`); false for an unknown code.
 template <typename T> struct RslTag { using type = T; };
 template <typename Fn>
 static inline bool rsl_block_kind_mmvq(int kind, Fn&& f) {
     switch (kind) {
-        case 0: f(RslTag<RslMmvqQ4K>{}); return true;
-        case 1: f(RslTag<RslMmvqQ80>{}); return true;
-        case 2: f(RslTag<RslMmvqQ6K>{}); return true;
-        case 3: f(RslTag<RslMmvqGen<RslLaneQ40>>{}); return true;
-        case 4: f(RslTag<RslMmvqGen<RslDeqQ41>>{}); return true;
-        case 5: f(RslTag<RslMmvqGen<RslDeqQ50>>{}); return true;
-        case 6: f(RslTag<RslMmvqGen<RslDeqQ51>>{}); return true;
-        case 7: f(RslTag<RslMmvqGen<RslDeqIQ4NL>>{}); return true;
-        case 8: f(RslTag<RslMmvqGen<RslDeqIQ4XS>>{}); return true;
-        case 9: f(RslTag<RslMmvqGen<RslLaneQ5K>>{}); return true;
-        case 10: f(RslTag<RslMmvqGen<RslDeqQ3K>>{}); return true;
-        case 11: f(RslTag<RslMmvqGen<RslDeqQ2K>>{}); return true;
-        case 12: f(RslTag<RslMmvqGen<RslDeqIQ3S>>{}); return true;
+        case RSL_FMT_Q4_K: f(RslTag<RslMmvqQ4K>{}); return true;
+        case RSL_FMT_Q8_0: f(RslTag<RslMmvqQ80>{}); return true;
+        case RSL_FMT_Q6_K: f(RslTag<RslMmvqQ6K>{}); return true;
+        case RSL_FMT_Q4_0: f(RslTag<RslMmvqGen<RslLaneQ40>>{}); return true;
+        case RSL_FMT_Q4_1: f(RslTag<RslMmvqGen<RslDeqQ41>>{}); return true;
+        case RSL_FMT_Q5_0: f(RslTag<RslMmvqGen<RslDeqQ50>>{}); return true;
+        case RSL_FMT_Q5_1: f(RslTag<RslMmvqGen<RslDeqQ51>>{}); return true;
+        case RSL_FMT_IQ4_NL: f(RslTag<RslMmvqGen<RslDeqIQ4NL>>{}); return true;
+        case RSL_FMT_IQ4_XS: f(RslTag<RslMmvqGen<RslDeqIQ4XS>>{}); return true;
+        case RSL_FMT_Q5_K: f(RslTag<RslMmvqGen<RslLaneQ5K>>{}); return true;
+        case RSL_FMT_Q3_K: f(RslTag<RslMmvqGen<RslDeqQ3K>>{}); return true;
+        case RSL_FMT_Q2_K: f(RslTag<RslMmvqGen<RslDeqQ2K>>{}); return true;
+        case RSL_FMT_IQ3_S: f(RslTag<RslMmvqGen<RslDeqIQ3S>>{}); return true;
+        case RSL_FMT_IQ3_XXS: f(RslTag<RslMmvqGen<RslDeqIQ3XXS>>{}); return true;
+        case RSL_FMT_IQ2_XXS: f(RslTag<RslMmvqGen<RslDeqIQ2XXS>>{}); return true;
+        case RSL_FMT_IQ2_XS: f(RslTag<RslMmvqGen<RslDeqIQ2XS>>{}); return true;
+        case RSL_FMT_IQ2_S: f(RslTag<RslMmvqGen<RslDeqIQ2S>>{}); return true;
+        case RSL_FMT_IQ1_S: f(RslTag<RslMmvqGen<RslDeqIQ1S>>{}); return true;
+        case RSL_FMT_IQ1_M: f(RslTag<RslMmvqGen<RslDeqIQ1M>>{}); return true;
         default: return false;
     }
 }
 template <typename Fn>
 static inline bool rsl_block_kind_deq(int kind, Fn&& f) {
     switch (kind) {
-        case 0: f(RslTag<RslDeqQ4K>{}); return true;
-        case 1: f(RslTag<RslDeqQ80>{}); return true;
-        case 2: f(RslTag<RslDeqQ6K>{}); return true;
-        case 3: f(RslTag<RslDeqQ40>{}); return true;
-        case 4: f(RslTag<RslDeqQ41>{}); return true;
-        case 5: f(RslTag<RslDeqQ50>{}); return true;
-        case 6: f(RslTag<RslDeqQ51>{}); return true;
-        case 7: f(RslTag<RslDeqIQ4NL>{}); return true;
-        case 8: f(RslTag<RslDeqIQ4XS>{}); return true;
-        case 9: f(RslTag<RslDeqQ5K>{}); return true;
-        case 10: f(RslTag<RslDeqQ3K>{}); return true;
-        case 11: f(RslTag<RslDeqQ2K>{}); return true;
-        case 12: f(RslTag<RslDeqIQ3S>{}); return true;
+        case RSL_FMT_Q4_K: f(RslTag<RslDeqQ4K>{}); return true;
+        case RSL_FMT_Q8_0: f(RslTag<RslDeqQ80>{}); return true;
+        case RSL_FMT_Q6_K: f(RslTag<RslDeqQ6K>{}); return true;
+        case RSL_FMT_Q4_0: f(RslTag<RslDeqQ40>{}); return true;
+        case RSL_FMT_Q4_1: f(RslTag<RslDeqQ41>{}); return true;
+        case RSL_FMT_Q5_0: f(RslTag<RslDeqQ50>{}); return true;
+        case RSL_FMT_Q5_1: f(RslTag<RslDeqQ51>{}); return true;
+        case RSL_FMT_IQ4_NL: f(RslTag<RslDeqIQ4NL>{}); return true;
+        case RSL_FMT_IQ4_XS: f(RslTag<RslDeqIQ4XS>{}); return true;
+        case RSL_FMT_Q5_K: f(RslTag<RslDeqQ5K>{}); return true;
+        case RSL_FMT_Q3_K: f(RslTag<RslDeqQ3K>{}); return true;
+        case RSL_FMT_Q2_K: f(RslTag<RslDeqQ2K>{}); return true;
+        case RSL_FMT_IQ3_S: f(RslTag<RslDeqIQ3S>{}); return true;
+        case RSL_FMT_IQ3_XXS: f(RslTag<RslDeqIQ3XXS>{}); return true;
+        case RSL_FMT_IQ2_XXS: f(RslTag<RslDeqIQ2XXS>{}); return true;
+        case RSL_FMT_IQ2_XS: f(RslTag<RslDeqIQ2XS>{}); return true;
+        case RSL_FMT_IQ2_S: f(RslTag<RslDeqIQ2S>{}); return true;
+        case RSL_FMT_IQ1_S: f(RslTag<RslDeqIQ1S>{}); return true;
+        case RSL_FMT_IQ1_M: f(RslTag<RslDeqIQ1M>{}); return true;
         default: return false;
     }
 }
@@ -14257,24 +13250,47 @@ struct RslW8IQ3S {
     }
 };
 
+// The IQ formats' int8 words (`RslIqIQ*::oct`'s halves), a scale per 16 where G16.
+template <typename X>
+struct RslW8IQ {
+    static constexpr bool G16 = X::G16, MIN = false, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint64_t o = X::oct(row + (k0 >> 8) * X::BYTES, (k0 & 255) >> 5, wd >> 1);
+        return static_cast<int32_t>(static_cast<uint32_t>(o >> (32 * (wd & 1))));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        const uint8_t* blk = row + (k0 >> 8) * X::BYTES;
+        const int ib = (k0 & 255) >> 5;
+        a[0] = X::dl(blk, ib, 0);
+        a[1] = G16 ? X::dl(blk, ib, 1) : a[0];
+        b[0] = 0.0f;
+    }
+};
+
 // The block codes' int8 forms with their dequant twins (for the row stride):
 // `f(RslTag<W8>{}, RslTag<Deq>{})`. False for unknown codes.
 template <typename Fn>
 static inline bool rsl_block_kind_w8(int kind, Fn&& f) {
     switch (kind) {
-        case 0: f(RslTag<RslW8Q4K>{}, RslTag<RslDeqQ4K>{}); return true;
-        case 1: f(RslTag<RslW8Q80>{}, RslTag<RslDeqQ80>{}); return true;
-        case 2: f(RslTag<RslW8Q6K>{}, RslTag<RslDeqQ6K>{}); return true;
-        case 3: f(RslTag<RslW8Q40>{}, RslTag<RslDeqQ40>{}); return true;
-        case 4: f(RslTag<RslW8Q41>{}, RslTag<RslDeqQ41>{}); return true;
-        case 5: f(RslTag<RslW8Q50>{}, RslTag<RslDeqQ50>{}); return true;
-        case 6: f(RslTag<RslW8Q51>{}, RslTag<RslDeqQ51>{}); return true;
-        case 7: f(RslTag<RslW8IQ4NL>{}, RslTag<RslDeqIQ4NL>{}); return true;
-        case 8: f(RslTag<RslW8IQ4XS>{}, RslTag<RslDeqIQ4XS>{}); return true;
-        case 9: f(RslTag<RslW8Q5K>{}, RslTag<RslDeqQ5K>{}); return true;
-        case 10: f(RslTag<RslW8Q3K>{}, RslTag<RslDeqQ3K>{}); return true;
-        case 11: f(RslTag<RslW8Q2K>{}, RslTag<RslDeqQ2K>{}); return true;
-        case 12: f(RslTag<RslW8IQ3S>{}, RslTag<RslDeqIQ3S>{}); return true;
+        case RSL_FMT_Q4_K: f(RslTag<RslW8Q4K>{}, RslTag<RslDeqQ4K>{}); return true;
+        case RSL_FMT_Q8_0: f(RslTag<RslW8Q80>{}, RslTag<RslDeqQ80>{}); return true;
+        case RSL_FMT_Q6_K: f(RslTag<RslW8Q6K>{}, RslTag<RslDeqQ6K>{}); return true;
+        case RSL_FMT_Q4_0: f(RslTag<RslW8Q40>{}, RslTag<RslDeqQ40>{}); return true;
+        case RSL_FMT_Q4_1: f(RslTag<RslW8Q41>{}, RslTag<RslDeqQ41>{}); return true;
+        case RSL_FMT_Q5_0: f(RslTag<RslW8Q50>{}, RslTag<RslDeqQ50>{}); return true;
+        case RSL_FMT_Q5_1: f(RslTag<RslW8Q51>{}, RslTag<RslDeqQ51>{}); return true;
+        case RSL_FMT_IQ4_NL: f(RslTag<RslW8IQ4NL>{}, RslTag<RslDeqIQ4NL>{}); return true;
+        case RSL_FMT_IQ4_XS: f(RslTag<RslW8IQ4XS>{}, RslTag<RslDeqIQ4XS>{}); return true;
+        case RSL_FMT_Q5_K: f(RslTag<RslW8Q5K>{}, RslTag<RslDeqQ5K>{}); return true;
+        case RSL_FMT_Q3_K: f(RslTag<RslW8Q3K>{}, RslTag<RslDeqQ3K>{}); return true;
+        case RSL_FMT_Q2_K: f(RslTag<RslW8Q2K>{}, RslTag<RslDeqQ2K>{}); return true;
+        case RSL_FMT_IQ3_S: f(RslTag<RslW8IQ3S>{}, RslTag<RslDeqIQ3S>{}); return true;
+        case RSL_FMT_IQ3_XXS: f(RslTag<RslW8IQ<RslIqIQ3XXS>>{}, RslTag<RslDeqIQ3XXS>{}); return true;
+        case RSL_FMT_IQ2_XXS: f(RslTag<RslW8IQ<RslIqIQ2XXS>>{}, RslTag<RslDeqIQ2XXS>{}); return true;
+        case RSL_FMT_IQ2_XS: f(RslTag<RslW8IQ<RslIqIQ2XS>>{}, RslTag<RslDeqIQ2XS>{}); return true;
+        case RSL_FMT_IQ2_S: f(RslTag<RslW8IQ<RslIqIQ2S>>{}, RslTag<RslDeqIQ2S>{}); return true;
+        case RSL_FMT_IQ1_S: f(RslTag<RslW8IQ<RslIqIQ1S>>{}, RslTag<RslDeqIQ1S>{}); return true;
+        case RSL_FMT_IQ1_M: f(RslTag<RslW8IQ<RslIqIQ1M>>{}, RslTag<RslDeqIQ1M>{}); return true;
         default: return false;
     }
 }
@@ -14496,6 +13512,141 @@ static inline bool rsl_fa_prefill_f16kv_nowait(sycl::queue& q, const float* qv,
         default:
             return false;
     }
+}
+
+// MoE decode FFN (`rsl_moe_ffn_usm`): the experts one token was routed to, as a table in
+// shared USM the kernels read through a pointer — each expert a [d_ff][K] slice of its
+// layer's gate / up / down tensors, one format per tensor — and each expert's routing
+// weight. NOT a by-value kernel argument: indexed by a runtime expert number, that put the
+// table in private memory, and with those two kernels in the module every prefill-block
+// kernel ran ~2x slower in the model (Qwen3-0.6B Q8_0 pp512 on an Iris Xe 575-720 ms ->
+// ~1.42 s; IGC, oneAPI 2026.0 — see the SLM GOTCHA in CLAUDE.md).
+#define RSL_MOE_MAXK 16
+struct RslMoeTab {
+    const uint8_t* g[RSL_MOE_MAXK];
+    const uint8_t* u[RSL_MOE_MAXK];
+    const uint8_t* d[RSL_MOE_MAXK];
+    float w[RSL_MOE_MAXK];
+};
+
+// Every expert's gate + up pair in ONE launch: work-group g runs expert g / gpe, rows
+// (g % gpe)·R.., storing silu(gate)·up at act[e·d_ff + row] — `rsl_mmvq_rows`, the
+// decode block's SwiGLU pair, per expert.
+template <typename F, int R, int NW>
+sycl::event rsl_moe_gu_submit(sycl::queue& q, const RslMoeTab* tab, int n, const float* x,
+                              float* act, int dff, int K) {
+    constexpr int LW = NW * RSL_MMVQ_SG;
+    const int bpr = K / F::QK;
+    const std::size_t rstride = static_cast<std::size_t>(bpr) * F::BYTES;
+    const int gpe = (dff + R - 1) / R;
+    const std::size_t n_wg = static_cast<std::size_t>(n) * gpe;
+    const RslMoeTab* t = tab;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(2 * R * NW), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wg * LW), sycl::range<1>(LW)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(RSL_MMVQ_SG)]] {
+                const int g = static_cast<int>(it.get_group(0));
+                const int e = g / gpe;
+                float* o = act + static_cast<std::size_t>(e) * dff;
+                rsl_mmvq_rows<F, R, 2, NW>(it, &part[0], t->g[e], t->u[e], x, o, o, dff,
+                                           (g - e * gpe) * R, bpr, rstride, false, true);
+            });
+    });
+}
+
+// Every expert's down projection in ONE launch, summed into the residual:
+// out[row] += Σ_e w_e · (W_down_e · act_e), R rows a work-group. Each lane runs the
+// experts in order, folding each one's partial dot in times its weight, so the k
+// experts' rows are reduced across the work-group once (the host path added each
+// expert's weighted output in turn: the same terms, another float order).
+template <typename F, int R, int NW>
+sycl::event rsl_moe_down_submit(sycl::queue& q, const RslMoeTab* tab, int n, const float* act,
+                                float* out, int M, int dff) {
+    constexpr int LW = NW * RSL_MMVQ_SG;
+    constexpr int BPS = RSL_MMVQ_SG / F::SLOTS; // blocks a sub-group pass
+    const int bpr = dff / F::QK;
+    const std::size_t rstride = static_cast<std::size_t>(bpr) * F::BYTES;
+    const std::size_t n_wg = static_cast<std::size_t>((M + R - 1) / R);
+    const RslMoeTab* t = tab;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(R * NW), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wg * LW), sycl::range<1>(LW)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(RSL_MMVQ_SG)]] {
+                auto sg = it.get_sub_group();
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const int sgi = lid / RSL_MMVQ_SG;
+                const int lane = lid % RSL_MMVQ_SG;
+                const int row0 = static_cast<int>(it.get_group(0)) * R;
+                const int nrows = (M - row0 < R) ? (M - row0) : R;
+                const int slot = lane % F::SLOTS;
+                float acc[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+                for (int e = 0; e < n; ++e) {
+                    const uint8_t* rp[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int rr = r < nrows ? r : nrows - 1;
+                        rp[r] = t->d[e] + static_cast<std::size_t>(row0 + rr) * rstride;
+                    }
+                    const float* xe = act + static_cast<std::size_t>(e) * dff;
+                    float ae[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) ae[r] = 0.0f;
+                    for (int b = sgi * BPS + lane / F::SLOTS; b < bpr; b += NW * BPS) {
+                        typename F::X xv;
+                        F::load_x(xe, b, slot, xv);
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            ae[r] += F::dot(rp[r] + static_cast<std::size_t>(b) * F::BYTES, slot, xv);
+                    }
+                    const float we = t->w[e];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) acc[r] += we * ae[r];
+                }
+                if constexpr (NW == 1) {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float a = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                        if (lane == 0 && r < nrows) out[row0 + r] += a;
+                    }
+                } else {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float a = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                        if (lane == 0) part[r * NW + sgi] = a;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (lid < R && lid < nrows) {
+                        float sum = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < NW; ++k) sum += part[lid * NW + k];
+                        out[row0 + lid] += sum;
+                    }
+                }
+            });
+    });
+}
+
+// The two launches above for one format pair, 2 rows a work-group, the decode block's
+// sub-group count for each K (`rsl_mmvq_nw`, 1 taken as 2).
+template <typename F>
+static void rsl_moe_gu_run(sycl::queue& q, const RslMoeTab* tab, int n, const float* x,
+                           float* act, int dff, int K) {
+    if (rsl_mmvq_nw<F>(K) >= 4)
+        rsl_moe_gu_submit<F, 2, 4>(q, tab, n, x, act, dff, K);
+    else
+        rsl_moe_gu_submit<F, 2, 2>(q, tab, n, x, act, dff, K);
+}
+template <typename F>
+static void rsl_moe_down_run(sycl::queue& q, const RslMoeTab* tab, int n, const float* act,
+                             float* out, int M, int dff) {
+    if (rsl_mmvq_nw<F>(dff) >= 4)
+        rsl_moe_down_submit<F, 2, 4>(q, tab, n, act, out, M, dff);
+    else
+        rsl_moe_down_submit<F, 2, 2>(q, tab, n, act, out, M, dff);
 }
 
 extern "C" {
@@ -14827,6 +13978,95 @@ int rsl_decode_block_drain(rsl_stream* s, float* hidden, int d_model,
     return 1;
 })
 
+// The routed MoE FFN of one decode token, queued right after `rsl_decode_attn_block_usm`
+// ran the layer's attention (attention-only): `x` (HOST f32, d_model) is the post-attention
+// norm that block returned, routed on the host. ONE launch runs every picked expert's gate /
+// up pair, storing silu(gate)·up; ONE launch adds Σ_e w_e · W_down_e · act_e into the
+// residual the block left in its slab. The residual STAYS there, chained (`blk_chain`), for
+// the next layer's block (flags bit 0) or `rsl_decode_block_drain` — so a MoE layer costs
+// one host sync (the attention block's, for the router's input) where each expert's three
+// matvecs had been a submit + wait. A second call with `stage_x` 0 adds more experts over
+// the same input (a shared expert: n = 1, its own d_ff and weight). `wg` / `wu` / `wd`:
+// n USM pointers each (gate and up one format, `kgu`; down `kd`); `weights`: n floats.
+// Returns 1 when queued, 0 with nothing queued on a bad shape / format / alignment or no
+// residual in the slab.
+int rsl_moe_ffn_usm(rsl_stream* s, const float* x, int d_model, int d_ff, int n,
+                    const void* const* wg, const void* const* wu, int kgu,
+                    const void* const* wd, int kd, const float* weights, int stage_x)
+    RSL_FFI_BODY_RET("rsl_moe_ffn_usm", 0, {
+    if (s == nullptr || d_model <= 0 || d_ff <= 0 || n <= 0 || n > RSL_MOE_MAXK
+        || wg == nullptr || wu == nullptr || wd == nullptr || weights == nullptr
+        || (stage_x != 0 && x == nullptr)) {
+        return 0;
+    }
+    if (!s->blk_hidden_ok || s->blk_slab == nullptr
+        || s->blk_slab_cap < static_cast<size_t>(d_model)) {
+        return 0;
+    }
+    RslMoeTab tab{};
+    for (int e = 0; e < n; ++e) {
+        if (!rsl_block_k_ok(kgu, d_model) || !rsl_block_k_ok(kd, d_ff)
+            || !rsl_block_w_al_ok(wg[e], kgu) || !rsl_block_w_al_ok(wu[e], kgu)
+            || !rsl_block_w_al_ok(wd[e], kd)) {
+            return 0;
+        }
+        tab.g[e] = static_cast<const uint8_t*>(wg[e]);
+        tab.u[e] = static_cast<const uint8_t*>(wu[e]);
+        tab.d[e] = static_cast<const uint8_t*>(wd[e]);
+        tab.w[e] = weights[e];
+    }
+    bool fmt_ok = false;
+    rsl_block_kind_mmvq(kgu, [&](auto) { fmt_ok = true; });
+    bool fmt_ok_d = false;
+    rsl_block_kind_mmvq(kd, [&](auto) { fmt_ok_d = true; });
+    if (!fmt_ok || !fmt_ok_d) return 0;
+    auto& q = s->q;
+    // x | act, one shared-USM slab of its own (host-staged x).
+    const size_t need = static_cast<size_t>(d_model) + static_cast<size_t>(n) * d_ff;
+    if (s->moe_slab_cap < need) {
+        float* grown = sycl::malloc_shared<float>(need, q);
+        if (grown == nullptr) return 0;
+        if (s->moe_slab != nullptr) {
+            // Queued kernels read the old slab; a staged x (offset 0) moves with it.
+            q.wait();
+            if (stage_x == 0 && s->moe_slab_cap >= static_cast<size_t>(d_model))
+                std::memcpy(grown, s->moe_slab, static_cast<size_t>(d_model) * sizeof(float));
+            sycl::free(s->moe_slab, q);
+        } else if (stage_x == 0) {
+            sycl::free(grown, q);
+            return 0; // nothing was staged
+        }
+        s->moe_slab = grown;
+        s->moe_slab_cap = need;
+    }
+    if (s->moe_tab == nullptr) {
+        s->moe_tab = sycl::malloc_shared(2 * sizeof(RslMoeTab), q);
+        if (s->moe_tab == nullptr) return 0;
+    }
+    float* px = s->moe_slab;
+    float* pact = px + d_model;
+    if (stage_x != 0) {
+        // The previous layer's experts read x and the tables: they are done unless a
+        // chain is in flight.
+        if (s->blk_chain) q.wait();
+        std::memcpy(px, x, static_cast<size_t>(d_model) * sizeof(float));
+        s->moe_reuse_calls = 0;
+    } else if (s->moe_reuse_calls++ > 0 && s->blk_chain) {
+        // A second reuse call since x was staged: slot 1 may still be read.
+        q.wait();
+    }
+    RslMoeTab* dtab = static_cast<RslMoeTab*>(s->moe_tab) + (stage_x != 0 ? 0 : 1);
+    *dtab = tab;
+    rsl_block_kind_mmvq(kgu, [&](auto t) {
+        rsl_moe_gu_run<typename decltype(t)::type>(q, dtab, n, px, pact, d_ff, d_model);
+    });
+    rsl_block_kind_mmvq(kd, [&](auto t) {
+        rsl_moe_down_run<typename decltype(t)::type>(q, dtab, n, pact, s->blk_slab, d_model, d_ff);
+    });
+    s->blk_chain = true;
+    return 1;
+})
+
 // Device-resident PREFILL layer block: one dense layer over an n_new-token chunk on the
 // in-order queue, the activations in one shared-USM slab from the input residual to the
 // output residual — the prefill twin of `rsl_decode_attn_block_usm`. The host path ran
@@ -14846,7 +14086,10 @@ int rsl_decode_block_drain(rsl_stream* s, float* hidden, int d_model,
 //
 // flags bit 0 = the residual is already in the slab (the previous layer's prefill
 // block left it there, `hidden` is not read); bit 1 = KEEP it there (not copied out —
-// `rsl_prefill_block_fetch_hidden` reads it back); bit 8 + c = the GEMMs of weight
+// `rsl_prefill_block_fetch_hidden` reads it back); bit 2 = the host caches are f16
+// (`uint16_t`, kv_dtype f16): the chunk's mirror rows are copied there — the same
+// round-to-nearest-even of the same f32 rows, and a head's rows are one run in both
+// layouts, so a copy a head; bit 8 + c = the GEMMs of weight
 // code c in W8A8 (int8 activations, dp4a — `rsl_gemm_w8a8_submit`; LOSSY, the caller's
 // per-format verdicts decide; a code with no int8 form stays f32).
 // The whole dense FFN is required
@@ -14923,9 +14166,9 @@ int rsl_prefill_block_usm(
     const size_t off_bq = off_kn + head_dim;
     const size_t off_bk = off_bq + d_q;
     const size_t off_bv = off_bk + d_kv;
-    // W8A8 (flags bits 8..20, one a weight code): one GEMM input quantized at a time —
+    // W8A8 (flags bits 8..26, one a weight code): one GEMM input quantized at a time —
     // int8 codes (N·K_max bytes, in float slots), per-32 scales and scaled sums.
-    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & 0x1FFFu;
+    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & 0x7FFFFu;
     const bool w8a8 = w8_codes != 0;
     const int k_max_i = d_ff > d_q ? (d_ff > d_model ? d_ff : d_model) : (d_q > d_model ? d_q : d_model);
     const size_t k_max = static_cast<size_t>(k_max_i);
@@ -15019,12 +14262,25 @@ int rsl_prefill_block_usm(
     // hidden += W_down·act, added as each tile is stored
     gemm_in(p_gate, d_ff);
     gemm(kd, wd_usm, p_gate, p_hidden, d_model, d_ff, true);
+    const bool host_f16 = (flags & 4) != 0;
+    if (host_f16) {
+        // f16 host caches: this chunk's mirror rows, a head's [kv_len_base, +n) run each
+        // (queued behind the qkv post that wrote them; the wait below covers them).
+        const size_t run = static_cast<size_t>(n) * head_dim;
+        for (int h = 0; h < n_kv_heads; ++h) {
+            const size_t off = (static_cast<size_t>(h) * max_ctx + kv_len_base) * head_dim;
+            q.memcpy(reinterpret_cast<uint16_t*>(k_cache) + off, k_mirror + off,
+                     run * sizeof(uint16_t));
+            q.memcpy(reinterpret_cast<uint16_t*>(v_cache) + off, v_mirror + off,
+                     run * sizeof(uint16_t));
+        }
+    }
     q.wait();
     s->pf_hidden_ok = true;
     s->pf_hidden_elems = hidden_elems;
     // This chunk's K / V rows into the head-major host caches.
     const size_t row_bytes = static_cast<size_t>(head_dim) * sizeof(float);
-    for (int t = 0; t < n; ++t) {
+    for (int t = 0; t < n && !host_f16; ++t) {
         for (int h = 0; h < n_kv_heads; ++h) {
             const size_t dst = (static_cast<size_t>(h) * max_ctx + kv_len_base + t) * head_dim;
             const size_t src = static_cast<size_t>(t) * d_kv + static_cast<size_t>(h) * head_dim;
@@ -15087,6 +14343,47 @@ int rsl_block_gemm_probe_usm(rsl_stream* s, int kind, const void* w_usm, const f
     if (xd != nullptr) sycl::free(xd, q);
     if (xs != nullptr) sycl::free(xs, q);
     return ok;
+})
+
+// One batched GEMM of the host dispatch (the `*_batched_usm` callers: every per-layer
+// forward's prefill projections, a pipeline stage's) on the prefill block's int8 GEMM: x
+// quantized per 32 into the stream's scratch (`bg_*`), then `rsl_block_gemm_w8a8_nowait`;
+// waits. The f32 batched entries run the block's tiled GEMM already — this is the W8A8 half
+// of its ladder, which the host path never took. Returns 1, or 0 for a code / shape /
+// alignment the block would decline or a format with no int8 form (the caller runs f32).
+int rsl_batched_gemm_w8a8_usm(rsl_stream* s, int kind, const void* w_usm, const float* x_usm,
+                              float* out_usm, int M, int K, int N)
+    RSL_FFI_BODY_RET("rsl_batched_gemm_w8a8_usm", 0, {
+    if (s == nullptr || w_usm == nullptr || x_usm == nullptr || out_usm == nullptr || M <= 0
+        || N <= 0 || !rsl_block_k_ok(kind, K) || !rsl_block_w_al_ok(w_usm, kind)
+        || !rsl_block_kind_w8(kind, [](auto, auto) {})) {
+        return 0;
+    }
+    auto& q = s->q;
+    const size_t nk = static_cast<size_t>(N) * static_cast<size_t>(K);
+    if (nk > s->bg_cap) {
+        q.wait();  // nothing queued may still read the old scratch
+        if (s->bg_xq != nullptr) sycl::free(s->bg_xq, q);
+        if (s->bg_xd != nullptr) sycl::free(s->bg_xd, q);
+        if (s->bg_xs != nullptr) sycl::free(s->bg_xs, q);
+        s->bg_xq = sycl::malloc_device<int8_t>(nk, q);
+        s->bg_xd = sycl::malloc_device<float>(nk / 32, q);
+        s->bg_xs = sycl::malloc_device<float>(nk / 32, q);
+        if (s->bg_xq == nullptr || s->bg_xd == nullptr || s->bg_xs == nullptr) {
+            if (s->bg_xq != nullptr) sycl::free(s->bg_xq, q);
+            if (s->bg_xd != nullptr) sycl::free(s->bg_xd, q);
+            if (s->bg_xs != nullptr) sycl::free(s->bg_xs, q);
+            s->bg_xq = nullptr;
+            s->bg_xd = s->bg_xs = nullptr;
+            s->bg_cap = 0;
+            return 0;
+        }
+        s->bg_cap = nk;
+    }
+    rsl_quant_act_q8_nowait(q, x_usm, s->bg_xq, s->bg_xd, s->bg_xs, N, K);
+    rsl_block_gemm_w8a8_nowait(q, kind, w_usm, s->bg_xq, s->bg_xd, s->bg_xs, out_usm, M, K, N);
+    q.wait();
+    return 1;
 })
 
 }  // extern "C" — Feature 1a device-resident decode block

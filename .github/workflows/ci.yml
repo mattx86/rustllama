@@ -23,6 +23,7 @@ jobs:
         -p rustllama-config -p rustllama-tensor -p rustllama-tokenizer
         -p rustllama-gguf -p rustllama-kernels-cpu -p rustllama-l0-sys
         -p rustllama-runtime -p rustllama-hub -p rustllama-npu
+        -p rustllama-kernels-common
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

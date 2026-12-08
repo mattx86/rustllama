@@ -101,6 +101,12 @@ pub struct MessagesRequest {
     /// whatever the model thinks comes back as `thinking` content blocks.
     #[serde(default)]
     pub thinking: Option<Value>,
+    /// Shorten this conversation if it no longer fits the context window — a rustllama
+    /// extension: `"off"` | `"truncate"` | `"summarize"`; unset = `[server].compaction`
+    /// (off: Claude Code compacts its own history on "prompt is too long"). See
+    /// [`crate::compaction`].
+    #[serde(default)]
+    pub compaction: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -537,6 +543,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
         stop_sequences,
         tools: req_tools,
         thinking: req_thinking,
+        compaction: req_compaction,
         ..
     } = req;
 
@@ -649,6 +656,20 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
     // `[Host environment]` block the OpenAI (chat.rs) and Ollama adapters add,
     // so the model emits shell/command tool calls in the right dialect. Gated
     // by `[server].tool_environment_hint`; only on tool requests.
+    // A conversation that no longer fits the context window is shortened here only when
+    // this request or the server asks for it (`crate::compaction`); else the
+    // "prompt is too long" 400 below.
+    let compacted = crate::compaction::compact_messages(
+        &serving,
+        rustllama_engine::batch_scheduler::Priority::default(),
+        &mut msgs,
+        tools_openai.as_ref(),
+        sampling.chat_template_kwargs.as_ref(),
+        max_tokens as usize,
+        crate::compaction::request_mode(req_compaction.as_deref(), None),
+    )
+    .await;
+
     if has_tools {
         msgs = inject_anthropic_env_hint(msgs);
     }
@@ -718,6 +739,19 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             })
             .unwrap_or(0),
     };
+    // E2-ingress: clamp the generation budget to the context window, and send a prompt
+    // that does not fit as Anthropic's "prompt is too long" — the error Claude Code
+    // compacts its history on (the server does not shorten it unless
+    // `[server].compaction` asks it to). A failed count (0) leaves it to the engine.
+    if input_tokens > 0 {
+        if let Some(overflow) = crate::clamp_max_tokens_to_ctx(
+            &mut sampling,
+            input_tokens as usize,
+            serving.engine.max_ctx(),
+        ) {
+            return overflow.anthropic();
+        }
+    }
     // A reasoning model's thinking span comes back as `thinking` blocks
     // (`[server].reasoning_format = "none"` leaves it in the text).
     let split = crate::reasoning::split_enabled(None);
@@ -731,7 +765,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
         ),
     };
 
-    if stream {
+    let mut resp = if stream {
         let cancel_guard = state.register_cancel(&id);
         messages_stream(
             serving,
@@ -761,7 +795,11 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             tool_types,
         )
         .await
+    };
+    if let Some(report) = compacted {
+        report.annotate(&mut resp);
     }
+    resp
 }
 
 /// Anthropic's tools array element looks like

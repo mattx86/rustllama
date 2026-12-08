@@ -208,9 +208,10 @@ pub enum Command {
         /// overrides it.
         #[arg(long, value_name = "ID_OR_NAME")]
         resume: Option<String>,
-        /// Full server URL override (e.g. `http://127.0.0.1:11434`). Takes
-        /// precedence over `--ip`/`--port`. Default: discover via the
-        /// runtime record, else config.
+        /// Server to chat with: another `rustllama serve` or any OpenAI-compatible
+        /// endpoint (`http://host:8080`, `http://host:11434/v1`). Takes precedence over
+        /// `--ip`/`--port` and `[ui].server_url`. Default: the built-in server (a
+        /// rustllama server already running here, else one started in this process).
         #[arg(long)]
         base_url: Option<String>,
         /// Server IP/host to connect to. Pairs with `--port`; the missing
@@ -222,12 +223,20 @@ pub enum Command {
         /// `--base-url` is given.
         #[arg(long)]
         port: Option<u16>,
+        /// Bearer token for the server (`[ui].api_key`; the built-in server
+        /// takes `[server].api_key`).
+        #[arg(long)]
+        api_key: Option<String>,
         /// Launch the full-screen ncurses-style TUI (scrollable transcript
         /// pane + input box + status bar) instead of the line REPL.
         /// Requires a real terminal; falls back to the REPL when stdout
         /// isn't a TTY. (Built only with the `tui` feature — on by default.)
         #[arg(long, default_value_t = false)]
         tui: bool,
+        /// Leave the RUSTLLAMA.md files out of this session's system prompt
+        /// (`[ui].rustllama_md`, on by default; `/rustllama-md on` turns it back on).
+        #[arg(long, default_value_t = false)]
+        no_rustllama_md: bool,
         /// Initial sampling overrides. UNSET (the default) means the field is
         /// OMITTED from the request, so the server applies its per-model
         /// recommended sampling (e.g. Qwen3/Qwen3.5's run-on-curbing recipe) —
@@ -918,8 +927,24 @@ pub enum Command {
         #[arg(long, default_value_t = 4096)]
         ctx_size: usize,
     },
-    /// Launch the Tauri GUI.
-    Gui,
+    /// Launch the native GUI. By default it talks to its built-in server (a rustllama
+    /// server already running here, else one started in-process from this config);
+    /// `--base-url` / `--ip` / `--port` or `[ui].server_url` point it at another
+    /// `rustllama serve` or any OpenAI-compatible server instead.
+    Gui {
+        /// Server URL (`http://host:port`, `http://host:11434/v1`, ...).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Server IP/host; pairs with `--port`.
+        #[arg(long)]
+        ip: Option<String>,
+        /// Server port; pairs with `--ip`.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bearer token for the server (`[ui].api_key`).
+        #[arg(long)]
+        api_key: Option<String>,
+    },
     /// Run as a Language Server Protocol bridge over stdio. Editors
     /// that target this binary (Helix, Zed, Neovim with built-in LSP)
     /// get AI inline completion via the existing FIM endpoint. Point
@@ -1173,7 +1198,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // symbol binds (delay-loaded). Lets the CLI serve path find the
     // oneAPI DLLs without run-sycl.bat. No-op off-Windows / no toolkit.
     rustllama_runtime::ensure_gpu_dll_search_paths();
-    init_tracing();
+    if matches!(&cli.command, Command::Chat { history: None, .. }) {
+        init_tracing_to_file("chat-server.log");
+    } else {
+        init_tracing();
+    }
 
     // GPU path wants PACKED (Raw) weights: the USM pre-upload + the fast packed
     // matvec kernel only cover `*Raw` tensors, so when a GPU is present we keep
@@ -1224,7 +1253,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Quantize { .. } => "quantize",
         Command::Imatrix { .. } => "imatrix",
         Command::KvCalibrate { .. } => "kv-calibrate",
-        Command::Gui => "gui",
+        Command::Gui { .. } => "gui",
         Command::Lsp { .. } => "lsp",
     };
     rustllama_runtime::crash::install_panic_hook(env!("CARGO_PKG_VERSION"), tag);
@@ -1311,7 +1340,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             base_url,
             ip,
             port,
+            api_key,
             tui,
+            no_rustllama_md,
             temperature,
             top_p,
             top_k,
@@ -1340,10 +1371,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 None => (Vec::new(), model),
             };
-            // Fold `--ip`/`--port` into a concrete base-URL override
-            // (`--base-url` wins if given); `None` falls through to the
-            // usual runtime-record / config discovery.
-            let base_url = resolve_chat_base_url(&config_path, base_url, ip, port);
+            // The server: `--base-url` / `--ip` / `--port`, `[ui].server_url`, else the
+            // built-in one (running here already, or started by `connect`).
+            let target = resolve_chat_target(
+                &config_path,
+                base_url,
+                ip,
+                port,
+                api_key,
+                cli.profile.clone(),
+            );
             if tui {
                 // TUI needs a real terminal; fall back to the REPL when
                 // stdout is piped/redirected.
@@ -1356,9 +1393,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                             &config_path,
                             system,
                             model,
-                            base_url,
+                            target,
                             initial,
                             sampling,
+                            !no_rustllama_md,
                         )
                         .await;
                     }
@@ -1375,7 +1413,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
-            chat_repl(&config_path, system, model, base_url, initial, sampling).await
+            chat_repl(
+                &config_path,
+                system,
+                model,
+                target,
+                initial,
+                sampling,
+                !no_rustllama_md,
+            )
+            .await
         }
         Command::Generate {
             prompt,
@@ -2049,8 +2096,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             max_tokens,
             ctx_size,
         } => cmd_imatrix(&model, &calibration, &output, max_tokens, ctx_size),
-        Command::Gui => {
-            // The GUI is served by the Tauri host binary (built with
+        Command::Gui { .. } => {
+            // The GUI is served by the desktop host binary (built with
             // `--features gui`), which intercepts `gui` before delegating
             // here. Reaching this arm means we're the headless build.
             anyhow::bail!(
@@ -3401,6 +3448,85 @@ fn gguf_is_seq_model(model_path: &std::path::Path) -> bool {
         .is_some_and(|g| rustllama_models::gen_arch::seq_arch(&g).is_some())
 }
 
+/// The model's attention head width: `{arch}.attention.key_length`, else
+/// `embedding_length / head_count`. `None` where the GGUF says neither.
+fn gguf_head_dim(model_path: &std::path::Path) -> Option<usize> {
+    let g = rustllama_gguf::Gguf::open(model_path).ok()?;
+    let arch = g.architecture()?;
+    let get = |k: &str| {
+        g.metadata_get(&format!("{arch}.{k}"))
+            .and_then(rustllama_gguf::MetadataValue::as_u32)
+            .map(|v| v as usize)
+    };
+    get("attention.key_length").or_else(|| {
+        let d = get("embedding_length")?;
+        let h = get("attention.head_count").filter(|&h| h > 0)?;
+        Some(d / h)
+    })
+}
+
+/// Whether this model's device attention runs over the f16 K/V mirror by the verdicts
+/// cached right now (`accel::kv_mirror_f16_active`'s decision, read from the cache file:
+/// this process's own gates were decided before the stages that bank them ran). The
+/// f32-mirror decode-flash kernels (pipe / split-fused / pipe4) then never run for it.
+fn f16_kv_mirror_on(
+    cache_dir: Option<&std::path::Path>,
+    cache_key: &str,
+    model_path: Option<&std::path::Path>,
+) -> bool {
+    let env = |k: &str| match std::env::var(k).ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    };
+    let Some(hd) = model_path.and_then(gguf_head_dim) else {
+        return false;
+    };
+    let Some(t) = cache_dir.and_then(|d| rustllama_tuner::load_cache(d, cache_key).ok().flatten())
+    else {
+        return false;
+    };
+    let v = |k: &str| t.kernel_verdicts.get(k).copied().unwrap_or(false);
+    let mirror = env("RUSTLLAMA_KV_MIRROR_F16").unwrap_or_else(|| {
+        v(rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16)
+            && v(rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16_FASTER)
+    });
+    let tc = env("RUSTLLAMA_FLASH_PREFILL_TC")
+        .unwrap_or_else(|| v(rustllama_tuner::VERDICT_ATTN_PREFILL_TC));
+    mirror && tc && hd % 16 == 0
+}
+
+/// Whether the GGUF is an MLA model (DeepSeek V2 / V3, GLM-5.x, Kimi K2): its attention
+/// runs on the MLA path, not in the device decode blocks.
+fn gguf_is_mla(model_path: &std::path::Path) -> bool {
+    let Ok(g) = rustllama_gguf::Gguf::open(model_path) else {
+        return false;
+    };
+    let Some(arch) = g.architecture() else {
+        return false;
+    };
+    g.metadata_get(&format!("{arch}.attention.kv_lora_rank"))
+        .is_some()
+}
+
+/// Whether this system's decode attention runs in a GPU device block — the CUDA step graph
+/// or per-layer block, the SYCL or Metal block — by the verdicts in the tuner cache (`tune
+/// --all` reads it after its stages 1c..1e banked them). The paged K/V layout and the paged
+/// engine attend on the HOST, so where one of these is on they cannot win single-stream.
+fn device_decode_attention_on(cache_dir: Option<&std::path::Path>, cache_key: &str) -> bool {
+    let Some(t) = cache_dir.and_then(|d| rustllama_tuner::load_cache(d, cache_key).ok().flatten())
+    else {
+        return false;
+    };
+    let v = |k: &str| t.kernel_verdicts.get(k).copied().unwrap_or(false);
+    (v(rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH)
+        && v(rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH_FASTER))
+        || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK)
+        || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_CUDA_GRAPH)
+        || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_SYCL)
+        || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_MLX)
+}
+
 fn gguf_supports_mtp(model_path: &std::path::Path) -> bool {
     if !gguf_is_hybrid(model_path) {
         return false;
@@ -4078,6 +4204,9 @@ async fn serve(
     // Where a reasoning model's thinking span goes in chat responses (default: apart
     // from the answer — `reasoning_content` / `thinking` blocks / `message.thinking`).
     rustllama_server::reasoning::set_reasoning_format(&cfg.server.reasoning_format);
+    // What the server does with a conversation longer than the context window (default
+    // off: API clients compact their own history; rustllama's UIs ask per request).
+    rustllama_server::compaction::set_compaction(&cfg.server.compaction);
     // Engine selection: the CONTIGUOUS `ContiguousEngine` is the DEFAULT; the paged
     // `PagedBatchEngine` (continuous batching) is OPT-IN via an explicit
     // `[server].fused_decode = true`. This reverses the old P9 default-on: the
@@ -5209,94 +5338,96 @@ async fn load_serve_model(
         // when the model doesn't satisfy them, instead of silently
         // spilling weights to the CPU / host RAM.
         let force_gpu_fit = !cfg.inference.cpu_enabled || cfg.inference.vram_only;
-        let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline() {
-            // Phase B: pipeline parallelism explicitly requested. Run the heat
-            // planner, whose pp branch splits the layers (and their per-stage KV
-            // mirror) into contiguous per-GPU stages and installs the MultiGpuPlan.
-            // This takes PRECEDENCE over a cached per-tensor n_gpu_layers winner
-            // (which bypasses auto_place_heat and left the stage plan uninstalled —
-            // the bug that kept GPU1 idle): pp makes every layer GPU-resident across
-            // stages. On <2 GPUs the pp branch finds no stage plan and falls through
-            // inside auto_place_heat to the single-device planner, so this is a safe
-            // no-op on one GPU.
-            let decision = cpu.auto_place_heat(&placement_opts);
-            if let Some(err) = &decision.placement_error {
-                anyhow::bail!("pipeline placement failed for {}: {err}", path.display());
-            }
-            tracing::info!(
-                model = %model_key,
-                n_gpu_layers = decision.n_gpu_layers,
-                total_layers = decision.total_layers,
-                pipeline = rustllama_models::accel::multi_gpu_plan_active(),
-                reason = %decision.reason,
-                "multi-GPU pipeline placement",
-            );
-            decision.n_gpu_layers
-        } else if force_gpu_fit {
-            let decision = cpu.auto_place_heat(&placement_opts);
-            if decision.vram_only_noop {
-                tracing::warn!(
-                    "vram_only requested but this host has no separate dedicated VRAM \
+        let applied_n_gpu_layers =
+            if rustllama_models::accel::multi_gpu_mode_is_pipeline() || cpu.moe_pipeline() {
+                // Phase B: pipeline parallelism explicitly requested (or the MoE expert
+                // placement split the model over every usable GPU at load). Run the heat
+                // planner, whose pp branch splits the layers (and their per-stage KV
+                // mirror) into contiguous per-GPU stages and installs the MultiGpuPlan.
+                // This takes PRECEDENCE over a cached per-tensor n_gpu_layers winner
+                // (which bypasses auto_place_heat and left the stage plan uninstalled —
+                // the bug that kept GPU1 idle): pp makes every layer GPU-resident across
+                // stages. On <2 GPUs the pp branch finds no stage plan and falls through
+                // inside auto_place_heat to the single-device planner, so this is a safe
+                // no-op on one GPU.
+                let decision = cpu.auto_place_heat(&placement_opts);
+                if let Some(err) = &decision.placement_error {
+                    anyhow::bail!("pipeline placement failed for {}: {err}", path.display());
+                }
+                tracing::info!(
+                    model = %model_key,
+                    n_gpu_layers = decision.n_gpu_layers,
+                    total_layers = decision.total_layers,
+                    pipeline = rustllama_models::accel::multi_gpu_plan_active(),
+                    reason = %decision.reason,
+                    "multi-GPU pipeline placement",
+                );
+                decision.n_gpu_layers
+            } else if force_gpu_fit {
+                let decision = cpu.auto_place_heat(&placement_opts);
+                if decision.vram_only_noop {
+                    tracing::warn!(
+                        "vram_only requested but this host has no separate dedicated VRAM \
                      (unified-memory GPU / CPU-only) — vram_only is a no-op; weights use \
                      the normal RAM/USM residency path"
+                    );
+                }
+                if let Some(err) = &decision.placement_error {
+                    anyhow::bail!("model placement failed for {}: {err}", path.display());
+                }
+                tracing::info!(
+                    n_gpu_layers = decision.n_gpu_layers,
+                    total_layers = decision.total_layers,
+                    cpu_enabled = cfg.inference.cpu_enabled,
+                    vram_only = cfg.inference.vram_only,
+                    reason = %decision.reason,
+                    "device-tier placement (cpu_enabled/vram_only guardrail)",
                 );
-            }
-            if let Some(err) = &decision.placement_error {
-                anyhow::bail!("model placement failed for {}: {err}", path.display());
-            }
-            tracing::info!(
-                n_gpu_layers = decision.n_gpu_layers,
-                total_layers = decision.total_layers,
-                cpu_enabled = cfg.inference.cpu_enabled,
-                vram_only = cfg.inference.vram_only,
-                reason = %decision.reason,
-                "device-tier placement (cpu_enabled/vram_only guardrail)",
-            );
-            decision.n_gpu_layers
-        } else if let Some(n) = override_n {
-            tracing::info!(
-                model = %model_key,
-                applied = n,
-                "explicit [inference].n_gpu_layers override (bypassing auto placement)"
-            );
-            n
-        } else if let Some(n_host) = cpu.moe_expert_placement() {
-            // The engine placed this MoE model's experts on the GPU (the layers that fit)
-            // and the host (the rest): every layer and the LM head run on the GPU.
-            let n = cpu.n_layers() as u32 + 1;
-            tracing::info!(
-                model = %model_key,
-                applied = n,
-                host_expert_layers = n_host,
-                "moe expert placement: every layer on the GPU"
-            );
-            n
-        } else if let Some(n) = cached_placement {
-            tracing::info!(
-                model = %model_key,
-                applied = n,
-                "tuner cache: applied n_gpu_layers winner"
-            );
-            n
-        } else {
-            // AUTO (the zero-config default): measured-perf heat placement.
-            // Installs a per-tensor device plan when the tune has measured
-            // this device; otherwise falls back to the VRAM-fit planner
-            // (fit the model + KV cache into GPU VRAM, spill the coldest
-            // layers to CPU/RAM). GPU VRAM is real added capacity
-            // (integrated GPUs included).
-            let decision = cpu.auto_place_heat(&placement_opts);
-            tracing::info!(
-                n_gpu_layers = decision.n_gpu_layers,
-                total_layers = decision.total_layers,
-                device_global_mem_bytes = decision.device_global_mem_bytes,
-                effective_budget_bytes = decision.effective_budget_bytes,
-                gpu_resident_bytes = decision.gpu_resident_bytes,
-                reason = %decision.reason,
-                "auto placement: measured-perf heat plan (VRAM-fit fallback pre-tune)",
-            );
-            decision.n_gpu_layers
-        };
+                decision.n_gpu_layers
+            } else if let Some(n) = override_n {
+                tracing::info!(
+                    model = %model_key,
+                    applied = n,
+                    "explicit [inference].n_gpu_layers override (bypassing auto placement)"
+                );
+                n
+            } else if let Some(n_host) = cpu.moe_expert_placement() {
+                // The engine placed this MoE model's experts on the GPU (the layers that fit)
+                // and the host (the rest): every layer and the LM head run on the GPU.
+                let n = cpu.n_layers() as u32 + 1;
+                tracing::info!(
+                    model = %model_key,
+                    applied = n,
+                    host_expert_layers = n_host,
+                    "moe expert placement: every layer on the GPU"
+                );
+                n
+            } else if let Some(n) = cached_placement {
+                tracing::info!(
+                    model = %model_key,
+                    applied = n,
+                    "tuner cache: applied n_gpu_layers winner"
+                );
+                n
+            } else {
+                // AUTO (the zero-config default): measured-perf heat placement.
+                // Installs a per-tensor device plan when the tune has measured
+                // this device; otherwise falls back to the VRAM-fit planner
+                // (fit the model + KV cache into GPU VRAM, spill the coldest
+                // layers to CPU/RAM). GPU VRAM is real added capacity
+                // (integrated GPUs included).
+                let decision = cpu.auto_place_heat(&placement_opts);
+                tracing::info!(
+                    n_gpu_layers = decision.n_gpu_layers,
+                    total_layers = decision.total_layers,
+                    device_global_mem_bytes = decision.device_global_mem_bytes,
+                    effective_budget_bytes = decision.effective_budget_bytes,
+                    gpu_resident_bytes = decision.gpu_resident_bytes,
+                    reason = %decision.reason,
+                    "auto placement: measured-perf heat plan (VRAM-fit fallback pre-tune)",
+                );
+                decision.n_gpu_layers
+            };
         cpu.set_n_gpu_layers(applied_n_gpu_layers);
         let id = cpu.model_id().to_string();
         let cpu = Arc::new(cpu);
@@ -5412,6 +5543,238 @@ fn resolve_chat_base_url(
     });
     let port = port.unwrap_or(rec_port);
     Some(format!("http://{}:{}", authority_host(&host), port))
+}
+
+/// Where a chat client — the `chat` REPL, the TUI, the GUI — sends its requests.
+/// [`resolve_chat_target`] picks it; [`ChatTarget::connect`] reaches it (starting the
+/// built-in server where that is what it names).
+#[derive(Debug, Clone)]
+pub struct ChatTarget {
+    /// Base URL of the server (`http://127.0.0.1:11434`, `https://host/api/v1`).
+    pub url: String,
+    /// Bearer token sent with every request.
+    pub api_key: Option<String>,
+    /// The built-in server (`[ui].server_url` empty, no `--base-url` / `--ip` / `--port`):
+    /// found running on this machine or started here.
+    pub builtin: bool,
+    /// Nothing answered at the built-in server's address: start it in-process.
+    pub start_builtin: bool,
+    /// config.toml (and `--profile`) the built-in server starts from.
+    pub config_path: std::path::PathBuf,
+    pub profile: Option<String>,
+}
+
+/// The chat clients' server, in order: `--base-url` / `--ip` / `--port`; `[ui].server_url`
+/// (another `rustllama serve`, or any OpenAI-compatible endpoint); else the BUILT-IN
+/// server — the live server record's (a `serve` or another client's built-in one already
+/// running here: one model in memory, not two), else whatever listens on `[server].port`,
+/// else one this client starts ([`ChatTarget::start_builtin`]). The API key: `--api-key`,
+/// `[ui].api_key`, and for the built-in server `[server].api_key` (`RUSTLLAMA_API_KEY`) —
+/// a local server's key is never sent anywhere else.
+pub fn resolve_chat_target(
+    config_path: &std::path::Path,
+    base_url: Option<String>,
+    ip: Option<String>,
+    port: Option<u16>,
+    api_key: Option<String>,
+    profile: Option<String>,
+) -> ChatTarget {
+    let cfg = rustllama_config::load(config_path).unwrap_or_default();
+    let nonempty = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let key = api_key
+        .and_then(nonempty)
+        .or_else(|| nonempty(cfg.ui.api_key.clone()));
+    let remote = resolve_chat_base_url(config_path, base_url, ip, port)
+        .or_else(|| nonempty(cfg.ui.server_url.clone()));
+    let mut t = ChatTarget {
+        url: String::new(),
+        api_key: key,
+        builtin: remote.is_none(),
+        start_builtin: false,
+        config_path: config_path.to_path_buf(),
+        profile,
+    };
+    if let Some(url) = remote {
+        t.url = normalize_server_url(&url);
+        return t;
+    }
+    t.api_key = t
+        .api_key
+        .take()
+        .or_else(|| nonempty(cfg.server.api_key.clone()));
+    if let Ok(Some(rec)) = rustllama_runtime::read_alive_record() {
+        t.url = format!(
+            "http://{}:{}",
+            authority_host(&client_host(&rec.bind_addr)),
+            rec.port
+        );
+        return t;
+    }
+    let host = client_host(&cfg.server.bind_addr);
+    t.url = format!("http://{}:{}", authority_host(&host), cfg.server.port);
+    let listening = format!("{}:{}", authority_host(&host), cfg.server.port)
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .is_some_and(|a| {
+            std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(500)).is_ok()
+        });
+    t.start_builtin = !listening;
+    t
+}
+
+/// The address a client dials for a server bound to `bind`: loopback for an
+/// any-interface (or loopback / unset) bind, else the bound address itself.
+fn client_host(bind: &str) -> String {
+    match bind.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" | "localhost" => "127.0.0.1".to_string(),
+        b => b.trim_start_matches('[').trim_end_matches(']').to_string(),
+    }
+}
+
+/// `host:port` -> `http://host:port`; a URL with a scheme is kept (trailing `/` dropped).
+fn normalize_server_url(u: &str) -> String {
+    let u = u.trim().trim_end_matches('/');
+    if u.contains("://") {
+        u.to_string()
+    } else {
+        format!("http://{u}")
+    }
+}
+
+/// The built-in server started by a chat client: `serve` on a thread of its own with
+/// its own tokio runtime (so a blocking model load never stalls the client), alive for
+/// the life of the process. `stopped` holds why it ended, if it has (a port in use, a
+/// model that failed to load).
+pub struct BuiltinServer {
+    stopped: std::sync::Arc<std::sync::OnceLock<String>>,
+}
+
+impl BuiltinServer {
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+}
+
+/// Start the built-in server from `config_path` (`[server]` bind / port, `[model]`, the
+/// whole `serve` path). `gui`: the GUI's — its first-load autotune runs as a subprocess
+/// with a progress modal instead of blocking the start (`RUSTLLAMA_GUI_EMBEDDED`).
+pub fn start_builtin_server(
+    config_path: std::path::PathBuf,
+    profile: Option<String>,
+    gui: bool,
+) -> anyhow::Result<BuiltinServer> {
+    if gui {
+        std::env::set_var("RUSTLLAMA_GUI_EMBEDDED", "1");
+    }
+    let stopped = std::sync::Arc::new(std::sync::OnceLock::new());
+    let flag = stopped.clone();
+    std::thread::Builder::new()
+        .name("rustllama-builtin-server".to_string())
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(serve(
+                    &config_path,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    false,
+                    profile.as_deref(),
+                ))
+            }));
+            let why = match res {
+                Ok(Ok(())) => "it exited".to_string(),
+                Ok(Err(e)) => format!("{e:#}"),
+                Err(p) => p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "it panicked".to_string()),
+            };
+            tracing::error!(reason = %why, "built-in server stopped");
+            let _ = flag.set(why);
+        })
+        .map_err(|e| anyhow::anyhow!("spawn the built-in server thread: {e}"))?;
+    Ok(BuiltinServer { stopped })
+}
+
+impl ChatTarget {
+    /// A client for this target, reached: the built-in server started first where nothing
+    /// answered (waiting through its model load and first-load autotune, which print their
+    /// progress here), then probed. `note` prints the client's status lines.
+    pub async fn connect(
+        &self,
+        note: impl Fn(&str),
+    ) -> anyhow::Result<(rustllama_client::Client, rustllama_client::ServerInfo)> {
+        let client =
+            rustllama_client::Client::with_api_key(self.url.as_str(), self.api_key.as_deref())?;
+        if self.start_builtin {
+            let log = rustllama_runtime::paths()
+                .crash_log_dir
+                .join("chat-server.log");
+            note(&format!(
+                "starting the built-in server on {} (log: {}) ...",
+                self.url,
+                log.display()
+            ));
+            let srv = start_builtin_server(self.config_path.clone(), self.profile.clone(), false)?;
+            loop {
+                if let Some(why) = srv.stopped() {
+                    anyhow::bail!("the built-in server did not start: {why}");
+                }
+                if let Ok(info) = client.probe().await {
+                    // Its startup output is done; later on-demand loads must not print
+                    // over the chat.
+                    rustllama_server::quiet_console();
+                    return Ok((client, info));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        match client.probe().await {
+            Ok(info) => Ok((client, info)),
+            Err(e) => anyhow::bail!(
+                "no server reachable at {}: {e}\n\
+                 `--base-url` / `--ip` / `--port` or `[ui].server_url` name the server; \
+                 leave them unset to use the built-in one.",
+                self.url
+            ),
+        }
+    }
+}
+
+/// Logging for the interactive chat (REPL / TUI): to `<logs>/chat-server.log`, not the
+/// terminal — the built-in server logs every request, and a line on stdout would land in
+/// the middle of the conversation (or the TUI's screen).
+fn init_tracing_to_file(name: &str) {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    use tracing_subscriber::{fmt, EnvFilter};
+    let dir = &rustllama_runtime::paths().crash_log_dir;
+    let _ = std::fs::create_dir_all(dir);
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(name))
+    {
+        Ok(f) => {
+            let _ = fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                )
+                .with_writer(std::sync::Mutex::new(f).with_max_level(tracing::Level::TRACE))
+                .with_ansi(false)
+                .try_init();
+        }
+        Err(_) => init_tracing(),
+    }
 }
 
 /// Enumerate non-loopback IPv4 addresses we can advertise as LAN URLs.
@@ -9682,6 +10045,8 @@ fn cmd_tune_kv_layout(
             (Some(med), Some(max), _) => {
                 let star = if report.winner.as_deref() == Some(name) && med >= report.winner_tps {
                     "  ★ best"
+                } else if c.abandoned {
+                    "  (warmup under half the best — repeats skipped)"
                 } else {
                     ""
                 };
@@ -10064,12 +10429,13 @@ fn cmd_tune_all(
     // Derive the per-model cache key from the RESOLVED model path, so a hub
     // ref / cached id and the on-disk path it resolves to yield the same stem
     // (the subprocess stages resolve `--model` the same way).
-    let tune_model_key: Option<String> = {
+    let tune_model_path: Option<std::path::PathBuf> = {
         let cfg = rustllama_config::load(config_path).unwrap_or_default();
-        effective_model_path(model_override.clone(), &cfg, config_path)
-            .ok()
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        effective_model_path(model_override.clone(), &cfg, config_path).ok()
     };
+    let tune_model_key: Option<String> = tune_model_path
+        .as_ref()
+        .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string));
     // The winners THIS model banked itself: the "already tuned" probe for the
     // per-model stages. A value another model's tune left system-wide is not
     // this model's, so it must not skip the stage.
@@ -10323,34 +10689,6 @@ fn cmd_tune_all(
     }
 
     println!();
-    println!("Stage 1b/10: per-device perf (each GPU + CPU tier decode tok/s — heat placement)");
-    println!("--------");
-    if skip(has_per_device_perf) {
-        println!("(skipped: per-device perf already cached)");
-    } else {
-        // Reuse the placement measurement's prompt/decode sizing so the
-        // synthetic decode is representative of the placement sweep.
-        let args_1b = vec![
-            "--prompt-tokens".to_string(),
-            measure_prompt_tokens.to_string(),
-            "--decode-tokens".to_string(),
-            measure_decode_tokens.to_string(),
-            "--repeats".to_string(),
-            measure_repeats.to_string(),
-        ];
-        if let Err(e) = run_tune_stage_subprocess(
-            config_path,
-            &model_clone_for_stages,
-            "--per-device-perf",
-            thorough,
-            "1b (per-device perf)",
-            &args_1b,
-        ) {
-            tracing::warn!(error = %e, "stage 1b (per-device perf) failed; continuing");
-        }
-    }
-
-    println!();
     println!("Stage 1c/10: validate GPU kernels (tensor-core GEMM / XMX parity → auto-enable)");
     println!("--------");
     if skip(has_kernel_verdicts) {
@@ -10463,6 +10801,13 @@ fn cmd_tune_all(
             tracing::warn!(error = %e, "stage 1e-b (kv-mirror-f16 perf) failed; continuing");
         }
     }
+    // The three stages below A/B kernels that read the f32 K/V mirror. Where 1e-b (or an
+    // earlier tune) put this model's mirror at f16, neither arm runs them — both ran the
+    // f16 decode kernel, 133 s of noise on an RTX 3070 Ti — so they are skipped; their
+    // verdicts stay unset (fail-closed: the base kernel) for a model that does use f32.
+    let f16_mirror = f16_kv_mirror_on(cache_dir.as_deref(), &cache_key, tune_model_path.as_deref());
+    const F16_MIRROR_SKIP: &str =
+        "(skipped: this model attends over the f16 K/V mirror — the f32-mirror kernel is not used)";
 
     println!();
     println!(
@@ -10471,6 +10816,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if f16_mirror {
+        println!("{F16_MIRROR_SKIP}");
     } else if skip(has_decode_pipeline) {
         println!("(skipped: decode-pipeline verdict already cached for this build)");
     } else {
@@ -10498,6 +10845,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if f16_mirror {
+        println!("{F16_MIRROR_SKIP}");
     } else if skip(has_decode_split_fused) {
         println!("(skipped: decode-split-fused verdict already cached for this build)");
     } else {
@@ -10525,6 +10874,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if f16_mirror {
+        println!("{F16_MIRROR_SKIP}");
     } else if skip(has_decode_flash_pipe4) {
         println!("(skipped: decode-flash-pipe4 verdict already cached for this build)");
     } else {
@@ -10568,6 +10919,38 @@ fn cmd_tune_all(
             &[],
         ) {
             tracing::warn!(error = %e, "stage 1e-g (q4k-direct perf) failed; continuing");
+        }
+    }
+
+    println!();
+    println!("Stage 1b/10: per-device perf (each GPU + CPU tier decode tok/s — heat placement)");
+    println!("--------");
+    if skip(has_per_device_perf) {
+        println!("(skipped: per-device perf already cached)");
+    } else {
+        // Reuse the placement measurement's prompt/decode sizing so the
+        // synthetic decode is representative of the placement sweep. Runs AFTER
+        // the kernel verdicts and the device-block A/Bs (1c..1e-g): measured before
+        // them, on a cold machine every GPU ran its fail-closed slow kernels (an
+        // RTX 3070 Ti 23 tok/s on Qwen3-4B where it serves 160) and the banked
+        // GPU-vs-CPU ratio — cached once per system — was ~7x too small.
+        let args_1b = vec![
+            "--prompt-tokens".to_string(),
+            measure_prompt_tokens.to_string(),
+            "--decode-tokens".to_string(),
+            measure_decode_tokens.to_string(),
+            "--repeats".to_string(),
+            measure_repeats.to_string(),
+        ];
+        if let Err(e) = run_tune_stage_subprocess(
+            config_path,
+            &model_clone_for_stages,
+            "--per-device-perf",
+            thorough,
+            "1b (per-device perf)",
+            &args_1b,
+        ) {
+            tracing::warn!(error = %e, "stage 1b (per-device perf) failed; continuing");
         }
     }
 
@@ -10695,6 +11078,16 @@ fn cmd_tune_all(
         }
     }
 
+    // Where decode attention runs in a GPU device block here (the verdicts stages 1c..1e
+    // banked), the paged layout and the paged engine — which attend on the HOST — cannot win
+    // single-stream (the 2x RTX 3070 Ti box, Qwen3-4B: decode 18 vs 158 tok/s, effective 23
+    // vs 32): their two A/Bs (~85 s a model) are skipped and contiguous is banked (continuous
+    // batching is default-on where no winner is). Not for MLA models, whose attention is not
+    // the blocks'.
+    let paged_cannot_win = !tune_model_path.as_deref().is_some_and(gguf_is_mla)
+        && device_decode_attention_on(cache_dir.as_deref(), &cache_key);
+    const PAGED_SKIP: &str = "(skipped: decode attention runs in a GPU device block here — the paged layout / engine attend on the host and cannot win single-stream; contiguous banked)";
+
     println!();
     println!("Stage 4/10: kv_cache_layout");
     println!("--------");
@@ -10702,6 +11095,11 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_kv_layout) {
         println!("(skipped: kv_cache_layout winner already cached)");
+    } else if paged_cannot_win {
+        println!("{PAGED_SKIP}");
+        if let Err(e) = persist_kv_cache_layout_winner("contiguous") {
+            tracing::warn!(error = %e, "stage 4 (kv_cache_layout): banking contiguous failed");
+        }
     } else {
         // Measure this A/B at a REPRESENTATIVE context, not the tiny default
         // decode-sweep size. The paged engine's attention still falls back to the
@@ -10743,6 +11141,11 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_batching) {
         println!("(skipped: batching winner already cached)");
+    } else if paged_cannot_win {
+        println!("{PAGED_SKIP}");
+        if let Err(e) = persist_batching_winner("contiguous") {
+            tracing::warn!(error = %e, "stage 4b (batching): banking contiguous failed");
+        }
     } else {
         // P9: measures single-stream prefill+decode tok/s on the paged
         // (continuous-batching) engine vs the contiguous engine and persists
@@ -12771,7 +13174,10 @@ fn run_kernel_bench(
     );
     if gpu {
         println!(
-            "  note     = GPU rows go through the host dispatch (activations up, outputs down);              `model bench` measures the device-resident blocks. dev = where a row ran"
+            "  note     = GPU rows go through the host dispatch (activations up, outputs down);"
+        );
+        println!(
+            "             `model bench` measures the device-resident blocks. dev = where a row ran"
         );
     }
     println!();
@@ -13057,34 +13463,35 @@ fn bench(
     // Pipeline parallelism takes precedence over an explicit / cached layer count, as
     // on the serve path: the heat planner's pp branch splits the layers into per-GPU
     // stages and installs the plan (without it the bench ran everything on GPU 0).
-    let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline() {
-        let decision = cpu.auto_place_heat(&placement_opts);
-        if let Some(err) = &decision.placement_error {
-            anyhow::bail!(
-                "pipeline placement failed for {}: {err}",
-                model_path.display()
+    let applied_n_gpu_layers =
+        if rustllama_models::accel::multi_gpu_mode_is_pipeline() || cpu.moe_pipeline() {
+            let decision = cpu.auto_place_heat(&placement_opts);
+            if let Some(err) = &decision.placement_error {
+                anyhow::bail!(
+                    "pipeline placement failed for {}: {err}",
+                    model_path.display()
+                );
+            }
+            tracing::info!(
+                n_gpu_layers = decision.n_gpu_layers,
+                pipeline = rustllama_models::accel::multi_gpu_plan_spans_devices(),
+                reason = %decision.reason,
+                "bench placement: multi-GPU pipeline"
             );
-        }
-        tracing::info!(
-            n_gpu_layers = decision.n_gpu_layers,
-            pipeline = rustllama_models::accel::multi_gpu_plan_spans_devices(),
-            reason = %decision.reason,
-            "bench placement: multi-GPU pipeline"
-        );
-        decision.n_gpu_layers
-    } else if force_gpu_fit {
-        cpu.auto_place_heat(&placement_opts).n_gpu_layers
-    } else if let Some(n) = override_n {
-        n
-    } else if cpu.moe_expert_placement().is_some() {
-        // As on the serve path: the engine split this MoE model's experts between the
-        // GPU and the host; every layer and the LM head run on the GPU.
-        cpu.n_layers() as u32 + 1
-    } else if let Some(n) = cached_placement {
-        n
-    } else {
-        cpu.auto_place_heat(&placement_opts).n_gpu_layers
-    };
+            decision.n_gpu_layers
+        } else if force_gpu_fit {
+            cpu.auto_place_heat(&placement_opts).n_gpu_layers
+        } else if let Some(n) = override_n {
+            n
+        } else if cpu.moe_expert_placement().is_some() {
+            // As on the serve path: the engine split this MoE model's experts between the
+            // GPU and the host; every layer and the LM head run on the GPU.
+            cpu.n_layers() as u32 + 1
+        } else if let Some(n) = cached_placement {
+            n
+        } else {
+            cpu.auto_place_heat(&placement_opts).n_gpu_layers
+        };
     if applied_n_gpu_layers != cfg.inference.n_gpu_layers {
         tracing::info!(
             configured = cfg.inference.n_gpu_layers,
@@ -14052,9 +14459,21 @@ fn vram_capped_auto_ctx(
     {
         return host_memory_capped_auto_ctx(resolved_ctx, model_path, host_kv_bytes_per_32);
     }
-    if rustllama_models::accel::multi_gpu_mode_is_pipeline()
-        || rustllama_models::accel::multi_gpu_mode_is_context()
-        || rustllama_models::accel::multi_gpu_plan_spans_devices()
+    // A MoE model under the expert placement keeps the routed experts that do not fit
+    // in host memory: they do not bound the window (see `AutoCtxFit::max_ctx`). Without
+    // this, a model larger than the GPU always took the 2048-token floor.
+    let (expert_bytes, expert_layer_max) = if rustllama_engine::moe_expert_placement_applies() {
+        gguf_routed_expert_bytes(model_path)
+    } else {
+        (0, 0)
+    };
+    // ...and with >= 2 usable GPUs that placement may spread it over all of them (a
+    // pipeline split): the window is then fitted to their combined memory below.
+    let moe_multi = expert_bytes > 0 && rustllama_engine::moe_pipeline_placement_may_apply();
+    if !moe_multi
+        && (rustllama_models::accel::multi_gpu_mode_is_pipeline()
+            || rustllama_models::accel::multi_gpu_mode_is_context()
+            || rustllama_models::accel::multi_gpu_plan_spans_devices())
     {
         // CP keeps the KV on HOST and streams per-step position blocks to the GPUs,
         // so its context is bounded by RAM, not VRAM — the single-GPU VRAM cap would
@@ -14072,13 +14491,24 @@ fn vram_capped_auto_ctx(
     let file_bytes = rustllama_gguf::model_file_bytes(model_path.as_ref());
     let shared = rustllama_models::accel::weights_shared_with_loaded(model_path).min(file_bytes);
     let new_weights = file_bytes - shared;
-    // A MoE model under the expert placement keeps the routed experts that do not fit
-    // in host memory: they do not bound the window (see `AutoCtxFit::max_ctx`). Without
-    // this, a model larger than the GPU always took the 2048-token floor.
-    let (expert_bytes, expert_layer_max) = if rustllama_engine::moe_expert_placement_applies() {
-        gguf_routed_expert_bytes(model_path)
+    // Spread (`pp`, or auto with a model one GPU cannot hold): every usable GPU's free
+    // memory, each with its own fixed overhead.
+    let spread_devices: Vec<u32> = if moe_multi
+        && (rustllama_models::accel::multi_gpu_mode_is_pipeline()
+            || earlier + new_weights + AutoCtxFit::OVERHEAD > (free as f64 * 0.95) as u64)
+    {
+        rustllama_models::accel::usable_cuda_device_indices()
     } else {
-        (0, 0)
+        Vec::new()
+    };
+    let (free, devices) = if spread_devices.len() >= 2 {
+        let sum = spread_devices
+            .iter()
+            .map(|&d| rustllama_runtime::gpu_detect::nvidia_free_vram_bytes(d).unwrap_or(0))
+            .sum::<u64>();
+        (sum, spread_devices.len() as u64)
+    } else {
+        (free, 1)
     };
     let flex = expert_bytes.min(new_weights);
     let fit = AutoCtxFit {
@@ -14091,6 +14521,7 @@ fn vram_capped_auto_ctx(
         flex_weights: flex,
         flex_stage: if flex > 0 { expert_layer_max } else { 0 },
         device_capacity: free + rustllama_models::accel::cuda_weight_cache_bytes(),
+        devices,
         host_weights: if rustllama_models::accel::zerocopy_weights() {
             0
         } else {
@@ -14237,8 +14668,11 @@ struct AutoCtxFit {
     /// The staging buffer host-expert layers stream through (one layer's experts), held
     /// once any expert stays on the host.
     flex_stage: u64,
-    /// Device memory available to this process: free + what it already holds in weights.
+    /// Device memory available to this process: free + what it already holds in weights
+    /// (summed over the GPUs a MoE expert placement spreads the model over).
     device_capacity: u64,
+    /// The GPUs `device_capacity` spans: each has its own fixed overhead.
+    devices: u64,
     /// Private host RAM this model's weights will take (0 when mapped from the file).
     host_weights: u64,
     /// Free host RAM now (`u64::MAX` = unknown ⇒ no RAM bound).
@@ -14270,7 +14704,9 @@ impl AutoCtxFit {
             return u32::MAX;
         }
         let room = ((self.device_capacity as f64) * 0.95) as u64;
-        let fixed = self.device_weights.saturating_add(Self::OVERHEAD);
+        let fixed = self
+            .device_weights
+            .saturating_add(Self::OVERHEAD * self.devices.max(1));
         let mut by_vram = room.saturating_sub(fixed.saturating_add(self.flex_weights)) / vram;
         if self.flex_weights > 0 {
             // MoE expert placement: the experts that do not fit stay in host memory, so
@@ -14713,6 +15149,7 @@ fn build_repl_request(
     repeat_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     clarify_enabled: bool,
+    compaction: Option<String>,
 ) -> rustllama_client::ChatRequest {
     rustllama_client::ChatRequest {
         model,
@@ -14729,41 +15166,102 @@ fn build_repl_request(
             include_usage: true,
         }),
         allow_clarify: clarify_enabled.then_some(true),
+        compaction,
     }
 }
 
+/// The RUSTLLAMA.md text for a chat session (`rustllama_client::project_context`): the
+/// file beside `config_path`, then the root's down to the working directory's, fitted to
+/// `[ui].rustllama_md_max_tokens` (0 = a quarter of `ctx_size`) with `model`'s tokenizer.
+/// Shared by the REPL and the TUI.
+pub(crate) async fn load_rustllama_md(
+    client: &rustllama_client::Client,
+    model: &str,
+    ctx_size: u32,
+    max_tokens: u32,
+    config_path: &std::path::Path,
+) -> rustllama_client::project_context::Fitted {
+    use rustllama_client::project_context as pc;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let user_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    let model = (!model.is_empty()).then_some(model);
+    pc::load(
+        client,
+        model,
+        &cwd,
+        user_dir.as_deref(),
+        pc::budget_tokens(ctx_size, max_tokens),
+    )
+    .await
+}
+
+/// A REPL request's messages: the history as sent ([`history_for_request`]) with the
+/// RUSTLLAMA.md block in its system message where that is on.
+fn repl_request_messages(
+    messages: &[rustllama_client::ChatMessage],
+    md: Option<&rustllama_client::project_context::Fitted>,
+) -> Vec<rustllama_client::ChatMessage> {
+    let mut out = history_for_request(messages);
+    if let Some(f) = md {
+        rustllama_client::project_context::apply(&mut out, &f.text);
+    }
+    out
+}
+
+fn print_rustllama_md(md: &rustllama_client::project_context::Fitted, on: bool) {
+    if !on {
+        println!("\x1b[2mRUSTLLAMA.md: off (/rustllama-md on)\x1b[0m");
+        return;
+    }
+    if md.files.is_empty() {
+        println!("\x1b[2mRUSTLLAMA.md: none found\x1b[0m");
+        return;
+    }
+    println!("\x1b[2mRUSTLLAMA.md: {}\x1b[0m", md.summary());
+    for w in md.warnings() {
+        println!("\x1b[33mRUSTLLAMA.md: {w}\x1b[0m");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn chat_repl(
     config_path: &std::path::Path,
     system: Option<String>,
     model: Option<String>,
-    base_url: Option<String>,
+    target: ChatTarget,
     initial: Vec<rustllama_client::ChatMessage>,
     sampling: ChatSampling,
+    rustllama_md: bool,
 ) -> anyhow::Result<()> {
-    use rustllama_client::{ChatMessage, Client};
+    use rustllama_client::{ChatMessage, ServerKind};
 
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
+    // Sent with every request: the server shortens this chat once it outgrows the
+    // context window (the REPL keeps no history of its own to shorten).
+    let compaction = Some(cfg.ui.compaction.clone()).filter(|c| !c.trim().is_empty());
 
-    // Resolve server URL: --base-url > running-server record > config.
-    let server_url = resolve_base_url(&cfg, base_url.as_deref());
-    let client = Client::new(server_url.as_str())?;
-
-    // Sanity: probe /healthz so we fail fast if no server is reachable.
-    match client.healthz().await {
-        Ok(v) => {
-            let id = v
-                .get("model_id")
-                .and_then(|s| s.as_str())
-                .unwrap_or("(unknown)");
-            println!("connected to {server_url} (model: {id})");
+    // The server (`resolve_chat_target`): reached, or the built-in one started and
+    // waited for. Fails fast where a named server does not answer.
+    let (client, info) = target.connect(|m| println!("{m}")).await?;
+    let foreign = info.kind != ServerKind::Rustllama;
+    println!(
+        "connected to {} ({}model: {})",
+        target.url,
+        if foreign {
+            "OpenAI-compatible server, "
+        } else {
+            ""
+        },
+        if info.model_id.is_empty() {
+            "none loaded"
+        } else {
+            info.model_id.as_str()
         }
-        Err(e) => {
-            anyhow::bail!(
-                "no rustllama server reachable at {server_url}: {e}\n\
-                 run `rustllama serve` in another terminal first."
-            );
-        }
-    }
+    );
 
     // Loaded model's context length for the per-reply stats line's
     // context-usage readout, fetched ONCE like the TUI does:
@@ -14771,8 +15269,10 @@ async fn chat_repl(
     // on-disk `[inference].ctx_size` as a fallback, else `0` (unknown → the
     // stats line simply omits the context piece). Best-effort — a miss never
     // blocks the chat.
+    // (Another kind of server has no metrics, and this config's window is not its.)
     let ctx_size: u32 = match client.metrics().await {
         Ok(m) if m.ctx_size > 0 => m.ctx_size as u32,
+        _ if foreign => 0,
         _ => cfg.inference.ctx_size,
     };
 
@@ -14803,7 +15303,12 @@ async fn chat_repl(
     // the multi-model registry, sending `model: "default"` would fail
     // resolution (no model is literally named "default"); empty is the
     // sentinel for "use default" per the server's resolve() contract.
+    // Empty = the server's default — rustllama's; another server needs a name, so it
+    // gets the first model it lists.
     let mut model_label = model.unwrap_or_default();
+    if model_label.is_empty() && foreign {
+        model_label = info.model_id.clone();
+    }
     // Runtime-tweakable sampling. `None` = the user has NOT set this field, so
     // the request OMITS it (serde `skip_serializing_if`) and the server applies
     // its per-model recommended sampling (or generic default). The `/temp`,
@@ -14829,7 +15334,8 @@ async fn chat_repl(
     // reserved `ask_user` tool. Default ON so this UI can surface clarifying
     // questions; toggled with `/clarify`. OFF sends the plain (no-tool)
     // request path, wire-identical to a client that never knew CLARIFY.
-    let mut clarify_enabled = true;
+    // CLARIFY runs through rustllama's `ask_user` tool: off on another server.
+    let mut clarify_enabled = !foreign;
 
     // rustyline editor with history under %APPDATA%\rustllama\chat_history
     let history_path = rustllama_config::default_config_path()
@@ -14844,6 +15350,18 @@ async fn chat_repl(
         "\x1b[2mclarifying questions: {} (/clarify to toggle)\x1b[0m",
         if clarify_enabled { "on" } else { "off" }
     );
+    // RUSTLLAMA.md: read once per session (and on `/rustllama-md reload` or a model
+    // switch), added to every request's system message — never to `messages`.
+    let mut md_on = cfg.ui.rustllama_md && rustllama_md;
+    let md_max = cfg.ui.rustllama_md_max_tokens;
+    let mut md = if md_on {
+        load_rustllama_md(&client, &model_label, ctx_size, md_max, config_path).await
+    } else {
+        Default::default()
+    };
+    if md_on {
+        print_rustllama_md(&md, true);
+    }
     loop {
         let line = match rl.readline("> ") {
             Ok(l) => l,
@@ -14874,6 +15392,10 @@ async fn chat_repl(
                     println!("  /reset, /clear     drop user+assistant history (system kept)");
                     println!("  /system <text>     replace the system prompt (omit text to clear)");
                     println!("  /regenerate        re-run the last user turn (drop prior assistant reply)");
+                    println!(
+                        "  /rustllama-md [on|off|reload]  RUSTLLAMA.md in the system prompt (current: {})",
+                        if md_on { "on" } else { "off" }
+                    );
                     println!("  model (like `rustllama model`):");
                     println!("    /model <id>          quick-switch THIS chat's model");
                     println!("    /model list          list models on the connected server");
@@ -14926,6 +15448,31 @@ async fn chat_repl(
                     println!("[history cleared, system preserved]");
                     continue;
                 }
+                "rustllama-md" | "rustllama_md" => {
+                    match arg.as_str() {
+                        "on" => md_on = true,
+                        "off" => md_on = false,
+                        "" | "reload" => {}
+                        other => {
+                            println!("usage: /rustllama-md [on|off|reload] (got `{other}`)");
+                            continue;
+                        }
+                    }
+                    if md_on {
+                        md =
+                            load_rustllama_md(&client, &model_label, ctx_size, md_max, config_path)
+                                .await;
+                    }
+                    print_rustllama_md(&md, md_on);
+                    for f in md.files.iter().filter(|f| md_on && f.kept_tokens > 0) {
+                        println!(
+                            "\x1b[2m  {} ({} tokens)\x1b[0m",
+                            f.path.display(),
+                            f.kept_tokens
+                        );
+                    }
+                    continue;
+                }
                 "system" => {
                     messages.retain(|m| m.role != "system");
                     if !arg.is_empty() {
@@ -14954,7 +15501,7 @@ async fn chat_repl(
                     println!("[regenerating last turn]");
                     let req = build_repl_request(
                         model_label.clone(),
-                        history_for_request(&messages),
+                        repl_request_messages(&messages, md_on.then_some(&md)),
                         temperature,
                         top_p,
                         top_k,
@@ -14962,6 +15509,7 @@ async fn chat_repl(
                         repeat_penalty,
                         presence_penalty,
                         clarify_enabled,
+                        compaction.clone(),
                     );
                     drive_chat_stream(&client, req, &mut messages, ctx_size).await?;
                     continue;
@@ -14976,6 +15524,7 @@ async fn chat_repl(
                 "model" => {
                     let sub = arg.split_whitespace().next().unwrap_or("");
                     let subarg = arg[sub.len()..].trim().to_string();
+                    let model_before = model_label.clone();
                     match sub {
                         "" => {
                             let shown = if model_label.is_empty() {
@@ -15094,6 +15643,15 @@ async fn chat_repl(
                         _ => {
                             model_label = arg.clone();
                             println!("[switched to model: {model_label}]");
+                        }
+                    }
+                    // Another model counts RUSTLLAMA.md with its own tokenizer.
+                    if md_on && model_label != model_before {
+                        md =
+                            load_rustllama_md(&client, &model_label, ctx_size, md_max, config_path)
+                                .await;
+                        for w in md.warnings() {
+                            println!("[33mRUSTLLAMA.md: {w}[0m");
                         }
                     }
                     continue;
@@ -15333,7 +15891,7 @@ async fn chat_repl(
         loop {
             let req = build_repl_request(
                 model_label.clone(),
-                history_for_request(&messages),
+                repl_request_messages(&messages, md_on.then_some(&md)),
                 temperature,
                 top_p,
                 top_k,
@@ -15341,6 +15899,7 @@ async fn chat_repl(
                 repeat_penalty,
                 presence_penalty,
                 clarify_enabled,
+                compaction.clone(),
             );
             match drive_chat_stream(&client, req, &mut messages, ctx_size).await? {
                 StreamOutcome::Normal => break,
@@ -15863,7 +16422,11 @@ async fn drive_chat_stream(
                 // printing it here would interleave with token output.
                 last_usage = Some(u);
             }
-            Ok(ChatEvent::Finish(_reason)) => break,
+            // Do NOT stop at Finish: under `include_usage` the `usage` chunk comes AFTER
+            // the finish chunk (OpenAI's order), so stopping here dropped the token counts
+            // and the stats line read `ctx 1/4096 · 1 tok`. Drain to the end of the stream,
+            // as the TUI and the GUI do.
+            Ok(ChatEvent::Finish(_reason)) => {}
             Ok(ChatEvent::Error(e)) => {
                 println!("\n[server error: {e}]");
                 got_error = true;
@@ -16017,6 +16580,7 @@ mod tests {
             None,
             None,
             true,
+            Some("summarize".into()),
         );
         assert_eq!(req.temperature, None);
         assert_eq!(req.top_p, None);
@@ -16043,6 +16607,7 @@ mod tests {
             None,
             None,
             true,
+            Some("summarize".into()),
         );
         assert_eq!(req2.temperature, Some(0.3));
         assert_eq!(req2.top_k, Some(50));
@@ -16166,6 +16731,7 @@ mod tests {
             flex_weights: 0,
             flex_stage: 0,
             device_capacity: 7900 << 20,
+            devices: 1,
             host_weights: 0,
             host_avail: u64::MAX,
             host_bytes_per_32: 128,
@@ -16253,6 +16819,7 @@ mod tests {
             flex_weights: 7900 << 20,
             flex_stage: 260 << 20,
             device_capacity: 8000 << 20,
+            devices: 1,
             host_weights: 0,
             host_avail: u64::MAX,
             host_bytes_per_32: 128,

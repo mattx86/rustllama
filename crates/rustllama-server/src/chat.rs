@@ -189,6 +189,16 @@ pub struct ChatRequest {
     /// negative = never. Unset = `[server].keep_alive`.
     #[serde(default)]
     pub keep_alive: Option<Value>,
+    /// Shorten this conversation if it no longer fits the context window — a rustllama
+    /// extension: `"off"` | `"truncate"` | `"summarize"`; unset = `[server].compaction`
+    /// (off). rustllama's GUI / `chat` / TUI send their `[ui].compaction` here. See
+    /// [`crate::compaction`].
+    #[serde(default)]
+    pub compaction: Option<String>,
+    /// The OpenAI Responses API's `truncation` (`"auto"` = drop the oldest turns to fit,
+    /// `"disabled"` = never), accepted on chat completions too.
+    #[serde(default)]
+    pub truncation: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -668,6 +678,25 @@ pub async fn chat_completions(
         }
     }
 
+    // A conversation that no longer fits the context window is shortened here only when
+    // this request or the server asks for it (`crate::compaction`; off by default — an
+    // agent client compacts its own history on the context-full 400).
+    let mode =
+        crate::compaction::request_mode(req.compaction.as_deref(), req.truncation.as_deref());
+    let compacted = if mode == crate::compaction::Mode::Off {
+        None
+    } else {
+        compact_chat_request(&state, &mut req, &sched, mode).await
+    };
+    let mut resp = chat_dispatch(state, req, sched).await;
+    if let Some(report) = compacted {
+        report.annotate(&mut resp);
+    }
+    resp
+}
+
+/// The tools / plain × stream / blocking arms of [`chat_completions`].
+async fn chat_dispatch(state: AppState, mut req: ChatRequest, sched: ReqSchedule) -> Response {
     // Tools / functions request: needs explicit prompt building (via the
     // tokenizer chat template with `tools` exposed) and incremental parsing
     // of `<tool_call>...</tool_call>` blocks.
@@ -875,6 +904,75 @@ fn wire_messages_to_json(messages: &[ChatMessageWire]) -> Vec<Value> {
         .collect()
 }
 
+/// Server-side compaction of an OpenAI chat request ([`crate::compaction`]): when its
+/// prompt — rendered as the arms will render it, tools included — leaves less than the
+/// generation room in the window, drop the oldest turns after the system messages (and
+/// in summarize mode put the model's summary of them into the system message). `None`
+/// when nothing changed: the request fits, or not even its latest turn fits (the arm's
+/// clamp then sends the context-full 400), or the model is not available yet (the arm
+/// reports that).
+async fn compact_chat_request(
+    state: &AppState,
+    req: &mut ChatRequest,
+    sched: &ReqSchedule,
+    mode: crate::compaction::Mode,
+) -> Option<crate::compaction::Report> {
+    let (serving, _) = state
+        .resolve_with_lora(
+            req.model.as_deref(),
+            keep_alive_from_json(req.keep_alive.as_ref()),
+        )
+        .await
+        .ok()?;
+    let tools = match (&req.tools, &req.functions) {
+        (Some(t), _) => Some(t.clone()),
+        (_, Some(funcs)) => Some(Value::Array(
+            funcs
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| json!({ "type": "function", "function": f }))
+                .collect(),
+        )),
+        _ => None,
+    };
+    let outcome = crate::compaction::decide(
+        &serving,
+        sched.priority(),
+        &wire_messages_to_json(&req.messages),
+        tools.as_ref(),
+        request_template_kwargs(req).as_ref(),
+        req.max_tokens.unwrap_or(0) as usize,
+        mode,
+    )
+    .await?;
+    crate::compaction::apply(
+        &mut req.messages,
+        &outcome,
+        |m, block| match &mut m.content {
+            OpenAiContent::Plain(s) => crate::compaction::append_text(s, block),
+            OpenAiContent::Blocks(b) => b.push(OpenAiContentBlock {
+                kind: "text".into(),
+                text: format!(
+                    "
+
+{block}"
+                ),
+                image_url: None,
+            }),
+        },
+        |block| ChatMessageWire {
+            role: "system".into(),
+            content: OpenAiContent::Plain(block),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+    );
+    Some(outcome.report)
+}
+
 async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) -> Response {
     let (serving, lora_model_adapter) = match state
         .resolve_with_lora(
@@ -1009,12 +1107,12 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
         .map(|ids| ids.len() as u32)
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
-    if let Some((code, msg)) = crate::clamp_max_tokens_to_ctx(
+    if let Some(overflow) = crate::clamp_max_tokens_to_ctx(
         &mut sampling,
         prompt_tokens as usize,
         serving.engine.max_ctx(),
     ) {
-        return (code, msg).into_response();
+        return overflow.openai();
     }
 
     // Drive the streaming engine so we can collect per-token logprobs
@@ -1262,12 +1360,12 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
         .map(|ids| ids.len() as u32)
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
-    if let Some((code, msg)) = crate::clamp_max_tokens_to_ctx(
+    if let Some(overflow) = crate::clamp_max_tokens_to_ctx(
         &mut sampling,
         prompt_tokens as usize,
         serving.engine.max_ctx(),
     ) {
-        return (code, msg).into_response();
+        return overflow.openai();
     }
 
     // Wait on the gate now that all pre-engine work is done.
@@ -2918,10 +3016,10 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
     if let Some(max_ctx) = shared_cpu.as_ref().map(|e| e.max_ctx()) {
-        if let Some((code, msg)) =
+        if let Some(overflow) =
             crate::clamp_max_tokens_to_ctx(&mut sampling, prompt_tokens as usize, max_ctx)
         {
-            return (code, msg).into_response();
+            return overflow.openai();
         }
     }
     let handle = match permit.acquire_gate().await {
@@ -3239,10 +3337,10 @@ async fn chat_stream(state: AppState, req: ChatRequest, sched: ReqSchedule) -> R
         .unwrap_or(0);
     // E2-ingress: clamp the generation budget to the context window.
     if let Some(max_ctx) = shared_cpu.as_ref().map(|e| e.max_ctx()) {
-        if let Some((code, msg)) =
+        if let Some(overflow) =
             crate::clamp_max_tokens_to_ctx(&mut sampling, prompt_tokens as usize, max_ctx)
         {
-            return (code, msg).into_response();
+            return overflow.openai();
         }
     }
 

@@ -52,6 +52,7 @@
 // `src/lib.rs` in lock-step.
 
 #include "rsl_mlx.h"
+#include "rsl_formats.h" // RSL_FMT_*: the device blocks' weight format codes (OUT_DIR)
 
 #include <cstdint>
 #include <cstring>
@@ -1772,37 +1773,40 @@ extern "C" int rsl_mlx_argmax_f32(rsl_mlx_stream *s, const float *logits,
 // K alignment. Every base packed matvec has the same bindings (w 0, x 1, out 2, K 3,
 // M 4, N 5) and dispatch ((M, N) threadgroups of 32 lanes, `mlx_packed_matvec_align`),
 // so the block takes any GGUF block format: a Q4_K_M model's Q6_K attn_v / ffn_down
-// layers, Q5_K_M, the legacy and IQ formats. The Rust caller's table
-// (`mlx_block_weight_kind` in accel.rs) mirrors this one; an unknown code ⇒ nil ⇒
-// decline.
+// layers, Q5_K_M, the legacy and IQ formats. The codes are rsl_formats.h's (one
+// numbering for every backend, rustllama-kernels-common's BlockFmt, which
+// `mlx_block_weight_kind` in accel.rs maps a weight to); an unknown code ⇒ nil ⇒ decline.
 static NSString *mlx_block_matvec_kernel(int code, int *k_align) {
-    static const struct { const char *name; int align; } T[] = {
-        {"rsl_mlx_matvec_q4_k_packed_f32_kernel", 256},    // 0
-        {"rsl_mlx_matvec_q8_0_packed_f32_kernel", 32},     // 1
-        {"rsl_mlx_matvec_q6_k_packed_f32_kernel", 256},    // 2
-        {"rsl_mlx_matvec_q4_0_packed_f32_kernel", 32},     // 3
-        {"rsl_mlx_matvec_q5_k_packed_f32_kernel", 256},    // 4
-        {"rsl_mlx_matvec_q5_0_packed_f32_kernel", 32},     // 5
-        {"rsl_mlx_matvec_q4_1_packed_f32_kernel", 32},     // 6
-        {"rsl_mlx_matvec_q5_1_packed_f32_kernel", 32},     // 7
-        {"rsl_mlx_matvec_q2_k_packed_f32_kernel", 256},    // 8
-        {"rsl_mlx_matvec_q3_k_packed_f32_kernel", 256},    // 9
-        {"rsl_mlx_matvec_iq4_nl_packed_f32_kernel", 32},   // 10
-        {"rsl_mlx_matvec_iq4_xs_packed_f32_kernel", 256},  // 11
-        {"rsl_mlx_matvec_iq3_s_packed_f32_kernel", 256},   // 12
-        {"rsl_mlx_matvec_iq3_xxs_packed_f32_kernel", 256}, // 13
-        {"rsl_mlx_matvec_iq2_xxs_packed_f32_kernel", 256}, // 14
-        {"rsl_mlx_matvec_iq2_xs_packed_f32_kernel", 256},  // 15
-        {"rsl_mlx_matvec_iq2_s_packed_f32_kernel", 256},   // 16
-        {"rsl_mlx_matvec_iq1_s_packed_f32_kernel", 256},   // 17
-        {"rsl_mlx_matvec_iq1_m_packed_f32_kernel", 256},   // 18
-    };
-    if (code < 0 || code >= (int)(sizeof(T) / sizeof(T[0]))) {
+    const char *name = nullptr;
+    int align = 256;
+    switch (code) {
+        case RSL_FMT_Q4_K: name = "rsl_mlx_matvec_q4_k_packed_f32_kernel"; break;
+        case RSL_FMT_Q8_0: name = "rsl_mlx_matvec_q8_0_packed_f32_kernel"; align = 32; break;
+        case RSL_FMT_Q6_K: name = "rsl_mlx_matvec_q6_k_packed_f32_kernel"; break;
+        case RSL_FMT_Q4_0: name = "rsl_mlx_matvec_q4_0_packed_f32_kernel"; align = 32; break;
+        case RSL_FMT_Q4_1: name = "rsl_mlx_matvec_q4_1_packed_f32_kernel"; align = 32; break;
+        case RSL_FMT_Q5_0: name = "rsl_mlx_matvec_q5_0_packed_f32_kernel"; align = 32; break;
+        case RSL_FMT_Q5_1: name = "rsl_mlx_matvec_q5_1_packed_f32_kernel"; align = 32; break;
+        case RSL_FMT_IQ4_NL: name = "rsl_mlx_matvec_iq4_nl_packed_f32_kernel"; align = 32; break;
+        case RSL_FMT_IQ4_XS: name = "rsl_mlx_matvec_iq4_xs_packed_f32_kernel"; break;
+        case RSL_FMT_Q5_K: name = "rsl_mlx_matvec_q5_k_packed_f32_kernel"; break;
+        case RSL_FMT_Q3_K: name = "rsl_mlx_matvec_q3_k_packed_f32_kernel"; break;
+        case RSL_FMT_Q2_K: name = "rsl_mlx_matvec_q2_k_packed_f32_kernel"; break;
+        case RSL_FMT_IQ3_S: name = "rsl_mlx_matvec_iq3_s_packed_f32_kernel"; break;
+        case RSL_FMT_IQ3_XXS: name = "rsl_mlx_matvec_iq3_xxs_packed_f32_kernel"; break;
+        case RSL_FMT_IQ2_XXS: name = "rsl_mlx_matvec_iq2_xxs_packed_f32_kernel"; break;
+        case RSL_FMT_IQ2_XS: name = "rsl_mlx_matvec_iq2_xs_packed_f32_kernel"; break;
+        case RSL_FMT_IQ2_S: name = "rsl_mlx_matvec_iq2_s_packed_f32_kernel"; break;
+        case RSL_FMT_IQ1_S: name = "rsl_mlx_matvec_iq1_s_packed_f32_kernel"; break;
+        case RSL_FMT_IQ1_M: name = "rsl_mlx_matvec_iq1_m_packed_f32_kernel"; break;
+        default: break;
+    }
+    if (name == nullptr) {
         if (k_align) *k_align = 0;
         return nil;
     }
-    if (k_align) *k_align = T[code].align;
-    return [NSString stringWithUTF8String:T[code].name];
+    if (k_align) *k_align = align;
+    return [NSString stringWithUTF8String:name];
 }
 #endif
 
@@ -1951,11 +1955,12 @@ extern "C" int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, co
 
 #if RSL_MLX_HAVE_METAL
 // The decode block's matvecs: the fast decode kernel where the format has one (block
-// codes 0 Q4_K, 1 Q8_0, 2 Q6_K, 3 Q4_0 -> fast formats 0, 2, 1, 3), its mask bit is on,
+// codes Q4_K, Q8_0, Q6_K, Q4_0 -> fast formats 0, 2, 1, 3), its mask bit is on,
 // its pipeline built and the weight / activation offsets suit its loads, else the base
 // kernel.
 static id<MTLComputePipelineState> mlx_block_fast_pso(id<MTLDevice> dev, int code, size_t ow) {
-    const int fmt = code == 0 ? 0 : code == 1 ? 2 : code == 2 ? 1 : code == 3 ? 3 : -1;
+    const int fmt = code == RSL_FMT_Q4_K ? 0 : code == RSL_FMT_Q8_0 ? 2 : code == RSL_FMT_Q6_K ? 1
+                  : code == RSL_FMT_Q4_0 ? 3 : -1;
     if (fmt < 0 || ((g_mlxf_mask.load() >> fmt) & 1) == 0 || (ow % mlxf_w_align(fmt)) != 0)
         return nil;
     id<MTLComputePipelineState> pso = mlxf_pipeline(dev, mlxf_name(fmt, false));

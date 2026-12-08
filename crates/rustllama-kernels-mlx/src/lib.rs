@@ -3120,112 +3120,10 @@ pub unsafe fn decode_attn_block_f32(
 // dominant compute (packed matvecs) routes here; attention / norms stay on
 // the proven CPU path in v1.
 
-/// Which packed quant the MLX matvec cache can dispatch. Mirrors the
-/// `rsl_mlx_matvec_*_packed_f32` kernels and `CudaPackedKind` /
-/// `PackedMatvecKind` (rustllama-models). Variant names match the GGUF
-/// quant names. Every arm gets a byte-exact CPU-parity port in Phase 1
-/// (`mlx/rsl_mlx.mm` / `.metal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(non_camel_case_types)]
-pub enum MlxPackedKind {
-    Ptq1_0,
-    Q8_0,
-    Q4_K,
-    Q6_K,
-    // K-quants
-    Q5_K,
-    Q2_K,
-    Q8_K,
-    // Legacy (per-block scale) quants
-    Q4_0,
-    Q5_0,
-    Q4_1,
-    Q5_1,
-    // IQ codebook / grid quants
-    Iq4_Nl,
-    Iq4_Xs,
-    Iq2_Xxs,
-    Iq2_Xs,
-    Iq2_S,
-    Iq3_Xxs,
-    Iq3_S,
-    Iq1_S,
-    Iq1_M,
-    // NVIDIA FP4 (E2M1 + FP8 E4M3 per-16 scale)
-    Nvfp4,
-    // OCP Microscaling FP4/FP6/FP8 (E8M0 shared scale, 32-elem blocks)
-    Mxfp4,
-    Mxfp6,
-    Mxfp8,
-    // 3-bit K-quant
-    Q3_K,
-    // PrismML Bonsai 2-bit
-    Pq2_0,
-}
-
-impl MlxPackedKind {
-    /// K must be a multiple of this for the kernel's block layout.
-    pub fn k_alignment(self) -> usize {
-        match self {
-            MlxPackedKind::Nvfp4 => 16,
-            MlxPackedKind::Q8_0
-            | MlxPackedKind::Q4_0
-            | MlxPackedKind::Q5_0
-            | MlxPackedKind::Q4_1
-            | MlxPackedKind::Q5_1
-            | MlxPackedKind::Iq4_Nl
-            | MlxPackedKind::Mxfp4
-            | MlxPackedKind::Mxfp6
-            | MlxPackedKind::Mxfp8 => 32,
-            MlxPackedKind::Ptq1_0 | MlxPackedKind::Pq2_0 => 128,
-            MlxPackedKind::Q4_K
-            | MlxPackedKind::Q6_K
-            | MlxPackedKind::Q5_K
-            | MlxPackedKind::Q2_K
-            | MlxPackedKind::Q8_K
-            | MlxPackedKind::Q3_K
-            | MlxPackedKind::Iq4_Xs
-            | MlxPackedKind::Iq2_Xxs
-            | MlxPackedKind::Iq2_Xs
-            | MlxPackedKind::Iq2_S
-            | MlxPackedKind::Iq3_Xxs
-            | MlxPackedKind::Iq3_S
-            | MlxPackedKind::Iq1_S
-            | MlxPackedKind::Iq1_M => 256,
-        }
-    }
-    /// Bytes per row for a K-wide weight row in this quant's layout.
-    pub fn row_bytes(self, k: usize) -> usize {
-        match self {
-            MlxPackedKind::Ptq1_0 => (k / 128) * 28,
-            MlxPackedKind::Q8_0 => (k / 32) * 34,
-            MlxPackedKind::Q4_K => (k / 256) * 144,
-            MlxPackedKind::Q6_K => (k / 256) * 210,
-            MlxPackedKind::Q5_K => (k / 256) * 176,
-            MlxPackedKind::Q2_K => (k / 256) * 84,
-            MlxPackedKind::Q8_K => (k / 256) * 292,
-            MlxPackedKind::Q4_0 => (k / 32) * 18,
-            MlxPackedKind::Q5_0 => (k / 32) * 22,
-            MlxPackedKind::Q4_1 => (k / 32) * 20,
-            MlxPackedKind::Q5_1 => (k / 32) * 24,
-            MlxPackedKind::Iq4_Nl => (k / 32) * 18,
-            MlxPackedKind::Iq4_Xs => (k / 256) * 136,
-            MlxPackedKind::Iq2_Xxs => (k / 256) * 66,
-            MlxPackedKind::Iq2_Xs => (k / 256) * 74,
-            MlxPackedKind::Iq2_S => (k / 256) * 82,
-            MlxPackedKind::Iq3_Xxs => (k / 256) * 98,
-            MlxPackedKind::Iq3_S => (k / 256) * 110,
-            MlxPackedKind::Iq1_S => (k / 256) * 50,
-            MlxPackedKind::Iq1_M => (k / 256) * 56,
-            MlxPackedKind::Nvfp4 => (k / 16) * 9,
-            MlxPackedKind::Mxfp4 => (k / 32) * 17,
-            MlxPackedKind::Mxfp6 => (k / 32) * 25,
-            MlxPackedKind::Mxfp8 => (k / 32) * 33,
-            MlxPackedKind::Q3_K => (k / 256) * 110,
-            MlxPackedKind::Pq2_0 => (k / 128) * 34,
-        }
-    }
-}
+/// Which packed quant the Metal matvec cache can dispatch — the shared
+/// [`rustllama_kernels_common::PackedKind`] (one enum for every device cache; each
+/// variant maps to an `rsl_mlx_matvec_*_packed_f32` kernel).
+pub use rustllama_kernels_common::PackedKind as MlxPackedKind;
 
 /// An owned device allocation (raw pointer + capacity), freed on drop via
 /// its owning stream. Not tied to the stream by lifetime so it can be
@@ -3533,6 +3431,25 @@ impl MlxMatvecCache {
 
     /// Ensure `weight_key`'s bytes are resident; upload on first use.
     /// Returns false if over budget or an alloc/upload fails.
+    /// The device pointer (a shared buffer's contents base) of `w_bytes`'s cached upload,
+    /// uploading it on first use — for a caller that binds weights itself (the
+    /// device-resident decode block), so a weight has ONE device copy whichever path
+    /// reads it. Buffers sit in the process-wide registry, so any stream on this device
+    /// can bind it. `None` when the budget declines the upload, or under layer streaming
+    /// (an eviction could free a pointer the caller still holds).
+    pub fn weight_device_ptr(
+        &mut self,
+        weight_key: usize,
+        w_bytes: &[u8],
+    ) -> Option<*const c_void> {
+        if self.stream_window_layers > 0 || !self.ensure_weight(weight_key, w_bytes) {
+            return None;
+        }
+        self.weights
+            .get(&weight_key)
+            .map(|b| b.ptr as *const c_void)
+    }
+
     fn ensure_weight(&mut self, weight_key: usize, w_bytes: &[u8]) -> bool {
         let tag = self.current_layer_tag;
         if self.stream_window_layers > 0 {
