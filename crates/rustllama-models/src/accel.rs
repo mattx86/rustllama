@@ -264,14 +264,11 @@ impl Drop for SpecActiveGuard {
 /// Fail-closed; the env override `RUSTLLAMA_DELTA_NET_STEP` forces the cached half.
 pub fn delta_net_step_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
-    let base =
-        *EN.get_or_init(
-            || match std::env::var("RUSTLLAMA_DELTA_NET_STEP").ok().as_deref() {
-                Some("1") => true,
-                Some("0") => false,
-                _ => kernel_verdict(rustllama_tuner::VERDICT_SSM_DELTA_NET_STEP) && cuda_active(),
-            },
-        );
+    let base = *EN.get_or_init(|| {
+        env_override("RUSTLLAMA_DELTA_NET_STEP").unwrap_or_else(|| {
+            kernel_verdict(rustllama_tuner::VERDICT_SSM_DELTA_NET_STEP) && cuda_active()
+        })
+    });
     // `!pipeline_active()`: a multi-device pipeline split (PP-2) keeps DeltaNet
     // state host-authoritative and routes each SSM layer to its own device, so
     // the device-0-resident step stays off.
@@ -662,6 +659,28 @@ pub(crate) fn kernel_verdict(name: &str) -> bool {
 /// --validate-kernels` recorded a pass on this machine; absent / `false` ⇒ OFF.
 pub fn verdict_enabled(name: &str) -> bool {
     kernel_verdict(name)
+}
+
+/// A `RUSTLLAMA_*` A/B switch: `"1"` forces a path on, `"0"` off; anything else (or unset)
+/// leaves the decision to the caller — normally the path's kernel verdict ([`verdict_gate`]).
+pub(crate) fn env_override(name: &str) -> Option<bool> {
+    match std::env::var(name).ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// The gate of every auto-enabled device path: the env switch `env` ([`env_override`])
+/// wins, else the on-device verdict `verdict` (fail-closed).
+pub(crate) fn verdict_gate(env: &str, verdict: &str) -> bool {
+    verdict_gate_all(env, &[verdict])
+}
+
+/// [`verdict_gate`] over several verdicts that must ALL hold — typically a path's
+/// correctness verdict and its measured-faster one.
+pub(crate) fn verdict_gate_all(env: &str, verdicts: &[&str]) -> bool {
+    env_override(env).unwrap_or_else(|| verdicts.iter().all(|v| kernel_verdict(v)))
 }
 
 /// Canonical parity-probe dtype name for a packed `Dtype` (e.g. `Q4_KRaw` →
@@ -1107,14 +1126,13 @@ fn gemm_q8_0_64x128_enabled() -> bool {
         }
         // Env overrides the verdict (the pre-verdict A/B switch), mirroring the
         // decode-pipeline gate so `RUSTLLAMA_GEMM_64X128=0` forces the 64x64 baseline.
-        match std::env::var("RUSTLLAMA_GEMM_64X128").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q8_0_64X128)
-                    && kernel_verdict(rustllama_tuner::VERDICT_GEMM_Q8_0_64X128_FASTER)
-            }
-        }
+        verdict_gate_all(
+            "RUSTLLAMA_GEMM_64X128",
+            &[
+                rustllama_tuner::VERDICT_GEMM_Q8_0_64X128,
+                rustllama_tuner::VERDICT_GEMM_Q8_0_64X128_FASTER,
+            ],
+        )
     })
 }
 
@@ -1161,11 +1179,10 @@ fn moe_grouped_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| {
         cuda_active()
-            && match std::env::var("RUSTLLAMA_GEMM_MOE_GROUPED").ok().as_deref() {
-                Some("0") => false,
-                Some("1") => true,
-                _ => kernel_verdict(rustllama_tuner::VERDICT_GEMM_MOE_GROUPED),
-            }
+            && verdict_gate(
+                "RUSTLLAMA_GEMM_MOE_GROUPED",
+                rustllama_tuner::VERDICT_GEMM_MOE_GROUPED,
+            )
     })
 }
 
@@ -1176,14 +1193,10 @@ fn moe_down_w8a8_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| {
         cuda_active()
-            && match std::env::var("RUSTLLAMA_GEMM_MOE_DOWN_W8A8")
-                .ok()
-                .as_deref()
-            {
-                Some("0") => false,
-                Some("1") => true,
-                _ => kernel_verdict(rustllama_tuner::VERDICT_GEMM_MOE_DOWN_W8A8),
-            }
+            && verdict_gate(
+                "RUSTLLAMA_GEMM_MOE_DOWN_W8A8",
+                rustllama_tuner::VERDICT_GEMM_MOE_DOWN_W8A8,
+            )
     })
 }
 
@@ -1194,11 +1207,10 @@ fn moe_dev_sort_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| {
         cuda_active()
-            && match std::env::var("RUSTLLAMA_MOE_DEV_SORT").ok().as_deref() {
-                Some("0") => false,
-                Some("1") => true,
-                _ => kernel_verdict(rustllama_tuner::VERDICT_MOE_DEV_SORT),
-            }
+            && verdict_gate(
+                "RUSTLLAMA_MOE_DEV_SORT",
+                rustllama_tuner::VERDICT_MOE_DEV_SORT,
+            )
     })
 }
 
@@ -11795,13 +11807,12 @@ fn dev_attn_enabled() -> bool {
     // RUSTLLAMA_DEV_ATTN forces the eager device-resident decode block on/off —
     // the lever for the decode-block phase profiler (run with DEV_STEP_GRAPH=0 so
     // the eager block runs instead of the whole-step graph). Else the verdict.
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_DEV_ATTN").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => kernel_verdict(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK),
-        },
-    )
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_DEV_ATTN",
+            rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK,
+        )
+    })
 }
 
 /// Whether the device-resident PREFILL block is enabled — the prefill twin of
@@ -11823,13 +11834,12 @@ pub fn dev_prefill_enabled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_DEV_PREFILL").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => kernel_verdict(rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK),
-        },
-    )
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_DEV_PREFILL",
+            rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK,
+        )
+    })
 }
 
 /// Whether the FP16 tensor-core flash-attn prefill kernel runs (vs the scalar f32
@@ -11842,13 +11852,12 @@ pub fn dev_prefill_enabled() -> bool {
 /// correctness is graded, not assumed (`doctor --cuda-parity attn:prefill_tc`).
 pub fn prefill_flash_tc_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_FLASH_PREFILL_TC").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => kernel_verdict(rustllama_tuner::VERDICT_ATTN_PREFILL_TC),
-        },
-    )
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_FLASH_PREFILL_TC",
+            rustllama_tuner::VERDICT_ATTN_PREFILL_TC,
+        )
+    })
 }
 
 /// Whether the software-pipelined decode-flash kernel runs (vs the base decode
@@ -11878,17 +11887,13 @@ pub fn decode_attn_pipeline_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("RUSTLLAMA_DECODE_ATTN_PIPELINE")
-            .ok()
-            .as_deref()
-        {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_DECODE_ATTN_PIPELINE)
-                    && kernel_verdict(rustllama_tuner::VERDICT_DECODE_ATTN_PIPELINE_FASTER)
-            }
-        };
+        let on = verdict_gate_all(
+            "RUSTLLAMA_DECODE_ATTN_PIPELINE",
+            &[
+                rustllama_tuner::VERDICT_DECODE_ATTN_PIPELINE,
+                rustllama_tuner::VERDICT_DECODE_ATTN_PIPELINE_FASTER,
+            ],
+        );
         // Push the decision to the CUDA decode entries ONCE, before the first decode
         // captures the device-pos step graph (idempotent cheap int store). Covers both
         // the eager and the graph path (the global is process-wide).
@@ -11926,17 +11931,13 @@ pub fn decode_attn_split_fused_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("RUSTLLAMA_DECODE_ATTN_SPLIT_FUSED")
-            .ok()
-            .as_deref()
-        {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_DECODE_SPLIT_FUSED)
-                    && kernel_verdict(rustllama_tuner::VERDICT_DECODE_SPLIT_FUSED_FASTER)
-            }
-        }
+        verdict_gate_all(
+            "RUSTLLAMA_DECODE_ATTN_SPLIT_FUSED",
+            &[
+                rustllama_tuner::VERDICT_DECODE_SPLIT_FUSED,
+                rustllama_tuner::VERDICT_DECODE_SPLIT_FUSED_FASTER,
+            ],
+        )
     })
 }
 
@@ -11960,16 +11961,15 @@ pub fn decode_flash_gqa_enabled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_DECODE_FLASH_GQA").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_DECODE_FLASH_GQA)
-                    && kernel_verdict(rustllama_tuner::VERDICT_DECODE_FLASH_GQA_FASTER)
-            }
-        },
-    )
+    *ON.get_or_init(|| {
+        verdict_gate_all(
+            "RUSTLLAMA_DECODE_FLASH_GQA",
+            &[
+                rustllama_tuner::VERDICT_DECODE_FLASH_GQA,
+                rustllama_tuner::VERDICT_DECODE_FLASH_GQA_FASTER,
+            ],
+        )
+    })
 }
 
 /// Whether the float4 + depth-2 pipelined split-KV decode flash is enabled. The
@@ -11992,17 +11992,13 @@ pub fn decode_flash_pipe4_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("RUSTLLAMA_DECODE_FLASH_PIPE4")
-            .ok()
-            .as_deref()
-        {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_DECODE_FLASH_PIPE4)
-                    && kernel_verdict(rustllama_tuner::VERDICT_DECODE_FLASH_PIPE4_FASTER)
-            }
-        }
+        verdict_gate_all(
+            "RUSTLLAMA_DECODE_FLASH_PIPE4",
+            &[
+                rustllama_tuner::VERDICT_DECODE_FLASH_PIPE4,
+                rustllama_tuner::VERDICT_DECODE_FLASH_PIPE4_FASTER,
+            ],
+        )
     })
 }
 
@@ -12032,19 +12028,18 @@ pub fn kv_mirror_f16_enabled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_KV_MIRROR_F16").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            // Correctness AND perf verdict. The perf one (`attn:kv_mirror_f16_faster`)
-            // is banked by `tune --kv-mirror-f16` (Stage 1e-b) only where the f16
-            // decode A/B wins ⇒ default OFF until that stage measures a win.
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16)
-                    && kernel_verdict(rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16_FASTER)
-            }
-        },
-    )
+    *ON.get_or_init(|| {
+        // Correctness AND perf verdict. The perf one (`attn:kv_mirror_f16_faster`)
+        // is banked by `tune --kv-mirror-f16` (Stage 1e-b) only where the f16
+        // decode A/B wins ⇒ default OFF until that stage measures a win.
+        verdict_gate_all(
+            "RUSTLLAMA_KV_MIRROR_F16",
+            &[
+                rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16,
+                rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16_FASTER,
+            ],
+        )
+    })
 }
 
 /// The effective per-model decision for storing the shared attention KV mirror as
@@ -12150,13 +12145,12 @@ fn dev_attn_cuda_graph_enabled() -> bool {
     // `DB_*` per-phase (matvec/attn/glue/xfer) profiler marks, since a captured
     // graph can't be synced mid-replay. The diagnostic lever for decode-kernel
     // localization (pair with `RUSTLLAMA_PHASE_PROFILE=1`); `=1` forces it on.
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_DEV_ATTN_GRAPH").ok().as_deref() {
-            Some("0") => false,
-            Some("1") => true,
-            _ => kernel_verdict(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_CUDA_GRAPH),
-        },
-    )
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_DEV_ATTN_GRAPH",
+            rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_CUDA_GRAPH,
+        )
+    })
 }
 
 /// Feature 1b WHOLE-LAYER gate: fuse the dense SwiGLU FFN *into* the captured
@@ -12261,12 +12255,7 @@ pub fn prefill_step_cuda_graph_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let base = *ON.get_or_init(|| {
-        match std::env::var("RUSTLLAMA_PREFILL_STEP_GRAPH")
-            .ok()
-            .as_deref()
         {
-            Some("1") => true,
-            Some("0") => false,
             // PERF-GATED: the prefill graph is replayed once per chunk (vs the decode
             // step graph's hundreds of replays per token stream), so capture+
             // instantiate overhead can exceed the per-launch/sync saving unless the
@@ -12274,10 +12263,13 @@ pub fn prefill_step_cuda_graph_enabled() -> bool {
             // correctness AND the measured-faster verdicts; unmeasured ⇒ OFF (the
             // eager prefill block runs). `tune --prefill-step-graph` (Stage 1e-c)
             // banks `_FASTER` per (system,model) where it actually wins.
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_PREFILL_STEP_CUDA_GRAPH)
-                    && kernel_verdict(rustllama_tuner::VERDICT_PREFILL_STEP_CUDA_GRAPH_FASTER)
-            }
+            verdict_gate_all(
+                "RUSTLLAMA_PREFILL_STEP_GRAPH",
+                &[
+                    rustllama_tuner::VERDICT_PREFILL_STEP_CUDA_GRAPH,
+                    rustllama_tuner::VERDICT_PREFILL_STEP_CUDA_GRAPH_FASTER,
+                ],
+            )
         }
     });
     base && !spec_active() && !pipeline_active()
@@ -12302,26 +12294,22 @@ pub fn dev_step_cuda_graph_allowed() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let base =
-        *ON.get_or_init(
-            || match std::env::var("RUSTLLAMA_DEV_STEP_GRAPH").ok().as_deref() {
-                Some("1") => true,
-                Some("0") => false,
-                // PERF-GATED (2026-10-26): the whole-step graph must be BOTH correct
-                // AND measured FASTER than the per-layer path. It was a +34% decode
-                // REGRESSION on the sm_120 MIG slice (101 vs 135 tok/s) — the
-                // per-token exec_update/capture overhead exceeds the per-op launch
-                // saving once the matvecs are fast (repack). Default (faster-verdict
-                // unbanked) ⇒ OFF ⇒ the per-layer path. `tune --dev-attn` re-enables
-                // it per (system,model) where it actually wins.
-                _ => {
-                    kernel_verdict(rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH)
-                        && kernel_verdict(
-                            rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH_FASTER,
-                        )
-                }
-            },
-        );
+    let base = *ON.get_or_init(|| {
+        // PERF-GATED (2026-10-26): the whole-step graph must be BOTH correct
+        // AND measured FASTER than the per-layer path. It was a +34% decode
+        // REGRESSION on the sm_120 MIG slice (101 vs 135 tok/s) — the
+        // per-token exec_update/capture overhead exceeds the per-op launch
+        // saving once the matvecs are fast (repack). Default (faster-verdict
+        // unbanked) ⇒ OFF ⇒ the per-layer path. `tune --dev-attn` re-enables
+        // it per (system,model) where it actually wins.
+        verdict_gate_all(
+            "RUSTLLAMA_DEV_STEP_GRAPH",
+            &[
+                rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH,
+                rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH_FASTER,
+            ],
+        )
+    });
     // Disable the whole-step graph while speculating — the captured graph assumes a
     // monotonic position and wedges/re-captures under draft/verify rollback. (Under a
     // multi-device pipeline split the single-device-0 step graph would run every
@@ -13033,13 +13021,7 @@ pub fn make_step_layer_with<'a>(
 /// (fail-closed); `RUSTLLAMA_DEV_STEP_MOE=0|1` overrides it for A/B.
 fn step_moe_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_DEV_STEP_MOE").ok().as_deref() {
-            Some("0") => false,
-            Some("1") => true,
-            _ => kernel_verdict(rustllama_tuner::VERDICT_STEP_MOE),
-        },
-    )
+    *ON.get_or_init(|| verdict_gate("RUSTLLAMA_DEV_STEP_MOE", rustllama_tuner::VERDICT_STEP_MOE))
 }
 
 /// A MoE layer's FFN for the decode step graph ([`ck::StepMoe`]): the router (f32),
@@ -14045,13 +14027,12 @@ pub fn sycl_block_chain_enabled() -> bool {
 /// (fail-closed), `RUSTLLAMA_SYCL_MOE_FFN=0|1` overriding.
 pub fn sycl_moe_ffn_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("RUSTLLAMA_SYCL_MOE_FFN").ok().as_deref() {
-            Some("1") => true,
-            Some("0") => false,
-            _ => kernel_verdict(rustllama_tuner::VERDICT_MOE_DEV_FFN_SYCL),
-        },
-    )
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_SYCL_MOE_FFN",
+            rustllama_tuner::VERDICT_MOE_DEV_FFN_SYCL,
+        )
+    })
 }
 
 /// One set of experts for [`try_moe_ffn_sycl`]: each expert's `[d_ff][d_model]` gate and
@@ -14359,17 +14340,13 @@ pub fn sycl_prefill_block_enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("RUSTLLAMA_SYCL_PREFILL_BLOCK")
-            .ok()
-            .as_deref()
-        {
-            Some("1") => true,
-            Some("0") => false,
-            _ => {
-                kernel_verdict(rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL)
-                    && kernel_verdict(rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL)
-            }
-        }
+        verdict_gate_all(
+            "RUSTLLAMA_SYCL_PREFILL_BLOCK",
+            &[
+                rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL,
+                rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK_SYCL,
+            ],
+        )
     })
 }
 
@@ -14438,7 +14415,12 @@ pub fn dev_prefill_is_sycl() -> bool {
 /// `hidden_resident` the caller must fetch the residual back before the host path).
 ///
 /// The host path ran each GEMM as its own staged call and its attention over an f32
-/// K/V copy uploaded every layer. F32 KV, no tree, Q4_K / Q8_0 / Q6_K weights only.
+/// K/V copy uploaded every layer. F32 or f16 host K/V, no tree.
+///
+/// `dense_ffn` `None` runs the layer's ATTENTION alone (a MoE layer; needs
+/// `keep_hidden`): the residual stays on the device and the post-attention norm — the
+/// FFN input — is left there for [`fetch_prefill_ffn_in_sycl`] (the router) and
+/// [`try_moe_prefill_sycl`] (the experts).
 #[allow(clippy::too_many_arguments)]
 pub fn try_prefill_block_sycl_f32(
     w_q: &Tensor,
@@ -14453,7 +14435,7 @@ pub fn try_prefill_block_sycl_f32(
     inv_freq: &[f32],
     hidden: &mut [f32],
     mut host_kv: HostKvRows<'_>,
-    dense_ffn: (&Tensor, &Tensor, &Tensor, usize),
+    dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -14482,7 +14464,9 @@ pub fn try_prefill_block_sycl_f32(
     let d_q = n_heads * head_dim;
     let d_kv = n_kv_heads * head_dim;
     let (b_q, b_k, b_v) = qkv_bias;
-    let (wg, wu, wd, d_ff) = dense_ffn;
+    if dense_ffn.is_some_and(|f| f.3 == 0) || (dense_ffn.is_none() && !keep_hidden) {
+        return false;
+    }
     if q_norm.is_some_and(|w| w.len() != head_dim)
         || k_norm.is_some_and(|w| w.len() != head_dim)
         || b_q.is_some_and(|b| b.len() != d_q)
@@ -14497,7 +14481,6 @@ pub fn try_prefill_block_sycl_f32(
         || layer_idx >= n_layers
         || kv_len_base + n_new > max_ctx
         || !host_kv.holds(d_kv * max_ctx)
-        || d_ff == 0
     {
         return false;
     }
@@ -14512,10 +14495,16 @@ pub fn try_prefill_block_sycl_f32(
     ) else {
         return false;
     };
-    let (Some((kg, _)), Some((ku, _)), Some((kd, _))) =
-        (kind(wg, d_model), kind(wu, d_model), kind(wd, d_ff))
-    else {
-        return false;
+    let ffn = match dense_ffn {
+        Some((wg, wu, wd, d_ff)) => {
+            let (Some((kg, _)), Some((ku, _)), Some((kd, _))) =
+                (kind(wg, d_model), kind(wu, d_model), kind(wd, d_ff))
+            else {
+                return false;
+            };
+            Some(((wg, kg), (wu, ku), (wd, kd), d_ff))
+        }
+        None => None,
     };
     let cfg = UsmAttnConfig {
         n_layers: n_layers as u32,
@@ -14574,16 +14563,24 @@ pub fn try_prefill_block_sycl_f32(
                 kind,
             })
         };
-        let (Some(q), Some(k), Some(v), Some(o), Some(gate), Some(up), Some(down)) = (
-            res(w_q, kq),
-            res(w_k, kk),
-            res(w_v, kv_c),
-            res(w_o, ko),
-            res(wg, kg),
-            res(wu, ku),
-            res(wd, kd),
-        ) else {
+        let (Some(q), Some(k), Some(v), Some(o)) =
+            (res(w_q, kq), res(w_k, kk), res(w_v, kv_c), res(w_o, ko))
+        else {
             return false;
+        };
+        // Attention only: no FFN weights (`d_ff` 0).
+        let none = sk::BlockWeight {
+            ptr: std::ptr::null(),
+            kind: 0,
+        };
+        let (gate, up, down, d_ff) = match ffn {
+            Some(((wg, kg), (wu, ku), (wd, kd), d_ff)) => {
+                let (Some(g), Some(u), Some(dn)) = (res(wg, kg), res(wu, ku), res(wd, kd)) else {
+                    return false;
+                };
+                (g, u, dn, d_ff)
+            }
+            None => (none, none, none, 0),
         };
         let weights = sk::PrefillBlockWeights {
             q,
@@ -14689,6 +14686,233 @@ pub fn fetch_resident_prefill_hidden_sycl_f32(hidden: &mut [f32]) -> bool {
         tracing::warn!("SYCL prefill block: the device-resident residual could not be read back");
     }
     ok
+}
+
+/// Read the FFN input an attention-only [`try_prefill_block_sycl_f32`] call (`dense_ffn`
+/// `None`) left on the device — the chunk's post-attention norm, `n_new · d_model` — into
+/// `out`, for the router. Waits for the queue. `false` = no attention-only block left one
+/// of that size (or an FFI error); the residual stays on the device either way.
+pub fn fetch_prefill_ffn_in_sycl(out: &mut [f32]) -> bool {
+    let ok = USM_ATTN.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_ref() else {
+            return false;
+        };
+        matches!(sk::prefill_block_fetch_ffn_in(&ctx.stream, out), Ok(true))
+    });
+    if !ok {
+        note_sycl_failure();
+    }
+    ok
+}
+
+/// Whether a MoE layer's PREFILL runs on the SYCL device: the prefill block takes its
+/// attention alone, [`try_moe_prefill_sycl`] its experts, the residual staying on the
+/// device. `RUSTLLAMA_SYCL_MOE_PREFILL=0|1` off / forced, else the parity verdict
+/// `moe:dev_prefill_sycl` (fail-closed); either way only where the prefill block itself
+/// runs ([`sycl_prefill_block_enabled`]).
+pub fn sycl_moe_prefill_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_SYCL_MOE_PREFILL",
+            rustllama_tuner::VERDICT_MOE_DEV_PREFILL_SYCL,
+        )
+    }) && sycl_prefill_block_enabled()
+}
+
+/// Whether [`try_moe_prefill_sycl`] can take a layer whose experts are of these formats
+/// and widths — checked BEFORE the attention-only block runs and the chunk is routed.
+/// `shared`: the shared expert's gate / down formats and width.
+pub fn sycl_moe_prefill_ready(
+    expert_gu: Dtype,
+    expert_down: Dtype,
+    d_model: usize,
+    d_ff: usize,
+    shared: Option<(Dtype, Dtype, usize)>,
+) -> bool {
+    let fits = |gu: Dtype, dn: Dtype, ff: usize| {
+        matches!(
+            (sycl_prefill_weight_kind(gu), sycl_prefill_weight_kind(dn)),
+            (Some((_, agu)), Some((_, ad))) if d_model % agu == 0 && ff > 0 && ff % ad == 0
+        )
+    };
+    sycl_moe_prefill_enabled()
+        && !cuda_active()
+        && usm_attn_enabled()
+        && fits(expert_gu, expert_down, d_ff)
+        && shared.is_none_or(|(g, dn, ff)| fits(g, dn, ff))
+}
+
+/// A MoE layer's routed + shared experts over an `n_tok`-token prefill chunk on the SYCL
+/// device, queued (no wait) on the residual an attention-only
+/// [`try_prefill_block_sycl_f32`] call kept there, over the FFN input it left — the SYCL
+/// twin of [`try_moe_ffn_prefill_cuda`], with the same routing arguments: the chunk's
+/// `n_tok · top_k` (token, pick) rows sorted by expert (`perm`: sorted row → token;
+/// `groups`: `(first row, rows, expert)`; `combine[t · top_k + j]`: token `t`'s pick `j`'s
+/// sorted row; `wts`: its routing weight), `shared` with its per-token gate
+/// `shared_scale` (else 1). Each expert's gate / up / down is one GEMM over its rows, the
+/// SwiGLU and both activation quantizations one launch each, and one combine adds every
+/// token's picks and shared expert into the residual. The host path ran each expert's
+/// three GEMMs as staged calls with a wait each. `false` = nothing queued (formats, an
+/// upload, or the C++ side declined): the residual is unchanged on the device.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_prefill_sycl(
+    n_tok: usize,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+    perm: &[i32],
+    combine: &[i32],
+    wts: &[f32],
+    groups: &[(usize, usize, usize)],
+    gate: &[Tensor],
+    up: &[Tensor],
+    down: &[Tensor],
+    shared: Option<(&Tensor, &Tensor, &Tensor)>,
+    shared_scale: Option<&[f32]>,
+) -> bool {
+    if !sycl_moe_prefill_enabled() || groups.is_empty() {
+        return false;
+    }
+    // One format for every routed gate and up, one for every down.
+    let e0 = groups[0].2;
+    if e0 >= gate.len() || e0 >= down.len() {
+        return false;
+    }
+    let (dg, dd) = (gate[e0].dtype, down[e0].dtype);
+    if groups.iter().any(|&(_, _, e)| {
+        e >= gate.len()
+            || e >= up.len()
+            || e >= down.len()
+            || gate[e].dtype != dg
+            || up[e].dtype != dg
+            || down[e].dtype != dd
+    }) {
+        return false;
+    }
+    let (Some((kgu, agu)), Some((kd, ad))) =
+        (sycl_prefill_weight_kind(dg), sycl_prefill_weight_kind(dd))
+    else {
+        return false;
+    };
+    if d_model % agu != 0 || d_ff % ad != 0 {
+        return false;
+    }
+    let shared = match shared {
+        Some((g, u, dn)) => {
+            let ff = crate::moe::shared_expert_width(g, d_model);
+            match (
+                sycl_prefill_weight_kind(g.dtype),
+                sycl_prefill_weight_kind(dn.dtype),
+            ) {
+                (Some((ks, a1)), Some((ksd, a2)))
+                    if g.dtype == u.dtype && d_model % a1 == 0 && ff > 0 && ff % a2 == 0 =>
+                {
+                    Some((g, u, dn, ks, ksd, ff))
+                }
+                _ => return false,
+            }
+        }
+        None => None,
+    };
+    let start: Vec<i32> = groups.iter().map(|g| g.0 as i32).collect();
+    let cnt: Vec<i32> = groups.iter().map(|g| g.1 as i32).collect();
+    let ran = USM_ATTN.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_mut() else {
+            return false;
+        };
+        // Every pointer before anything is queued.
+        let n = groups.len();
+        let (mut pg, mut pu, mut pd) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for &(_, _, e) in groups {
+            let (Some(g), Some(u), Some(d)) = (
+                resolve_block_weight_usm(ctx, &gate[e]),
+                resolve_block_weight_usm(ctx, &up[e]),
+                resolve_block_weight_usm(ctx, &down[e]),
+            ) else {
+                return false;
+            };
+            pg.push(g as *const std::ffi::c_void);
+            pu.push(u as *const std::ffi::c_void);
+            pd.push(d as *const std::ffi::c_void);
+        }
+        let sh = match shared {
+            Some((g, u, dn, ks, ksd, ff)) => {
+                let (Some(gp), Some(up_), Some(dp)) = (
+                    resolve_block_weight_usm(ctx, g),
+                    resolve_block_weight_usm(ctx, u),
+                    resolve_block_weight_usm(ctx, dn),
+                ) else {
+                    return false;
+                };
+                Some(sk::MoePrefillShared {
+                    gate: gp as *const std::ffi::c_void,
+                    up: up_ as *const std::ffi::c_void,
+                    kgu: ks,
+                    down: dp as *const std::ffi::c_void,
+                    kd: ksd,
+                    d_ff: ff,
+                    scale: shared_scale,
+                })
+            }
+            None => None,
+        };
+        let routed = sk::MoePrefillRouted {
+            top_k,
+            perm,
+            combine,
+            wts,
+            start: &start,
+            cnt: &cnt,
+            gate: &pg,
+            up: &pu,
+            kgu,
+            down: &pd,
+            kd,
+            d_ff,
+        };
+        // SAFETY: the pointers are this context's cached uploads (or preloaded USM) of
+        // the experts' weights, in the formats and shapes checked above; they live as long
+        // as the context, past the stream's next sync.
+        let r = unsafe {
+            sk::moe_prefill_usm(
+                &ctx.stream,
+                n_tok,
+                d_model,
+                &routed,
+                sh.as_ref(),
+                sycl_prefill_w8a8_codes(),
+            )
+        };
+        match r {
+            Ok(v) => v,
+            Err(_) => {
+                note_sycl_failure();
+                false
+            }
+        }
+    });
+    if ran {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "SYCL MoE PREFILL ENGAGED — a MoE layer's attention runs in the prefill block \
+                 and its experts as one GEMM each over their sorted rows, the residual kept on \
+                 the device (verdict moe:dev_prefill_sycl) (logged once)"
+            );
+        });
+    }
+    ran
 }
 
 /// Whether the Feature-1c Apple-Metal/MLX device-resident DECODE attention block

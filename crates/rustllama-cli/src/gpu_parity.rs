@@ -414,6 +414,7 @@ fn probe_names() -> Vec<String> {
     // another, a wider shared expert after them), vs the CPU reference, over several
     // format pairs. Backs `accel::sycl_moe_ffn_enabled`.
     v.push("moe:dev_ffn_sycl".to_string());
+    v.push("moe:dev_prefill_sycl".to_string());
     // The device-resident PREFILL layer block (tiled GEMMs, batched qkv post into the
     // f16 mirror, flash prefill over it, SwiGLU FFN) over a chunk with a seeded history,
     // vs the CPU reference; two layers with the residual kept on the device must be
@@ -1166,6 +1167,7 @@ pub fn run_probe(name: &str) -> anyhow::Result<()> {
         "moe" => match rest.strip_prefix("gate_up_coherent:") {
             Some(dt) => probe_moe_gate_up_coherent(&stream, name, dt, started),
             None if rest == "dev_ffn_sycl" => probe_moe_ffn_sycl(&stream, name, started),
+            None if rest == "dev_prefill_sycl" => probe_moe_prefill_sycl(&stream, name, started),
             None => emit(name, "SKIP", "unknown-moe-probe"),
         },
         "attn" => probe_attn(&stream, name, rest, started),
@@ -3290,6 +3292,348 @@ fn probe_moe_ffn_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
         &format!(
             "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={cases} \
              (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k, top{TOP_K}+top1, shared {D_FF_SHARED}) ms={ms}"
+        ),
+    );
+}
+
+/// `moe:dev_prefill_sycl`: a MoE layer's prefill on the SYCL device — the prefill block
+/// run ATTENTION-ONLY (`d_ff = 0`) keeps the residual on the device, its FFN input is
+/// fetched for routing, and `moe_prefill_usm` runs the sorted (token, pick) rows' expert
+/// GEMMs, the shared expert and the combine into the kept residual. Graded on the FFN's
+/// delta (the residual after minus before) against the CPU reference over the block's own
+/// FFN input: f32 activations (summation order only) and W8A8 (every format's int8 GEMM:
+/// lossy, a looser bound — what it checks is the quantized rows' offsets per group).
+fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
+    use std::ffi::c_void;
+    const HEAD_DIM: usize = 64;
+    const N_HEADS: usize = 4;
+    const N_KV: usize = 2;
+    const D_MODEL: usize = 512;
+    const D_FF: usize = 512;
+    const D_FF_SHARED: usize = 1024;
+    const N_EXP: usize = 6;
+    const TOP_K: usize = 2;
+    const MAX_CTX: usize = 64;
+    const EPS: f32 = 1e-5;
+    let d_q = N_HEADS * HEAD_DIM;
+    let d_kv = N_KV * HEAD_DIM;
+    let code = |n: &str| match n {
+        "q4_k" => Some(0),
+        "q8_0" => Some(1),
+        "q6_k" => Some(2),
+        o => sycl_block_w8_code(o),
+    };
+    let layout = |n: &str| LAYOUTS.iter().find(|l| l.name == n).expect("layout");
+    let q4k = layout("q4_k");
+    let wq = gen_quant_bytes(q4k, d_q, D_MODEL, 0x2101);
+    let wk = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x2202);
+    let wv = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x2303);
+    let wo = gen_quant_bytes(q4k, D_MODEL, d_q, 0x2404);
+    let mut rng = XorShift(0x2E0F);
+    let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let inv_freq: Vec<f32> = (0..HEAD_DIM / 2)
+        .map(|j| 1.0f32 / 10000f32.powf(2.0 * j as f32 / HEAD_DIM as f32))
+        .collect();
+    let up = |b: &[u8]| -> sk::Result<sk::SyclSharedBuffer<u8>> {
+        let mut x = sk::SyclSharedBuffer::<u8>::alloc(stream, b.len())?;
+        x.as_mut_slice().copy_from_slice(b);
+        Ok(x)
+    };
+    let attn = (|| -> sk::Result<_> {
+        Ok((
+            up(&wq)?,
+            up(&wk)?,
+            up(&wv)?,
+            up(&wo)?,
+            sk::SyclSharedBuffer::<u16>::alloc(stream, N_KV * MAX_CTX * HEAD_DIM)?,
+            sk::SyclSharedBuffer::<u16>::alloc(stream, N_KV * MAX_CTX * HEAD_DIM)?,
+        ))
+    })();
+    let Ok((wqb, wkb, wvb, wob, mut kmir, mut vmir)) = attn else {
+        emit(name, "KERNEL_ERR", "usm-alloc-failed");
+        return;
+    };
+    let pairs: [(&str, &str); 4] = [
+        ("q4_k", "q6_k"),
+        ("q4_k", "q5_0"),
+        ("q8_0", "q8_0"),
+        ("iq4_xs", "q4_k"),
+    ];
+    let mut worst = [(1.0f64, 0.0f64); 2]; // (cos, scale_err): f32, W8A8
+    let mut ok_all = true;
+    let mut cases = 0usize;
+    for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
+        let (Some(kgu), Some(kd)) = (code(fgu), code(fd)) else {
+            emit(name, "KERNEL_ERR", &format!("no-block-code {fgu}/{fd}"));
+            return;
+        };
+        let (lgu, ld) = (layout(fgu), layout(fd));
+        let (mv_gu, mv_d) = (cpu_matvec_for(fgu), cpu_matvec_for(fd));
+        let seed = 0x3000 * (pi as u32 + 1);
+        // Experts 0..N_EXP routed, N_EXP the shared one.
+        let ff_of = |e: usize| if e == N_EXP { D_FF_SHARED } else { D_FF };
+        let g: Vec<Vec<u8>> = (0..=N_EXP)
+            .map(|e| gen_quant_bytes(lgu, ff_of(e), D_MODEL, seed + 3 * e as u32))
+            .collect();
+        let u: Vec<Vec<u8>> = (0..=N_EXP)
+            .map(|e| gen_quant_bytes(lgu, ff_of(e), D_MODEL, seed + 3 * e as u32 + 1))
+            .collect();
+        let dn: Vec<Vec<u8>> = (0..=N_EXP)
+            .map(|e| gen_quant_bytes(ld, D_MODEL, ff_of(e), seed + 3 * e as u32 + 2))
+            .collect();
+        let bufs = (|| -> sk::Result<Vec<_>> {
+            (0..=N_EXP)
+                .map(|e| Ok((up(&g[e])?, up(&u[e])?, up(&dn[e])?)))
+                .collect()
+        })();
+        let Ok(bufs) = bufs else {
+            emit(name, "KERNEL_ERR", "usm-alloc-failed");
+            return;
+        };
+        // 24 tokens (the 2-fragment tile) and 40 (the 4-fragment one); f32 and W8A8.
+        for (n_tok, w8) in [(24usize, false), (40, false), (24, true), (40, true)] {
+            kmir.as_mut_slice().fill(0);
+            vmir.as_mut_slice().fill(0);
+            let mut hidden: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
+            let weights = sk::PrefillBlockWeights {
+                q: sk::BlockWeight {
+                    ptr: wqb.as_ptr() as *const c_void,
+                    kind: 0,
+                },
+                k: sk::BlockWeight {
+                    ptr: wkb.as_ptr() as *const c_void,
+                    kind: 0,
+                },
+                v: sk::BlockWeight {
+                    ptr: wvb.as_ptr() as *const c_void,
+                    kind: 0,
+                },
+                o: sk::BlockWeight {
+                    ptr: wob.as_ptr() as *const c_void,
+                    kind: 0,
+                },
+                gate: sk::BlockWeight {
+                    ptr: std::ptr::null(),
+                    kind: 0,
+                },
+                up: sk::BlockWeight {
+                    ptr: std::ptr::null(),
+                    kind: 0,
+                },
+                down: sk::BlockWeight {
+                    ptr: std::ptr::null(),
+                    kind: 0,
+                },
+                d_ff: 0,
+            };
+            let mut kc = vec![0f32; d_kv * MAX_CTX];
+            let mut vc = vec![0f32; d_kv * MAX_CTX];
+            let shape = sk::PrefillBlockShape {
+                n_heads: N_HEADS as u32,
+                n_kv_heads: N_KV as u32,
+                head_dim: HEAD_DIM as u32,
+                d_model: D_MODEL as u32,
+                kv_len_base: 0,
+                n_new: n_tok as u32,
+                max_ctx: MAX_CTX as u32,
+                rms_eps: EPS,
+                window: 0,
+                softcap: 0.0,
+            };
+            // SAFETY: the weights and mirrors are USM on `stream`; the host slices are
+            // sized to the dims; the block waits before returning.
+            let res = unsafe {
+                sk::prefill_block_usm_raw(
+                    stream,
+                    &weights,
+                    attn_norm.as_ptr(),
+                    ffn_norm.as_ptr(),
+                    inv_freq.as_ptr(),
+                    sk::DecodeBlockExtras::default(),
+                    hidden.as_mut_ptr(),
+                    sk::HostKvPtr::F32 {
+                        k: kc.as_mut_ptr(),
+                        v: vc.as_mut_ptr(),
+                    },
+                    kmir.as_mut_ptr(),
+                    vmir.as_mut_ptr(),
+                    shape,
+                    false,
+                    true,
+                    0,
+                )
+            };
+            match res {
+                Ok(true) => {}
+                Ok(false) => {
+                    emit(name, "SKIP", "attention-only-block-declined");
+                    return;
+                }
+                Err(e) => {
+                    emit(name, "KERNEL_ERR", &format!("attn-block {e}"));
+                    return;
+                }
+            }
+            let mut hn = vec![0f32; n_tok * D_MODEL];
+            let mut hidden_a = vec![0f32; n_tok * D_MODEL];
+            match (
+                sk::prefill_block_fetch_ffn_in(stream, &mut hn),
+                sk::prefill_block_fetch_hidden(stream, &mut hidden_a),
+            ) {
+                (Ok(true), Ok(true)) => {}
+                (a, b) => {
+                    emit(
+                        name,
+                        "KERNEL_ERR",
+                        &format!("fetch ffn_in={a:?} hidden={b:?}"),
+                    );
+                    return;
+                }
+            }
+            // Picks: two distinct experts a token, weights in (0.1, 0.9).
+            let picks: Vec<[(usize, f32); TOP_K]> = (0..n_tok)
+                .map(|t| {
+                    let e0 = t % N_EXP;
+                    let e1 = (e0 + 1 + t % (N_EXP - 1)) % N_EXP;
+                    [(e0, 0.5 + rng.f32_pm(0.4)), (e1, 0.5 + rng.f32_pm(0.4))]
+                })
+                .collect();
+            let shared_scale: Vec<f32> = (0..n_tok).map(|_| 0.5 + rng.f32_pm(0.4)).collect();
+            // Sort the (token, pick) rows by expert (moe.rs' grouping).
+            let mut perm = Vec::with_capacity(n_tok * TOP_K);
+            let mut combine = vec![0i32; n_tok * TOP_K];
+            let mut wts = vec![0f32; n_tok * TOP_K];
+            let (mut start, mut cnt, mut ge) = (Vec::new(), Vec::new(), Vec::new());
+            for e in 0..N_EXP {
+                let s0 = perm.len();
+                for (t, p) in picks.iter().enumerate() {
+                    for (j, &(pe, w)) in p.iter().enumerate() {
+                        if pe == e {
+                            combine[t * TOP_K + j] = perm.len() as i32;
+                            wts[t * TOP_K + j] = w;
+                            perm.push(t as i32);
+                        }
+                    }
+                }
+                if perm.len() > s0 {
+                    start.push(s0 as i32);
+                    cnt.push((perm.len() - s0) as i32);
+                    ge.push(e);
+                }
+            }
+            let ptrs = |sel: usize| -> Vec<*const c_void> {
+                ge.iter()
+                    .map(|&e| {
+                        let b = match sel {
+                            0 => &bufs[e].0,
+                            1 => &bufs[e].1,
+                            _ => &bufs[e].2,
+                        };
+                        b.as_ptr() as *const c_void
+                    })
+                    .collect()
+            };
+            let (pg, pu, pd) = (ptrs(0), ptrs(1), ptrs(2));
+            let routed = sk::MoePrefillRouted {
+                top_k: TOP_K,
+                perm: &perm,
+                combine: &combine,
+                wts: &wts,
+                start: &start,
+                cnt: &cnt,
+                gate: &pg,
+                up: &pu,
+                kgu,
+                down: &pd,
+                kd,
+                d_ff: D_FF,
+            };
+            let shared = sk::MoePrefillShared {
+                gate: bufs[N_EXP].0.as_ptr() as *const c_void,
+                up: bufs[N_EXP].1.as_ptr() as *const c_void,
+                kgu,
+                down: bufs[N_EXP].2.as_ptr() as *const c_void,
+                kd,
+                d_ff: D_FF_SHARED,
+                scale: Some(shared_scale.as_slice()),
+            };
+            let codes = if w8 { 0x7FFFF } else { 0 };
+            // SAFETY: every pointer is a USM weight of its stated format and shape on
+            // `stream`, alive until the fetch below syncs.
+            let ran = unsafe {
+                sk::moe_prefill_usm(stream, n_tok, D_MODEL, &routed, Some(&shared), codes)
+            };
+            match ran {
+                Ok(true) => {}
+                Ok(false) => {
+                    emit(name, "SKIP", &format!("moe-prefill-declined {fgu}/{fd}"));
+                    return;
+                }
+                Err(e) => {
+                    emit(name, "KERNEL_ERR", &format!("moe-prefill {e}"));
+                    return;
+                }
+            }
+            let mut hidden_b = vec![0f32; n_tok * D_MODEL];
+            match sk::prefill_block_fetch_hidden(stream, &mut hidden_b) {
+                Ok(true) => {}
+                r => {
+                    emit(name, "KERNEL_ERR", &format!("fetch hidden {r:?}"));
+                    return;
+                }
+            }
+            // CPU reference over the block's own FFN input, every token's picks + shared.
+            let mut delta_ref = vec![0f32; n_tok * D_MODEL];
+            for t in 0..n_tok {
+                let x = &hn[t * D_MODEL..(t + 1) * D_MODEL];
+                let experts = picks[t]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once((N_EXP, shared_scale[t])));
+                for (e, w) in experts {
+                    let ff = ff_of(e);
+                    let (mut gv, mut uv, mut av) = (vec![0f32; ff], vec![0f32; ff], vec![0f32; ff]);
+                    mv_gu(&g[e], x, &mut gv, ff, D_MODEL);
+                    mv_gu(&u[e], x, &mut uv, ff, D_MODEL);
+                    k::silu_mul_f32(&gv, &uv, &mut av);
+                    let mut o = vec![0f32; D_MODEL];
+                    mv_d(&dn[e], &av, &mut o, D_MODEL, ff);
+                    for (d, v) in delta_ref[t * D_MODEL..(t + 1) * D_MODEL].iter_mut().zip(&o) {
+                        *d += w * v;
+                    }
+                }
+            }
+            if !delta_ref.iter().all(|v| v.is_finite()) {
+                emit(name, "SKIP", "cpu-reference-nonfinite");
+                return;
+            }
+            let delta_dev: Vec<f32> = hidden_b.iter().zip(&hidden_a).map(|(b, a)| b - a).collect();
+            let (cos, _) = compare(&delta_dev, &delta_ref);
+            let rel = scale_err(&delta_dev, &delta_ref);
+            cases += 1;
+            let wi = w8 as usize;
+            worst[wi].0 = worst[wi].0.min(cos);
+            worst[wi].1 = worst[wi].1.max(rel);
+            let pass = if w8 {
+                cos > 0.999
+            } else {
+                cos > 0.99999 && rel < 1e-3
+            };
+            if !pass {
+                ok_all = false;
+            }
+        }
+    }
+    let ms = started.elapsed().as_millis();
+    emit(
+        name,
+        if ok_all { "OK" } else { "MISCOMPUTE" },
+        &format!(
+            "f32 cos={:.6} scale_err={:.2e} | w8a8 cos={:.6} scale_err={:.2e} cases={cases} \
+             (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k, {N_EXP} experts top{TOP_K} + shared \
+             {D_FF_SHARED}, 24 + 40 tokens) ms={ms}",
+            worst[0].0, worst[0].1, worst[1].0, worst[1].1
         ),
     );
 }

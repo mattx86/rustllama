@@ -92,6 +92,16 @@ struct rsl_stream {
     std::size_t pf_slab_cap = 0;
     std::size_t pf_hidden_elems = 0;
     bool pf_hidden_ok = false;
+    // An ATTENTION-ONLY prefill block (`flags` bit 3, a MoE layer) left the chunk's FFN
+    // input — the post-attention norm — at `pf_slab[pf_hidden_elems..)` for the router and
+    // `rsl_moe_prefill_usm`.
+    bool pf_ffn_in_ok = false;
+    // The MoE prefill FFN's shared-USM scratch (`rsl_moe_prefill_usm`): the routing tables,
+    // the sorted rows' activations, the shared expert's, the int8 codes. Grown on demand.
+    float* mp_slab = nullptr;
+    std::size_t mp_cap = 0;
+    // Its kernels were queued with no wait since (they read the routing tables).
+    bool mp_inflight = false;
     // The MoE decode FFN's shared-USM slab (`rsl_moe_ffn_usm`): the staged router input,
     // then each picked expert's silu(gate)·up row. Grown on demand.
     float* moe_slab = nullptr;
@@ -571,8 +581,12 @@ void rsl_stream_destroy(rsl_stream* s) RSL_FFI_BODY_VOID("rsl_stream_destroy", {
             s->embed_ids_capacity = 0;
         }
         if (s->blk_slab != nullptr || s->blk_lslab != nullptr || s->pf_slab != nullptr
-            || s->bg_xq != nullptr || s->moe_slab != nullptr || s->moe_tab != nullptr)
+            || s->bg_xq != nullptr || s->moe_slab != nullptr || s->moe_tab != nullptr
+            || s->mp_slab != nullptr)
             s->q.wait();
+        if (s->mp_slab != nullptr) sycl::free(s->mp_slab, s->q);
+        s->mp_slab = nullptr;
+        s->mp_cap = 0;
         if (s->moe_slab != nullptr) sycl::free(s->moe_slab, s->q);
         s->moe_slab = nullptr;
         s->moe_slab_cap = 0;
@@ -13649,6 +13663,45 @@ static void rsl_moe_down_run(sycl::queue& q, const RslMoeTab* tab, int n, const 
         rsl_moe_down_submit<F, 2, 2>(q, tab, n, act, out, M, dff);
 }
 
+// MoE PREFILL (`rsl_moe_prefill_usm`): the chunk's (token, pick) rows sorted by expert —
+// row i of the sorted order is token perm[i]. Gather them out of the post-attention norm
+// the attention-only prefill block left in its slab.
+static inline void rsl_moe_gather_rows_nowait(sycl::queue& q, const float* src,
+                                              const int* perm, float* dst, int rows, int d) {
+    const long total = static_cast<long>(rows) * d;
+    const std::size_t gs = static_cast<std::size_t>((total + 255) / 256 * 256);
+    q.parallel_for(sycl::nd_range<1>(gs, 256), [=](sycl::nd_item<1> it) {
+        const long i = static_cast<long>(it.get_global_id(0));
+        if (i >= total) return;
+        const long r = i / d;
+        const long c = i - r * d;
+        dst[i] = src[static_cast<long>(perm[r]) * d + c];
+    });
+}
+
+// hidden[t] += Σ_j wts[t·k + j] · down[combine[t·k + j]] (+ sscale[t] · sh[t]): each token's
+// picks in pick order, then the shared expert — the host combine's order.
+static inline void rsl_moe_combine_nowait(sycl::queue& q, float* hidden, const float* down,
+                                          const int* combine, const float* wts,
+                                          const float* sh, const float* sscale, int n, int k,
+                                          int d) {
+    const long total = static_cast<long>(n) * d;
+    const std::size_t gs = static_cast<std::size_t>((total + 255) / 256 * 256);
+    q.parallel_for(sycl::nd_range<1>(gs, 256), [=](sycl::nd_item<1> it) {
+        const long i = static_cast<long>(it.get_global_id(0));
+        if (i >= total) return;
+        const long t = i / d;
+        const long c = i - t * d;
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const long slot = t * k + j;
+            acc += wts[slot] * down[static_cast<long>(combine[slot]) * d + c];
+        }
+        if (sh != nullptr) acc += (sscale != nullptr ? sscale[t] : 1.0f) * sh[i];
+        hidden[i] += acc;
+    });
+}
+
 extern "C" {
 
 // Feature 1a entry point. See the big comment above. Returns 1 on full success
@@ -14091,11 +14144,14 @@ int rsl_moe_ffn_usm(rsl_stream* s, const float* x, int d_model, int d_ff, int n,
 // round-to-nearest-even of the same f32 rows, and a head's rows are one run in both
 // layouts, so a copy a head; bit 8 + c = the GEMMs of weight
 // code c in W8A8 (int8 activations, dp4a — `rsl_gemm_w8a8_submit`; LOSSY, the caller's
-// per-format verdicts decide; a code with no int8 form stays f32).
-// The whole dense FFN is required
-// (gate / up / down non-null, d_ff > 0). Returns 1, or 0 with nothing submitted when it
-// declines (a shape or format it does not take, an alloc failure, a decode chain still
-// queued).
+// per-format verdicts decide; a code with no int8 form stays f32); bit 3 = ATTENTION ONLY
+// (a MoE layer): the block stops after the residual add + post-attention norm — gate / up /
+// down and d_ff are ignored — keeps the residual on the device (bit 1 must be set) and
+// leaves the norm, the FFN input, in the slab for `rsl_prefill_block_fetch_ffn_in` (the
+// router) and `rsl_moe_prefill_usm` (the experts). Otherwise the whole dense FFN is
+// required (gate / up / down non-null, d_ff > 0). Returns 1, or 0 with nothing submitted
+// when it declines (a shape or format it does not take, an alloc failure, a decode chain
+// still queued).
 int rsl_prefill_block_usm(
     rsl_stream* s,
     const void* wq_usm, int kq, const void* wk_usm, int kk, const void* wv_usm, int kv_kind,
@@ -14111,15 +14167,18 @@ int rsl_prefill_block_usm(
     int kv_len_base, int n_new, int max_ctx, float rms_eps,
     int window, float softcap, int flags)
     RSL_FFI_BODY_RET("rsl_prefill_block_usm", 0, {
+    const bool attn_only = (flags & 8) != 0;
     if (s == nullptr || hidden == nullptr || k_cache == nullptr || v_cache == nullptr
         || k_mirror == nullptr || v_mirror == nullptr || attn_norm == nullptr
         || ffn_norm == nullptr || inv_freq == nullptr || wq_usm == nullptr
-        || wk_usm == nullptr || wv_usm == nullptr || wo_usm == nullptr || wg_usm == nullptr
-        || wu_usm == nullptr || wd_usm == nullptr) {
+        || wk_usm == nullptr || wv_usm == nullptr || wo_usm == nullptr
+        || (attn_only && (flags & 2) == 0)
+        || (!attn_only && (wg_usm == nullptr || wu_usm == nullptr || wd_usm == nullptr))) {
         return 0;
     }
-    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || d_model <= 0 || d_ff <= 0
-        || n_new <= 0 || (head_dim % 16) != 0 || head_dim > 256
+    if (attn_only) d_ff = 0;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || d_model <= 0
+        || (!attn_only && d_ff <= 0) || n_new <= 0 || (head_dim % 16) != 0 || head_dim > 256
         || (n_heads % n_kv_heads) != 0 || kv_len_base < 0 || max_ctx <= 0
         || kv_len_base + n_new > max_ctx) {
         return 0;
@@ -14135,8 +14194,9 @@ int rsl_prefill_block_usm(
     };
     if (!w_ok(wq_usm, kq, d_model) || !w_ok(wk_usm, kk, d_model)
         || !w_ok(wv_usm, kv_kind, d_model) || !w_ok(wo_usm, ko, d_q)
-        || !w_ok(wg_usm, kg, d_model) || !w_ok(wu_usm, ku, d_model)
-        || !w_ok(wd_usm, kd, d_ff)) {
+        || (!attn_only
+            && (!w_ok(wg_usm, kg, d_model) || !w_ok(wu_usm, ku, d_model)
+                || !w_ok(wd_usm, kd, d_ff)))) {
         return 0;
     }
     const bool resident = (flags & 1) != 0;
@@ -14147,6 +14207,12 @@ int rsl_prefill_block_usm(
     // A decode chain still queued owns the decode slots; never interleave with it.
     if (s->blk_chain) return 0;
     auto& q = s->q;
+    // A MoE layer's experts (`rsl_moe_prefill_usm`) may still be adding into the residual:
+    // staging a new one over it must wait for them.
+    if (s->mp_inflight && !resident) {
+        q.wait();
+        s->mp_inflight = false;
+    }
     // Slab: hidden | hnorm | q | k | v | attn | o | gate | up | an | fn | if | qn | kn |
     // bq | bk | bv. `hidden` at offset 0 so a grown slab keeps a resident residual.
     const size_t off_hidden = 0;
@@ -14238,6 +14304,7 @@ int rsl_prefill_block_usm(
     stage(p_bv, b_v, d_kv);
     // From here the residual in the slab is being rewritten: not resident until done.
     s->pf_hidden_ok = false;
+    s->pf_ffn_in_ok = false;
     const int n = n_new;
     rsl_rmsnorm_rows_f32_nowait(q, p_hidden, nullptr, p_an, p_hnorm, n, d_model, rms_eps);
     gemm_in(p_hnorm, d_model);
@@ -14255,13 +14322,15 @@ int rsl_prefill_block_usm(
     gemm(ko, wo_usm, p_attn, p_o, d_model, d_q, false);
     // hidden += o; hnorm = the FFN input
     rsl_rmsnorm_rows_f32_nowait(q, p_hidden, p_o, p_fn, p_hnorm, n, d_model, rms_eps);
-    gemm_in(p_hnorm, d_model);
-    gemm(kg, wg_usm, p_hnorm, p_gate, d_ff, d_model, false);
-    gemm(ku, wu_usm, p_hnorm, p_up, d_ff, d_model, false);
-    rsl_silu_mul_f32_nowait(q, p_gate, p_up, p_gate, n * d_ff);
-    // hidden += W_down·act, added as each tile is stored
-    gemm_in(p_gate, d_ff);
-    gemm(kd, wd_usm, p_gate, p_hidden, d_model, d_ff, true);
+    if (!attn_only) {
+        gemm_in(p_hnorm, d_model);
+        gemm(kg, wg_usm, p_hnorm, p_gate, d_ff, d_model, false);
+        gemm(ku, wu_usm, p_hnorm, p_up, d_ff, d_model, false);
+        rsl_silu_mul_f32_nowait(q, p_gate, p_up, p_gate, n * d_ff);
+        // hidden += W_down·act, added as each tile is stored
+        gemm_in(p_gate, d_ff);
+        gemm(kd, wd_usm, p_gate, p_hidden, d_model, d_ff, true);
+    }
     const bool host_f16 = (flags & 4) != 0;
     if (host_f16) {
         // f16 host caches: this chunk's mirror rows, a head's [kv_len_base, +n) run each
@@ -14276,8 +14345,10 @@ int rsl_prefill_block_usm(
         }
     }
     q.wait();
+    s->mp_inflight = false;
     s->pf_hidden_ok = true;
     s->pf_hidden_elems = hidden_elems;
+    s->pf_ffn_in_ok = attn_only;
     // This chunk's K / V rows into the head-major host caches.
     const size_t row_bytes = static_cast<size_t>(head_dim) * sizeof(float);
     for (int t = 0; t < n && !host_f16; ++t) {
@@ -14299,11 +14370,193 @@ int rsl_prefill_block_fetch_hidden(rsl_stream* s, float* hidden, long long n_ele
     RSL_FFI_BODY_RET("rsl_prefill_block_fetch_hidden", 0, {
     if (s == nullptr || hidden == nullptr || n_elems <= 0) return 0;
     s->q.wait();
+    s->mp_inflight = false;
     if (!s->pf_hidden_ok || s->pf_slab == nullptr
         || s->pf_hidden_elems != static_cast<size_t>(n_elems)) {
         return 0;
     }
     std::memcpy(hidden, s->pf_slab, s->pf_hidden_elems * sizeof(float));
+    return 1;
+})
+
+// Copy the FFN input an ATTENTION-ONLY prefill block (`flags` bit 3) left in its slab —
+// the post-attention norm of the chunk, n_new · d_model floats — into `out` (host), for
+// the router. Returns 1, or 0 when no attention-only block left one of that size.
+int rsl_prefill_block_fetch_ffn_in(rsl_stream* s, float* out, long long n_elems)
+    RSL_FFI_BODY_RET("rsl_prefill_block_fetch_ffn_in", 0, {
+    if (s == nullptr || out == nullptr || n_elems <= 0) return 0;
+    s->q.wait();
+    s->mp_inflight = false;
+    if (!s->pf_ffn_in_ok || !s->pf_hidden_ok || s->pf_slab == nullptr
+        || s->pf_hidden_elems != static_cast<size_t>(n_elems)) {
+        return 0;
+    }
+    std::memcpy(out, s->pf_slab + s->pf_hidden_elems, s->pf_hidden_elems * sizeof(float));
+    return 1;
+})
+
+// The routed + shared MoE FFN of a prefill chunk, queued after an ATTENTION-ONLY prefill
+// block (`rsl_prefill_block_usm` flags bit 3) on the residual it KEPT in its slab — the
+// prefill twin of `rsl_moe_ffn_usm`, of CUDA's `moe_ffn_prefill`. The host routed the
+// chunk (`rsl_prefill_block_fetch_ffn_in`) and sorted its n·k (token, pick) rows by expert:
+// sorted row i is token perm[i]; group g is rows [g_start[g], + g_cnt[g]) of expert g's
+// weights wg[g] / wu[g] / wd[g]; combine[t·k + j] is pick j of token t's sorted row, wts its
+// routing weight. On the queue, with no wait: the rows gathered, quantized ONCE (W8A8), each
+// group's gate and up GEMMs, ONE silu·up, the product quantized ONCE, each group's down
+// GEMM, the shared expert (sg / su / sd, width d_ff_sh, gated per token by sscale or 1) over
+// the whole chunk, and ONE combine adding Σ wts · down (+ shared) into the residual, which
+// stays in the slab (`rsl_prefill_block_fetch_hidden` or the next block, flags bit 0).
+// `flags` bits 8..26 as the block's (W8A8 per weight code). Returns 1, or 0 with nothing
+// queued on a shape / format / alignment it does not take.
+int rsl_moe_prefill_usm(rsl_stream* s, int n_tok, int d_model, int top_k,
+                        const int* perm, const int* combine, const float* wts,
+                        int n_groups, const int* g_start, const int* g_cnt,
+                        const void* const* wg, const void* const* wu, int kgu,
+                        const void* const* wd, int kd, int d_ff,
+                        const void* sg, const void* su, int ksgu, const void* sd, int ksd,
+                        int d_ff_sh, const float* sscale, int flags)
+    RSL_FFI_BODY_RET("rsl_moe_prefill_usm", 0, {
+    if (s == nullptr || n_tok <= 0 || d_model <= 0 || top_k <= 0 || d_ff <= 0
+        || n_groups <= 0 || perm == nullptr || combine == nullptr || wts == nullptr
+        || g_start == nullptr || g_cnt == nullptr || wg == nullptr || wu == nullptr
+        || wd == nullptr) {
+        return 0;
+    }
+    const bool shared = sg != nullptr;
+    if (shared && (su == nullptr || sd == nullptr || d_ff_sh <= 0)) return 0;
+    const size_t N = static_cast<size_t>(n_tok);
+    const size_t nk = N * static_cast<size_t>(top_k);
+    const size_t hidden_elems = N * static_cast<size_t>(d_model);
+    if (!s->pf_ffn_in_ok || !s->pf_hidden_ok || s->pf_slab == nullptr
+        || s->pf_hidden_elems != hidden_elems || s->blk_chain) {
+        return 0;
+    }
+    const auto deq_ok = [](int k) {
+        bool ok = false;
+        rsl_block_kind_deq(k, [&](auto) { ok = true; });
+        return ok;
+    };
+    if (!deq_ok(kgu) || !deq_ok(kd) || !rsl_block_k_ok(kgu, d_model) || !rsl_block_k_ok(kd, d_ff))
+        return 0;
+    if (shared
+        && (!deq_ok(ksgu) || !deq_ok(ksd) || !rsl_block_k_ok(ksgu, d_model)
+            || !rsl_block_k_ok(ksd, d_ff_sh) || !rsl_block_w_al_ok(sg, ksgu)
+            || !rsl_block_w_al_ok(su, ksgu) || !rsl_block_w_al_ok(sd, ksd))) {
+        return 0;
+    }
+    size_t rows = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        if (g_cnt[g] <= 0 || static_cast<size_t>(g_start[g]) != rows
+            || wg[g] == nullptr || wu[g] == nullptr || wd[g] == nullptr
+            || !rsl_block_w_al_ok(wg[g], kgu) || !rsl_block_w_al_ok(wu[g], kgu)
+            || !rsl_block_w_al_ok(wd[g], kd)) {
+            return 0;
+        }
+        rows += static_cast<size_t>(g_cnt[g]);
+    }
+    if (rows != nk) return 0;
+    auto& q = s->q;
+    if (s->mp_inflight) {
+        // The previous call's kernels read the index tables written below.
+        q.wait();
+        s->mp_inflight = false;
+    }
+    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & 0x7FFFFu;
+    const auto w8_on = [&](int kind) {
+        return ((w8_codes >> kind) & 1u) != 0 && rsl_block_kind_w8(kind, [](auto, auto) {});
+    };
+    const bool w8_gu = w8_on(kgu), w8_d = w8_on(kd);
+    const bool w8_sgu = shared && w8_on(ksgu), w8_sd = shared && w8_on(ksd);
+    const bool w8a8 = w8_gu || w8_d || w8_sgu || w8_sd;
+    // Scratch (shared USM, floats): perm | combine (ints) | wts | sscale | xg | gate | up |
+    // down | sh_gate | sh_up | sh_out | xq | xd | xs.
+    const size_t dm = static_cast<size_t>(d_model), df = static_cast<size_t>(d_ff);
+    const size_t dsh = shared ? static_cast<size_t>(d_ff_sh) : 0;
+    size_t qk = nk * (dm > df ? dm : df);
+    if (shared) {
+        const size_t qs = N * (dm > dsh ? dm : dsh);
+        if (qs > qk) qk = qs;
+    }
+    // Each region starts on a 64-byte boundary.
+    const auto al = [](size_t v) { return (v + 15) & ~static_cast<size_t>(15); };
+    const size_t off_perm = 0;
+    const size_t off_comb = al(off_perm + nk);
+    const size_t off_wts = al(off_comb + nk);
+    const size_t off_ss = al(off_wts + nk);
+    const size_t off_xg = al(off_ss + N);
+    const size_t off_gate = al(off_xg + nk * dm);
+    const size_t off_up = al(off_gate + nk * df);
+    const size_t off_down = al(off_up + nk * df);
+    const size_t off_sg = al(off_down + nk * dm);
+    const size_t off_su = al(off_sg + N * dsh);
+    const size_t off_so = al(off_su + N * dsh);
+    const size_t off_xq = al(off_so + (shared ? N * dm : 0));
+    const size_t off_xd = al(off_xq + (w8a8 ? (qk + 3) / 4 : 0));
+    const size_t off_xs = al(off_xd + (w8a8 ? qk / 32 : 0));
+    const size_t need = off_xs + (w8a8 ? qk / 32 : 0);
+    if (s->mp_cap < need) {
+        float* grown = sycl::malloc_shared<float>(need, q);
+        if (grown == nullptr) return 0;
+        if (s->mp_slab != nullptr) sycl::free(s->mp_slab, q);  // nothing in flight (above)
+        s->mp_slab = grown;
+        s->mp_cap = need;
+    }
+    float* m = s->mp_slab;
+    int* p_perm = reinterpret_cast<int*>(m + off_perm);
+    int* p_comb = reinterpret_cast<int*>(m + off_comb);
+    float* p_wts = m + off_wts;
+    float* p_ss = m + off_ss;
+    float* p_xg = m + off_xg;
+    float* p_gate = m + off_gate;
+    float* p_up = m + off_up;
+    float* p_down = m + off_down;
+    float* p_sg = m + off_sg;
+    float* p_su = m + off_su;
+    float* p_so = m + off_so;
+    int8_t* p_xq = reinterpret_cast<int8_t*>(m + off_xq);
+    float* p_xd = m + off_xd;
+    float* p_xs = m + off_xs;
+    std::memcpy(p_perm, perm, nk * sizeof(int));
+    std::memcpy(p_comb, combine, nk * sizeof(int));
+    std::memcpy(p_wts, wts, nk * sizeof(float));
+    const bool gated = shared && sscale != nullptr;
+    if (gated) std::memcpy(p_ss, sscale, N * sizeof(float));
+    float* p_hidden = s->pf_slab;
+    const float* p_hn = s->pf_slab + hidden_elems;
+    // One GEMM over rows [r0, r0 + cnt) of an input quantized once (`w8`) or f32.
+    const auto gemm = [&](bool w8, int kind, const void* w, const float* x, float* out, int M,
+                          int K, size_t r0, int cnt) {
+        const size_t xo = r0 * static_cast<size_t>(K);
+        if (!(w8
+              && rsl_block_gemm_w8a8_nowait(q, kind, w, p_xq + xo, p_xd + xo / 32,
+                                            p_xs + xo / 32, out + r0 * M, M, K, cnt)))
+            rsl_block_gemm_nowait(q, kind, w, x + xo, out + r0 * M, M, K, cnt);
+    };
+    const int nki = static_cast<int>(nk);
+    rsl_moe_gather_rows_nowait(q, p_hn, p_perm, p_xg, nki, d_model);
+    if (w8_gu) rsl_quant_act_q8_nowait(q, p_xg, p_xq, p_xd, p_xs, nki, d_model);
+    for (int g = 0; g < n_groups; ++g) {
+        const size_t r0 = static_cast<size_t>(g_start[g]);
+        gemm(w8_gu, kgu, wg[g], p_xg, p_gate, d_ff, d_model, r0, g_cnt[g]);
+        gemm(w8_gu, kgu, wu[g], p_xg, p_up, d_ff, d_model, r0, g_cnt[g]);
+    }
+    rsl_silu_mul_f32_nowait(q, p_gate, p_up, p_gate, nk * df);
+    if (w8_d) rsl_quant_act_q8_nowait(q, p_gate, p_xq, p_xd, p_xs, nki, d_ff);
+    for (int g = 0; g < n_groups; ++g)
+        gemm(w8_d, kd, wd[g], p_gate, p_down, d_model, d_ff, static_cast<size_t>(g_start[g]),
+             g_cnt[g]);
+    if (shared) {
+        if (w8_sgu) rsl_quant_act_q8_nowait(q, p_hn, p_xq, p_xd, p_xs, n_tok, d_model);
+        gemm(w8_sgu, ksgu, sg, p_hn, p_sg, d_ff_sh, d_model, 0, n_tok);
+        gemm(w8_sgu, ksgu, su, p_hn, p_su, d_ff_sh, d_model, 0, n_tok);
+        rsl_silu_mul_f32_nowait(q, p_sg, p_su, p_sg, N * dsh);
+        if (w8_sd) rsl_quant_act_q8_nowait(q, p_sg, p_xq, p_xd, p_xs, n_tok, d_ff_sh);
+        gemm(w8_sd, ksd, sd, p_sg, p_so, d_model, d_ff_sh, 0, n_tok);
+    }
+    rsl_moe_combine_nowait(q, p_hidden, p_down, p_comb, p_wts, shared ? p_so : nullptr,
+                           gated ? p_ss : nullptr, n_tok, top_k, d_model);
+    s->pf_ffn_in_ok = false;
+    s->mp_inflight = true;
     return 1;
 })
 

@@ -59,6 +59,8 @@ EXPORTS
     rsl_moe_ffn_usm
     rsl_prefill_block_usm
     rsl_prefill_block_fetch_hidden
+    rsl_prefill_block_fetch_ffn_in
+    rsl_moe_prefill_usm
     rsl_block_gemm_probe_usm
     rsl_batched_gemm_w8a8_usm
     rsl_flash_attn_decode_usm

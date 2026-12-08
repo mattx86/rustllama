@@ -19383,6 +19383,116 @@ impl LlamaModel {
                 hidden_dev_resident = true;
                 continue;
             }
+            // A MoE layer on the SYCL prefill block (no CUDA GPU): the block runs its
+            // ATTENTION alone, keeping the residual on the device, the chunk is routed on the
+            // host over the FFN input it left there, and the experts run on the device as one
+            // GEMM each over their sorted rows (`moe::moe_ffn_chunk_sycl`), adding into the
+            // kept residual — the same chain as a dense layer's. The host path ran the
+            // attention's GEMMs and every expert's as staged calls, a wait each.
+            let sycl_moe_ran = 'sycl_moe: {
+                let (Some(moe), Some(mbs)) = (moe_cfg.as_ref(), self.weights.moe_blocks.as_ref())
+                else {
+                    break 'sycl_moe false;
+                };
+                if tree.is_some()
+                    || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
+                    || self.cfg.rope_interleaved
+                    || self.weights.is_hybrid()
+                    || self.weights.is_mla()
+                    || skip_attn_enabled()
+                    || skip_ffn_enabled()
+                    || crate::accel::multi_gpu_mode_is_context()
+                    || crate::accel::cuda_active()
+                {
+                    break 'sycl_moe false;
+                }
+                let Some(mb) = mbs.get(layer_idx) else {
+                    break 'sycl_moe false;
+                };
+                if !crate::moe::moe_chunk_sycl_ready(mb, d, d_ff) {
+                    break 'sycl_moe false;
+                }
+                let host_kv = match &mut kv.layers.host()[layer_idx] {
+                    KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
+                    KvLayer::Half { bf16: false, k, v } => crate::accel::HostKvRows::F16 { k, v },
+                    _ => break 'sycl_moe false,
+                };
+                if !crate::accel::try_prefill_block_sycl_f32(
+                    block.w_q(),
+                    block.w_k(),
+                    block.w_v(),
+                    block.w_o(),
+                    block.attn_norm(),
+                    block.ffn_norm(),
+                    block.q_norm(),
+                    block.k_norm(),
+                    (
+                        block.b_q().map(|b| b.as_slice()),
+                        block.b_k().map(|b| b.as_slice()),
+                        block.b_v().map(|b| b.as_slice()),
+                    ),
+                    &self.rope_inv_freq,
+                    &mut hidden,
+                    host_kv,
+                    None,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    d,
+                    kv_len_base,
+                    n_new,
+                    max_ctx,
+                    cfg.n_layers,
+                    layer_idx,
+                    cfg.rms_eps,
+                    cfg.swa_window(layer_idx) as u32,
+                    cfg.attn_logit_softcapping.unwrap_or(0.0),
+                    hidden_on_sycl,
+                    true,
+                ) {
+                    break 'sycl_moe false;
+                }
+                // The attention ran: the residual is on the device now.
+                hidden_on_sycl = true;
+                h_norm.resize(n_new * d, 0.0);
+                let have_in = crate::accel::fetch_prefill_ffn_in_sycl(&mut h_norm);
+                if have_in
+                    && crate::moe::moe_ffn_chunk_sycl(
+                        &h_norm,
+                        n_new,
+                        mb,
+                        d,
+                        d_ff,
+                        moe.n_experts as usize,
+                        moe.n_experts_used as usize,
+                    )
+                {
+                    break 'sycl_moe true;
+                }
+                // The experts did not run on the device: finish the layer on the host over
+                // the post-attention residual.
+                crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
+                hidden_on_sycl = false;
+                if !have_in {
+                    prefill_rows_rmsnorm(&hidden, block.ffn_norm(), &mut h_norm, d, cfg.rms_eps);
+                }
+                ffn_out.resize(n_new * d, 0.0);
+                crate::moe::moe_ffn_chunk_into(
+                    &h_norm,
+                    n_new,
+                    mb,
+                    d,
+                    d_ff,
+                    moe.n_experts as usize,
+                    moe.n_experts_used as usize,
+                    &mut ffn_out,
+                );
+                prefill_rows_add(&mut hidden, &ffn_out, d);
+                true
+            };
+            if sycl_moe_ran {
+                continue;
+            }
             // The SYCL device-resident prefill block (no CUDA GPU): a DENSE layer over
             // the chunk on one in-order chain, the residual kept on the device across
             // consecutive layers (`hidden_on_sycl`) and read back before a host layer
@@ -19430,12 +19540,12 @@ impl LlamaModel {
                     &self.rope_inv_freq,
                     &mut hidden,
                     host_kv,
-                    (
+                    Some((
                         &dense_block.w_gate,
                         &dense_block.w_up,
                         &dense_block.w_down,
                         d_ff,
-                    ),
+                    )),
                     n_heads,
                     n_kv_heads,
                     head_dim,

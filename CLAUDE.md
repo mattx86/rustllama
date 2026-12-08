@@ -1282,6 +1282,24 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   vs the CPU reference over four format pairs, top-4 and top-1, with a shared expert
   (`probe_moe_ffn_sycl`). Granite 3.1 3B-A800M Q4_K_M on the Iris Xe: decode 6.4-7.4 ->
   21-27 tok/s (llama.cpp SYCL tg64 18.1-19.4; at depth 512 17.5-21.9 vs 11.9).
+- `RUSTLLAMA_SYCL_MOE_PREFILL=0|1` — a MoE layer's PREFILL FFN as host-batched per-expert
+  GEMMs again / forced onto the SYCL device (default: the `moe:dev_prefill_sycl` verdict
+  AND the prefill block's own gate; fail-closed). The SYCL twin of the CUDA grouped MoE
+  prefill: the prefill block runs the layer's attention ALONE (flags bit 3, `d_ff = 0`; the
+  residual stays on the device and the post-attention norm is left in the slab), the host
+  reads that normed chunk (`rsl_prefill_block_fetch_ffn_in`), routes it and sorts the rows
+  by expert (`moe::route_chunk` / `sort_chunk_by_expert`, the CUDA path's helpers), and ONE
+  call (`rsl_moe_prefill_usm`, `moe::moe_ffn_chunk_sycl`) queues the rest with no wait:
+  gather by the permutation, one activation quantization, each expert's gate / up and
+  down GEMM over its rows (the prefill block's f32 or int8 GEMMs, per format by
+  `sycl_prefill_w8a8_codes`), one SiLU, the shared expert (sigmoid-gated or plain), and one
+  combine adding `Σ w · down` into the residual — the next layer's block chains on it. The
+  host-batched form had synced ~120 times a layer. One format for the experts' gate / up
+  and one for their downs. Graded vs the CPU reference over four format pairs, 24 / 40
+  tokens, f32 and int8 (`probe_moe_prefill_sycl`). Granite 3.1 3B-A800M Q4_K_M on the Iris
+  Xe, two interleaved rounds: pp512 5.7-6.0 s (host GEMMs) -> 2.23-2.67 s (llama.cpp SYCL
+  2.69-2.76 s), pp128 1.14-1.21 s (1.29-1.34 s); teacher-forced top-1 vs llama.cpp
+  unchanged (108 / 110, 58 / 58, 43 / 44).
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.

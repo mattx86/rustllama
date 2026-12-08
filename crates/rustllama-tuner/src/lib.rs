@@ -397,6 +397,14 @@ pub const VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL: &str = "attn:dev_prefill_block_sy
 /// picked expert, each a submit + wait, with no sync at all.
 pub const VERDICT_MOE_DEV_FFN_SYCL: &str = "moe:dev_ffn_sycl";
 
+/// The SYCL MoE PREFILL FFN (`rsl_moe_prefill_usm`, after the prefill block ran a MoE
+/// layer's attention alone: the chunk's (token, pick) rows sorted by expert, each expert's
+/// GEMMs over its rows, the shared expert, one combine into the on-device residual) —
+/// CORRECTNESS, banked by `tune --validate-kernels` from the `doctor --sycl-parity` probe
+/// of the same name. `accel::sycl_moe_prefill_enabled` reads it (fail-closed), with the
+/// prefill block's own verdicts.
+pub const VERDICT_MOE_DEV_PREFILL_SYCL: &str = "moe:dev_prefill_sycl";
+
 /// The same block's PERF verdict: `tune --dev-prefill` on a SYCL GPU, set where the
 /// block's prefill beat the host prefill path by the clear-win margin. The dispatch
 /// (`accel::sycl_prefill_block_enabled`) needs both.

@@ -1247,84 +1247,38 @@ pub fn moe_ffn_chunk_into_parts(
 
     // 1. Route every token. Same math as the per-token path — the
     //    routing itself stays per token (tiny matvec).
-    let mut expert_logits = vec![0.0f32; n_experts];
-    let mut picks: Vec<(usize, f32)> = Vec::with_capacity(top_k);
-    // Per expert: (token, weight, the pick's slot in the token's pick order).
-    let mut assignments: Vec<Vec<(usize, f32, usize)>> = vec![Vec::new(); n_experts];
-    let mut max_group = 0usize;
-    let mut full_picks = true;
-    for t in 0..n_tokens {
-        let hidden = &hidden_rows[t * d_model..(t + 1) * d_model];
-        // D4+M4: per-arch routing policy + routed bias (DeepSeek-V3
-        // `exp_probs_b`; hybrid GGUFs carry none).
-        route_topk_into_spec(
-            hidden,
-            router,
-            n_experts,
-            top_k,
-            spec,
-            routed_bias,
-            &mut expert_logits,
-            &mut picks,
-        );
-        // Same usage learning as the per-token path (tier sidecar ranking).
-        crate::accel::record_routed_usage(&picks);
-        full_picks &= picks.len() == top_k;
-        for (j, (e, w)) in picks.iter().enumerate() {
-            assignments[*e].push((t, *w, j));
-            max_group = max_group.max(assignments[*e].len());
-        }
-    }
+    let ChunkAssignments {
+        assignments,
+        max_group,
+        full_picks,
+    } = route_chunk(
+        hidden_rows,
+        n_tokens,
+        d_model,
+        router,
+        spec,
+        routed_bias,
+        n_experts,
+        top_k,
+    );
 
     // 2a. Device-resident: the rows go up once, every routed expert's GEMMs and the
     //     shared expert run back to back on the GPU, one combine (each token's picks
     //     in pick order, then the shared expert), one download. Falls back to the
     //     per-expert host loop below when it does not apply.
     if full_picks {
-        let nk = n_tokens * top_k;
-        let mut perm: Vec<i32> = Vec::with_capacity(nk);
-        let mut combine = vec![0i32; nk];
-        let mut wts = vec![0f32; nk];
-        let mut groups: Vec<(usize, usize, usize)> = Vec::new();
-        for (e, assigned) in assignments.iter().enumerate() {
-            if assigned.is_empty() {
-                continue;
-            }
-            groups.push((perm.len(), assigned.len(), e));
-            for &(t, w, j) in assigned {
-                combine[t * top_k + j] = perm.len() as i32;
-                wts[t * top_k + j] = w;
-                perm.push(t as i32);
-            }
-        }
+        let ChunkRouting {
+            perm,
+            combine,
+            wts,
+            groups,
+        } = sort_chunk_by_expert(&assignments, n_tokens, top_k);
         let shared = match (w_gate_shared, w_up_shared, w_down_shared) {
             (Some(g), Some(u), Some(d)) if !no_shared_expert() => Some((g, u, d)),
             _ => None,
         };
-        let shared_scale: Option<Vec<f32>> = shared.map(|_| {
-            (0..n_tokens)
-                .map(|t| match shared_router {
-                    Some(sr) => {
-                        let mut s = [0.0f32; 1];
-                        k::matvec_tensor(
-                            sr,
-                            &hidden_rows[t * d_model..(t + 1) * d_model],
-                            &mut s,
-                            1,
-                            d_model,
-                        );
-                        // Numerically stable sigmoid (as the host path below).
-                        if s[0] >= 0.0 {
-                            1.0 / (1.0 + (-s[0]).exp())
-                        } else {
-                            let e = s[0].exp();
-                            e / (1.0 + e)
-                        }
-                    }
-                    None => 1.0,
-                })
-                .collect()
-        });
+        let shared_scale: Option<Vec<f32>> =
+            shared.map(|_| chunk_shared_scale(hidden_rows, n_tokens, d_model, shared_router));
         if crate::accel::try_moe_ffn_prefill_cuda(
             hidden_rows,
             n_tokens,
@@ -1486,6 +1440,213 @@ pub fn moe_ffn_chunk_into_parts(
             }
         }
     }
+}
+
+/// A chunk's routing per expert ([`route_chunk`]): `assignments[e]` = (token, weight,
+/// the pick's slot in the token's pick order) of every pick of expert `e`.
+struct ChunkAssignments {
+    assignments: Vec<Vec<(usize, f32, usize)>>,
+    /// The most tokens any expert was picked by.
+    max_group: usize,
+    /// Every token got `top_k` picks (the grouped device paths need it).
+    full_picks: bool,
+}
+
+/// Route every token of a chunk with the per-token router (usage recorded, as the
+/// per-token path does) and collect each expert's picks.
+#[allow(clippy::too_many_arguments)]
+fn route_chunk(
+    hidden_rows: &[f32],
+    n_tokens: usize,
+    d_model: usize,
+    router: &Tensor,
+    spec: &RouterSpec,
+    routed_bias: Option<&[f32]>,
+    n_experts: usize,
+    top_k: usize,
+) -> ChunkAssignments {
+    let mut expert_logits = vec![0.0f32; n_experts];
+    let mut picks: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+    let mut assignments: Vec<Vec<(usize, f32, usize)>> = vec![Vec::new(); n_experts];
+    let mut max_group = 0usize;
+    let mut full_picks = true;
+    for t in 0..n_tokens {
+        let hidden = &hidden_rows[t * d_model..(t + 1) * d_model];
+        // D4+M4: per-arch routing policy + routed bias (DeepSeek-V3
+        // `exp_probs_b`; hybrid GGUFs carry none).
+        route_topk_into_spec(
+            hidden,
+            router,
+            n_experts,
+            top_k,
+            spec,
+            routed_bias,
+            &mut expert_logits,
+            &mut picks,
+        );
+        // Same usage learning as the per-token path (tier sidecar ranking).
+        crate::accel::record_routed_usage(&picks);
+        full_picks &= picks.len() == top_k;
+        for (j, (e, w)) in picks.iter().enumerate() {
+            assignments[*e].push((t, *w, j));
+            max_group = max_group.max(assignments[*e].len());
+        }
+    }
+    ChunkAssignments {
+        assignments,
+        max_group,
+        full_picks,
+    }
+}
+
+/// A chunk's `n · top_k` (token, pick) rows sorted by expert, for the grouped device
+/// paths: sorted row `i` is token `perm[i]`; `groups` = (first row, rows, expert) in
+/// expert order; `combine[t · top_k + j]` = the sorted row of token `t`'s pick `j`, `wts`
+/// its routing weight.
+struct ChunkRouting {
+    perm: Vec<i32>,
+    combine: Vec<i32>,
+    wts: Vec<f32>,
+    groups: Vec<(usize, usize, usize)>,
+}
+
+/// Sort a fully-picked chunk's assignments ([`route_chunk`]) by expert.
+fn sort_chunk_by_expert(
+    assignments: &[Vec<(usize, f32, usize)>],
+    n_tokens: usize,
+    top_k: usize,
+) -> ChunkRouting {
+    let nk = n_tokens * top_k;
+    let mut perm: Vec<i32> = Vec::with_capacity(nk);
+    let mut combine = vec![0i32; nk];
+    let mut wts = vec![0f32; nk];
+    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+    for (e, assigned) in assignments.iter().enumerate() {
+        if assigned.is_empty() {
+            continue;
+        }
+        groups.push((perm.len(), assigned.len(), e));
+        for &(t, w, j) in assigned {
+            combine[t * top_k + j] = perm.len() as i32;
+            wts[t * top_k + j] = w;
+            perm.push(t as i32);
+        }
+    }
+    ChunkRouting {
+        perm,
+        combine,
+        wts,
+        groups,
+    }
+}
+
+/// Each token's shared-expert gate: the shared router's sigmoid (Qwen2-MoE), else 1.
+fn chunk_shared_scale(
+    hidden_rows: &[f32],
+    n_tokens: usize,
+    d_model: usize,
+    shared_router: Option<&Tensor>,
+) -> Vec<f32> {
+    (0..n_tokens)
+        .map(|t| match shared_router {
+            Some(sr) => {
+                let mut s = [0.0f32; 1];
+                k::matvec_tensor(
+                    sr,
+                    &hidden_rows[t * d_model..(t + 1) * d_model],
+                    &mut s,
+                    1,
+                    d_model,
+                );
+                // Numerically stable sigmoid (as the host path).
+                if s[0] >= 0.0 {
+                    1.0 / (1.0 + (-s[0]).exp())
+                } else {
+                    let e = s[0].exp();
+                    e / (1.0 + e)
+                }
+            }
+            None => 1.0,
+        })
+        .collect()
+}
+
+/// Whether a MoE layer's prefill can run on the SYCL device ([`moe_ffn_chunk_sycl`]):
+/// checked before the prefill block runs the layer's attention alone.
+pub fn moe_chunk_sycl_ready(block: &LlamaMoeBlockWeights, d_model: usize, d_ff: usize) -> bool {
+    let (Some(g), Some(dn)) = (block.gate_per_expert.first(), block.down_per_expert.first()) else {
+        return false;
+    };
+    let shared = match (&block.w_gate_shared, &block.w_down_shared) {
+        (Some(sg), Some(sd)) if !no_shared_expert() => {
+            Some((sg.dtype, sd.dtype, shared_expert_width(sg, d_model)))
+        }
+        _ => None,
+    };
+    moe_chunk_prefill_applies(block)
+        && crate::accel::sycl_moe_prefill_ready(g.dtype, dn.dtype, d_model, d_ff, shared)
+}
+
+/// A MoE layer's FFN over an `n_tokens`-token prefill chunk on the SYCL device, after the
+/// prefill block ran the layer's attention alone: `hidden_rows` is the FFN input that
+/// block left (fetched for the router). The chunk is routed here and the experts queued
+/// ([`crate::accel::try_moe_prefill_sycl`]) adding into the residual the block kept on the
+/// device. `false` = nothing queued (a partial pick list, or the device declined): run the
+/// host FFN over `hidden_rows` and add it into the fetched residual.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ffn_chunk_sycl(
+    hidden_rows: &[f32],
+    n_tokens: usize,
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    n_experts: usize,
+    top_k: usize,
+) -> bool {
+    let routing = route_chunk(
+        hidden_rows,
+        n_tokens,
+        d_model,
+        &block.router,
+        &block.router_spec,
+        block.exp_probs_b.as_deref(),
+        n_experts,
+        top_k,
+    );
+    if !routing.full_picks {
+        return false;
+    }
+    let ChunkRouting {
+        perm,
+        combine,
+        wts,
+        groups,
+    } = sort_chunk_by_expert(&routing.assignments, n_tokens, top_k);
+    let shared = match (
+        block.w_gate_shared.as_ref(),
+        block.w_up_shared.as_ref(),
+        block.w_down_shared.as_ref(),
+    ) {
+        (Some(g), Some(u), Some(d)) if !no_shared_expert() => Some((g, u, d)),
+        _ => None,
+    };
+    let shared_scale: Option<Vec<f32>> = shared
+        .map(|_| chunk_shared_scale(hidden_rows, n_tokens, d_model, block.shared_router.as_ref()));
+    crate::accel::try_moe_prefill_sycl(
+        n_tokens,
+        d_model,
+        d_ff,
+        top_k,
+        &perm,
+        &combine,
+        &wts,
+        &groups,
+        &block.gate_per_expert,
+        &block.up_per_expert,
+        &block.down_per_expert,
+        shared,
+        shared_scale.as_deref(),
+    )
 }
 
 /// [`moe_ffn_chunk_into_parts`] over a dense-attention model's MoE block: the

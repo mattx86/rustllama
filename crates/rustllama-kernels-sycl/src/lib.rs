@@ -455,6 +455,42 @@ mod imp {
             n_elems: i64,
         ) -> c_int;
 
+        // The attention-only prefill block's FFN input (see `prefill_block_fetch_ffn_in`).
+        pub(super) fn rsl_prefill_block_fetch_ffn_in(
+            s: *mut rsl_stream,
+            out: *mut f32,
+            n_elems: i64,
+        ) -> c_int;
+
+        // A prefill chunk's MoE FFN on the kept residual (see `moe_prefill_usm`).
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn rsl_moe_prefill_usm(
+            s: *mut rsl_stream,
+            n_tok: c_int,
+            d_model: c_int,
+            top_k: c_int,
+            perm: *const c_int,
+            combine: *const c_int,
+            wts: *const f32,
+            n_groups: c_int,
+            g_start: *const c_int,
+            g_cnt: *const c_int,
+            wg: *const *const std::ffi::c_void,
+            wu: *const *const std::ffi::c_void,
+            kgu: c_int,
+            wd: *const *const std::ffi::c_void,
+            kd: c_int,
+            d_ff: c_int,
+            sg: *const std::ffi::c_void,
+            su: *const std::ffi::c_void,
+            ksgu: c_int,
+            sd: *const std::ffi::c_void,
+            ksd: c_int,
+            d_ff_sh: c_int,
+            sscale: *const f32,
+            flags: c_int,
+        ) -> c_int;
+
         // One prefill-block GEMM for a weight code (see `block_gemm_probe_usm_raw`).
         pub(super) fn rsl_block_gemm_probe_usm(
             s: *mut rsl_stream,
@@ -7253,7 +7289,9 @@ pub struct BlockWeight {
 }
 
 /// A dense layer's weights for [`prefill_block_usm_raw`]: the attention projections,
-/// the SwiGLU FFN and its inner width.
+/// the SwiGLU FFN and its inner width. `d_ff == 0` runs the layer's ATTENTION ONLY (a MoE
+/// layer: gate / up / down are not read; the call must keep the residual on the device, and
+/// [`prefill_block_fetch_ffn_in`] / [`moe_prefill_usm`] take the FFN).
 #[derive(Clone, Copy, Debug)]
 pub struct PrefillBlockWeights {
     pub q: BlockWeight,
@@ -7384,6 +7422,7 @@ pub unsafe fn prefill_block_usm_raw(
         (hidden_resident as c_int)
             | ((keep_hidden as c_int) << 1)
             | ((host_f16 as c_int) << 2)
+            | (((w.d_ff == 0) as c_int) << 3)
             | (((w8a8_codes & 0x7FFFF) as c_int) << 8),
     );
     imp::consume_error()?;
@@ -7476,6 +7515,126 @@ pub fn prefill_block_fetch_hidden(stream: &SyclStream, hidden: &mut [f32]) -> Re
     let ok = unsafe {
         imp::rsl_prefill_block_fetch_hidden(stream.raw, hidden.as_mut_ptr(), hidden.len() as i64)
     };
+    imp::consume_error()?;
+    Ok(ok == 1)
+}
+
+/// Copy the post-attention norm an ATTENTION-ONLY [`prefill_block_usm_raw`] call
+/// (`PrefillBlockWeights::ffn = None`) left on the device — the chunk's FFN input,
+/// `n_new·d_model` floats — into `out`, for the host router. Waits first. `Ok(false)` = no
+/// attention-only block left one of that size.
+pub fn prefill_block_fetch_ffn_in(stream: &SyclStream, out: &mut [f32]) -> Result<bool> {
+    // SAFETY: `out` is a live host slice of the length passed; the call waits for the
+    // queue before copying.
+    let ok = unsafe {
+        imp::rsl_prefill_block_fetch_ffn_in(stream.raw, out.as_mut_ptr(), out.len() as i64)
+    };
+    imp::consume_error()?;
+    Ok(ok == 1)
+}
+
+/// A MoE layer's experts for [`moe_prefill_usm`]: the chunk's `n·top_k` (token, pick) rows
+/// sorted by expert — sorted row `i` is token `perm[i]`; group `g` = rows `[start[g], +
+/// cnt[g])` through expert weights `gate[g]` / `up[g]` (`[d_ff][d_model]`, format `kgu`) and
+/// `down[g]` (`[d_model][d_ff]`, `kd`); `combine[t·top_k + j]` is the sorted row of token
+/// `t`'s pick `j`, `wts` its routing weight.
+pub struct MoePrefillRouted<'a> {
+    pub top_k: usize,
+    pub perm: &'a [i32],
+    pub combine: &'a [i32],
+    pub wts: &'a [f32],
+    pub start: &'a [i32],
+    pub cnt: &'a [i32],
+    pub gate: &'a [*const std::ffi::c_void],
+    pub up: &'a [*const std::ffi::c_void],
+    pub kgu: i32,
+    pub down: &'a [*const std::ffi::c_void],
+    pub kd: i32,
+    pub d_ff: usize,
+}
+
+/// A shared expert for [`moe_prefill_usm`]: gate / up `[d_ff][d_model]` (format `kgu`),
+/// down `[d_model][d_ff]` (`kd`), gated per token by `scale` (else weight 1).
+pub struct MoePrefillShared<'a> {
+    pub gate: *const std::ffi::c_void,
+    pub up: *const std::ffi::c_void,
+    pub kgu: i32,
+    pub down: *const std::ffi::c_void,
+    pub kd: i32,
+    pub d_ff: usize,
+    pub scale: Option<&'a [f32]>,
+}
+
+/// The MoE FFN of an `n_tok`-token prefill chunk, queued (no wait) on the residual an
+/// ATTENTION-ONLY [`prefill_block_usm_raw`] call kept on the device: the sorted rows
+/// gathered from its FFN input, each group's gate / up GEMMs, one SwiGLU, each group's
+/// down GEMM, the shared expert over the whole chunk, and one combine adding every
+/// token's picks (in pick order) and its shared expert into the residual — which stays on
+/// the device for the next block or [`prefill_block_fetch_hidden`]. `w8a8_codes` as the
+/// block's. `Ok(false)` = nothing queued (a shape / format / alignment it does not take,
+/// or no attention-only block's input of that size on the device).
+///
+/// # Safety
+///
+/// Every weight pointer must be a live USM weight of its stated format and shape on
+/// `stream`'s device, and stay so until the stream next syncs.
+pub unsafe fn moe_prefill_usm(
+    stream: &SyclStream,
+    n_tok: usize,
+    d_model: usize,
+    routed: &MoePrefillRouted<'_>,
+    shared: Option<&MoePrefillShared<'_>>,
+    w8a8_codes: u32,
+) -> Result<bool> {
+    use std::os::raw::c_int;
+    let nk = n_tok * routed.top_k;
+    let g = routed.start.len();
+    if n_tok == 0
+        || g == 0
+        || routed.perm.len() != nk
+        || routed.combine.len() != nk
+        || routed.wts.len() != nk
+        || [
+            routed.cnt.len(),
+            routed.gate.len(),
+            routed.up.len(),
+            routed.down.len(),
+        ]
+        .iter()
+        .any(|&l| l != g)
+        || shared.is_some_and(|s| s.scale.is_some_and(|v| v.len() != n_tok))
+    {
+        return Ok(false);
+    }
+    let null = std::ptr::null();
+    let ok = imp::rsl_moe_prefill_usm(
+        stream.raw,
+        n_tok as c_int,
+        d_model as c_int,
+        routed.top_k as c_int,
+        routed.perm.as_ptr(),
+        routed.combine.as_ptr(),
+        routed.wts.as_ptr(),
+        g as c_int,
+        routed.start.as_ptr(),
+        routed.cnt.as_ptr(),
+        routed.gate.as_ptr(),
+        routed.up.as_ptr(),
+        routed.kgu,
+        routed.down.as_ptr(),
+        routed.kd,
+        routed.d_ff as c_int,
+        shared.map_or(null, |s| s.gate),
+        shared.map_or(null, |s| s.up),
+        shared.map_or(0, |s| s.kgu),
+        shared.map_or(null, |s| s.down),
+        shared.map_or(0, |s| s.kd),
+        shared.map_or(0, |s| s.d_ff as c_int),
+        shared
+            .and_then(|s| s.scale)
+            .map_or(std::ptr::null(), |v| v.as_ptr()),
+        ((w8a8_codes & 0x7FFFF) as c_int) << 8,
+    );
     imp::consume_error()?;
     Ok(ok == 1)
 }
