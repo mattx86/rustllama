@@ -1096,24 +1096,70 @@ impl GuiApp {
     /// The bar's ids come from `/v1/models`, so a `hub` load is best-effort
     /// ("already loaded" is a non-fatal no-op); the set-default is what makes
     /// chat target it.
-    fn spawn_load(&self, model_id: String) {
+    /// Model-bar Load: a model that is not loaded yet loads by the same payload as
+    /// the Models view's Load of a cached entry; then the model is made the default
+    /// (the chat target). The id the load reports is the one made default — a hub
+    /// ref loads under its file stem.
+    fn spawn_load(&self, model: String, loaded: bool) {
         let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
-            let params = LoadModelParams {
-                hub: Some(model_id.clone()),
-                ..Default::default()
-            };
-            let _ = client.load_model(&params).await;
-            match client.set_default_model(&model_id).await {
+            let mut id = model.clone();
+            if !loaded {
+                match client.load_model(&cached_load_params(&model)).await {
+                    Ok(v) => {
+                        if let Some(m) = v.get("model_id").and_then(|m| m.as_str()) {
+                            id = m.to_string();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::ModelsError(format!("load {model}: {e}")));
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            match client.set_default_model(&id).await {
                 Ok(_) => {
-                    let _ = tx.send(UiMsg::ModelLoaded(model_id));
+                    let _ = tx.send(UiMsg::ModelLoaded(id));
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::Err(format!("set default: {e}")));
+                    let _ = tx.send(UiMsg::ModelsError(format!("set default {id}: {e}")));
                 }
             }
             ctx.request_repaint();
         });
+    }
+
+    /// The model bar's entries: the loaded models (`true`), then every cached model
+    /// that is not loaded (`false`) — so the bar can load one, not only switch.
+    fn bar_models(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = self.models.iter().map(|m| (m.clone(), true)).collect();
+        for c in &self.cached {
+            if !out.iter().any(|(m, _)| *m == c.name) {
+                out.push((c.name.clone(), false));
+            }
+        }
+        out
+    }
+
+    /// Keep the bar's selection while it is still listed; else the default loaded
+    /// model, else the first loaded one. A model that is not loaded is never picked
+    /// automatically (only by the user), so a refresh cannot aim chat at a cold model.
+    fn fix_model_selection(&mut self) {
+        let list = self.bar_models();
+        if self
+            .selected_model
+            .as_ref()
+            .is_some_and(|s| list.iter().any(|(m, _)| m == s))
+        {
+            return;
+        }
+        self.selected_model = self
+            .loaded_models
+            .iter()
+            .find(|m| m.is_default)
+            .map(|m| m.id.clone())
+            .or_else(|| self.models.first().cloned());
     }
 
     /// Models-view Load of a CACHED entry. Replicates the web Models page's
@@ -1125,19 +1171,7 @@ impl GuiApp {
     fn spawn_load_cached(&self, name: String) {
         let (client, tx, ctx) = (self.client.clone(), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
-            let is_hub = name.contains('/') && name.contains(':');
-            let params = if is_hub {
-                LoadModelParams {
-                    hub: Some(name.clone()),
-                    ..Default::default()
-                }
-            } else {
-                LoadModelParams {
-                    name: Some(name.clone()),
-                    ..Default::default()
-                }
-            };
-            match client.load_model(&params).await {
+            match client.load_model(&cached_load_params(&name)).await {
                 Ok(_) => {
                     let _ = tx.send(UiMsg::ModelActionDone);
                 }
@@ -2036,21 +2070,14 @@ impl GuiApp {
     fn handle_msg(&mut self, msg: UiMsg) {
         match msg {
             UiMsg::Models(m) => {
-                // Keep the current selection if it survived the refresh; else
-                // fall back to the first available model.
-                if self
-                    .selected_model
-                    .as_ref()
-                    .map_or(true, |s| !m.contains(s))
-                {
-                    self.selected_model = m.first().cloned();
-                }
                 self.models = m;
+                self.fix_model_selection();
             }
             UiMsg::LoadedModels(list) => self.loaded_models = list,
             UiMsg::Cached(list) => {
                 self.cached = list;
                 self.models_error = None;
+                self.fix_model_selection();
             }
             UiMsg::Health(ok) => self.health = Some(ok),
             UiMsg::ChatStart(id) => self.request_id = Some(id),
@@ -2117,6 +2144,7 @@ impl GuiApp {
                 }
             }
             UiMsg::ModelLoaded(id) => {
+                self.busy_model = None;
                 self.loaded_model = Some(id.clone());
                 self.selected_model = Some(id);
                 self.status = Some("Model loaded.".into());
@@ -2134,6 +2162,8 @@ impl GuiApp {
             UiMsg::ModelsError(e) => {
                 self.busy_model = None;
                 tracing::warn!(target: "rustllama_gui", "models: {e}");
+                // The model bar's Load reports here too: show it in the bar.
+                self.status = Some(e.clone());
                 self.models_error = Some(e);
             }
             UiMsg::PickedFile(path) => {
@@ -2976,8 +3006,20 @@ impl GuiApp {
                 });
         }
 
-        // Model bar.
-        let models = self.models.clone(); // cheap; avoids nested-closure borrows
+        // Model bar: loaded models, then the cached ones (loaded by its Load).
+        let models = self.bar_models(); // cheap; avoids nested-closure borrows
+                                        // While a load waits on the first-load autotune, the bar shows its stage.
+        let tune_status = self
+            .busy_model
+            .as_ref()
+            .and(self.tune_progress.as_ref())
+            .filter(|p| p.active)
+            .map(|p| {
+                format!(
+                    "Auto-tuning {}/{} {}",
+                    p.stage_idx, p.stage_total, p.stage_name
+                )
+            });
         egui::TopBottomPanel::top("model_bar")
             .frame(
                 egui::Frame::default()
@@ -2996,12 +3038,22 @@ impl GuiApp {
                                 .unwrap_or_else(|| "Select a model".to_owned()),
                         )
                         .show_ui(ui, |ui| {
-                            for m in &models {
+                            for (m, loaded) in &models {
+                                let label = if *loaded {
+                                    RichText::new(format!("● {m}")).color(TEXT)
+                                } else {
+                                    RichText::new(format!("○ {m}")).color(MUTED)
+                                };
                                 ui.selectable_value(
                                     &mut self.selected_model,
                                     Some(m.clone()),
-                                    m.as_str(),
-                                );
+                                    label,
+                                )
+                                .on_hover_text(if *loaded {
+                                    "loaded"
+                                } else {
+                                    "on disk — Load loads it"
+                                });
                             }
                         });
                     if ui.button("Load").clicked() {
@@ -3025,7 +3077,7 @@ impl GuiApp {
                             ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
                         ui.painter().circle_filled(rect.center(), 5.0, col);
                         resp.on_hover_text(format!("{tip}\n{}", self.base_url));
-                        if let Some(s) = &self.status {
+                        if let Some(s) = tune_status.as_ref().or(self.status.as_ref()) {
                             ui.label(RichText::new(s).color(MUTED).small());
                         }
                     });
@@ -3604,7 +3656,16 @@ impl GuiApp {
         }
         if do_load {
             if let Some(m) = self.selected_model.clone().filter(|s| !s.is_empty()) {
-                self.spawn_load(m);
+                let loaded = self.models.contains(&m);
+                if !loaded {
+                    // The Models view's busy row + first-load tune bar, and the tune
+                    // progress poll, follow `busy_model`.
+                    self.busy_model = Some(m.clone());
+                    self.models_error = None;
+                    self.tune_progress = None;
+                    self.status = Some(format!("Loading {m}…"));
+                }
+                self.spawn_load(m, loaded);
             }
         }
         if do_unload {
@@ -3724,16 +3785,11 @@ impl GuiApp {
                                             .color(TEXT),
                                     );
                                     ui.add_space(6.0);
-                                    let frac = (p.pct / 100.0).clamp(0.0, 1.0) as f32;
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width(f32::INFINITY)
-                                            .fill(ACCENT)
-                                            .text(format!(
-                                                "{}/{} {}",
-                                                p.stage_idx, p.stage_total, p.stage_name
-                                            )),
-                                    );
+                                    let frac = (p.pct / 100.0) as f32;
+                                    ui.add(progress_bar(frac).fill(ACCENT).text(format!(
+                                        "{}/{} {}",
+                                        p.stage_idx, p.stage_total, p.stage_name
+                                    )));
                                     if !p.line.is_empty() {
                                         ui.label(
                                             RichText::new(&p.line).color(MUTED).monospace().small(),
@@ -3925,11 +3981,7 @@ impl GuiApp {
                             });
                             if let Some(pct) = self.pull_pct {
                                 ui.add_space(6.0);
-                                ui.add(
-                                    egui::ProgressBar::new(pct)
-                                        .desired_width(f32::INFINITY)
-                                        .fill(ACCENT),
-                                );
+                                ui.add(progress_bar(pct).fill(ACCENT));
                             }
                             if let Some(s) = &self.pull_status {
                                 ui.add_space(4.0);
@@ -4386,16 +4438,11 @@ impl GuiApp {
                                 if tune_running {
                                     ui.add_space(6.0);
                                     if let Some(p) = &tune_progress {
-                                        let frac = (p.pct / 100.0).clamp(0.0, 1.0) as f32;
-                                        ui.add(
-                                            egui::ProgressBar::new(frac)
-                                                .desired_width(f32::INFINITY)
-                                                .fill(ACCENT)
-                                                .text(format!(
-                                                    "{}/{} {}",
-                                                    p.stage_idx, p.stage_total, p.stage_name
-                                                )),
-                                        );
+                                        let frac = (p.pct / 100.0) as f32;
+                                        ui.add(progress_bar(frac).fill(ACCENT).text(format!(
+                                            "{}/{} {}",
+                                            p.stage_idx, p.stage_total, p.stage_name
+                                        )));
                                         if !p.line.is_empty() {
                                             ui.label(
                                                 RichText::new(&p.line)
@@ -5064,6 +5111,23 @@ impl GuiApp {
 // --- free helpers ---------------------------------------------------------
 
 /// Extract the `data[].id` strings from a `/v1/models` payload.
+/// The `/v1/models/load` payload for a cached model as `/api/tags` lists it: a
+/// HuggingFace ref (contains BOTH `/` and `:`) loads via `hub`, anything else is a
+/// file stem the server resolves against its model cache (`name`).
+fn cached_load_params(name: &str) -> LoadModelParams {
+    if name.contains('/') && name.contains(':') {
+        LoadModelParams {
+            hub: Some(name.to_string()),
+            ..Default::default()
+        }
+    } else {
+        LoadModelParams {
+            name: Some(name.to_string()),
+            ..Default::default()
+        }
+    }
+}
+
 fn parse_model_ids(v: &serde_json::Value) -> Vec<String> {
     v.get("data")
         .and_then(|d| d.as_array())
@@ -5285,6 +5349,21 @@ fn export_filename(ext: &str) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("rustllama-chat-{secs}.{ext}")
+}
+
+/// A full-width progress bar. Never `desired_width(f32::INFINITY)`: unlike
+/// `TextEdit`, egui's `ProgressBar` does not clamp it — the bar allocates an infinite
+/// rect centred on the cursor, its fill is `inf * 0 = NaN` at 0%, and the NaN geometry
+/// spreads through the parent's min rect into the page's scroll area, where egui's
+/// hit test then panics (`hit_test.rs` unwrap: a NaN rect never equals itself). The
+/// default width is the available width. A non-finite fraction draws as empty.
+fn progress_bar(frac: f32) -> egui::ProgressBar {
+    let frac = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    egui::ProgressBar::new(frac)
 }
 
 /// A rounded elevated "card" container; runs `add` inside its padded body.

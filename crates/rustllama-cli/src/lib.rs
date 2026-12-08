@@ -5247,6 +5247,17 @@ async fn load_serve_model(
                 "explicit [inference].n_gpu_layers override (bypassing auto placement)"
             );
             n
+        } else if let Some(n_host) = cpu.moe_expert_placement() {
+            // The engine placed this MoE model's experts on the GPU (the layers that fit)
+            // and the host (the rest): every layer and the LM head run on the GPU.
+            let n = cpu.n_layers() as u32 + 1;
+            tracing::info!(
+                model = %model_key,
+                applied = n,
+                host_expert_layers = n_host,
+                "moe expert placement: every layer on the GPU"
+            );
+            n
         } else if let Some(n) = cached_placement {
             tracing::info!(
                 model = %model_key,
@@ -12999,6 +13010,10 @@ fn bench(
         cpu.auto_place_heat(&placement_opts).n_gpu_layers
     } else if let Some(n) = override_n {
         n
+    } else if cpu.moe_expert_placement().is_some() {
+        // As on the serve path: the engine split this MoE model's experts between the
+        // GPU and the host; every layer and the LM head run on the GPU.
+        cpu.n_layers() as u32 + 1
     } else if let Some(n) = cached_placement {
         n
     } else {

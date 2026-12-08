@@ -769,6 +769,20 @@ struct rsl_cuda_stream {
     cudaEvent_t side_ev = nullptr;
     // Completion events of chunked side-stream downloads (rsl_cuda_side_d2h_slot).
     cudaEvent_t side_slot_ev[8] = {};
+    // Decode step graph, a MoE layer whose routed experts run on the HOST: the stream the
+    // capture forks onto for the copies + host function (rsl_cuda_moe_host_begin) while
+    // the main stream runs the shared expert, and the fork / join events. Never used
+    // outside a capture; created by rsl_cuda_moe_host_ensure.
+    cudaStream_t hfork = nullptr;
+    cudaEvent_t hfork_ev0 = nullptr;
+    cudaEvent_t hfork_ev1 = nullptr;
+    // Prefill of a host-expert MoE layer (rsl_cuda_moe_stage_*): the stream that copies
+    // the layer's experts into the staging buffer, the "copied" event the expert GEMMs
+    // wait on, and the "free again" event the next copy waits on (recorded yet or not).
+    cudaStream_t mstage = nullptr;
+    cudaEvent_t mstage_ready = nullptr;
+    cudaEvent_t mstage_free = nullptr;
+    bool mstage_free_rec = false;
     // Persistent Q4_K int8-activation scratch (int8 codes + per-sub-block scales)
     // for the int8-TC GEMM, grown on demand and REUSED across calls. Allocating
     // this per call in the decode hot loop was what made the int8-activation path
@@ -956,6 +970,12 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     for (int i = 0; i < 8; ++i)
         if (s->side_slot_ev[i]) cudaEventDestroy(s->side_slot_ev[i]);
     if (s->side) cudaStreamDestroy(s->side);
+    if (s->hfork_ev0) cudaEventDestroy(s->hfork_ev0);
+    if (s->hfork_ev1) cudaEventDestroy(s->hfork_ev1);
+    if (s->hfork) cudaStreamDestroy(s->hfork);
+    if (s->mstage_ready) cudaEventDestroy(s->mstage_ready);
+    if (s->mstage_free) cudaEventDestroy(s->mstage_free);
+    if (s->mstage) cudaStreamDestroy(s->mstage);
     cudaStreamDestroy(s->stream);
     delete s;
 }
@@ -16509,6 +16529,235 @@ extern "C" int rsl_cuda_moe_step_down(rsl_cuda_stream *s, int kind, const void *
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_down");
+}
+
+// ---------- Decode step: a MoE layer whose routed experts run on the HOST ----------
+// A model larger than the GPU keeps some layers' experts in host memory. The decode step
+// graph still takes those layers: after the device router the capture forks onto
+// `hfork`, which copies the normed row `x` and the picks into page-locked `io`, runs the
+// host function (it computes the picked experts on the CPU and writes their weighted sum
+// after the picks) and copies that sum back to `y`; meanwhile the main stream runs the
+// shared expert. rsl_cuda_moe_host_end joins the fork and adds `y` (+ the scaled shared
+// output) into the residual. One graph launch a token still covers every layer.
+// io layout (floats): x [d] | picks [n_pick] | y [d].
+
+// The fork stream and its events; outside any capture (stream creation is not a stream
+// operation). 0 on success.
+extern "C" int rsl_cuda_moe_host_ensure(rsl_cuda_stream *s) {
+    if (!s) return -1;
+    cudaSetDevice(s->device);
+    if (!s->hfork && cudaStreamCreateWithFlags(&s->hfork, cudaStreamNonBlocking) != cudaSuccess) {
+        s->hfork = nullptr;
+        return -1;
+    }
+    if (!s->hfork_ev0 &&
+        cudaEventCreateWithFlags(&s->hfork_ev0, cudaEventDisableTiming) != cudaSuccess) {
+        s->hfork_ev0 = nullptr;
+        return -1;
+    }
+    if (!s->hfork_ev1 &&
+        cudaEventCreateWithFlags(&s->hfork_ev1, cudaEventDisableTiming) != cudaSuccess) {
+        s->hfork_ev1 = nullptr;
+        return -1;
+    }
+    return 0;
+}
+
+extern "C" int rsl_cuda_moe_host_begin(rsl_cuda_stream *s, float *io, const float *x,
+                                       const void *picks, int d, int n_pick,
+                                       void (*fn)(void *), void *data, float *y) {
+    if (!s || !s->hfork || !s->hfork_ev0 || !s->hfork_ev1 || !io || !x || !picks || !fn ||
+        !y || d <= 0 || n_pick <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    if (cudaEventRecord(s->hfork_ev0, s->stream) != cudaSuccess ||
+        cudaStreamWaitEvent(s->hfork, s->hfork_ev0, 0) != cudaSuccess ||
+        cudaMemcpyAsync(io, x, (size_t)d * 4, cudaMemcpyDeviceToHost, s->hfork) != cudaSuccess ||
+        cudaMemcpyAsync(io + d, picks, (size_t)n_pick * 4, cudaMemcpyDeviceToHost, s->hfork) !=
+            cudaSuccess ||
+        cudaLaunchHostFunc(s->hfork, (cudaHostFn_t)fn, data) != cudaSuccess ||
+        cudaMemcpyAsync(y, io + d + n_pick, (size_t)d * 4, cudaMemcpyHostToDevice, s->hfork) !=
+            cudaSuccess ||
+        cudaEventRecord(s->hfork_ev1, s->hfork) != cudaSuccess)
+    {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// hidden[i] += y[i] + (shared_out ? (shared_scale ? *shared_scale : 1) * shared_out[i] : 0)
+__global__ void moe_host_combine_kernel(float *__restrict__ hidden, const float *__restrict__ y,
+                                        const float *__restrict__ shared_out,
+                                        const float *__restrict__ shared_scale, int d) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    float v = y[i];
+    if (shared_out) v += (shared_scale ? shared_scale[0] : 1.0f) * shared_out[i];
+    hidden[i] += v;
+}
+
+extern "C" int rsl_cuda_moe_host_end(rsl_cuda_stream *s, float *hidden, const float *y,
+                                     const float *shared_out, const float *shared_scale, int d) {
+    if (!s || !s->hfork_ev1 || !hidden || !y || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    if (cudaStreamWaitEvent(s->stream, s->hfork_ev1, 0) != cudaSuccess) return -1;
+    moe_host_combine_kernel<<<(unsigned)((d + 255) / 256), 256, 0, s->stream>>>(
+        hidden, y, shared_out, shared_scale, d);
+    return rsl_cuda_check("rsl_cuda_moe_host_end");
+}
+
+// ---------- MoE expert streaming: the prefill of a host-expert layer ----------
+// A long prefill chunk runs a host-expert layer's experts on the GPU anyway: its expert
+// tensors are copied into ONE staging buffer on a copy stream of their own while the
+// layer's attention runs, and the grouped expert GEMMs read them there (a 512-token chunk
+// routes ~2000 picks over every expert: streaming the layer's weights once beats the CPU
+// GEMMs by far). A layer's copy waits for the previous staged layer's GEMMs
+// (`mstage_free`), its GEMMs for its copy (`mstage_ready`). The host ranges are page-
+// locked at load (rsl_cuda_host_register), so the copies run at the full PCIe rate and
+// never hold up the host; unregistered (pageable) sources still work, slower.
+
+// Page-lock a host range for asynchronous H2D. Read-only first: a mapped GGUF's pages are
+// read-only, and without the flag the driver pins them writable (which fails there).
+// 0 = registered (the caller unregisters it), 1 = some of it already is (leave it),
+// -1 = failed.
+extern "C" int rsl_cuda_host_register(void *p, unsigned long long bytes) {
+    if (!p || bytes == 0) return -1;
+    cudaError_t e = cudaHostRegister(p, (size_t)bytes,
+                                     cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    if (e != cudaSuccess && e != cudaErrorHostMemoryAlreadyRegistered) {
+        cudaGetLastError();
+        e = cudaHostRegister(p, (size_t)bytes, cudaHostRegisterPortable);
+    }
+    if (e == cudaErrorHostMemoryAlreadyRegistered) {
+        cudaGetLastError();
+        return 1;
+    }
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+extern "C" int rsl_cuda_host_unregister(void *p) {
+    if (!p) return -1;
+    if (cudaHostUnregister(p) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// The copy stream and its two events (before any other thread uses them). 0 on success.
+extern "C" int rsl_cuda_moe_stage_ensure(rsl_cuda_stream *s) {
+    if (!s) return -1;
+    cudaSetDevice(s->device);
+    if (!s->mstage &&
+        cudaStreamCreateWithFlags(&s->mstage, cudaStreamNonBlocking) != cudaSuccess) {
+        s->mstage = nullptr;
+        cudaGetLastError();
+        return -1;
+    }
+    if (!s->mstage_ready &&
+        cudaEventCreateWithFlags(&s->mstage_ready, cudaEventDisableTiming) != cudaSuccess) {
+        s->mstage_ready = nullptr;
+        cudaGetLastError();
+        return -1;
+    }
+    if (!s->mstage_free &&
+        cudaEventCreateWithFlags(&s->mstage_free, cudaEventDisableTiming) != cudaSuccess) {
+        s->mstage_free = nullptr;
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// The copy stream waits for the staging buffer's last reader (none recorded yet: nothing).
+extern "C" int rsl_cuda_moe_stage_wait_free(rsl_cuda_stream *s) {
+    if (!s || !s->mstage) return -1;
+    cudaSetDevice(s->device);
+    if (s->mstage_free_rec && cudaStreamWaitEvent(s->mstage, s->mstage_free, 0) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// One host -> staging copy on the copy stream; `ev` (optional) recorded after it — a bounce
+// slot's reuse fence.
+extern "C" int rsl_cuda_moe_stage_chunk(rsl_cuda_stream *s, void *dst, const void *src,
+                                        unsigned long long bytes, void *ev) {
+    if (!s || !s->mstage || !dst || !src) return -1;
+    cudaSetDevice(s->device);
+    if (cudaMemcpyAsync(dst, src, (size_t)bytes, cudaMemcpyHostToDevice, s->mstage) !=
+            cudaSuccess ||
+        (ev && cudaEventRecord((cudaEvent_t)ev, s->mstage) != cudaSuccess)) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// The job's copies are queued: `mstage_ready` after them.
+extern "C" int rsl_cuda_moe_stage_mark_ready(rsl_cuda_stream *s) {
+    if (!s || !s->mstage || !s->mstage_ready) return -1;
+    cudaSetDevice(s->device);
+    if (cudaEventRecord(s->mstage_ready, s->mstage) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// Block the calling thread until the work before `e`'s last record is done.
+extern "C" int rsl_cuda_event_sync(void *e) {
+    if (!e) return -1;
+    return cudaEventSynchronize((cudaEvent_t)e) == cudaSuccess ? 0 : -1;
+}
+
+// Queue `n` host -> staging copies on the copy stream, behind the buffer's last reader —
+// the sources page-locked (rsl_cuda_host_register), so the copies are truly asynchronous.
+extern "C" int rsl_cuda_moe_stage_copy(rsl_cuda_stream *s, void *const *dst,
+                                       const void *const *src, const unsigned long long *bytes,
+                                       int n) {
+    if (!s || !dst || !src || !bytes || n <= 0) return -1;
+    if (rsl_cuda_moe_stage_ensure(s) != 0 || rsl_cuda_moe_stage_wait_free(s) != 0) return -1;
+    for (int i = 0; i < n; ++i)
+        if (rsl_cuda_moe_stage_chunk(s, dst[i], src[i], bytes[i], nullptr) != 0) return -1;
+    return rsl_cuda_moe_stage_mark_ready(s);
+}
+
+// The main stream waits for the last queued staging copy.
+extern "C" int rsl_cuda_moe_stage_wait(rsl_cuda_stream *s) {
+    if (!s || !s->mstage_ready) return -1;
+    cudaSetDevice(s->device);
+    if (cudaStreamWaitEvent(s->stream, s->mstage_ready, 0) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+// Everything queued on the main stream so far is the staging buffer's last reader.
+extern "C" int rsl_cuda_moe_stage_release(rsl_cuda_stream *s) {
+    if (!s || !s->mstage_free) return -1;
+    cudaSetDevice(s->device);
+    if (cudaEventRecord(s->mstage_free, s->stream) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    s->mstage_free_rec = true;
+    return 0;
+}
+
+// The copy stream drained (before the staging buffer is freed or reallocated).
+extern "C" int rsl_cuda_moe_stage_sync(rsl_cuda_stream *s) {
+    if (!s) return -1;
+    if (!s->mstage) return 0;
+    cudaSetDevice(s->device);
+    return cudaStreamSynchronize(s->mstage) == cudaSuccess ? 0 : -1;
 }
 
 // ---------- MoE prefill: expert-sorted gather + pick-order combine ----------

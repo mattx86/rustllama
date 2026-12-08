@@ -1350,6 +1350,118 @@ pub fn moe_ffn_chunk_into(
     );
 }
 
+thread_local! {
+    /// [`moe_routed_host`]'s gate / up / product / down scratch (the CUDA callback
+    /// thread's own).
+    static HOST_EXPERT_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// One token's routed experts on the CPU: `y = sum_j wts[j] * expert_ids[j](x)` in pick
+/// order — the decode step graph's host hook for a layer whose experts stay in host
+/// memory (a MoE model larger than the GPU;
+/// [`crate::llama_arch::LlamaModel::moe_host_expert_layer`]). The router ran on the device. Pure CPU kernels (it runs on a CUDA driver thread,
+/// which must not call into CUDA): each pair of experts' gate + up is one four-matrix
+/// call over one quantized `x` where the W·A8 kernels take them. `false` on a bad pick.
+pub fn moe_routed_host(
+    block: &LlamaMoeBlockWeights,
+    x: &[f32],
+    ids: &[i32],
+    wts: &[f32],
+    d_model: usize,
+    d_ff: usize,
+    y: &mut [f32],
+) -> bool {
+    let n_exp = block
+        .gate_per_expert
+        .len()
+        .min(block.up_per_expert.len())
+        .min(block.down_per_expert.len());
+    let top_k = ids.len();
+    if x.len() != d_model
+        || y.len() != d_model
+        || wts.len() != top_k
+        || ids.iter().any(|&e| e < 0 || e as usize >= n_exp)
+    {
+        return false;
+    }
+    HOST_EXPERT_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let (gate, up, act, down) = &mut *s;
+        gate.resize(top_k * d_ff, 0.0);
+        up.resize(top_k * d_ff, 0.0);
+        act.resize(top_k * d_ff, 0.0);
+        down.resize(d_model, 0.0);
+        // gate / up, two experts (four matrices over the same x) a call.
+        let mut j = 0;
+        while j < top_k {
+            let n = (top_k - j).min(2);
+            let (g, u) = (
+                &mut gate[j * d_ff..(j + n) * d_ff],
+                &mut up[j * d_ff..(j + n) * d_ff],
+            );
+            let e0 = ids[j] as usize;
+            let multi = if n == 2 {
+                let e1 = ids[j + 1] as usize;
+                let (g0, g1) = g.split_at_mut(d_ff);
+                let (u0, u1) = u.split_at_mut(d_ff);
+                k::matvec_tensors_multi(
+                    &[
+                        &block.gate_per_expert[e0],
+                        &block.up_per_expert[e0],
+                        &block.gate_per_expert[e1],
+                        &block.up_per_expert[e1],
+                    ],
+                    x,
+                    &mut [g0, u0, g1, u1],
+                    &[d_ff; 4],
+                    d_model,
+                )
+            } else {
+                k::matvec_tensors_multi(
+                    &[&block.gate_per_expert[e0], &block.up_per_expert[e0]],
+                    x,
+                    &mut [&mut g[..d_ff], &mut u[..d_ff]],
+                    &[d_ff; 2],
+                    d_model,
+                )
+            };
+            if !multi {
+                for i in 0..n {
+                    let e = ids[j + i] as usize;
+                    let r = i * d_ff..(i + 1) * d_ff;
+                    k::matvec_tensor(
+                        &block.gate_per_expert[e],
+                        x,
+                        &mut g[r.clone()],
+                        d_ff,
+                        d_model,
+                    );
+                    k::matvec_tensor(&block.up_per_expert[e], x, &mut u[r], d_ff, d_model);
+                }
+            }
+            j += n;
+        }
+        k::silu_mul_f32(gate, up, act);
+        y.fill(0.0);
+        for j in 0..top_k {
+            let e = ids[j] as usize;
+            k::matvec_tensor(
+                &block.down_per_expert[e],
+                &act[j * d_ff..(j + 1) * d_ff],
+                down,
+                d_model,
+                d_ff,
+            );
+            let w = wts[j];
+            for (o, v) in y.iter_mut().zip(down.iter()) {
+                *o += w * v;
+            }
+        }
+    });
+    true
+}
+
 /// Whether a batched prefill takes [`moe_ffn_chunk_into`] for `block`: the experts
 /// are host tensors the batched dispatch can upload (not promoted into the VRAM
 /// tier, whose grouped device path is per token; not EP-owned), and neither layer

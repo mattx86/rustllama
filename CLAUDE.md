@@ -1453,7 +1453,52 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   with the autotuner's 100%-coherence-gated q4_0 KV). (Removed env var:
   `RUSTLLAMA_MOE_VRAM_EXPERT_MB` — the tier is unconditional now.) Skipped under
   a ≥2-GPU pipeline split: the stages hold every expert of their layers already,
-  and the tier's promotion would land on GPU 0 alone.
+  and the tier's promotion would land on GPU 0 alone. On ONE CUDA GPU the expert
+  placement below takes its place.
+- `RUSTLLAMA_MOE_DEVICE_PLAN=0` — put a MoE model on ONE CUDA GPU through the managed
+  tier above again (default there, not under a ≥2-GPU pipeline split or expert-parallel
+  mode: **MoE expert placement**, `plan_moe_host_experts` in the engine). Every layer
+  runs on the GPU — serve and `model bench` put all of them there, LM head included
+  (`accel::moe_device_plan`) — and the routed experts of as many layers as fit are plain
+  device weights in the weight arena: free VRAM − every non-expert weight − the K/V
+  mirror − a 512 MiB working reserve (`RUSTLLAMA_MOE_DEVICE_RESERVE_MB`) − one layer's
+  staging buffer once any layer stays on the host. The LAST layers get the GPU; a prefix
+  keeps its experts in host RAM (`RUSTLLAMA_MOE_HOST_LAYERS=<n>` pins it). Why: the
+  managed tier put experts in managed memory the decode step graph cannot read, so a
+  model one layer too big ran EVERY MoE layer on the per-token host path (Qwen1.5-MoE
+  Q4_K_M, 9.5 GB, on an 8 GB RTX 3070 Ti: 15 tok/s decode, 53 tok/s prefill).
+  DECODE: a host layer stays inside the step graph — after the device router the
+  capture forks onto a second stream that copies the normed row + picks down, runs the
+  CPU W8A8 experts as a HOST NODE (`cudaLaunchHostFunc`, `moe::moe_routed_host`) and
+  copies their sum back while the main stream runs the shared expert; one graph launch
+  a token still. PREFILL: a host layer's chunk of at least `RUSTLLAMA_MOE_STREAM_MIN_ROWS`
+  rows (default 64; 0 = always, a huge value = never) STREAMS the layer's experts: the
+  device prefill block queues the copy of its gate / up / down expert tensors into ONE
+  staging buffer before its attention (`StepMoe::host` means "staged" in prefill;
+  `moe_stage_begin`), the grouped device-sorted expert GEMMs read them through a staged
+  pointer table, and the next layer's copy waits on the buffer's free event. A shorter
+  chunk runs attention in the block and the experts on the CPU after it (64 is where
+  the two broke even: pp64 200 vs 192 tok/s). **GOTCHA (GeForce):** no read-only
+  `cudaHostRegister` (`cudaDevAttrHostRegisterReadOnlySupported` = 0), and a plain
+  register of the GGUF's read-only mapping fails (invalid argument) — so the copies go
+  through `MoeStager`: a thread + helpers memcpy each layer's experts into a 3 x 4 MB
+  page-locked ring, each slot's DMA fenced by its own event
+  (`RUSTLLAMA_MOE_STAGE_THREADS`, default 3, the copying threads — 2 / 3 / 4: pp512 1440
+  / 1432 / 1411, pp2048 2476 / 2525 / 2501); where registration succeeds
+  (`HostRegistration`) the DMA reads the mapped weights directly. H2D measured ~7 GB/s
+  pageable, ~10.5 through the ring, 12 pinned. Qwen1.5-MoE Q4_K_M on one RTX 3070 Ti, 9
+  of 24 layers' experts on the host, ctx 4096 (`--repeats 3`): pp512 307 (CPU experts)
+  -> 1039 (pageable copies) -> ~1430 tok/s, pp2048 ~2520, decode 77 (llama.cpp `-ncmoe
+  9`: 1009 / 76.2; `-ncmoe 8` 1113 / 81.7 at llama-bench's small context); host anon
+  ~270 MB (llama.cpp 373 — the host experts stay file-backed in both). Greedy text
+  identical streamed vs CPU experts. The plan is PER MODEL (`LlamaModel::
+  set_moe_host_experts` / `moe_host_expert_layer`; the engine reports it as
+  `moe_expert_placement`): its host experts are registered with the dispatch by ADDRESS
+  (`accel::MoeHostExperts`, read by `weight_forced_to_cpu` — two loaded models share
+  tensor names), and each model holds a claim on the one staging buffer
+  (`accel::MoeStageClaim`: sized to the largest live claim, freed with the last), so a
+  second model loaded beside it leaves its placement alone. **GOTCHA:** `model bench` has
+  no warmup run — at `--repeats 2` the median held run 1's weight upload; use 3.
 - `RUSTLLAMA_DEV_STEP_MOE=0|1` — keep MoE layers off / force them onto the CUDA
   whole-decode-step graph (default: the `step:moe` verdict, fail-closed). A MoE
   layer runs in the step graph as router + top-k ON THE DEVICE (CPU semantics:

@@ -1470,6 +1470,49 @@ extern "C" {
         d_model: c_int,
         d_ff: c_int,
     ) -> c_int;
+    fn rsl_cuda_moe_host_ensure(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_moe_host_begin(
+        s: *mut RslCudaStreamRaw,
+        io: *mut f32,
+        x: *const f32,
+        picks: *const c_void,
+        d: c_int,
+        n_pick: c_int,
+        func: unsafe extern "C" fn(*mut c_void),
+        data: *mut c_void,
+        y: *mut f32,
+    ) -> c_int;
+    fn rsl_cuda_moe_host_end(
+        s: *mut RslCudaStreamRaw,
+        hidden: *mut f32,
+        y: *const f32,
+        shared_out: *const f32,
+        shared_scale: *const f32,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_host_register(p: *mut c_void, bytes: u64) -> c_int;
+    fn rsl_cuda_host_unregister(p: *mut c_void) -> c_int;
+    fn rsl_cuda_moe_stage_copy(
+        s: *mut RslCudaStreamRaw,
+        dst: *const *mut c_void,
+        src: *const *const c_void,
+        bytes: *const u64,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_moe_stage_wait(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_moe_stage_release(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_moe_stage_sync(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_moe_stage_ensure(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_moe_stage_wait_free(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_moe_stage_chunk(
+        s: *mut RslCudaStreamRaw,
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: u64,
+        ev: *mut c_void,
+    ) -> c_int;
+    fn rsl_cuda_moe_stage_mark_ready(s: *mut RslCudaStreamRaw) -> c_int;
+    fn rsl_cuda_event_sync(e: *mut c_void) -> c_int;
     fn rsl_cuda_embedding_lookup_f32(
         s: *mut RslCudaStreamRaw,
         table: *const f32,
@@ -4228,6 +4271,339 @@ impl Drop for PinnedBuf {
     fn drop(&mut self) {
         // SAFETY: allocated by rsl_cuda_host_alloc, freed once.
         unsafe { rsl_cuda_host_free(self.ptr) };
+    }
+}
+
+/// Host memory page-locked in place (`cudaHostRegister`, read-only where the driver can)
+/// so the GPU's copy engine reads it directly: a host-expert MoE layer's expert tensors,
+/// streamed to the device on every long prefill chunk. Unregistered on drop — which must
+/// come before the memory goes (an unmapped file view): the owner holds it next to the
+/// tensors, declared ahead of them.
+pub struct HostRegistration {
+    ptr: usize,
+    len: usize,
+}
+
+impl HostRegistration {
+    /// Page-lock the whole pages covering each `(address, length)` range: ranges are
+    /// widened to 4 KiB pages and merged (the driver refuses a page registered twice),
+    /// then registered one merged range at a time. All or nothing: where the driver
+    /// refuses one (a read-only file mapping on a GPU without read-only registration),
+    /// the rest are let go too and the result is empty.
+    pub fn register_ranges(ranges: &[(usize, usize)]) -> Vec<HostRegistration> {
+        const PAGE: usize = 4096;
+        let mut v: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter(|r| r.1 > 0)
+            .map(|&(p, n)| (p & !(PAGE - 1), (p + n + PAGE - 1) & !(PAGE - 1)))
+            .collect();
+        v.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in v {
+            match merged.last_mut() {
+                Some(m) if a <= m.1 => m.1 = m.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        let mut out = Vec::with_capacity(merged.len());
+        for (a, b) in merged {
+            // SAFETY: FFI; the range is live host memory the caller owns (see the type's
+            // doc), page-locked read-only or refused.
+            if unsafe { rsl_cuda_host_register(a as *mut c_void, (b - a) as u64) } != 0 {
+                return Vec::new(); // `out` unregisters as it drops
+            }
+            out.push(HostRegistration { ptr: a, len: b - a });
+        }
+        out
+    }
+
+    /// Bytes this registration page-locks.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether it covers nothing (never, for a constructed one).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for HostRegistration {
+    fn drop(&mut self) {
+        // SAFETY: registered by `register_ranges` at this address, unregistered once.
+        unsafe { rsl_cuda_host_unregister(self.ptr as *mut c_void) };
+    }
+}
+
+/// Byte-range copies split across helper threads and the caller (the MoE stager's bounce
+/// copies). Threads of its own, like [`CopyCrew`]'s: the copies run while a forward on
+/// the rayon pool waits for them.
+struct ByteCrew {
+    tx: Vec<std::sync::mpsc::Sender<(usize, usize, usize)>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl ByteCrew {
+    fn spawn(n: usize) -> Self {
+        let (dtx, done) = std::sync::mpsc::channel::<()>();
+        let mut tx = Vec::with_capacity(n);
+        for i in 0..n {
+            let (t, r) = std::sync::mpsc::channel::<(usize, usize, usize)>();
+            let d = dtx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("rsl-moe-stage{i}"))
+                .spawn(move || {
+                    // Exits when the stager (the only sender) is dropped.
+                    while let Ok((dst, src, n)) = r.recv() {
+                        // SAFETY: the stager waits for this slice before it reuses either side.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n)
+                        };
+                        if d.send(()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                tx.push(t);
+            }
+        }
+        Self { tx, done }
+    }
+
+    /// Copy `n` bytes `src` -> `dst`, cut on 64-byte lines across the crew and the caller.
+    ///
+    /// # Safety
+    /// Both ranges are valid for `n` bytes, disjoint, and untouched by others until return.
+    unsafe fn copy(&self, dst: usize, src: usize, n: usize) {
+        let parts = self.tx.len() + 1;
+        let per = (n.div_ceil(parts) + 63) & !63;
+        let mut sent = 0usize;
+        let mut off = per.min(n); // the caller takes the first slice
+        for t in &self.tx {
+            if off >= n {
+                break;
+            }
+            let len = per.min(n - off);
+            match t.send((dst + off, src + off, len)) {
+                Ok(()) => sent += 1,
+                Err(e) => unsafe {
+                    let (d, s, l) = e.0;
+                    std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, l)
+                },
+            }
+            off += len;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, per.min(n)) };
+        for _ in 0..sent {
+            let _ = self.done.recv();
+        }
+    }
+}
+
+/// One host-expert layer's copy into the staging buffer: `(device dst, host src, bytes)`.
+struct StageJob {
+    seq: u64,
+    segs: Vec<(usize, usize, usize)>,
+}
+
+/// What the stager and the prefill block tell each other: the last job whose copies are
+/// all queued (`done`; `failed` = the last that failed), and the last whose readers are
+/// queued on the main stream (`released` — the next job's copies wait for its event).
+#[derive(Default)]
+struct StageSt {
+    done: u64,
+    failed: u64,
+    released: u64,
+}
+
+/// The prefill's MoE expert stager for host memory the driver cannot page-lock in place
+/// (a read-only file mapping on a GPU without read-only registration — every GeForce
+/// here): a thread that copies each job's bytes, with its crew, into a small page-locked
+/// ring and queues each slot's DMA into the staging buffer as soon as it is full, the
+/// slot reused once its DMA is done. A pageable copy goes through the driver's own
+/// staging, one thread, and holds up the calling thread for all of it (7 GB/s on the
+/// Broadwell box); this ring ran 10.5-11 GB/s (4 MB slots — small enough that the DMA
+/// reads them from the LLC — and four copying threads; pinned memory runs 12 GB/s).
+struct MoeStager {
+    tx: Option<std::sync::mpsc::Sender<StageJob>>,
+    sh: std::sync::Arc<(std::sync::Mutex<StageSt>, std::sync::Condvar)>,
+    th: Option<std::thread::JoinHandle<()>>,
+    seq: u64,
+}
+
+/// Bytes a bounce slot holds, and the slots.
+const STAGE_SLOT_BYTES: usize = 4 << 20;
+const STAGE_SLOTS: usize = 3;
+
+/// Threads copying into the stager's ring, its own thread included
+/// (`RUSTLLAMA_MOE_STAGE_THREADS`, default 3). A memcpy from the page cache saturated at
+/// four on the 10-core Broadwell (15.9 GB/s), but the copies run beside the prefill's
+/// own host work: Qwen1.5-MoE with 9 host layers, interleaved medians, 2 / 3 / 4 threads,
+/// pp512 1440 / 1432 / 1411 tok/s, pp2048 2476 / 2525 / 2501.
+fn moe_stage_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("RUSTLLAMA_MOE_STAGE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3usize)
+            .clamp(1, 16)
+    })
+}
+
+impl MoeStager {
+    /// A stager for `stream` (its copy stream and events created already). `None` where the
+    /// thread or the page-locked ring cannot be had.
+    fn spawn(stream: *mut RslCudaStreamRaw) -> Option<Self> {
+        let mut ring: Vec<Option<PinnedBuf>> = (0..STAGE_SLOTS).map(|_| None).collect();
+        let mut slots = [0usize; STAGE_SLOTS];
+        for (slot, buf) in slots.iter_mut().zip(ring.iter_mut()) {
+            *slot = PinnedBuf::ensure(buf, STAGE_SLOT_BYTES)? as usize;
+        }
+        // The slots' DMA fences, created on the stream's device (the caller set it).
+        let mut evs = [0usize; STAGE_SLOTS];
+        for i in 0..STAGE_SLOTS {
+            // SAFETY: FFI; a null event is checked.
+            let e = unsafe { rsl_cuda_event_create() };
+            if e.is_null() {
+                for &e in &evs[..i] {
+                    // SAFETY: created above, destroyed once.
+                    unsafe { rsl_cuda_event_destroy(e as *mut c_void) };
+                }
+                return None;
+            }
+            evs[i] = e as usize;
+        }
+        let sh = std::sync::Arc::new((
+            std::sync::Mutex::new(StageSt::default()),
+            std::sync::Condvar::new(),
+        ));
+        let (tx, rx) = std::sync::mpsc::channel::<StageJob>();
+        let sh2 = sh.clone();
+        let stream = stream as usize;
+        let th = std::thread::Builder::new()
+            .name("rsl-moe-stager".into())
+            .spawn(move || {
+                let crew = ByteCrew::spawn(moe_stage_threads() - 1);
+                let _ring = ring; // the slots live as long as the thread
+                let s = stream as *mut RslCudaStreamRaw;
+                let mut used = [false; STAGE_SLOTS];
+                let mut k = 0usize;
+                while let Ok(job) = rx.recv() {
+                    let mut ok = true;
+                    let mut after_free = false;
+                    'job: for &(dst, src, len) in &job.segs {
+                        let mut off = 0usize;
+                        while off < len {
+                            let n = STAGE_SLOT_BYTES.min(len - off);
+                            // SAFETY: FFI; the slot's last DMA must be done before its reuse.
+                            if used[k] && unsafe { rsl_cuda_event_sync(evs[k] as *mut c_void) } != 0
+                            {
+                                ok = false;
+                                break 'job;
+                            }
+                            // SAFETY: the slot holds STAGE_SLOT_BYTES >= n, no DMA reads it
+                            // (synced above); the source is the job's live host tensor.
+                            unsafe { crew.copy(slots[k], src + off, n) };
+                            if !after_free {
+                                // The previous job's readers must be queued (their event
+                                // recorded) before this job's copies may wait on it.
+                                let (m, cv) = &*sh2;
+                                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                                while g.released + 1 < job.seq {
+                                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                                }
+                                drop(g);
+                                // SAFETY: FFI on the owner's live stream (it outlives us).
+                                if unsafe { rsl_cuda_moe_stage_wait_free(s) } != 0 {
+                                    ok = false;
+                                    break 'job;
+                                }
+                                after_free = true;
+                            }
+                            // SAFETY: inside the staging buffer (the owner checked the job);
+                            // the slot is not rewritten before `evs[k]`.
+                            if unsafe {
+                                rsl_cuda_moe_stage_chunk(
+                                    s,
+                                    (dst + off) as *mut c_void,
+                                    slots[k] as *const c_void,
+                                    n as u64,
+                                    evs[k] as *mut c_void,
+                                )
+                            } != 0
+                            {
+                                ok = false;
+                                break 'job;
+                            }
+                            used[k] = true;
+                            k = (k + 1) % STAGE_SLOTS;
+                            off += n;
+                        }
+                    }
+                    // SAFETY: FFI on the owner's live stream.
+                    ok = ok && unsafe { rsl_cuda_moe_stage_mark_ready(s) } == 0;
+                    let (m, cv) = &*sh2;
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    g.done = job.seq;
+                    if !ok {
+                        g.failed = job.seq;
+                    }
+                    cv.notify_all();
+                }
+                for (i, &e) in evs.iter().enumerate() {
+                    if used[i] {
+                        unsafe { rsl_cuda_event_sync(e as *mut c_void) };
+                    }
+                    unsafe { rsl_cuda_event_destroy(e as *mut c_void) };
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            sh,
+            th: Some(th),
+            seq: 0,
+        })
+    }
+
+    /// Queue a job; its sequence number, or `None` when the thread is gone.
+    fn submit(&mut self, segs: Vec<(usize, usize, usize)>) -> Option<u64> {
+        let seq = self.seq + 1;
+        self.tx.as_ref()?.send(StageJob { seq, segs }).ok()?;
+        self.seq = seq;
+        Some(seq)
+    }
+
+    /// Block until job `seq`'s copies are all queued; whether they were.
+    fn wait_queued(&self, seq: u64) -> bool {
+        let (m, cv) = &*self.sh;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        while g.done < seq {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.failed != seq
+    }
+
+    /// Job `seq`'s readers are queued (the main stream's free event recorded after them).
+    fn release(&self, seq: u64) {
+        let (m, cv) = &*self.sh;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.released = g.released.max(seq);
+        cv.notify_all();
+    }
+}
+
+impl Drop for MoeStager {
+    fn drop(&mut self) {
+        // Every job it was handed runs to its end first: the jobs read host tensors and
+        // write the staging buffer, which outlive this only until the caller moves on.
+        self.release(self.seq);
+        self.tx = None;
+        if let Some(t) = self.th.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -9549,6 +9925,13 @@ pub struct CudaMatvecCache {
     /// down matrix address (`3 * n_exp` pointers per MoE layer) the indexed expert
     /// kernels read through the device-side picks. Rebuilt on each capture.
     step_moe_table: Option<RawDevBuf>,
+    /// Decode step graph, host-expert MoE layers ([`StepMoe::host`]): the hook the
+    /// call in flight installs, every node argument the current exec names (rebuilt
+    /// with it), and the page-locked io slab they share (`x | picks | y`, one layer at a
+    /// time — the stream runs them in order).
+    step_host_hook: Box<HostMoeHook>,
+    step_host_nodes: Vec<Box<HostMoeNode>>,
+    step_host_io: Option<PinnedBuf>,
     /// MoE prefill FFN slab ([`Self::moe_ffn_prefill`]): rows, expert-sorted rows,
     /// gate / act / down scratch, the shared expert's output, the routing tables.
     moe_pf_slab: Option<RawDevBuf>,
@@ -9562,6 +9945,15 @@ pub struct CudaMatvecCache {
     /// were last resolved at, and their device copy, which the grouped launches index by
     /// expert id.
     moe_pf_tabs: HashMap<usize, (u64, Vec<u64>, Option<RawDevBuf>)>,
+    /// Prefill of a host-expert MoE layer ([`StepMoe::host`]): the staging buffer its
+    /// expert tensors are copied into (reserved at load, [`Self::reserve_moe_stage`]),
+    /// the layer (its down-experts key) whose copy the block in flight has queued with
+    /// its stager job (0 = a direct copy), whether the sources are page-locked (direct
+    /// copies) and else the stager that bounces them through a page-locked ring.
+    moe_stage: Option<RawDevBuf>,
+    moe_stage_queued: Option<(usize, u64)>,
+    moe_stage_direct: bool,
+    moe_stager: Option<MoeStager>,
     /// Bumped on every insert into / removal from `weights`: while it holds, every key
     /// still resolves to the same device buffer.
     weights_epoch: u64,
@@ -9856,6 +10248,84 @@ pub struct StepMoe<'a> {
     /// `[d_model]` f32: the shared expert is scaled by `sigmoid(shared_gate · x)`
     /// (Qwen2-MoE); `None` = unscaled.
     pub shared_gate: Option<(usize, &'a [u8])>,
+    /// `Some(layer)`: this layer's routed experts stay in HOST memory (a model larger
+    /// than the GPU) and the decode step runs them through the host hook
+    /// ([`HostMoeFn`]), handed `layer` (the model's layer index), the normed row and the
+    /// device-routed picks. The router and the shared expert still run on the device;
+    /// the expert tensors are never uploaded. Decode step only.
+    pub host: Option<u32>,
+}
+
+/// The decode step's host-expert hook ([`StepMoe::host`]): `(layer, x, ids, wts, y)`
+/// writes the picked experts' weighted sum `sum_j wts[j] * expert_ids[j](x)` into `y`
+/// (`[d_model]`), returning `false` on failure. It runs on a CUDA driver thread while
+/// the graph waits for it — it must not call into CUDA.
+pub type HostMoeFn<'a> = &'a (dyn Fn(u32, &[f32], &[i32], &[f32], &mut [f32]) -> bool + Sync);
+
+/// The hook of the decode step in flight, read by every host-expert node of its graph.
+/// Set for the duration of one [`CudaMatvecCache::decode_step_graph_f32`] call (it
+/// syncs the stream before clearing it), so the closure it points at outlives every
+/// node that reads it.
+struct HostMoeHook {
+    f: std::sync::Mutex<Option<HostMoeFnPtr>>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct HostMoeFnPtr(*const (dyn Fn(u32, &[f32], &[i32], &[f32], &mut [f32]) -> bool + Sync));
+// SAFETY: the closure is `Sync`; the pointer is only dereferenced while the call that
+// set it is blocked on the stream (see `HostMoeHook`).
+unsafe impl Send for HostMoeFnPtr {}
+
+/// One host-expert node's argument (a captured graph names its address, so it lives in a
+/// `Box` until the exec that holds it is gone): the hook, the page-locked io slab
+/// (`x [d] | picks [HOST_MOE_PICKS] | y [d]`), the layer and the shapes.
+struct HostMoeNode {
+    hook: *const HostMoeHook,
+    io: *mut f32,
+    layer: u32,
+    d_model: usize,
+    top_k: usize,
+}
+// SAFETY: plain addresses, read on the CUDA callback thread while the owner waits.
+unsafe impl Send for HostMoeNode {}
+
+/// Floats of the picks block a host-expert node copies down: ids `[16]` (as i32) then
+/// weights `[16]` — the step's MoE picks slot.
+const HOST_MOE_PICKS: usize = 32;
+
+/// The host function every host-expert node runs: calls the hook on the node's io slab.
+/// A failure (or a panic, caught here — it must not unwind into the driver) zeroes `y`
+/// and flags the hook; the step then reports failure and the caller redoes the token.
+unsafe extern "C" fn host_moe_trampoline(data: *mut c_void) {
+    // SAFETY: `data` is a live `HostMoeNode` (see its doc), its io slab sized for it.
+    let n = unsafe { &*(data as *const HostMoeNode) };
+    let hook = unsafe { &*n.hook };
+    let d = n.d_model;
+    let (x, ids, wts, y) = unsafe {
+        (
+            std::slice::from_raw_parts(n.io, d),
+            std::slice::from_raw_parts(n.io.add(d) as *const i32, n.top_k),
+            std::slice::from_raw_parts(n.io.add(d + 16), n.top_k),
+            std::slice::from_raw_parts_mut(n.io.add(d + HOST_MOE_PICKS), d),
+        )
+    };
+    let f = hook.f.lock().ok().and_then(|g| *g);
+    let ok = match f {
+        // SAFETY: set by the call in flight, which outlives this node (see HostMoeHook).
+        Some(HostMoeFnPtr(p)) => {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (*p)(n.layer, x, ids, wts, y)
+            }))
+            .unwrap_or(false)
+        }
+        None => false,
+    };
+    if !ok {
+        y.fill(0.0);
+        hook.failed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// The MoE prefill slab's regions, in f32 units, each 256-byte aligned (the gather
@@ -9951,6 +10421,37 @@ struct MoeDevTabs {
     gu: Option<(*const c_void, usize, *const c_void, usize)>,
 }
 
+/// Where a host-expert layer's gate / up / down expert tensors (`lens` bytes, `n_exp`
+/// experts each) sit in the MoE staging buffer — 256-aligned offsets — and the bytes it
+/// needs. `None` where an expert's slice is not a whole number of 16-byte lines (the
+/// grouped kernels load whole lines from each expert's base).
+fn moe_stage_offsets(lens: [usize; 3], n_exp: usize) -> Option<([usize; 3], usize)> {
+    if n_exp == 0
+        || lens
+            .iter()
+            .any(|&l| l == 0 || l % n_exp != 0 || (l / n_exp) % 16 != 0)
+    {
+        return None;
+    }
+    let al = |v: usize| (v + 255) & !255;
+    let o1 = al(lens[0]);
+    let o2 = al(o1 + lens[1]);
+    Some(([0, o1, o2], o2 + lens[2]))
+}
+
+fn moe_stage_layout(m: &StepMoe<'_>) -> Option<([usize; 3], usize)> {
+    moe_stage_offsets(
+        [m.gate_exps.2.len(), m.up_exps.2.len(), m.down_exps.2.len()],
+        m.routing.n_exp,
+    )
+}
+
+/// The staging bytes a host-expert layer with these gate / up / down expert tensor sizes
+/// needs ([`CudaMatvecCache::reserve_moe_stage`]); 0 = it cannot be staged.
+pub fn moe_stage_need(lens: [usize; 3], n_exp: usize) -> usize {
+    moe_stage_offsets(lens, n_exp).map_or(0, |(_, t)| t)
+}
+
 impl<'a> StepMoe<'a> {
     /// Expert `e`'s gate / up / down matrices as `(key, bytes)`: the slices of the whole
     /// tensors at its offset, keyed by their host address. That is the key the
@@ -9976,21 +10477,34 @@ impl<'a> StepMoe<'a> {
     /// one kind, block-aligned widths, whole expert tensors of the stated shape.
     fn fits(&self, d_model: usize) -> bool {
         let r = self.routing;
-        let (kg, ku, kd) = (self.gate_exps.0, self.up_exps.0, self.down_exps.0);
-        let ok_kind = |k: CudaPackedKind| moe_step_kind_code(k).is_some();
-        r.n_exp > 0
+        let common = r.n_exp > 0
             && r.top_k > 0
             && r.top_k <= 16
             && r.top_k <= r.n_exp
             && r.n_exp <= 1024
-            && ok_kind(kg)
+            && self.router.1.len() == r.n_exp * d_model * 4
+            && self.sel_bias.map_or(true, |b| b.1.len() == r.n_exp * 4)
+            && self.shared_gate.map_or(true, |g| g.1.len() == d_model * 4);
+        if self.host.is_some() {
+            // The decode step never puts the experts on the device: only the router and
+            // the shared expert.
+            return common;
+        }
+        common && self.experts_fit(d_model)
+    }
+
+    /// The expert tensors' part of [`Self::fits`]: supported kinds, gate/up of one kind,
+    /// block-aligned widths, whole tensors of the stated shape. The prefill of a
+    /// host-expert layer, which streams them to the device, needs it too.
+    fn experts_fit(&self, d_model: usize) -> bool {
+        let r = self.routing;
+        let (kg, ku, kd) = (self.gate_exps.0, self.up_exps.0, self.down_exps.0);
+        let ok_kind = |k: CudaPackedKind| moe_step_kind_code(k).is_some();
+        ok_kind(kg)
             && kg == ku
             && ok_kind(kd)
             && d_model % kg.k_alignment() == 0
             && self.d_ff % kd.k_alignment() == 0
-            && self.router.1.len() == r.n_exp * d_model * 4
-            && self.sel_bias.map_or(true, |b| b.1.len() == r.n_exp * 4)
-            && self.shared_gate.map_or(true, |g| g.1.len() == d_model * 4)
             && self.gate_exps.2.len() == r.n_exp * self.d_ff * kg.row_bytes(d_model)
             && self.up_exps.2.len() == self.gate_exps.2.len()
             && self.down_exps.2.len() == r.n_exp * d_model * kd.row_bytes(self.d_ff)
@@ -9999,8 +10513,12 @@ impl<'a> StepMoe<'a> {
     /// The activation-slab width this layer's FFN needs (the dense `d_ff` slot): the
     /// shared expert's gate/up/act and the picks' `top_k * d_ff` product.
     fn slab_width(&self) -> usize {
-        let routed = self.routing.top_k * self.d_ff;
-        routed.max(self.shared.map_or(0, |s| s.3))
+        let routed = if self.host.is_some() {
+            0
+        } else {
+            self.routing.top_k * self.d_ff
+        };
+        routed.max(self.shared.map_or(0, |s| s.3)).max(1)
     }
 }
 
@@ -10051,10 +10569,20 @@ impl CudaMatvecCache {
             step_kv_stage: None,
             step_kv_table: None,
             step_moe_table: None,
+            step_host_hook: Box::new(HostMoeHook {
+                f: std::sync::Mutex::new(None),
+                failed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            step_host_nodes: Vec::new(),
+            step_host_io: None,
             moe_pf_slab: None,
             moe_pf_ids: Vec::new(),
             moe_pf_picks: Vec::new(),
             moe_pf_tabs: HashMap::new(),
+            moe_stage: None,
+            moe_stage_queued: None,
+            moe_stage_direct: false,
+            moe_stager: None,
             weights_epoch: 0,
             step_wid_memo: None,
             step_kv_host: Vec::new(),
@@ -10321,6 +10849,9 @@ impl CudaMatvecCache {
         // The d_pos buffer is model-independent (a single int), but drop it so a
         // device reset leaves no dangling buffer; it's re-allocated on next use.
         self.d_pos = None;
+        // A staging copy left queued by a failed block is let go (the next load reserves
+        // its own staging buffer).
+        self.moe_stage_settle();
     }
 
     /// Free everything this cache holds on the device but its streams: the weights (as
@@ -10349,6 +10880,7 @@ impl CudaMatvecCache {
         self.step_moe_table = None;
         self.moe_pf_slab = None;
         self.moe_pf_tabs.clear();
+        self.free_moe_stage();
         self.prefill_act = None;
         self.prefill_kv_stage = [None, None];
         self.prefill_norms = None;
@@ -11943,12 +12475,18 @@ impl CudaMatvecCache {
                     ws.extend([(wg.1, wg.2.len()), (wu.1, wu.2.len()), (wd.1, wd.2.len())]);
                 }
                 (None, Some(m)) => {
-                    ws.extend([
-                        (m.router.0, m.router.1.len()),
-                        (m.gate_exps.1, m.gate_exps.2.len()),
-                        (m.up_exps.1, m.up_exps.2.len()),
-                        (m.down_exps.1, m.down_exps.2.len()),
-                    ]);
+                    ws.push((m.router.0, m.router.1.len()));
+                    if let Some(layer) = m.host {
+                        // Host experts: never uploaded; the layer's host role is part of
+                        // what the graph bakes.
+                        ws.push((usize::MAX, layer as usize));
+                    } else {
+                        ws.extend([
+                            (m.gate_exps.1, m.gate_exps.2.len()),
+                            (m.up_exps.1, m.up_exps.2.len()),
+                            (m.down_exps.1, m.down_exps.2.len()),
+                        ]);
+                    }
                     ws.extend(m.sel_bias.map(|(k, b)| (k, b.len())));
                     ws.extend(m.shared_gate.map(|(k, b)| (k, b.len())));
                     if let Some((sg, su, sd, _)) = m.shared {
@@ -11985,8 +12523,12 @@ impl CudaMatvecCache {
                 }
                 (None, Some(m)) => {
                     ws.push(m.router);
-                    for e in 0..m.routing.n_exp {
-                        ws.extend(m.expert_slices(e));
+                    if m.host.is_none() {
+                        for e in 0..m.routing.n_exp {
+                            ws.extend(m.expert_slices(e));
+                        }
+                    } else {
+                        id = mix(id, 0x686f_7374 ^ (m.host.unwrap_or(0) as u64) << 32);
                     }
                     ws.extend(m.sel_bias);
                     ws.extend(m.shared_gate);
@@ -13217,7 +13759,15 @@ impl CudaMatvecCache {
             // h_norm2 is only written when the FFN runs on the HOST.
             || (host_ffn && h_norm2.len() != n_new * d_model)
             || (dense_ffn.is_some() && moe.is_some())
-            || moe.is_some_and(|m| !m.fits(d_model))
+            // A host-expert layer streams its experts through the staging buffer
+            // (reserved at load); the caller passes `None` to run its FFN on the host.
+            || moe.is_some_and(|m| {
+                !m.fits(d_model)
+                    || (m.host.is_some()
+                        && (!m.experts_fit(d_model)
+                            || moe_stage_layout(m)
+                                .is_none_or(|(_, t)| t > self.moe_stage_bytes())))
+            })
             || qkv_bias.is_some_and(|(q, k, v)| q.len() != d_q || k.len() != d_kv || v.len() != d_kv)
             || k_cache.len() < d_kv * max_ctx
             || v_cache.len() < d_kv * max_ctx
@@ -13317,6 +13867,10 @@ impl CudaMatvecCache {
                 );
                 !Self::ensure_scratch(&mut self.moe_pf_slab, &self.stream, l.total * 4)
             })
+            // A host-expert layer's experts start on their way to the staging buffer
+            // now, behind the previous staged layer's GEMMs: the copy overlaps this
+            // layer's attention.
+            || moe.is_some_and(|m| m.host.is_some() && !self.moe_stage_begin(m))
         {
             return false;
         }
@@ -15239,6 +15793,104 @@ impl CudaMatvecCache {
         max_ctx: usize,
         rms_eps: f32,
     ) -> bool {
+        unsafe {
+            self.decode_step_graph_f32_host(
+                layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model, pos,
+                max_ctx, rms_eps, None,
+            )
+        }
+    }
+
+    /// [`Self::decode_step_graph_f32`] with layers whose routed experts run on the host
+    /// ([`StepMoe::host`]) through `host` — required when any layer has them. The
+    /// graph's host nodes call it while the stream runs; it is installed for this call
+    /// only (the stream is synced before it is cleared). A failed host call makes the
+    /// step fail with `hidden` as it came in.
+    ///
+    /// SAFETY: as [`Self::decode_step_graph_f32`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn decode_step_graph_f32_host(
+        &mut self,
+        layers: &[StepLayer],
+        hidden: &mut [f32],
+        k_caches: &mut [HostKv<'_>],
+        v_caches: &mut [HostKv<'_>],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        d_model: usize,
+        pos: usize,
+        max_ctx: usize,
+        rms_eps: f32,
+        host: Option<HostMoeFn<'_>>,
+    ) -> bool {
+        let any_host = layers
+            .iter()
+            .any(|l| l.moe.is_some_and(|m| m.host.is_some()));
+        if !any_host {
+            return unsafe {
+                self.decode_step_graph_f32_inner(
+                    layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model,
+                    pos, max_ctx, rms_eps,
+                )
+            };
+        }
+        let Some(f) = host else {
+            return false;
+        };
+        // SAFETY: lifetime erasure only — the pointer is cleared below, after the stream
+        // sync that waits for every node that may call it.
+        let fp = HostMoeFnPtr(unsafe {
+            std::mem::transmute::<
+                *const (dyn Fn(u32, &[f32], &[i32], &[f32], &mut [f32]) -> bool + Sync + '_),
+                *const (dyn Fn(u32, &[f32], &[i32], &[f32], &mut [f32]) -> bool + Sync + 'static),
+            >(f as *const _)
+        });
+        match self.step_host_hook.f.lock() {
+            Ok(mut g) => *g = Some(fp),
+            Err(_) => return false,
+        }
+        self.step_host_hook
+            .failed
+            .store(false, std::sync::atomic::Ordering::Release);
+        let saved = hidden.to_vec();
+        let ok = unsafe {
+            self.decode_step_graph_f32_inner(
+                layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model, pos,
+                max_ctx, rms_eps,
+            )
+        };
+        // Whatever way the step left, no node may still be running when the hook goes.
+        let synced = stream_sync(&self.stream);
+        if let Ok(mut g) = self.step_host_hook.f.lock() {
+            *g = None;
+        }
+        let failed = self
+            .step_host_hook
+            .failed
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if !ok || !synced || failed {
+            hidden.copy_from_slice(&saved);
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_step_graph_f32_inner(
+        &mut self,
+        layers: &[StepLayer],
+        hidden: &mut [f32],
+        k_caches: &mut [HostKv<'_>],
+        v_caches: &mut [HostKv<'_>],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        d_model: usize,
+        pos: usize,
+        max_ctx: usize,
+        rms_eps: f32,
+    ) -> bool {
         // The previous step's scatter reads `step_kv_host`, which this step refills.
         self.join_decode_drain();
         let mut dmark = phase_prof::host_mark(); // RUSTLLAMA_PHASE_PROFILE host buckets
@@ -15337,7 +15989,8 @@ impl CudaMatvecCache {
         // MOE_SMALL floats for a MoE layer's picks (ids | weights | shared scale); a
         // layer's norm block ends in its q|k|v biases when the model has them.
         const MOE_SMALL: usize = 64;
-        let act_bytes = (4 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff + MOE_SMALL) * 4;
+        // ... then `d_model` floats a host-expert layer's routed sum lands in.
+        let act_bytes = (5 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff + MOE_SMALL) * 4;
         let bias_floats = if has_bias { d_q + 2 * d_kv } else { 0 };
         let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2 + bias_floats;
         let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
@@ -15618,11 +16271,14 @@ impl CudaMatvecCache {
             // buffers `weights_id` identified, so they stay valid for the exec's life.
             type MoeTabs = (*const c_void, *const c_void, *const c_void);
             let mut moe_tabs: Vec<Option<MoeTabs>> = vec![None; n_layers];
-            if layers.iter().any(|l| l.moe.is_some()) {
+            if layers
+                .iter()
+                .any(|l| l.moe.is_some_and(|m| m.host.is_none()))
+            {
                 let mut tbl: Vec<u8> = Vec::new();
                 let mut offs: Vec<Option<(usize, usize)>> = vec![None; n_layers];
                 for (i, l) in layers.iter().enumerate() {
-                    let Some(m) = l.moe else {
+                    let Some(m) = l.moe.filter(|m| m.host.is_none()) else {
                         continue;
                     };
                     let n = m.routing.n_exp;
@@ -15653,6 +16309,33 @@ impl CudaMatvecCache {
                     }
                 }
             }
+
+            // Host-expert layers: the fork stream, the page-locked io slab and one node
+            // argument per layer. The previous exec names the old arguments, so it goes
+            // first (a failed capture leaves no exec; the next token captures again).
+            self.step_graph_exec = None;
+            self.step_graph_key = None;
+            self.step_host_nodes.clear();
+            let p_y = self
+                .attn_act
+                .as_ref()
+                .unwrap()
+                .f32_ptr_at(ffn_base + 3 * d_ff + MOE_SMALL);
+            let host_io: *mut f32 = if layers
+                .iter()
+                .any(|l| l.moe.is_some_and(|m| m.host.is_some()))
+            {
+                if unsafe { rsl_cuda_moe_host_ensure(self.stream.raw()) } != 0 {
+                    return false;
+                }
+                match PinnedBuf::ensure(&mut self.step_host_io, (2 * d_model + HOST_MOE_PICKS) * 4)
+                {
+                    Some(p) => p as *mut f32,
+                    None => return false,
+                }
+            } else {
+                std::ptr::null_mut()
+            };
 
             // ================= BEGIN CAPTURE (one for the whole step) =============
             if !graph_begin_capture(&self.stream) {
@@ -15710,6 +16393,23 @@ impl CudaMatvecCache {
                             self.issue_moe_ffn_dpos(
                                 &m, tabs, ph, phn2, po, p_gate, p_up, p_act, p_ids, p_wts,
                                 p_sscale, d_model,
+                            )
+                        };
+                } else if let Some((m, layer)) = l.moe.and_then(|m| m.host.map(|h| (m, h))) {
+                    let node = Box::new(HostMoeNode {
+                        hook: &*self.step_host_hook,
+                        io: host_io,
+                        layer,
+                        d_model,
+                        top_k: m.routing.top_k,
+                    });
+                    let np = &*node as *const HostMoeNode as *mut c_void;
+                    self.step_host_nodes.push(node);
+                    chain_ok = chain_ok
+                        && unsafe {
+                            self.issue_moe_ffn_host_dpos(
+                                &m, np, host_io, ph, phn2, po, p_gate, p_up, p_act, p_ids,
+                                p_sscale, p_y, d_model,
                             )
                         };
                 }
@@ -17010,6 +17710,112 @@ impl CudaMatvecCache {
         ok
     }
 
+    /// A host-expert MoE layer's FFN inside the decode step ([`StepMoe::host`]): the
+    /// device router + top-k, then a fork that copies the normed row and the picks into
+    /// the page-locked `io`, runs the host node `node` (the picked experts on the CPU)
+    /// and copies their weighted sum back to `p_y` — while the main stream runs the
+    /// shared expert into `po` — then the join adds `p_y` (+ the scaled shared output)
+    /// into `ph`. Capture-safe: nothing allocates.
+    ///
+    /// SAFETY: as [`Self::issue_moe_ffn_dpos`]; `node` is a live `HostMoeNode` over
+    /// `io` (`2 * d_model + HOST_MOE_PICKS` floats, page-locked), `p_y` holds `d_model`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn issue_moe_ffn_host_dpos(
+        &mut self,
+        m: &StepMoe,
+        node: *mut c_void,
+        io: *mut f32,
+        ph: *mut f32,
+        phn2: *mut f32,
+        po: *mut f32,
+        p_gate: *mut f32,
+        p_up: *mut f32,
+        p_act: *mut f32,
+        p_ids: *mut c_int,
+        p_sscale: *mut f32,
+        p_y: *mut f32,
+        d_model: usize,
+    ) -> bool {
+        let ptr = |k: usize, b: &[u8]| self.cached_weight_ptr(k, b);
+        let Some(router) = ptr(m.router.0, m.router.1) else {
+            return false;
+        };
+        let sel_bias = match m.sel_bias {
+            Some((k, b)) => match ptr(k, b) {
+                Some(p) => p as *const f32,
+                None => return false,
+            },
+            None => std::ptr::null(),
+        };
+        let shared_gate = match m.shared_gate {
+            Some((k, b)) => match ptr(k, b) {
+                Some(p) => p as *const f32,
+                None => return false,
+            },
+            None => std::ptr::null(),
+        };
+        // SAFETY: slab pointers per the caller; the weights are in the cache.
+        let mut ok = unsafe {
+            moe_route_topk(
+                &self.stream,
+                phn2,
+                router as *const f32,
+                sel_bias,
+                shared_gate,
+                d_model,
+                m.routing,
+                p_ids,
+                p_ids.add(16) as *mut f32,
+                p_sscale,
+            )
+            .is_ok()
+        };
+        ok = ok
+            && unsafe {
+                rsl_cuda_moe_host_begin(
+                    self.stream.raw(),
+                    io,
+                    phn2,
+                    p_ids as *const c_void,
+                    d_model as c_int,
+                    HOST_MOE_PICKS as c_int,
+                    host_moe_trampoline,
+                    node,
+                    p_y,
+                )
+            } == 0;
+        if let Some((sg, su, sd, sw)) = m.shared {
+            ok = ok
+                && unsafe {
+                    self.matvec_packed_dev_io_multi(
+                        &[(sg.0, sg.1, sg.2, p_gate, sw), (su.0, su.1, su.2, p_up, sw)],
+                        phn2,
+                        d_model,
+                    )
+                }
+                && unsafe { silu_mul_f32(&self.stream, p_gate, p_up, p_act, sw).is_ok() }
+                && unsafe { self.matvec_packed_dev_io(sd.0, sd.1, sd.2, p_act, po, d_model, sw) };
+        }
+        ok && unsafe {
+            rsl_cuda_moe_host_end(
+                self.stream.raw(),
+                ph,
+                p_y,
+                if m.shared.is_some() {
+                    po
+                } else {
+                    std::ptr::null()
+                },
+                if m.shared.is_some() && m.shared_gate.is_some() {
+                    p_sscale
+                } else {
+                    std::ptr::null()
+                },
+                d_model as c_int,
+            )
+        } == 0
+    }
+
     /// A MoE layer's FFN over `n` prefill rows, device-resident: one upload of the
     /// normed rows `h` (`[n, d_model]`) and the routing tables, then every routed
     /// expert's gate/up/SwiGLU and down GEMMs back to back over the contiguous run of
@@ -17196,12 +18002,45 @@ impl CudaMatvecCache {
         // Grouped launches throughout: sort on the device too, nothing comes back up.
         let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
         let (gu, dn_w8, dn_f32) = self.moe_grouped_modes(kinds, d_model, d_ff);
-        if gu
+        let grouped = gu
             && (dn_w8 || dn_f32)
             && n_exp <= 1024
             && self.prefill_moe_dev_sort
-            && unsafe { rsl_cuda_moe_grouped_ok(self.stream.raw()) } == 1
-        {
+            && unsafe { rsl_cuda_moe_grouped_ok(self.stream.raw()) } == 1;
+        if m.host.is_some() {
+            // A host-expert layer: the block queued the copy of its experts into the
+            // staging buffer, read through the staged table. Only the device-sorted
+            // grouped launches go through a table — anything else would upload every
+            // expert into the weight cache.
+            let Some((key, seq)) = self.moe_stage_queued else {
+                return false;
+            };
+            if !grouped || key != m.down_exps.1 {
+                return false;
+            }
+            // The stager's copies must all be queued before the main stream waits on
+            // their event (a wait on an event not yet recorded waits for nothing).
+            if seq > 0
+                && !self
+                    .moe_stager
+                    .as_ref()
+                    .is_some_and(|st| st.wait_queued(seq))
+            {
+                return false;
+            }
+            let Some(wt) = self.moe_stage_table(m) else {
+                return false;
+            };
+            // SAFETY: FFI on this cache's live stream.
+            if unsafe { rsl_cuda_moe_stage_wait(self.stream.raw()) } != 0 {
+                return false;
+            }
+            let ok = unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model) };
+            // What is queued now is the buffer's last reader, failure or not.
+            self.moe_stage_finish();
+            return ok;
+        }
+        if grouped {
             if let Some(wt) = self.moe_layer_table(m) {
                 return unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model) };
             }
@@ -17312,6 +18151,201 @@ impl CudaMatvecCache {
             ent.1 = ptrs;
         }
         ent.0 = epoch;
+        Some(ent.2.as_ref().unwrap().ptr as *const c_void)
+    }
+
+    /// Reserve the staging buffer host-expert MoE layers ([`StepMoe::host`]) stream their
+    /// experts through on a long prefill chunk: `bytes` = the largest such layer's
+    /// [`moe_stage_need`] (0 frees it). Called at load, so the prefill chunk sizing that
+    /// follows sees the room it takes. `direct`: the experts' host bytes are page-locked
+    /// ([`HostRegistration`]) and the copy engine reads them in place; else a stager
+    /// thread bounces them through a small page-locked ring ([`MoeStager`]). `false` = no
+    /// room: those layers' prefill stays on the host.
+    pub fn reserve_moe_stage(&mut self, bytes: usize, direct: bool) -> bool {
+        if bytes == 0 {
+            self.free_moe_stage();
+            return true;
+        }
+        if !self
+            .moe_stage
+            .as_ref()
+            .is_some_and(|b| b.cap_bytes >= bytes)
+        {
+            self.free_moe_stage();
+            if !Self::ensure_scratch(&mut self.moe_stage, &self.stream, bytes) {
+                return false;
+            }
+        }
+        // SAFETY: FFI on this cache's live stream (also makes its device current here,
+        // where the stager creates its events).
+        if unsafe { rsl_cuda_moe_stage_ensure(self.stream.raw()) } != 0 {
+            self.free_moe_stage();
+            return false;
+        }
+        self.moe_stage_direct = direct;
+        if !direct && self.moe_stager.is_none() {
+            // No stager (no thread / page-locked ring): the copies go pageable, slower.
+            self.moe_stager = MoeStager::spawn(self.stream.raw());
+        }
+        true
+    }
+
+    /// The staging buffer's bytes (0 = none reserved).
+    pub fn moe_stage_bytes(&self) -> usize {
+        self.moe_stage.as_ref().map_or(0, |b| b.cap_bytes)
+    }
+
+    /// Whether the prefill block can stream host-expert layer `m`'s experts
+    /// ([`StepMoe::host`] set): its shapes, the staging buffer's room, and every expert
+    /// launch grouped and device-sorted under the prefill flags set now (the staged
+    /// experts are only reachable through a pointer table). Otherwise the caller runs
+    /// the layer's FFN on the host.
+    pub fn moe_stage_ready(&self, m: &StepMoe<'_>, d_model: usize) -> bool {
+        let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
+        let (gu, dn_w8, dn_f32) = self.moe_grouped_modes(kinds, d_model, m.d_ff);
+        m.host.is_some()
+            && m.fits(d_model)
+            && m.experts_fit(d_model)
+            && gu
+            && (dn_w8 || dn_f32)
+            && self.prefill_moe_dev_sort
+            && moe_stage_layout(m).is_some_and(|(_, t)| t <= self.moe_stage_bytes())
+            // SAFETY: FFI query on this cache's live stream.
+            && unsafe { rsl_cuda_moe_grouped_ok(self.stream.raw()) } == 1
+    }
+
+    fn free_moe_stage(&mut self) {
+        self.moe_stage_quiesce();
+        // Joins the stager (its jobs are done: quiesced above).
+        self.moe_stager = None;
+        if self.moe_stage.is_some() {
+            // Its readers too.
+            stream_sync(&self.stream);
+        }
+        self.moe_stage = None;
+    }
+
+    /// Wait until no staging copy is in flight: a queued one is let go, the stager's jobs
+    /// are all queued and the copy stream has drained. Before the host tensors the copies
+    /// read go away (a model's drop) or the staging buffer is freed.
+    pub fn moe_stage_quiesce(&mut self) {
+        self.moe_stage_settle();
+        if let Some(st) = self.moe_stager.as_ref() {
+            st.wait_queued(st.seq);
+        }
+        if self.moe_stage.is_some() {
+            // SAFETY: FFI on this cache's live stream.
+            unsafe { rsl_cuda_moe_stage_sync(self.stream.raw()) };
+        }
+    }
+
+    /// The staged layer's readers are queued on the main stream: record the buffer's free
+    /// event after them (the next copy waits on it) and let the stager move on.
+    fn moe_stage_finish(&mut self) {
+        let Some((_, seq)) = self.moe_stage_queued.take() else {
+            return;
+        };
+        // SAFETY: FFI on this cache's live stream. Without the event the next copy may
+        // not overtake what is queued: wait here instead.
+        if unsafe { rsl_cuda_moe_stage_release(self.stream.raw()) } != 0 {
+            stream_sync(&self.stream);
+        }
+        if let Some(st) = self.moe_stager.as_ref() {
+            st.release(seq);
+        }
+    }
+
+    /// Let go of a staging copy a block queued and never consumed (it failed before its
+    /// FFN): its job must be fully queued before the buffer's free event is recorded, so
+    /// the next job's copies cannot start ahead of it.
+    fn moe_stage_settle(&mut self) {
+        if let (Some((_, seq)), Some(st)) = (self.moe_stage_queued, self.moe_stager.as_ref()) {
+            if seq > 0 {
+                st.wait_queued(seq);
+            }
+        }
+        self.moe_stage_finish();
+    }
+
+    /// Queue the copy of host-expert layer `m`'s expert tensors into the staging buffer,
+    /// on the copy stream behind the previous staged layer's GEMMs. The prefill block
+    /// calls it before the layer's attention, which the copy then overlaps.
+    fn moe_stage_begin(&mut self, m: &StepMoe<'_>) -> bool {
+        self.moe_stage_settle();
+        let Some((offs, total)) = moe_stage_layout(m) else {
+            return false;
+        };
+        let Some(base) = self
+            .moe_stage
+            .as_ref()
+            .filter(|b| b.cap_bytes >= total)
+            .map(|b| b.ptr as usize)
+        else {
+            return false;
+        };
+        let srcs = [m.gate_exps.2, m.up_exps.2, m.down_exps.2];
+        if !self.moe_stage_direct {
+            if let Some(st) = self.moe_stager.as_mut() {
+                let segs = (0..3)
+                    .map(|i| (base + offs[i], srcs[i].as_ptr() as usize, srcs[i].len()))
+                    .collect();
+                let Some(seq) = st.submit(segs) else {
+                    return false;
+                };
+                self.moe_stage_queued = Some((m.down_exps.1, seq));
+                return true;
+            }
+        }
+        let dst: [*mut c_void; 3] = std::array::from_fn(|i| (base + offs[i]) as *mut c_void);
+        let src: [*const c_void; 3] = std::array::from_fn(|i| srcs[i].as_ptr() as *const c_void);
+        let bytes: [u64; 3] = std::array::from_fn(|i| srcs[i].len() as u64);
+        // SAFETY: the destinations lie inside the staging buffer (layout total checked
+        // above); the sources are the layer's host tensors, live for the block.
+        let ok = unsafe {
+            rsl_cuda_moe_stage_copy(
+                self.stream.raw(),
+                dst.as_ptr(),
+                src.as_ptr(),
+                bytes.as_ptr(),
+                3,
+            )
+        } == 0;
+        if ok {
+            self.moe_stage_queued = Some((m.down_exps.1, 0));
+        }
+        ok
+    }
+
+    /// The pointer table of staged layer `m`: every expert's gate | up | down address in
+    /// the staging buffer, in [`Self::moe_layer_table`]'s layout, uploaded once per layer
+    /// (the buffer does not move while it is reserved).
+    fn moe_stage_table(&mut self, m: &StepMoe<'_>) -> Option<*const c_void> {
+        let (offs, _) = moe_stage_layout(m)?;
+        let base = self.moe_stage.as_ref()?.ptr as u64;
+        let n = m.routing.n_exp;
+        let strides = [
+            m.gate_exps.2.len() / n,
+            m.up_exps.2.len() / n,
+            m.down_exps.2.len() / n,
+        ];
+        let ptrs: Vec<u64> = (0..3)
+            .flat_map(|c| (0..n).map(move |e| base + (offs[c] + e * strides[c]) as u64))
+            .collect();
+        // A key no device-resident layer's table has (tensor data is 2-aligned at least).
+        let ent = self
+            .moe_pf_tabs
+            .entry(m.down_exps.1 | 1)
+            .or_insert((0, Vec::new(), None));
+        if ent.1 != ptrs || ent.2.is_none() {
+            let bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_ne_bytes()).collect();
+            if !Self::ensure_scratch(&mut ent.2, &self.stream, bytes.len())
+                || !ent.2.as_mut().unwrap().upload_at(0, &bytes)
+            {
+                ent.2 = None;
+                return None;
+            }
+            ent.1 = ptrs;
+        }
         Some(ent.2.as_ref().unwrap().ptr as *const c_void)
     }
 

@@ -3807,7 +3807,7 @@ pub fn cuda_prefetch_layer(tag: u32, tensors: &[&rustllama_tensor::Tensor]) {
     };
     let mut specs: Vec<(usize, &[u8])> = Vec::with_capacity(tensors.len());
     for t in tensors {
-        if tensor_forced_to_cpu(&t.name) || dtype_to_cuda_kind(t.dtype).is_none() {
+        if weight_forced_to_cpu(&t) || dtype_to_cuda_kind(t.dtype).is_none() {
             continue;
         }
         let wb = as_bytes(t);
@@ -3902,6 +3902,8 @@ pub fn set_cpu_force_patterns(patterns: Vec<String>) {
 /// V1 matching is substring; see [`set_cpu_force_patterns`] for
 /// the rationale.
 pub fn tensor_forced_to_cpu(tensor_name: &str) -> bool {
+    // (A routed expert that MoE expert placement keeps in host memory is recognized by
+    // address, in [`weight_forced_to_cpu`]: names repeat across loaded models.)
     // Phase 5 heat plan (installed only post-tune, on >=1 GPU): the plan is the
     // AUTHORITATIVE per-tensor CPU-vs-GPU decision and flows through THIS
     // existing gate rather than a parallel mechanism. When a plan is installed
@@ -6239,7 +6241,7 @@ pub fn try_moe_ffn_prefill_cuda(
         return false;
     }
     let first = groups[0].2;
-    if first >= gate.len() || tensor_forced_to_cpu(&gate[first].name) {
+    if first >= gate.len() || weight_forced_to_cpu(&gate[first]) {
         return false;
     }
     let device = match plan_cuda_device(&gate[first].name) {
@@ -7970,6 +7972,147 @@ pub fn note_routed_experts(picks: &[(usize, f32)]) {
         }
     }
     let _ = expert_prefetch_tx().try_send(PrefetchReq::Experts(keys));
+}
+
+/// The host bytes of the routed experts that MoE expert placement keeps in HOST memory
+/// — a model larger than the GPU: those layers' attention, router and shared expert run
+/// on the GPU, the routed experts on the CPU (the decode step graph's host nodes, a short
+/// prefill chunk's FFN after the device block) or streamed through the prefill staging
+/// buffer (a long chunk) — never uploaded. Each loaded model registers its own for its
+/// life ([`MoeHostExperts`]); by ADDRESS, since two loaded models share tensor names
+/// (`blk.3.ffn_up_exps`). Entries: (registration id, start, end).
+static MOE_HOST_RANGES: std::sync::RwLock<Vec<(u64, usize, usize)>> =
+    std::sync::RwLock::new(Vec::new());
+static MOE_HOST_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOE_REG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A model's host-expert byte ranges, registered while it lives (see `MOE_HOST_RANGES`).
+pub struct MoeHostExperts {
+    id: u64,
+}
+
+impl MoeHostExperts {
+    /// Register `(ptr, len)` ranges of host-resident routed expert tensors.
+    pub fn register(ranges: &[(usize, usize)]) -> Self {
+        let id = MOE_REG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = MOE_HOST_RANGES.write().unwrap_or_else(|e| e.into_inner());
+        g.extend(
+            ranges
+                .iter()
+                .filter(|&&(_, len)| len > 0)
+                .map(|&(p, len)| (id, p, p + len)),
+        );
+        MOE_HOST_ANY.store(!g.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        Self { id }
+    }
+}
+
+impl Drop for MoeHostExperts {
+    fn drop(&mut self) {
+        let mut g = MOE_HOST_RANGES.write().unwrap_or_else(|e| e.into_inner());
+        g.retain(|r| r.0 != self.id);
+        MOE_HOST_ANY.store(!g.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `t` is (a per-expert view of) a routed expert tensor a loaded model keeps in
+/// host memory. Only host-addressable storage is looked at: device storage never is one.
+fn moe_host_expert_weight(t: &Tensor) -> bool {
+    use rustllama_tensor::Storage;
+    if !MOE_HOST_ANY.load(std::sync::atomic::Ordering::Relaxed)
+        || !is_moe_routed_expert_weight(&t.name)
+    {
+        return false;
+    }
+    let p = match &t.storage {
+        s @ (Storage::CpuOwned(_)
+        | Storage::CpuOwnedSlice { .. }
+        | Storage::MmapBorrowed { .. }) => s.as_bytes().as_ptr() as usize,
+        _ => return false,
+    };
+    MOE_HOST_RANGES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(_, s, e)| p >= s && p < e)
+}
+
+/// [`tensor_forced_to_cpu`] for a weight: also true for a routed expert that MoE expert
+/// placement keeps in host memory (`MOE_HOST_RANGES`) — a CPU tensor whatever else
+/// decides. The dispatch gates call this.
+pub fn weight_forced_to_cpu(t: &Tensor) -> bool {
+    moe_host_expert_weight(t) || tensor_forced_to_cpu(&t.name)
+}
+
+/// The prefill staging buffer's claims (`ck::CudaMatvecCache::reserve_moe_stage`): each
+/// loaded model with host-expert layers holds one for its life — its largest layer's
+/// staging bytes, and whether its experts are page-locked — and the buffer is the
+/// largest claim's size, its copies DMA'd straight from host memory only where every
+/// claimant's experts are page-locked (else through the stager's ring). Entries:
+/// (claim id, bytes, direct).
+static MOE_STAGE_CLAIMS: Mutex<Vec<(u64, usize, bool)>> = Mutex::new(Vec::new());
+
+/// A model's claim on the prefill staging buffer (see `MOE_STAGE_CLAIMS`); dropping it
+/// shrinks or frees the buffer to the remaining claims.
+pub struct MoeStageClaim {
+    id: u64,
+}
+
+/// The staging size + direct mode the live claims need.
+fn moe_stage_claimed() -> (usize, bool) {
+    let g = MOE_STAGE_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        g.iter().map(|c| c.1).max().unwrap_or(0),
+        g.iter().all(|c| c.2),
+    )
+}
+
+/// Claim `bytes` of the prefill staging buffer (`direct`: the claimant's experts are
+/// page-locked), growing it if needed. `None` when the buffer cannot be had (no CUDA, or
+/// no room): the claimant's host layers then run their prefill FFN on the CPU.
+pub fn cuda_claim_moe_stage(bytes: usize, direct: bool) -> Option<MoeStageClaim> {
+    if bytes == 0 || !cuda_active() {
+        return None;
+    }
+    let id = MOE_REG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MOE_STAGE_CLAIMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, bytes, direct));
+    let (need, all_direct) = moe_stage_claimed();
+    if cuda_reserve_moe_stage(need, all_direct) {
+        return Some(MoeStageClaim { id });
+    }
+    MOE_STAGE_CLAIMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|c| c.0 != id);
+    None
+}
+
+impl Drop for MoeStageClaim {
+    fn drop(&mut self) {
+        MOE_STAGE_CLAIMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|c| c.0 != self.id);
+        let (need, direct) = moe_stage_claimed();
+        // Waits out any copy still in flight, then holds just what is still claimed
+        // (nothing: freed).
+        if need < cuda_moe_stage_bytes() {
+            cuda_reserve_moe_stage(0, false);
+        }
+        if need > 0 {
+            cuda_reserve_moe_stage(need, direct);
+        }
+    }
+}
+
+/// A routed expert tensor (or a per-expert view of one) — not the router.
+fn is_moe_routed_expert_weight(tensor_name: &str) -> bool {
+    tensor_name.contains("ffn_gate_exps")
+        || tensor_name.contains("ffn_up_exps")
+        || tensor_name.contains("ffn_down_exps")
 }
 
 /// G8: recognise MoE per-expert FFN tensor names. GGUF conventions
@@ -13675,6 +13818,10 @@ pub fn make_step_moe<'a>(
     shared: Option<(&'a Tensor, &'a Tensor, &'a Tensor)>,
     shared_gate: Option<&'a Tensor>,
     d_model: usize,
+    // `Some(layer)`: the layer's routed experts stay on the host (the model's
+    // `LlamaModel::moe_host_expert_layer`): the decode step's host hook runs them; in
+    // prefill they are staged (`cuda_moe_stream_prefill`).
+    host: Option<u32>,
 ) -> Option<ck::StepMoe<'a>> {
     if !step_moe_enabled() {
         return None;
@@ -13716,7 +13863,110 @@ pub fn make_step_moe<'a>(
             Some(t) => Some(f32_weight(t)?),
             None => None,
         },
+        host,
     })
+}
+
+/// Rows from which a host-expert MoE layer's prefill streams the layer's experts to the
+/// GPU instead of running them on the CPU (`RUSTLLAMA_MOE_STREAM_MIN_ROWS`, default 64;
+/// 0 = always, a huge value = never). A layer's experts cross PCIe once a chunk
+/// (Qwen1.5-MoE: 346 MB, ~29 ms at Gen3 x16) where the CPU's grouped expert GEMMs cost
+/// ~0.4 ms a row at long chunks and more at short ones.
+fn moe_stream_min_rows() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RUSTLLAMA_MOE_STREAM_MIN_ROWS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// Whether the device prefill block streams host-expert layer `m`'s experts
+/// ([`ck::StepMoe::host`]) for a chunk of `n_rows`: enough rows, a CUDA device-resident
+/// prefill, the staging buffer (the loaded models' claims, [`cuda_claim_moe_stage`]) and
+/// every expert launch grouped + device-sorted under this process's verdicts. `false` =
+/// the caller runs the layer's FFN on the host after the block's attention.
+pub fn cuda_moe_stream_prefill(
+    m: &ck::StepMoe<'_>,
+    d_model: usize,
+    n_rows: usize,
+    layer_idx: usize,
+) -> bool {
+    if m.host.is_none() || n_rows < moe_stream_min_rows() || !dev_prefill_enabled() {
+        return false;
+    }
+    if !cuda_active() {
+        return false;
+    }
+    // Read before the cache lock (a claim takes them in the other order).
+    let (claimed, direct) = moe_stage_claimed();
+    let device = pipeline_layer_cuda_device(layer_idx).unwrap_or(CUDA_DEFAULT_DEVICE);
+    let Some(cache) = cuda_cache_for(device) else {
+        return false;
+    };
+    let Ok(mut g) = cache.lock() else {
+        return false;
+    };
+    // A cache release with nothing loaded (`release_all`) frees the buffer; the live
+    // claims get it back here.
+    if g.moe_stage_bytes() < claimed && !g.reserve_moe_stage(claimed, direct) {
+        return false;
+    }
+    // The flags the block sets before it runs (try_prefill_attn_block_cuda_f32).
+    g.set_prefill_gemm(
+        q8_0_w8a8_tc_enabled(),
+        q8_0_gemm_f32_enabled(),
+        q4k_w8a8_tc_enabled(),
+        q4k_gemm_f32_enabled(),
+    );
+    g.set_prefill_q5_0(q5_0_gemm_f32_enabled());
+    g.set_prefill_moe_grouped(moe_grouped_enabled());
+    g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
+    g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
+    g.moe_stage_ready(m, d_model)
+}
+
+/// Size the default CUDA device's staging buffer for host-expert MoE layers' prefill
+/// (`bytes` = the live claims' largest [`ck::moe_stage_need`]; 0 frees it). `direct`:
+/// every claimant's experts are page-locked (else a stager bounces them, see
+/// `ck::CudaMatvecCache::reserve_moe_stage`). `false` = no room (or no CUDA).
+fn cuda_reserve_moe_stage(bytes: usize, direct: bool) -> bool {
+    if !cuda_active() {
+        return bytes == 0;
+    }
+    let Some(cache) = cuda_cache_for(CUDA_DEFAULT_DEVICE) else {
+        return false;
+    };
+    let Ok(mut g) = cache.lock() else {
+        return false;
+    };
+    g.reserve_moe_stage(bytes, direct)
+}
+
+/// The default CUDA device's staging buffer bytes now held (0 = none): the engine's
+/// expert placement counts them as free, since a new claim reuses the buffer.
+pub fn cuda_moe_stage_bytes() -> usize {
+    if !cuda_active() {
+        return 0;
+    }
+    cuda_cache_for(CUDA_DEFAULT_DEVICE)
+        .and_then(|c| c.lock().ok().map(|g| g.moe_stage_bytes()))
+        .unwrap_or(0)
+}
+
+/// Wait until no MoE staging copy reads host memory any more (see
+/// `ck::CudaMatvecCache::moe_stage_quiesce`) — before a model whose experts were staged
+/// goes away.
+pub fn cuda_moe_stage_quiesce() {
+    if !cuda_active() {
+        return;
+    }
+    if let Some(cache) = cuda_cache_for(CUDA_DEFAULT_DEVICE) {
+        if let Ok(mut g) = cache.lock() {
+            g.moe_stage_quiesce();
+        }
+    }
 }
 
 /// Devices (bit = CUDA index) whose last decode step left its K/V scatter running.
@@ -13788,6 +14038,9 @@ pub fn try_decode_step_cuda_graph_f32(
     // The RoPE pair layout of these layers' q / k rows: INTERLEAVED (2j, 2j + 1), a
     // llama-family GGUF's rows as stored (`LlamaConfig::rope_interleaved`), or half-split.
     rope_il: bool,
+    // The routed experts of the host-expert layers (`StepMoe::host`) — required when
+    // any layer has them.
+    host_moe: Option<ck::HostMoeFn<'_>>,
 ) -> bool {
     // Gate on the STEP verdict alone (+ cuda_active + not-streaming). The step
     // graph is SELF-CONTAINED — it captures the full attn+FFN chain itself
@@ -13851,9 +14104,9 @@ pub fn try_decode_step_cuda_graph_f32(
     g.set_decode_scatter_async(defer_kv_scatter);
     g.set_kv_lazy(lazy_kv && host_kv_lazy_enabled());
     let ok = unsafe {
-        g.decode_step_graph_f32(
+        g.decode_step_graph_f32_host(
             layers, hidden, k_caches, v_caches, n_heads, n_kv_heads, head_dim, d_model, pos,
-            max_ctx, rms_eps,
+            max_ctx, rms_eps, host_moe,
         )
     };
     g.set_kv_lazy(false);
@@ -20094,7 +20347,7 @@ pub fn try_matvec_tensor_usm_f32(
     // honors an explicit CPU pin (`tensor_forced_to_cpu` wins) and the
     // shape/flops floor. Inert unless something has promoted experts (the
     // producer is CUDA-only today), so byte-identical on every non-promoted run.
-    if !tensor_forced_to_cpu(&w.name)
+    if !weight_forced_to_cpu(&w)
         && m != 0
         && k != 0
         && x.len() == k
@@ -20137,7 +20390,7 @@ pub fn try_matvec_tensor_usm_f32(
     // Inert on non-NVIDIA hosts (`cuda_active` == false). A miss falls
     // through to the SYCL/CPU ladder.
     if cuda_active()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -20225,7 +20478,7 @@ pub fn try_matvec_tensor_usm_f32(
     // chosen in place of CUDA/SYCL (mutually exclusive in practice). A miss
     // falls through to the SYCL/CPU ladder.
     if mlx_active()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -20244,7 +20497,7 @@ pub fn try_matvec_tensor_usm_f32(
         log_matvec_skip_once("usm_attn_enabled = false");
         return false;
     }
-    if tensor_forced_to_cpu(&w.name) {
+    if weight_forced_to_cpu(&w) {
         // Per-tensor override: user pinned this weight to CPU via
         // `[inference].placement.overrides`. Skip USM, let the
         // caller's CPU matvec fire.
@@ -20753,7 +21006,7 @@ pub fn try_matvec_tensor_gate_up_fused_cuda_f32(
     if !moe_gate_up_fused_enabled(w_gate.dtype) || !cuda_active() {
         return false;
     }
-    if tensor_forced_to_cpu(&w_gate.name) || tensor_forced_to_cpu(&w_up.name) {
+    if weight_forced_to_cpu(&w_gate) || weight_forced_to_cpu(&w_up) {
         return false;
     }
     if current_layer_idx() >= n_gpu_layers() {
@@ -20810,7 +21063,7 @@ pub fn try_matvec_tensor_gate_up_fused_mlx_f32(
     if !moe_gate_up_fused_enabled(w_gate.dtype) || !mlx_active() {
         return false;
     }
-    if tensor_forced_to_cpu(&w_gate.name) || tensor_forced_to_cpu(&w_up.name) {
+    if weight_forced_to_cpu(&w_gate) || weight_forced_to_cpu(&w_up) {
         return false;
     }
     if current_layer_idx() >= n_gpu_layers() {
@@ -20882,7 +21135,7 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
     if !sycl_fused_backend_trustworthy() {
         return false;
     }
-    if tensor_forced_to_cpu(&w_gate.name) || tensor_forced_to_cpu(&w_up.name) {
+    if weight_forced_to_cpu(&w_gate) || weight_forced_to_cpu(&w_up) {
         return false;
     }
     // A promoted expert's gate+up are both `Storage::Device(Sycl)` — an explicit
@@ -21300,7 +21553,7 @@ pub fn try_matvec_out_proj_add_rmsnorm_usm_f32(
     if !usm_attn_enabled() {
         return false;
     }
-    if tensor_forced_to_cpu(&w.name) {
+    if weight_forced_to_cpu(&w) {
         return false;
     }
     if !gpu_active_for_current_layer() {
@@ -21760,7 +22013,7 @@ pub fn try_embedding_lookup_usm_f32(
     if table.dtype != Dtype::F16 {
         return false;
     }
-    if tensor_forced_to_cpu(&table.name) {
+    if weight_forced_to_cpu(&table) {
         return false;
     }
     if !gpu_active_for_current_layer() {
@@ -22013,7 +22266,7 @@ pub fn try_matvec_f16_usm_f32(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, 
     if w.dtype != Dtype::F16 {
         return false;
     }
-    if tensor_forced_to_cpu(&w.name) {
+    if weight_forced_to_cpu(&w) {
         return false;
     }
     if !gpu_active_for_current_layer() {
@@ -22282,7 +22535,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // explicit CPU pin + shape/flops floor. Inert (byte-identical) until
     // something promotes experts — on non-CUDA / non-promoted runs the device
     // tag is never Cuda; the TC GEMMs stay verdict-gated (fail-closed).
-    if !tensor_forced_to_cpu(&w.name)
+    if !weight_forced_to_cpu(&w)
         && m != 0
         && k != 0
         && n != 0
@@ -22416,7 +22669,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // miss (returns false) falls straight through to the scalar block below —
     // byte-identical behavior on every non-opted-in / non-Blackwell host.
     if fp4_tc_enabled()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -22439,7 +22692,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // Hopper TC build (`hopper_tc_enabled()` folds both). A miss falls straight
     // through to the scalar block below — byte-identical on every other host.
     if hopper_tc_enabled()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -22466,7 +22719,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // 0 for the 32-elem microscale blocks). A miss falls through to the scalar
     // packed path below — byte-identical on every non-Blackwell host.
     if (mxfp8_tc_enabled() || mxfp6_tc_enabled())
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -22500,7 +22753,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // hosts. CUDA-first doctrine preserved: the CUDA gates above win when a
     // CUDA GPU is also present (XMX only engages on a SYCL-active host).
     if xmx_enabled()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -22521,7 +22774,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // until `tune --validate-kernels` passes BOTH verdicts on real NPU hardware.
     if npu_offload_enabled()
         && !NPU_PROBE_SUPPRESS.load(std::sync::atomic::Ordering::Relaxed)
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
     {
         if try_npu_gemm_f32(w, x, out, m, k, n) {
             return true;
@@ -22533,7 +22786,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // INERT until `tune --validate-kernels` passes both AMD verdicts on HW.
     if amd_npu_offload_enabled()
         && !NPU_PROBE_SUPPRESS.load(std::sync::atomic::Ordering::Relaxed)
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
     {
         if try_amd_npu_gemm_f32(w, x, out, m, k, n) {
             return true;
@@ -22542,7 +22795,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // Native CUDA backend FIRST (batched twin — see the single-row
     // hook). Universal gates only; inert on non-NVIDIA hosts.
     if cuda_active()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -22561,7 +22814,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // Native MLX (Apple Metal) backend — batched twin of the single-row
     // hook. Universal gates only; inert off Apple Silicon.
     if mlx_active()
-        && !tensor_forced_to_cpu(&w.name)
+        && !weight_forced_to_cpu(&w)
         && current_layer_idx() < n_gpu_layers()
         && m != 0
         && k != 0
@@ -22581,7 +22834,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
         log_matvec_batched_skip_once("usm_attn_enabled = false");
         return false;
     }
-    if tensor_forced_to_cpu(&w.name) {
+    if weight_forced_to_cpu(&w) {
         // Per-tensor override (same as the single-row variant).
         return false;
     }

@@ -1960,6 +1960,32 @@ impl LlamaWeights {
     /// norms are omitted (negligible). The auto budget reserves this (assuming it
     /// is all GPU-resident — conservative) plus a margin, and gives the rest to
     /// experts. Non-MoE models report `(0, …)`.
+    /// For the MoE expert placement on one GPU: each MoE layer's routed-expert bytes,
+    /// and the bytes of everything else the GPU holds when every layer runs there —
+    /// attention, router, shared expert, norms aside, and the LM head; the embedding
+    /// table only where it IS the head (tied), as it is otherwise looked up on the
+    /// host. `None` for a dense model.
+    pub fn moe_device_bytes(&self) -> Option<(Vec<u64>, u64)> {
+        let b = |t: &Tensor| t.storage.len_bytes() as u64;
+        let blocks = self.moe_blocks.as_ref()?;
+        let mut non_expert = match self.output.as_ref() {
+            Some(out) => b(out),
+            None => b(&self.token_embd),
+        };
+        let mut per_layer = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            non_expert += b(&blk.w_q) + b(&blk.w_k) + b(&blk.w_v) + b(&blk.w_o) + b(&blk.router);
+            for sh in [&blk.w_gate_shared, &blk.w_up_shared, &blk.w_down_shared]
+                .into_iter()
+                .flatten()
+            {
+                non_expert += b(sh);
+            }
+            per_layer.push(b(&blk.w_gate_exps) + b(&blk.w_up_exps) + b(&blk.w_down_exps));
+        }
+        Some((per_layer, non_expert))
+    }
+
     pub fn vram_byte_breakdown(&self) -> (u64, u64) {
         let b = |t: &Tensor| t.storage.len_bytes() as u64;
         let mut expert = 0u64;
@@ -6180,6 +6206,12 @@ pub(crate) fn quantize_row_q8_0(row: &[f32], out_q: &mut [i8]) -> f32 {
 
 /// Compiled Llama-family model: weights + config.
 pub struct LlamaModel {
+    /// What the MoE expert placement keeps for this model's host-expert layers
+    /// ([`LlamaModel::set_moe_host_experts`]). FIRST, so it drops before `weights` — whose
+    /// tensors may be views of a file mapping that goes with them.
+    host_staging: std::sync::Mutex<Option<HostStaging>>,
+    /// The MoE expert placement's plan for THIS model (each loaded model has its own).
+    moe_plan: MoeHostPlan,
     pub cfg: LlamaConfig,
     pub weights: LlamaWeights,
     /// Precomputed RoPE inverse-frequency table (`head_dim/2` entries) with
@@ -6193,6 +6225,34 @@ pub struct LlamaModel {
     pub yarn_mscale: f32,
     /// Per-position RoPE `(cos, sin)` slabs for the host RoPE (see [`RopeCsCache`]).
     rope_cs: RopeCsCache,
+}
+
+/// MoE expert placement on one CUDA GPU, per model: whether the engine placed this
+/// model so (every layer on the GPU), and which layers' routed experts stay in host
+/// memory (bit `l` = layer `l`, up to 512 layers).
+#[derive(Default)]
+struct MoeHostPlan {
+    planned: std::sync::atomic::AtomicBool,
+    layers: [std::sync::atomic::AtomicU64; 8],
+}
+
+/// What [`LlamaModel::set_moe_host_experts`] holds for the model's life, dropped in this
+/// order: a guard that waits out any staging copy still reading the experts, the
+/// experts' page-lock (where the driver took one), the model's claim on the staging
+/// buffer, and the registration of its host experts' addresses with the dispatch.
+struct HostStaging {
+    _quiesce: StageQuiesce,
+    _pins: Vec<rustllama_kernels_cuda::HostRegistration>,
+    _stage: Option<crate::accel::MoeStageClaim>,
+    _experts: crate::accel::MoeHostExperts,
+}
+
+struct StageQuiesce;
+
+impl Drop for StageQuiesce {
+    fn drop(&mut self) {
+        crate::accel::cuda_moe_stage_quiesce();
+    }
 }
 
 /// Rows from which the batched prefill's per-token stages (norms, bias + q/k norm + RoPE,
@@ -6473,6 +6533,8 @@ impl LlamaModel {
         let (rope_inv_freq, yarn_mscale) = rope_tables_from_cfg(&lcfg);
         let rope_cs = RopeCsCache::new(&lcfg, &rope_inv_freq);
         LlamaModel {
+            host_staging: Default::default(),
+            moe_plan: Default::default(),
             cfg: lcfg,
             weights,
             rope_inv_freq,
@@ -7904,12 +7966,116 @@ impl LlamaModel {
         let (rope_inv_freq, yarn_mscale) = rope_tables_from_cfg(&cfg);
         let rope_cs = RopeCsCache::new(&cfg, &rope_inv_freq);
         Self {
+            host_staging: Default::default(),
+            moe_plan: Default::default(),
             cfg,
             weights,
             rope_inv_freq,
             yarn_mscale,
             rope_cs,
         }
+    }
+
+    /// Install the engine's MoE expert placement for this model: every layer runs on
+    /// the GPU, and `host[l]` = layer `l`'s routed experts stay in host memory. Those
+    /// experts are registered with the dispatch by address (never uploaded, whatever
+    /// else is loaded), and their prefill is prepared: a claim on the device staging
+    /// buffer their experts stream through on a long chunk (the largest such layer's),
+    /// and those experts' host bytes page-locked where the driver can, so the copy
+    /// engine reads them in place — else a stager thread bounces them through a small
+    /// page-locked ring. Returns `(staging bytes, page-locked bytes)`; `(0, 0)` with no
+    /// host layer or no room for the buffer (the layers' prefill then runs their FFN on
+    /// the CPU). Re-callable: the previous setup is released first.
+    pub fn set_moe_host_experts(&self, host: &[bool]) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut staging = self.host_staging.lock().unwrap_or_else(|e| e.into_inner());
+        *staging = None;
+        for (w, cell) in self.moe_plan.layers.iter().enumerate() {
+            let bits = (0..64)
+                .filter(|b| host.get(w * 64 + b).copied().unwrap_or(false))
+                .fold(0u64, |a, b| a | 1 << b);
+            cell.store(bits, Relaxed);
+        }
+        self.moe_plan.planned.store(true, Relaxed);
+        let (Some(blocks), Some(mc)) = (self.weights.moe_blocks.as_ref(), self.cfg.moe.as_ref())
+        else {
+            return (0, 0);
+        };
+        let n_exp = mc.n_experts as usize;
+        let host: Vec<&LlamaMoeBlockWeights> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(l, _)| self.moe_host_expert_layer(*l))
+            .map(|(_, b)| b)
+            .collect();
+        if host.is_empty() {
+            return (0, 0);
+        }
+        let ranges: Vec<(usize, usize)> = host
+            .iter()
+            .flat_map(|b| [&b.w_gate_exps, &b.w_up_exps, &b.w_down_exps])
+            .map(|t| {
+                let s = t.storage.as_bytes();
+                (s.as_ptr() as usize, s.len())
+            })
+            .collect();
+        let experts = crate::accel::MoeHostExperts::register(&ranges);
+        let need = host
+            .iter()
+            .map(|b| {
+                rustllama_kernels_cuda::moe_stage_need(
+                    [
+                        b.w_gate_exps.storage.len_bytes(),
+                        b.w_up_exps.storage.len_bytes(),
+                        b.w_down_exps.storage.len_bytes(),
+                    ],
+                    n_exp,
+                )
+            })
+            .max()
+            .unwrap_or(0);
+        let mut pins = Vec::new();
+        let mut stage = None;
+        if need > 0 {
+            pins = rustllama_kernels_cuda::HostRegistration::register_ranges(&ranges);
+            stage = crate::accel::cuda_claim_moe_stage(need, !pins.is_empty());
+            if stage.is_none() {
+                pins.clear();
+            }
+        }
+        let staged = if stage.is_some() { need } else { 0 };
+        let pinned = pins.iter().map(|p| p.len()).sum();
+        *staging = Some(HostStaging {
+            _quiesce: StageQuiesce,
+            _pins: pins,
+            _stage: stage,
+            _experts: experts,
+        });
+        (staged, pinned)
+    }
+
+    /// Whether the engine's MoE expert placement put this model on one CUDA GPU — every
+    /// layer there — with `Some(n)` of its layers' routed experts in host memory.
+    pub fn moe_expert_placement(&self) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.moe_plan.planned.load(Relaxed).then(|| {
+            self.moe_plan
+                .layers
+                .iter()
+                .map(|c| c.load(Relaxed).count_ones() as usize)
+                .sum()
+        })
+    }
+
+    /// Whether layer `l`'s routed experts stay in host memory (the MoE expert placement,
+    /// [`LlamaModel::set_moe_host_experts`]): the decode step graph runs them through its
+    /// host nodes, a prefill chunk streams them through the staging buffer or runs them
+    /// on the CPU.
+    pub fn moe_host_expert_layer(&self, l: usize) -> bool {
+        l < 512
+            && self.moe_plan.layers[l / 64].load(std::sync::atomic::Ordering::Relaxed) >> (l % 64)
+                & 1
+                == 1
     }
 
     pub fn load(gguf: &Gguf) -> Result<Self, LlamaLoadError> {
@@ -13308,6 +13474,7 @@ impl LlamaModel {
                             shared,
                             b.shared_router.as_ref(),
                             d,
+                            self.moe_host_expert_layer(i).then_some(i as u32),
                         )
                     });
                     match (moe, bias3(b.b_q(), b.b_k(), b.b_v())) {
@@ -13389,6 +13556,21 @@ impl LlamaModel {
                         vc.push(v);
                     }
                 }
+                // Host-expert layers' routed experts, on the CPU (the graph's host nodes).
+                let host_experts =
+                    |layer: u32, x: &[f32], ids: &[i32], wts: &[f32], y: &mut [f32]| -> bool {
+                        moe_blocks
+                            .and_then(|mbs| mbs.get(layer as usize))
+                            .is_some_and(|b| {
+                                crate::moe::moe_routed_host(b, x, ids, wts, d, d_ff, y)
+                            })
+                    };
+                let host_moe: Option<rustllama_kernels_cuda::HostMoeFn> =
+                    if moe_blocks.is_some() && self.moe_expert_placement().is_some_and(|n| n > 0) {
+                        Some(&host_experts)
+                    } else {
+                        None
+                    };
                 if kc.len() == n_layers_used {
                     for (dev, r) in &stages {
                         if !crate::accel::try_decode_step_cuda_graph_f32(
@@ -13408,6 +13590,7 @@ impl LlamaModel {
                             true,
                             lazy_kv,
                             self.cfg.rope_interleaved,
+                            host_moe,
                         ) {
                             break;
                         }
@@ -18334,6 +18517,7 @@ impl LlamaModel {
             // shared experts in the block too (device routing, the step's per-expert
             // device copies). No-tree + no-rope-scaling only; every other case runs the
             // host path.
+            let mut dev_host_ffn = false;
             let dev_ran = 'dev: {
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
@@ -18359,10 +18543,17 @@ impl LlamaModel {
                     (Some(q), Some(k), Some(v)) => Some((&q[..], &k[..], &v[..])),
                     _ => break 'dev false,
                 };
+                // A layer whose routed experts stay in host memory (a MoE model larger
+                // than the GPU): a long enough chunk streams the layer's experts through
+                // the device's staging buffer (the block queues their copy before its
+                // attention); a short one has the block run the attention and hand back
+                // the normed rows, and the MoE FFN runs on the host below.
+                let host_moe_layer = moe_cfg.is_some() && self.moe_host_expert_layer(layer_idx);
+                let mut host_ffn = false;
                 let (dense_ffn, moe_ffn) = match (&moe_cfg, &self.weights.moe_blocks) {
                     (Some(mc), Some(mbs)) => {
                         let b = &mbs[layer_idx];
-                        if !crate::moe::moe_chunk_prefill_applies(b) {
+                        if !host_moe_layer && !crate::moe::moe_chunk_prefill_applies(b) {
                             break 'dev false;
                         }
                         let shared = match (&b.w_gate_shared, &b.w_up_shared, &b.w_down_shared) {
@@ -18382,9 +18573,21 @@ impl LlamaModel {
                             shared,
                             b.shared_router.as_ref(),
                             d,
+                            host_moe_layer.then_some(layer_idx as u32),
                         ) {
-                            Some(m) => (None, Some(m)),
-                            None => break 'dev false,
+                            Some(m)
+                                if !host_moe_layer
+                                    || crate::accel::cuda_moe_stream_prefill(
+                                        &m, d, n_new, layer_idx,
+                                    ) =>
+                            {
+                                (None, Some(m))
+                            }
+                            _ if host_moe_layer => {
+                                host_ffn = true;
+                                (None, None)
+                            }
+                            _ => break 'dev false,
                         }
                     }
                     _ => {
@@ -18400,6 +18603,11 @@ impl LlamaModel {
                         )
                     }
                 };
+                if host_ffn {
+                    // The block writes the normed rows here; the host FFN its output.
+                    h_norm.resize(n_new * d, 0.0);
+                    ffn_out.resize(n_new * d, 0.0);
+                }
                 let window = cfg.swa_window(layer_idx) as u32;
                 let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0);
                 let geom = HostKvGeom {
@@ -18447,12 +18655,36 @@ impl LlamaModel {
                     window,
                     softcap,
                     !hidden_dev_resident, // upload hidden only if not already resident
-                    false,                // keep hidden resident for the next layer
+                    // keep hidden resident for the next layer — but a host FFN adds to it
+                    host_ffn,
                     lazy_kv,
                     self.cfg.rope_interleaved,
                 );
+                dev_host_ffn = ran && host_ffn;
                 ran
             };
+            if dev_ran && dev_host_ffn {
+                // The block ran the attention: `hidden` (the residual after it) and
+                // `h_norm` (the FFN input) are on the host; the routed experts run on the
+                // CPU (the per-expert dispatch keeps them there), grouped by expert.
+                let moe = moe_cfg.as_ref().unwrap();
+                let mb = &self.weights.moe_blocks.as_ref().unwrap()[layer_idx];
+                crate::moe::moe_ffn_chunk_into(
+                    &h_norm,
+                    n_new,
+                    mb,
+                    d,
+                    d_ff,
+                    moe.n_experts as usize,
+                    moe.n_experts_used as usize,
+                    &mut ffn_out,
+                );
+                if !skip_ffn_enabled() {
+                    prefill_rows_add(&mut hidden, &ffn_out, d);
+                }
+                hidden_dev_resident = false;
+                continue;
+            }
             if dev_ran {
                 // `hidden` is now resident on device (not written back to host).
                 hidden_dev_resident = true;
@@ -18541,8 +18773,9 @@ impl LlamaModel {
                 hidden_dev_resident = false;
             }
 
-            if h_norm.is_empty() {
-                h_norm = vec![0f32; n_new * d];
+            if q_buf.is_empty() {
+                // (A host-expert layer's device block may have sized `h_norm` / `ffn_out`.)
+                h_norm.resize(n_new * d, 0.0);
                 q_buf = vec![0f32; n_new * d_q];
                 k_buf = vec![0f32; n_new * d_kv];
                 v_buf = vec![0f32; n_new * d_kv];
@@ -18551,7 +18784,7 @@ impl LlamaModel {
                 gate_buf = vec![0f32; n_new * d_ff];
                 up_buf = vec![0f32; n_new * d_ff];
                 ffn_buf = vec![0f32; n_new * d_ff];
-                ffn_out = vec![0f32; n_new * d];
+                ffn_out.resize(n_new * d, 0.0);
             }
 
             // ---- attention ----

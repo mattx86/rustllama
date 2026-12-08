@@ -2310,7 +2310,84 @@ impl ContiguousEngine {
         let pipeline_holds_all = rustllama_models::accel::cuda_active()
             && rustllama_models::accel::multi_gpu_mode_is_pipeline()
             && rustllama_models::accel::usable_cuda_device_count() >= 2;
-        if let Some(avail) = tier_avail.filter(|_| !pipeline_holds_all) {
+        // MoE expert placement on ONE CUDA GPU — in place of the managed-memory tier
+        // there. Every layer runs on the GPU (serve / bench put them all there, LM head
+        // included); the routed experts of as many layers as free VRAM holds — after
+        // everything else, the K/V mirror and a working reserve — are device weights
+        // like any other (in the weight arena, read by the decode step graph and the
+        // grouped prefill GEMMs), and the remaining layers' experts stay in host memory
+        // and run on the CPU: in the decode step graph's host nodes (one graph launch a
+        // token still), in prefill after the device block's attention. The managed tier
+        // promoted experts in layer order into unified memory that the step graph
+        // cannot read, so a model one layer too big ran every MoE layer on the per-token
+        // host path (Qwen1.5-MoE on an 8 GB card: 15 tok/s decode, 53 tok/s prefill).
+        // `RUSTLLAMA_MOE_DEVICE_PLAN=0` restores the tier; `RUSTLLAMA_MOE_HOST_LAYERS=<n>`
+        // pins the host prefix to n layers. The plan is this model's own
+        // (`LlamaModel::set_moe_host_experts`): another model loaded beside it keeps its.
+        let mut moe_device_planned = false;
+        if rustllama_models::accel::cuda_active()
+            && !pipeline_holds_all
+            && !rustllama_models::accel::multi_gpu_mode_is_expert()
+            && std::env::var("RUSTLLAMA_MOE_DEVICE_PLAN").map_or(true, |v| v != "0")
+        {
+            if let Some((per_layer, non_expert)) = model.weights.moe_device_bytes() {
+                // A staging buffer that loaded models' host layers hold is reused (sized
+                // to the largest claim), so it counts as free here.
+                let free = rustllama_runtime::gpu_detect::nvidia_free_vram_bytes(0).unwrap_or(0)
+                    + rustllama_models::accel::cuda_moe_stage_bytes() as u64;
+                let elem = rustllama_models::accel::kv_mirror_elem_bytes(model.cfg.head_dim) as u64;
+                let kv_mirror = model.cfg.n_layers as u64
+                    * 2
+                    * model.cfg.n_kv_heads as u64
+                    * ctx as u64
+                    * model.cfg.head_dim as u64
+                    * elem;
+                let reserve = std::env::var("RUSTLLAMA_MOE_DEVICE_RESERVE_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map_or(MOE_DEVICE_RESERVE, |mb| mb * 1024 * 1024);
+                let forced = std::env::var("RUSTLLAMA_MOE_HOST_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok());
+                // A host layer's prefill streams its experts through one staging buffer
+                // the size of a layer's experts (+ alignment): charged once any layer
+                // stays on the host.
+                let stage = per_layer.iter().copied().max().unwrap_or(0) + 4096;
+                let plan = match forced {
+                    Some(n) => Some((0..per_layer.len()).map(|l| l < n).collect()),
+                    None => plan_moe_host_experts(
+                        free, &per_layer, non_expert, kv_mirror, reserve, stage,
+                    ),
+                };
+                if let Some(host) = plan {
+                    let n_host = host.iter().filter(|&&h| h).count();
+                    let dev_expert: u64 = per_layer
+                        .iter()
+                        .zip(&host)
+                        .filter(|(_, &h)| !h)
+                        .map(|(b, _)| *b)
+                        .sum();
+                    moe_device_planned = true;
+                    // Before anything else sizes itself by the free VRAM (the K/V mirror,
+                    // the AUTO prefill chunk): the staging buffer, and the host layers'
+                    // expert bytes page-locked for its copies.
+                    let (stage_bytes, pinned) = model.set_moe_host_experts(&host);
+                    tracing::info!(
+                        host_expert_layers = n_host,
+                        gpu_expert_layers = host.len() - n_host,
+                        gpu_expert_mb = dev_expert / (1024 * 1024),
+                        non_expert_mb = non_expert / (1024 * 1024),
+                        kv_mirror_mb = kv_mirror / (1024 * 1024),
+                        free_vram_mb = free / (1024 * 1024),
+                        prefill_stage_mb = stage_bytes / (1024 * 1024),
+                        pinned_mb = pinned / (1024 * 1024),
+                        "moe expert placement: every layer on the GPU, the first {n_host} \
+                         layers' routed experts on the CPU"
+                    );
+                }
+            }
+        }
+        if let Some(avail) = tier_avail.filter(|_| !pipeline_holds_all && !moe_device_planned) {
             if model.weights.is_moe() {
                 let vram_expert_bytes: u64 = {
                     // Projected budget: free VRAM at load (weights upload lazily, so
@@ -5131,6 +5208,13 @@ impl ContiguousEngine {
 
     pub fn n_gpu_layers(&self) -> u32 {
         self.n_gpu_layers
+    }
+
+    /// `Some(n)` where the load placed this MoE model's experts on one CUDA GPU (MoE
+    /// expert placement: every layer and the LM head belong on the GPU), `n` = the
+    /// layers whose routed experts stay in host memory.
+    pub fn moe_expert_placement(&self) -> Option<usize> {
+        self.model.moe_expert_placement()
     }
 
     /// Run the auto-placement planner against the currently loaded
@@ -12621,12 +12705,85 @@ fn project_moe_tier_budget_bytes(
     }
 }
 
+/// VRAM the MoE expert placement leaves free beyond the weights and the K/V mirror:
+/// the activation slabs, the prefill GEMM scratch (the AUTO prefill chunk sizes itself
+/// to what is left), the decode graph. `RUSTLLAMA_MOE_DEVICE_RESERVE_MB` overrides it.
+const MOE_DEVICE_RESERVE: u64 = 512 * 1024 * 1024;
+
+/// MoE expert placement on one GPU: which layers' routed experts stay in HOST memory
+/// (`true`) when every layer runs on the GPU. Everything that is not a routed expert
+/// (`non_expert`), the K/V mirror and `reserve` come first; the experts of as many
+/// layers as the rest of `free` holds go on the GPU — the LAST layers, the host keeping
+/// a prefix (`per_layer[l]` = layer `l`'s expert bytes; a layer is all or nothing).
+/// Where any layer stays on the host, `stage` (the prefill's expert staging buffer)
+/// comes off the experts' budget too. `None` when not even the non-expert part fits:
+/// the caller keeps its old placement.
+fn plan_moe_host_experts(
+    free: u64,
+    per_layer: &[u64],
+    non_expert: u64,
+    kv_mirror: u64,
+    reserve: u64,
+    stage: u64,
+) -> Option<Vec<bool>> {
+    let fixed = non_expert.saturating_add(kv_mirror).saturating_add(reserve);
+    let mut budget = free.checked_sub(fixed)?;
+    if per_layer.iter().sum::<u64>() <= budget {
+        return Some(vec![false; per_layer.len()]);
+    }
+    budget = budget.saturating_sub(stage);
+    let mut host = vec![true; per_layer.len()];
+    for l in (0..per_layer.len()).rev() {
+        if per_layer[l] > budget {
+            break;
+        }
+        budget -= per_layer[l];
+        host[l] = false;
+    }
+    Some(host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_lcp, project_moe_tier_budget_bytes, update_ema_tok_s, vlm_mrope_positions,
-        RequestStats, Utf8Stream, TOK_S_EMA_ALPHA,
+        compute_lcp, plan_moe_host_experts, project_moe_tier_budget_bytes, update_ema_tok_s,
+        vlm_mrope_positions, RequestStats, Utf8Stream, TOK_S_EMA_ALPHA,
     };
+
+    /// The expert placement keeps the last layers' experts on the GPU, as many as fit
+    /// after the fixed part; none when nothing is left; `None` when even that overflows.
+    #[test]
+    fn moe_host_expert_plan() {
+        let per = [10u64; 6];
+        // 100 free - (20 + 5 + 10) = 65 -> six layers of 10 fit... 6 * 10 = 60.
+        assert_eq!(
+            plan_moe_host_experts(100, &per, 20, 5, 10, 10),
+            Some(vec![false; 6])
+        );
+        // 60 free - 35 = 25 -> two layers on the GPU, the last two.
+        assert_eq!(
+            plan_moe_host_experts(60, &per, 20, 5, 10, 0),
+            Some(vec![true, true, true, true, false, false])
+        );
+        // The staging buffer a host layer needs comes off the rest: 25 - 6 -> one layer.
+        assert_eq!(
+            plan_moe_host_experts(60, &per, 20, 5, 10, 6),
+            Some(vec![true, true, true, true, true, false])
+        );
+        // Exactly the fixed part: every layer's experts on the host.
+        assert_eq!(
+            plan_moe_host_experts(35, &per, 20, 5, 10, 10),
+            Some(vec![true; 6])
+        );
+        assert_eq!(plan_moe_host_experts(34, &per, 20, 5, 10, 0), None);
+        // A layer that does not fit stops the run (55 - 10 = 45 < 50): the host keeps a
+        // prefix, never a layer after one it keeps.
+        let per = [10u64, 10, 50, 10];
+        assert_eq!(
+            plan_moe_host_experts(55, &per, 0, 0, 0, 0),
+            Some(vec![true, true, true, false])
+        );
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// FIX C: a 4-byte emoji (😊 = F0 9F 98 8A) that byte-level BPE splits
