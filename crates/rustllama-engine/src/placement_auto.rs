@@ -535,7 +535,7 @@ pub fn per_layer_weight_bytes(weights: &LlamaWeights, cpu_force_patterns: &[Stri
                     + count_opt(&b.w_q_b)
                     + count_opt(&b.w_q)
                     + count_tensor(&b.w_kv_a_mqa)
-                    + count_tensor(&b.w_kv_b)
+                    + count_opt(&b.w_kv_b)
                     + count_tensor(&b.w_o)
                     + ffn_bytes(&b.ffn)
             })

@@ -225,20 +225,19 @@ impl LoraAdapter {
 
     /// Reorder the q / k factors' OUTPUT rows (`B`'s) as the base model's loader
     /// reordered its attn_q / attn_k rows for RoPE
-    /// ([`crate::llama_arch::qk_unpermute_head_dim`]): an adapter for an
-    /// interleaved-RoPE family stores them in the base file's order. Call ONCE, with
-    /// the base's config, before the adapter is merged or attached; a no-op for every
-    /// other family.
+    /// ([`crate::llama_arch::qk_load_perm`]: an interleaved-RoPE family's half-split
+    /// reorder, a partial rotation's fold): an adapter stores them in the base file's
+    /// order. Call ONCE, with the base's config, before the adapter is merged or
+    /// attached; a no-op for every other family.
     pub fn align_to_base(&mut self, cfg: &crate::llama_config::LlamaConfig) {
-        let Some(hd) = crate::llama_arch::qk_unpermute_head_dim(cfg) else {
-            return;
-        };
         for (name, f) in self.factors.iter_mut() {
             let qk = name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight");
-            if !qk || !f.out_dim.is_multiple_of(hd) || f.b.len() != f.out_dim * f.rank {
+            if !qk || f.b.len() != f.out_dim * f.rank {
                 continue;
             }
-            let perm = crate::llama_arch::qk_half_split_perm(f.out_dim, hd);
+            let Some(perm) = crate::llama_arch::qk_load_perm(cfg, f.out_dim) else {
+                continue;
+            };
             let r = f.rank;
             f.b = perm
                 .iter()

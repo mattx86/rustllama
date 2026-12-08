@@ -272,7 +272,15 @@ commands in the chat REPL/TUI mirror this verb set):
   element size (f16 where that verdict is on), the weights this model does not share
   with a loaded one, ~1.5 GiB of fixed VRAM overhead, and a host K/V cache of at most
   half the free RAM (zero-copy weights take none of it) — 23.8K tokens for a 4B model
-  on an 8 GB card. It only ever reduces; an explicit `ctx_size` is honored as-is.
+  on an 8 GB card. It only ever reduces; an explicit `ctx_size` is honored as-is. A MoE
+  model under the MoE expert placement (`rustllama_engine::moe_expert_placement_applies`)
+  is bounded by its OTHER weights: the routed experts that do not fit stay in host
+  memory, so the window may take up to half of the VRAM left after the non-expert
+  weights, the overhead and the staging buffer (the GPU-resident experts the rest), or
+  the whole-model fit where that is larger (`AutoCtxFit::flex_weights`). Counted as
+  device weights, a model larger than the GPU always got the 2048-token floor:
+  Qwen1.5-MoE Q4_K_M (trained 32768) on an 8 GB RTX 3070 Ti now opens 11264, with 13
+  of 24 layers' experts on the host (9 at ctx 4096: decode ~72 vs ~89 tok/s).
   On a UNIFIED-memory NVIDIA GPU (DGX Spark / GB10: `integrated`, or aarch64 with the
   device total within 10% of MemTotal — `device_is_unified` / `rsl_cuda_device_unified`,
   `accel::unified_memory_gpu_active`) the window takes the host-memory fit instead (one
@@ -350,17 +358,30 @@ commands in the chat REPL/TUI mirror this verb set):
   can go either way (a repeated-text prompt's "1." vs "1\n": 0.07 apart, as f16 vs f32 K/V
   moves it). Without one of the
   two, Llama-3.2-3B was incoherent on every backend. MLA `deepseek2`
-  (DeepSeek V2 / V3 / R1, Kimi K2) stores its decoupled-RoPE rows interleaved too — each
-  q head's rope slice and the rope key after the latent in `attn_kv_a_mqa` (row-norm
-  pairing on DeepSeek-V2-Lite's GGUF: 4.4x / 2.4x) — and `load_mla_layers` reorders just
-  those rows (`MLA_INTERLEAVED_ROPE_ARCHES`, `mla_rope_perm`). How to tell a new family:
+  (DeepSeek V2 / V3 / R1, Kimi K2) and `glm-dsa` (GLM-5.x) store their decoupled-RoPE rows
+  interleaved too — each q head's rope slice and the rope key after the latent in
+  `attn_kv_a_mqa` (row-norm pairing on DeepSeek-V2-Lite's GGUF: 4.4x / 2.4x; GLM-5.2's:
+  2.2x / 3.1x) — and `load_mla_layers` reorders just those rows (`MLA_INTERLEAVED_ROPE_ARCHES`, `mla_rope_perm`). How to tell a new family:
   rows of a rotation pair carry one frequency, so their norms agree — compare (2i, 2i+1)
   against (j, j + hd/2) on a mid layer's attn_k. (`RUSTLLAMA_ROPE_INTERLEAVED=1` also
   skips the MLA reorder; MLA then rotates its rope slices interleaved on the host.) The GGUF
   `rope_freqs.weight` table (Llama-3.1+: the llama3 frequency smoothing, precomputed,
   with no `rope.scaling.*` keys) divides each frequency (`RopeScaling::freq_factors`,
   `with_rope_freq_factors`); it rides the scaled inverse-frequency table every backend
-  and device block already takes.
+  and device block already takes. A PARTIAL rotation (only the first `rope_dim` of each
+  head's dims turn, half-split pairs (i, i + rope_dim/2); the rest pass through — GLM-4.x
+  64 of 128) is FOLDED into a full one at load (`llama_config::partial_rotary` /
+  `fold_partial_rope`): every attention path here turns the whole head (the dense / MoE
+  forward never read `rope_dim`), so each head's q / k rows (+ biases, head norms, LoRA
+  `B` rows: `llama_arch::qk_load_perm`) are reordered to put rotated pair i at full pair
+  (i, i + head_dim/2) and the pass-through dims in the other pairs (`partial_rope_perm`),
+  and a `freq_factors` table turns pair i < rope_dim/2 at the partial rotation's own
+  (scaled) frequency i and the rest at 0 (an infinite divisor: cos 1, sin 0). q·k is the
+  partial rotation's exactly (`partial_rope_fold_matches_partial_rotation`). Not hybrids
+  (they rotate partially in their own forward) nor MLA (its rope slice is a head of its
+  own); the generic forward below folds the same way. Both GLM-4.x layouts are half-split
+  (row norm vs frequency index, Spearman: 0.82 / 0.94 half-split vs 0.41 / 0.43
+  interleaved, GLM-4.7 / GLM-4.6V-Flash attn_k).
 - **Generic per-layer forward (`rustllama-models/src/gen_arch.rs`, `GenModel`):** the
   families whose layers differ in ways the `LlamaModel` fast paths do not carry — `ouro`
   (LOOPED: the whole stack `num_loops` times, K/V per (pass, layer), the output norm
@@ -369,15 +390,211 @@ commands in the chat REPL/TUI mirror this verb set):
   `gemma2`, `gemma3`, `gemma3n`, `gemma4`: GeGLU, `bf16(sqrt(d))` embedding scale,
   local / global RoPE tables, soft-caps, K/V sharing, per-layer inputs, Gemma 3n's
   AltUp streams + LAuReL + Gaussian top-k FFN, Gemma 4's per-layer head widths and
-  26B-A4B dense + routed FFN). The engine drives it through `SeqModel` (`seq_model`,
+  26B-A4B dense + routed FFN), and GLM (`glm4`: GLM-4-0414 / GLM-4.6V-Flash — sandwich
+  norms, gate and up fused in one `ffn_up`, gate rows first; `glm4moe`: GLM-4.5 / 4.6 /
+  4.7 — leading dense layers, then sigmoid-routed experts with a selection bias and a
+  shared expert, `post_attention_norm` as the pre-FFN norm; both with q/k/v biases and the
+  partial RoPE folded as above). The engine drives it through `SeqModel` (`seq_model`,
   like the Mamba scan); its `LlamaModel` slot is a SHELL with zero embeddings, so every
   generation path (logprobs, prompt logprobs, CacheBlend) must route to `seq_model` —
   one that did not returned flat logits (`-ln V` everywhere). Projections go through
   the normal matvec dispatch (GPU where enabled, layer cutoff sized to free VRAM);
-  norms, RoPE and attention run on the host over an f16 K/V cache. Beam search refuses
+  norms, RoPE and attention run on the host over an f16 K/V cache. Routed experts (this
+  forward and every other `SeqModel`) run through `gen_arch::run_routed`: in decode,
+  every picked expert's gate / up as a few multi-matrix calls and then their downs the
+  same way (`experts_one_row` → `matvec_tensor_dispatch_multi_x` →
+  `matvec_tensors_multi_x`: up to 8 matrices and 8 inputs a call, each input quantized
+  once, the bits of one call a matrix) — they ran one expert at a time, three pool joins
+  each; in prefill each expert's rows as one batched GEMM. Inkling-2-Mini UD-IQ3_XXS,
+  CPU decode on the laptop: 2.2 -> 3.8-4.0 tok/s (llama.cpp 2.9-3.5, interleaved).
+  TRIED AND REMOVED: asking the OS for the picked experts' mapped bytes first
+  (`PrefetchVirtualMemory` / `MADV_WILLNEED`) where the experts outgrow RAM — the picks
+  are known only just before they are read, so it had no lead time: 3.9 -> 2.4 tok/s.
+  Beam search refuses
   these models. `RUSTLLAMA_GEN_FORWARD=1` routes any plain dense GQA model through it
   (the parity check: Qwen3-4B / Llama-3.2-3B match the main path's greedy text);
   `RUSTLLAMA_GEN_TRACE=1` prints each layer's hidden RMS / range to stderr.
+  `RUSTLLAMA_MM_CHECK=<rel>` grades every projection of these forwards (`gen_arch::mm`:
+  `GenModel`, `Qwen4Model`, `Glm5NextModel`; not the LM head) against an f64 product over
+  the dequantized weight (F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K) and prints each
+  whose relative L2 error exceeds `<rel>`, with the input's max / rms — what sizes the
+  int8-activation (W8A8) noise of a new model.
+- **Qwen4 (`qwen4exp`, `rustllama-models/src/qwen4_arch.rs`, `Qwen4Model`):** a second
+  `SeqModel` beside `GenModel` (`gen_arch::seq_arch` / `load_seq_model` pick either; the
+  engine takes the `SeqLoaded`). The residual is FOUR streams (`hyper_connection.count`),
+  each `[d]`, laid out stream-major `[hc][d]` — the embedding copied into each. Every
+  mixer and FFN reads a MIX of them and writes back through per-stream injection weights:
+  `hn` = each stream's RMSNorm (`hc_*_norm`, the `1 +` folded), `mix = mean_s(sigmoid(up ·
+  silu(down · hn / hc))[s] * hn[s])`, `inj = 2 sigmoid(inject · hn / hc)` — `hc_*_down_inject`
+  holds the rank-256 down rows and then the `hc` inject rows; the head reads
+  `output_hc_*` (no inject, no final norm). Three of every four layers are Gated DeltaNet
+  (`attn_qkv_gate` = q | k | v | z, value head h reading key head h % n_k — the GGUF's
+  tiled order), the fourth gated attention (`attn_q` per head = q 256 | gate 256, q / k
+  head norms, RoPE on each head's first 64 dims, `out *= sigmoid(gate)`) whose keys
+  past `indexer.top_k` are picked by the QSA indexer: a compressed key per group of
+  `compress_ratios` (4) positions (k_norm of the mean raw key, RoPE'd at the group's
+  first position), score Σ_heads relu(q · kc) / sqrt(128), the best top_k / 4 groups plus
+  the open tail; dense while the window has at most that many groups. Experts: softmax
+  top-8, renormalized, plus a shared expert times sigmoid(`ffn_gate_inp_shexp` · x).
+  Layer 1 adds the PLE n-gram embedding: 16 hash heads (2- and 3-grams of the token
+  history, a predecessor replaced by eos past a document boundary) index
+  `per_layer_token_embd` (Qwen4-35B-A3B: 160M x 128 IQ4_NL, ~11 GB — BORROWED from the
+  mmap, only the looked-up rows are ever read), gated per stream against the hidden
+  state and followed by a dilated causal conv (dilation = the n-gram size). On CUDA the
+  load plans VRAM: LM head first, then each layer's dense weights, the experts only once
+  every layer's dense weights fit; off CUDA every weight is offered to the dispatch, as
+  `GenModel` does. Sampling: a GGUF's `general.sampling.{temp,top_k,top_p,min_p}` is a
+  tier of `recommended_sampling` below the sidecar and the arch table (`qwen4exp` is in
+  the table: temp 1.0, top_k 20, top_p 0.95). Not read: the MTP sidecar, the vision
+  tower (mmproj), `ple.image_token_id`; `rope.dimension_sections` is mRoPE, the same as
+  plain RoPE for text. Parity: `tests/qwen4.rs` runs the GGUFs named in
+  `RUSTLLAMA_QWEN4_FIXTURE` (stems with `.gguf` / `.ids` / `.logits`, built out of tree
+  from `tiny-random/qwen4-moe` and a float64 reference written from the HF semantics)
+  whole and as prefill + decode steps + chunks, dense and sparse indexer: max error ~1e-5
+  against logits of 0.1. Real model (Qwen4-35B-A3B Q4_K_M, CPU) vs llama.cpp, top-5
+  next-token logprobs teacher-forced over a 65-token text: top-1 62 / 65, mean |Δ| 0.17.
+  Our f32-activation run is as far from llama.cpp (0.21) as from our int8-activation
+  default (0.20): both W8A8 schemes (per-32 for Q8_0, per-256 for the K-quants) add the
+  same noise, and the greedy texts part only at near-ties (London / Lyon, 0.07 apart).
+- **GLM-5.3-Flash (`glm5-next`, `rustllama-models/src/glm5next_arch.rs`, `Glm5NextModel`):**
+  a third `SeqModel` (`seq_arch` / `load_seq_model`). Four residual streams under mHC
+  (`hc_{attn,ffn}_{fn,base,scale}`): the streams' unweighted RMSNorm projected to pre /
+  post / comb, `pre = sigmoid + eps` collapses them, `post = 2 sigmoid` expands the block's
+  output, `comb` (row softmax + eps, then Sinkhorn: a column normalize and
+  `sinkhorn_iterations - 1` row + column rounds) mixes the old streams as `combᵀ · H`; the
+  head reads the streams' MEAN through `output_norm`. Three of four layers are KDA (Kimi
+  Delta Attention: q / k / v each a projection + causal depthwise conv + SiLU, a log-decay
+  PER KEY CHANNEL `lb * sigmoid(-ssm_a[h] * (f_b(f_a x) + dt_bias))` with `lb =
+  kda.gate_lower_bound`, `ssm_a` holding `-exp(A_log)`; the output RMSNormed per head and
+  gated by `sigmoid(g_b(g_a x))`). The fourth is MLA with NO RoPE (`rope.dimension_count =
+  0`, refused otherwise), run ABSORBED over an f16 cache of the normed latent (each head's
+  query carried into latent space by its `attn_k_b`, the weighted latent sum out through
+  its `attn_v_b`), keys past `indexer.top_k` chosen by the DSA indexer: per position a
+  LayerNorm'd key and a gate, each complete group of `kpool` (4) positions compressed to
+  `Σ softmax_j(gate + ape[j]) * key` per channel, a query scoring group g as `Σ_h w_h /
+  sqrt(heads) * relu(q_h · k_g / sqrt(dim))`, the best `top_k / kpool` groups plus its own
+  incomplete group; dense while it has no more complete groups than that. An
+  `indexer.types` false layer reuses the picks of the layer right before it (HF passes them
+  one layer on). FFN: `leading_dense_block_count` dense layers, then sigmoid-routed experts
+  (selection bias, `expert_weights_scale`) + an unweighted shared expert; every SwiGLU
+  clamps `gate <= L`, `|up| <= L` (`swiglu_clamp_{exp,shexp}`, per layer). Not read: the MTP
+  block, the vision tower. Parity: `tests/glm5next.rs` (`RUSTLLAMA_GLM5NEXT_FIXTURE`, same
+  stem convention as Qwen4's; built out of tree from `tiny-random/glm-5.3-flash` — FP8 E4M3
+  with 32x32 block scales, dequantized — and a float64 reference written from the HF
+  semantics with the latent rounded to f16 as cached here), dense and sparse indexer, whole
+  and as prefill + decode steps + chunks: max error ~4e-5 against logits of ~1. GOTCHA: that
+  checkpoint's routed experts are raw FP8 codes (std ~128, their scales left at ~1; every
+  other tensor std 0.02): as shipped, FFN outputs reach 1e5, router picks sit 1e-4 apart and
+  a float32 run of the reference ALONE moved its logits by 0.6 — the fixture rescales such
+  tensors to std 0.02 and spreads the router logits (x8). Check a new fixture's conditioning
+  (float32 vs float64 reference) before chasing a mismatch.
+- **DeepSeek V4 (`deepseek4`, `rustllama-models/src/dsv4_arch.rs`, `DeepSeekV4Model`):** a
+  fourth `SeqModel`. The four-stream mHC residual is GLM-5.3-Flash's (`glm5next_arch::
+  hc_pre` = `hc_mix` + `hc_collapse`, `hc_post`, shared); the head reads the streams through its own connection
+  (`output_hc_{fn,base,scale}`: `pre = sigmoid(...) + eps`, no post / comb), then
+  `output_norm`. Attention has ONE shared 512-wide head per position that is key AND value
+  (`attn_kv` + `attn_kv_a_norm`, RoPE on its last 64 dims, pairs INTERLEAVED as DeepSeek's
+  `view_as_complex` reads them — and as unsloth's V4-Flash GGUF stores them: row-norm
+  pairing on blk.0, `attn_kv` 2.5x, `attn_q_b` 2.0x, the norm's weights 1.7x); queries are `q_b(norm(q_a x))` with an unweighted RMSNorm
+  per head; the softmax adds a per-head SINK (`attn_sinks`, `exp(sink - max)` in the
+  denominator, unscaled); the output is turned back by the conjugate rotation at the
+  query's position, then a GROUPED low-rank projection (`attn_output_a` viewed as
+  `output_group_count` matrices, one per group of heads, then `attn_output_b`). Keys: the
+  last `sliding_window` positions (128, own included; a ring per layer) plus, where
+  `compress_ratios[l] = r > 0`, one COMPRESSED entry per complete group of r positions —
+  per channel `sum_j softmax_j(gate · x + ape[j]) * (kv · x)`, the compressor's RMSNorm,
+  RoPE at the group's first position. r = 4 overlaps (projections 2 x 512: a group pools
+  the previous group's rows in the first half with its own in the second); a query sees
+  every group with `g < (p + 1) / r` where r = 128, the indexer's best `indexer.top_k`
+  where r = 4 (its own overlapping compressor of width 128; `sum_h w_h relu(q_h · k_g)`,
+  `w = proj · x / sqrt(dim * heads)`, ties to the lower group). Compressed layers rotate at
+  `compress_rope_freq_base` with YaRN (`rope.scaling.*`, DeepSeek's V4-Flash values where a
+  GGUF has none), window-only layers at `rope.freq_base` without. MoE: sqrt(softplus)
+  scores (`expert_gating_func` 4; 2 sigmoid, 1 softmax), the first `hash_layer_count`
+  layers routed by token id (`ffn_gate_tid2eid`, an I32 `[vocab][k]` table), the rest by
+  top-k of score + `exp_probs_b`; weights the picked scores normalized, times
+  `expert_weights_scale`; clamped SwiGLU experts + shared expert. Not applied: the FP8 /
+  FP4 rounding DeepSeek simulates on cached keys and the indexer (QAT), the indexer's
+  Hadamard rotation (q · k unchanged). Not read: the MTP block. GGUF integer tensors
+  (`I8` / `I16` / `I32` / `I64` / `F64`, types 24-28) parse (`GgmlType`), and `quantize`
+  passes them through. Parity: `tests/dsv4.rs` (`RUSTLLAMA_DSV4_FIXTURE`, Qwen4's stem
+  convention; built out of tree from `tiny-random/deepseek-v4-bf16` and a float64
+  reference written from DeepSeek's `model.py`, with the window, the r = 128 ratio and the
+  indexer's top_k shrunk so ~50 tokens reach every path), whole, as prefill + decode steps
+  + chunks, and in chunks of three: max error 6e-7 against logits of ~0.5. Never run on a
+  real model (V4-Flash is 280B+: no disk for it here).
+- **DeepSeek V4.1 (`deepseek41`)** runs on the same `DeepSeekV4Model` (DeepSeek's V4.1
+  `model.py` / `engram.py`): no RMSNorm on the query heads; compressors without a position
+  bias or overlap, a ratio-1 compressor ungated (its entry the projection alone); only the
+  `kv_source_layers` compress and only the `indexer.source_layers` index — every other
+  layer attends / reuses the latest source's entries / picks, and an index source that is
+  also a K/V source owns the index keys (`k_norm(indexer.attn_k · latent)`, RoPE'd at the
+  group's first position); TWO-LEVEL selection from `indexer.candidate_source_layer` on
+  (`candidate_mask`: that layer's visible scores in blocks of `candidate_block_size`, the
+  `candidate_top_k_blocks` best by their best entry plus the newest block, later sources
+  scoring only inside them); a LAGGED mHC `pre` (a layer's attention reads its streams
+  through the previous layer's FFN `pre` — layer 0 stream 0 alone — its FFN through its own
+  attention's, the head through the last FFN's, then `output_norm`, no head connection);
+  and Engram before the `ple.layers`: each position's 2- .. n-grams of `engram.token_map`
+  ids hashed per layer and head into rows of `per_layer_token_embd`, `engram_kv` to a key
+  per stream and one value, each stream adding `sigmoid(ssqrt(h · gate · key / (rms rms
+  sqrt(d)))) * value`. The table is GGUF type 43 (`GgmlType::Mxfp8Lead`: OCP MXFP8 E4M3
+  with the E8M0 scale byte FIRST, read off the data — ~200 GB, mapped and read a row at a
+  time). Not read: the vision path, the `dspark` draft head. Parity: `tests/dsv4.rs` takes
+  V4.1 stems too (built from DeepSeek's V4.1 reference code in float64): max error ~1.5e-6
+  against logits of ~3. Never run on a real model.
+- **Inkling (`inkling`, `inkling2`, `inkling2_loop`; `rustllama-models/src/inkling_arch.rs`,
+  `InklingModel`):** Thinking Machines' Inkling / Inkling-Small (v1) and Inkling 2 /
+  Inkling-2-Mini, a fifth `SeqModel`. NO RoPE: position enters through short causal
+  convolutions (k and v before attention, the attention and FFN outputs after) and a
+  learned relative-position bias (`r_h · P[dist]`, `r = W_r x`, zero past the extent); full
+  layers scale q and that bias by `tau(p) = 1 + alpha ln(max((p + 1) / n_floor, 1))`,
+  sliding layers see `window` keys. v1: a plain residual, q / k head norms, scale
+  `1 / head_dim`, two dense SwiGLU layers then sigmoid-routed experts whose router also
+  scores two SHARED experts (every picked and shared expert weighted `sigmoid(l) / sum`).
+  v2 replaces the residual with BLOCK ATTENTION RESIDUALS — each layer input is a softmax
+  mix (one learned query; three for a full layer's q / k / v) over the RMS-normed states at
+  the last block boundaries plus the running state — with L2-clipped q / k / relative
+  states, a per-head sink logit, a sigmoid output gate, DYNAMIC k / v convs on full layers
+  (static taps + a per-token projection), soft-capped experts (`softcap(g, 4) sigmoid(g)
+  softcap(u, 25)`) and logits capped at 30. `inkling2_loop` (Inkling-2-Mini) runs layers
+  `[loop.start, loop.end)` `loop.count` times: every pass after the first restarts from
+  the pre-loop state with its own K/V and conv states, each loop layer gating four
+  MESSAGES (mixes of the previous pass's later block states and final state) into its q, k,
+  v and FFN inputs (`(1 - tanh(W_f z)) x + tanh(W_g z) m`). Layouts read off ggml-org's BF16
+  GGUF against the HF checkpoint (convs `[channels][K]`, last tap current row; v2's bias
+  bank `[extent][d_rel]`, v1's `[d_rel][extent]`; fused expert gate_up gates first).
+  Expert tensors may carry a per-expert `<name>.scale` (F32), applied to the expert's
+  outputs: NVIDIA's second-level NVFP4 scale, kept apart by every quant — unsloth's
+  IQ1_S / IQ2_* / type-42 re-quantizations of those experts were quantized without it.
+  GGUF types: 40 (`Nvfp4Ggml`: NVFP4 in 36-byte super-blocks of 64, four E4M3 scales then
+  four 8-byte code runs) and 42 (`Q2_0`: `{f16 d, 16 bytes}` a 64, code j at byte j/4 bits
+  2(j%4), weight `d (code - 1)`, read off unsloth's UD-Q2_K_XL against ggml-org's NVFP4 copy
+  of the same experts). Where no CUDA / Metal device is active both stay AS STORED
+  (`Dtype::Nvfp4GgmlRaw` / `Dtype::Q2_0Raw`: borrowed from the mapping under zero-copy, CPU
+  matvecs reading them in place — `nvfp4::matvec_nvfp4_ggml_w_f32_a`, `matvec_q2_0_w_f32_a`,
+  AVX2 + scalar); re-laid, Inkling-2-Mini UD-IQ3_XXS's 3.6 GiB of type-40 experts were an
+  owned copy. Where one is, they are re-laid losslessly for its kernels: 40 into `Nvfp4Raw`,
+  42 into `Q4_0Raw` (nibble = code + 7 — every backend's Q4_0 kernels, at twice its bytes).
+  Ids 39 / 40 / 42 re-lay straight from the file's bytes (they went through a whole f32
+  dequantize first: 2.7 GB a 2304 x 2304 x 128 expert tensor) and a re-laid tensor never
+  borrows the mapping. Not read: the vision tower, `loop.varying` (refused). Parity: `tests/inkling.rs`
+  (`RUSTLLAMA_INKLING_FIXTURE`, Qwen4's stem convention; float64 references written from
+  the HF modeling files, a looped v2 and a v1): 1.3e-3 / 9e-5 of the logits' scale, the
+  looped one's error the reference's own f32-vs-f64 spread at the same positions. GOTCHA:
+  three passes amplify f16 K/V rounding flips, and a top-k routing margin of 1e-4..6e-4
+  flips under them (a seed whose smallest margins were 2.4e-4 / 1.4e-4 failed by ~0.5
+  exactly at those rows) — the generator prints its smallest margins; pick a seed clear of
+  them before chasing a mismatch. Real model (Inkling-2-Mini UD-IQ3_XXS, CPU) vs llama.cpp,
+  top-5 next-token logprobs teacher-forced over a 76-token text: top-1 73 / 75, mean |Δ| 0.023
+  on the top token, 0.078 over the shared top-5 (our f32-activation run: 74 / 75, 0.022 /
+  0.084; ours int8 vs f32: 0.016 / 0.060); greedy text the same through "A. Simple sentence",
+  then a `\n` vs `\n\n` near-tie. Before the IQ3_XXS grid fix below it was 67 / 75, 0.16 /
+  0.41 — that gap was the grid, not activation noise. Private memory 456 vs 2382 MiB (the
+  type-40 experts read in place). UD-Q2_K_XL (type 42; llama.cpp cannot load it): coherent;
+  its type-42 experts against the same
+  experts' type-40 copy in UD-IQ3_XXS, each times its `.scale`: cos 0.93, norm ratio 0.97 — a
+  4-level quantizer's error, so the decode is right.
 - The server speaks the **OpenAI** API (`/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings`, `/v1/models`, and the **Responses** API — `/v1/responses` + GET /
   DELETE `/v1/responses/{id}` + `/input_items`: `rustllama-server/src/responses.rs`
@@ -479,6 +696,63 @@ commands in the chat REPL/TUI mirror this verb set):
   the GGUF has no `add_bos_token` key (Llama-3.x GGUFs do not), the tokenizer family
   decides (`default_add_bos`): SentencePiece `llama` and the Llama-3 BPE pre-tokenizers
   (`llama-bpe`, `llama3`, `llama-v3`) yes, the rest no.
+- **Split GGUFs** (`<stem>-0000k-of-0000n.gguf`; the metadata in file 1 with
+  `split.count` / `split.tensors.count`): `Gguf::open` on ANY file of a set opens the
+  whole set from file 1 — each tensor records its shard (`TensorInfo::shard`) and a
+  borrowed zero-copy weight keeps its own shard's map (`Gguf::mmap_backing`). Sizes
+  (`rustllama_gguf::model_file_bytes`), deletes (`model_files`), the model list (later
+  shards hidden) and `model pull` (every shard, one progress total, returns file 1) take
+  the set as one model.
+- **Multi-token-prediction blocks:** trailing `<arch>.nextn_predict_layers` blocks (one
+  with `nextn.eh_proj`, or no `attn_norm`) are not part of the stack — DeepSeek V3 / R1's
+  blk.61, GLM-4.5 / 4.7's blk.92, GLM-5's blk.78 — on every non-hybrid model (`LlamaConfig`;
+  `GenModel::load`'s `n_blocks` for the metadata arrays vs `n_layers`). Current
+  DeepSeek / GLM-5 / GigaChat 3 GGUFs also split the MLA KV up-projection per head
+  (`attn_k_b` + `attn_v_b`, no `attn_kv_b`): `mla_kv_b_from_split` assembles the combined
+  matrix (`tests/mla.rs`: split == combined, bit-exact). GLM-5.x (`glm-dsa`) is DeepSeek
+  V3.2's layout and runs the MLA path WITH its DSA lightning indexer (`MlaIndexerWeights`,
+  `mla_index_select`; HF `GlmMoeDsaIndexer`): each position's key is `LayerNorm(attn_k ·
+  x)` (eps 1e-6; its first rope dims rotated — stored interleaved, reordered half-split
+  with the norm's weight / bias), kept per layer (`MlaKvCache::index_key`); a query is
+  `attn_q_b` of the q latent per indexer head, weighted by `proj · x`; a position scores
+  `Σ_h w_h relu(q_h · k_t) / sqrt(heads · dim)` and the best `indexer.top_k` (ties to the
+  earlier) are the ones attended — every position while the window holds at most top_k.
+  An `indexer.types` false layer reuses the layer before it's selection. Not applied: the
+  indexer's Hadamard rotation (on q and k alike, q · k unchanged) and its FP8 rounding.
+  A V3.2 GGUF without the indexer tensors runs dense (exact to 2048 keys). `tests/mla.rs`:
+  dense within top_k, a different selection past it, naive == absorbed. A MoE router with
+  no `expert_gating_func` key is sigmoid where the GGUF has a selection bias
+  (`exp_probs_b`), else softmax (`expert_gating_sigmoid` — ggml-org's GLM-4.7-Flash, a
+  `deepseek2`, has the bias and no key), and a MoE model's leading dense layers take
+  their own FFN width (`feed_forward_length`; the experts' is
+  `expert_feed_forward_length`: GLM-4.7-Flash 10240 vs 1536 — the MLA forward sized both
+  by the experts' and panicked). GLM-4.7-Flash Q4_K (CPU) vs llama.cpp, top-5 next-token
+  logprobs teacher-forced over a 65-token text: top-1 64 / 65, mean |Δ| 0.03 on the top
+  token, 0.08 over the shared top-5 (the greedy texts part after the first sentence, at a
+  near-tie). MLA requests reuse the LIVE sequence's common prefix
+  (`prepare_prefix_reuse`: the latent cache truncates like K/V); the snapshot pool holds no
+  latents, so a chat re-prefilled its whole conversation every turn before.
+- **Chat templates:** `tojson` is HF's (`py_tojson` in the tokenizer crate: Python
+  `json.dumps(ensure_ascii=False)` — `", "` / `": "` separators, `","` when indented,
+  Python float reprs `1.0` / `1e-05`, non-ASCII raw; `indent` / `ensure_ascii` /
+  `separators` / `sort_keys`), the text every template was trained against. The serde
+  filter it replaced wrote `{"a":1}` and refused GLM's `tojson(ensure_ascii=False)`, so
+  every GLM render failed. Request JSON keeps its key order (workspace `serde_json`
+  `preserve_order`): a tool schema's properties render in the order the client sent them,
+  not sorted. Pre-tokenizers: GLM 4.x / 5.x (`glm4`) the Llama-3 regex, Qwen4 (`qwen4`)
+  Qwen 3.5's without its NFC, GigaChat 3 (`gigachat`) o200k's. A turn also ends at
+  `tokenizer.ggml.eot_token_id` / `eom_token_id` and at GLM's `<|user|>` /
+  `<|observation|>` (`Tokenizer::eog_token_ids`).
+- **Tool-call formats** (`rustllama-server/src/tool_formats.rs`): besides
+  `<tool_call>{json}</tool_call>`, `<|python_tag|>` and `[TOOL_CALLS][…]`, the whole-output
+  and streaming parsers read DeepSeek V3.2 / V4 DSML, DeepSeek V3 / R1 / V3.1, Kimi K2,
+  GLM 4.5..5.x (`<arg_key>` / `<arg_value>`), Qwen3-Coder / Qwen 3.5..4
+  (`<function=f><parameter=p>`), Mistral `[TOOL_CALLS]f[ARGS]{…}` and Inkling — each read
+  off the templates the GGUFs ship. The XML and DSML forms write a string argument as raw
+  text, so a value's JSON type comes from the request's tool schema (`ParamTypes`: `2024`
+  stays a string where the parameter is one); with no schema a value that parses as JSON
+  is that value. The streaming parser holds the output back from any opener in
+  `STREAM_MARKERS`.
 - **SentencePiece (`tokenizer.ggml.model = "llama"`):** encoded as a BPE whose merges
   are recovered from the piece scores (`spm_merges`: every split of a normal piece into
   two pieces, ranked by the joined piece's score), no split at spaces. A BPE-trained
@@ -493,6 +767,27 @@ commands in the chat REPL/TUI mirror this verb set):
   compounded to ~4x on every common word and a long-prompt completion lost its
   spaces ("attributedto") — that looked like a forward-pass bug and was not. DRY
   still sees the whole history.
+- **IQ1_S / IQ1_M decode:** a weight is `dl · (g ± 1/8)` — `IQ1S_GRID` already holds the
+  −1 / 0 / +1 coordinates, the delta's sign from qh bit 15 (IQ1_M: bits 3 / 7 of each qh
+  byte), + where clear. Every path (gguf dequant + encoder, CPU scalar / AVX2 / AVX-512 /
+  NEON, CUDA, SYCL, Metal) decoded `dl · (g − 1 ± 1/8)` until 2026-12: self-consistent with
+  our encoder (round trips passed), but an asymmetric range — "IQ1_S needs an imatrix,
+  cos ~0.6" was this bug. Checked against unsloth's IQ1_S experts vs the same experts as
+  IQ2_S in another of their quants: cos 0.84 / norm ratio 1.05 decoded right, 0.46 / 1.9
+  the old way.
+- **IQ3_XXS grid:** `IQ3XXS_GRID` (rustllama-gguf `dequant.rs`, the one source of the
+  CUDA / SYCL / Metal build.rs tables and the encoder) had four wrong entries at 168..=171
+  — one holding a byte of 172, not an IQ3_XXS magnitude (`{4, 12, .., 52, 62}`) — and
+  every entry after them shifted down by two, until 2026-12: every IQ3_XXS weight past
+  entry 167, about a third, decoded to another grid point on every backend. Found because
+  the NEON W8A8 kernel (`sdot`, signed bytes) read 172 as −84 where x86's `maddubs`
+  (unsigned) did not. HOW TO CHECK A CODEBOOK: take a tensor stored in that format in one
+  quant of a model and the same tensor in another format (another quant of the same
+  model, or a Q8_0), and for each grid entry regress its four bytes over every weight
+  that used it against the reference (scaled by the block's own scale and the global
+  ratio) — a right table fits within a fraction of a level step, a wrong entry is off by
+  whole levels. Every IQ grid (IQ1_S, IQ2_XXS / XS / S, IQ3_XXS / S) now fits with no
+  entry off; `iq3_grids_are_well_formed` checks the IQ3 tables' bytes and ordering.
 - The GUI embeds the server in-process; it sets `RUSTLLAMA_GUI_EMBEDDED=1` so
   the embedded start skips the blocking first-load autotune (that autotune runs
   as a separate subprocess with a progress modal instead).
@@ -512,7 +807,14 @@ threads, MoE placement, the flash/SSM/spec knobs — is also kept per model
 every reader takes the model key (`load_cache_for` / `for_model`): a model reads
 its own winner, else the system-wide value (the last tune of any model). Only
 machine properties — kernel verdicts, per-device perf, the host matvec
-crossovers — are system-wide alone.
+crossovers — are system-wide alone. Stages that cannot apply to a model are skipped
+off GGUF capability peeks before they load it; a model that runs on a per-layer
+`SeqModel` forward (`gen_arch::seq_arch`: the generic forward, Qwen4, GLM-5.3-Flash,
+DeepSeek V4, Inkling) skips every stage whose knob that forward does not read (the
+device-resident attention / prefill block A/Bs, multi-GPU mode, K/V type and layout,
+CacheBlend, flash attention, batching engine, MoE VRAM margin, prefill chunk, the
+speculative sweeps, the SSM / DeltaNet chunk lengths) with a `(skipped: per-layer
+forward …)` line — each had loaded a multi-GB model to measure a setting nothing used.
 
 The sweep's `--validate-kernels` stage runs the GPU kernel parity probes and
 caches a pass/fail **verdict** per kernel (`TuningResult.kernel_verdicts`); the
@@ -626,9 +928,24 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `[inference].zerocopy_weights`; env wins). Unset = AUTO: raw quant tensors are
   borrowed from the GGUF mmap (no private copy — ready in ~1/10 the time, weights are
   reclaimable file pages) whenever a CUDA GPU is active, including layers a partial
-  offload leaves in RAM; on a CPU-only host they are copied (mapped pages measured ~7%
-  slower to compute from) unless the copy would not fit in free RAM, in which case
-  the file is mapped (`accel::zerocopy_spill_rule`).
+  offload leaves in RAM, and on every Linux host: there the CPU decodes FASTER from the
+  mapping (advised for 2 MiB pages, see `RUSTLLAMA_HUGE_PAGES`) than from a copy —
+  10-core Broadwell, copy vs mapped: Qwen3-0.6B Q8_0 36.9 vs 39.6 tok/s, Qwen3-4B
+  Q4_K_M 13.7 vs 14.6, Llama-3.2-3B 16.2 vs 18.1. Other CPU-only hosts copy unless the
+  copy would not fit in free RAM, in which case the file is mapped
+  (`accel::zerocopy_spill_rule`).
+- `RUSTLLAMA_HUGE_PAGES=0` — leave weight memory on 4 KiB pages (Linux; default: the
+  GGUF mapping is advised `MADV_HUGEPAGE` at open, so a cold read fills 2 MiB page-cache
+  folios where the filesystem keeps large folios — ext4 from 6.16, XFS — and an OWNED
+  weight copy (`rustllama_tensor::huge`) is advised before it is written). A CPU matvec
+  reads at the memory's bandwidth, and that depends on the physical layout: 3 GB read in
+  expert-sized windows on the Broadwell, 4 KiB pages faulted interleaved with another
+  allocation ~30 GB/s, small page-cache folios ~28, 2 MiB pages ~44. Owned copies: 4 KiB
+  vs 2 MiB, Qwen3-0.6B Q8_0 32.6 vs 36.9 tok/s, Qwen3-4B 12.7 vs 13.7. Mapped, small vs
+  huge folios: 0.6B 42.8 vs 39.6 (the one loss, unexplained), 4B 14.4 vs 14.6, Llama-3.2-3B
+  15.4 vs 18.1. A raw-passthrough tensor loads as ONE copy (it went through an f32
+  dequantize stage first). GOTCHA: folios persist in the page cache across processes —
+  an A/B of small vs huge must evict the file between runs.
 - `RUSTLLAMA_CPU_W8A8=0|1` — CPU int8-activation (W8A8) matvecs + prefill GEMMs off / on
   for every format they cover (default: per format from the `cpu:w8a8:<fmt>` verdict — the
   `tune --validate-kernels` probe grades each against the fair W8A8 reference and enables it
@@ -638,11 +955,24 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   Q4_K / Q6_K a per-256 one with the sub-block scales inside the integer dot (int32 across
   the super-block). The batched matvec runs as one GEMM over the chunk (row blocks across
   the pool, token tiles of 4). Qwen3-0.6B Q8_0 on a 10-core Broadwell: pp512 12.0 -> 2.16 s.
-  Thirteen formats: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL (per-32 activation scale), Q4_K,
+  Formats: Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL (per-32 activation scale), Q4_K,
   Q5_K, Q6_K, Q3_K, Q2_K, IQ4_XS, IQ3_S (per-256; IQ3_S: one `vpgatherdd` of the eight
   9-bit-indexed grid words a 32 weights, the sign bits moved onto the activation by
   `sign_epi8`, the unsigned magnitudes `maddubs`'d, the per-32 scale in the `madd`; aarch64
-  looks the words up and flips the weights' signs for `sdot`). The matvec and the prefill GEMM are graded
+  looks the words up and flips the weights' signs for `sdot`). IQ3_XXS / IQ2_XXS / IQ2_XS /
+  IQ2_S (`row_iq_grid`: x86 one gather of a 32's grid entries in element order, the sign
+  vector one 64-bit gather of `KSIGN_PM1` — `KSIGNS_IQ2XS` spelled out as ±1 bytes — or
+  IQ2_S's sign bytes by compare; aarch64 looks the entries up and multiplies by the ±1
+  bytes; the per-32 or per-16 scale in the `madd` / `mla`), IQ1_S / IQ1_M (`8·(g ± 1/8)`
+  = `8g ± 1`, an odd int8: magnitude 1 / 7 / 9 into `maddubs`, sign onto the activation,
+  the 1/8 into the float scale), NVFP4 (ours and type 40) / MXFP4 (`row_e2m1`: a `pshufb`
+  of the doubled E2M1 codebook; NVFP4's two per-16 E4M3 scales of a 32 one float vector),
+  Q2_0 (type 42: unsigned codes, the −1 the activation block's code sum) — per-32
+  activation scale for the FP4s and Q2_0 (`act_block` 32 under a 64-weight block for type
+  40 / Q2_0), per-256 for the IQs. One thread, 2560 x 2560, matvec / 16-token GEMM vs the
+  f32-activation kernels (laptop P-core): NVFP4 14.6x / 23x, type 40 14x / 21x, MXFP4 8x /
+  11x, IQ1_M 6.1x / 12x, IQ2_XS / IQ2_S 4.3x / 9x, IQ3_XXS / IQ2_XXS 2.8x / 7.5x, IQ1_S /
+  Q2_0 1.1-1.2x / 2.5-3.5x. The matvec and the prefill GEMM are graded
   apart (`cpu:w8a8:<fmt>` / `cpu:w8a8_gemm:<fmt>`): a format can win one and lose the
   other. x86 runs a four-row matvec form (one activation load serves four rows;
   `RUSTLLAMA_CPU_ROWS4=0` = one row at a time, only float summation order differs). On x86
@@ -651,10 +981,14 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   one 16-byte weight load — no shuffle a pair; the scales come pre-split even / odd), a
   third activation slot beside the per-32 and per-256 ones (`Q8Act::fits` checks the
   layout): IQ4_XS one thread 8.4 -> 11.7 G weights/s. q/k/v and gate/up run as ONE
-  multi-matrix call over one quantized activation (`matvec_tensors_multi`, up to 4).
+  multi-matrix call over one quantized activation (`matvec_tensors_multi`, up to 8 —
+  the host MoE experts' gate/up, four experts a call; `matvec_tensors_multi_x` gives each
+  matrix one of up to 8 inputs, each quantized once — their downs; outputs bit-identical
+  to one call a matrix).
   LOADER RULE: where these kernels run (`q8act::cpu_ok()`), Q5_0 / Q4_1 / Q5_1 / Q2_K /
   Q3_K / IQ4_XS / IQ4_NL / IQ3_S tensors stay raw at every size — the "fits in L3 → dequantize to
-  F16" rule read 4-6x the bytes per decode and spent ~40 s dequantizing a 4B model.
+  F16" rule read 4-6x the bytes per decode and spent ~40 s dequantizing a 4B model — and
+  the IQ2 / IQ3_XXS / IQ1 / FP4 / Q2_0 ones too.
   Broadwell 10C, Qwen3-4B decode vs llama.cpp: Q2_K 17.7 / 14.4, Q3_K_M 14.2 / 12.7,
   IQ4_XS 13.3 / 10.8, Q4_K_M 12.1 / 12.0, Q4_0 12.5 / 13.6; 0.6B Q8_0 43.8 / 41.6.
   PACKED PREFILL GEMM (`q8act/pack.rs` x86, `q8act/pack_neon.rs` aarch64;
@@ -1488,10 +1822,30 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   (`HostRegistration`) the DMA reads the mapped weights directly. H2D measured ~7 GB/s
   pageable, ~10.5 through the ring, 12 pinned. Qwen1.5-MoE Q4_K_M on one RTX 3070 Ti, 9
   of 24 layers' experts on the host, ctx 4096 (`--repeats 3`): pp512 307 (CPU experts)
-  -> 1039 (pageable copies) -> ~1430 tok/s, pp2048 ~2520, decode 77 (llama.cpp `-ncmoe
-  9`: 1009 / 76.2; `-ncmoe 8` 1113 / 81.7 at llama-bench's small context); host anon
-  ~270 MB (llama.cpp 373 — the host experts stay file-backed in both). Greedy text
-  identical streamed vs CPU experts. The plan is PER MODEL (`LlamaModel::
+  -> 1039 (pageable copies) -> ~1430 tok/s, pp2048 ~2520, decode 77 -> 90 with the huge
+  pages below (llama.cpp `-ncmoe 9`: 1009 / 76.2; `-ncmoe 8` 1113 / 81.7 at llama-bench's
+  small context); host anon ~270 MB (llama.cpp 373 — the host experts stay file-backed in
+  both). Greedy text identical streamed vs CPU experts. HOST EXPERTS ON 2 MiB PAGES
+  (`rustllama-models/src/huge_pages.rs`, `LlamaModel::huge_page_moe_host_experts`, before
+  `set_moe_host_experts`): the host-expert matvecs read every picked expert once a token,
+  and from 4 KiB file pages they stopped at ~28 GB/s on the 10-core Broadwell whose 2 MiB
+  pages read at ~44 (a page walk every 4 KiB; ten threads or twenty, the same). IN PLACE
+  first: the range's whole 2 MiB pages are advised `MADV_HUGEPAGE` and faulted in
+  (`MADV_POPULATE_READ`) — where the filesystem keeps large page-cache folios (ext4 from
+  Linux 6.16, XFS) the readahead reads 2 MiB folios and each maps by one PMD entry; still
+  file-backed, shared, reclaimable, nothing added. `/proc/self/smaps` `FilePmdMapped`
+  says whether it took; a range the cache already held in small folios (read before the
+  advice) is dropped (`MADV_DONTNEED` + `POSIX_FADV_DONTNEED`, only a read-only file
+  mapping with no private pages) and read again — once: the folios outlive the process,
+  and the next load maps them at once (Qwen1.5-MoE's 3 GB: +11 s that one load on this
+  box's disk). What does not come up huge is COPIED into anonymous memory advised before
+  it is written, where the copy fits the zero-copy spill rule (the same speed, +the bytes
+  in anon: 3.2 GB; a copy page-locks on GeForce, so prefill DMAs straight from it — no
+  faster than the ring, the same text). `RUSTLLAMA_MOE_HOST_HUGE=0` leaves the mapping
+  alone, `=file` in place only, `=copy` copies; default both, on Linux with THP not
+  `never`. GOTCHA: huge folios persist in the page cache, so after one load an `=0` run
+  maps them huge too — clear the file from the cache for a 4 KiB baseline. The plan is
+  PER MODEL (`LlamaModel::
   set_moe_host_experts` / `moe_host_expert_layer`; the engine reports it as
   `moe_expert_placement`): its host experts are registered with the dispatch by ADDRESS
   (`accel::MoeHostExperts`, read by `weight_forced_to_cpu` — two loaded models share

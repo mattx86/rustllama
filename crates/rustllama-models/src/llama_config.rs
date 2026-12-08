@@ -405,6 +405,26 @@ pub struct MlaConfig {
     /// Per-head V width (= the attention-output per-head width),
     /// `{arch}.attention.value_length`.
     pub v_head_dim: usize,
+    /// The DeepSeek Sparse Attention lightning indexer (GLM-5.x `glm-dsa`), where the
+    /// GGUF declares one (`{arch}.attention.indexer.*`): past `top_k` positions each
+    /// query attends only to the `top_k` its layer's indexer scores highest.
+    pub indexer: Option<MlaIndexerConfig>,
+}
+
+/// [`MlaConfig::indexer`]: `heads` query heads of `dim` (its first `qk_rope_head_dim`
+/// rotated), one shared key of `dim` per position.
+#[derive(Debug, Clone)]
+pub struct MlaIndexerConfig {
+    /// `{arch}.attention.indexer.head_count`.
+    pub heads: usize,
+    /// `{arch}.attention.indexer.key_length`.
+    pub dim: usize,
+    /// `{arch}.attention.indexer.top_k`: the positions a query keeps.
+    pub top_k: usize,
+    /// `{arch}.attention.indexer.types`, one per layer: `false` = the layer has no
+    /// indexer and reuses the selection of the last layer that ran one (GLM-5.3's
+    /// "shared" layers). Empty = every layer with indexer tensors runs its own.
+    pub types: Vec<bool>,
 }
 
 impl MlaConfig {
@@ -566,12 +586,10 @@ impl LlamaConfig {
                         arch, n_experts_used, n
                     )));
                 }
-                // D4+M4: per-arch routing policy. ggml stores
-                // `expert_gating_func` as an enum (1 = softmax, 2 = sigmoid).
+                // D4+M4: per-arch routing policy (`expert_gating_sigmoid`).
                 // `expert_weights_norm` defaults per arch — qwen2moe omits it
                 // and means false; every other MoE arch means true.
-                let gating_sigmoid =
-                    u32_optional(gguf, &key("expert_gating_func")).unwrap_or(1) == 2;
+                let gating_sigmoid = expert_gating_sigmoid(gguf, &arch);
                 let norm_topk_default = arch != "qwen2moe";
                 let norm_topk =
                     bool_optional(gguf, &key("expert_weights_norm")).unwrap_or(norm_topk_default);
@@ -633,9 +651,28 @@ impl LlamaConfig {
                 let qk_rope_head_dim = u32_optional(gguf, &key("rope.dimension_count"))
                     .map(|v| v as usize)
                     .unwrap_or(head_dim);
-                // Per-head V width. `value_length` on real deepseek2 GGUFs.
-                let v_head_dim = u32_optional(gguf, &key("attention.value_length"))
-                    .map(|v| v as usize)
+                // Current converters (DeepSeek V3 / R1 re-converts, GLM-4.7-Flash,
+                // GigaChat3, Kimi) split `attn_kv_b` per head into `attn_k_b`
+                // `[qk_nope, kvr, n_heads]` + `attn_v_b` `[kvr, v, n_heads]` and
+                // write the ABSORBED widths in `key_length` / `value_length` (`kvr
+                // + rope`, `kvr`: attention as MQA over the latent), the per-head
+                // ones in `key_length_mla` / `value_length_mla`. The tensors'
+                // shapes are authoritative, the `_mla` keys next.
+                let k_b_dims = gguf.tensor("blk.0.attn_k_b.weight").map(|t| t.dims.clone());
+                let v_b_dims = gguf.tensor("blk.0.attn_v_b.weight").map(|t| t.dims.clone());
+                let key_length_mla =
+                    u32_optional(gguf, &key("attention.key_length_mla")).map(|v| v as usize);
+                // Per-head V width. `value_length` on the older deepseek2 GGUFs.
+                let v_head_dim = v_b_dims
+                    .as_ref()
+                    .filter(|d| d.len() == 3 && d[0] as usize == kv_lora_rank)
+                    .map(|d| d[1] as usize)
+                    .or_else(|| {
+                        u32_optional(gguf, &key("attention.value_length_mla")).map(|v| v as usize)
+                    })
+                    .or_else(|| {
+                        u32_optional(gguf, &key("attention.value_length")).map(|v| v as usize)
+                    })
                     .unwrap_or(head_dim);
                 // qk_nope_head_dim: prefer DERIVING it from the actual
                 // `attn_kv_b` output width — `out = n_heads * (qk_nope +
@@ -651,7 +688,17 @@ impl LlamaConfig {
                     .map(|out| out / n_heads)
                     .filter(|&per_head| per_head > v_head_dim)
                     .map(|per_head| per_head - v_head_dim);
-                let qk_nope_head_dim = qk_nope_from_tensor
+                let qk_nope_from_split = k_b_dims
+                    .as_ref()
+                    .filter(|d| d.len() == 3 && d[1] as usize == kv_lora_rank)
+                    .map(|d| d[0] as usize);
+                let qk_nope_head_dim = qk_nope_from_split
+                    .or(qk_nope_from_tensor)
+                    .or_else(|| {
+                        key_length_mla
+                            .filter(|&l| l > qk_rope_head_dim)
+                            .map(|l| l - qk_rope_head_dim)
+                    })
                     .or_else(|| {
                         u32_optional(gguf, &key("attention.key_length")).map(|v| v as usize)
                     })
@@ -661,15 +708,56 @@ impl LlamaConfig {
                 let q_lora_rank = u32_optional(gguf, &key("attention.q_lora_rank"))
                     .filter(|&r| r > 0)
                     .map(|r| r as usize);
+                let indexer = u32_optional(gguf, &key("attention.indexer.head_count"))
+                    .filter(|&h| h > 0)
+                    .zip(u32_optional(gguf, &key("attention.indexer.key_length")))
+                    .zip(u32_optional(gguf, &key("attention.indexer.top_k")))
+                    .filter(|((_, dim), top_k)| *top_k > 0 && (*dim as usize) >= qk_rope_head_dim)
+                    .map(|((heads, dim), top_k)| MlaIndexerConfig {
+                        heads: heads as usize,
+                        dim: dim as usize,
+                        top_k: top_k as usize,
+                        types: crate::gen_arch::md_bool_array(
+                            gguf,
+                            &key("attention.indexer.types"),
+                        )
+                        .unwrap_or_default(),
+                    });
                 Some(MlaConfig {
                     q_lora_rank,
                     kv_lora_rank,
                     qk_nope_head_dim,
                     qk_rope_head_dim,
                     v_head_dim,
+                    indexer,
                 })
             }
             _ => None,
+        };
+
+        // Converters count a model's multi-token-prediction blocks in `block_count`
+        // (`nextn_predict_layers`, the last blocks: GLM-5's blk.78 of 79, GLM-4.5 /
+        // 4.6 / 4.7's blk.92 of 93, GLM-4.7-Flash's, re-converted DeepSeek V3's). Each
+        // is a whole transformer block plus the draft head's projection, for
+        // speculative decoding only — run as a main layer it adds one more block to the
+        // residual stream. A trailing block counts as one where it carries the head
+        // (`nextn.eh_proj`) or is not in the file at all (GLM-5.3-Flash ships it in an
+        // `mtp-*.gguf` of its own); a declared count whose blocks are ordinary layers
+        // keeps them. Hybrid models skip theirs in the forward
+        // (`HybridConfig::nextn_predict_layers`).
+        let n_layers = if hybrid.is_none() {
+            let nextn = u32_optional(gguf, &key("nextn_predict_layers")).unwrap_or(0) as usize;
+            let is_mtp = |l: usize| {
+                gguf.tensor(&format!("blk.{l}.nextn.eh_proj.weight"))
+                    .is_some()
+                    || gguf.tensor(&format!("blk.{l}.attn_norm.weight")).is_none()
+            };
+            let mtp = (0..nextn.min(n_layers.saturating_sub(1)))
+                .take_while(|&i| is_mtp(n_layers - 1 - i))
+                .count();
+            n_layers - mtp
+        } else {
+            n_layers
         };
 
         let hadamard = parse_hadamard(gguf)?;
@@ -677,7 +765,12 @@ impl LlamaConfig {
         // RoPE context-extension scaling (`{arch}.rope.scaling.*`). Absent on
         // most models → `None` (positions use the baked `rope_theta`).
         let rope_scaling = parse_rope_scaling(gguf, &arch);
-        let rope_scaling = with_rope_freq_factors(gguf, rope_scaling, head_dim, rope_dim);
+        let rope_scaling =
+            if hybrid.is_none() && mla.is_none() && partial_rotary(head_dim, rope_dim) {
+                fold_partial_rope(gguf, rope_scaling, head_dim, rope_dim, rope_theta)
+            } else {
+                with_rope_freq_factors(gguf, rope_scaling, head_dim, rope_dim)
+            };
         // Gemma2 logit soft-capping + per-family scaling factors. Each is
         // `None` on models that don't declare it → no behavior change.
         let attn_logit_softcapping = f32_optional(gguf, &key("attn_logit_softcapping"));
@@ -1069,6 +1162,20 @@ fn u32_required(gguf: &Gguf, key: &str) -> Result<u32, ConfigError> {
     }
 }
 
+/// The router's gating function: `{arch}.expert_gating_func` (ggml enum: 1 = softmax,
+/// 2 = sigmoid). Without the key, sigmoid where the GGUF carries a routed selection bias
+/// (`blk.N.exp_probs_b`) — that bias only exists beside sigmoid scores (DeepSeek-V3's
+/// router: V3 / R1, Kimi K2, GLM-4.5+; ggml-org's GLM-4.7-Flash GGUF, a `deepseek2`, has
+/// the bias and no key) — else softmax (DeepSeek-V2, Mixtral, Qwen-MoE).
+pub(crate) fn expert_gating_sigmoid(gguf: &Gguf, arch: &str) -> bool {
+    match u32_optional(gguf, &format!("{arch}.expert_gating_func")) {
+        Some(f) => f == 2,
+        None => gguf.tensors().iter().any(|t| {
+            t.name.ends_with(".exp_probs_b.bias") || t.name.ends_with(".exp_probs_b.weight")
+        }),
+    }
+}
+
 fn u32_optional(gguf: &Gguf, key: &str) -> Option<u32> {
     u32_required(gguf, key).ok()
 }
@@ -1121,6 +1228,73 @@ pub(crate) fn parse_rope_scaling(gguf: &Gguf, arch: &str) -> Option<RopeScaling>
         high_freq_factor: f32_optional(gguf, &key("rope.scaling.high_freq_factor")).unwrap_or(4.0),
         freq_factors: None,
     })
+}
+
+/// A PARTIAL rotation: only the first `rope_dim` of each head's `head_dim` dims are
+/// rotated (half-split pairs `(i, i + rope_dim/2)`), the rest pass through — GLM-4.5 /
+/// 4.6 / 4.7 (64 of 128). Every attention path of a dense / MoE model here rotates
+/// the full head, so such a model is FOLDED into a full rotation at load: each head's
+/// q / k rows (+ biases, head norms) are reordered so a rotated pair sits at a full
+/// pair `(i, i + head_dim/2)` and the pass-through dims fill the other pairs
+/// (`llama_arch::partial_rope_perm`), and those other pairs turn at frequency 0
+/// ([`fold_partial_rope`]'s factor table). q and k move alike, so q·k is the partial
+/// rotation's exactly; V and O are untouched. (Hybrid models rotate partially in their
+/// own forward; MLA's rope slice is a head of its own.)
+pub(crate) fn partial_rotary(head_dim: usize, rope_dim: usize) -> bool {
+    rope_dim > 0 && rope_dim < head_dim && rope_dim % 2 == 0 && head_dim % 2 == 0
+}
+
+/// The RoPE scaling of a [`partial_rotary`] model folded into a full rotation: a
+/// per-frequency divisor table (`RopeScaling::freq_factors`, which every backend's
+/// inverse-frequency table takes) under which full-width pair `p` turns at the
+/// partial rotation's frequency `p` — its own scaling applied over `rope_dim`, and a
+/// `rope_freqs.weight` table of `rope_dim / 2` factors too — and every pair past
+/// `rope_dim / 2` at 0 (an infinite divisor: cos 1, sin 0).
+pub(crate) fn fold_partial_rope(
+    gguf: &Gguf,
+    scaling: Option<RopeScaling>,
+    head_dim: usize,
+    rope_dim: usize,
+    rope_theta: f32,
+) -> Option<RopeScaling> {
+    // The partial rotation's own scaling (+ a `rope_freqs` table sized for it).
+    let part = with_rope_freq_factors(gguf, scaling, rope_dim, rope_dim);
+    Some(fold_partial_scaling(part, head_dim, rope_dim, rope_theta))
+}
+
+/// [`fold_partial_rope`] past the GGUF read: `part` is the partial rotation's own
+/// scaling, over `rope_dim`.
+pub(crate) fn fold_partial_scaling(
+    part: Option<RopeScaling>,
+    head_dim: usize,
+    rope_dim: usize,
+    rope_theta: f32,
+) -> RopeScaling {
+    let rh = rope_dim / 2;
+    let want = crate::accel::rope_inv_freq_table_scaled(rope_dim, rope_theta, part.as_ref());
+    let base = crate::accel::rope_inv_freq_table(head_dim, rope_theta);
+    let factors: Vec<f32> = base
+        .iter()
+        .enumerate()
+        .map(|(p, &b)| match want.get(p) {
+            Some(&w) if p < rh && w > 0.0 => (b as f64 / w as f64) as f32,
+            _ => f32::INFINITY,
+        })
+        .collect();
+    let mut s = part.unwrap_or(RopeScaling {
+        kind: RopeScalingKind::None,
+        factor: 1.0,
+        orig_ctx: 0,
+        attn_factor: 1.0,
+        mscale_all_dim: None,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        freq_factors: None,
+    });
+    s.freq_factors = Some(factors);
+    s
 }
 
 /// Attach the GGUF `rope_freqs.weight` table to the model's RoPE scaling: frequency

@@ -2384,8 +2384,8 @@ pub(crate) fn best_iq1s_grid_all3_both_deltas(
             return unsafe { best_iq1s_grid_all3_both_deltas_avx2(target) };
         }
     }
-    let dp = -1.0 + IQ1S_DELTA;
-    let dn = -1.0 - IQ1S_DELTA;
+    let dp = IQ1S_DELTA;
+    let dn = -IQ1S_DELTA;
     [
         best_iq1s_grid_all3(target, dp),
         best_iq1s_grid_all3(target, dn),
@@ -2453,8 +2453,8 @@ fn best_iq1s_grid_all3_both_deltas_w(
     target: &[f32],
     w: &[f32],
 ) -> [(ChunkPickIq1, ChunkPickIq1, ChunkPickIq1); 2] {
-    let dp = -1.0 + IQ1S_DELTA;
-    let dn = -1.0 - IQ1S_DELTA;
+    let dp = IQ1S_DELTA;
+    let dn = -IQ1S_DELTA;
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -2481,8 +2481,8 @@ unsafe fn best_iq1s_grid_all3_both_deltas_avx2(
     let cache = iq1s_grid_cache();
     let grid_ptr = cache.grid_f32.as_ptr();
     let target_v = unsafe { _mm256_loadu_ps(target.as_ptr()) };
-    let delta_p_v = _mm256_set1_ps(-1.0 + IQ1S_DELTA);
-    let delta_n_v = _mm256_set1_ps(-1.0 - IQ1S_DELTA);
+    let delta_p_v = _mm256_set1_ps(IQ1S_DELTA);
+    let delta_n_v = _mm256_set1_ps(-IQ1S_DELTA);
 
     let init = ChunkPickIq1 {
         grid_idx: 0,
@@ -2775,7 +2775,7 @@ unsafe fn horizontal_sum_avx2(v: std::arch::x86_64::__m256) -> f32 {
 }
 
 /// Encode IQ1_S. Per sub-block (32 weights = 4 chunks of 8):
-///   - Try both delta signs (`-1 ± IQ1S_DELTA`).
+///   - Try both delta signs (`±IQ1S_DELTA`).
 ///   - For each delta, find the best grid_idx per chunk (2048
 ///     candidates). Score each (delta, grid_idx) pair by the
 ///     reconstruction L2 energy.
@@ -2827,11 +2827,12 @@ pub fn encode_iq1_s_imatrix(src: &[f32], dst: &mut [u8], imatrix: Option<&[f32]>
             // unsigned-d_super-only encoder produces -38% bias on
             // zero-mean Gaussian sources (diagnosed via the
             // `iq1_s_bias_diagnostic` test) because IQ1_S's representable
-            // range with d>0 is heavily negative-biased
-            // ((grid+delta) ∈ [-2.125, +0.125]). Allowing d<0 makes the
-            // range [-0.125, +2.125] available so positive-mean
-            // super-blocks can be fit without sign-flipping every
-            // sub-block's dl.
+            // range with d>0 WAS heavily negative-biased under the old
+            // `grid - 1 ± δ` decode ((grid+delta) ∈ [-2.125, +0.125]; see
+            // `IQ1S_DELTA` — it was wrong). Under `grid ± δ` the range is
+            // [-1.125, +1.125] and the sign search just keeps whichever d
+            // sign the codebook fits better (its 2048 entries are not
+            // sign-symmetric).
             //
             // Per sub-block we record the BEST picks under the d>0
             // assumption (dl_used ≥ 0) AND under d<0 (dl_used ≤ 0),
@@ -3042,9 +3043,11 @@ pub fn encode_iq1_s_imatrix(src: &[f32], dst: &mut [u8], imatrix: Option<&[f32]>
             }
 
             // Choose super-block d_super sign by alternating across super-blocks
-            // when the source is near zero-mean. Reason: IQ1_S's (grid+delta)
-            // range is heavily asymmetric per d-sign — d>0 gives output range
-            // ~[-1.875*|d|, +0.125*|d|], d<0 gives ~[-0.125*|d|, +1.875*|d|].
+            // when the source is near zero-mean. Reason (from the old, wrong
+            // `grid - 1 ± δ` decode, under which the range was asymmetric per
+            // d-sign — d>0 ~[-1.875*|d|, +0.125*|d|], d<0 the mirror; under
+            // `grid ± δ` both signs span ~[-1.125*|d|, +1.125*|d|] and a
+            // near-tie's alternation is harmless):
             // Picking d>0 for ALL super-blocks of a zero-mean source produces
             // a uniform -38% mean bias (every super-block's dequant is shifted
             // negative). The fix: alternate sign across super-blocks of a
@@ -3212,8 +3215,8 @@ pub fn encode_iq1_s_with_encoder(
     picks_pos_n.resize(total_chunks, default_pick);
     picks_neg_n.resize(total_chunks, default_pick);
 
-    let delta_pos = -1.0 + IQ1S_DELTA;
-    let delta_neg = -1.0 - IQ1S_DELTA;
+    let delta_pos = IQ1S_DELTA;
+    let delta_neg = -IQ1S_DELTA;
 
     let gpu_ok_pos = encoder
         .iq_8elt_delta_batched_all3(
@@ -3533,8 +3536,8 @@ pub fn encode_iq1_s_with_encoder_imatrix(
     let mut picks_pos_n = vec![default_pick; total_chunks];
     let mut picks_neg_n = vec![default_pick; total_chunks];
 
-    let delta_pos = -1.0 + IQ1S_DELTA;
-    let delta_neg = -1.0 - IQ1S_DELTA;
+    let delta_pos = IQ1S_DELTA;
+    let delta_neg = -IQ1S_DELTA;
 
     let gpu_ok_pos = encoder
         .iq_8elt_delta_batched_all3_w(
@@ -3847,11 +3850,7 @@ pub fn encode_iq1_m(src: &[f32], dst: &mut [u8]) {
                 let mut best = ChunkPickIq1M::default();
                 let mut best_score_sq_div_norm = -1f32;
                 for delta_neg in [false, true] {
-                    let delta = if delta_neg {
-                        -1.0 - IQ1S_DELTA
-                    } else {
-                        -1.0 + IQ1S_DELTA
-                    };
+                    let delta = if delta_neg { -IQ1S_DELTA } else { IQ1S_DELTA };
                     let pick = best_iq1s_grid_for_chunk(chunk, delta);
                     if pick.norm_sq > 0.0 {
                         let s2 = pick.signed_score * pick.signed_score / pick.norm_sq;
@@ -4033,8 +4032,8 @@ pub fn encode_iq1_m_with_encoder(
     picks_pos.resize(total_chunks, default_pick);
     picks_neg.resize(total_chunks, default_pick);
 
-    let delta_pos = -1.0 + IQ1S_DELTA;
-    let delta_neg = -1.0 - IQ1S_DELTA;
+    let delta_pos = IQ1S_DELTA;
+    let delta_neg = -IQ1S_DELTA;
     let gpu_ok_pos = encoder
         .iq_8elt_delta_batched(src, delta_pos, &mut picks_pos)
         .is_ok();
@@ -4553,7 +4552,7 @@ mod tests {
             [0.0_f32; 8],
             [0.01_f32, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01],
         ];
-        let deltas = [-1.0 - IQ1S_DELTA, -1.0 + IQ1S_DELTA];
+        let deltas = [-IQ1S_DELTA, IQ1S_DELTA];
 
         if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
             eprintln!("skip: host lacks AVX2/FMA");

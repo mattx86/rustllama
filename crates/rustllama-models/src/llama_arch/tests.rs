@@ -2926,6 +2926,64 @@ fn qk_half_split_reorder_turns_interleaved_rope_into_neox() {
     }
 }
 
+/// A partial half-split rotation (GLM-4.x, Phi-3: the first `r` of each head's `hd` dims)
+/// folded into a full one at load — the rows reordered by `partial_rope_perm`, the
+/// frequencies by `fold_partial_scaling`'s divisor table (the partial rotation's own on
+/// pairs < r/2, its scaling included; 0 past them) — rotates what the per-head partial
+/// rotation rotates, each element at its permuted row.
+#[test]
+fn partial_rope_fold_matches_partial_rotation() {
+    use crate::llama_config::{fold_partial_scaling, RopeScaling, RopeScalingKind};
+    let (n_heads, hd, r, theta) = (3usize, 16usize, 8usize, 10_000.0f32);
+    let n = n_heads * hd;
+    let perm = partial_rope_perm(n, hd, r);
+    // A permutation within each head.
+    let mut seen = vec![false; n];
+    for (i, &p) in perm.iter().enumerate() {
+        assert_eq!(i / hd, p / hd);
+        assert!(!std::mem::replace(&mut seen[p], true), "row {p} twice");
+    }
+    let q: Vec<f32> = (0..n).map(|i| ((i * 37 % 11) as f32) - 5.0).collect();
+    // Unscaled: the fold's table against the partial kernel itself.
+    let s = fold_partial_scaling(None, hd, r, theta);
+    let table = crate::accel::rope_inv_freq_table_scaled(hd, theta, Some(&s));
+    assert!(table[r / 2..].iter().all(|&f| f == 0.0), "{table:?}");
+    for pos in [0u32, 1, 7, 300] {
+        let mut qp = q.clone();
+        apply_partial_rope_per_head(&mut qp, n_heads, hd, r, pos, theta);
+        let mut qn: Vec<f32> = perm.iter().map(|&p| q[p]).collect();
+        k::rope_inplace_neox_invfreq(&mut qn, n_heads, hd, pos, &table);
+        for (i, (a, b)) in perm.iter().map(|&p| qp[p]).zip(&qn).enumerate() {
+            assert!((a - b).abs() < 1e-3, "pos {pos} row {i}: {a} vs {b}");
+        }
+    }
+    // Scaled: pair p < r/2 turns at the partial rotation's SCALED frequency p.
+    let lin = RopeScaling {
+        kind: RopeScalingKind::Linear,
+        factor: 4.0,
+        orig_ctx: 0,
+        attn_factor: 1.0,
+        mscale_all_dim: None,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        low_freq_factor: 1.0,
+        high_freq_factor: 4.0,
+        freq_factors: None,
+    };
+    let want = crate::accel::rope_inv_freq_table_scaled(r, theta, Some(&lin));
+    let s = fold_partial_scaling(Some(lin), hd, r, theta);
+    assert!(matches!(s.kind, RopeScalingKind::Linear) && s.factor == 4.0);
+    let table = crate::accel::rope_inv_freq_table_scaled(hd, theta, Some(&s));
+    for p in 0..hd / 2 {
+        let w = if p < r / 2 { want[p] } else { 0.0 };
+        assert!(
+            (table[p] - w).abs() <= 1e-6 * w.abs(),
+            "pair {p}: {} vs {w}",
+            table[p]
+        );
+    }
+}
+
 /// A llama-family model that keeps its q / k rows as stored and rotates them INTERLEAVED
 /// (`LlamaConfig::rope_interleaved`, no reordered copy) computes what the load-time
 /// reorder + half-split rotation does: the same logits over a prefill and decode steps, up

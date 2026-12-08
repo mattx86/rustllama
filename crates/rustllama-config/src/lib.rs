@@ -767,9 +767,10 @@ pub struct InferenceConfig {
     /// the file). Required by the expert-pin cache (auto-enabled
     /// when `moe_expert_cache_mb > 0`). Unset = AUTO: on when a CUDA
     /// GPU will hold the weights (the host copy is then only an
-    /// upload source), off on CPU-only hosts, where mapped pages
-    /// measured ~7% slower to compute from than heap. `true` /
-    /// `false` force it; `RUSTLLAMA_ZEROCOPY_WEIGHTS` (env) wins.
+    /// upload source) and on every Linux host (its CPU decodes 7-12%
+    /// faster from the 2 MiB-advised mapping than from a copy); off on
+    /// other CPU-only hosts unless the copy would not fit in free RAM.
+    /// `true` / `false` force it; `RUSTLLAMA_ZEROCOPY_WEIGHTS` (env) wins.
     #[serde(default)]
     pub zerocopy_weights: Option<bool>,
     /// VirtualLock hot weight tiers into RAM: `"0"`/empty = off

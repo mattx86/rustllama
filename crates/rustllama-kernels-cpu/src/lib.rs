@@ -235,6 +235,8 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
             Dtype::Mxfp6Raw => Some(mxfp::matvec_mxfp6_w_f32_a),
             Dtype::Mxfp8Raw => Some(mxfp::matvec_mxfp8_w_f32_a),
             Dtype::PQ2_0Raw => Some(matvec_pq2_0_w_f32_a),
+            Dtype::Nvfp4GgmlRaw => Some(nvfp4::matvec_nvfp4_ggml_w_f32_a),
+            Dtype::Q2_0Raw => Some(matvec_q2_0_w_f32_a),
             // Decode/single-activation path stays on the exact
             // reference kernel: measured, the fastdot 4-accumulator
             // variant gives NO decode speedup (decode is memory-
@@ -288,6 +290,16 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
         Dtype::Q3_KRaw => Some(q8act::Fmt::Q3K),
         Dtype::Q2_KRaw => Some(q8act::Fmt::Q2K),
         Dtype::IQ3_SRaw => Some(q8act::Fmt::IQ3S),
+        Dtype::IQ3_XXSRaw => Some(q8act::Fmt::IQ3XXS),
+        Dtype::IQ2_XXSRaw => Some(q8act::Fmt::IQ2XXS),
+        Dtype::IQ2_XSRaw => Some(q8act::Fmt::IQ2XS),
+        Dtype::IQ2_SRaw => Some(q8act::Fmt::IQ2S),
+        Dtype::IQ1_SRaw => Some(q8act::Fmt::IQ1S),
+        Dtype::IQ1_MRaw => Some(q8act::Fmt::IQ1M),
+        Dtype::Nvfp4Raw => Some(q8act::Fmt::Nvfp4),
+        Dtype::Nvfp4GgmlRaw => Some(q8act::Fmt::Nvfp4G),
+        Dtype::Mxfp4Raw => Some(q8act::Fmt::Mxfp4),
+        Dtype::Q2_0Raw => Some(q8act::Fmt::Q2_0),
         _ => None,
     }
 }
@@ -301,8 +313,9 @@ fn matvec_tensor_w8a8(fmt: q8act::Fmt, w: &Tensor, x: &[f32], out: &mut [f32], m
         w: as_bytes(w),
         out: out.as_mut_ptr(),
         m,
+        x: 0,
     }];
-    run_w8a8(&mats, x, k);
+    run_w8a8(&mats, &[x], k);
 }
 
 /// An output pointer carried into a parallel call whose tasks write disjoint ranges of it.
@@ -318,44 +331,57 @@ impl OutPtr {
     }
 }
 
-/// One matrix of a [`run_w8a8`] call: its format, row-major bytes, and `m` outputs.
+/// One matrix of a [`run_w8a8`] call: its format, row-major bytes, `m` outputs, and the
+/// index of its input among the call's.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Clone, Copy)]
 struct W8a8Mat<'a> {
     fmt: q8act::Fmt,
     w: &'a [u8],
     out: *mut f32,
     m: usize,
+    x: usize,
 }
 // SAFETY: the tasks of one call write disjoint row ranges of each `out`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe impl Sync for W8a8Mat<'_> {}
 
-/// Most matrices one [`run_w8a8`] call takes (q / k / v).
+/// Most matrices one [`run_w8a8`] call takes (q / k / v; a token's routed experts' gate
+/// and up, four experts).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const W8A8_MAX_MATS: usize = 4;
+const W8A8_MAX_MATS: usize = 8;
 
-/// One-token W·A8 matvecs of up to [`W8A8_MAX_MATS`] matrices over the same input: `x`
-/// quantized once per activation layout ([`q8act::Fmt::act_slot`] — the quantization
-/// depends on nothing else), every matrix's row chunks in ONE parallel call. A chunk is a multiple
-/// of 4 rows from its matrix's start (see `q8act::gemm`: the four-row kernels group rows
-/// from each chunk's start), so each output has the bits of the matrix alone, serial or
-/// parallel, whatever the other matrices are.
+/// Most distinct inputs one [`run_w8a8`] call takes (a token's routed experts' down
+/// projections, each over its own activation).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn run_w8a8(mats: &[W8a8Mat], x: &[f32], k: usize) {
+const W8A8_MAX_INPUTS: usize = 8;
+
+/// One-token W·A8 matvecs of up to [`W8A8_MAX_MATS`] matrices, each over one of the
+/// inputs `xs` (`W8a8Mat::x`): every input quantized once per activation layout it is
+/// needed in ([`q8act::Fmt::act_slot`] — the quantization depends on nothing else), every
+/// matrix's row chunks in ONE parallel call. A chunk is a multiple of 4 rows from its
+/// matrix's start (see `q8act::gemm`: the four-row kernels group rows from each chunk's
+/// start), so each output has the bits of the matrix alone, serial or parallel, whatever
+/// the other matrices are.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_w8a8(mats: &[W8a8Mat], xs: &[&[f32]], k: usize) {
     use std::cell::RefCell;
     thread_local! {
-        static ACT: RefCell<[q8act::Q8Act; 3]> = RefCell::new(Default::default());
+        static ACT: RefCell<Vec<[q8act::Q8Act; 3]>> = const { RefCell::new(Vec::new()) };
     }
-    assert!(mats.len() <= W8A8_MAX_MATS);
+    assert!(mats.len() <= W8A8_MAX_MATS && xs.len() <= W8A8_MAX_INPUTS);
     ACT.with(|cell| {
         let mut acts = cell.borrow_mut();
+        if acts.len() < xs.len() {
+            acts.resize_with(xs.len(), Default::default);
+        }
         let slot = |f: q8act::Fmt| f.act_slot();
-        let mut have = [false; 3];
+        let mut have = [[false; 3]; W8A8_MAX_INPUTS];
         for mt in mats {
             let s = slot(mt.fmt);
-            if !have[s] {
-                acts[s].quantize_into(mt.fmt, &x[..k], k, 1);
-                have[s] = true;
+            if !have[mt.x][s] {
+                acts[mt.x][s].quantize_into(mt.fmt, &xs[mt.x][..k], k, 1);
+                have[mt.x][s] = true;
             }
         }
         let acts = &*acts;
@@ -365,7 +391,7 @@ fn run_w8a8(mats: &[W8a8Mat], x: &[f32], k: usize) {
             for mt in mats {
                 // SAFETY: out holds m floats (the caller's slice).
                 let out = unsafe { std::slice::from_raw_parts_mut(mt.out, mt.m) };
-                q8act::matvec_rows(mt.fmt, mt.w, &acts[slot(mt.fmt)], 0, out, mt.m);
+                q8act::matvec_rows(mt.fmt, mt.w, &acts[mt.x][slot(mt.fmt)], 0, out, mt.m);
             }
             return;
         }
@@ -391,17 +417,52 @@ fn run_w8a8(mats: &[W8a8Mat], x: &[f32], k: usize) {
             let rb = mt.fmt.row_bytes(k);
             // SAFETY: rows r0..r0 + nr of this matrix's output belong to this task alone.
             let out = unsafe { std::slice::from_raw_parts_mut(mt.out.add(r0), nr) };
-            let a = &acts[slot(mt.fmt)];
+            let a = &acts[mt.x][slot(mt.fmt)];
             q8act::matvec_rows(mt.fmt, &mt.w[r0 * rb..(r0 + nr) * rb], a, 0, out, nr);
         });
     })
 }
 
-/// One-token matvecs of several weights over the same input `x` — q / k / v, gate / up.
-/// Where every weight takes the W·A8 path, `x` is quantized once per activation layout
-/// and all their row chunks go out as ONE parallel call (each output the bits
-/// [`matvec_tensor`] writes alone). Returns `false` without writing anything otherwise;
-/// the caller then runs them one by one.
+/// The [`run_w8a8`] matrices for `ws` (input `xi[i]` each, 0 when `None`), or `None`
+/// where any weight does not take the W·A8 path (or the shapes do not match).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn w8a8_mats<'a>(
+    ws: &[&'a Tensor],
+    xi: Option<&[usize]>,
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k: usize,
+) -> Option<[W8a8Mat<'a>; W8A8_MAX_MATS]> {
+    let n = ws.len();
+    if n > W8A8_MAX_MATS || outs.len() != n || ms.len() != n {
+        return None;
+    }
+    let mut mats = [W8a8Mat {
+        fmt: q8act::Fmt::Q8_0,
+        w: &[],
+        out: std::ptr::null_mut(),
+        m: 0,
+        x: 0,
+    }; W8A8_MAX_MATS];
+    for i in 0..n {
+        let ok = ws[i].element_count() as usize == ms[i] * k && outs[i].len() >= ms[i];
+        let fmt = q8act_fmt(ws[i].dtype).filter(|&f| ok && q8act::enabled(f, k))?;
+        mats[i] = W8a8Mat {
+            fmt,
+            w: as_bytes(ws[i]),
+            out: outs[i].as_mut_ptr(),
+            m: ms[i],
+            x: xi.map_or(0, |xi| xi[i]),
+        };
+    }
+    Some(mats)
+}
+
+/// One-token matvecs of several weights over the same input `x` — q / k / v, gate / up
+/// (up to eight). Where every weight takes the W·A8 path, `x` is quantized once per
+/// activation layout and all their row chunks go out as ONE parallel call (each output
+/// the bits [`matvec_tensor`] writes alone). Returns `false` without writing anything
+/// otherwise; the caller then runs them one by one.
 pub fn matvec_tensors_multi(
     ws: &[&Tensor],
     x: &[f32],
@@ -411,35 +472,55 @@ pub fn matvec_tensors_multi(
 ) -> bool {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let n = ws.len();
-        if !(2..=W8A8_MAX_MATS).contains(&n) || outs.len() != n || ms.len() != n {
+        if ws.len() < 2 || x.len() < k {
             return false;
         }
-        let mut fmts = [q8act::Fmt::Q8_0; W8A8_MAX_MATS];
-        for i in 0..n {
-            let ok = ws[i].element_count() as usize == ms[i] * k && outs[i].len() >= ms[i];
-            match q8act_fmt(ws[i].dtype).filter(|&f| ok && q8act::enabled(f, k)) {
-                Some(f) => fmts[i] = f,
-                None => return false,
-            }
-        }
-        let mut it = outs.iter_mut();
-        let mut mk = |i: usize| W8a8Mat {
-            fmt: fmts[i],
-            w: as_bytes(ws[i]),
-            out: it.next().map_or(std::ptr::null_mut(), |o| o.as_mut_ptr()),
-            m: ms[i],
+        let Some(mats) = w8a8_mats(ws, None, outs, ms, k) else {
+            return false;
         };
-        match n {
-            2 => run_w8a8(&[mk(0), mk(1)], x, k),
-            3 => run_w8a8(&[mk(0), mk(1), mk(2)], x, k),
-            _ => run_w8a8(&[mk(0), mk(1), mk(2), mk(3)], x, k),
-        }
+        run_w8a8(&mats[..ws.len()], &[x], k);
         true
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (ws, x, outs, ms, k);
+        false
+    }
+}
+
+/// One-token matvecs of several weights, each over its OWN input:
+/// `outs[i] = ws[i] · xs[xi[i]]` — a token's routed experts' down projections, each over
+/// its expert's activation (up to eight weights, eight inputs). Where every weight takes
+/// the W·A8 path, each input is quantized once per activation layout and all row chunks
+/// go out as ONE parallel call (each output the bits [`matvec_tensor`] writes alone).
+/// Returns `false` without writing anything otherwise.
+pub fn matvec_tensors_multi_x(
+    ws: &[&Tensor],
+    xs: &[&[f32]],
+    xi: &[usize],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k: usize,
+) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        if ws.is_empty()
+            || xs.len() > W8A8_MAX_INPUTS
+            || xi.len() != ws.len()
+            || xi.iter().any(|&i| i >= xs.len())
+            || xs.iter().any(|x| x.len() < k)
+        {
+            return false;
+        }
+        let Some(mats) = w8a8_mats(ws, Some(xi), outs, ms, k) else {
+            return false;
+        };
+        run_w8a8(&mats[..ws.len()], xs, k);
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (ws, xs, xi, outs, ms, k);
         false
     }
 }
@@ -573,6 +654,8 @@ pub fn matvec_tensor_serial(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k:
         Dtype::Mxfp8Raw => mxfp::matvec_mxfp8_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::PQ2_0Raw => matvec_pq2_0_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::PTQ1_0Raw => matvec_ptq1_0_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Nvfp4GgmlRaw => nvfp4::matvec_nvfp4_ggml_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Q2_0Raw => matvec_q2_0_w_f32_a(as_bytes(w), x, out, m, k),
         // MLX affine packed blob — serial (nested-rayon-safe) variant.
         Dtype::MlxAffineRaw => {
             mlx_affine::matvec_mlx_affine_blob_w_f32_a(as_bytes(w), x, out, m, k)
@@ -656,9 +739,10 @@ mod matvec_parallel_parity {
                     w,
                     out: o.as_mut_ptr(),
                     m,
+                    x: 0,
                 })
                 .collect();
-            run_w8a8(&mats, &x, k);
+            run_w8a8(&mats, &[&x], k);
             for (i, &(fmt, m)) in case.iter().enumerate() {
                 let mut alone = vec![0f32; m];
                 let one = [W8a8Mat {
@@ -666,8 +750,9 @@ mod matvec_parallel_parity {
                     w: &ws[i],
                     out: alone.as_mut_ptr(),
                     m,
+                    x: 0,
                 }];
-                run_w8a8(&one, &x, k);
+                run_w8a8(&one, &[&x], k);
                 assert_bits_eq(&fused[i], &alone);
             }
         }
@@ -946,6 +1031,79 @@ mod matvec_parallel_parity {
 }
 
 #[cfg(test)]
+mod inkling_layout_parity {
+    use super::*;
+
+    /// Type 40 (NVFP4 super-blocks) and type 42 (2-bit, group 64) read in place — the
+    /// dispatched kernel and the scalar one — against their dequant then an f32 matvec.
+    #[test]
+    fn type_40_and_42_match_dequant_reference() {
+        let (m, k) = (9usize, 320usize); // 5 blocks of 64 a row
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i * 29 + 13) % 101) as f32 * 0.019 - 0.9)
+            .collect();
+        let check = |name: &str, got: &[f32], dq: &[f32]| {
+            for i in 0..m {
+                let row = &dq[i * k..(i + 1) * k];
+                let want: f64 = row.iter().zip(&x).map(|(w, v)| *w as f64 * *v as f64).sum();
+                let bound: f64 = row
+                    .iter()
+                    .zip(&x)
+                    .map(|(w, v)| (*w * *v).abs() as f64)
+                    .sum();
+                assert!(
+                    (got[i] as f64 - want).abs() <= 1e-5 * bound + 1e-6,
+                    "{name} row {i}: {} vs {want}",
+                    got[i]
+                );
+            }
+        };
+        // Type 40: E4M3 scales 0x30..0x47 (0.5 .. 3.75; no NaN codes), arbitrary codes.
+        let mut w40 = vec![0u8; m * k / 64 * 36];
+        for (bi, sb) in w40.chunks_mut(36).enumerate() {
+            for (j, b) in sb.iter_mut().enumerate() {
+                *b = if j < 4 {
+                    0x30 + ((bi * 7 + j * 3) % 24) as u8
+                } else {
+                    ((bi * 131 + j * 17 + 5) % 256) as u8
+                };
+            }
+        }
+        let mut dq = vec![0f32; m * k];
+        let mut got = vec![0f32; m];
+        rustllama_gguf::dequant::dequant_nvfp4_ggml(&w40, &mut dq);
+        nvfp4::matvec_nvfp4_ggml_w_f32_a(&w40, &x, &mut got, m, k);
+        check("type 40", &got, &dq);
+        nvfp4::matvec_nvfp4_ggml_w_f32_a_scalar(&w40, &x, &mut got, m, k);
+        check("type 40 scalar", &got, &dq);
+        // Type 42: arbitrary codes, positive and negative `d`.
+        let mut w42 = vec![0u8; m * k / 64 * 18];
+        for (bi, blk) in w42.chunks_mut(18).enumerate() {
+            for (j, b) in blk.iter_mut().enumerate() {
+                *b = ((bi * 97 + j * 29 + 3) % 256) as u8;
+            }
+            let d = if bi % 3 == 0 {
+                -0.02
+            } else {
+                0.004 + 0.003 * (bi % 5) as f32
+            };
+            blk[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        }
+        rustllama_gguf::dequant::dequant_q2_0(&w42, &mut dq);
+        matvec_q2_0_w_f32_a(&w42, &x, &mut got, m, k);
+        check("type 42", &got, &dq);
+        let xsum: Vec<f32> = x
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .map(|c| c.iter().sum())
+            .collect();
+        matvec_q2_0_w_f32_a_scalar(&w42, &x, &xsum, &mut got, m, k);
+        check("type 42 scalar", &got, &dq);
+    }
+}
+
+#[cfg(test)]
 mod prism_ternary_parity {
     use super::*;
 
@@ -1173,6 +1331,118 @@ pub fn matvec_pq2_0_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
                 sum += q as f32 * xb[j];
             }
             acc += d * sum;
+        }
+        out[i] = acc;
+    }
+}
+
+/// GGUF type-42 (2-bit, group 64; `Dtype::Q2_0Raw`) weight matvec, read in place: 18-byte
+/// blocks `{f16 d, 16 bytes}`, weight `j`'s code in byte `j / 4` at bits `2 (j % 4)`, the
+/// weight `d (code - 1)`. Each block's dot is `d (Σ code·x − Σ x)`, the activation's block
+/// sums taken once a call. `k % 64 == 0`.
+pub fn matvec_q2_0_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    const BLOCK_BYTES: usize = 18;
+    const QK: usize = 64;
+    assert_eq!(k % QK, 0, "Q2_0 matvec requires k % 64 == 0");
+    let nb = k / QK;
+    assert_eq!(w_bytes.len(), m * nb * BLOCK_BYTES);
+    assert_eq!(x.len(), k);
+    assert_eq!(out.len(), m);
+    let xsum: Vec<f32> = x
+        .as_chunks::<QK>()
+        .0
+        .iter()
+        .map(|c| c.iter().sum())
+        .collect();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: runtime feature detection; reads the asserted `m × nb` blocks.
+            unsafe { matvec_q2_0_w_f32_a_avx2(w_bytes, x, &xsum, out, m, k) };
+            return;
+        }
+    }
+    matvec_q2_0_w_f32_a_scalar(w_bytes, x, &xsum, out, m, k);
+}
+
+pub(crate) fn matvec_q2_0_w_f32_a_scalar(
+    w_bytes: &[u8],
+    x: &[f32],
+    xsum: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+) {
+    const BLOCK_BYTES: usize = 18;
+    const QK: usize = 64;
+    let nb = k / QK;
+    for (i, o) in out.iter_mut().enumerate().take(m) {
+        let row = &w_bytes[i * nb * BLOCK_BYTES..(i + 1) * nb * BLOCK_BYTES];
+        let mut acc = 0.0f32;
+        for (b, (blk, xb)) in row
+            .as_chunks::<BLOCK_BYTES>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<QK>().0)
+            .enumerate()
+        {
+            let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+            let mut sum = 0.0f32;
+            for (j, &xv) in xb.iter().enumerate() {
+                sum += ((blk[2 + j / 4] >> (2 * (j % 4))) & 3) as f32 * xv;
+            }
+            acc += d * (sum - xsum[b]);
+        }
+        *o = acc;
+    }
+}
+
+/// AVX2 form of [`matvec_q2_0_w_f32_a`]: eight weights a step — the two code bytes that hold
+/// them broadcast four times each (`pshufb`), shifted per lane by 0 / 2 / 4 / 6, masked,
+/// widened to f32 and FMA'd against eight contiguous activations.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,fma,ssse3")]
+unsafe fn matvec_q2_0_w_f32_a_avx2(
+    w_bytes: &[u8],
+    x: &[f32],
+    xsum: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let nb = k / 64;
+    let shifts = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    let three = _mm256_set1_epi32(3);
+    // Step g's bytes 2g (weights 8g..8g+4) and 2g + 1 (8g+4..8g+8), each four times.
+    let mut sel = [_mm_setzero_si128(); 8];
+    for (g, v) in sel.iter_mut().enumerate() {
+        let (a, b) = (2 * g as i8, 2 * g as i8 + 1);
+        *v = _mm_setr_epi8(a, a, a, a, b, b, b, b, -1, -1, -1, -1, -1, -1, -1, -1);
+    }
+    for i in 0..m {
+        let row = w_bytes.as_ptr().add(i * nb * 18);
+        let mut acc = 0.0f32;
+        for b in 0..nb {
+            let blk = row.add(b * 18);
+            let d = f16::from_le_bytes([*blk, *blk.add(1)]).to_f32();
+            let qs = _mm_loadu_si128(blk.add(2) as *const __m128i);
+            let xs = x.as_ptr().add(b * 64);
+            let mut s0 = _mm256_setzero_ps();
+            let mut s1 = _mm256_setzero_ps();
+            for g in (0..8).step_by(2) {
+                let c0 = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(qs, sel[g]));
+                let c1 = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(qs, sel[g + 1]));
+                let w0 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(c0, shifts), three));
+                let w1 = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(c1, shifts), three));
+                s0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xs.add(8 * g)), s0);
+                s1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xs.add(8 * g + 8)), s1);
+            }
+            let s = _mm256_add_ps(s0, s1);
+            let mut s128 = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+            s128 = _mm_hadd_ps(s128, s128);
+            s128 = _mm_hadd_ps(s128, s128);
+            acc += d * (_mm_cvtss_f32(s128) - xsum[b]);
         }
         out[i] = acc;
     }
@@ -3007,9 +3277,9 @@ unsafe fn matvec_iq1_s_w_f32_a_neon(
                 let qh = u16::from_le_bytes([qh_bytes[ib32 * 2], qh_bytes[ib32 * 2 + 1]]);
                 let dl = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
                 let delta = if qh & 0x8000 != 0 {
-                    -1.0 - IQ1S_DELTA
+                    -IQ1S_DELTA
                 } else {
-                    -1.0 + IQ1S_DELTA
+                    IQ1S_DELTA
                 };
                 let delta_v = vdupq_n_f32(delta);
                 for l in 0..4 {
@@ -3076,9 +3346,9 @@ unsafe fn matvec_iq1_m_w_f32_a_neon(
                 let qh1 = qh[ib * 2 + 1];
                 let delta = |bit_set: bool| {
                     if bit_set {
-                        -1.0 - IQ1S_DELTA
+                        -IQ1S_DELTA
                     } else {
-                        -1.0 + IQ1S_DELTA
+                        IQ1S_DELTA
                     }
                 };
                 let qs_chunk = &qs[ib * 4..ib * 4 + 4];
@@ -4448,9 +4718,9 @@ fn matvec_iq1_s_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: us
                 let qh = u16::from_le_bytes([qh_bytes[ib32 * 2], qh_bytes[ib32 * 2 + 1]]);
                 let dl = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
                 let delta = if qh & 0x8000 != 0 {
-                    -1.0 - IQ1S_DELTA
+                    -IQ1S_DELTA
                 } else {
-                    -1.0 + IQ1S_DELTA
+                    IQ1S_DELTA
                 };
                 for l in 0..4 {
                     let idx = qs[4 * ib32 + l] as usize | ((((qh >> (3 * l)) & 7) as usize) << 8);
@@ -4506,9 +4776,9 @@ unsafe fn matvec_iq1_s_w_f32_a_avx512(
                 let qh = u16::from_le_bytes([qh_bytes[ib32 * 2], qh_bytes[ib32 * 2 + 1]]);
                 let dl_scalar = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
                 let delta_scalar = if qh & 0x8000 != 0 {
-                    -1.0 - IQ1S_DELTA
+                    -IQ1S_DELTA
                 } else {
-                    -1.0 + IQ1S_DELTA
+                    IQ1S_DELTA
                 };
                 // Precompute `dl * delta` so the f32 fmadd folds the
                 // per-weight `dl * (grid + delta)` into one FMA.
@@ -4590,9 +4860,9 @@ unsafe fn matvec_iq1_s_w_f32_a_avx2(
                 let qh = u16::from_le_bytes([qh_bytes[ib32 * 2], qh_bytes[ib32 * 2 + 1]]);
                 let dl_scalar = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
                 let delta_scalar = if qh & 0x8000 != 0 {
-                    -1.0 - IQ1S_DELTA
+                    -IQ1S_DELTA
                 } else {
-                    -1.0 + IQ1S_DELTA
+                    IQ1S_DELTA
                 };
                 let dl_delta_scalar = dl_scalar * delta_scalar;
                 let dl_v = _mm256_set1_ps(dl_scalar);
@@ -4720,9 +4990,9 @@ fn matvec_iq1_m_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: us
                 let qh1 = qh[ib * 2 + 1];
                 let delta = |bit_set: bool| {
                     if bit_set {
-                        -1.0 - IQ1S_DELTA
+                        -IQ1S_DELTA
                     } else {
-                        -1.0 + IQ1S_DELTA
+                        IQ1S_DELTA
                     }
                 };
                 let qs_chunk = &qs[ib * 4..ib * 4 + 4];
@@ -4805,9 +5075,9 @@ unsafe fn matvec_iq1_m_w_f32_a_avx512(
                 let qh1 = qh[ib * 2 + 1];
                 let delta = |bit_set: bool| {
                     if bit_set {
-                        -1.0 - IQ1S_DELTA
+                        -IQ1S_DELTA
                     } else {
-                        -1.0 + IQ1S_DELTA
+                        IQ1S_DELTA
                     }
                 };
                 let qs_chunk = &qs[ib * 4..ib * 4 + 4];
@@ -4951,9 +5221,9 @@ unsafe fn matvec_iq1_m_w_f32_a_avx2(
                 let qh1 = qh[ib * 2 + 1];
                 let delta = |bit_set: bool| {
                     if bit_set {
-                        -1.0 - IQ1S_DELTA
+                        -IQ1S_DELTA
                     } else {
-                        -1.0 + IQ1S_DELTA
+                        IQ1S_DELTA
                     }
                 };
                 let d0 = delta(qh0 & 0x08 != 0);
@@ -22146,24 +22416,24 @@ mod tests {
                     let qh1 = w_bytes[qh_off + ib * 2 + 1];
                     let delta_l = [
                         if qh0 & 0x08 != 0 {
-                            -1.0 - IQ1S_DELTA
+                            -IQ1S_DELTA
                         } else {
-                            -1.0 + IQ1S_DELTA
+                            IQ1S_DELTA
                         },
                         if qh0 & 0x80 != 0 {
-                            -1.0 - IQ1S_DELTA
+                            -IQ1S_DELTA
                         } else {
-                            -1.0 + IQ1S_DELTA
+                            IQ1S_DELTA
                         },
                         if qh1 & 0x08 != 0 {
-                            -1.0 - IQ1S_DELTA
+                            -IQ1S_DELTA
                         } else {
-                            -1.0 + IQ1S_DELTA
+                            IQ1S_DELTA
                         },
                         if qh1 & 0x80 != 0 {
-                            -1.0 - IQ1S_DELTA
+                            -IQ1S_DELTA
                         } else {
-                            -1.0 + IQ1S_DELTA
+                            IQ1S_DELTA
                         },
                     ];
                     let idx_l = [
@@ -23603,6 +23873,73 @@ mod tests {
                 |w, x, o, m, k| unsafe { matvec_iq1_m_w_f32_a_neon(w, x, o, m, k) },
                 256,
             );
+        }
+    }
+
+    /// Several matrices over several inputs in ONE W·A8 call (a token's routed experts:
+    /// gate / up over one input, the downs each over its own): every output has the bits
+    /// of its matrix run alone, whatever the other matrices and inputs are — here eight
+    /// matrices of three formats over five inputs, parallel (768 rows) against serial
+    /// (96 rows alone, under the 256-row crossover).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn w8a8_multi_input_call_matches_each_matrix_alone() {
+        if !q8act::cpu_ok() {
+            return;
+        }
+        let (m, k) = (96usize, 512usize);
+        use q8act::Fmt;
+        let fmts = [
+            Fmt::Q4K,
+            Fmt::Q4K,
+            Fmt::Q5_0,
+            Fmt::Q8_0,
+            Fmt::Q4K,
+            Fmt::Q5_0,
+            Fmt::Q8_0,
+            Fmt::Q4K,
+        ];
+        let ws: Vec<(Fmt, Vec<u8>)> = fmts
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| (f, q8act::synth_weights(f, m, k, 100 + i as u64)))
+            .collect();
+        let xs: Vec<Vec<f32>> = (0..5)
+            .map(|j| {
+                (0..k)
+                    .map(|i| ((i * 7 + j * 13) % 29) as f32 * 0.07 - 1.0)
+                    .collect()
+            })
+            .collect();
+        let xr: Vec<&[f32]> = xs.iter().map(|x| x.as_slice()).collect();
+        let xi = [0usize, 0, 1, 2, 3, 4, 4, 1];
+        let mut outs = vec![vec![0f32; m]; ws.len()];
+        let mats: Vec<W8a8Mat> = ws
+            .iter()
+            .zip(outs.iter_mut())
+            .zip(xi)
+            .map(|(((fmt, w), out), x)| W8a8Mat {
+                fmt: *fmt,
+                w,
+                out: out.as_mut_ptr(),
+                m,
+                x,
+            })
+            .collect();
+        run_w8a8(&mats, &xr, k);
+        for (i, (fmt, w)) in ws.iter().enumerate() {
+            let mut alone = vec![0f32; m];
+            let one = [W8a8Mat {
+                fmt: *fmt,
+                w,
+                out: alone.as_mut_ptr(),
+                m,
+                x: 0,
+            }];
+            run_w8a8(&one, &[xr[xi[i]]], k);
+            assert!(alone.iter().all(|v| v.is_finite()) && alone.iter().any(|&v| v != 0.0));
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&outs[i]), bits(&alone), "matrix {i} ({fmt:?})");
         }
     }
 }

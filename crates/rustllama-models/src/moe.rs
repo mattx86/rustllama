@@ -1391,70 +1391,56 @@ pub fn moe_routed_host(
         gate.resize(top_k * d_ff, 0.0);
         up.resize(top_k * d_ff, 0.0);
         act.resize(top_k * d_ff, 0.0);
-        down.resize(d_model, 0.0);
-        // gate / up, two experts (four matrices over the same x) a call.
+        down.resize(top_k * d_model, 0.0);
+        // gate / up of up to four experts (eight matrices over the same x) a call: the
+        // matrices' row chunks share one parallel call, so a token's expert FFN is two
+        // calls, not one per expert pair and one per down (each a pool join, and the
+        // short ones each left threads waiting on the slowest chunk).
         let mut j = 0;
         while j < top_k {
-            let n = (top_k - j).min(2);
-            let (g, u) = (
-                &mut gate[j * d_ff..(j + n) * d_ff],
-                &mut up[j * d_ff..(j + n) * d_ff],
-            );
-            let e0 = ids[j] as usize;
-            let multi = if n == 2 {
-                let e1 = ids[j + 1] as usize;
-                let (g0, g1) = g.split_at_mut(d_ff);
-                let (u0, u1) = u.split_at_mut(d_ff);
-                k::matvec_tensors_multi(
-                    &[
-                        &block.gate_per_expert[e0],
-                        &block.up_per_expert[e0],
-                        &block.gate_per_expert[e1],
-                        &block.up_per_expert[e1],
-                    ],
-                    x,
-                    &mut [g0, u0, g1, u1],
-                    &[d_ff; 4],
-                    d_model,
-                )
-            } else {
-                k::matvec_tensors_multi(
-                    &[&block.gate_per_expert[e0], &block.up_per_expert[e0]],
-                    x,
-                    &mut [&mut g[..d_ff], &mut u[..d_ff]],
-                    &[d_ff; 2],
-                    d_model,
-                )
-            };
-            if !multi {
-                for i in 0..n {
-                    let e = ids[j + i] as usize;
-                    let r = i * d_ff..(i + 1) * d_ff;
-                    k::matvec_tensor(
-                        &block.gate_per_expert[e],
-                        x,
-                        &mut g[r.clone()],
-                        d_ff,
-                        d_model,
-                    );
-                    k::matvec_tensor(&block.up_per_expert[e], x, &mut u[r], d_ff, d_model);
+            let n = (top_k - j).min(4);
+            let mut ws: Vec<&Tensor> = Vec::with_capacity(2 * n);
+            for &e in &ids[j..j + n] {
+                ws.push(&block.gate_per_expert[e as usize]);
+                ws.push(&block.up_per_expert[e as usize]);
+            }
+            let mut outs: Vec<&mut [f32]> = gate[j * d_ff..(j + n) * d_ff]
+                .chunks_mut(d_ff)
+                .zip(up[j * d_ff..(j + n) * d_ff].chunks_mut(d_ff))
+                .flat_map(|(g, u)| [g, u])
+                .collect();
+            if !k::matvec_tensors_multi(&ws, x, &mut outs, &vec![d_ff; 2 * n], d_model) {
+                for (w, o) in ws.iter().zip(outs.iter_mut()) {
+                    k::matvec_tensor(w, x, o, d_ff, d_model);
                 }
             }
             j += n;
         }
         k::silu_mul_f32(gate, up, act);
+        // The downs, each over its own expert's activation, up to eight a call.
+        let mut j = 0;
+        while j < top_k {
+            let n = (top_k - j).min(8);
+            let ws: Vec<&Tensor> = ids[j..j + n]
+                .iter()
+                .map(|&e| &block.down_per_expert[e as usize])
+                .collect();
+            let xs: Vec<&[f32]> = act[j * d_ff..(j + n) * d_ff].chunks(d_ff).collect();
+            let xi: Vec<usize> = (0..n).collect();
+            let mut outs: Vec<&mut [f32]> = down[j * d_model..(j + n) * d_model]
+                .chunks_mut(d_model)
+                .collect();
+            if !k::matvec_tensors_multi_x(&ws, &xs, &xi, &mut outs, &vec![d_model; n], d_ff) {
+                for ((w, a), o) in ws.iter().zip(&xs).zip(outs.iter_mut()) {
+                    k::matvec_tensor(w, a, o, d_model, d_ff);
+                }
+            }
+            j += n;
+        }
+        // y = Σ wts[j] · down_j, in pick order (as the one-down-at-a-time loop summed).
         y.fill(0.0);
-        for j in 0..top_k {
-            let e = ids[j] as usize;
-            k::matvec_tensor(
-                &block.down_per_expert[e],
-                &act[j * d_ff..(j + 1) * d_ff],
-                down,
-                d_model,
-                d_ff,
-            );
-            let w = wts[j];
-            for (o, v) in y.iter_mut().zip(down.iter()) {
+        for (w, d) in wts.iter().zip(down.chunks(d_model)) {
+            for (o, v) in y.iter_mut().zip(d) {
                 *o += w * v;
             }
         }

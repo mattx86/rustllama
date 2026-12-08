@@ -70,7 +70,7 @@ pub trait SeqModel: Send + Sync {
 
 /// Prefill rows per pass. A windowed layer's K/V ring holds `window + PREFILL_ROWS`
 /// positions, so a chunk's later rows never overwrite keys its earlier rows still see.
-const PREFILL_ROWS: usize = 512;
+pub(crate) const PREFILL_ROWS: usize = 512;
 
 /// FFN activation of the gated MLP (`act(gate) * up`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +140,8 @@ pub struct Gemma4Moe {
     top_k: usize,
 }
 
+// One value a layer: the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum GenFfn {
     Dense(GenMlp),
     Moe(GenMoe),
@@ -328,11 +330,11 @@ pub struct GenState {
 
 // ---- metadata helpers ------------------------------------------------------------
 
-fn md_u32(g: &Gguf, key: &str) -> Option<u32> {
+pub(crate) fn md_u32(g: &Gguf, key: &str) -> Option<u32> {
     g.metadata_get(key).and_then(|v| v.as_u32())
 }
 
-fn md_f32(g: &Gguf, key: &str) -> Option<f32> {
+pub(crate) fn md_f32(g: &Gguf, key: &str) -> Option<f32> {
     match g.metadata_get(key)? {
         MetadataValue::F32(v) => Some(*v),
         MetadataValue::F64(v) => Some(*v as f32),
@@ -340,14 +342,14 @@ fn md_f32(g: &Gguf, key: &str) -> Option<f32> {
     }
 }
 
-fn md_bool(g: &Gguf, key: &str) -> Option<bool> {
+pub(crate) fn md_bool(g: &Gguf, key: &str) -> Option<bool> {
     match g.metadata_get(key)? {
         MetadataValue::Bool(b) => Some(*b),
         _ => None,
     }
 }
 
-fn md_bool_array(g: &Gguf, key: &str) -> Option<Vec<bool>> {
+pub(crate) fn md_bool_array(g: &Gguf, key: &str) -> Option<Vec<bool>> {
     match g.metadata_get(key)? {
         MetadataValue::Array(items) => items
             .iter()
@@ -360,7 +362,7 @@ fn md_bool_array(g: &Gguf, key: &str) -> Option<Vec<bool>> {
     }
 }
 
-fn md_f32_array(g: &Gguf, key: &str) -> Option<Vec<f32>> {
+pub(crate) fn md_f32_array(g: &Gguf, key: &str) -> Option<Vec<f32>> {
     match g.metadata_get(key)? {
         MetadataValue::Array(items) => items
             .iter()
@@ -375,7 +377,7 @@ fn md_f32_array(g: &Gguf, key: &str) -> Option<Vec<f32>> {
 }
 
 /// A per-layer count stored either as one value or as an array (one per layer).
-fn md_per_layer(g: &Gguf, key: &str, n_layers: usize) -> Option<Vec<usize>> {
+pub(crate) fn md_per_layer(g: &Gguf, key: &str, n_layers: usize) -> Option<Vec<usize>> {
     match g.metadata_get(key)? {
         MetadataValue::Array(items) => {
             let v: Option<Vec<usize>> = items
@@ -388,8 +390,91 @@ fn md_per_layer(g: &Gguf, key: &str, n_layers: usize) -> Option<Vec<usize>> {
     }
 }
 
-fn missing(key: String) -> LlamaLoadError {
+pub(crate) fn missing(key: String) -> LlamaLoadError {
     LlamaLoadError::Config(ConfigError::Missing(Box::leak(key.into_boxed_str())))
+}
+
+/// A [`SeqModel`] the engine runs in place of the transformer backend, with what its
+/// `LlamaModel` shell needs.
+pub struct SeqLoaded {
+    pub model: std::sync::Arc<dyn SeqModel>,
+    pub arch: String,
+    pub vocab: usize,
+    pub ctx_train: usize,
+    pub bos_token_id: Option<u32>,
+    pub eos_token_id: Option<u32>,
+}
+
+/// The architecture of `gguf` when it runs as a [`SeqModel`] — Qwen4
+/// ([`crate::qwen4_arch`]), GLM-5.3-Flash ([`crate::glm5next_arch`]), DeepSeek V4 / V4.1
+/// ([`crate::dsv4_arch`]), Inkling ([`crate::inkling_arch`]) or a family of the generic
+/// forward ([`detect`]).
+pub fn seq_arch(gguf: &Gguf) -> Option<String> {
+    if crate::qwen4_arch::detect(gguf)
+        || crate::glm5next_arch::detect(gguf)
+        || crate::dsv4_arch::detect(gguf)
+        || crate::inkling_arch::detect(gguf)
+    {
+        return gguf.architecture().map(str::to_string);
+    }
+    detect(gguf)
+}
+
+/// Load `gguf` as the [`SeqModel`] [`seq_arch`] names.
+pub fn load_seq_model(gguf: &Gguf) -> Result<SeqLoaded, LlamaLoadError> {
+    if crate::inkling_arch::detect(gguf) {
+        let m = crate::inkling_arch::InklingModel::load(gguf)?;
+        return Ok(SeqLoaded {
+            arch: m.arch.clone(),
+            vocab: m.vocab,
+            ctx_train: m.ctx_train,
+            bos_token_id: m.bos_token_id,
+            eos_token_id: m.eos_token_id,
+            model: std::sync::Arc::new(m),
+        });
+    }
+    if crate::dsv4_arch::detect(gguf) {
+        let m = crate::dsv4_arch::DeepSeekV4Model::load(gguf)?;
+        return Ok(SeqLoaded {
+            arch: m.arch.clone(),
+            vocab: m.vocab,
+            ctx_train: m.ctx_train,
+            bos_token_id: m.bos_token_id,
+            eos_token_id: m.eos_token_id,
+            model: std::sync::Arc::new(m),
+        });
+    }
+    if crate::glm5next_arch::detect(gguf) {
+        let m = crate::glm5next_arch::Glm5NextModel::load(gguf)?;
+        return Ok(SeqLoaded {
+            arch: m.arch.clone(),
+            vocab: m.vocab,
+            ctx_train: m.ctx_train,
+            bos_token_id: m.bos_token_id,
+            eos_token_id: m.eos_token_id,
+            model: std::sync::Arc::new(m),
+        });
+    }
+    if crate::qwen4_arch::detect(gguf) {
+        let m = crate::qwen4_arch::Qwen4Model::load(gguf)?;
+        return Ok(SeqLoaded {
+            arch: m.arch.clone(),
+            vocab: m.vocab,
+            ctx_train: m.ctx_train,
+            bos_token_id: m.bos_token_id,
+            eos_token_id: m.eos_token_id,
+            model: std::sync::Arc::new(m),
+        });
+    }
+    let m = GenModel::load(gguf)?;
+    Ok(SeqLoaded {
+        arch: m.arch.clone(),
+        vocab: m.vocab,
+        ctx_train: m.ctx_train,
+        bos_token_id: m.bos_token_id,
+        eos_token_id: m.eos_token_id,
+        model: std::sync::Arc::new(m),
+    })
 }
 
 /// `true` when the engine should route `gguf` through [`GenModel`].
@@ -397,7 +482,19 @@ pub fn detect(gguf: &Gguf) -> Option<String> {
     let arch = gguf.architecture()?.to_string();
     if matches!(
         arch.as_str(),
-        "ouro" | "flint" | "llama4" | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4"
+        "ouro"
+            | "flint"
+            | "llama4"
+            | "gemma"
+            | "gemma2"
+            | "gemma3"
+            | "gemma3n"
+            | "gemma4"
+            // GLM-4 (0414) / GLM-4.6V-Flash: sandwich norms, a fused gate/up, partial
+            // RoPE. GLM-4.5 / 4.6 / 4.7: dense leading layers, then sigmoid-routed MoE
+            // with a shared expert, q/k/v biases + q/k head norms, partial RoPE.
+            | "glm4"
+            | "glm4moe"
     ) {
         return Some(arch);
     }
@@ -424,12 +521,24 @@ impl GenModel {
             .to_string();
         let key = |s: &str| format!("{arch}.{s}");
         let req = |s: &str| md_u32(gguf, &key(s)).ok_or_else(|| missing(key(s)));
-        let n_layers = req("block_count")? as usize;
+        let n_blocks = req("block_count")? as usize;
         let d = req("embedding_length")? as usize;
-        let heads = md_per_layer(gguf, &key("attention.head_count"), n_layers)
+        let heads = md_per_layer(gguf, &key("attention.head_count"), n_blocks)
             .ok_or_else(|| missing(key("attention.head_count")))?;
         let kv_heads =
-            md_per_layer(gguf, &key("attention.head_count_kv"), n_layers).unwrap_or(heads.clone());
+            md_per_layer(gguf, &key("attention.head_count_kv"), n_blocks).unwrap_or(heads.clone());
+        // Multi-token-prediction blocks counted in `block_count` (GLM-4.5+'s last one):
+        // the draft head's, never a layer of the forward (`LlamaConfig::from_gguf`).
+        let nextn = md_u32(gguf, &key("nextn_predict_layers")).unwrap_or(0) as usize;
+        let is_mtp = |l: usize| {
+            gguf.tensor(&format!("blk.{l}.nextn.eh_proj.weight"))
+                .is_some()
+                || gguf.tensor(&format!("blk.{l}.attn_norm.weight")).is_none()
+        };
+        let n_layers = n_blocks
+            - (0..nextn.min(n_blocks.saturating_sub(1)))
+                .take_while(|&i| is_mtp(n_blocks - 1 - i))
+                .count();
         let hd = md_u32(gguf, &key("attention.key_length"))
             .map(|v| v as usize)
             .unwrap_or(d / heads[0].max(1));
@@ -447,9 +556,14 @@ impl GenModel {
         let interleaved =
             crate::llama_arch::INTERLEAVED_ROPE_ARCHES.contains(&arch.as_str()) || arch == "llama4";
         let rotates = rope_dim > 0;
-        if rotates && rope_dim != hd {
+        // A PARTIAL rotation (GLM-4.x: the first 64 of 128 dims, half-split) folds into
+        // the full one as the main loader does (`llama_config::partial_rotary`): the q / k
+        // rows load reordered (`llama_arch::partial_rope_perm`) and the table turns the
+        // pass-through pairs at frequency 0.
+        let partial = rotates && rope_dim != hd;
+        if partial && (interleaved || !crate::llama_config::partial_rotary(hd, rope_dim)) {
             return Err(LlamaLoadError::Config(ConfigError::BadType(format!(
-                "{arch}: partial rotary ({rope_dim} of {hd}) is not carried by the generic forward"
+                "{arch}: partial rotary ({rope_dim} of {hd}) of this layout is not carried by the generic forward"
             ))));
         }
         let scaling = crate::llama_config::parse_rope_scaling(gguf, &arch);
@@ -462,7 +576,11 @@ impl GenModel {
         let hd_swa = md_u32(gguf, &key("attention.key_length_swa")).map_or(hd, |v| v as usize);
         let theta_swa = md_f32(gguf, &key("rope.freq_base_swa")).unwrap_or(10_000.0);
         let two_tables = matches!(arch.as_str(), "gemma3" | "gemma3n" | "gemma4");
-        let global_scaling = if gemma4 {
+        let global_scaling = if partial {
+            // Pair p < rope_dim/2 turns at the partial rotation's (scaled) frequency p,
+            // the rest at 0 — the main path's fold.
+            crate::llama_config::fold_partial_rope(gguf, scaling, hd, rope_dim, theta)
+        } else if gemma4 {
             crate::llama_config::with_rope_freq_factors(gguf, None, hd, rope_dim)
         } else {
             crate::llama_config::with_rope_freq_factors(gguf, scaling, hd, rope_dim)
@@ -488,7 +606,11 @@ impl GenModel {
                 // A period p: every p-th layer global, the rest sliding (Gemma 2/3).
                 md_u32(gguf, &key("attention.sliding_window_pattern"))
                     .filter(|&p| p > 0)
-                    .map(|p| (0..n_layers).map(|i| (i as u32 + 1) % p != 0).collect())
+                    .map(|p| {
+                        (0..n_layers)
+                            .map(|i| !(i as u32 + 1).is_multiple_of(p))
+                            .collect()
+                    })
             });
         // Gemma 2: even layers slide; Gemma 3: every 6th layer is global (neither file
         // carries the pattern).
@@ -534,13 +656,13 @@ impl GenModel {
         let sparsity = md_f32_array(gguf, &key("activation_sparsity_scale"));
         let altup_n = md_u32(gguf, &key("altup.num_inputs")).unwrap_or(4) as usize;
 
-        let expert_gating = md_u32(gguf, &key("expert_gating_func")).unwrap_or(1);
+        let gating_sigmoid = crate::llama_config::expert_gating_sigmoid(gguf, &arch);
         let weights_norm = md_bool(gguf, &key("expert_weights_norm"));
         let weights_scale = md_f32(gguf, &key("expert_weights_scale")).unwrap_or(1.0);
         let top_k = md_u32(gguf, &key("expert_used_count")).unwrap_or(0) as usize;
         let router_kind = if is_llama4 {
             Router::SigmoidScalesInput
-        } else if expert_gating == 2 {
+        } else if gating_sigmoid {
             Router::Sigmoid {
                 norm: weights_norm.unwrap_or(true),
             }
@@ -550,11 +672,15 @@ impl GenModel {
             }
         };
 
-        let _unpermute = (interleaved
-            && rotates
-            && !crate::llama_arch::rope_interleaved_enabled()
-            && hd.is_multiple_of(2))
-        .then(|| QkUnpermuteScope::set(hd));
+        let _unpermute = if partial {
+            Some(QkUnpermuteScope::set_partial(hd, rope_dim))
+        } else {
+            (interleaved
+                && rotates
+                && !crate::llama_arch::rope_interleaved_enabled()
+                && hd.is_multiple_of(2))
+            .then(|| QkUnpermuteScope::set(hd))
+        };
 
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
@@ -645,6 +771,20 @@ impl GenModel {
                     scale: weights_scale,
                     shared,
                 })
+            } else if gguf.tensor(&t("ffn_gate.weight")).is_none() {
+                // One fused projection, gate rows then up rows (GLM-4's `gate_up_proj`).
+                let down = w("ffn_down.weight")?;
+                let d_ff = down.element_count() as usize / d;
+                let gu = w("ffn_up.weight")?;
+                if gu.element_count() as usize != 2 * d_ff * d {
+                    return Err(missing(t("ffn_gate.weight")));
+                }
+                GenFfn::Dense(GenMlp {
+                    gate: crate::moe::expert_view(&gu, 0, d_ff, d),
+                    up: crate::moe::expert_view(&gu, 1, d_ff, d),
+                    down,
+                    d_ff,
+                })
             } else {
                 let g = w("ffn_gate.weight")?;
                 let d_ff = g.element_count() as usize / d;
@@ -654,6 +794,14 @@ impl GenModel {
                     down: w("ffn_down.weight")?,
                     d_ff,
                 })
+            };
+            // The norm before the FFN. GLM-4.5+ files name it `post_attention_norm` (HF's
+            // `post_attention_layernorm`, applied to the residual) and have no `ffn_norm`;
+            // elsewhere `post_attention_norm` is the sandwich norm of the attention output
+            // (Gemma 2+, GLM-4).
+            let (post_attn_norm, ffn_norm) = match on("ffn_norm.weight") {
+                Some(f) => (on("post_attention_norm.weight"), f),
+                None => (None, load_norm(gguf, &t("post_attention_norm.weight"))?),
             };
             // V = the raw K projection where a Gemma 4 full layer has no `attn_v`.
             let wv = if !writes || (gemma4 && gguf.tensor(&t("attn_v.weight")).is_none()) {
@@ -726,8 +874,8 @@ impl GenModel {
                 chunk: (is_llama4 && rope_on).then_some(8192),
                 sinks: on("attn_sinks.weight"),
                 nope_temp: (is_llama4 && !rope_on).then_some((0.1, 8192.0)),
-                post_attn_norm: on("post_attention_norm.weight"),
-                ffn_norm: load_norm(gguf, &t("ffn_norm.weight"))?,
+                post_attn_norm,
+                ffn_norm,
                 post_ffn_norm: on("post_ffw_norm.weight"),
                 ffn,
                 sparsity: sparsity
@@ -876,7 +1024,7 @@ impl GenModel {
             self.head_on_gpu = true;
             return;
         }
-        let bytes = |t: &Tensor| t.dtype.byte_size(t.element_count()) as u64;
+        let bytes = |t: &Tensor| t.dtype.byte_size(t.element_count());
         let mlp = |m: &GenMlp| bytes(&m.gate) + bytes(&m.up) + bytes(&m.down);
         let free = rustllama_kernels_cuda::device_free_bytes(0).unwrap_or(0);
         let mut budget = free.saturating_sub(3 << 29);
@@ -1487,35 +1635,21 @@ impl GenModel {
         let mut u = vec![0f32; n * d];
         rows_rmsnorm(r, &m.pre_norm, &mut u, d, eps);
         let mut f2 = vec![0f32; n * d];
-        let ff = m.d_ff;
-        for (e, picks) in rows.iter().enumerate() {
-            if picks.is_empty() {
-                continue;
-            }
-            let c = picks.len();
-            let mut xin = vec![0f32; c * d];
-            for (i, &(row, _)) in picks.iter().enumerate() {
-                xin[i * d..(i + 1) * d].copy_from_slice(&u[row * d..(row + 1) * d]);
-            }
-            let mut gu = vec![0f32; c * 2 * ff];
-            mm(&m.gate_up[e], &xin, &mut gu, 2 * ff, d, c);
-            let mut g = vec![0f32; c * ff];
-            for i in 0..c {
-                let (gr, ur) = gu[i * 2 * ff..(i + 1) * 2 * ff].split_at(ff);
-                g[i * ff..(i + 1) * ff]
-                    .iter_mut()
+        run_routed(
+            &rows,
+            &u,
+            d,
+            m.d_ff,
+            false,
+            &|e| (&m.gate_up[e], None, &m.down[e]),
+            &|_, gr, ur, a| {
+                a.iter_mut()
                     .zip(gr.iter().zip(ur))
-                    .for_each(|(a, (gv, uv))| *a = gelu_tanh(*gv) * uv);
-            }
-            let mut y = vec![0f32; c * d];
-            mm(&m.down[e], &g, &mut y, d, ff, c);
-            for (i, &(row, wgt)) in picks.iter().enumerate() {
-                f2[row * d..(row + 1) * d]
-                    .iter_mut()
-                    .zip(&y[i * d..(i + 1) * d])
-                    .for_each(|(a, b)| *a += wgt * b);
-            }
-        }
+                    .for_each(|(a, (gv, uv))| *a = gelu_tanh(*gv) * uv)
+            },
+            &|_| 1.0,
+            &mut f2,
+        );
         rows_rmsnorm_inplace(&mut f2, &m.post_experts, d, eps);
         out.iter_mut().zip(&f2).for_each(|(a, b)| *a += b);
     }
@@ -1573,36 +1707,20 @@ impl GenModel {
         }
         out.fill(0.0);
         let scales_input = m.kind == Router::SigmoidScalesInput;
-        for (e, picks) in rows.iter().enumerate() {
-            if picks.is_empty() {
-                continue;
-            }
-            let c = picks.len();
-            let mut xin = vec![0f32; c * d];
-            for (i, &(r, w)) in picks.iter().enumerate() {
-                let src = &x[r * d..(r + 1) * d];
-                let dst = &mut xin[i * d..(i + 1) * d];
-                if scales_input {
-                    dst.iter_mut().zip(src).for_each(|(a, b)| *a = b * w);
-                } else {
-                    dst.copy_from_slice(src);
-                }
-            }
-            let mut g = vec![0f32; c * m.d_ff];
-            let mut u = vec![0f32; c * m.d_ff];
-            mm(&m.gate[e], &xin, &mut g, m.d_ff, d, c);
-            mm(&m.up[e], &xin, &mut u, m.d_ff, d, c);
-            self.act_mul(&mut g, &u);
-            let mut y = vec![0f32; c * d];
-            mm(&m.down[e], &g, &mut y, d, m.d_ff, c);
-            for (i, &(r, w)) in picks.iter().enumerate() {
-                let wgt = if scales_input { 1.0 } else { w };
-                out[r * d..(r + 1) * d]
-                    .iter_mut()
-                    .zip(&y[i * d..(i + 1) * d])
-                    .for_each(|(a, b)| *a += wgt * b);
-            }
-        }
+        run_routed(
+            &rows,
+            x,
+            d,
+            m.d_ff,
+            scales_input,
+            &|e| (&m.gate[e], Some(&m.up[e]), &m.down[e]),
+            &|_, g, u, a| {
+                a.copy_from_slice(g);
+                self.act_mul(a, u);
+            },
+            &|_| 1.0,
+            out,
+        );
         if let Some(sh) = &m.shared {
             let mut y = vec![0f32; n * d];
             self.mlp(sh, x, n, &mut y);
@@ -1656,12 +1774,318 @@ fn route(m: &GenMoe, lg: &[f32]) -> Vec<(usize, f32)> {
     out
 }
 
+/// A routed expert's activation of one row: `(expert, gate, up, out)`, `ff` each.
+pub(crate) type ExpertAct<'f> = dyn Fn(usize, &[f32], &[f32], &mut [f32]) + 'f;
+
+/// One routed expert for [`experts_one_row`]: `gate` is the fused `[2 ff, d]` gate | up
+/// (gate rows first) where `up` is `None`; `x` its input row.
+pub(crate) struct ExpertRef<'a> {
+    pub gate: &'a Tensor,
+    pub up: Option<&'a Tensor>,
+    pub down: &'a Tensor,
+    pub x: &'a [f32],
+}
+
+/// A routed FFN's picked experts over ONE row each (decode): every gate / up in as few
+/// dispatch calls as take them (eight matrices, eight inputs a call — each input
+/// quantized once, every matrix's rows in one parallel call), `act(i, gate, up, out)`
+/// writing expert i's activation (`ff` each), then the downs over their own activations
+/// the same way — two or three pool joins a layer where each expert took two or three.
+/// Every output has the bits of its own [`mm`]. Returns the experts' outputs, `d` each, in
+/// order.
+pub(crate) fn experts_one_row(es: &[ExpertRef], d: usize, ff: usize, act: &ExpertAct) -> Vec<f32> {
+    let k = es.len();
+    let mut gu = vec![0f32; k * 2 * ff];
+    let mut a = vec![0f32; k * ff];
+    let mut y = vec![0f32; k * d];
+    if mm_check().is_some() {
+        // the per-matrix path, which grades each projection
+        for (i, e) in es.iter().enumerate() {
+            let o = &mut gu[i * 2 * ff..(i + 1) * 2 * ff];
+            match e.up {
+                None => mm(e.gate, e.x, o, 2 * ff, d, 1),
+                Some(u) => {
+                    let (og, ou) = o.split_at_mut(ff);
+                    mm(e.gate, e.x, og, ff, d, 1);
+                    mm(u, e.x, ou, ff, d, 1);
+                }
+            }
+            let (g, u) = gu[i * 2 * ff..(i + 1) * 2 * ff].split_at(ff);
+            act(i, g, u, &mut a[i * ff..(i + 1) * ff]);
+            mm(
+                e.down,
+                &a[i * ff..(i + 1) * ff],
+                &mut y[i * d..(i + 1) * d],
+                d,
+                ff,
+                1,
+            );
+        }
+        return y;
+    }
+    let mut xs: Vec<&[f32]> = Vec::new();
+    let mut ws: Vec<&Tensor> = Vec::new();
+    let mut xi: Vec<usize> = Vec::new();
+    let mut ms: Vec<usize> = Vec::new();
+    let mut outs: Vec<&mut [f32]> = Vec::new();
+    for (e, o) in es.iter().zip(gu.chunks_mut(2 * ff)) {
+        let j = match xs.iter().position(|x| std::ptr::eq(*x, e.x)) {
+            Some(j) => j,
+            None => {
+                xs.push(e.x);
+                xs.len() - 1
+            }
+        };
+        match e.up {
+            None => {
+                ws.push(e.gate);
+                xi.push(j);
+                ms.push(2 * ff);
+                outs.push(o);
+            }
+            Some(u) => {
+                let (og, ou) = o.split_at_mut(ff);
+                ws.extend([e.gate, u]);
+                xi.extend([j, j]);
+                ms.extend([ff, ff]);
+                outs.extend([og, ou]);
+            }
+        }
+    }
+    mm_rows(&ws, &xs, &xi, &mut outs, &ms, d);
+    drop(outs);
+    for (i, (g, u)) in gu.chunks(2 * ff).map(|r| r.split_at(ff)).enumerate() {
+        act(i, g, u, &mut a[i * ff..(i + 1) * ff]);
+    }
+    let ws: Vec<&Tensor> = es.iter().map(|e| e.down).collect();
+    let xs: Vec<&[f32]> = a.chunks(ff).collect();
+    let xi: Vec<usize> = (0..k).collect();
+    let mut outs: Vec<&mut [f32]> = y.chunks_mut(d).collect();
+    mm_rows(&ws, &xs, &xi, &mut outs, &vec![d; k], ff);
+    drop(outs);
+    y
+}
+
+/// One routed expert's matrices: gate — the fused `[2 ff, d]` gate | up (gate rows first)
+/// where up is `None` — up, down.
+pub(crate) type ExpertMats<'a> = (&'a Tensor, Option<&'a Tensor>, &'a Tensor);
+
+/// A routed FFN's experts over `x` (`[n][d]`), added into `out`: `rows[e]` = expert e's
+/// (row, weight) picks, run in expert order; `mats(e)` its matrices; `act(e, gate, up,
+/// out)` its activation of one row (`ff` each); `out_scale(e)` multiplies its output rows
+/// where it is not 1, before the pick's weight does. `weight_input`: the weight scales the
+/// expert's INPUT row instead, and not its output. One row (decode) runs every picked
+/// expert as a few multi-matrix calls ([`experts_one_row`]); more, each expert's rows as
+/// one batched GEMM. The same bits as one [`mm`] a matrix.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_routed<'a>(
+    rows: &[Vec<(usize, f32)>],
+    x: &[f32],
+    d: usize,
+    ff: usize,
+    weight_input: bool,
+    mats: &dyn Fn(usize) -> ExpertMats<'a>,
+    act: &ExpertAct,
+    out_scale: &dyn Fn(usize) -> f32,
+    out: &mut [f32],
+) {
+    let picked: Vec<usize> = (0..rows.len()).filter(|&e| !rows[e].is_empty()).collect();
+    if picked.is_empty() {
+        return;
+    }
+    let add = |out: &mut [f32], y: &mut [f32], e: usize, wgt: f32| {
+        let s = out_scale(e);
+        if s != 1.0 {
+            y.iter_mut().for_each(|a| *a *= s);
+        }
+        let wgt = if weight_input { 1.0 } else { wgt };
+        out.iter_mut()
+            .zip(y.iter())
+            .for_each(|(a, b)| *a += wgt * b);
+    };
+    if x.len() == d {
+        let scaled: Vec<Vec<f32>> = if weight_input {
+            picked
+                .iter()
+                .map(|&e| x.iter().map(|&b| b * rows[e][0].1).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let refs: Vec<ExpertRef> = picked
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| {
+                let (gate, up, down) = mats(e);
+                let x = if weight_input { &scaled[i][..] } else { x };
+                ExpertRef { gate, up, down, x }
+            })
+            .collect();
+        let mut y = experts_one_row(&refs, d, ff, &|i, g, u, a| act(picked[i], g, u, a));
+        for (i, &e) in picked.iter().enumerate() {
+            add(&mut out[..d], &mut y[i * d..(i + 1) * d], e, rows[e][0].1);
+        }
+        return;
+    }
+    for &e in &picked {
+        let picks = &rows[e];
+        let c = picks.len();
+        let mut xin = vec![0f32; c * d];
+        for (i, &(r, w)) in picks.iter().enumerate() {
+            let src = &x[r * d..(r + 1) * d];
+            let dst = &mut xin[i * d..(i + 1) * d];
+            if weight_input {
+                dst.iter_mut().zip(src).for_each(|(a, b)| *a = b * w);
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        let (gw, uw, dw) = mats(e);
+        let mut a = vec![0f32; c * ff];
+        match uw {
+            None => {
+                let mut gu = vec![0f32; c * 2 * ff];
+                mm(gw, &xin, &mut gu, 2 * ff, d, c);
+                for (i, r) in gu.chunks(2 * ff).enumerate() {
+                    let (g, u) = r.split_at(ff);
+                    act(e, g, u, &mut a[i * ff..(i + 1) * ff]);
+                }
+            }
+            Some(uw) => {
+                let mut g = vec![0f32; c * ff];
+                let mut u = vec![0f32; c * ff];
+                mm(gw, &xin, &mut g, ff, d, c);
+                mm(uw, &xin, &mut u, ff, d, c);
+                for (i, (g, u)) in g.chunks(ff).zip(u.chunks(ff)).enumerate() {
+                    act(e, g, u, &mut a[i * ff..(i + 1) * ff]);
+                }
+            }
+        }
+        let mut y = vec![0f32; c * d];
+        mm(dw, &a, &mut y, d, ff, c);
+        for (i, &(r, w)) in picks.iter().enumerate() {
+            add(
+                &mut out[r * d..(r + 1) * d],
+                &mut y[i * d..(i + 1) * d],
+                e,
+                w,
+            );
+        }
+    }
+}
+
+/// `ws[i] · xs[xi[i]]` into `outs[i]` (`ms[i]` rows of `kd`), one row each, in groups of
+/// at most eight matrices over at most eight inputs
+/// ([`crate::llama_arch::matvec_tensor_dispatch_multi_x`]).
+fn mm_rows(
+    ws: &[&Tensor],
+    xs: &[&[f32]],
+    xi: &[usize],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    kd: usize,
+) {
+    let mut i = 0;
+    while i < ws.len() {
+        let mut loc: Vec<usize> = Vec::new();
+        let mut j = i;
+        while j < ws.len() && j - i < 8 {
+            if !loc.contains(&xi[j]) {
+                if loc.len() == 8 {
+                    break;
+                }
+                loc.push(xi[j]);
+            }
+            j += 1;
+        }
+        let gx: Vec<&[f32]> = loc.iter().map(|&g| xs[g]).collect();
+        let gi: Vec<usize> = xi[i..j]
+            .iter()
+            .map(|g| loc.iter().position(|l| l == g).unwrap_or(0))
+            .collect();
+        crate::llama_arch::matvec_tensor_dispatch_multi_x(
+            &ws[i..j],
+            &gx,
+            &gi,
+            &mut outs[i..j],
+            &ms[i..j],
+            kd,
+        );
+        i = j;
+    }
+}
+
 #[inline]
-fn mm(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, kd: usize, n: usize) {
+pub(crate) fn mm(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, kd: usize, n: usize) {
     if n == 1 {
         matvec_tensor_dispatch(w, x, out, m, kd);
     } else {
         matvec_tensor_batched_dispatch(w, x, out, m, kd, n);
+    }
+    if let Some(thr) = mm_check() {
+        mm_check_one(w, x, out, m, kd, n, thr);
+    }
+}
+
+/// `RUSTLLAMA_MM_CHECK=<rel>`: recompute every projection of the per-layer forwards
+/// (`GenModel`, Qwen4, GLM-5.3) in f64 from the dequantized weight and print (stderr) each
+/// whose output is more than `rel` off in relative L2 — with the input's max |x| / rms, the
+/// outlier ratio that decides what an int8 activation keeps. Finds the one matrix a lossy
+/// kernel (int8 activations, a GPU path) gets wrong in a real model.
+fn mm_check() -> Option<f64> {
+    static C: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("RUSTLLAMA_MM_CHECK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+#[cold]
+fn mm_check_one(w: &Tensor, x: &[f32], out: &[f32], m: usize, kd: usize, n: usize, thr: f64) {
+    use rustllama_gguf::dequant as dq;
+    use rustllama_tensor::Dtype;
+    let bytes = rustllama_tensor::as_bytes(w);
+    let rb = bytes.len() / m.max(1);
+    let deq: fn(&[u8], &mut [f32]) = match w.dtype {
+        Dtype::F32 => |b, o| {
+            o.iter_mut()
+                .zip(b.as_chunks::<4>().0)
+                .for_each(|(v, c)| *v = f32::from_le_bytes(*c))
+        },
+        Dtype::F16 => dq::dequant_f16,
+        Dtype::Bf16 | Dtype::Bf16Raw => dq::dequant_bf16,
+        Dtype::Q8_0Raw => dq::dequant_q8_0,
+        Dtype::Q4_KRaw => dq::dequant_q4_k,
+        Dtype::Q5_KRaw => dq::dequant_q5_k,
+        Dtype::Q6_KRaw => dq::dequant_q6_k,
+        _ => return,
+    };
+    if bytes.len() != rb * m {
+        return;
+    }
+    let mut row = vec![0f32; kd];
+    let (mut e2, mut r2) = (0f64, 0f64);
+    for i in 0..m {
+        deq(&bytes[i * rb..(i + 1) * rb], &mut row);
+        for t in 0..n {
+            let xr = &x[t * kd..(t + 1) * kd];
+            let r: f64 = row.iter().zip(xr).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let d = out[t * m + i] as f64 - r;
+            e2 += d * d;
+            r2 += r * r;
+        }
+    }
+    let rel = (e2 / r2.max(1e-300)).sqrt();
+    if rel > thr {
+        let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt();
+        eprintln!(
+            "[mm-check] {} {:?} {m}x{kd} n={n}: rel err {rel:.3e}, input max/rms {:.1}",
+            w.name,
+            w.dtype,
+            amax / rms.max(1e-30)
+        );
     }
 }
 
@@ -1680,12 +2104,12 @@ fn gelu_tanh(x: f32) -> f32 {
 
 /// `RUSTLLAMA_GEN_TRACE=1`: print each step's hidden-state RMS and non-finite count
 /// (stderr) — a first look at a new family's numerics without a reference.
-fn trace_on() -> bool {
+pub(crate) fn trace_on() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var("RUSTLLAMA_GEN_TRACE").is_ok_and(|v| v == "1"))
 }
 
-fn trace(tag: &str, v: &[f32]) {
+pub(crate) fn trace(tag: &str, v: &[f32]) {
     let n = v.len().max(1);
     let bad = v.iter().filter(|x| !x.is_finite()).count();
     let ss: f64 = v

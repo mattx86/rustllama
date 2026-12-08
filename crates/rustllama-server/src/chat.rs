@@ -953,6 +953,8 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
         ToolChoice::Function(name) => filter_tools_to_name(&tools_value, name),
         _ => tools_value,
     };
+    // Declared parameter types, for the formats that write string arguments raw.
+    let tool_types = crate::tool_formats::ParamTypes::from_tools(&tools_value);
 
     // Engage the tool-call stream grammar (mirrors the streaming path).
     // Skipped for `tool_choice: "none"` (the model answers in prose,
@@ -1083,7 +1085,7 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
             None,
         )
     } else {
-        parse_tool_calls(&raw)
+        parse_tool_calls_typed(&raw, Some(&tool_types))
     };
     // Tool-call iteration cap: when the grammar blocked an extra
     // `<tool_call>` opener mid-generation, surface that as the finish
@@ -1191,6 +1193,8 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
         ToolChoice::Function(name) => filter_tools_to_name(&tools_value, name),
         _ => tools_value,
     };
+    // Declared parameter types, for the formats that write string arguments raw.
+    let tool_types = crate::tool_formats::ParamTypes::from_tools(&tools_value);
 
     // Render the prompt via the raw-JSON message path so prior-turn
     // `tool_calls` / `tool_call_id` / `name` fields reach the template
@@ -1328,6 +1332,7 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
         sampling.max_tokens,
         fingerprint,
         crate::reasoning::splitter(split_reasoning, opened_reasoning),
+        tool_types,
     );
     (
         [("x-rustllama-request-id", id_for_header.as_str())],
@@ -1350,6 +1355,7 @@ fn build_sse_stream_with_tools(
     max_tokens: u32,
     fingerprint: String,
     mut reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
+    tool_types: crate::tool_formats::ParamTypes,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1359,7 +1365,7 @@ fn build_sse_stream_with_tools(
             chunk_json_with_fp(&id, created, &model, json!({"role": "assistant"}), None, None, fp).to_string()
         ));
 
-        let mut parser = StreamingToolCallParser::new();
+        let mut parser = StreamingToolCallParser::new().with_types(tool_types);
         let mut any_tool_call = false;
         let mut finish_reason: &'static str = "stop";
         let mut completion_tokens = 0u32;
@@ -1681,6 +1687,9 @@ pub(crate) struct StreamingToolCallParser {
     /// The alt-format marker (`<|python_tag|>` / `[TOOL_CALLS]`) that put the
     /// parser into `AltToEnd`, so `finish` can rebuild the original text.
     alt_marker: &'static str,
+    /// The request's declared parameter types, for the formats that write string
+    /// arguments as raw text (see [`crate::tool_formats`]).
+    types: Option<crate::tool_formats::ParamTypes>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1710,7 +1719,22 @@ impl StreamingToolCallParser {
             next_call_index: 0,
             started: false,
             alt_marker: "",
+            types: None,
         }
+    }
+
+    /// Type the raw-text arguments of the XML / DSML formats by the request's `tools`.
+    pub(crate) fn with_types(mut self, types: crate::tool_formats::ParamTypes) -> Self {
+        self.types = Some(types);
+        self
+    }
+
+    /// Every marker that opens a tool call: `<tool_call>` first, then the ones whose
+    /// payload is read at `finish`.
+    fn markers() -> impl Iterator<Item = &'static str> {
+        [Self::OPEN, Self::PYTAG, Self::MISTRAL]
+            .into_iter()
+            .chain(crate::tool_formats::STREAM_MARKERS.iter().copied())
     }
 
     pub(crate) fn feed(&mut self, text: &str) -> Vec<StreamEvent> {
@@ -1737,8 +1761,7 @@ impl StreamingToolCallParser {
                         }
                     }
                     // Find the earliest recognized open marker.
-                    let hit = [Self::OPEN, Self::PYTAG, Self::MISTRAL]
-                        .into_iter()
+                    let hit = Self::markers()
                         .filter_map(|m| self.buf.find(m).map(|p| (p, m)))
                         .min_by_key(|(p, _)| *p);
                     if let Some((p, marker)) = hit {
@@ -1761,10 +1784,8 @@ impl StreamingToolCallParser {
                     // No complete marker — flush content up to a safe boundary,
                     // holding back any suffix that could still become one of
                     // the markers once more tokens arrive.
-                    let holdback = longest_suffix_that_is_prefix_of_any(
-                        &self.buf,
-                        &[Self::OPEN, Self::PYTAG, Self::MISTRAL],
-                    );
+                    let markers: Vec<&str> = Self::markers().collect();
+                    let holdback = longest_suffix_that_is_prefix_of_any(&self.buf, &markers);
                     if holdback < self.buf.len() {
                         let cut = self.buf.len() - holdback;
                         let emit = self.buf[..cut].to_string();
@@ -1780,7 +1801,7 @@ impl StreamingToolCallParser {
                         let body = self.buf[..p].trim().to_string();
                         let rest = self.buf[p + Self::CLOSE.len()..].to_string();
                         let index = self.next_call_index;
-                        match parse_streaming_tool_call_body(&body, index) {
+                        match parse_streaming_tool_call_body(&body, index, self.types.as_ref()) {
                             Some((id, name, args)) => {
                                 events.push(StreamEvent::ToolCallHeader { index, id, name });
                                 events.push(StreamEvent::ToolCallArgs { index, args });
@@ -1830,6 +1851,7 @@ impl StreamingToolCallParser {
                 events.extend(recover_streaming_tool_calls(
                     &full,
                     &mut self.next_call_index,
+                    self.types.as_ref(),
                 ));
             }
             ParserState::MaybeJson => {
@@ -1837,6 +1859,7 @@ impl StreamingToolCallParser {
                 events.extend(recover_streaming_tool_calls(
                     &full,
                     &mut self.next_call_index,
+                    self.types.as_ref(),
                 ));
             }
         }
@@ -1855,8 +1878,12 @@ fn first_non_ws(s: &str) -> Option<char> {
 /// turn the result into streaming events: any leading content first, then a
 /// `ToolCallHeader` + `ToolCallArgs` pair per recovered call. When no call is
 /// recovered, the whole text is flushed as content so nothing is lost.
-fn recover_streaming_tool_calls(raw: &str, next_index: &mut usize) -> Vec<StreamEvent> {
-    let (content, calls) = parse_tool_calls(raw);
+fn recover_streaming_tool_calls(
+    raw: &str,
+    next_index: &mut usize,
+    types: Option<&crate::tool_formats::ParamTypes>,
+) -> Vec<StreamEvent> {
+    let (content, calls) = parse_tool_calls_typed(raw, types);
     let mut events = Vec::new();
     match calls {
         Some(calls) if !calls.is_empty() => {
@@ -1888,16 +1915,14 @@ fn recover_streaming_tool_calls(raw: &str, next_index: &mut usize) -> Vec<Stream
     events
 }
 
-fn parse_streaming_tool_call_body(body: &str, index: usize) -> Option<(String, String, String)> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    let name = v.get("name")?.as_str()?.to_string();
-    let arguments = v.get("arguments").cloned().unwrap_or(Value::Null);
-    let args_str = match arguments {
-        Value::String(s) => s,
-        other => other.to_string(),
-    };
+fn parse_streaming_tool_call_body(
+    body: &str,
+    index: usize,
+    types: Option<&crate::tool_formats::ParamTypes>,
+) -> Option<(String, String, String)> {
+    let call = parse_tool_call_body_typed(body, types)?;
     let id = format!("call_{:x}_{index}", unix_ts());
-    Some((id, name, args_str))
+    Some((id, call.function.name, call.function.arguments))
 }
 
 /// Length (in bytes) of the longest suffix of `s` that is a (strict) prefix
@@ -1939,7 +1964,17 @@ fn longest_suffix_that_is_prefix_of_any(s: &str, markers: &[&str]) -> usize {
 ///   (c) the entire trimmed output as a JSON object / array of
 ///       tool-call objects (optionally inside a ```json fence).
 /// If none match, the output is returned unchanged as plain content.
+#[cfg(test)]
 pub(crate) fn parse_tool_calls(raw: &str) -> (Option<String>, Option<Vec<ToolCallOut>>) {
+    parse_tool_calls_typed(raw, None)
+}
+
+/// [`parse_tool_calls`], typing the raw-text arguments of the XML / DSML formats by
+/// the request's declared parameter types.
+pub(crate) fn parse_tool_calls_typed(
+    raw: &str,
+    types: Option<&crate::tool_formats::ParamTypes>,
+) -> (Option<String>, Option<Vec<ToolCallOut>>) {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
 
@@ -1961,7 +1996,7 @@ pub(crate) fn parse_tool_calls(raw: &str) -> (Option<String>, Option<Vec<ToolCal
             }
         };
         let body = raw[body_start..close].trim();
-        if let Some(call) = parse_tool_call_body(body) {
+        if let Some(call) = parse_tool_call_body_typed(body, types) {
             calls.push(call);
         } else {
             // Couldn't parse — include the raw block as content so the user
@@ -1984,7 +2019,7 @@ pub(crate) fn parse_tool_calls(raw: &str) -> (Option<String>, Option<Vec<ToolCal
     }
 
     // No `<tool_call>` block yielded a call — try the alternate formats.
-    if let Some((content, alt_calls)) = parse_alt_tool_call_formats(raw) {
+    if let Some((content, alt_calls)) = parse_alt_tool_call_formats(raw, types) {
         if !alt_calls.is_empty() {
             return (content, Some(alt_calls));
         }
@@ -2003,7 +2038,25 @@ pub(crate) fn parse_tool_calls(raw: &str) -> (Option<String>, Option<Vec<ToolCal
 /// Qwen `<tool_call>` markers. Tried (in order) only when the primary
 /// `<tool_call>` scan found nothing. Returns `(leading_content, calls)`
 /// on the first shape that yields ≥1 call, else `None`.
-fn parse_alt_tool_call_formats(raw: &str) -> Option<(Option<String>, Vec<ToolCallOut>)> {
+fn parse_alt_tool_call_formats(
+    raw: &str,
+    types: Option<&crate::tool_formats::ParamTypes>,
+) -> Option<(Option<String>, Vec<ToolCallOut>)> {
+    // The marker-delimited encodings of DeepSeek, Kimi, Inkling and Mistral's
+    // `[TOOL_CALLS]name[ARGS]{…}` (see `tool_formats`).
+    if let Some((content, calls)) = crate::tool_formats::parse_marked(raw, types) {
+        let ts = unix_ts();
+        let calls = calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, arguments))| ToolCallOut {
+                id: format!("call_{ts:x}_{i}"),
+                kind: "function",
+                function: ToolCallFunction { name, arguments },
+            })
+            .collect();
+        return Some((content, calls));
+    }
     // (a) Llama-3.1 `<|python_tag|>` — one or more JSON objects follow,
     //     whitespace / comma / newline separated, to end of string.
     const PYTAG: &str = "<|python_tag|>";
@@ -2265,9 +2318,26 @@ fn find_sep_line(raw: &str, from: usize) -> Option<usize> {
 /// Delegates to [`tool_call_from_value`] so it accepts the same shape
 /// variants (`arguments` OR `parameters`, and a `{"function":{...}}`
 /// wrapper).
+#[cfg(test)]
 fn parse_tool_call_body(body: &str) -> Option<ToolCallOut> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    tool_call_from_value(&v)
+    parse_tool_call_body_typed(body, None)
+}
+
+/// [`parse_tool_call_body`] that also reads the GLM (`name<arg_key>…`) and Qwen XML
+/// (`<function=name><parameter=…>`) bodies, typing their arguments by `types`.
+fn parse_tool_call_body_typed(
+    body: &str,
+    types: Option<&crate::tool_formats::ParamTypes>,
+) -> Option<ToolCallOut> {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        return tool_call_from_value(&v);
+    }
+    let (name, arguments) = crate::tool_formats::parse_xml_call_body(body, types)?;
+    Some(ToolCallOut {
+        id: format!("call_{:x}", unix_ts()),
+        kind: "function",
+        function: ToolCallFunction { name, arguments },
+    })
 }
 
 /// Convert one parsed tool-call JSON object into a [`ToolCallOut`].

@@ -158,6 +158,14 @@ pub enum GgmlType {
     /// `vpslld` by 16) so the original bit pattern is preserved through
     /// the entire compute path — no lossy BF16 → F16 round-trip.
     Bf16 = 30,
+    /// Plain integer / f64 element types (`GGML_TYPE_I8..F64` = 24..28). Never weights:
+    /// DeepSeek V4's hash-routing table (`ffn_gate_tid2eid`, I32 expert ids per token)
+    /// is one. Read through [`crate::Gguf::tensor_bytes`]; no compute path takes them.
+    I8 = 24,
+    I16 = 25,
+    I32 = 26,
+    I64 = 27,
+    F64 = 28,
     /// Upstream ggml MXFP4 (`GGML_TYPE_MXFP4 = 39`), the quant gpt-oss
     /// (OpenAI) ships its MoE weights in. Same OCP Microscaling FP4 math
     /// as our [`Self::Mxfp4`] (32 elems/block, one E8M0 scale byte + 16
@@ -176,6 +184,40 @@ pub enum GgmlType {
     /// the repack is a lossless byte permutation. We never PRODUCE id 39 —
     /// our quantizer only emits 1025.
     Mxfp4Ggml = 39,
+    /// Type 40: NVFP4 as ggml-org's and unsloth's Inkling-2-Mini GGUFs store the original
+    /// checkpoint's NVFP4 experts — 36-byte super-blocks of 64: four E4M3 block scales (one
+    /// a 16), then four 8-byte runs of E2M1 codes, run `s` holding weight `16 s + j` in byte
+    /// `j`'s low nibble and `16 s + j + 8` in its high one. Read off the data against the HF
+    /// checkpoint (`thinkingmachines/Inkling-2-Mini`: `w13_weight` codes, two a byte, even
+    /// weight low; `w13_weight_scale` E4M3 a 16): the bytes are those codes and scales
+    /// re-laid. NVIDIA's second-level scale is NOT in the blocks: a tensor `<name>.scale`
+    /// (F32, one per expert of a 3-D tensor — the checkpoint's `amax / outer_scale_
+    /// denominator`) multiplies the weights, and the model applies it. Repacked on load into
+    /// [`Self::Nvfp4`]'s 9-byte blocks (`dequant::repack_nvfp4_ggml_to_ours`, lossless);
+    /// `quantize` passes it through (re-encoding would drop the `.scale`).
+    Nvfp4Ggml = 40,
+    /// Type 42: 2-bit codes in 18-byte blocks of 64 — an f16 `d`, then 16 bytes, weight `j`
+    /// in byte `j / 4` at bits `2 (j % 4)`, the weight `d * (code - 1)` (levels -d, 0, d,
+    /// 2d; PrismML's group-64 Q2_0 codec, [`Self::PQ2_0`]'s at half the group). unsloth's
+    /// Inkling-2-Mini UD quants store expert downs in it (UD-Q2_K_XL: 12 of 24 layers). Read
+    /// off the data against ggml-org's NVFP4 copy of the same tensor (blk.0.ffn_down_exps,
+    /// 18432 weights): the mean of NVFP4 / `d` over each code is -1.01, 0.00, 0.88, 1.96,
+    /// and adjacent codes in a byte are adjacent weights (corr 0.93; the split order 0.06).
+    /// Repacked on load into Q4_0 (`dequant::repack_q2_0_to_q4_0`: nibble = code + 7, the
+    /// same `d` for each half — the same values exactly), so every backend's Q4_0 kernels
+    /// run it, at 4.5 bpw instead of 2.25.
+    Q2_0 = 42,
+    /// Type 43 as DeepSeek V4.1's GGUFs store the Engram n-gram table
+    /// (`per_layer_token_embd`): OCP MXFP8 (E4M3) in 33-byte blocks of 32 with the E8M0
+    /// scale byte FIRST (`{ e: u8, qs: [u8; 32] }`) — [`Self::Mxfp8`] puts it last. Read
+    /// off the data, not a spec: byte 0 of every 33 takes three values (119..121 — powers
+    /// of two near 2^-7), and with it as the scale every block's largest E4M3 code lies in
+    /// [224, 448] (no NaN codes), the rule DeepSeek's FP8 quantizer follows (scale = the
+    /// power of two putting the block's max in E4M3's top binade); read as E5M2 the maxima
+    /// span 16384..57344. DeepSeek's `ParallelEngramEmbedding` is FP8 E4M3 rows with one
+    /// E8M0 scale per 32. Input-only: a lookup table, dequantized a row at a time
+    /// ([`crate::dequant::dequant_mxfp8_lead`]), passed through by `quantize`.
+    Mxfp8Lead = 43,
     /// PQ2_0 (PrismML Bonsai): ternary weights in 2-bit slots at group
     /// 128. Block = `{ d: f16, qs: [u8; 32] }` = 34 bytes per 128
     /// weights (2.125 bpw). Codes unpack little-endian 2-bit
@@ -251,9 +293,17 @@ impl GgmlType {
             23 => Self::IQ4_XS,
             29 => Self::IQ1_M,
             30 => Self::Bf16,
+            24 => Self::I8,
+            25 => Self::I16,
+            26 => Self::I32,
+            27 => Self::I64,
+            28 => Self::F64,
             // Upstream ggml MXFP4 (gpt-oss). Repacked to our Mxfp4Raw
             // layout at load time — see the variant doc above.
             39 => Self::Mxfp4Ggml,
+            40 => Self::Nvfp4Ggml,
+            42 => Self::Q2_0,
+            43 => Self::Mxfp8Lead,
             34 => Self::TQ1_0,
             35 => Self::TQ2_0,
             142 => Self::PQ2_0,
@@ -276,6 +326,11 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Bf16 => "BF16",
+            Self::I8 => "I8",
+            Self::I16 => "I16",
+            Self::I32 => "I32",
+            Self::I64 => "I64",
+            Self::F64 => "F64",
             Self::Q4_0 => "Q4_0",
             Self::Q4_1 => "Q4_1",
             Self::Q5_0 => "Q5_0",
@@ -300,14 +355,15 @@ impl GgmlType {
             Self::TQ1_0 => "TQ1_0",
             Self::TQ2_0 => "TQ2_0",
             Self::PQ2_0 => "PQ2_0",
+            Self::Q2_0 => "Q2_0",
             Self::PTQ1_0 => "PTQ1_0",
-            Self::Nvfp4 => "NVFP4",
+            Self::Nvfp4 | Self::Nvfp4Ggml => "NVFP4",
             // Displays as MXFP4 — it IS MXFP4, just the upstream ggml
             // byte layout (gpt-oss); repacked to our Mxfp4 on load.
             Self::Mxfp4Ggml => "MXFP4",
             Self::Mxfp4 => "MXFP4",
             Self::Mxfp6 => "MXFP6",
-            Self::Mxfp8 => "MXFP8",
+            Self::Mxfp8 | Self::Mxfp8Lead => "MXFP8",
             Self::Fp8 => "FP8",
         }
     }
@@ -345,12 +401,15 @@ impl GgmlType {
                 | Self::TQ1_0
                 | Self::TQ2_0
                 | Self::PQ2_0
+                | Self::Q2_0
                 | Self::PTQ1_0
                 | Self::Nvfp4
+                | Self::Nvfp4Ggml
                 | Self::Mxfp4Ggml
                 | Self::Mxfp4
                 | Self::Mxfp6
                 | Self::Mxfp8
+                | Self::Mxfp8Lead
                 | Self::Fp8
         )
     }
@@ -361,6 +420,10 @@ impl GgmlType {
         match self {
             Self::F32 => n_elements * 4,
             Self::F16 | Self::Bf16 => n_elements * 2,
+            Self::I8 => n_elements,
+            Self::I16 => n_elements * 2,
+            Self::I32 => n_elements * 4,
+            Self::I64 | Self::F64 => n_elements * 8,
             Self::Q8_0 => blocks(n_elements, 32) * 34,
             Self::Q8_1 => blocks(n_elements, 32) * 36,
             Self::Q4_0 => blocks(n_elements, 32) * 18,
@@ -385,14 +448,16 @@ impl GgmlType {
             Self::TQ1_0 => blocks(n_elements, 256) * 54,
             Self::TQ2_0 => blocks(n_elements, 256) * 66,
             Self::PQ2_0 => blocks(n_elements, 128) * 34,
+            Self::Q2_0 => blocks(n_elements, 64) * 18,
             Self::PTQ1_0 => blocks(n_elements, 128) * 28,
             Self::Nvfp4 => blocks(n_elements, 16) * 9,
+            Self::Nvfp4Ggml => blocks(n_elements, 64) * 36,
             // OCP Microscaling: 32 elems/block + 1 E8M0 scale byte.
             // Upstream ggml MXFP4 (gpt-oss) is the same 17 bytes/block.
             Self::Mxfp4Ggml => blocks(n_elements, 32) * 17,
             Self::Mxfp4 => blocks(n_elements, 32) * 17,
             Self::Mxfp6 => blocks(n_elements, 32) * 25,
-            Self::Mxfp8 => blocks(n_elements, 32) * 33,
+            Self::Mxfp8 | Self::Mxfp8Lead => blocks(n_elements, 32) * 33,
             // FP8 (E4M3, per-tensor scale in metadata): 1 byte/element.
             Self::Fp8 => n_elements,
         }
@@ -633,6 +698,7 @@ pub(crate) fn parse(buf: &[u8]) -> Result<Parsed> {
             rel_offset,
             abs_offset: 0, // patched below once we know data_start
             byte_size,
+            shard: 0,
         });
     }
 
@@ -672,6 +738,50 @@ mod ggml_type_id_tests {
     #[test]
     fn id_18_maps_to_iq3_xxs_not_iq2_s() {
         assert_eq!(GgmlType::from_id(18).unwrap(), GgmlType::IQ3_XXS);
+    }
+
+    /// The plain element types (DeepSeek V4's I32 hash-routing table): a GGUF holding
+    /// one opened as `UnknownGgmlType(26)` before.
+    #[test]
+    fn integer_types_parse_with_their_widths() {
+        for (id, t, w) in [
+            (24, GgmlType::I8, 1),
+            (25, GgmlType::I16, 2),
+            (26, GgmlType::I32, 4),
+            (27, GgmlType::I64, 8),
+            (28, GgmlType::F64, 8),
+        ] {
+            assert_eq!(GgmlType::from_id(id).unwrap(), t);
+            assert_eq!(t.byte_size(6 * 129280), w * 6 * 129280);
+            assert!(!t.is_supported_for_compute_v1());
+        }
+    }
+
+    /// DeepSeek V4.1's Engram table: `[256, 768022850]` of type 43 spans 202758032400
+    /// bytes in the published GGUF (shard 8, its only tensor) — 33 bytes a 32.
+    #[test]
+    fn id_43_is_scale_first_mxfp8() {
+        let t = GgmlType::from_id(43).unwrap();
+        assert_eq!(t, GgmlType::Mxfp8Lead);
+        assert_eq!(t.byte_size(256 * 768022850), 202758032400);
+    }
+
+    /// ggml-org's Inkling-2-Mini NVFP4: an expert gate/up of `[2304, 2304, 128]` spans
+    /// 382205952 bytes (36 a 64).
+    #[test]
+    fn id_40_is_superblock_nvfp4() {
+        let t = GgmlType::from_id(40).unwrap();
+        assert_eq!(t, GgmlType::Nvfp4Ggml);
+        assert_eq!(t.byte_size(2304 * 2304 * 128), 382205952);
+    }
+
+    /// unsloth's Inkling-2-Mini UD-Q2_K_XL: an expert down of `[1152, 2304, 128]` spans
+    /// 95551488 bytes (18 a 64).
+    #[test]
+    fn id_42_is_group64_q2_0() {
+        let t = GgmlType::from_id(42).unwrap();
+        assert_eq!(t, GgmlType::Q2_0);
+        assert_eq!(t.byte_size(1152 * 2304 * 128), 95551488);
     }
 
     #[test]

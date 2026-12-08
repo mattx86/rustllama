@@ -15387,9 +15387,9 @@ mod tests {
                     let qh1 = qh[ib * 2 + 1];
                     let delta = |b: bool| {
                         if b {
-                            -1.0 - IQ1S_DELTA
+                            -IQ1S_DELTA
                         } else {
-                            -1.0 + IQ1S_DELTA
+                            IQ1S_DELTA
                         }
                     };
                     let qs_chunk = &qs[ib * 4..ib * 4 + 4];

@@ -301,6 +301,29 @@ pub struct SynthMla {
     /// `Some` (DeepSeek `first_k_dense_replace`). Ignored when `moe` is
     /// `None` (all dense).
     pub n_dense_layers: u32,
+    /// Emit the KV up-projection as the per-head `attn_k_b` `[qk_nope, kvr, n_heads]`
+    /// (each head's nope-K rows TRANSPOSED) + `attn_v_b` `[kvr, v, n_heads]` pair of
+    /// current DeepSeek / GLM-4.7 / GigaChat3 GGUFs instead of one `attn_kv_b`, with
+    /// their metadata: `key_length` / `value_length` the absorbed widths (`kvr +
+    /// rope`, `kvr`), the per-head ones in `key_length_mla` / `value_length_mla`, one
+    /// KV head. The values are `attn_kv_b`'s, so both layouts are the same model.
+    pub split_kv_b: bool,
+    /// The dense layers' FFN width where it differs from the experts' `d_ff`
+    /// (`feed_forward_length`; GLM-4.7-Flash: 10240 vs 1536). `None` = `d_ff`.
+    pub dense_d_ff: Option<u32>,
+    /// A DSA lightning indexer (GLM-5.x): `indexer.*` tensors + metadata. Needs the
+    /// low-rank Q path (it reads the normed Q latent).
+    pub indexer: Option<SynthIndexer>,
+}
+
+/// [`SynthMla::indexer`]: `heads` x `dim` queries, `top_k` kept positions; bit i of
+/// `shared_layers` makes layer i a shared layer (`indexer.types` false, no tensors).
+#[derive(Debug, Clone, Copy)]
+pub struct SynthIndexer {
+    pub heads: u32,
+    pub dim: u32,
+    pub top_k: u32,
+    pub shared_layers: u32,
 }
 
 impl Default for SynthMla {
@@ -320,6 +343,9 @@ impl Default for SynthMla {
             v_head_dim: 8,
             moe: None,
             n_dense_layers: 0,
+            split_kv_b: false,
+            dense_d_ff: None,
+            indexer: None,
         }
     }
 }
@@ -1016,7 +1042,11 @@ pub fn write_synthetic_deepseek_mla_gguf(path: &Path, params: &SynthMla) {
         v_head_dim,
         moe,
         n_dense_layers,
+        split_kv_b,
+        dense_d_ff,
+        indexer,
     } = *params;
+    let dense_ff = dense_d_ff.unwrap_or(d_ff);
 
     assert!(
         qk_rope_head_dim % 2 == 0,
@@ -1044,20 +1074,50 @@ pub fn write_synthetic_deepseek_mla_gguf(path: &Path, params: &SynthMla) {
     m.string("general.architecture", "deepseek2");
     m.u32("deepseek2.block_count", n_layers);
     m.u32("deepseek2.embedding_length", d_model);
-    m.u32("deepseek2.feed_forward_length", d_ff);
+    m.u32("deepseek2.feed_forward_length", dense_ff);
     m.u32("deepseek2.attention.head_count", n_heads);
-    m.u32("deepseek2.attention.head_count_kv", n_heads);
+    m.u32(
+        "deepseek2.attention.head_count_kv",
+        if split_kv_b { 1 } else { n_heads },
+    );
     m.f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-5);
-    // MLA dims. `key_length` = qk_nope_head_dim (the loader also derives
-    // it from the attn_kv_b tensor, so either reading is consistent).
-    m.u32("deepseek2.attention.key_length", qk_nope_head_dim);
-    m.u32("deepseek2.attention.value_length", v_head_dim);
+    if split_kv_b {
+        // Current converters: the absorbed (MQA over the latent) widths in
+        // key_length / value_length, the per-head ones in the `_mla` keys.
+        m.u32(
+            "deepseek2.attention.key_length",
+            kv_lora_rank + qk_rope_head_dim,
+        );
+        m.u32("deepseek2.attention.value_length", kv_lora_rank);
+        m.u32(
+            "deepseek2.attention.key_length_mla",
+            qk_nope_head_dim + qk_rope_head_dim,
+        );
+        m.u32("deepseek2.attention.value_length_mla", v_head_dim);
+    } else {
+        // MLA dims. `key_length` = qk_nope_head_dim (the loader also derives
+        // it from the attn_kv_b tensor, so either reading is consistent).
+        m.u32("deepseek2.attention.key_length", qk_nope_head_dim);
+        m.u32("deepseek2.attention.value_length", v_head_dim);
+    }
     m.u32("deepseek2.rope.dimension_count", qk_rope_head_dim);
     m.f32("deepseek2.rope.freq_base", 10000.0);
     m.u32("deepseek2.context_length", ctx);
     m.u32("deepseek2.attention.kv_lora_rank", kv_lora_rank);
     if let Some(r) = q_lora_rank {
         m.u32("deepseek2.attention.q_lora_rank", r);
+    }
+    if let Some(ix) = indexer {
+        assert!(q_lora_rank.is_some(), "the DSA indexer reads the Q latent");
+        m.u32("deepseek2.attention.indexer.head_count", ix.heads);
+        m.u32("deepseek2.attention.indexer.key_length", ix.dim);
+        m.u32("deepseek2.attention.indexer.top_k", ix.top_k);
+        if ix.shared_layers != 0 {
+            let types: Vec<bool> = (0..n_layers)
+                .map(|i| ix.shared_layers >> i & 1 == 0)
+                .collect();
+            m.array_bool("deepseek2.attention.indexer.types", &types);
+        }
     }
     if let Some(mc) = moe {
         m.u32("deepseek2.expert_count", mc.n_experts);
@@ -1136,18 +1196,88 @@ pub fn write_synthetic_deepseek_mla_gguf(path: &Path, params: &SynthMla) {
             kv_lora_rank as usize,
             sd.wrapping_add(5),
         ));
-        tensors.push(wt(
-            &format!("{prefix}.attn_kv_b.weight"),
-            vec![kv_lora_rank as u64, kv_b_out as u64],
-            (kv_lora_rank * kv_b_out) as usize,
-            sd.wrapping_add(6),
-        ));
+        if split_kv_b {
+            // attn_kv_b's values (row o = h·(nope + v) + j, column k), split per
+            // head: k_b element (j, k, h) at j + nope·(k + kvr·h) — the nope rows
+            // transposed — and v_b element (k, v, h) at k + kvr·(v + v_hd·h).
+            let (kvr, nope, vd, nh) = (
+                kv_lora_rank as usize,
+                qk_nope_head_dim as usize,
+                v_head_dim as usize,
+                n_heads as usize,
+            );
+            let w: Vec<f16> = random_f32(kvr * kv_b_out as usize, sd.wrapping_add(6))
+                .into_iter()
+                .map(f16::from_f32)
+                .collect();
+            let mut k_b = vec![f16::ZERO; nope * kvr * nh];
+            let mut v_b = vec![f16::ZERO; kvr * vd * nh];
+            for h in 0..nh {
+                for k in 0..kvr {
+                    for j in 0..nope {
+                        k_b[j + nope * (k + kvr * h)] = w[(h * (nope + vd) + j) * kvr + k];
+                    }
+                    for v in 0..vd {
+                        v_b[k + kvr * (v + vd * h)] = w[(h * (nope + vd) + nope + v) * kvr + k];
+                    }
+                }
+            }
+            tensors.push(TensorSpec::f16(
+                &format!("{prefix}.attn_k_b.weight"),
+                vec![nope as u64, kvr as u64, nh as u64],
+                k_b,
+            ));
+            tensors.push(TensorSpec::f16(
+                &format!("{prefix}.attn_v_b.weight"),
+                vec![kvr as u64, vd as u64, nh as u64],
+                v_b,
+            ));
+        } else {
+            tensors.push(wt(
+                &format!("{prefix}.attn_kv_b.weight"),
+                vec![kv_lora_rank as u64, kv_b_out as u64],
+                (kv_lora_rank * kv_b_out) as usize,
+                sd.wrapping_add(6),
+            ));
+        }
         tensors.push(wt(
             &format!("{prefix}.attn_output.weight"),
             vec![o_in as u64, d_model as u64],
             (o_in * d_model) as usize,
             sd.wrapping_add(7),
         ));
+        // DSA indexer (every non-shared layer).
+        if let Some(ix) = indexer.filter(|ix| ix.shared_layers >> i & 1 == 0) {
+            let (r, hd) = (q_lora_rank.unwrap(), ix.heads * ix.dim);
+            tensors.push(wt(
+                &format!("{prefix}.indexer.attn_q_b.weight"),
+                vec![r as u64, hd as u64],
+                (r * hd) as usize,
+                sd.wrapping_add(20),
+            ));
+            tensors.push(wt(
+                &format!("{prefix}.indexer.attn_k.weight"),
+                vec![d_model as u64, ix.dim as u64],
+                (d_model * ix.dim) as usize,
+                sd.wrapping_add(21),
+            ));
+            tensors.push(norm(
+                &format!("{prefix}.indexer.k_norm.weight"),
+                ix.dim as usize,
+                sd.wrapping_add(22),
+            ));
+            tensors.push(TensorSpec::f32(
+                &format!("{prefix}.indexer.k_norm.bias"),
+                vec![ix.dim as u64],
+                random_f32(ix.dim as usize, sd.wrapping_add(23)),
+            ));
+            tensors.push(wt(
+                &format!("{prefix}.indexer.proj.weight"),
+                vec![d_model as u64, ix.heads as u64],
+                (d_model * ix.heads) as usize,
+                sd.wrapping_add(24),
+            ));
+        }
         // FFN. Dense for the first `n_dense_layers` (or all layers when
         // `moe` is None); MoE after.
         let is_dense = moe.is_none() || i < n_dense_layers;
@@ -1159,20 +1289,20 @@ pub fn write_synthetic_deepseek_mla_gguf(path: &Path, params: &SynthMla) {
         if is_dense {
             tensors.push(wt(
                 &format!("{prefix}.ffn_gate.weight"),
-                vec![d_model as u64, d_ff as u64],
-                (d_model * d_ff) as usize,
+                vec![d_model as u64, dense_ff as u64],
+                (d_model * dense_ff) as usize,
                 sd.wrapping_add(9),
             ));
             tensors.push(wt(
                 &format!("{prefix}.ffn_up.weight"),
-                vec![d_model as u64, d_ff as u64],
-                (d_model * d_ff) as usize,
+                vec![d_model as u64, dense_ff as u64],
+                (d_model * dense_ff) as usize,
                 sd.wrapping_add(10),
             ));
             tensors.push(wt(
                 &format!("{prefix}.ffn_down.weight"),
-                vec![d_ff as u64, d_model as u64],
-                (d_ff * d_model) as usize,
+                vec![dense_ff as u64, d_model as u64],
+                (dense_ff * d_model) as usize,
                 sd.wrapping_add(11),
             ));
         } else {

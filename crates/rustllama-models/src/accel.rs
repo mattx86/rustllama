@@ -399,11 +399,12 @@ fn dtype_to_cuda_kind(dtype: Dtype) -> Option<ck::CudaPackedKind> {
         Dtype::IQ2_XXSRaw => Some(ck::CudaPackedKind::Iq2_Xxs),
         Dtype::IQ2_XSRaw => Some(ck::CudaPackedKind::Iq2_Xs),
         Dtype::IQ2_SRaw => Some(ck::CudaPackedKind::Iq2_S),
-        // IQ3_XXS re-enabled: the miscompute was the grid-byte `(signed char)`
-        // cast flipping grid values ≥ 128 (e.g. IQ3XXS_GRID[170]=0x1c3e14ac,
-        // byte0=0xAC); the CPU/SYCL read them unsigned (ggml uint8). Fixed in
-        // rsl_cuda.cu (all IQ grid-byte casts → unsigned char). The
-        // `iq3_xxs:perweight` probe pinpointed it (grid index 170, gpu≈−cpu/2).
+        // IQ3_XXS: an old miscompute here was a grid byte ≥ 128 read through a
+        // `(signed char)` cast (the `iq3_xxs:perweight` probe found grid index 170,
+        // gpu≈−cpu/2). That byte (0xAC = 172) was itself a transcription error in
+        // IQ3XXS_GRID — no IQ3_XXS magnitude exceeds 62 — fixed from data in
+        // rustllama-gguf, so every backend now decodes the same, right table. The IQ
+        // grid-byte casts in rsl_cuda.cu stay unsigned.
         Dtype::IQ3_XXSRaw => Some(ck::CudaPackedKind::Iq3_Xxs),
         Dtype::IQ3_SRaw => Some(ck::CudaPackedKind::Iq3_S),
         Dtype::IQ1_SRaw => Some(ck::CudaPackedKind::Iq1_S),
@@ -4054,12 +4055,16 @@ pub fn set_moe_expert_cache_max_bytes(bytes: u64) {
 /// of copying it is free at inference time and large at load — RTX 3070 Ti,
 /// Qwen3-4B Q4_K_M: ready in 1.6 s instead of 18.6 s, 2.5 GB less private host
 /// memory (the weights become reclaimable file pages), decode + prefill unchanged.
-/// A CPU computes straight from those pages, and there the mapped form measured
-/// ~7.5% slower decode than heap (Qwen3-0.6B Q8_0, 20 threads), so CPU-only hosts
-/// keep copying. (Layers a partial offload leaves on the CPU pay that on their
-/// share; force `zerocopy_weights = false` if that matters more than the load.)
+/// On Linux a CPU computes FASTER from the mapping than from a private copy: the
+/// GGUF mapping is advised for 2 MiB pages (`rustllama_gguf::Gguf::open`), and the
+/// page-cache folios a readahead fills lie better in physical memory than a heap
+/// copy allocated among the loader's temporaries. CPU-only decode on a 10-core
+/// Broadwell, copy (on 2 MiB pages) vs mapped: Qwen3-0.6B Q8_0 36.9 vs 39.6 tok/s
+/// (42.8 from small folios), Qwen3-4B Q4_K_M 13.7 vs 14.6, Llama-3.2-3B Q4_K_M 16.2
+/// vs 18.1 — so Linux maps whatever the device. Elsewhere CPU-only hosts keep
+/// copying (unmeasured with this layout; force `zerocopy_weights = true` to map).
 pub fn zerocopy_weights_default() -> bool {
-    cuda_active()
+    cuda_active() || cfg!(target_os = "linux")
 }
 
 /// `RUSTLLAMA_ZEROCOPY_WEIGHTS` — borrow raw quant tensors from the GGUF
@@ -4111,7 +4116,7 @@ pub fn zerocopy_spill_rule(file_bytes: u64, avail_bytes: u64) -> bool {
 
 /// Per-model half of the automatic zero-copy default, for hosts where the weights
 /// stay in RAM (zero-copy otherwise off): map the file anyway when a private copy
-/// would not fit in free RAM ([`zerocopy_spill_rule`]). The ~7% slower compute from
+/// would not fit in free RAM ([`zerocopy_spill_rule`]). The slower compute from
 /// mapped pages is the smaller cost once the alternative is swapping. Never
 /// overrides an explicit `zerocopy_weights = false` / `RUSTLLAMA_ZEROCOPY_WEIGHTS=0`.
 pub fn zerocopy_wanted_for_spill(file_bytes: u64) -> bool {
@@ -7669,6 +7674,16 @@ pub fn expert_registry_total_bytes() -> u64 {
         .values()
         .map(|r| r.iter().map(|x| x.1 as u64).sum::<u64>())
         .sum()
+}
+
+/// Forget layer `layer`'s registered experts: their weights moved out of the file
+/// mapping (`LlamaModel::relocate_moe_host_experts`), so the pre-pin and readahead must
+/// not page in the mapped ranges nothing reads.
+pub fn expert_registry_drop_layer(layer: u32) {
+    expert_ranges()
+        .write()
+        .expect("expert-range lock")
+        .retain(|k, _| k.layer != layer);
 }
 
 /// Drop all registered ranges (model reload / teardown).

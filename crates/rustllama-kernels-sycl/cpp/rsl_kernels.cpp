@@ -5257,7 +5257,7 @@ void rsl_matvec_iq4_xs_packed_f32_batched_usm(rsl_stream* s,
 //   for each ib32 (8 sub-blocks of 32 weights):
 //     qh = u16 at qh_bytes[ib32*2..ib32*2+2]
 //     dl = d_super * (2 * ((qh >> 12) & 7) + 1)
-//     delta = (qh & 0x8000) ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA
+//     delta = (qh & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA   (grid already -1/0/+1)
 //     for each chunk l (4 per sub-block):
 //       grid_idx = qs[ib32*4 + l] | (((qh >> (3*l)) & 7) << 8)
 //       grid_bytes = IQ1S_GRID_SYCL[grid_idx]
@@ -5306,8 +5306,8 @@ inline void matvec_iq1_s_packed_f32_usm_impl(
                             | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
                         const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
                         const float delta = (qh & 0x8000)
-                            ? (-1.0f - IQ1S_DELTA)
-                            : (-1.0f + IQ1S_DELTA);
+                            ? (-IQ1S_DELTA)
+                            : (IQ1S_DELTA);
                         const int x_off = x_base + ib32 * 32;
                         #pragma unroll
                         for (int l = 0; l < 4; ++l) {
@@ -5417,9 +5417,9 @@ inline void matvec_iq1_s_gate_up_fused_usm_impl(
                         const float g_dl = g_d * (2.0f * static_cast<float>((g_qh >> 12) & 7) + 1.0f);
                         const float u_dl = u_d * (2.0f * static_cast<float>((u_qh >> 12) & 7) + 1.0f);
                         const float g_delta = (g_qh & 0x8000)
-                            ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+                            ? (-IQ1S_DELTA) : (IQ1S_DELTA);
                         const float u_delta = (u_qh & 0x8000)
-                            ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+                            ? (-IQ1S_DELTA) : (IQ1S_DELTA);
                         const int x_off = x_base + ib32 * 32;
                         #pragma unroll
                         for (int l = 0; l < 4; ++l) {
@@ -5528,8 +5528,8 @@ inline void matvec_iq1_s_packed_f32_batched_usm_impl(
                             | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
                         const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
                         const float delta = (qh & 0x8000)
-                            ? (-1.0f - IQ1S_DELTA)
-                            : (-1.0f + IQ1S_DELTA);
+                            ? (-IQ1S_DELTA)
+                            : (IQ1S_DELTA);
                         const int x_off = x_base + ib32 * 32;
                         #pragma unroll
                         for (int l = 0; l < 4; ++l) {
@@ -6014,10 +6014,10 @@ inline void matvec_iq1_m_packed_f32_usm_impl(
                         const std::uint8_t qh0 = qh[ib * 2];
                         const std::uint8_t qh1 = qh[ib * 2 + 1];
                         const float delta_l[4] = {
-                            (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                            (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                         };
                         const std::size_t idx_l[4] = {
                             static_cast<std::size_t>(qs[ib * 4 + 0])
@@ -6169,16 +6169,16 @@ inline void matvec_iq1_m_gate_up_fused_usm_impl(
                         const std::uint8_t u_qh0 = u_qh[ib * 2];
                         const std::uint8_t u_qh1 = u_qh[ib * 2 + 1];
                         const float g_delta_l[4] = {
-                            (g_qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (g_qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (g_qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (g_qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                            (g_qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (g_qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (g_qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (g_qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                         };
                         const float u_delta_l[4] = {
-                            (u_qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (u_qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (u_qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (u_qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                            (u_qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (u_qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (u_qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (u_qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                         };
                         const std::size_t g_idx_l[4] = {
                             static_cast<std::size_t>(g_qs[ib * 4 + 0])
@@ -6322,10 +6322,10 @@ inline void matvec_iq1_m_packed_f32_batched_usm_impl(
                         const std::uint8_t qh0 = qh[ib * 2];
                         const std::uint8_t qh1 = qh[ib * 2 + 1];
                         const float delta_l[4] = {
-                            (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                            (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                            (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                            (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                         };
                         const std::size_t idx_l[4] = {
                             static_cast<std::size_t>(qs[ib * 4 + 0])
@@ -12341,7 +12341,7 @@ inline void matvec_iq1_s_add_rmsnorm_usm_impl(
             for (int ib32 = 0; ib32 < 8; ++ib32) {
                 const uint16_t qh = static_cast<uint16_t>(qh_bytes[ib32 * 2]) | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
                 const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
-                const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+                const float delta = (qh & 0x8000) ? (-IQ1S_DELTA) : (IQ1S_DELTA);
                 const int x_off = x_base + ib32 * 32;
                 for (int l = 0; l < 4; ++l) {
                     const std::uint32_t idx = static_cast<std::uint32_t>(qs[ib32 * 4 + l]) | ((static_cast<std::uint32_t>(qh >> (3 * l)) & 7u) << 8);
@@ -12388,10 +12388,10 @@ inline void matvec_iq1_m_add_rmsnorm_usm_impl(
                 const float dl2 = d * (2.0f * static_cast<float>((s_word >> shift1) & 0x7u) + 1.0f);
                 const std::uint8_t qh0 = qh[ib * 2], qh1 = qh[ib * 2 + 1];
                 const float delta_l[4] = {
-                    (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                    (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                 };
                 const std::size_t idx_l[4] = {
                     static_cast<std::size_t>(qs[ib * 4 + 0]) | (static_cast<std::size_t>(qh0 & 0x07u) << 8),

@@ -57,7 +57,11 @@ eventsource-stream = "0.2"
 
 # data
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `preserve_order`: a JSON object keeps its keys in the order they came in — a request's
+# tool schemas reach the chat template (`tojson`) as the client wrote them, as they do
+# under HF's Python environment (a sorted map put `description` before `name` and
+# re-sorted every schema's properties).
+serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
 bytemuck = "1"
 half = { version = "2", features = ["bytemuck", "serde"] }

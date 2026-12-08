@@ -238,6 +238,34 @@ pub fn default_cache_dir() -> Option<PathBuf> {
     Some(rustllama_runtime::paths().cache_dir.clone())
 }
 
+/// `(stem, k, n)` for a split GGUF's file name `<stem>-0000k-of-0000n.gguf` (five
+/// digits each, 1 <= k <= n); `stem` keeps any directory part. A split model is ONE
+/// model: its first file opens the set (`rustllama_gguf::Gguf::open`), and a pull
+/// fetches every file of it.
+pub fn split_parts(filename: &str) -> Option<(&str, usize, usize)> {
+    let base = filename.strip_suffix(".gguf")?;
+    let (head, n) = base.rsplit_once("-of-")?;
+    let (stem, k) = head.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(k) || !digits(n) {
+        return None;
+    }
+    let (k, n): (usize, usize) = (k.parse().ok()?, n.parse().ok()?);
+    (1..=n).contains(&k).then_some((stem, k, n))
+}
+
+/// Whether `path` is file 2..=n of a split GGUF — part of the model its first file
+/// names, never a model of its own.
+pub fn is_later_split_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(split_parts)
+        .is_some_and(|(_, k, _)| k > 1)
+}
+
+/// Every file under the cache's hub layout: `<owner>__<repo>/<file>`, and one directory
+/// deeper (`<owner>__<repo>/<quant>/<file>` — repos that keep each quantization's
+/// files, often a split set, in a folder of their own).
 pub fn list_cached(cache_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !cache_dir.exists() {
@@ -245,7 +273,7 @@ pub fn list_cached(cache_dir: &Path) -> Result<Vec<PathBuf>> {
     }
     for entry in walkdir::WalkDir::new(cache_dir)
         .min_depth(2)
-        .max_depth(2)
+        .max_depth(3)
         .into_iter()
         .filter_map(|e| e.ok())
     {
@@ -392,6 +420,9 @@ pub fn list_cached_models(cache_dir: &Path) -> Result<Vec<CachedModel>> {
         if mlx_dirs.iter().any(|d| p.starts_with(d)) {
             continue;
         }
+        if is_later_split_file(&p) {
+            continue;
+        }
         if let Some(name) = p.file_stem().and_then(|s| s.to_str()) {
             out.push(CachedModel {
                 path: p.clone(),
@@ -497,11 +528,57 @@ pub async fn download(
 /// to `$HOME/.cache`. Skips if already present. Gated repos: set `HF_TOKEN`
 /// (or `HUGGING_FACE_HUB_TOKEN`) and it rides as a bearer token; public repos
 /// need no auth.
+///
+/// A file of a split GGUF (`<stem>-0000k-of-0000n.gguf`) fetches the whole set — each
+/// file in turn, `on_progress` over their sum (sizes from the repo listing where it
+/// answers, else each file's Content-Length as it starts) — and returns the first
+/// file's path, the one that opens the model.
 pub async fn download_with_progress(
     hub_ref: &HubRef,
     cache_dir: &Path,
     // `+ Send` so a caller can hold the callback across `.await` inside a
     // `tokio::spawn`ed task (the /api/pull handler does exactly that).
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<PathBuf> {
+    let Some((stem, _, n)) = split_parts(&hub_ref.filename).filter(|&(_, _, n)| n > 1) else {
+        return download_one(hub_ref, cache_dir, on_progress).await;
+    };
+    let refs: Vec<HubRef> = (1..=n)
+        .map(|k| HubRef {
+            filename: format!("{stem}-{k:05}-of-{n:05}.gguf"),
+            ..hub_ref.clone()
+        })
+        .collect();
+    let listed = hf_repo_files(&hub_ref.repo_id()).await.unwrap_or_default();
+    let mut totals: Vec<u64> = refs
+        .iter()
+        .map(|r| {
+            listed
+                .iter()
+                .find(|f| f.rfilename == r.filename)
+                .map_or(0, |f| f.size)
+        })
+        .collect();
+    let mut done = 0u64;
+    let mut first = None;
+    for (i, r) in refs.iter().enumerate() {
+        let mut cb = |d: u64, t: u64| {
+            if t > 0 {
+                totals[i] = t;
+            }
+            on_progress(done + d, totals.iter().sum());
+        };
+        let p = download_one(r, cache_dir, &mut cb).await?;
+        done += std::fs::metadata(&p).map_or(0, |m| m.len());
+        first.get_or_insert(p);
+    }
+    Ok(first.expect("a split set has a first file"))
+}
+
+/// [`download_with_progress`] for exactly one file.
+async fn download_one(
+    hub_ref: &HubRef,
+    cache_dir: &Path,
     on_progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PathBuf> {
     use std::io::Write;
@@ -600,6 +677,40 @@ mod tests {
             companion_sidecars("sub/m.gguf", &nested),
             vec!["sub/m.kvbias.gguf".to_string()]
         );
+    }
+
+    #[test]
+    fn split_file_names() {
+        assert_eq!(
+            split_parts("Q2_K/GLM-5-Q2_K-00002-of-00007.gguf"),
+            Some(("Q2_K/GLM-5-Q2_K", 2, 7))
+        );
+        assert_eq!(split_parts("m-00001-of-00001.gguf"), Some(("m", 1, 1)));
+        assert_eq!(split_parts("m-00008-of-00007.gguf"), None);
+        assert_eq!(split_parts("m-0001-of-0007.gguf"), None);
+        assert_eq!(split_parts("Qwen3-4B-Q4_K_M.gguf"), None);
+        assert!(is_later_split_file(Path::new("a/m-00003-of-00004.gguf")));
+        assert!(!is_later_split_file(Path::new("a/m-00001-of-00004.gguf")));
+        assert!(!is_later_split_file(Path::new("a/m.gguf")));
+    }
+
+    #[test]
+    fn listing_shows_a_split_model_once_and_reads_quant_folders() {
+        let dir = std::env::temp_dir().join(format!("rl-hub-split-{}", std::process::id()));
+        let q = dir.join("o__r").join("Q2_K");
+        std::fs::create_dir_all(&q).unwrap();
+        for k in 1..=3 {
+            std::fs::write(q.join(format!("M-Q2_K-{k:05}-of-00003.gguf")), b"x").unwrap();
+        }
+        std::fs::write(dir.join("o__r").join("solo.gguf"), b"x").unwrap();
+        let mut names: Vec<String> = list_cached_models(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["M-Q2_K-00001-of-00003", "solo"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

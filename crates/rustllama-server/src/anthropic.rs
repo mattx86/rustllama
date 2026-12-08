@@ -640,6 +640,10 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
     // injection + tool-aware render + input-token count all see the tools.
     let tools_openai = req_tools.map(anthropic_tools_to_openai);
     let has_tools = tools_openai.is_some();
+    // Declared parameter types, for the formats that write string arguments raw.
+    let tool_types = tools_openai
+        .as_ref()
+        .map(crate::tool_formats::ParamTypes::from_tools);
 
     // Host-environment hint for tool/function-calling: inject the same
     // `[Host environment]` block the OpenAI (chat.rs) and Ollama adapters add,
@@ -740,6 +744,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             cancel_guard,
             has_cache_control,
             reasoning,
+            tool_types,
         )
         .await
     } else {
@@ -753,6 +758,7 @@ pub async fn messages(State(state): State<AppState>, Json(req): Json<MessagesReq
             pre_rendered_prompt,
             has_cache_control,
             reasoning,
+            tool_types,
         )
         .await
     }
@@ -887,6 +893,7 @@ async fn messages_blocking(
     pre_rendered_prompt: Option<String>,
     has_cache_control: bool,
     reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
+    tool_types: Option<crate::tool_formats::ParamTypes>,
 ) -> Response {
     let handle = match serving.try_acquire().await {
         Ok(p) => p,
@@ -933,7 +940,8 @@ async fn messages_blocking(
     // requested. Anything outside the blocks becomes a {type:"text"} block;
     // each parsed block becomes a {type:"tool_use", id, name, input}.
     let (mut content_blocks, hit_tool_use) = if has_tools {
-        let (text_remainder, tool_calls) = crate::chat::parse_tool_calls(&answer);
+        let (text_remainder, tool_calls) =
+            crate::chat::parse_tool_calls_typed(&answer, tool_types.as_ref());
         let mut blocks: Vec<ResponseBlock> = Vec::new();
         if let Some(t) = text_remainder {
             if !t.is_empty() {
@@ -1046,6 +1054,7 @@ async fn messages_stream(
     cancel_guard: crate::CancelGuard,
     has_cache_control: bool,
     reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
+    tool_types: Option<crate::tool_formats::ParamTypes>,
 ) -> Response {
     let handle = match serving.try_acquire().await {
         Ok(p) => p,
@@ -1080,6 +1089,7 @@ async fn messages_stream(
         cancel_guard,
         has_cache_control,
         reasoning,
+        tool_types,
     );
     (
         [("x-rustllama-request-id", id_for_header.as_str())],
@@ -1114,6 +1124,7 @@ fn build_anthropic_sse(
     cancel_guard: crate::CancelGuard,
     has_cache_control: bool,
     mut reasoning: Option<rustllama_tokenizer::reasoning::ReasoningSplitter>,
+    tool_types: Option<crate::tool_formats::ParamTypes>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
@@ -1137,7 +1148,15 @@ fn build_anthropic_sse(
         yield Ok(Event::default().event("message_start").data(msg_start.to_string()));
 
         let mut emitter = BlockEmitter::new();
-        let mut parser = if has_tools { Some(crate::chat::StreamingToolCallParser::new()) } else { None };
+        let mut parser = if has_tools {
+            let p = crate::chat::StreamingToolCallParser::new();
+            Some(match tool_types {
+                Some(t) => p.with_types(t),
+                None => p,
+            })
+        } else {
+            None
+        };
         let mut output_tokens = 0u32;
         let mut so_far = String::new();
         let mut hit_stop = false;

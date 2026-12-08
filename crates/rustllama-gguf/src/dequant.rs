@@ -619,6 +619,109 @@ pub fn dequant_nvfp4(bytes: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Type 42 (`GgmlType::Q2_0`): 18-byte blocks of 64 — an f16 `d`, then 16 bytes of 2-bit
+/// codes, weight `j` in byte `j / 4` at bits `2 (j % 4)`, the weight `d * (code - 1)`.
+pub fn dequant_q2_0(bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(bytes.len() % 18, 0);
+    debug_assert_eq!(out.len(), bytes.len() / 18 * 64);
+    for (b, o) in bytes
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<64>().0)
+    {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for (j, v) in o.iter_mut().enumerate() {
+            let c = (b[2 + j / 4] >> (2 * (j % 4))) & 3;
+            *v = d * (c as f32 - 1.0);
+        }
+    }
+}
+
+/// Re-lay type 42 (`GgmlType::Q2_0`) as Q4_0: each block of 64 becomes two Q4_0 blocks of
+/// 32 with the same `d` and nibble = code + 7 (a Q4_0 weight is `d * (nibble - 8)`), so the
+/// values are the same exactly and every backend's Q4_0 kernels run it — at twice the bytes.
+pub fn repack_q2_0_to_q4_0(bytes: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(bytes.len() % 18, 0);
+    let mut out = vec![0u8; bytes.len() / 18 * 36];
+    for (b, o) in bytes
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<36>().0)
+    {
+        let code = |j: usize| ((b[2 + j / 4] >> (2 * (j % 4))) & 3) + 7;
+        for (h, q) in o.as_chunks_mut::<18>().0.iter_mut().enumerate() {
+            q[..2].copy_from_slice(&b[..2]);
+            for j in 0..16 {
+                q[2 + j] = code(32 * h + j) | (code(32 * h + j + 16) << 4);
+            }
+        }
+    }
+    out
+}
+
+/// The weights' E2M1 codes of one type-40 sub-block run (`GgmlType::Nvfp4Ggml`): byte `j`
+/// of the 8 holds weight `j` (low nibble) and weight `j + 8` (high nibble).
+#[inline]
+fn nvfp4_ggml_codes(run: &[u8]) -> [u8; 16] {
+    let mut c = [0u8; 16];
+    for (j, &b) in run.iter().enumerate().take(8) {
+        c[j] = b & 0x0F;
+        c[j + 8] = b >> 4;
+    }
+    c
+}
+
+/// Type-40 NVFP4 (`GgmlType::Nvfp4Ggml`): 36-byte super-blocks of 64 — four E4M3 scales,
+/// then four 8-byte code runs (see [`nvfp4_ggml_codes`]). The tensor's `.scale` companion
+/// is NOT applied here.
+pub fn dequant_nvfp4_ggml(bytes: &[u8], out: &mut [f32]) {
+    const CODEBOOK: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    debug_assert_eq!(bytes.len() % 36, 0);
+    debug_assert_eq!(out.len(), bytes.len() / 36 * 64);
+    for (sb, o) in bytes
+        .as_chunks::<36>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<64>().0)
+    {
+        for s in 0..4 {
+            let scale = e4m3_to_f32(sb[s]);
+            let codes = nvfp4_ggml_codes(&sb[4 + 8 * s..12 + 8 * s]);
+            for (v, &c) in o[16 * s..16 * s + 16].iter_mut().zip(&codes) {
+                *v = CODEBOOK[c as usize] * scale;
+            }
+        }
+    }
+}
+
+/// Re-lay type-40 NVFP4 into [`dequant_nvfp4`]'s 9-byte blocks (codes of weights `2m` /
+/// `2m + 1` in byte `m`'s low / high nibble, the E4M3 scale last): the same codes and
+/// scales, so the packed NVFP4 kernels run it unchanged. Lossless.
+pub fn repack_nvfp4_ggml_to_ours(bytes: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(bytes.len() % 36, 0);
+    let mut out = vec![0u8; bytes.len() / 36 * 36];
+    for (sb, o) in bytes
+        .as_chunks::<36>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<36>().0)
+    {
+        for s in 0..4 {
+            let codes = nvfp4_ggml_codes(&sb[4 + 8 * s..12 + 8 * s]);
+            let blk = &mut o[9 * s..9 * s + 9];
+            for m in 0..8 {
+                blk[m] = codes[2 * m] | (codes[2 * m + 1] << 4);
+            }
+            blk[8] = sb[s];
+        }
+    }
+    out
+}
+
 /// FP8 E4M3 → f32. Mirrors `rustllama-kernels-cpu::nvfp4::e4m3_to_f32`.
 /// 4-bit exponent (bias 7) + 3-bit mantissa, NaN at `0x7F`/`0xFF`.
 pub(crate) fn e4m3_to_f32(b: u8) -> f32 {
@@ -831,6 +934,24 @@ pub fn dequant_mxfp8(bytes: &[u8], out: &mut [f32]) {
         let dst = b * ELEMS;
         for j in 0..ELEMS {
             out[dst + j] = e4m3_to_f32(bytes[off + j]) * scale;
+        }
+    }
+}
+
+/// MXFP8 with the scale byte FIRST (GGML type 43, DeepSeek V4.1's Engram table): 33-byte
+/// blocks of 32, an E8M0 scale then 32 E4M3 codes. `out.len()` = 32 per block.
+pub fn dequant_mxfp8_lead(bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(bytes.len() % 33, 0);
+    debug_assert_eq!(out.len(), bytes.len() / 33 * 32);
+    for (blk, o) in bytes
+        .as_chunks::<33>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<32>().0)
+    {
+        let scale = e8m0_to_f32(blk[0]);
+        for (v, &c) in o.iter_mut().zip(&blk[1..]) {
+            *v = e4m3_to_f32(c) * scale;
         }
     }
 }
@@ -1163,6 +1284,14 @@ pub const KMASK_IQ2XS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 /// codeword values; flipping the high `qh` bit shifts the entire
 /// 32-weight sub-block by `±IQ1S_DELTA` relative to the grid. The
 /// classical IQ1_S setting; matches llama.cpp's `IQ1S_DELTA`.
+///
+/// The delta is the WHOLE offset: the grid already holds −1 / 0 / +1, so a weight is
+/// `dl · (grid + δ)`. Every IQ1_S / IQ1_M path here (dequant, the CPU / CUDA / SYCL / Metal
+/// kernels, the encoder) once used `−1 ± δ` — as if the grid held 0 / 1 / 2 — so a GGUF
+/// quantized elsewhere decoded with every weight shifted by `−dl`. Read off unsloth's
+/// Inkling-2-Mini UD-Q2_K_XL: its IQ1_S experts against the same experts' IQ2_S copy in
+/// UD-IQ3_XXS (each times its `.scale`) score cos 0.84, norm ratio 1.05 under `grid ± δ`
+/// (+δ where bit 15 is clear), 0.78 with the sign flipped, 0.46 / 1.9 under `grid − 1 ± δ`.
 pub const IQ1S_DELTA: f32 = 0.125;
 
 /// IQ1_S super-block: 50 bytes per 256 weights. 1.5625 bpw — the
@@ -1175,9 +1304,9 @@ pub const IQ1S_DELTA: f32 = 0.125;
 /// each ib32:
 ///   - `dl = d * (2*((qh[ib32] >> 12) & 7) + 1)` — per-sub-block scale
 ///     (odd values 1..15).
-///   - `delta = if qh[ib32] & 0x8000 { -1 - IQ1S_DELTA } else { -1 + IQ1S_DELTA }`
-///     — the per-sub-block additive offset that lets a 1-bit symbol
-///     represent both "near +1" and "near -1" sides of the grid.
+///   - `delta = if qh[ib32] & 0x8000 { -IQ1S_DELTA } else { IQ1S_DELTA }`
+///     — the per-sub-block additive offset that shifts the grid's
+///     −1 / 0 / +1 by an eighth either way.
 ///   - For each `l ∈ 0..4`:
 ///     - `idx = qs[4*ib32 + l] | (((qh[ib32] >> (3*l)) & 7) << 8)` —
 ///       11-bit codebook index.
@@ -1202,9 +1331,9 @@ pub fn dequant_iq1_s(bytes: &[u8], out: &mut [f32]) {
             let qh = u16::from_le_bytes([qh_bytes[ib32 * 2], qh_bytes[ib32 * 2 + 1]]);
             let dl = d * (2.0 * ((qh >> 12) & 7) as f32 + 1.0);
             let delta = if qh & 0x8000 != 0 {
-                -1.0 - IQ1S_DELTA
+                -IQ1S_DELTA
             } else {
-                -1.0 + IQ1S_DELTA
+                IQ1S_DELTA
             };
             for l in 0..4 {
                 let idx = qs[4 * ib32 + l] as usize | ((((qh >> (3 * l)) & 7) as usize) << 8);
@@ -1274,24 +1403,24 @@ pub fn dequant_iq1_m(bytes: &[u8], out: &mut [f32]) {
             let qh0 = qh[ib * 2];
             let qh1 = qh[ib * 2 + 1];
             let delta1 = if qh0 & 0x08 != 0 {
-                -1.0 - IQ1S_DELTA
+                -IQ1S_DELTA
             } else {
-                -1.0 + IQ1S_DELTA
+                IQ1S_DELTA
             };
             let delta2 = if qh0 & 0x80 != 0 {
-                -1.0 - IQ1S_DELTA
+                -IQ1S_DELTA
             } else {
-                -1.0 + IQ1S_DELTA
+                IQ1S_DELTA
             };
             let delta3 = if qh1 & 0x08 != 0 {
-                -1.0 - IQ1S_DELTA
+                -IQ1S_DELTA
             } else {
-                -1.0 + IQ1S_DELTA
+                IQ1S_DELTA
             };
             let delta4 = if qh1 & 0x80 != 0 {
-                -1.0 - IQ1S_DELTA
+                -IQ1S_DELTA
             } else {
-                -1.0 + IQ1S_DELTA
+                IQ1S_DELTA
             };
             // 32 weights from 4 grid lookups. The high 3 bits of each
             // index come from `qh` at non-overlapping 3-bit positions
@@ -1712,11 +1841,15 @@ pub const IQ2XXS_GRID: [u64; 256] = [
     0x2b2b2b1908081908,
 ];
 
-/// IQ3_XXS codebook: 256 entries × 4 packed positive-i8 grid coordinates
-/// (one u32 per entry). Each grid coordinate is a small odd integer
-/// in the set `{1, 3, 5, 7, 9, 11, 13, 15}` — sign is applied
-/// separately via [`KSIGNS_IQ2XS`]. Transcribed verbatim from
-/// `iq3xxs_grid` in ggml-common.h (MIT).
+/// IQ3_XXS codebook: 256 entries × 4 packed magnitudes (one u32 per entry, a byte a
+/// weight), each in `{4, 12, 20, 28, 36, 44, 52, 62}`, the entries ascending as u32s —
+/// sign is applied separately via [`KSIGNS_IQ2XS`]. Entries 168..=255 were checked
+/// against real data (each entry's four bytes regressed, over every weight that used it,
+/// on the same expert tensors stored as IQ2_S in another quant of the model: 25K-190K
+/// uses an entry, every byte within ~3 of a level): the earlier transcription had four
+/// wrong entries at 168..=171 (one byte of 172 — not a level, read as −84 by a signed
+/// kernel) and the rest shifted down by two, so every IQ3_XXS weight past entry 167 —
+/// about a third of them — decoded to another grid point on every backend.
 pub const IQ3XXS_GRID: [u32; 256] = [
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
@@ -1739,17 +1872,17 @@ pub const IQ3XXS_GRID: [u32; 256] = [
     0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
     0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
     0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
-    0x1c34041c, 0x1c3e1404, 0x1c3e14ac, 0x1c3e434e, 0x24040424, 0x24040c3e, 0x24041c2c, 0x24041c3e,
-    0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404, 0x24143404, 0x24143434,
-    0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c, 0x242c241c, 0x242c3e04,
-    0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c, 0x2c043e04, 0x2c0c0404,
-    0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14, 0x2c1c0414, 0x2c1c2c1c,
-    0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c, 0x2c342c04, 0x2c3e1424,
-    0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c, 0x340c340c, 0x34140c3e,
-    0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14, 0x34341c1c, 0x343e041c,
-    0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14, 0x3e042c14, 0x3e0c1434,
-    0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c, 0x3e1c1c1c, 0x3e1c3404,
-    0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04, 0x3e3e2c04, 0x3e3e2c1c,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 ];
 
 /// IQ2_XS codebook: 512 entries × 8 packed positive-i8 grid coordinates.
@@ -3596,6 +3729,110 @@ pub fn dequant_iq4_xs(bytes: &[u8], out: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The IQ3 codebooks' shape: every byte one of the format's magnitudes, the entries
+    /// strictly ascending as u32s (so distinct). The IQ3_XXS table once carried a byte of
+    /// 172 and a run of entries shifted by two; this catches the first and most shifts.
+    #[test]
+    fn iq3_grids_are_well_formed() {
+        fn check(grid: &[u32], levels: &[u8]) {
+            for (i, &e) in grid.iter().enumerate() {
+                for b in e.to_le_bytes() {
+                    assert!(levels.contains(&b), "entry {i} {e:#010x}: byte {b}");
+                }
+                if i > 0 {
+                    assert!(grid[i - 1] < e, "entry {i} {e:#010x} not ascending");
+                }
+            }
+        }
+        check(&super::IQ3XXS_GRID, &[4, 12, 20, 28, 36, 44, 52, 62]);
+        check(&super::IQ3S_GRID, &[1, 3, 5, 7, 9, 11, 13, 15]);
+    }
+
+    /// Type 43: the scale byte leads. Scale 2^(120 - 127); E4M3 0x38 = 1.0, 0xC0 = -2.0,
+    /// 0x7E = 448, 0x01 = 2^-9 (subnormal).
+    #[test]
+    fn mxfp8_lead_reads_the_scale_first() {
+        let mut blk = vec![0u8; 33];
+        blk[0] = 120;
+        blk[1] = 0x38;
+        blk[2] = 0xC0;
+        blk[3] = 0x7E;
+        blk[4] = 0x01;
+        let mut out = vec![1f32; 32];
+        dequant_mxfp8_lead(&blk, &mut out);
+        let s = 2f32.powi(-7);
+        assert_eq!(&out[..5], &[s, -2.0 * s, 448.0 * s, 2f32.powi(-9) * s, 0.0]);
+        assert!(out[5..].iter().all(|&v| v == 0.0));
+    }
+
+    /// The first sub-block of ggml-org's Inkling-2-Mini NVFP4 `blk.0.ffn_gate_up_exps`
+    /// (scales `75 72 6f 72`, then the 8 code bytes below) against the HF checkpoint's
+    /// `w13_weight[0][0]`: bytes `f2 c4 8c d5 03 54 1a 1c` (two codes a byte, even weight
+    /// low) — weights 0..16 = codes 2 f 4 c c 8 5 d 3 0 4 5 a 1 c 1, scale 0x75 = 208.
+    #[test]
+    fn nvfp4_ggml_reads_the_inkling_bytes() {
+        const E2M1: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        let mut sb = vec![0u8; 36];
+        sb[..4].copy_from_slice(&[0x75, 0x72, 0x6f, 0x72]);
+        sb[4..12].copy_from_slice(&[0x32, 0x0f, 0x44, 0x5c, 0xac, 0x18, 0xc5, 0x1d]);
+        let hf: [u8; 8] = [0xf2, 0xc4, 0x8c, 0xd5, 0x03, 0x54, 0x1a, 0x1c];
+        let want: Vec<f32> = hf
+            .iter()
+            .flat_map(|&b| {
+                [
+                    E2M1[(b & 15) as usize] * 208.0,
+                    E2M1[(b >> 4) as usize] * 208.0,
+                ]
+            })
+            .collect();
+        let mut out = vec![0f32; 64];
+        dequant_nvfp4_ggml(&sb, &mut out);
+        assert_eq!(&out[..16], &want[..]);
+        let mut ours = vec![0f32; 64];
+        dequant_nvfp4(&repack_nvfp4_ggml_to_ours(&sb), &mut ours);
+        assert_eq!(out, ours);
+        // Every code in every position survives the repack.
+        let sb2: Vec<u8> = (0..36u8)
+            .map(|i| if i < 4 { 0x38 + i } else { i.wrapping_mul(37) })
+            .collect();
+        let (mut a, mut b) = (vec![0f32; 64], vec![0f32; 64]);
+        dequant_nvfp4_ggml(&sb2, &mut a);
+        dequant_nvfp4(&repack_nvfp4_ggml_to_ours(&sb2), &mut b);
+        assert_eq!(a, b);
+    }
+
+    /// The first block of unsloth's Inkling-2-Mini UD-Q2_K_XL `blk.0.ffn_down_exps`:
+    /// `d` = 0xddcd = -371.25, byte 2 = 0x61 = codes 1, 0, 2, 1 for weights 0..4.
+    #[test]
+    fn q2_0_reads_the_inkling_bytes_and_repacks_exactly() {
+        let blk: [u8; 18] = [
+            205, 221, 97, 145, 5, 198, 84, 150, 80, 26, 168, 38, 98, 21, 164, 97, 29, 0,
+        ];
+        let mut out = vec![0f32; 64];
+        dequant_q2_0(&blk, &mut out);
+        assert_eq!(&out[..4], &[0.0, 371.25, -371.25, 0.0]);
+        let mut q4 = vec![0f32; 64];
+        dequant_q4_0(&repack_q2_0_to_q4_0(&blk), &mut q4);
+        assert_eq!(out, q4);
+        // Every code in every position survives the repack.
+        let many: Vec<u8> = (0..18 * 4)
+            .map(|i: usize| {
+                if i % 18 < 2 {
+                    0x3c
+                } else {
+                    (i * 37 % 256) as u8
+                }
+            })
+            .collect();
+        let (mut a, mut b) = (vec![0f32; 256], vec![0f32; 256]);
+        dequant_q2_0(&many, &mut a);
+        dequant_q4_0(&repack_q2_0_to_q4_0(&many), &mut b);
+        assert_eq!(a, b);
+    }
+
     use super::*;
 
     // ---- M2: upstream ggml MXFP4 (id 39, gpt-oss) ------------------------
@@ -3708,19 +3945,18 @@ mod tests {
         // at grid index 0 (which is `0xFFFFFFFFFFFFFFFF` —
         // eight `0xFF` bytes interpreted as i8 = `-1`).
         // - d = 1.0
-        // - qh[ib32] = 0 means: scale = 1, delta = -1 + IQ1S_DELTA = -0.875.
-        // - dl = 1 * 1 = 1; per-weight value = 1 * (-1 + (-0.875)) = -1.875.
+        // - qh[ib32] = 0 means: scale = 1, delta = +IQ1S_DELTA = 0.125.
+        // - dl = 1 * 1 = 1; per-weight value = 1 * (-1 + 0.125) = -0.875.
         let mut block = [0u8; 50];
         block[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
         // qs stays all 0 — combined with qh's low bits = 0, every
         // index is 0.
-        // qh: 8 u16 all zero → scale=1 (from 2*0+1), delta=-1+0.125 = -0.875.
+        // qh: 8 u16 all zero → scale=1 (from 2*0+1), delta=+0.125.
         let mut out = vec![0f32; 256];
         dequant_iq1_s(&block, &mut out);
         // Reconstruction: dl * (grid[j] + delta) where grid[j]=-1
-        // (from 0xFF) and delta = -1 + IQ1S_DELTA = -0.875.
-        // → 1 * (-1 + -0.875) = -1.875.
-        let expected = -1.0 + (-1.0 + IQ1S_DELTA);
+        // (from 0xFF) and delta = +IQ1S_DELTA → 1 * (-1 + 0.125) = -0.875.
+        let expected = -1.0 + (IQ1S_DELTA);
         for (i, v) in out.iter().enumerate() {
             assert!(
                 (v - expected).abs() < 1e-5,
@@ -3731,7 +3967,7 @@ mod tests {
 
     #[test]
     fn iq1_s_sign_delta_flip_at_high_bit_of_qh() {
-        // Same as above but with qh[0] = 0x8000 → delta = -1 - IQ1S_DELTA
+        // Same as above but with qh[0] = 0x8000 → delta = -IQ1S_DELTA
         // for the first sub-block. Other sub-blocks keep the +delta side.
         let mut block = [0u8; 50];
         block[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
@@ -3740,10 +3976,10 @@ mod tests {
         let mut out = vec![0f32; 256];
         dequant_iq1_s(&block, &mut out);
         // grid[j] = -1 throughout. With qh[0]=0x8000:
-        //   delta = -1 - IQ1S_DELTA = -1.125 → out[0..32] = -1 + -1.125 = -2.125.
-        // With qh[1..]=0: delta = -0.875 → out[32..] = -1 + -0.875 = -1.875.
-        let neg = -1.0 + (-1.0 - IQ1S_DELTA);
-        let pos = -1.0 + (-1.0 + IQ1S_DELTA);
+        //   delta = -0.125 → out[0..32] = -1 - 0.125 = -1.125.
+        // With qh[1..]=0: delta = +0.125 → out[32..] = -1 + 0.125 = -0.875.
+        let neg = -1.0 + (-IQ1S_DELTA);
+        let pos = -1.0 + (IQ1S_DELTA);
         for i in 0..32 {
             assert!(
                 (out[i] - neg).abs() < 1e-5,
@@ -3779,9 +4015,9 @@ mod tests {
         dequant_iq1_m(&block, &mut out);
         let d = half::f16::from_bits(0x000Fu16).to_f32();
         // With all scale bits = 0 → dl1 = dl2 = d. All qs/qh = 0 →
-        // grid index 0 → grid bytes = 0xFF (= -1), delta = -1 + 0.125
+        // grid index 0 → grid bytes = 0xFF (= -1), delta = +0.125
         // (qh bits 0x08 / 0x80 not set).
-        let expected = d * ((-1.0_f32) + (-1.0 + IQ1S_DELTA));
+        let expected = d * ((-1.0_f32) + (IQ1S_DELTA));
         // Just spot-check the first weight stays finite and matches.
         assert!(
             (out[0] - expected).abs() < 1e-5,

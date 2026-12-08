@@ -84,6 +84,8 @@ pub enum GgufError {
         size: u64,
         file_size: u64,
     },
+    #[error("split gguf {path:?}: {msg}")]
+    Split { path: PathBuf, msg: String },
 }
 
 pub type Result<T> = std::result::Result<T, GgufError>;
@@ -100,6 +102,9 @@ pub struct TensorInfo {
     pub abs_offset: u64,
     /// Size in bytes occupied by this tensor's data.
     pub byte_size: u64,
+    /// The file of a split GGUF (`<name>-0000k-of-0000n.gguf`) holding the data: 0 for
+    /// the first file or an unsplit one. `abs_offset` is into that file's mapping.
+    pub shard: usize,
 }
 
 impl TensorInfo {
@@ -110,12 +115,19 @@ impl TensorInfo {
 }
 
 /// Parsed GGUF file. Holds an [`Mmap`] of the file and indexes into it.
+///
+/// A SPLIT model (`<name>-00001-of-00003.gguf`, ...: the metadata in the first file, the
+/// tensors spread over all of them, each file a GGUF of its own with `split.no` /
+/// `split.count`) opens as one: every file is mapped, and each tensor records the file
+/// that holds it ([`TensorInfo::shard`]). Opening any of the files opens the whole set.
 pub struct Gguf {
     path: PathBuf,
-    /// `Arc` so zero-copy tensors ([`crate::iq_gpu`]-adjacent loaders via
-    /// `Tensor::from_gguf_borrowed`) can hold clones that keep the mapping
-    /// alive after the `Gguf` itself is dropped.
-    mmap: Arc<Mmap>,
+    /// One mapping per file (index = [`TensorInfo::shard`]; one for an unsplit model).
+    /// `Arc` so zero-copy tensors (`Tensor::from_gguf_borrowed`) can hold clones that
+    /// keep a mapping alive after the `Gguf` itself is dropped.
+    mmaps: Vec<Arc<Mmap>>,
+    /// The other files of a split model, in order (empty for an unsplit one).
+    shard_paths: Vec<PathBuf>,
     version: u32,
     alignment: u64,
     metadata: Vec<(String, MetadataValue)>,
@@ -128,51 +140,212 @@ impl Gguf {
     /// the header / metadata / tensor-info table.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = File::open(&path).map_err(|source| GgufError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        // SAFETY: We hold the File open for the lifetime of the Mmap, and we
-        // promise not to modify the file while it is mapped.
-        let mmap = unsafe { MmapOptions::new().map(&file) }.map_err(|source| GgufError::Io {
-            path: path.clone(),
-            source,
-        })?;
-
-        let parsed = parse::parse(&mmap)?;
-        let file_size = mmap.len() as u64;
-        for t in &parsed.tensors {
-            let end = t.abs_offset.checked_add(t.byte_size).ok_or_else(|| {
-                GgufError::TensorOutOfBounds {
-                    name: t.name.clone(),
-                    offset: t.abs_offset,
-                    size: t.byte_size,
-                    file_size,
-                }
-            })?;
-            if end > file_size {
-                return Err(GgufError::TensorOutOfBounds {
-                    name: t.name.clone(),
-                    offset: t.abs_offset,
-                    size: t.byte_size,
-                    file_size,
-                });
-            }
-        }
-
-        Ok(Self {
+        // A later file of a split model opens the set from its first file.
+        let path = match split_name(&path) {
+            Some((_, no, _)) if no != 1 => split_sibling(&path, 1).unwrap_or(path),
+            _ => path,
+        };
+        let (mmap, parsed) = map_and_parse(&path)?;
+        let mut out = Self {
             path,
-            mmap: Arc::new(mmap),
+            mmaps: vec![Arc::new(mmap)],
+            shard_paths: Vec::new(),
             version: parsed.version,
             alignment: parsed.alignment,
             metadata: parsed.metadata,
             tensors: parsed.tensors,
             data_start: parsed.data_start,
-        })
+        };
+        let count = meta_uint(&out.metadata, "split.count").unwrap_or(1);
+        if count > 1 {
+            out.open_shards(count as usize)?;
+        }
+        Ok(out)
     }
 
+    /// Map and index files 2..=`count` of a split model.
+    fn open_shards(&mut self, count: usize) -> Result<()> {
+        let err = |path: &Path, msg: String| GgufError::Split {
+            path: path.to_path_buf(),
+            msg,
+        };
+        if meta_uint(&self.metadata, "split.no").unwrap_or(0) != 0 {
+            return Err(err(&self.path, "not the first file of the split".into()));
+        }
+        let Some((_, 1, n)) = split_name(&self.path) else {
+            return Err(err(
+                &self.path,
+                format!(
+                    "split.count = {count}, but the name is not <name>-00001-of-{count:05}.gguf"
+                ),
+            ));
+        };
+        if n != count {
+            return Err(err(
+                &self.path,
+                format!("split.count = {count}, the name says {n}"),
+            ));
+        }
+        for i in 2..=count {
+            let p = split_sibling(&self.path, i).expect("named as a split");
+            let (mmap, parsed) = map_and_parse(&p)?;
+            let no = meta_uint(&parsed.metadata, "split.no");
+            if no != Some(i as u64 - 1) {
+                return Err(err(&p, format!("split.no = {no:?}, expected {}", i - 1)));
+            }
+            self.tensors.extend(parsed.tensors.into_iter().map(|mut t| {
+                t.shard = i - 1;
+                t
+            }));
+            self.mmaps.push(Arc::new(mmap));
+            self.shard_paths.push(p);
+        }
+        if let Some(total) = meta_uint(&self.metadata, "split.tensors.count") {
+            if total != self.tensors.len() as u64 {
+                return Err(err(
+                    &self.path,
+                    format!(
+                        "split.tensors.count = {total}, the files hold {}",
+                        self.tensors.len()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Map one GGUF file and parse its header; every tensor's data must lie inside it.
+fn map_and_parse(path: &Path) -> Result<(Mmap, parse::Parsed)> {
+    let file = File::open(path).map_err(|source| GgufError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // SAFETY: We hold the File open for the lifetime of the Mmap, and we
+    // promise not to modify the file while it is mapped.
+    let mmap = unsafe { MmapOptions::new().map(&file) }.map_err(|source| GgufError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // Read ahead in 2 MiB page-cache folios, each mapped by one page-table entry,
+    // where the filesystem keeps large folios (ext4 from Linux 6.16, XFS): weights
+    // the CPU computes from this mapping read ~30% faster than from small folios
+    // scattered in physical memory (a 10-core Broadwell: ~44 vs ~28 GB/s; a MoE
+    // model's host experts decoded 80 -> 90 tok/s). The folios outlive the process,
+    // so a later load maps them at once. Only advice: ignored where unsupported.
+    // `RUSTLLAMA_HUGE_PAGES=0` leaves the mapping alone.
+    #[cfg(target_os = "linux")]
+    if std::env::var("RUSTLLAMA_HUGE_PAGES").map_or(true, |v| v != "0") {
+        let _ = mmap.advise(memmap2::Advice::HugePage);
+    }
+
+    let parsed = parse::parse(&mmap)?;
+    let file_size = mmap.len() as u64;
+    for t in &parsed.tensors {
+        let end =
+            t.abs_offset
+                .checked_add(t.byte_size)
+                .ok_or_else(|| GgufError::TensorOutOfBounds {
+                    name: t.name.clone(),
+                    offset: t.abs_offset,
+                    size: t.byte_size,
+                    file_size,
+                })?;
+        if end > file_size {
+            return Err(GgufError::TensorOutOfBounds {
+                name: t.name.clone(),
+                offset: t.abs_offset,
+                size: t.byte_size,
+                file_size,
+            });
+        }
+    }
+    Ok((mmap, parsed))
+}
+
+/// An unsigned integer metadata value of any width (`split.*` keys are u16 / i32).
+fn meta_uint(metadata: &[(String, MetadataValue)], key: &str) -> Option<u64> {
+    match metadata.iter().find(|(k, _)| k == key)?.1 {
+        MetadataValue::U8(v) => Some(v as u64),
+        MetadataValue::U16(v) => Some(v as u64),
+        MetadataValue::U32(v) => Some(v as u64),
+        MetadataValue::U64(v) => Some(v),
+        MetadataValue::I8(v) if v >= 0 => Some(v as u64),
+        MetadataValue::I16(v) if v >= 0 => Some(v as u64),
+        MetadataValue::I32(v) if v >= 0 => Some(v as u64),
+        MetadataValue::I64(v) if v >= 0 => Some(v as u64),
+        _ => None,
+    }
+}
+
+/// `(stem, k, n)` for a file named `<stem>-0000k-of-0000n.gguf` (the split naming:
+/// five digits each, 1 <= k <= n).
+pub fn split_name(path: &Path) -> Option<(String, usize, usize)> {
+    let name = path.file_name()?.to_str()?;
+    let base = name.strip_suffix(".gguf")?;
+    let (head, n) = base.rsplit_once("-of-")?;
+    let (stem, k) = head.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(k) || !digits(n) {
+        return None;
+    }
+    let (k, n): (usize, usize) = (k.parse().ok()?, n.parse().ok()?);
+    (1..=n).contains(&k).then(|| (stem.to_string(), k, n))
+}
+
+/// Bytes on disk of the model at `path`: the file's size, or for a file of a split set
+/// the sum over the set's files that exist (no header is read). 0 where unreadable.
+pub fn model_file_bytes(path: &Path) -> u64 {
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    match split_name(path) {
+        Some((_, _, n)) => (1..=n)
+            .filter_map(|k| split_sibling(path, k))
+            .map(|p| size(&p))
+            .sum(),
+        None => size(path),
+    }
+}
+
+/// The files of the model at `path` that exist: every file of its split set, or the
+/// file alone. What deleting the model removes.
+pub fn model_files(path: &Path) -> Vec<PathBuf> {
+    match split_name(path) {
+        Some((_, _, n)) => (1..=n)
+            .filter_map(|k| split_sibling(path, k))
+            .filter(|p| p.exists())
+            .collect(),
+        None => vec![path.to_path_buf()],
+    }
+}
+
+/// Whether `path` is a later file (2..=n) of a split set: not a model of its own, only
+/// part of the set its first file opens.
+pub fn is_later_split_file(path: &Path) -> bool {
+    matches!(split_name(path), Some((_, k, _)) if k > 1)
+}
+
+/// The path of file `k` of the split set `path` belongs to.
+pub fn split_sibling(path: &Path, k: usize) -> Option<PathBuf> {
+    let (stem, _, n) = split_name(path)?;
+    (1..=n)
+        .contains(&k)
+        .then(|| path.with_file_name(format!("{stem}-{k:05}-of-{n:05}.gguf")))
+}
+
+impl Gguf {
+    /// The first (or only) file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Every file of the model: the first, then a split model's others in order.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.path.as_path()).chain(self.shard_paths.iter().map(|p| p.as_path()))
+    }
+
+    /// Total bytes of the model's files.
+    pub fn file_bytes(&self) -> u64 {
+        self.mmaps.iter().map(|m| m.len() as u64).sum()
     }
 
     pub fn version(&self) -> u32 {
@@ -204,15 +377,16 @@ impl Gguf {
         let info = self.tensor(name)?;
         let start = info.abs_offset as usize;
         let end = start + info.byte_size as usize;
-        self.mmap.get(start..end)
+        self.mmaps.get(info.shard)?.get(start..end)
     }
 
-    /// Type-erased handle to the backing mmap, for zero-copy tensor
-    /// loads ([`crate::Gguf`] + `Tensor::from_gguf_borrowed`). Cloning the
-    /// returned `Arc` keeps the file mapping alive independently of this
-    /// `Gguf`, so borrowed tensors stay valid after `drop(gguf)`.
-    pub fn mmap_backing(&self) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
-        self.mmap.clone()
+    /// Type-erased handle to the mapping of the file holding `info`'s data, for
+    /// zero-copy tensor loads (`Tensor::from_gguf_borrowed`: the tensor is the window
+    /// `info.abs_offset ..+ info.byte_size` of it). Cloning the returned `Arc` keeps
+    /// the file mapping alive independently of this `Gguf`, so borrowed tensors stay
+    /// valid after `drop(gguf)`.
+    pub fn mmap_backing(&self, info: &TensorInfo) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
+        self.mmaps[info.shard].clone()
     }
 
     /// Architecture identifier from the `general.architecture` metadata key.
@@ -232,6 +406,7 @@ impl std::fmt::Debug for Gguf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gguf")
             .field("path", &self.path)
+            .field("files", &self.mmaps.len())
             .field("version", &self.version)
             .field("alignment", &self.alignment)
             .field("n_metadata", &self.metadata.len())

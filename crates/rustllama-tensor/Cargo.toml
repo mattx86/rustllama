@@ -15,3 +15,8 @@ bytemuck.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 rustllama-gguf = { path = "../rustllama-gguf", default-features = false }
+
+# `madvise(MADV_HUGEPAGE)` on owned weight allocations (`huge.rs`). Permissive
+# (MIT/Apache-2.0); the same major the engine and models crates use.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

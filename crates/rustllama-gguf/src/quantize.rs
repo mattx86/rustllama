@@ -147,6 +147,16 @@ impl QuantizePlan {
     /// declared in the GGUF). Returns `None` when the tensor should be
     /// passed through verbatim.
     pub fn target_for(&self, name: &str, src_dtype: GgmlType, dims: &[u64]) -> Option<GgmlType> {
+        // Integer tables (DeepSeek V4's hash-routing `ffn_gate_tid2eid`) are not weights:
+        // no rule or override re-encodes them. Nor DeepSeek V4.1's Engram table (type 43,
+        // ~200 GB: a lookup table read a row at a time, never a whole-tensor dequantize).
+        // Nor type-40 NVFP4: its weights are the blocks times a `.scale` companion tensor
+        // the model applies, which a re-encoded tensor would lose.
+        if is_integer_dtype(src_dtype)
+            || matches!(src_dtype, GgmlType::Mxfp8Lead | GgmlType::Nvfp4Ggml)
+        {
+            return None;
+        }
         // Passthrough by prefix.
         for prefix in &self.passthrough_prefixes {
             if name.starts_with(prefix) {
@@ -173,6 +183,14 @@ impl QuantizePlan {
         }
         Some(self.default_target)
     }
+}
+
+/// The plain integer / f64 element types: tables, never re-encoded.
+fn is_integer_dtype(t: GgmlType) -> bool {
+    matches!(
+        t,
+        GgmlType::I8 | GgmlType::I16 | GgmlType::I32 | GgmlType::I64 | GgmlType::F64
+    )
 }
 
 /// Whether the re-quantizer should treat this tensor as a
@@ -1313,12 +1331,19 @@ fn target_block_size(dtype: GgmlType) -> u64 {
         | GgmlType::IQ1_S
         | GgmlType::IQ1_M => 256,
         GgmlType::Nvfp4 => 16,
+        GgmlType::Nvfp4Ggml => 64,
         // PrismML ternary group-128 formats (decode-only; no encoder).
         GgmlType::PQ2_0 | GgmlType::PTQ1_0 => 128,
+        GgmlType::Q2_0 => 64,
         // OCP Microscaling: 32-element blocks (one E8M0 scale each).
-        GgmlType::Mxfp4Ggml | GgmlType::Mxfp4 | GgmlType::Mxfp6 | GgmlType::Mxfp8 => 32,
+        GgmlType::Mxfp4Ggml
+        | GgmlType::Mxfp4
+        | GgmlType::Mxfp6
+        | GgmlType::Mxfp8
+        | GgmlType::Mxfp8Lead => 32,
         // FP8 (E4M3, per-tensor scale): element-wise, no block.
         GgmlType::Fp8 => 1,
+        GgmlType::I8 | GgmlType::I16 | GgmlType::I32 | GgmlType::I64 | GgmlType::F64 => 1,
     }
 }
 
@@ -1409,11 +1434,13 @@ fn dequant_to_f32(src_dtype: GgmlType, src_bytes: &[u8], out: &mut [f32]) -> Res
         GgmlType::TQ1_0 => dequant::dequant_tq1_0(src_bytes, out),
         GgmlType::TQ2_0 => dequant::dequant_tq2_0(src_bytes, out),
         GgmlType::Nvfp4 => dequant::dequant_nvfp4(src_bytes, out),
+        GgmlType::Nvfp4Ggml => dequant::dequant_nvfp4_ggml(src_bytes, out),
         // PrismML ternary: readable as a re-quantization SOURCE (e.g.
         // converting a Bonsai file to another format for comparison),
         // never a target.
         GgmlType::PQ2_0 => dequant::dequant_pq2_0(src_bytes, out),
         GgmlType::PTQ1_0 => dequant::dequant_ptq1_0(src_bytes, out),
+        GgmlType::Q2_0 => dequant::dequant_q2_0(src_bytes, out),
         // OCP Microscaling (self-contained block scale in the bytes).
         // Upstream ggml MXFP4 (gpt-oss) as a re-quant source: decode its
         // native 17-byte layout directly (scale first, split-half nibbles).
@@ -1421,11 +1448,16 @@ fn dequant_to_f32(src_dtype: GgmlType, src_bytes: &[u8], out: &mut [f32]) -> Res
         GgmlType::Mxfp4 => dequant::dequant_mxfp4(src_bytes, out),
         GgmlType::Mxfp6 => dequant::dequant_mxfp6(src_bytes, out),
         GgmlType::Mxfp8 => dequant::dequant_mxfp8(src_bytes, out),
+        GgmlType::Mxfp8Lead => dequant::dequant_mxfp8_lead(src_bytes, out),
         // FP8 as a re-quant SOURCE: the per-tensor scale lives in
         // metadata, not the bytes, and isn't threaded to this helper —
         // decode raw E4M3 (scale 1.0). Requantizing FROM scaled FP8 is
         // not a supported path; FP8 is normally only a target.
         GgmlType::Fp8 => dequant::dequant_fp8(src_bytes, 1.0, out),
+        // Tables, not weights (`target_for` passes them through).
+        GgmlType::I8 | GgmlType::I16 | GgmlType::I32 | GgmlType::I64 | GgmlType::F64 => {
+            return Err(())
+        }
     }
     Ok(())
 }
@@ -1545,7 +1577,18 @@ fn encode_from_f32(target_dtype: GgmlType, src: &[f32], dst: &mut [u8]) {
         // Hadamard-rotated quantization pipeline, out of scope).
         // Mxfp4Ggml (upstream id 39) is an INPUT-only dtype: we repack it
         // to our Mxfp4 on load and only ever PRODUCE id 1025, never 39.
-        GgmlType::Nvfp4 | GgmlType::Mxfp4Ggml | GgmlType::PQ2_0 | GgmlType::PTQ1_0 => unreachable!(
+        GgmlType::Nvfp4
+        | GgmlType::Nvfp4Ggml
+        | GgmlType::Mxfp4Ggml
+        | GgmlType::Mxfp8Lead
+        | GgmlType::PQ2_0
+        | GgmlType::Q2_0
+        | GgmlType::PTQ1_0
+        | GgmlType::I8
+        | GgmlType::I16
+        | GgmlType::I32
+        | GgmlType::I64
+        | GgmlType::F64 => unreachable!(
             "encode_from_f32: encoder for {target_dtype:?} not implemented via the \
              per-chunk path — encoder_supported() should have rejected this earlier"
         ),
@@ -2041,6 +2084,11 @@ mod tests {
         let plain = QuantizePlan::uniform(GgmlType::Q4_K);
         assert_eq!(
             plain.target_for("output_norm.weight", GgmlType::F16, &[1024]),
+            None
+        );
+        // An integer table passes through whatever rule matches its name.
+        assert_eq!(
+            plan.target_for("blk.0.ffn_gate_tid2eid.weight", GgmlType::I32, &[6, 129280]),
             None
         );
         assert_eq!(

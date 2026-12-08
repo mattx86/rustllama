@@ -229,13 +229,22 @@ pub fn dedup_probe(bytes: &[u8]) -> bool {
 /// dropped), else `bytes` moved into a new allocation that later loads can share.
 /// Small tensors and `RUSTLLAMA_TENSOR_DEDUP=0` bypass the table.
 pub fn intern_owned(tag: u64, bytes: Vec<u8>) -> Storage {
-    if bytes.len() < MIN_BYTES || !enabled() {
-        return Storage::CpuOwned(bytes.into());
+    intern_copy(tag, &bytes)
+}
+
+/// [`intern_owned`] from borrowed bytes: shares live storage with identical content
+/// if there is one (nothing copied), else copies `src` into owned memory on 2 MiB
+/// pages ([`crate::huge`]) and registers it. A `Vec` turned into an `Arc<[u8]>` is
+/// copied anyway (the `Arc` keeps its counts in front of the bytes), so this is the
+/// one copy either way.
+pub fn intern_copy(tag: u64, src: &[u8]) -> Storage {
+    if src.len() < MIN_BYTES || !enabled() {
+        return Storage::CpuOwned(crate::huge::copy(src));
     }
-    match find(tag, &bytes) {
+    match find(tag, src) {
         Ok(shared) => shared,
         Err(key) => {
-            let s = Storage::CpuOwned(bytes.into());
+            let s = Storage::CpuOwned(crate::huge::copy(src));
             register(key, tag, &s);
             s
         }

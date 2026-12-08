@@ -24,8 +24,9 @@ pub(crate) const E2M1_CODEBOOK: [f32; 16] = [
 /// (`[0,1,2,3,4,6,8,12]` and negatives), which fits `i8` and can be gathered
 /// with a single NEON `vqtbl1q_s8`. A caller reconstructs the true value by
 /// folding the extra `0.5` into the block scale (`scale * 0.5`), which is
-/// exact (`0.5` is a power of two). Shared by the MXFP4 / NVFP4 NEON kernels.
-#[cfg(target_arch = "aarch64")]
+/// exact (`0.5` is a power of two). Shared by the MXFP4 / NVFP4 NEON kernels and the
+/// type-40 NVFP4 AVX2 kernel (a `pshufb` lookup).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const E2M1_X2_I8: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 pub const MXFP4_BLOCK_ELEMS: usize = 32;

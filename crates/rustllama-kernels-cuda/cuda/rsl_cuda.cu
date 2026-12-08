@@ -15181,7 +15181,8 @@ __device__ __forceinline__ float iq3_s_row_dot(const unsigned char *row,
 }
 
 // IQ1_S: 50 B / 256 wts. { d:f16, qs[32], qh[16] (8x u16) }.
-// Per ib32: dl = d*(2*((qh>>12)&7)+1); delta = +/-(1 -/+ 0.125); 11-bit idx.
+// Per ib32: dl = d*(2*((qh>>12)&7)+1); delta = qh bit 15 ? -0.125 : +0.125 (the grid
+// already holds -1/0/+1); 11-bit idx.
 __device__ __forceinline__ float iq1_s_row_dot(const unsigned char *row,
                                                const float *x, int bpr) {
     const float IQ1S_DELTA = 0.125f;
@@ -15196,7 +15197,7 @@ __device__ __forceinline__ float iq1_s_row_dot(const unsigned char *row,
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             unsigned int qh = (unsigned)qh_bytes[ib32 * 2] | ((unsigned)qh_bytes[ib32 * 2 + 1] << 8);
             float dl = d * (2.0f * (float)((qh >> 12) & 7) + 1.0f);
-            float delta = (qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+            float delta = (qh & 0x8000u) ? (-IQ1S_DELTA) : (IQ1S_DELTA);
             int x_off = x_base + ib32 * 32;
             for (int l = 0; l < 4; ++l) {
                 unsigned int idx = (unsigned)qs[4 * ib32 + l] | (((qh >> (3 * l)) & 7u) << 8);
@@ -15249,10 +15250,10 @@ __device__ __forceinline__ float iq1_m_row_dot(const unsigned char *row,
             };
             float dls[4] = {dl1, dl1, dl2, dl2};
             float deltas[4] = {
-                (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
             };
             int x_off = x_base + ib * 32;
             for (int l = 0; l < 4; ++l) {

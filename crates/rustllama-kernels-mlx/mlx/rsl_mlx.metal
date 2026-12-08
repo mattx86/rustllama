@@ -1779,7 +1779,7 @@ kernel void rsl_mlx_matvec_iq1_s_packed_f32_kernel(
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const uint qh = (uint)qh_bytes[ib32 * 2] | ((uint)qh_bytes[ib32 * 2 + 1] << 8);
             const float dl = d * (2.0f * (float)((qh >> 12) & 7u) + 1.0f);
-            const float delta = (qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+            const float delta = (qh & 0x8000u) ? (-IQ1S_DELTA) : (IQ1S_DELTA);
             const int x_off = x_base + ib32 * 32;
             for (int l = 0; l < 4; ++l) {
                 const uint idx = (uint)qs[ib32 * 4 + l] | (((qh >> (3 * l)) & 7u) << 8);
@@ -1833,10 +1833,10 @@ kernel void rsl_mlx_matvec_iq1_m_packed_f32_kernel(
             const uchar qh0 = qh[ib * 2];
             const uchar qh1 = qh[ib * 2 + 1];
             const float delta_l[4] = {
-                (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
             };
             const uint idx_l[4] = {
                 (uint)qs[ib * 4 + 0] | (((uint)qh0 & 0x07u) << 8),
@@ -2380,7 +2380,7 @@ kernel void rsl_mlx_matvec_iq1_s_gate_up_fused_kernel(
             for (int ib32 = 0; ib32 < 8; ++ib32) {
                 const uint qh = (uint)qh_bytes[ib32 * 2] | ((uint)qh_bytes[ib32 * 2 + 1] << 8);
                 const float dl = d * (2.0f * (float)((qh >> 12) & 7u) + 1.0f);
-                const float delta = (qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+                const float delta = (qh & 0x8000u) ? (-IQ1S_DELTA) : (IQ1S_DELTA);
                 const int x_off = x_base + ib32 * 32;
                 for (int l = 0; l < 4; ++l) {
                     const uint idx = (uint)qs[ib32 * 4 + l] | (((qh >> (3 * l)) & 7u) << 8);
@@ -2401,7 +2401,7 @@ kernel void rsl_mlx_matvec_iq1_s_gate_up_fused_kernel(
             for (int ib32 = 0; ib32 < 8; ++ib32) {
                 const uint qh = (uint)qh_bytes[ib32 * 2] | ((uint)qh_bytes[ib32 * 2 + 1] << 8);
                 const float dl = d * (2.0f * (float)((qh >> 12) & 7u) + 1.0f);
-                const float delta = (qh & 0x8000u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+                const float delta = (qh & 0x8000u) ? (-IQ1S_DELTA) : (IQ1S_DELTA);
                 const int x_off = x_base + ib32 * 32;
                 for (int l = 0; l < 4; ++l) {
                     const uint idx = (uint)qs[ib32 * 4 + l] | (((qh >> (3 * l)) & 7u) << 8);
@@ -2465,10 +2465,10 @@ kernel void rsl_mlx_matvec_iq1_m_gate_up_fused_kernel(
                 const uchar qh0 = qh[ib * 2];
                 const uchar qh1 = qh[ib * 2 + 1];
                 const float delta_l[4] = {
-                    (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                    (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                 };
                 const uint idx_l[4] = {
                     (uint)qs[ib * 4 + 0] | (((uint)qh0 & 0x07u) << 8),
@@ -2511,10 +2511,10 @@ kernel void rsl_mlx_matvec_iq1_m_gate_up_fused_kernel(
                 const uchar qh0 = qh[ib * 2];
                 const uchar qh1 = qh[ib * 2 + 1];
                 const float delta_l[4] = {
-                    (qh0 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh0 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x08u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
-                    (qh1 & 0x80u) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA),
+                    (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
+                    (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
                 };
                 const uint idx_l[4] = {
                     (uint)qs[ib * 4 + 0] | (((uint)qh0 & 0x07u) << 8),

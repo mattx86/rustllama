@@ -17,12 +17,13 @@ use rustllama_gguf::dequant;
 use rustllama_gguf::{GgmlType, Gguf, GgufError, TensorInfo};
 
 mod dedup;
+pub mod huge;
 /// Apple MLX affine quantized-weight representation. Kept in its own
 /// module because an MLX weight is three sibling tensors (packed codes +
 /// scales + biases), which doesn't fit the single-`Storage` [`Tensor`].
 pub mod mlx_affine;
 pub use dedup::{
-    dedup_live_bytes, dedup_probe, dedup_stats, dedup_sweep, dedup_tag, intern_owned,
+    dedup_live_bytes, dedup_probe, dedup_stats, dedup_sweep, dedup_tag, intern_copy, intern_owned,
     intern_storage,
 };
 
@@ -306,6 +307,16 @@ pub enum Dtype {
     /// loop) — you get FP4's non-uniform accuracy without the
     /// hardware throughput bump.
     Nvfp4Raw,
+    /// Type-40 NVFP4 (Inkling's experts) in the GGUF's own layout, borrowed from the
+    /// mapping where the CPU runs it: 36-byte super-blocks of 64 — four E4M3 block scales
+    /// (one a 16), then four 8-byte runs, run `s` holding weight `16 s + j` in byte `j`'s
+    /// low nibble and `16 s + j + 8` in its high one. 4.5 bpw. Where a GPU would take the
+    /// tensor, the loader re-lays it as [`Self::Nvfp4Raw`] instead (the GPU kernels' layout).
+    Nvfp4GgmlRaw,
+    /// GGUF type 42 (2-bit, group 64) as stored: `{f16 d, 16 bytes}` a 64, weight `j`'s code
+    /// in byte `j / 4` at bits `2 (j % 4)`, the weight `d (code - 1)`. 2.25 bpw. Where a GPU
+    /// would take the tensor, the loader re-lays it as [`Self::Q4_0Raw`] instead.
+    Q2_0Raw,
     /// PQ2_0 (PrismML Bonsai) with raw GGUF block bytes preserved.
     /// 34 bytes per 128 weights (2.125 bpw): f16 scale + 32 bytes of
     /// little-endian 2-bit codes, `d * (code - 1)` with the `11`→+2d
@@ -431,6 +442,8 @@ impl Dtype {
                 | Self::IQ1_SRaw
                 | Self::IQ1_MRaw
                 | Self::Nvfp4Raw
+                | Self::Nvfp4GgmlRaw
+                | Self::Q2_0Raw
                 | Self::PQ2_0Raw
                 | Self::PTQ1_0Raw
                 | Self::Mxfp4Raw
@@ -496,6 +509,8 @@ impl Dtype {
             Self::Nvfp4Raw => blocks(n_elements, 16) * 9,
             // PrismML ternary group-128 formats.
             Self::PQ2_0Raw => blocks(n_elements, 128) * 34,
+            Self::Nvfp4GgmlRaw => blocks(n_elements, 64) * 36,
+            Self::Q2_0Raw => blocks(n_elements, 64) * 18,
             Self::PTQ1_0Raw => blocks(n_elements, 128) * 28,
             // OCP Microscaling: 32 elems/block + 1 E8M0 scale byte.
             // MXFP4 = 16 nibble bytes + 1 = 17; MXFP6(E3M2) = 24 + 1 =
@@ -1233,7 +1248,7 @@ impl Tensor {
         }
         // Rows written straight into the Arc's allocation: a Vec moved into an
         // `Arc<[u8]>` is copied, and the freed Vec stayed resident in the heap.
-        let mut buf = Arc::<[u8]>::new_uninit_slice(src.len());
+        let mut buf = huge::alloc_uninit(src.len());
         {
             let dst = Arc::get_mut(&mut buf).expect("fresh Arc is unique");
             for (i, &p) in perm.iter().enumerate() {
@@ -1326,21 +1341,17 @@ impl Tensor {
     /// GGUF dtype (e.g. `IQ1_SRaw` over an `IQ1_S` tensor), borrow the
     /// bytes directly from the mmap (`Storage::MmapBorrowed`) instead of
     /// `to_vec`-ing them — the pages stay clean + file-backed (never
-    /// pagefiled). `backing` is the GGUF mmap handle ([`Gguf::mmap_backing`]);
-    /// the returned tensor holds an `Arc` clone so the mapping outlives it.
-    /// For non-raw targets (dequant→F16, repack) falls back to the owned
-    /// [`Self::from_gguf`] path — transformed bytes can't be borrowed.
-    pub fn from_gguf_borrowed(
-        gguf: &Gguf,
-        name: &str,
-        target: Dtype,
-        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
-    ) -> Result<Self> {
+    /// pagefiled). The tensor holds an `Arc` clone of the mapping of the file
+    /// holding it ([`Gguf::mmap_backing`] — a split model's own file), so the
+    /// mapping outlives it. For non-raw targets (dequant→F16, repack) falls back
+    /// to the owned [`Self::from_gguf`] path — transformed bytes can't be borrowed.
+    pub fn from_gguf_borrowed(gguf: &Gguf, name: &str, target: Dtype) -> Result<Self> {
         let info = gguf
             .tensor(name)
             .ok_or_else(|| TensorError::MissingTensor(name.to_string()))?;
         match raw_passthrough_source(target) {
             Some(src_ty) if src_ty == info.dtype => {
+                let backing = gguf.mmap_backing(info);
                 let offset = info.abs_offset as usize;
                 let len = info.byte_size as usize;
                 // Bounds were validated at Gguf::open (TensorOutOfBounds).
@@ -1405,6 +1416,8 @@ pub fn raw_passthrough_source(target: Dtype) -> Option<GgmlType> {
         Dtype::Nvfp4Raw => GgmlType::Nvfp4,
         Dtype::PQ2_0Raw => GgmlType::PQ2_0,
         Dtype::PTQ1_0Raw => GgmlType::PTQ1_0,
+        Dtype::Nvfp4GgmlRaw => GgmlType::Nvfp4Ggml,
+        Dtype::Q2_0Raw => GgmlType::Q2_0,
         Dtype::Mxfp4Raw => GgmlType::Mxfp4,
         Dtype::Mxfp6Raw => GgmlType::Mxfp6,
         Dtype::Mxfp8Raw => GgmlType::Mxfp8,
@@ -1422,6 +1435,45 @@ fn load_tensor_bytes(
 ) -> Result<Tensor> {
     let n_elements = info.element_count() as usize;
     let shape = info.dims.clone();
+
+    // A raw target of the source's own type is the file's bytes: one copy, onto 2 MiB
+    // pages (`huge`), or none where a live tensor holds the same bytes. (It went through
+    // Stage 1 below — the whole tensor dequantized to an f32 buffer and thrown away —
+    // then a Vec copy, then the Vec into an Arc: Qwen3-4B's 151936 x 2560 embedding was
+    // a 1.5 GB f32 temporary.)
+    if raw_passthrough_source(target) == Some(info.dtype) {
+        return Ok(Tensor {
+            device: Device::Cpu,
+            dtype: target,
+            strides: contiguous_strides(&shape),
+            shape: shape.clone(),
+            storage: intern_copy(dedup_tag(&(std::mem::discriminant(&target), &shape)), src),
+            name: name.to_string(),
+            // GGUF `ne` dims copied verbatim → shape is [in, out].
+            dim_order: DimOrder::GgmlNe,
+        });
+    }
+
+    // A lossless re-lay of the same codes from another GGUF layout (ids 39, 40, 42): straight
+    // from the file's bytes. Through Stage 1 below, each of Inkling-2-Mini's 2304 x 2304 x
+    // 128 expert tensors was first a 2.7 GB f32 temporary.
+    let relaid = match (target, info.dtype) {
+        (Dtype::Mxfp4Raw, GgmlType::Mxfp4Ggml) => Some(dequant::repack_mxfp4_ggml_to_ours(src)),
+        (Dtype::Nvfp4Raw, GgmlType::Nvfp4Ggml) => Some(dequant::repack_nvfp4_ggml_to_ours(src)),
+        (Dtype::Q4_0Raw, GgmlType::Q2_0) => Some(dequant::repack_q2_0_to_q4_0(src)),
+        _ => None,
+    };
+    if let Some(bytes) = relaid {
+        return Ok(Tensor {
+            device: Device::Cpu,
+            dtype: target,
+            strides: contiguous_strides(&shape),
+            shape: shape.clone(),
+            storage: intern_owned(dedup_tag(&(std::mem::discriminant(&target), &shape)), bytes),
+            name: name.to_string(),
+            dim_order: DimOrder::GgmlNe,
+        });
+    }
 
     // Stage 1: dequantize / convert to F32.
     let f32_buf: Vec<f32> = match info.dtype {
@@ -1546,6 +1598,13 @@ fn load_tensor_bytes(
             dequant::dequant_nvfp4(src, &mut out);
             out
         }
+        // Type-40 NVFP4 (Inkling's experts): the blocks only — the `.scale` companion is
+        // the model's to apply. Big tensors take the lossless repack into Nvfp4Raw below.
+        GgmlType::Nvfp4Ggml => {
+            let mut out = vec![0f32; n_elements];
+            dequant::dequant_nvfp4_ggml(src, &mut out);
+            out
+        }
         GgmlType::TQ2_0 => {
             let mut out = vec![0f32; n_elements];
             dequant::dequant_tq2_0(src, &mut out);
@@ -1559,6 +1618,12 @@ fn load_tensor_bytes(
         GgmlType::PQ2_0 => {
             let mut out = vec![0f32; n_elements];
             dequant::dequant_pq2_0(src, &mut out);
+            out
+        }
+        // Type 42: small tensors only — big ones take the lossless re-lay into Q4_0 above.
+        GgmlType::Q2_0 => {
+            let mut out = vec![0f32; n_elements];
+            dequant::dequant_q2_0(src, &mut out);
             out
         }
         GgmlType::PTQ1_0 => {
@@ -1588,6 +1653,11 @@ fn load_tensor_bytes(
         GgmlType::Mxfp8 => {
             let mut out = vec![0f32; n_elements];
             dequant::dequant_mxfp8(src, &mut out);
+            out
+        }
+        GgmlType::Mxfp8Lead => {
+            let mut out = vec![0f32; n_elements];
+            dequant::dequant_mxfp8_lead(src, &mut out);
             out
         }
         GgmlType::Fp8 => {
@@ -1816,19 +1886,39 @@ fn load_tensor_bytes(
             src.to_vec()
         }
         Dtype::Nvfp4Raw => {
-            assert_eq!(
-                info.dtype,
-                GgmlType::Nvfp4,
-                "Dtype::Nvfp4Raw requires source dtype Nvfp4, got {:?}",
-                info.dtype
-            );
-            src.to_vec()
+            // Our NVFP4 (id 1024) passes through; type-40 NVFP4 is LOSSLESSLY re-laid
+            // into our 9-byte blocks, as id 39 is into Mxfp4Raw.
+            match info.dtype {
+                GgmlType::Nvfp4 => src.to_vec(),
+                GgmlType::Nvfp4Ggml => dequant::repack_nvfp4_ggml_to_ours(src),
+                other => panic!(
+                    "Dtype::Nvfp4Raw requires source dtype Nvfp4 or Nvfp4Ggml, got {other:?}"
+                ),
+            }
         }
         Dtype::PQ2_0Raw => {
             assert_eq!(
                 info.dtype,
                 GgmlType::PQ2_0,
                 "Dtype::PQ2_0Raw requires source dtype PQ2_0, got {:?}",
+                info.dtype
+            );
+            src.to_vec()
+        }
+        Dtype::Nvfp4GgmlRaw => {
+            assert_eq!(
+                info.dtype,
+                GgmlType::Nvfp4Ggml,
+                "Dtype::Nvfp4GgmlRaw requires source dtype Nvfp4Ggml, got {:?}",
+                info.dtype
+            );
+            src.to_vec()
+        }
+        Dtype::Q2_0Raw => {
+            assert_eq!(
+                info.dtype,
+                GgmlType::Q2_0,
+                "Dtype::Q2_0Raw requires source dtype Q2_0, got {:?}",
                 info.dtype
             );
             src.to_vec()

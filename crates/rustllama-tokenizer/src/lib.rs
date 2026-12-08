@@ -80,6 +80,9 @@ pub struct Tokenizer {
     /// WordPiece/BERT diverge, so they route through a whole-string
     /// encode instead.
     byte_level_streaming: bool,
+    /// End-of-turn / end-of-message ids the GGUF names apart from EOS
+    /// (`tokenizer.ggml.eot_token_id`, `eom_token_id`): part of [`Self::eog_token_ids`].
+    extra_eog: Vec<u32>,
 }
 
 impl Tokenizer {
@@ -99,6 +102,7 @@ impl Tokenizer {
             // is unknown here, so take the safe route (whole-string
             // streaming encode).
             byte_level_streaming: false,
+            extra_eog: Vec::new(),
         })
     }
 
@@ -177,6 +181,11 @@ impl Tokenizer {
         // Only byte-level BPE (`gpt2`) may use the split-at-`<|`
         // streaming encode; SPM/BERT would diverge from a single encode.
         let byte_level_streaming = model == "gpt2";
+        let extra_eog: Vec<u32> = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
+            .iter()
+            .filter_map(|k| read_u32_opt(gguf, k))
+            .filter(|&id| (id as usize) < tokens.len())
+            .collect();
 
         Ok(Self {
             inner,
@@ -186,6 +195,7 @@ impl Tokenizer {
             add_eos,
             chat_template,
             byte_level_streaming,
+            extra_eog,
         })
     }
 
@@ -307,8 +317,12 @@ impl Tokenizer {
             "<|tool_response>",
             "<|end|>",
             "</s>",
+            // GLM 4.5 .. 5.x: a turn ends where the next role would begin — the
+            // user's, or a tool's (`<|observation|>`, after a tool call).
+            "<|user|>",
+            "<|observation|>",
         ];
-        let mut ids = Vec::new();
+        let mut ids: Vec<u32> = self.extra_eog.clone();
         for s in EOG_STRINGS {
             if let Some(id) = self.token_to_id(s) {
                 if !ids.contains(&id) {
@@ -778,26 +792,181 @@ fn build_chat_env(template: &str) -> Result<minijinja::Environment<'_>> {
 
     // Most modern coding-model chat templates (Qwen / DeepSeek / Llama-3)
     // call `{{ tool | tojson }}` to format function-call schemas.
-    // minijinja doesn't ship this filter by default; register it.
-    env.add_filter(
-        "tojson",
-        |value: minijinja::Value,
-         indent: Option<i32>|
-         -> std::result::Result<String, minijinja::Error> {
-            let s = if indent.is_some() {
-                serde_json::to_string_pretty(&value)
-            } else {
-                serde_json::to_string(&value)
-            };
-            s.map_err(|e| {
-                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
-            })
-        },
-    );
+    // minijinja doesn't ship this filter by default; register it — as the HF
+    // chat-template environment defines it (Python `json.dumps`, `ensure_ascii`
+    // off), since that is the text every model's template was trained against.
+    env.add_filter("tojson", py_tojson);
 
     env.add_template("chat", template)
         .map_err(|e| TokenizerError::Template(e.to_string()))?;
     Ok(env)
+}
+
+/// The `tojson` filter of HF's chat-template environment: Python's `json.dumps(x,
+/// ensure_ascii=False, indent=None, separators=None, sort_keys=False)`. Its text is
+/// what a model saw in training: `", "` between items and `": "` after keys (`","`
+/// between items when indented), Python float reprs (`1.0`, `1e-05`), non-ASCII kept
+/// raw. `indent` (a count or a string) positionally or by keyword; `ensure_ascii`,
+/// `separators`, `sort_keys` by keyword (GLM's templates pass `ensure_ascii=False`,
+/// which the serde filter this replaced refused — every render failed). Map keys in
+/// their insertion order.
+fn py_tojson(
+    value: minijinja::Value,
+    indent: Option<minijinja::Value>,
+    kwargs: minijinja::value::Kwargs,
+) -> std::result::Result<String, minijinja::Error> {
+    let indent = match indent {
+        Some(v) => Some(v),
+        None => kwargs.get::<Option<minijinja::Value>>("indent")?,
+    };
+    let indent = match indent {
+        Some(v) if !(v.is_none() || v.is_undefined()) => match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => v.as_i64().map(|n| " ".repeat(n.max(0) as usize)),
+        },
+        _ => None,
+    };
+    let ensure_ascii = kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
+    let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let separators = kwargs
+        .get::<Option<minijinja::Value>>("separators")?
+        .and_then(|v| {
+            let a = v.get_item_by_index(0).ok()?;
+            let b = v.get_item_by_index(1).ok()?;
+            Some((a.as_str()?.to_string(), b.as_str()?.to_string()))
+        });
+    kwargs.assert_all_used()?;
+    let (item_sep, key_sep) = separators.unwrap_or_else(|| {
+        let item = if indent.is_some() { "," } else { ", " };
+        (item.to_string(), ": ".to_string())
+    });
+    let o = PyJson {
+        indent,
+        item_sep,
+        key_sep,
+        ensure_ascii,
+        sort_keys,
+    };
+    let mut out = String::new();
+    py_json(&value, &o, 0, &mut out)?;
+    Ok(out)
+}
+
+struct PyJson {
+    indent: Option<String>,
+    item_sep: String,
+    key_sep: String,
+    ensure_ascii: bool,
+    sort_keys: bool,
+}
+
+fn py_json(
+    v: &minijinja::Value,
+    o: &PyJson,
+    level: usize,
+    out: &mut String,
+) -> std::result::Result<(), minijinja::Error> {
+    use minijinja::value::ValueKind as K;
+    // `[` items `]` / `{` items `}`: one per line under `indent`, else on one line.
+    let open = |out: &mut String, i: usize| {
+        if i > 0 {
+            out.push_str(&o.item_sep);
+        }
+        if let Some(ind) = &o.indent {
+            out.push('\n');
+            out.push_str(&ind.repeat(level + 1));
+        }
+    };
+    let close = |out: &mut String, n: usize, c: char| {
+        if let (Some(ind), true) = (&o.indent, n > 0) {
+            out.push('\n');
+            out.push_str(&ind.repeat(level));
+        }
+        out.push(c);
+    };
+    match v.kind() {
+        K::Undefined | K::None => out.push_str("null"),
+        K::Bool => out.push_str(if v.is_true() { "true" } else { "false" }),
+        K::Number if v.is_integer() => out.push_str(&v.to_string()),
+        K::Number => out.push_str(&py_float(f64::try_from(v.clone())?)),
+        K::String => py_str(v.as_str().unwrap_or_default(), o.ensure_ascii, out),
+        K::Seq | K::Iterable => {
+            let items: Vec<minijinja::Value> = v.try_iter()?.collect();
+            out.push('[');
+            for (i, it) in items.iter().enumerate() {
+                open(out, i);
+                py_json(it, o, level + 1, out)?;
+            }
+            close(out, items.len(), ']');
+        }
+        K::Map => {
+            let mut keys: Vec<minijinja::Value> = v.try_iter()?.collect();
+            if o.sort_keys {
+                keys.sort_by_key(|k| k.to_string());
+            }
+            out.push('{');
+            for (i, k) in keys.iter().enumerate() {
+                open(out, i);
+                py_str(&k.to_string(), o.ensure_ascii, out);
+                out.push_str(&o.key_sep);
+                py_json(&v.get_item(k)?, o, level + 1, out)?;
+            }
+            close(out, keys.len(), '}');
+        }
+        _ => out.push_str(&serde_json::to_string(v).map_err(|e| {
+            minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+        })?),
+    }
+    Ok(())
+}
+
+/// Python's `repr(float)`, as `json.dumps` writes it: the shortest round-trip digits,
+/// a `.0` on an integral value, an exponent (`1e+16`, `1.5e-05`) outside 1e-4 ..
+/// 1e16, `NaN` / `Infinity`.
+fn py_float(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let a = f.abs();
+    if a != 0.0 && !(1e-4..1e16).contains(&a) {
+        let s = format!("{f:e}");
+        let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
+        let e: i32 = e.parse().unwrap_or(0);
+        return format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
+    }
+    if f == f.trunc() {
+        format!("{f:.1}")
+    } else {
+        format!("{f}")
+    }
+}
+
+/// A JSON string as Python's `json.dumps` escapes it.
+fn py_str(s: &str, ensure_ascii: bool, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if ensure_ascii && !c.is_ascii() => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 // ---------- internal helpers ----------
@@ -1185,7 +1354,46 @@ fn build_spm_from_parts(
     HfTokenizer::from_bytes(&bytes).map_err(|e| TokenizerError::Load(e.to_string()))
 }
 
+/// Control tokens whose TEXT the server reads back out of a completion: tool-call
+/// and reasoning delimiters. A detok with `skip_special_tokens` drops every special
+/// token, and some families mark these as control tokens (DeepSeek V3.x's
+/// `<｜tool▁calls▁begin｜>` and V3.2's `｜DSML｜`, Kimi K2's section markers) — the
+/// call came back as bare `function_calls>` / JSON text the parser could not
+/// place. They are added tokens either way (atomic in encode); only decode keeps them.
+const OUTPUT_MARKERS: &[&str] = &[
+    "｜DSML｜",
+    "<｜tool▁calls▁begin｜>",
+    "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁begin｜>",
+    "<｜tool▁call▁end｜>",
+    "<｜tool▁sep｜>",
+    "<|tool_calls_section_begin|>",
+    "<|tool_calls_section_end|>",
+    "<|tool_call_begin|>",
+    "<|tool_call_argument_begin|>",
+    "<|tool_call_end|>",
+    "<|content_invoke_tool_json|>",
+    "<tool_call>",
+    "</tool_call>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "<|python_tag|>",
+    "[TOOL_CALLS]",
+    "[ARGS]",
+    "<think>",
+    "</think>",
+    "[THINK]",
+    "[/THINK]",
+    "<seed:think>",
+    "</seed:think>",
+    "<|START_THINKING|>",
+    "<|END_THINKING|>",
+];
+
 fn push_added(added: &mut Vec<Value>, id: u32, content: &str, special: bool) {
+    let special = special && !OUTPUT_MARKERS.contains(&content);
     added.push(json!({
         "id": id,
         "content": content,
@@ -1307,14 +1515,16 @@ fn byte_level_stage(use_regex: bool) -> Value {
 fn bpe_pretokenizer_json(pre: Option<&str>) -> Value {
     let stages: Vec<Value> = match pre {
         // --- M3: single-Split families (one family regex, then byte map) ---
-        Some("llama3" | "llama-bpe" | "smaug-bpe") => {
+        // GLM 4.x / 5.x (`glm4`) ship the Llama-3 regex verbatim.
+        Some("llama3" | "llama-bpe" | "smaug-bpe" | "glm4") => {
             vec![split_stage(RE_LLAMA3), byte_level_stage(false)]
         }
         Some("qwen2") => vec![split_stage(RE_QWEN2), byte_level_stage(false)],
-        Some("qwen35") => vec![split_stage(RE_QWEN35), byte_level_stage(false)],
+        // Qwen4 keeps the Qwen3.5 vocabulary and regex (its tiktoken `pat_str`).
+        Some("qwen35" | "qwen4") => vec![split_stage(RE_QWEN35), byte_level_stage(false)],
         Some("falcon" | "falcon3") => vec![split_stage(RE_FALCON), byte_level_stage(false)],
-        // Llama 4 and Inkling ship the o200k regex verbatim.
-        Some("gpt-4o" | "gpt4o" | "llama4" | "inkling" | "inkling2") => {
+        // Llama 4, Inkling and GigaChat 3 ship the o200k regex verbatim.
+        Some("gpt-4o" | "gpt4o" | "llama4" | "inkling" | "inkling2" | "gigachat") => {
             vec![split_stage(RE_GPT4O), byte_level_stage(false)]
         }
         // --- M3-tail: Mistral tekken — one Split, then byte map. `pixtral` is
@@ -1369,7 +1579,8 @@ fn bpe_pretokenizer_json(pre: Option<&str>) -> Value {
 }
 
 /// The `normalizer` of a byte-level BPE family's `tokenizer.json`: NFC for the
-/// Qwen3.5+ vocabulary, none for every other family.
+/// Qwen3.5+ vocabulary, none for every other family — Qwen4's tiktoken tokenizer
+/// (same vocabulary, `qwen4`) does not normalize.
 fn bpe_normalizer_json(pre: Option<&str>) -> Value {
     match pre {
         Some("qwen35") => json!({ "type": "NFC" }),
@@ -1381,9 +1592,11 @@ fn bpe_normalizer_json(pre: Option<&str>) -> Value {
 /// a vocabulary entry is emitted whole, before any merge): the o200k-derived
 /// vocabularies — Tekken (Mistral), Llama 4, Inkling.
 fn bpe_ignore_merges(pre: Option<&str>) -> bool {
+    // GLM 4.x / 5.x set it too; Qwen4's tokenizer is tiktoken, which emits a
+    // pre-token that is a vocabulary entry whole.
     matches!(
         pre,
-        Some("tekken" | "pixtral" | "llama4" | "inkling" | "inkling2")
+        Some("tekken" | "pixtral" | "llama4" | "inkling" | "inkling2" | "glm4" | "qwen4")
     )
 }
 
@@ -1919,6 +2132,68 @@ mod tests {
         assert_eq!(tok_false.encode("hi", false).unwrap().get_ids(), &[3]);
     }
 
+    /// `tojson` writes what HF's chat-template environment (Python `json.dumps`,
+    /// `ensure_ascii=False`) writes, and takes its keyword arguments.
+    #[test]
+    fn tojson_matches_python_json_dumps() {
+        let render = |tpl: &str, v: serde_json::Value| -> String {
+            let env = build_chat_env(tpl).unwrap();
+            env.get_template("chat")
+                .unwrap()
+                .render(minijinja::context! { v => minijinja::Value::from_serialize(&v) })
+                .unwrap()
+        };
+        let v = serde_json::json!({"p": {"a": 1, "b": [1, 2.5, "x\n\"\u{e9}"], "c": null, "d": true}, "e": 1.0, "s": 0.00001});
+        let out = render("{{ v | tojson }}", v);
+        assert!(
+            out.contains(
+                "\"p\": {\"a\": 1, \"b\": [1, 2.5, \"x\\n\\\"\u{e9}\"], \"c\": null, \"d\": true}"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("\"e\": 1.0") && out.contains("\"s\": 1e-05"),
+            "{out}"
+        );
+        // GLM's templates: `tojson(ensure_ascii=False)`.
+        assert_eq!(
+            render(
+                "{{ v | tojson(ensure_ascii=False) }}",
+                serde_json::json!("\u{e9}")
+            ),
+            "\"\u{e9}\""
+        );
+        assert_eq!(
+            render(
+                "{{ v | tojson(ensure_ascii=True) }}",
+                serde_json::json!("\u{e9}\u{1F600}")
+            ),
+            "\"\\u00e9\\ud83d\\ude00\""
+        );
+        assert_eq!(
+            render(
+                "{{ v | tojson(indent=2) }}",
+                serde_json::json!({"a": [1, 2], "b": {}})
+            ),
+            "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}"
+        );
+        assert_eq!(render("{{ v | tojson(2) }}", serde_json::json!([])), "[]");
+        assert_eq!(
+            render(
+                "{{ v | tojson(separators=(',', ':')) }}",
+                serde_json::json!({"a": [1, 2]})
+            ),
+            "{\"a\":[1,2]}"
+        );
+        assert_eq!(
+            render(
+                "{{ v | tojson(sort_keys=true) }}",
+                serde_json::json!({"b": 1, "a": 2})
+            ),
+            "{\"a\": 2, \"b\": 1}"
+        );
+    }
+
     #[test]
     fn chat_template_renders_chatml() {
         let template = "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}";
@@ -2272,6 +2547,7 @@ mod tests {
             add_eos: false,
             chat_template: None,
             byte_level_streaming: true,
+            extra_eog: Vec::new(),
         };
 
         let mut eog = tok.eog_token_ids();
@@ -2322,6 +2598,7 @@ mod tests {
             add_eos: false,
             chat_template: None,
             byte_level_streaming: true,
+            extra_eog: Vec::new(),
         };
         let tok = mk(true);
         assert_eq!(tok.encode("h", true).unwrap(), vec![1, 0]);

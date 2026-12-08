@@ -485,6 +485,40 @@ impl Default for SamplingParams {
 pub fn recommended_sampling(arch: &str, model_path: &std::path::Path) -> Option<SamplingParams> {
     recommended_sampling_from_generation_config(model_path)
         .or_else(|| recommended_sampling_for_arch(arch))
+        .or_else(|| recommended_sampling_from_gguf(model_path))
+}
+
+/// The sampling a GGUF records under `general.sampling.*` — a converter's copy of
+/// the model's `generation_config` (ggml-org's Qwen4 files carry `temp`, `top_k`,
+/// `top_p`) — over the generic default. Below the architecture table in
+/// [`recommended_sampling`]: the table's Qwen3 / 3.5 entries are the non-thinking
+/// recipe on purpose, where the files carry the thinking one. `None` when the file
+/// records none of them (or `model_path` is not a GGUF).
+pub fn recommended_sampling_from_gguf(model_path: &std::path::Path) -> Option<SamplingParams> {
+    let g = rustllama_gguf::Gguf::open(model_path).ok()?;
+    let num = |k: &str| match g.metadata_get(&format!("general.sampling.{k}"))? {
+        rustllama_gguf::MetadataValue::F32(v) => Some(*v),
+        rustllama_gguf::MetadataValue::F64(v) => Some(*v as f32),
+        other => other.as_u32().map(|u| u as f32),
+    };
+    let (temp, top_k, top_p, min_p) = (num("temp"), num("top_k"), num("top_p"), num("min_p"));
+    if temp.is_none() && top_k.is_none() && top_p.is_none() && min_p.is_none() {
+        return None;
+    }
+    let mut s = SamplingParams::default();
+    if let Some(t) = temp.filter(|t| t.is_finite() && *t >= 0.0) {
+        s.temperature = t;
+    }
+    if let Some(k) = top_k.filter(|k| *k >= 0.0) {
+        s.top_k = k as u32;
+    }
+    if let Some(p) = top_p.filter(|p| (0.0..=1.0).contains(p)) {
+        s.top_p = p;
+    }
+    if let Some(p) = min_p.filter(|p| (0.0..=1.0).contains(p)) {
+        s.min_p = p;
+    }
+    Some(s)
 }
 
 /// Sane ceiling for AUTO context-size resolution. A model trained for a huge
@@ -508,6 +542,20 @@ pub fn auto_ctx_from_train(ctx_train: u32) -> u32 {
     train.min(CTX_AUTO_CAP)
 }
 
+/// Whether a MoE model loaded now takes the MoE expert placement on one CUDA GPU
+/// (every layer on the GPU, the routed experts that do not fit in host memory — see
+/// `ContiguousEngine`'s load): a CUDA GPU, no pipeline split over >= 2 GPUs (its stages
+/// hold every expert), not the expert-parallel mode, and not switched off
+/// (`RUSTLLAMA_MOE_DEVICE_PLAN=0`). The AUTO context fit reads it too: under it the
+/// routed experts do not bound the window.
+pub fn moe_expert_placement_applies() -> bool {
+    use rustllama_models::accel;
+    accel::cuda_active()
+        && !(accel::multi_gpu_mode_is_pipeline() && accel::usable_cuda_device_count() >= 2)
+        && !accel::multi_gpu_mode_is_expert()
+        && std::env::var("RUSTLLAMA_MOE_DEVICE_PLAN").map_or(true, |v| v != "0")
+}
+
 /// Built-in per-architecture recommended sampling profile, keyed on the
 /// GGUF `general.architecture` string. Returns a full [`SamplingParams`]
 /// (the generic default with only the fields a published recommendation
@@ -526,6 +574,8 @@ pub fn auto_ctx_from_train(ctx_train: u32) -> u32 {
 ///     Conservative — leaves top_k / repeat at the generic default.
 ///   - `gemma2` / `gemma3`: Gemma 2/3's HF `generation_config` defaults
 ///     (temp 1.0, top_p 0.95, top_k 64).
+///   - `qwen4exp`: Qwen4's `generation_config` (temp 1.0, top_p 0.95, top_k 20;
+///     no repetition penalty).
 pub fn recommended_sampling_for_arch(arch: &str) -> Option<SamplingParams> {
     let mut s = SamplingParams::default();
     match arch.trim().to_ascii_lowercase().as_str() {
@@ -540,6 +590,12 @@ pub fn recommended_sampling_for_arch(arch: &str) -> Option<SamplingParams> {
             s.top_p = 0.8;
             s.top_k = 20;
             s.presence_penalty = 1.0;
+            s.repeat_penalty = 1.0;
+        }
+        "qwen4exp" => {
+            s.temperature = 1.0;
+            s.top_p = 0.95;
+            s.top_k = 20;
             s.repeat_penalty = 1.0;
         }
         "qwen2" | "qwen2moe" => {
@@ -1227,6 +1283,37 @@ mod recommended_sampling_tests {
     fn unknown_arch_has_no_rec_so_caller_keeps_the_generic_default() {
         assert!(recommended_sampling_for_arch("bert").is_none());
         assert!(recommended_sampling_for_arch("some-future-arch").is_none());
+    }
+
+    #[test]
+    fn gguf_sampling_keys_apply_where_the_table_has_no_entry() {
+        use rustllama_gguf::{write::GgufWriter, MetadataValue};
+        let dir = std::env::temp_dir().join(format!("rl-gguf-sampling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        let mut w = GgufWriter::create(&path).unwrap();
+        for (k, v) in [
+            (
+                "general.architecture",
+                MetadataValue::String("future".into()),
+            ),
+            ("general.sampling.temp", MetadataValue::F32(0.3)),
+            ("general.sampling.top_k", MetadataValue::I32(7)),
+            ("general.sampling.top_p", MetadataValue::F32(0.5)),
+        ] {
+            w.add_metadata(k, v).unwrap();
+        }
+        w.finish_header().unwrap();
+        w.finish().unwrap();
+        let s = recommended_sampling("future", &path).expect("the file's keys");
+        assert!((s.temperature - 0.3).abs() < 1e-6);
+        assert_eq!(s.top_k, 7);
+        assert!((s.top_p - 0.5).abs() < 1e-6);
+        // The curated table still wins where it has an entry.
+        let q = recommended_sampling("qwen3", &path).unwrap();
+        assert_eq!(q.top_k, 20);
+        assert!((q.top_p - 0.8).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

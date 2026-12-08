@@ -48,6 +48,7 @@ pub mod reasoning;
 mod rerank;
 mod responses;
 mod result_cache;
+mod tool_formats;
 // Byte budget of the embedding / rerank result caches (`[server].result_cache_mb`).
 pub use model_life::{keep_alive_from_json, ModelLoadRequest, ModelLoader, ResolveError};
 pub use result_cache::set_budget_mb as set_result_cache_mb;
@@ -4495,7 +4496,7 @@ fn inspect_gguf_blocking(
     let tensor_count = tensors.len() as u64;
     let total_tensor_bytes: u64 = tensors.iter().map(|t| t.byte_size).sum();
     let total_params: u64 = tensors.iter().map(|t| t.element_count()).sum();
-    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let file_bytes = rustllama_gguf::model_file_bytes(path.as_ref());
 
     // Dtype histogram, alphabetized so the GUI doesn't have to sort.
     let mut buckets: std::collections::BTreeMap<&'static str, (u64, u64)> =

@@ -54,6 +54,13 @@ const FORMATS: &[(&str, G, Dtype)] = &[
     ("q6_k", G::Q6_K, Dtype::Q6_KRaw),
     ("iq4_nl", G::IQ4_NL, Dtype::IQ4_NLRaw),
     ("iq4_xs", G::IQ4_XS, Dtype::IQ4_XSRaw),
+    ("iq3_s", G::IQ3_S, Dtype::IQ3_SRaw),
+    ("iq3_xxs", G::IQ3_XXS, Dtype::IQ3_XXSRaw),
+    ("iq2_s", G::IQ2_S, Dtype::IQ2_SRaw),
+    ("iq2_xs", G::IQ2_XS, Dtype::IQ2_XSRaw),
+    ("iq2_xxs", G::IQ2_XXS, Dtype::IQ2_XXSRaw),
+    ("iq1_s", G::IQ1_S, Dtype::IQ1_SRaw),
+    ("iq1_m", G::IQ1_M, Dtype::IQ1_MRaw),
 ];
 
 /// Names [`run`] accepts in its format filter.

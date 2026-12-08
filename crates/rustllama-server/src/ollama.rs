@@ -296,7 +296,7 @@ pub async fn tags(State(state): State<AppState>) -> Json<TagsOut> {
                     continue;
                 }
                 let path = entry.path;
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let size = rustllama_gguf::model_file_bytes(&path);
                 let modified = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
                     .map(rfc3339_utc)
@@ -1242,6 +1242,8 @@ async fn ollama_chat_with_tools(
     lora_model_adapter: Option<String>,
 ) -> Response {
     let tools_value = req.tools.clone().unwrap_or(Value::Null);
+    // Declared parameter types, for the formats that write string arguments raw.
+    let tool_types = crate::tool_formats::ParamTypes::from_tools(&tools_value);
     let model_id = req
         .model
         .clone()
@@ -1360,6 +1362,7 @@ async fn ollama_chat_with_tools(
             id,
             sampling.max_tokens,
             reasoning,
+            tool_types,
         );
     }
 
@@ -1385,7 +1388,7 @@ async fn ollama_chat_with_tools(
 
     // The thinking span comes apart BEFORE the tool calls are looked for.
     let (thinking, raw) = crate::reasoning::split_whole(reasoning, &raw);
-    let (content, tool_calls) = crate::chat::parse_tool_calls(&raw);
+    let (content, tool_calls) = crate::chat::parse_tool_calls_typed(&raw, Some(&tool_types));
     let total_ns = started.elapsed().as_nanos() as u64;
 
     let mut message = json!({
@@ -1445,10 +1448,11 @@ fn stream_ndjson_chat_tools(
     id: String,
     max_tokens: u32,
     mut reasoning: Option<ReasoningSplitter>,
+    tool_types: crate::tool_formats::ParamTypes,
 ) -> Response {
     let s = async_stream::stream! {
         let cancel_flag = cancel_guard.flag.clone();
-        let mut parser = crate::chat::StreamingToolCallParser::new();
+        let mut parser = crate::chat::StreamingToolCallParser::new().with_types(tool_types);
         // A tool-call header (name) arrives just before its args; buffer the
         // name so we can emit a single Ollama tool_calls object carrying both.
         let mut pending_name: Option<String> = None;
@@ -2537,7 +2541,7 @@ pub async fn pull(Json(req): Json<PullRequest>) -> Response {
         .await
         {
             Ok(path) => {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let size = rustllama_gguf::model_file_bytes(&path);
                 let _ = tx_task
                     .send(json!({
                         "status": "verifying sha256 digest",
@@ -2652,8 +2656,9 @@ pub async fn delete_model(
         if let Ok(hub_ref) = rustllama_hub::HubRef::parse(&target) {
             let p = hub_ref.local_path(&cache);
             if p.exists() {
-                if std::fs::remove_file(&p).is_ok() {
-                    removed_from_cache = true;
+                // A split model is every file of its set.
+                for f in rustllama_gguf::model_files(&p) {
+                    removed_from_cache |= std::fs::remove_file(&f).is_ok();
                 }
             }
         }
@@ -2661,8 +2666,8 @@ pub async fn delete_model(
             if let Ok(paths) = rustllama_hub::list_cached(&cache) {
                 for p in paths {
                     if p.file_stem().and_then(|s| s.to_str()) == Some(target.as_str()) {
-                        if std::fs::remove_file(&p).is_ok() {
-                            removed_from_cache = true;
+                        for f in rustllama_gguf::model_files(&p) {
+                            removed_from_cache |= std::fs::remove_file(&f).is_ok();
                         }
                         break;
                     }

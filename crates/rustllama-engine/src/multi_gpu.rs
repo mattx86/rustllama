@@ -251,7 +251,9 @@ fn collect_tensors(weights: &LlamaWeights) -> Vec<TensorInfo> {
                 out.push(info_of(t));
             }
             out.push(info_of(&b.w_kv_a_mqa));
-            out.push(info_of(&b.w_kv_b));
+            if let Some(t) = b.w_kv_b.as_ref() {
+                out.push(info_of(t));
+            }
             out.push(info_of(&b.w_o));
             push_hybrid_ffn(&mut out, &b.ffn);
         }

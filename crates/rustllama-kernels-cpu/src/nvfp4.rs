@@ -477,6 +477,116 @@ unsafe fn matvec_nvfp4_w_f32_a_avx2(
     }
 }
 
+/// Weights in a type-40 NVFP4 super-block (`Dtype::Nvfp4GgmlRaw`).
+pub const NVFP4_GGML_SB_ELEMS: usize = 64;
+/// Bytes of a type-40 NVFP4 super-block: four E4M3 scales, then four 8-byte code runs.
+pub const NVFP4_GGML_SB_BYTES: usize = 36;
+
+/// NVFP4 matvec over the GGUF's type-40 super-blocks (`Dtype::Nvfp4GgmlRaw`), read in place
+/// (no re-lay into [`matvec_nvfp4_w_f32_a`]'s 9-byte blocks, so the tensor can stay a view of
+/// the mapped file): `out[i] = W[i] · x`. A super-block of 64 holds four 16-weight blocks,
+/// each an E4M3 scale and an 8-byte run whose low nibbles are its weights 0..8 and high
+/// nibbles 8..16 — two contiguous halves, no interleave. `k % 64 == 0`.
+pub fn matvec_nvfp4_ggml_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    assert_eq!(
+        k % NVFP4_GGML_SB_ELEMS,
+        0,
+        "type-40 NVFP4 matvec requires k % 64 == 0"
+    );
+    assert_eq!(
+        w_bytes.len(),
+        m * k / NVFP4_GGML_SB_ELEMS * NVFP4_GGML_SB_BYTES
+    );
+    assert_eq!(x.len(), k);
+    assert_eq!(out.len(), m);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: runtime feature detection; the kernel reads exactly the asserted
+            // `m × k / 64` super-blocks and `k` activations, and writes `m` outputs.
+            unsafe { matvec_nvfp4_ggml_w_f32_a_avx2(w_bytes, x, out, m, k) };
+            return;
+        }
+    }
+    matvec_nvfp4_ggml_w_f32_a_scalar(w_bytes, x, out, m, k);
+}
+
+pub(crate) fn matvec_nvfp4_ggml_w_f32_a_scalar(
+    w_bytes: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+) {
+    let row_bytes = k / NVFP4_GGML_SB_ELEMS * NVFP4_GGML_SB_BYTES;
+    for (i, o) in out.iter_mut().enumerate().take(m) {
+        let row = &w_bytes[i * row_bytes..(i + 1) * row_bytes];
+        let mut acc = 0.0f32;
+        for (sb, xs) in row
+            .as_chunks::<NVFP4_GGML_SB_BYTES>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<NVFP4_GGML_SB_ELEMS>().0)
+        {
+            for s in 0..4 {
+                let scale = e4m3_to_f32(sb[s]);
+                let run = &sb[4 + 8 * s..12 + 8 * s];
+                let xb = &xs[16 * s..16 * s + 16];
+                let mut part = 0.0f32;
+                for j in 0..8 {
+                    part += NVFP4_CODEBOOK[(run[j] & 0x0F) as usize] * xb[j];
+                    part += NVFP4_CODEBOOK[(run[j] >> 4) as usize] * xb[j + 8];
+                }
+                acc += scale * part;
+            }
+        }
+        *o = acc;
+    }
+}
+
+/// AVX2 form: each 8-byte run's nibbles through a `pshufb` lookup of the E2M1 codebook
+/// doubled to integers (`E2M1_X2_I8`, exact; the 2 folded into the scale), widened to f32
+/// and FMA'd against the run's two contiguous 8-activation halves.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,fma,ssse3")]
+unsafe fn matvec_nvfp4_ggml_w_f32_a_avx2(
+    w_bytes: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let lut = _mm_loadu_si128(crate::mxfp::E2M1_X2_I8.as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0F);
+    let n_sb = k / NVFP4_GGML_SB_ELEMS;
+    let row_bytes = n_sb * NVFP4_GGML_SB_BYTES;
+    for i in 0..m {
+        let row = w_bytes.as_ptr().add(i * row_bytes);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        for b in 0..n_sb {
+            let sb = row.add(b * NVFP4_GGML_SB_BYTES);
+            let xs = x.as_ptr().add(b * NVFP4_GGML_SB_ELEMS);
+            for s in 0..4 {
+                let scale = _mm256_set1_ps(e4m3_to_f32(*sb.add(s)) * 0.5);
+                let run = _mm_loadl_epi64(sb.add(4 + 8 * s) as *const __m128i);
+                let lo = _mm_shuffle_epi8(lut, _mm_and_si128(run, mask));
+                let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(run, 4), mask));
+                let wl = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), scale);
+                let wh = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), scale);
+                acc0 = _mm256_fmadd_ps(wl, _mm256_loadu_ps(xs.add(16 * s)), acc0);
+                acc1 = _mm256_fmadd_ps(wh, _mm256_loadu_ps(xs.add(16 * s + 8)), acc1);
+            }
+        }
+        let acc = _mm256_add_ps(acc0, acc1);
+        let mut s128 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        s128 = _mm_hadd_ps(s128, s128);
+        s128 = _mm_hadd_ps(s128, s128);
+        out[i] = _mm_cvtss_f32(s128);
+    }
+}
+
 /// FlashAttention-decode for NVFP4 KV.
 ///
 /// The current non-flash NVFP4 attention path (in

@@ -1070,6 +1070,22 @@ impl EngineState {
         // `restore_prefix` only walk `kv.layers` (empty placeholders for MLA),
         // so a restored "prefix" would carry no latents. Same treatment: reset
         // + full re-prefill (correct; prefix-cache reuse for MLA is a follow-up).
+        // The LIVE sequence's latents stay valid up to its common prefix with the new
+        // prompt, though (no recurrent state; a position's rows depend only on the
+        // tokens up to it): continue in place there — every turn of a chat with an MLA
+        // model (DeepSeek, GLM-4.7-Flash, GLM-5.x) re-prefilled the whole conversation.
+        if enabled && prompt_max > 0 && kv.mla.is_some() && !kv.has_ring_layers() {
+            let live_lcp = compute_lcp(prompt_u32, &self.last_ids)
+                .min(prompt_max)
+                .min(kv.seq_len);
+            if live_lcp >= min_reuse {
+                if defer && live_lcp == prompt_max {
+                    return (live_lcp, true);
+                }
+                kv.truncate_to(live_lcp);
+                return (live_lcp, false);
+            }
+        }
         if !enabled || prompt_max == 0 || kv.has_ring_layers() || kv.mla.is_some() {
             kv.reset();
             if let Some(dn) = self.delta_net_cache.as_mut() {
@@ -1704,7 +1720,7 @@ impl ContiguousEngine {
         // written to swap. Sticky for later loads in this process, like the MoE
         // auto-enable below.
         {
-            let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let file_bytes = rustllama_gguf::model_file_bytes(path.as_ref());
             if rustllama_models::accel::zerocopy_wanted_for_spill(file_bytes) {
                 rustllama_models::accel::set_zerocopy_weights(true);
                 tracing::info!(
@@ -1772,16 +1788,17 @@ impl ContiguousEngine {
         // Generic per-layer transformer (gen_arch): archs whose layers the transformer
         // backend does not carry (Ouro's looped stack, Flint's sinks + per-layer
         // RoPE / SWA, Llama 4's NoPE + chunked attention), or any plain dense model
-        // under `RUSTLLAMA_GEN_FORWARD=1`.
-        let mut gen_model: Option<Arc<rustllama_models::gen_arch::GenModel>> = None;
+        // under `RUSTLLAMA_GEN_FORWARD=1`; Qwen4's four-stream hybrid (`qwen4_arch`),
+        // GLM-5.3-Flash's (`glm5next_arch`) and DeepSeek V4 / V4.1's (`dsv4_arch`).
+        let mut gen_model: Option<rustllama_models::gen_arch::SeqLoaded> = None;
         if mamba_model.is_none() {
-            if let Some(arch) = rustllama_models::gen_arch::detect(&gguf) {
-                let gm = rustllama_models::gen_arch::GenModel::load(&gguf).map_err(|e| {
+            if let Some(arch) = rustllama_models::gen_arch::seq_arch(&gguf) {
+                let gm = rustllama_models::gen_arch::load_seq_model(&gguf).map_err(|e| {
                     ContiguousEngineError::Other(format!(
                         "{arch}: generic forward load failed: {e}"
                     ))
                 })?;
-                gen_model = Some(Arc::new(gm));
+                gen_model = Some(gm);
             }
         }
         let mut model = if let Some(gm) = gen_model.as_ref() {
@@ -2325,11 +2342,7 @@ impl ContiguousEngine {
         // pins the host prefix to n layers. The plan is this model's own
         // (`LlamaModel::set_moe_host_experts`): another model loaded beside it keeps its.
         let mut moe_device_planned = false;
-        if rustllama_models::accel::cuda_active()
-            && !pipeline_holds_all
-            && !rustllama_models::accel::multi_gpu_mode_is_expert()
-            && std::env::var("RUSTLLAMA_MOE_DEVICE_PLAN").map_or(true, |v| v != "0")
-        {
+        if crate::moe_expert_placement_applies() {
             if let Some((per_layer, non_expert)) = model.weights.moe_device_bytes() {
                 // A staging buffer that loaded models' host layers hold is reused (sized
                 // to the largest claim), so it counts as free here.
@@ -2368,6 +2381,13 @@ impl ContiguousEngine {
                         .map(|(b, _)| *b)
                         .sum();
                     moe_device_planned = true;
+                    // The host layers' experts onto 2 MiB pages: the CPU reads them every
+                    // token.
+                    let (huge_mb, copied) = {
+                        let (in_place, copy) = moe_host_huge_mode();
+                        let copy_ok = |bytes: u64| copy && moe_host_copy_fits(bytes);
+                        model.huge_page_moe_host_experts(&host, in_place, &copy_ok)
+                    };
                     // Before anything else sizes itself by the free VRAM (the K/V mirror,
                     // the AUTO prefill chunk): the staging buffer, and the host layers'
                     // expert bytes page-locked for its copies.
@@ -2381,6 +2401,8 @@ impl ContiguousEngine {
                         free_vram_mb = free / (1024 * 1024),
                         prefill_stage_mb = stage_bytes / (1024 * 1024),
                         pinned_mb = pinned / (1024 * 1024),
+                        host_huge_mapped_mb = huge_mb / (1024 * 1024),
+                        host_copy_mb = copied / (1024 * 1024),
                         "moe expert placement: every layer on the GPU, the first {n_host} \
                          layers' routed experts on the CPU"
                     );
@@ -2570,7 +2592,7 @@ impl ContiguousEngine {
             vision_feature_memo: Arc::new(Mutex::new(None)),
             lock_registry,
             seq_model: match (gen_model, mamba_model) {
-                (Some(g), _) => Some(g as Arc<dyn rustllama_models::gen_arch::SeqModel>),
+                (Some(g), _) => Some(g.model),
                 (None, Some(m)) => Some(m as Arc<dyn rustllama_models::gen_arch::SeqModel>),
                 (None, None) => None,
             },
@@ -5780,14 +5802,17 @@ impl ContiguousEngine {
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
         // Prefill: the whole prompt; the last token leaves the next-token logits in
         // `logits`.
+        let t_prefill = std::time::Instant::now();
         mm.forward(prompt_ids, state.as_mut(), &mut logits);
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let mut decode_ms = 0.0f64;
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
         let mut budget = ReasoningBudget::build(self.tokenizer.as_ref(), sampling, &history);
         let stop_ids = self.stop_token_ids();
         let mut out = Vec::with_capacity(n_new as usize);
-        for _ in 0..n_new {
+        for step in 0..n_new {
             let raw = logprobs_k.map(|_| logits.clone());
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
             let next_tok = budget.as_mut().map_or(next_tok, |b| b.step(next_tok));
@@ -5799,11 +5824,20 @@ impl ContiguousEngine {
                 .map(|(r, k)| compute_logprobs(&r, next_tok, k));
             out.push((next_tok, lp));
             history.push(next_tok);
-            if stop_ids.contains(&next_tok) {
+            // The last token's forward would only feed a sample nobody takes.
+            if stop_ids.contains(&next_tok) || step + 1 == n_new {
                 break;
             }
+            let t_fwd = std::time::Instant::now();
             mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
+            decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
         }
+        self.commit_request_stats(seq_request_stats(
+            prompt_ids.len(),
+            out.len(),
+            prefill_ms,
+            decode_ms,
+        ));
         Ok(out)
     }
 
@@ -6892,7 +6926,11 @@ impl ContiguousEngine {
         let mut logits = vec![0f32; vocab];
         let mut state = mm.new_state();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
+        let t_prefill = std::time::Instant::now();
         mm.forward(prompt_ids, state.as_mut(), &mut logits);
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let mut decode_ms = 0.0f64;
+        let mut emitted = 0usize;
 
         let mut sampler = Sampler::new(sampling.clone());
         let mut grammar = self.build_grammar(sampling);
@@ -6903,7 +6941,7 @@ impl ContiguousEngine {
         // emitted as `��` per fragment. `decode(ids, true)` also strips the
         // tokenizer's special/control tokens from the visible text.
         let mut utf8 = Utf8Stream::default();
-        for _ in 0..sampling.max_tokens {
+        for step in 0..sampling.max_tokens {
             if tx.is_closed() {
                 break;
             }
@@ -6931,11 +6969,15 @@ impl ContiguousEngine {
             {
                 break;
             }
-            // Stop on ANY end-of-generation token (see `stop_token_ids`).
-            if stop_ids.contains(&next_tok) {
+            emitted += 1;
+            // Stop on ANY end-of-generation token (see `stop_token_ids`); the last
+            // token's forward would only feed a sample nobody takes.
+            if stop_ids.contains(&next_tok) || step + 1 == sampling.max_tokens {
                 break;
             }
+            let t_fwd = std::time::Instant::now();
             mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
+            decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
         }
         // Flush any buffered partial multi-byte tail (truncated mid-char).
         let tail = utf8.flush(|ids| tokenizer.decode(ids, true).unwrap_or_default());
@@ -6946,6 +6988,12 @@ impl ContiguousEngine {
                 logprobs: None,
             }));
         }
+        self.commit_request_stats(seq_request_stats(
+            prompt_ids.len(),
+            emitted,
+            prefill_ms,
+            decode_ms,
+        ));
         Ok(())
     }
 
@@ -12710,6 +12758,35 @@ fn project_moe_tier_budget_bytes(
 /// to what is left), the decode graph. `RUSTLLAMA_MOE_DEVICE_RESERVE_MB` overrides it.
 const MOE_DEVICE_RESERVE: u64 = 512 * 1024 * 1024;
 
+/// How the MoE expert placement puts its host layers' experts on 2 MiB pages
+/// (`LlamaModel::huge_page_moe_host_experts`): `(map the GGUF's pages huge in place,
+/// copy what did not come up huge)`. Default: both, on Linux with transparent huge
+/// pages not `never` (elsewhere, or with them off, neither helps).
+/// `RUSTLLAMA_MOE_HOST_HUGE=0` leaves the mapping as it is, `=file` maps in place only,
+/// `=copy` copies without trying in place.
+fn moe_host_huge_mode() -> (bool, bool) {
+    match std::env::var("RUSTLLAMA_MOE_HOST_HUGE").ok().as_deref() {
+        Some("0") => return (false, false),
+        Some("file") => return (true, false),
+        Some("copy") => return (false, true),
+        _ => {}
+    }
+    let on = cfg!(target_os = "linux")
+        && std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .is_ok_and(|s| !s.contains("[never]"));
+    (on, on)
+}
+
+/// Whether a copy of `bytes` of host experts into anonymous memory fits in the free
+/// RAM (the zero-copy spill rule). The cost of that fallback: the experts become
+/// anonymous memory where file pages were (+2.9 GB for Qwen1.5-MoE's 9 host layers).
+fn moe_host_copy_fits(bytes: u64) -> bool {
+    !rustllama_models::accel::zerocopy_spill_rule(
+        bytes,
+        rustllama_models::accel::available_ram_bytes(),
+    )
+}
+
 /// MoE expert placement on one GPU: which layers' routed experts stay in HOST memory
 /// (`true`) when every layer runs on the GPU. Everything that is not a routed expert
 /// (`non_expert`), the K/V mirror and `reserve` come first; the experts of as many
@@ -13126,5 +13203,24 @@ mod tests {
     #[test]
     fn lcp_no_common_prefix() {
         assert_eq!(compute_lcp(&[1, 2, 3], &[9, 8, 7]), 0);
+    }
+}
+
+/// A [`SeqModel`](rustllama_models::gen_arch::SeqModel) request's stats: the whole prompt
+/// is one forward, whose logits give the first token; each later token is one decode
+/// forward.
+fn seq_request_stats(
+    prompt_len: usize,
+    generated: usize,
+    prefill_ms: f64,
+    decode_ms: f64,
+) -> RequestStats {
+    RequestStats {
+        prefill_ms,
+        decode_ms,
+        tokens_prefilled: prompt_len as u32,
+        tokens_generated: generated as u32,
+        first_token_from_prefill: generated > 0,
+        ..RequestStats::default()
     }
 }

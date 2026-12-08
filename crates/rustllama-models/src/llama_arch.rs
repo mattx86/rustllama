@@ -151,6 +151,57 @@ pub(crate) fn matvec_tensor_dispatch_multi(
     }
 }
 
+/// [`matvec_tensor_dispatch_multi`] with each weight over its own input `xs[xi[i]]` — up
+/// to eight weights over up to eight inputs: a routed FFN's experts over one row, their
+/// gate / up off that row, their downs off their own activations. The GPU tiers first,
+/// weight by weight; those all declined run as ONE CPU call where every one has a W·A8
+/// kernel (each input quantized once). Every output has the bits of its own
+/// [`matvec_tensor_dispatch`].
+pub(crate) fn matvec_tensor_dispatch_multi_x(
+    ws: &[&Tensor],
+    xs: &[&[f32]],
+    xi: &[usize],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k_dim: usize,
+) {
+    let n = ws.len();
+    assert!(outs.len() == n && ms.len() == n && xi.len() == n && n <= 8 && xs.len() <= 8);
+    let hooked = crate::imatrix_collect::is_collecting()
+        || ws
+            .iter()
+            .any(|w| crate::lora::lora_adapts(&w.name) || crate::lora::row_lora_adapts(&w.name));
+    if hooked || n < 2 {
+        for i in 0..n {
+            matvec_tensor_dispatch(ws[i], xs[xi[i]], outs[i], ms[i], k_dim);
+        }
+        return;
+    }
+    let mut on_cpu = [false; 8];
+    for i in 0..n {
+        assert_eq!(
+            ws[i].element_count() as usize,
+            ms[i] * k_dim,
+            "matvec_tensor_dispatch_multi_x: weight `{}` has {} elements, expected m*k = {}*{}",
+            ws[i].name,
+            ws[i].element_count(),
+            ms[i],
+            k_dim,
+        );
+        let x = xs[xi[i]];
+        on_cpu[i] = !(crate::accel::try_matvec_tensor_usm_f32(ws[i], x, outs[i], ms[i], k_dim)
+            || crate::accel::try_matvec_f16_usm_f32(ws[i], x, outs[i], ms[i], k_dim));
+    }
+    if on_cpu[..n].iter().all(|&c| c) && k::matvec_tensors_multi_x(ws, xs, xi, outs, ms, k_dim) {
+        return;
+    }
+    for i in 0..n {
+        if on_cpu[i] {
+            k::matvec_tensor(ws[i], xs[xi[i]], outs[i], ms[i], k_dim);
+        }
+    }
+}
+
 /// Numerically-stable logistic sigmoid `1 / (1 + e^-x)`, evaluated as
 /// `e^x / (1 + e^x)` for `x < 0` so the `exp` never overflows on large
 /// negative inputs. Factored out of the ~8 identical per-head Q-gate /
@@ -612,7 +663,8 @@ fn mla_softmax_inplace(x: &mut [f32]) {
 ///
 /// `w_kv_b_f32` is the dequanted `attn_kv_b` laid out row-major
 /// `[n_heads·(qk_nope+v_hd), kv_lora_rank]` (flat `o·kvr + k`). `q_all` is
-/// the per-head `[nope | rope]` query (rope slice already rotated).
+/// the per-head `[nope | rope]` query (rope slice already rotated). `sel`: the
+/// positions to attend (a DSA indexer's pick), else all `kv_len`.
 #[allow(clippy::too_many_arguments)]
 fn mla_attend_absorbed(
     w_kv_b_f32: &[f32],
@@ -628,11 +680,14 @@ fn mla_attend_absorbed(
     kv_b_per_head: usize,
     kv_len: usize,
     scale: f32,
+    sel: Option<&[usize]>,
 ) {
     let qk = qk_nope + qk_rope;
+    let n_sel = sel.map_or(kv_len, |s| s.len());
+    let pos = |j: usize| sel.map_or(j, |s| s[j]);
     let mut q_abs = vec![0.0f32; kvr];
     let mut c_bar = vec![0.0f32; kvr];
-    let mut scores = vec![0.0f32; kv_len];
+    let mut scores = vec![0.0f32; n_sel];
     for h in 0..n_heads {
         let q_nope = &q_all[h * qk..h * qk + qk_nope];
         let q_rope = &q_all[h * qk + qk_nope..(h + 1) * qk];
@@ -648,7 +703,8 @@ fn mla_attend_absorbed(
             }
         }
         // Scores against each cached latent + decoupled rope key.
-        for p in 0..kv_len {
+        for (j, sc) in scores.iter_mut().enumerate() {
+            let p = pos(j);
             let c = &latent[p * kvr..p * kvr + kvr];
             let kr = &rope_key[p * qk_rope..p * qk_rope + qk_rope];
             let mut s = 0.0f32;
@@ -658,15 +714,15 @@ fn mla_attend_absorbed(
             for (a, b) in q_rope.iter().zip(kr.iter()) {
                 s += a * b;
             }
-            scores[p] = s * scale;
+            *sc = s * scale;
         }
-        mla_softmax_inplace(&mut scores[..kv_len]);
+        mla_softmax_inplace(&mut scores);
         // c_bar = Σ_p a[p]·latent[p].
         for v in c_bar.iter_mut() {
             *v = 0.0;
         }
-        for p in 0..kv_len {
-            let a = scores[p];
+        for (j, &a) in scores.iter().enumerate() {
+            let p = pos(j);
             let c = &latent[p * kvr..p * kvr + kvr];
             for (acc, &cv) in c_bar.iter_mut().zip(c.iter()) {
                 *acc += a * cv;
@@ -704,27 +760,35 @@ fn mla_attend_naive(
     kv_b_per_head: usize,
     kv_len: usize,
     scale: f32,
+    sel: Option<&[usize]>,
 ) {
     let qk = qk_nope + qk_rope;
     let kv_b_out = n_heads * kv_b_per_head;
-    // Materialize [nope-K | V] per head per cached position from the latent.
-    let mut kvb_all = vec![0.0f32; kv_len * kv_b_out];
-    for p in 0..kv_len {
+    let n_sel = sel.map_or(kv_len, |s| s.len());
+    let pos = |j: usize| sel.map_or(j, |s| s[j]);
+    // Materialize [nope-K | V] per head per attended position from the latent.
+    let mut kvb_all = vec![0.0f32; n_sel * kv_b_out];
+    for j in 0..n_sel {
+        let p = pos(j);
         let c = &latent[p * kvr..p * kvr + kvr];
-        matvec_tensor_dispatch(
-            &block.w_kv_b,
-            c,
-            &mut kvb_all[p * kv_b_out..(p + 1) * kv_b_out],
-            kv_b_out,
-            kvr,
-        );
+        let dst = &mut kvb_all[j * kv_b_out..(j + 1) * kv_b_out];
+        match &block.w_kv_b {
+            Some(w) => matvec_tensor_dispatch(w, c, dst, kv_b_out, kvr),
+            None => {
+                for (o, y) in dst.iter_mut().enumerate() {
+                    let row = &block.w_kv_b_f32[o * kvr..(o + 1) * kvr];
+                    *y = row.iter().zip(c).map(|(a, b)| a * b).sum();
+                }
+            }
+        }
     }
-    let mut scores = vec![0.0f32; kv_len];
+    let mut scores = vec![0.0f32; n_sel];
     for h in 0..n_heads {
         let q_nope = &q_all[h * qk..h * qk + qk_nope];
         let q_rope = &q_all[h * qk + qk_nope..(h + 1) * qk];
-        for p in 0..kv_len {
-            let off = p * kv_b_out + h * kv_b_per_head;
+        for (j, sc) in scores.iter_mut().enumerate() {
+            let p = pos(j);
+            let off = j * kv_b_out + h * kv_b_per_head;
             let k_nope = &kvb_all[off..off + qk_nope];
             let kr = &rope_key[p * qk_rope..p * qk_rope + qk_rope];
             let mut s = 0.0f32;
@@ -734,14 +798,14 @@ fn mla_attend_naive(
             for (a, b) in q_rope.iter().zip(kr.iter()) {
                 s += a * b;
             }
-            scores[p] = s * scale;
+            *sc = s * scale;
         }
-        mla_softmax_inplace(&mut scores[..kv_len]);
+        mla_softmax_inplace(&mut scores);
         for vd in 0..v_hd {
             let mut acc = 0.0f32;
-            for p in 0..kv_len {
-                let vval = kvb_all[p * kv_b_out + h * kv_b_per_head + qk_nope + vd];
-                acc += scores[p] * vval;
+            for (j, &a) in scores.iter().enumerate() {
+                let vval = kvb_all[j * kv_b_out + h * kv_b_per_head + qk_nope + vd];
+                acc += a * vval;
             }
             attn_out[h * v_hd + vd] = acc;
         }
@@ -1026,6 +1090,10 @@ pub enum LlamaLoadError {
     /// whole process mid-decode.
     #[error("unsupported hybrid DeltaNet geometry: {0}")]
     UnsupportedHybridGeometry(String),
+    /// An MLA (DeepSeek-family) layer whose KV up-projection tensors disagree
+    /// with the config's widths (`attn_k_b` / `attn_v_b` shapes).
+    #[error("MLA attention tensors: {0}")]
+    Mla(String),
 }
 
 /// One transformer block's weights, stored as F16.
@@ -1446,19 +1514,50 @@ pub struct MlaBlockWeights {
     /// RMSNorm on the compressed KV latent (`[kv_lora_rank]`).
     pub kv_a_norm: Vec<f32>,
     /// KV up-projection `[kv_lora_rank, n_heads·(qk_nope + v_head_dim)]`.
-    pub w_kv_b: Tensor,
+    /// `None` where the GGUF splits it per head (`attn_k_b` + `attn_v_b`):
+    /// only `w_kv_b_f32` exists then.
+    pub w_kv_b: Option<Tensor>,
     /// Dequanted f32 copy of `w_kv_b`, laid out row-major `[out, in]` =
     /// `[n_heads·(qk_nope + v_head_dim), kv_lora_rank]`. Built once at load
     /// so the ABSORBED decode can fold `w_kv_b` into the per-head Q/output
     /// projections (score against the latent directly). The NAIVE path
     /// materializes per-head K/V from the latent via the regular matvec
-    /// dispatch on `w_kv_b`, so it doesn't consult this.
+    /// dispatch on `w_kv_b` — over this matrix where there is none.
     pub w_kv_b_f32: Vec<f32>,
     /// Attention output projection `[n_heads·v_head_dim, d_model]`.
     pub w_o: Tensor,
     pub ffn_norm: Vec<f32>, // [d_model]
     /// Dense SwiGLU or routed-expert MoE FFN (per layer).
     pub ffn: HybridFfn,
+    /// The layer's DSA lightning indexer ([`crate::llama_config::MlaIndexerConfig`]),
+    /// where it runs one.
+    pub indexer: Option<MlaIndexerWeights>,
+    /// A DSA layer without an indexer of its own (`indexer.types` false): it attends
+    /// to the positions the last indexer layer before it selected.
+    pub shares_picks: bool,
+}
+
+/// One layer's DSA lightning indexer (GLM-5.x): `attn_q_b` `[q_lora_rank → heads·dim]`
+/// off the normed Q latent, `attn_k` `[d_model → dim]` LayerNorm'd (`k_norm`, with bias),
+/// `proj` `[d_model → heads]` the per-head score weights. The first `qk_rope_head_dim`
+/// rows of each q head and of the key are the rotated ones, reordered half-split at load
+/// as the MLA rope rows are (the LayerNorm's weight and bias with them).
+#[derive(Debug)]
+pub struct MlaIndexerWeights {
+    pub w_q_b: Tensor,
+    pub w_k: Tensor,
+    pub k_norm: Vec<f32>,
+    pub k_norm_bias: Vec<f32>,
+    pub w_proj: Tensor,
+}
+
+/// [`LlamaModel::mla_index_select`]'s buffers, reused across a forward's layers.
+#[derive(Default)]
+struct MlaIndexScratch {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    w: Vec<f32>,
+    scores: Vec<f32>,
 }
 
 /// MTP head as it appears on `qwen35moe` (and likely other Qwen
@@ -2018,8 +2117,12 @@ impl LlamaWeights {
     }
 
     pub fn from_gguf(gguf: &Gguf, cfg: &LlamaConfig) -> Result<Self, LlamaLoadError> {
-        // Interleaved-RoPE families: q / k rows reordered half-split as they load.
-        let _qk = QkUnpermuteScope::set(qk_unpermute_head_dim(cfg).unwrap_or(0));
+        // Interleaved-RoPE families: q / k rows reordered half-split as they load; a
+        // partial rotation's rows reordered for its fold into a full one.
+        let _qk = match partial_rope_fold(cfg) {
+            Some((hd, r)) => QkUnpermuteScope::set_partial(hd, r),
+            None => QkUnpermuteScope::set(qk_unpermute_head_dim(cfg).unwrap_or(0)),
+        };
         let token_embd = load_weight(gguf, "token_embd.weight")?;
 
         let output = if cfg.tie_word_embeddings {
@@ -2732,18 +2835,79 @@ fn load_mla_layers(
         };
 
         // KV path. Dequant `attn_kv_b` to f32 once for the absorbed-decode
-        // weight fold (row-major `[out, in]`: flat `o*kv_lora_rank + k`).
-        let w_kv_b = load_weight(gguf, &format!("{prefix}.attn_kv_b.weight"))?;
-        let n_kv_b = w_kv_b.element_count() as usize;
-        debug_assert_eq!(
-            n_kv_b,
-            kv_b_out * kv_lora_rank,
-            "attn_kv_b element count {} != n_heads*(qk_nope+v)*kv_lora_rank = {}",
-            n_kv_b,
-            kv_b_out * kv_lora_rank
-        );
-        let mut w_kv_b_f32 = vec![0.0f32; n_kv_b];
-        dequant_or_copy_to_f32(&w_kv_b, &mut w_kv_b_f32);
+        // weight fold (row-major `[out, in]`: flat `o*kv_lora_rank + k`). A
+        // current GGUF splits it per head (`attn_k_b` + `attn_v_b`, see
+        // `mla_kv_b_from_split`): the same matrix is assembled from the two, and
+        // there is no combined tensor for the naive path's matvec.
+        let (w_kv_b, w_kv_b_f32) = if gguf.tensor(&format!("{prefix}.attn_kv_b.weight")).is_none()
+            && gguf.tensor(&format!("{prefix}.attn_k_b.weight")).is_some()
+        {
+            let k_b = load_weight(gguf, &format!("{prefix}.attn_k_b.weight"))?;
+            let v_b = load_weight(gguf, &format!("{prefix}.attn_v_b.weight"))?;
+            let w = mla_kv_b_from_split(
+                &k_b,
+                &v_b,
+                n_heads,
+                mla_cfg.qk_nope_head_dim,
+                mla_cfg.v_head_dim,
+                kv_lora_rank,
+            )
+            .map_err(|e| LlamaLoadError::Mla(format!("{prefix}: {e}")))?;
+            (None, w)
+        } else {
+            let w_kv_b = load_weight(gguf, &format!("{prefix}.attn_kv_b.weight"))?;
+            let n_kv_b = w_kv_b.element_count() as usize;
+            debug_assert_eq!(
+                n_kv_b,
+                kv_b_out * kv_lora_rank,
+                "attn_kv_b element count {} != n_heads*(qk_nope+v)*kv_lora_rank = {}",
+                n_kv_b,
+                kv_b_out * kv_lora_rank
+            );
+            let mut w_kv_b_f32 = vec![0.0f32; n_kv_b];
+            dequant_or_copy_to_f32(&w_kv_b, &mut w_kv_b_f32);
+            (Some(w_kv_b), w_kv_b_f32)
+        };
+
+        // DSA indexer (GLM-5.x): a layer typed `false` runs none and reuses the last
+        // selection; the others run theirs where the file has its tensors (and the Q
+        // latent it reads exists). Its rope rows are interleaved like the MLA ones
+        // (GLM-5.3's GGUF, layers 0 / 1: attn_k 2.3x / 3.3x, attn_q_b 4.2x / 2.1x), so they
+        // take the same reorder — and the key's LayerNorm weight / bias the key rows'.
+        let (indexer, shares_picks) = match mla_cfg.indexer.as_ref() {
+            Some(ix) if ix.types.get(i) == Some(&false) => (None, true),
+            Some(ix) if has_q_lora => {
+                let w = |n: &str| load_optional_weight(gguf, &format!("{prefix}.indexer.{n}"));
+                match (w("attn_q_b.weight"), w("attn_k.weight"), w("proj.weight")) {
+                    (Some(w_q_b), Some(w_k), Some(w_proj)) => {
+                        let dim = ix.dim;
+                        let perm = (reorder && dim >= rd).then(|| mla_rope_perm(dim, dim, 0, rd));
+                        let by_perm = |v: Vec<f32>| match &perm {
+                            Some(p) if v.len() == dim => p.iter().map(|&s| v[s]).collect(),
+                            _ => v,
+                        };
+                        let k_norm =
+                            load_optional_norm(gguf, &format!("{prefix}.indexer.k_norm.weight"))
+                                .unwrap_or_else(|| vec![1.0; dim]);
+                        let k_norm_bias =
+                            load_optional_norm(gguf, &format!("{prefix}.indexer.k_norm.bias"))
+                                .unwrap_or_else(|| vec![0.0; dim]);
+                        (
+                            Some(MlaIndexerWeights {
+                                w_q_b: rope_rows(w_q_b, dim, 0),
+                                w_k: rope_rows(w_k, dim, 0),
+                                k_norm: by_perm(k_norm),
+                                k_norm_bias: by_perm(k_norm_bias),
+                                w_proj,
+                            }),
+                            false,
+                        )
+                    }
+                    _ => (None, false),
+                }
+            }
+            _ => (None, false),
+        };
 
         out.push(MlaBlockWeights {
             attn_norm: load_norm(gguf, &format!("{prefix}.attn_norm.weight"))?,
@@ -2762,6 +2926,8 @@ fn load_mla_layers(
             w_o: load_weight(gguf, &format!("{prefix}.attn_output.weight"))?,
             ffn_norm: load_norm(gguf, &format!("{prefix}.ffn_norm.weight"))?,
             ffn,
+            indexer,
+            shares_picks,
         });
     }
     Ok(out)
@@ -2965,6 +3131,50 @@ fn delta_net_softplus(x: f32) -> f32 {
     }
 }
 
+/// The MLA KV up-projection as one row-major f32 `[n_heads·(nope + v), kvr]`
+/// matrix (the dequanted `attn_kv_b` layout, row `h·(nope + v) + j`, column `k`)
+/// from a current GGUF's per-head pair: `attn_k_b` GGUF dims `[nope, kvr,
+/// n_heads]` holds each head's nope-K rows TRANSPOSED (element `(j, k, h)` at
+/// `j + nope·(k + kvr·h)`), `attn_v_b` `[kvr, v, n_heads]` each head's V rows as
+/// they are (element `(k, v, h)` at `k + kvr·(v + v·h)`).
+pub(crate) fn mla_kv_b_from_split(
+    k_b: &Tensor,
+    v_b: &Tensor,
+    n_heads: usize,
+    nope: usize,
+    v_hd: usize,
+    kvr: usize,
+) -> Result<Vec<f32>, String> {
+    let (nk, nv) = (k_b.element_count() as usize, v_b.element_count() as usize);
+    if nk != nope * kvr * n_heads || nv != kvr * v_hd * n_heads {
+        return Err(format!(
+            "attn_k_b has {nk} elements, attn_v_b {nv}; expected {} and {} \
+             (qk_nope {nope}, v {v_hd}, kv_lora_rank {kvr}, {n_heads} heads)",
+            nope * kvr * n_heads,
+            kvr * v_hd * n_heads
+        ));
+    }
+    let mut kf = vec![0.0f32; nk];
+    dequant_or_copy_to_f32(k_b, &mut kf);
+    let mut vf = vec![0.0f32; nv];
+    dequant_or_copy_to_f32(v_b, &mut vf);
+    let per = nope + v_hd;
+    let mut w = vec![0.0f32; n_heads * per * kvr];
+    for h in 0..n_heads {
+        let head = &mut w[h * per * kvr..(h + 1) * per * kvr];
+        // V rows: a straight copy of the head's [v, kvr] block.
+        head[nope * kvr..].copy_from_slice(&vf[h * v_hd * kvr..(h + 1) * v_hd * kvr]);
+        // nope-K rows: the head's [kvr, nope] block transposed.
+        let kh = &kf[h * kvr * nope..(h + 1) * kvr * nope];
+        for k in 0..kvr {
+            for (j, &x) in kh[k * nope..(k + 1) * nope].iter().enumerate() {
+                head[j * kvr + k] = x;
+            }
+        }
+    }
+    Ok(w)
+}
+
 /// Materialize a tensor's contents as f32 in the provided buffer.
 /// Dispatches to the per-dtype dequant kernel in
 /// [`rustllama_gguf::dequant`] — O(n) work, single pass over the
@@ -3025,22 +3235,88 @@ thread_local! {
     /// half-split one while a [`LlamaWeights`] loads ([`qk_unpermute_head_dim`]);
     /// 0 = load every tensor as stored.
     static QK_UNPERMUTE_HD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// With [`QK_UNPERMUTE_HD`]: the rotary width of a partial rotation whose rows load
+    /// reordered for its fold into a full one ([`partial_rope_perm`]); 0 = the
+    /// interleaved → half-split reorder.
+    static QK_PARTIAL_R: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Sets [`QK_UNPERMUTE_HD`] for one [`LlamaWeights::from_gguf`] and restores the
-/// previous value on drop (an early `?` return included).
-pub(crate) struct QkUnpermuteScope(usize);
+/// Sets [`QK_UNPERMUTE_HD`] (+ [`QK_PARTIAL_R`]) for one [`LlamaWeights::from_gguf`]
+/// and restores the previous values on drop (an early `?` return included).
+pub(crate) struct QkUnpermuteScope(usize, usize);
 
 impl QkUnpermuteScope {
     pub(crate) fn set(hd: usize) -> Self {
-        Self(QK_UNPERMUTE_HD.with(|c| c.replace(hd)))
+        Self::set_partial(hd, 0)
+    }
+
+    pub(crate) fn set_partial(hd: usize, r: usize) -> Self {
+        Self(
+            QK_UNPERMUTE_HD.with(|c| c.replace(hd)),
+            QK_PARTIAL_R.with(|c| c.replace(r)),
+        )
     }
 }
 
 impl Drop for QkUnpermuteScope {
     fn drop(&mut self) {
         QK_UNPERMUTE_HD.with(|c| c.set(self.0));
+        QK_PARTIAL_R.with(|c| c.set(self.1));
     }
+}
+
+/// The row order a q / k tensor of `rows` loads in under the current scope.
+fn qk_scope_perm(rows: usize, hd: usize) -> Vec<usize> {
+    match QK_PARTIAL_R.with(|c| c.get()) {
+        0 => qk_half_split_perm(rows, hd),
+        r => partial_rope_perm(rows, hd, r),
+    }
+}
+
+/// `(head_dim, rope_dim)` of a model whose PARTIAL rotation loads folded into a full
+/// one (`llama_config::partial_rotary`; not a hybrid or MLA model, which rotate
+/// partially in their own forward), else `None`.
+pub fn partial_rope_fold(cfg: &LlamaConfig) -> Option<(usize, usize)> {
+    (cfg.mla.is_none()
+        && cfg.hybrid.is_none()
+        && crate::llama_config::partial_rotary(cfg.head_dim, cfg.rope_dim))
+    .then_some((cfg.head_dim, cfg.rope_dim))
+}
+
+/// `perm[n]` = the stored row that becomes row `n` of a `rows`-row q / k projection
+/// (or element `n` of its bias / norm vector) whose heads of `hd` rotate only their
+/// first `r` dims, half-split: within a head, the rotated pair `(i, i + r/2)` moves to
+/// the full pair `(i, i + hd/2)`, and the pass-through dims `r..hd` fill pairs
+/// `r/2..hd/2` in order (first half, then second) — pairs that turn at frequency 0
+/// (`llama_config::fold_partial_rope`).
+pub fn partial_rope_perm(rows: usize, hd: usize, r: usize) -> Vec<usize> {
+    let (h, rh, ph) = (hd / 2, r / 2, (hd - r) / 2);
+    let within = |n: usize| -> usize {
+        if n < rh {
+            n
+        } else if n < h {
+            r + (n - rh)
+        } else if n < h + rh {
+            rh + (n - h)
+        } else {
+            r + ph + (n - h - rh)
+        }
+    };
+    (0..rows).map(|n| (n / hd) * hd + within(n % hd)).collect()
+}
+
+/// The order a q / k tensor of `rows` (a multiple of the head width) of `cfg`'s model
+/// is reordered to as it loads — a partial rotation's fold or an interleaved family's
+/// half-split reorder — or `None` where it loads as stored. LoRA adapters take it.
+pub fn qk_load_perm(cfg: &LlamaConfig, rows: usize) -> Option<Vec<usize>> {
+    if let Some((hd, r)) = partial_rope_fold(cfg) {
+        return rows
+            .is_multiple_of(hd)
+            .then(|| partial_rope_perm(rows, hd, r));
+    }
+    let hd = qk_unpermute_head_dim(cfg)?;
+    rows.is_multiple_of(hd)
+        .then(|| qk_half_split_perm(rows, hd))
 }
 
 /// GGUF architectures whose attention Q / K rows are stored for INTERLEAVED RoPE —
@@ -3079,8 +3355,9 @@ pub(crate) const INTERLEAVED_ROPE_ARCHES: &[&str] = &[
 /// checkpoints are (its reference code de-interleaves q_pe / k_pe before a half-split
 /// rotation) and the converter keeps them so: on DeepSeek-V2-Lite's GGUF, rows (2i,
 /// 2i + 1) agree in norm 4.4x (q) / 2.4x (k_pe) better than (j, j + 32). Rotated
-/// half-split as stored, the scores paired the wrong dimensions.
-pub(crate) const MLA_INTERLEAVED_ROPE_ARCHES: &[&str] = &["deepseek2"];
+/// half-split as stored, the scores paired the wrong dimensions. GLM-5.x (`glm-dsa`,
+/// DeepSeek V3.2's layout) too: GLM-5.2's layer 40, 2.2x (k_pe) / 3.1x (q) tighter.
+pub(crate) const MLA_INTERLEAVED_ROPE_ARCHES: &[&str] = &["deepseek2", "glm-dsa"];
 
 /// `perm[n]` for a projection whose every `group`-row block holds a `rd`-row RoPE
 /// slice at `offset`: that slice reordered interleaved → half-split (row `offset +
@@ -3195,6 +3472,9 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     // through the F16 matvec).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let w8a8_cpu = rustllama_kernels_cpu::q8act::cpu_ok();
+    // Types 40 / 42 have host kernels for their own layouts and GPU kernels for re-laid
+    // ones: re-lay only where a CUDA / Metal device may run them.
+    let relay_for_gpu = crate::accel::cuda_active() || crate::accel::mlx_active();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let w8a8_cpu = false;
 
@@ -3224,6 +3504,11 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
         // CPU without them, their f32-activation kernels' per-block bit extraction loses
         // to the F16 matvec below the L3 threshold.
         GgmlType::Q4_0 => Dtype::Q4_0Raw,
+        // Type 42 (2-bit, group 64): where the CPU runs it, as stored (`Q2_0Raw`, read in
+        // place — a view of the mapping, 2.25 bpw); where a CUDA / Metal device may take it,
+        // re-laid as Q4_0 (the same values exactly, its kernels' layout, twice the bytes).
+        GgmlType::Q2_0 if !relay_for_gpu => Dtype::Q2_0Raw,
+        GgmlType::Q2_0 => Dtype::Q4_0Raw,
         GgmlType::Q5_0 if w8a8_cpu || !fits_in_l3 => Dtype::Q5_0Raw,
         // Q4_1 / Q5_1: legacy 4/5-bit asymmetric formats. Same block-
         // shape as Q4_0/Q5_0 with an extra f16 min/offset; matvec is a
@@ -3256,39 +3541,36 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
         // kernel (one grid gather a 32 weights) keeps it raw wherever that runs, as above;
         // without it, F16 below the threshold.
         GgmlType::IQ3_S if w8a8_cpu || !fits_in_l3 => Dtype::IQ3_SRaw,
-        // IQ3_XXS (3.0625 bpw): 256-entry × 4-i8 codebook + packed
-        // scale+sign u32 per sub-block. Same L3 heuristic — raw
-        // matvec is scalar-only for v1 (same SIMD-gather concern as
-        // IQ3_S) but the ~5× memory win below F16 keeps it raw above
-        // the cutoff.
-        GgmlType::IQ3_XXS if !fits_in_l3 => Dtype::IQ3_XXSRaw,
-        // IQ2_XXS / IQ2_XS sit even lower on the bpw curve (~2.0/2.3). The
-        // codebook overhead is similar to IQ3_S; matvec is scalar-only
-        // for v1 but the F16 dequant cost dominates above the L3 cutoff.
-        GgmlType::IQ2_XXS if !fits_in_l3 => Dtype::IQ2_XXSRaw,
-        GgmlType::IQ2_XS if !fits_in_l3 => Dtype::IQ2_XSRaw,
-        // IQ2_S (2.5625 bpw): 1024-entry codebook with split qs/signs and
-        // qh-bits for the top of the index. Same L3 heuristic as the rest.
-        GgmlType::IQ2_S if !fits_in_l3 => Dtype::IQ2_SRaw,
-        // IQ1_S / IQ1_M (1.5625 / 1.75 bpw): tiniest quants in
-        // common circulation. Scalar matvec only for v1 (the 11-bit
-        // codebook gather doesn't map cleanly onto SIMD gathers); the
-        // huge memory win above the L3 cutoff still beats a full F16
-        // dequant copy.
-        GgmlType::IQ1_S if !fits_in_l3 => Dtype::IQ1_SRaw,
-        GgmlType::IQ1_M if !fits_in_l3 => Dtype::IQ1_MRaw,
+        // IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M (3.06 / 2.06 / 2.31 / 2.56 /
+        // 1.56 / 1.75 bpw): codebook formats. Raw wherever their int8-activation kernels run
+        // (AVX2: one grid gather an 8- or 32-weight group; 2.8-4.3x the f32 kernels'
+        // matvec, IQ1_S 1.1x — but its GEMM 2.7x); elsewhere F16 below the L3 cutoff, raw
+        // above it for the memory win.
+        GgmlType::IQ3_XXS if w8a8_cpu || !fits_in_l3 => Dtype::IQ3_XXSRaw,
+        GgmlType::IQ2_XXS if w8a8_cpu || !fits_in_l3 => Dtype::IQ2_XXSRaw,
+        GgmlType::IQ2_XS if w8a8_cpu || !fits_in_l3 => Dtype::IQ2_XSRaw,
+        GgmlType::IQ2_S if w8a8_cpu || !fits_in_l3 => Dtype::IQ2_SRaw,
+        GgmlType::IQ1_S if w8a8_cpu || !fits_in_l3 => Dtype::IQ1_SRaw,
+        GgmlType::IQ1_M if w8a8_cpu || !fits_in_l3 => Dtype::IQ1_MRaw,
         // OCP Microscaling weights kept raw (packed matvec on
         // CPU/SYCL/CUDA). Without these arms a big MXFP* tensor falls to
         // the F16 fallback below and silently dequants to an owned F16
         // slab — no packed path ever runs. (FP8 with its per-tensor
         // metadata scale is handled by its own load path, not here.)
-        GgmlType::Mxfp4 if !fits_in_l3 => Dtype::Mxfp4Raw,
+        GgmlType::Mxfp4 if w8a8_cpu || !fits_in_l3 => Dtype::Mxfp4Raw,
         // Upstream ggml MXFP4 (gpt-oss, id 39): request Mxfp4Raw so the
         // load-time path repacks it to our layout (lossless) and the
         // packed matvec runs on it exactly like a native-MXFP4 tensor.
-        GgmlType::Mxfp4Ggml if !fits_in_l3 => Dtype::Mxfp4Raw,
+        GgmlType::Mxfp4Ggml if w8a8_cpu || !fits_in_l3 => Dtype::Mxfp4Raw,
         GgmlType::Mxfp6 if !fits_in_l3 => Dtype::Mxfp6Raw,
         GgmlType::Mxfp8 if !fits_in_l3 => Dtype::Mxfp8Raw,
+        // NVFP4, ours (id 1024) and type 40 (repacked into ours on load, lossless): the
+        // packed NVFP4 matvec on CPU / CUDA / MLX. A type-40 tensor's `.scale` companion is
+        // applied by the model that reads it (`inkling_arch`).
+        // Type 40 where the CPU runs it: as stored (`Nvfp4GgmlRaw`, a view of the mapping —
+        // re-laid, each was an owned copy: 3.6 GiB of Inkling-2-Mini UD-IQ3_XXS).
+        GgmlType::Nvfp4Ggml if (w8a8_cpu || !fits_in_l3) && !relay_for_gpu => Dtype::Nvfp4GgmlRaw,
+        GgmlType::Nvfp4 | GgmlType::Nvfp4Ggml if w8a8_cpu || !fits_in_l3 => Dtype::Nvfp4Raw,
         other => {
             // Every raw-passthrough quant above accepts big tensors, so a
             // BIG tensor can only land here when its GGUF type has no raw
@@ -3337,15 +3619,18 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     // first: that one was a second allocation per tensor, dropped once permuted but
     // left resident (Llama-3.2-3B: q / k are ~200 MiB).
     let t = if qk_unpermute && rustllama_tensor::raw_passthrough_source(target).is_some() {
-        Tensor::from_gguf_borrowed(gguf, name, target, gguf.mmap_backing())?
+        Tensor::from_gguf_borrowed(gguf, name, target)?
     } else if !qk_unpermute
         && zerocopy_weights_enabled()
-        && rustllama_tensor::raw_passthrough_source(target).is_some()
+        // Only the file's own layout borrows: a re-laid type (ids 39, 40, 42) is copied.
+        && rustllama_tensor::raw_passthrough_source(target).is_some_and(|src| {
+            gguf.tensor(name).is_some_and(|i| i.dtype == src)
+        })
     {
         let bytes = gguf.tensor(name).map(|i| i.byte_size).unwrap_or(0);
         ZEROCOPY_BORROWED_TENSORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ZEROCOPY_BORROWED_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        Tensor::from_gguf_borrowed(gguf, name, target, gguf.mmap_backing())?
+        Tensor::from_gguf_borrowed(gguf, name, target)?
     } else {
         Tensor::from_gguf(gguf, name, target)?
     };
@@ -3356,13 +3641,11 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
                 "attn_q / attn_k rows a multiple of head_dim (RoPE reorder)",
             )));
         }
-        return t
-            .permute_rows(&qk_half_split_perm(rows, qk_hd))
-            .ok_or_else(|| {
-                LlamaLoadError::Config(ConfigError::Missing(
-                    "attn_q / attn_k rows of equal byte size (RoPE reorder)",
-                ))
-            });
+        return t.permute_rows(&qk_scope_perm(rows, qk_hd)).ok_or_else(|| {
+            LlamaLoadError::Config(ConfigError::Missing(
+                "attn_q / attn_k rows of equal byte size (RoPE reorder)",
+            ))
+        });
     }
     Ok(t)
 }
@@ -3468,7 +3751,7 @@ fn qk_unpermute_vec(name: &str, v: Vec<f32>) -> Vec<f32> {
     if hd == 0 || !is_qk_rope_tensor(name) || !v.len().is_multiple_of(hd) {
         return v;
     }
-    qk_half_split_perm(v.len(), hd)
+    qk_scope_perm(v.len(), hd)
         .into_iter()
         .map(|p| v[p])
         .collect()
@@ -4145,6 +4428,9 @@ pub struct MlaKvCache {
     /// Per layer: decoupled-RoPE key slab, row-major
     /// `[max_ctx, qk_rope_head_dim]`.
     pub rope_key: Vec<Vec<f32>>,
+    /// Per layer: the DSA indexer's key slab `[max_ctx, dim]` (GLM-5.x), allocated by
+    /// the layer's first indexer write — empty on a layer without an indexer.
+    pub index_key: Vec<Vec<f32>>,
     pub kv_lora_rank: usize,
     pub qk_rope_head_dim: usize,
     pub max_ctx: usize,
@@ -4159,6 +4445,7 @@ impl MlaKvCache {
             rope_key: (0..n_layers)
                 .map(|_| vec![0.0f32; max_ctx * qk_rope_head_dim])
                 .collect(),
+            index_key: vec![Vec::new(); n_layers],
             kv_lora_rank,
             qk_rope_head_dim,
             max_ctx,
@@ -4169,7 +4456,7 @@ impl MlaKvCache {
     /// `approx_bytes` so the memory planner accounts the MLA slabs).
     pub fn approx_bytes(&self) -> usize {
         let per = |v: &Vec<Vec<f32>>| v.iter().map(|s| s.len() * 4).sum::<usize>();
-        per(&self.latent) + per(&self.rope_key)
+        per(&self.latent) + per(&self.rope_key) + per(&self.index_key)
     }
 }
 
@@ -5248,6 +5535,9 @@ impl KvCache {
                 s.fill(0.0);
             }
             for s in mla.rope_key.iter_mut() {
+                s.fill(0.0);
+            }
+            for s in mla.index_key.iter_mut() {
                 s.fill(0.0);
             }
         }
@@ -8054,6 +8344,115 @@ impl LlamaModel {
         (staged, pinned)
     }
 
+    /// Put the routed experts of every layer with `host[l]` on 2 MiB pages
+    /// ([`crate::huge_pages`]): the host-expert matvecs read every picked expert once a
+    /// token, and from 4 KiB file pages they stopped at ~28 GB/s on a 10-core Broadwell
+    /// whose 2 MiB pages read at ~44 (Qwen1.5-MoE, 9 host layers: decode 80 -> 90
+    /// tok/s). `in_place`: map the GGUF's own pages huge (no memory added). The tensors
+    /// that did not come up huge are copied into huge-page anonymous memory where
+    /// `copy_ok(their bytes)` agrees, and the layer's expert tensors and per-expert
+    /// views point at the copy. Call BEFORE [`LlamaModel::set_moe_host_experts`], which
+    /// registers and page-locks the experts by address (a copy page-locks where a
+    /// read-only file mapping cannot — GeForce — so prefill DMAs straight from it).
+    /// Only file-mapped experts are touched. Returns `(bytes mapped huge in place,
+    /// bytes copied)`.
+    pub fn huge_page_moe_host_experts(
+        &mut self,
+        host: &[bool],
+        in_place: bool,
+        copy_ok: &dyn Fn(u64) -> bool,
+    ) -> (usize, usize) {
+        let Some(blocks) = self.weights.moe_blocks.as_mut() else {
+            return (0, 0);
+        };
+        let is_host = |l: usize, b: &LlamaMoeBlockWeights| {
+            host.get(l).copied().unwrap_or(false)
+                && !b.gate_per_expert.is_empty()
+                && !b.up_per_expert.is_empty()
+                && !b.down_per_expert.is_empty()
+        };
+        // (layer, part 0..3 = gate / up / down, address, bytes) of each mapped tensor.
+        let mut parts: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (l, b) in blocks.iter().enumerate().filter(|(l, b)| is_host(*l, b)) {
+            for (i, t) in [&b.w_gate_exps, &b.w_up_exps, &b.w_down_exps]
+                .iter()
+                .enumerate()
+            {
+                if let Some((p, n)) = t.storage.mmap_borrowed_ptr_len() {
+                    parts.push((l, i, p as usize, n));
+                }
+            }
+        }
+        let huge = if in_place {
+            let ranges: Vec<(usize, usize)> = parts.iter().map(|p| (p.2, p.3)).collect();
+            crate::huge_pages::map_file_huge(&ranges)
+        } else {
+            vec![false; parts.len()]
+        };
+        let in_place_bytes: usize = parts
+            .iter()
+            .zip(&huge)
+            .filter(|(_, &h)| h)
+            .map(|(p, _)| p.3)
+            .sum();
+        let rest: Vec<(usize, usize)> = parts
+            .iter()
+            .zip(&huge)
+            .filter(|(_, &h)| !h)
+            .map(|(p, _)| (p.0, p.1))
+            .collect();
+        let rest_bytes: usize = parts
+            .iter()
+            .zip(&huge)
+            .filter(|(_, &h)| !h)
+            .map(|(p, _)| p.3)
+            .sum();
+        if rest.is_empty() || !copy_ok(rest_bytes as u64) {
+            return (in_place_bytes, 0);
+        }
+        let mut copied = 0;
+        for (l, b) in blocks.iter_mut().enumerate() {
+            if !rest.iter().any(|r| r.0 == l) {
+                continue;
+            }
+            let n = b
+                .gate_per_expert
+                .len()
+                .min(b.up_per_expert.len())
+                .min(b.down_per_expert.len());
+            // Each view's [d_out, d_in], before the parents change under them.
+            let dims = |v: &Tensor| (v.shape[0] as usize, v.shape[1] as usize);
+            let (g, u, d) = (
+                dims(&b.gate_per_expert[0]),
+                dims(&b.up_per_expert[0]),
+                dims(&b.down_per_expert[0]),
+            );
+            for (i, t) in [&mut b.w_gate_exps, &mut b.w_up_exps, &mut b.w_down_exps]
+                .into_iter()
+                .enumerate()
+            {
+                if rest.contains(&(l, i)) {
+                    let bytes = crate::huge_pages::huge_page_copy(t.storage.as_bytes());
+                    copied += bytes.len();
+                    t.storage = rustllama_tensor::Storage::CpuOwned(bytes);
+                }
+            }
+            b.gate_per_expert = (0..n)
+                .map(|e| crate::moe::expert_view(&b.w_gate_exps, e, g.0, g.1))
+                .collect();
+            b.up_per_expert = (0..n)
+                .map(|e| crate::moe::expert_view(&b.w_up_exps, e, u.0, u.1))
+                .collect();
+            b.down_per_expert = (0..n)
+                .map(|e| crate::moe::expert_view(&b.w_down_exps, e, d.0, d.1))
+                .collect();
+            // The expert pre-pin / readahead address the mapped ranges this layer no
+            // longer reads.
+            crate::accel::expert_registry_drop_layer(l as u32);
+        }
+        (in_place_bytes, copied)
+    }
+
     /// Whether the engine's MoE expert placement put this model on one CUDA GPU — every
     /// layer there — with `Some(n)` of its layers' routed experts in host memory.
     pub fn moe_expert_placement(&self) -> Option<usize> {
@@ -8989,6 +9388,10 @@ impl LlamaModel {
         let mut expert_logits = vec![0.0f32; n_experts.max(1)];
         let mut picks: Vec<(usize, f32)> = Vec::new();
         let mut had_buf: Vec<f32> = Vec::new();
+        // DSA (GLM-5.x): the positions the last indexer layer selected — a shared layer
+        // attends to these; `None` = every position.
+        let mut dsa_sel: Option<Vec<usize>> = None;
+        let mut ix_scratch = MlaIndexScratch::default();
 
         for (layer_idx, block) in blocks.iter().enumerate() {
             // 1. Pre-attention RMSNorm.
@@ -9039,6 +9442,26 @@ impl LlamaModel {
                     .copy_from_slice(&rope_pack);
             }
 
+            // 5b. DSA indexer: this layer's own selection; a shared layer keeps the last
+            // one; a layer with neither attends everywhere.
+            match (&block.indexer, mla.indexer.as_ref()) {
+                (Some(ix), Some(icfg)) => {
+                    dsa_sel = self.mla_index_select(
+                        ix,
+                        icfg,
+                        &q_lat_n[..q_lora],
+                        &h_norm,
+                        kv,
+                        layer_idx,
+                        cur_pos,
+                        use_tab.then_some(rope_tab.as_slice()),
+                        &mut ix_scratch,
+                    );
+                }
+                _ if block.shares_picks => {}
+                _ => dsa_sel = None,
+            }
+
             // 6. Attention over the cached latents → attn_out [n_heads * v_hd].
             {
                 let mla_kv = kv.mla.as_ref().unwrap();
@@ -9059,6 +9482,7 @@ impl LlamaModel {
                         kv_b_per_head,
                         kv_len,
                         scale,
+                        dsa_sel.as_deref(),
                     );
                 } else {
                     mla_attend_naive(
@@ -9075,6 +9499,7 @@ impl LlamaModel {
                         kv_b_per_head,
                         kv_len,
                         scale,
+                        dsa_sel.as_deref(),
                     );
                 }
             }
@@ -9127,20 +9552,30 @@ impl LlamaModel {
                     w_gate,
                     w_up,
                     w_down,
-                } => dense_ffn_one_into(
-                    w_gate,
-                    w_up,
-                    w_down,
-                    &h_norm,
-                    d,
-                    d_ff,
-                    &mut ffn_out,
-                    &mut gate_buf,
-                    &mut up_buf,
-                    &mut ff_buf,
-                    None,
-                    &mut had_buf,
-                ),
+                } => {
+                    // A MoE model's `d_ff` is its EXPERTS' width; its leading dense
+                    // layers have their own (GLM-4.7-Flash: 10240 vs 1536).
+                    let ff = w_gate.out_dim();
+                    for b in [&mut gate_buf, &mut up_buf, &mut ff_buf] {
+                        if b.len() < ff {
+                            b.resize(ff, 0.0);
+                        }
+                    }
+                    dense_ffn_one_into(
+                        w_gate,
+                        w_up,
+                        w_down,
+                        &h_norm,
+                        d,
+                        ff,
+                        &mut ffn_out,
+                        &mut gate_buf,
+                        &mut up_buf,
+                        &mut ff_buf,
+                        None,
+                        &mut had_buf,
+                    )
+                }
             }
             k::add_inplace_f32(&mut hidden, &ffn_out);
         }
@@ -9179,6 +9614,93 @@ impl LlamaModel {
         } else {
             k::rope_inplace_neox(buf, 1, qk_rope, pos, self.cfg.rope_theta);
         }
+    }
+
+    /// The DSA lightning indexer of one MLA layer at position `pos` (GLM-5.x, HF
+    /// `GlmMoeDsaIndexer`): stores this position's key and returns the `top_k` positions
+    /// of `0..=pos` it scores highest (ascending), or `None` while `pos + 1 <= top_k` (all
+    /// of them). `score[t] = Σ_h w_h · relu(q_h · k_t) / sqrt(heads · dim)`, `w = proj(x)`,
+    /// `q_h` off the normed Q latent, `k = LayerNorm(attn_k(x))`, both rotated on their
+    /// first `qk_rope_head_dim` dims. The reference's Hadamard rotation of q and k is
+    /// orthogonal (q · k unchanged) and its FP8 rounding a precision trade, so neither is
+    /// done here. No YaRN model carries an indexer: the rotation has no mscale.
+    #[allow(clippy::too_many_arguments)]
+    fn mla_index_select(
+        &self,
+        ix: &MlaIndexerWeights,
+        icfg: &crate::llama_config::MlaIndexerConfig,
+        q_lat: &[f32],
+        h_norm: &[f32],
+        kv: &mut KvCache,
+        layer: usize,
+        pos: usize,
+        rope_tab: Option<&[f32]>,
+        s: &mut MlaIndexScratch,
+    ) -> Option<Vec<usize>> {
+        let (nh, dim, d) = (icfg.heads, icfg.dim, self.cfg.d_model);
+        let rd = self.cfg.mla.as_ref().map_or(0, |m| m.qk_rope_head_dim);
+        let (use_tab, tab) = (rope_tab.is_some(), rope_tab.unwrap_or(&[]));
+        s.q.resize(nh * dim, 0.0);
+        s.k.resize(dim, 0.0);
+        matvec_tensor_dispatch(&ix.w_q_b, q_lat, &mut s.q, nh * dim, q_lat.len());
+        matvec_tensor_dispatch(&ix.w_k, h_norm, &mut s.k, dim, d);
+        crate::bert_arch::layer_norm_with_bias(&mut s.k, &ix.k_norm, &ix.k_norm_bias, 1e-6);
+        if rd > 0 {
+            for q in s.q.chunks_exact_mut(dim) {
+                self.mla_rope(&mut q[..rd], rd, pos as u32, use_tab, tab);
+            }
+            self.mla_rope(&mut s.k[..rd], rd, pos as u32, use_tab, tab);
+        }
+        let mla_kv = kv.mla.as_mut().expect("MLA indexer without an MLA cache");
+        let slab = &mut mla_kv.index_key[layer];
+        if slab.len() != mla_kv.max_ctx * dim {
+            slab.resize(mla_kv.max_ctx * dim, 0.0);
+        }
+        slab[pos * dim..(pos + 1) * dim].copy_from_slice(&s.k);
+        let kv_len = pos + 1;
+        if kv_len <= icfg.top_k {
+            return None;
+        }
+        s.w.resize(nh, 0.0);
+        matvec_tensor_dispatch(&ix.w_proj, h_norm, &mut s.w, nh, d);
+        let scale = 1.0 / ((nh * dim) as f32).sqrt();
+        for w in s.w.iter_mut() {
+            *w *= scale;
+        }
+        s.scores.resize(kv_len, 0.0);
+        let (q, w, keys) = (&s.q, &s.w, &slab[..kv_len * dim]);
+        let score_span = |t0: usize, out: &mut [f32]| {
+            for (i, o) in out.iter_mut().enumerate() {
+                let key = &keys[(t0 + i) * dim..(t0 + i + 1) * dim];
+                *o = q
+                    .chunks_exact(dim)
+                    .zip(w)
+                    .map(|(qh, &wh)| {
+                        let dot: f32 = qh.iter().zip(key).map(|(a, b)| a * b).sum();
+                        wh * dot.max(0.0)
+                    })
+                    .sum();
+            }
+        };
+        const SPAN: usize = 512;
+        if kv_len >= 4 * SPAN && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            s.scores
+                .par_chunks_mut(SPAN)
+                .enumerate()
+                .for_each(|(c, out)| score_span(c * SPAN, out));
+        } else {
+            score_span(0, &mut s.scores);
+        }
+        // The top_k highest (ties to the earlier position), in position order.
+        let scores = &s.scores;
+        let mut order: Vec<usize> = (0..kv_len).collect();
+        order.select_nth_unstable_by(icfg.top_k - 1, |&a, &b| {
+            scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
+        });
+        order.truncate(icfg.top_k);
+        order.sort_unstable();
+        Some(order)
     }
 
     /// Phase 3.7b: single-token forward for hybrid attention+DeltaNet

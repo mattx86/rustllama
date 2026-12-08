@@ -3388,6 +3388,19 @@ fn gguf_has_ssm(model_path: &std::path::Path) -> bool {
 /// skip the MTP self-speculation stage on a model that can't do MTP (otherwise it
 /// loads the whole model just to report "not capable"). Delegates the hybrid
 /// check to [`gguf_is_hybrid`] so the two share one source of truth.
+/// True when the GGUF loads as a per-layer [`rustllama_models::gen_arch::SeqModel`]
+/// (Gemma, GLM 4.x, Qwen4, GLM-5.3-Flash, DeepSeek V4, Inkling, ...): its forward keeps
+/// its own f16 K/V and GPU plan and reads none of the engine-level knobs `tune --all`
+/// sweeps on a model (K/V dtype / layout, flash, batching, multi-GPU mode, the CUDA
+/// device-block A/Bs, speculative decoding) — so those stages measure nothing there, and
+/// the build-stamped CUDA perf verdicts would be banked from a model that never runs
+/// those blocks.
+fn gguf_is_seq_model(model_path: &std::path::Path) -> bool {
+    rustllama_gguf::Gguf::open(model_path)
+        .ok()
+        .is_some_and(|g| rustllama_models::gen_arch::seq_arch(&g).is_some())
+}
+
 fn gguf_supports_mtp(model_path: &std::path::Path) -> bool {
     if !gguf_is_hybrid(model_path) {
         return false;
@@ -10082,15 +10095,28 @@ fn cmd_tune_all(
     // subprocesses will. A failed peek (`None`) ⇒ don't gate (run every stage),
     // the safe fallback. Each gate's non-capable path persists nothing that
     // `is_untuned` (placement-keyed) reads, so a skip never re-triggers tuning.
-    let model_caps: Option<(bool, bool, bool)> = {
+    let model_caps: Option<(bool, bool, bool, bool)> = {
         let cfg = rustllama_config::load(config_path).unwrap_or_default();
         effective_model_path(model_override.clone(), &cfg, config_path)
             .ok()
-            .map(|p| (gguf_is_moe(&p), gguf_has_ssm(&p), gguf_supports_mtp(&p)))
+            .map(|p| {
+                (
+                    gguf_is_moe(&p),
+                    gguf_has_ssm(&p),
+                    gguf_supports_mtp(&p),
+                    gguf_is_seq_model(&p),
+                )
+            })
     };
     let cap_moe = model_caps.map_or(true, |c| c.0);
     let cap_ssm = model_caps.map_or(true, |c| c.1);
     let cap_mtp = model_caps.map_or(true, |c| c.2);
+    // A per-layer SeqModel: the model stages below whose knob its forward does not read
+    // are skipped (see `gguf_is_seq_model`); kernel verdicts, per-device perf,
+    // placement, threads, decision calibration and the host matvec crossovers still run.
+    let cap_seq = model_caps.is_some_and(|c| c.3);
+    const SEQ_SKIP: &str =
+        "(skipped: per-layer forward (gen_arch SeqModel) — it does not read this stage's knob)";
     let has_placement = match (cached.as_ref(), tune_model_key.as_ref()) {
         (Some(t), Some(k)) => t.placement.contains_key(k),
         _ => false,
@@ -10347,7 +10373,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 1d/10: dev-attn perf (A/B the #2 device-resident attention block, f32 KV)");
     println!("--------");
-    if skip(has_dev_attn) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_dev_attn) {
         println!("(skipped: dev-attn verdict already cached for this build)");
     } else {
         // Model-dependent f32-KV decode A/B; CUDA-only (the stage self-skips off
@@ -10367,7 +10395,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 1e/10: dev-prefill perf (A/B the device-resident prefill block, f32 KV)");
     println!("--------");
-    if skip(has_dev_prefill) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_dev_prefill) {
         println!("(skipped: dev-prefill verdict already cached for this build)");
     } else {
         // Model-dependent f32-KV prefill A/B; CUDA-only (the stage self-skips off
@@ -10389,7 +10419,9 @@ fn cmd_tune_all(
         "Stage 1e-c/10: prefill-step-graph perf (A/B the whole-step CUDA graph vs the eager block, f32 KV)"
     );
     println!("--------");
-    if skip(has_prefill_step_graph) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_prefill_step_graph) {
         println!("(skipped: prefill-step-graph verdict already cached for this build)");
     } else {
         // Device-vs-device f32-KV prefill A/B; CUDA-only (the stage self-skips off
@@ -10411,7 +10443,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 1e-b/10: kv-mirror-f16 perf (A/B the f16 KV mirror decode win, f32 KV)");
     println!("--------");
-    if skip(has_kv_mirror_f16) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_kv_mirror_f16) {
         println!("(skipped: kv-mirror-f16 verdict already cached for this build)");
     } else {
         // Model-dependent f32-KV-storage decode A/B; CUDA-only (the stage self-skips
@@ -10435,7 +10469,9 @@ fn cmd_tune_all(
         "Stage 1e-d/10: decode-pipeline perf (A/B the pipelined decode flash vs the base kernel, f32 KV)"
     );
     println!("--------");
-    if skip(has_decode_pipeline) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_decode_pipeline) {
         println!("(skipped: decode-pipeline verdict already cached for this build)");
     } else {
         // Whole-decode f32-KV A/B; CUDA-only (the stage self-skips off CUDA). Forces the
@@ -10460,7 +10496,9 @@ fn cmd_tune_all(
         "Stage 1e-e/10: decode-split-fused perf (A/B the split-KV fused decode flash vs the pipe kernel, f32 KV)"
     );
     println!("--------");
-    if skip(has_decode_split_fused) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_decode_split_fused) {
         println!("(skipped: decode-split-fused verdict already cached for this build)");
     } else {
         // Whole-decode f32-KV A/B; CUDA-only (the stage self-skips off CUDA). Forces the
@@ -10485,7 +10523,9 @@ fn cmd_tune_all(
         "Stage 1e-f/10: decode-flash-pipe4 perf (A/B float4+prefetch decode flash vs split-fused, f32 KV)"
     );
     println!("--------");
-    if skip(has_decode_flash_pipe4) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_decode_flash_pipe4) {
         println!("(skipped: decode-flash-pipe4 verdict already cached for this build)");
     } else {
         // Whole-decode f32-KV A/B; CUDA-only + head_dim % 128 == 0 (the stage self-skips
@@ -10510,7 +10550,9 @@ fn cmd_tune_all(
         "Stage 1e-g/10: q4k-direct perf (A/B fused direct-Q4_K MMQ vs the int8-repack MMQ by prefill ms)"
     );
     println!("--------");
-    if skip(has_q4k_direct) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_q4k_direct) {
         println!("(skipped: q4k-direct verdict already cached for this build)");
     } else {
         // End-to-end prefill A/B; CUDA-only (the stage self-skips off CUDA). Fresh load per
@@ -10532,7 +10574,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 1f/10: multi-gpu mode (A/B single / pipeline / tensor — fastest decode; SKIPs on <2 GPUs)");
     println!("--------");
-    if skip(has_multi_gpu) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_multi_gpu) {
         println!("(skipped: multi-GPU mode already cached)");
     } else {
         // Measured autotune: reload under each mode + bench. SKIPs internally on a
@@ -10561,7 +10605,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 2/10: kv_dtype  (coherence-first: smallest KV dtype whose decode matches F32)");
     println!("--------");
-    if skip(has_kv_dtype) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_kv_dtype) {
         println!("(skipped: kv_dtype winner already cached)");
     } else {
         // B3: a quick first-load sweep only needs the realistic winners, so trim
@@ -10602,7 +10648,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 2b/10: cacheblend  (smallest RAG-chunk recompute ratio that stays coherent)");
     println!("--------");
-    if skip(has_cacheblend) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_cacheblend) {
         println!("(skipped: cacheblend winner already cached)");
     } else {
         // Coherence-only (forces contiguous F32 KV internally); no decode
@@ -10622,7 +10670,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 3/10: flash_attention");
     println!("--------");
-    if skip(has_flash) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_flash) {
         println!("(skipped: flash_attention winner already cached)");
     } else {
         let args_3 = vec![
@@ -10648,7 +10698,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 4/10: kv_cache_layout");
     println!("--------");
-    if skip(has_kv_layout) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_kv_layout) {
         println!("(skipped: kv_cache_layout winner already cached)");
     } else {
         // Measure this A/B at a REPRESENTATIVE context, not the tiny default
@@ -10687,7 +10739,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 4b/10: batching (single-stream paged-vs-contiguous A/B — default-on guard)");
     println!("--------");
-    if skip(has_batching) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_batching) {
         println!("(skipped: batching winner already cached)");
     } else {
         // P9: measures single-stream prefill+decode tok/s on the paged
@@ -10763,7 +10817,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 5b/10: moe-vram-margin (promote the decode-optimal expert count to GPU)");
     println!("--------");
-    if !cap_moe {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if !cap_moe {
         println!("(skipped: model is dense — no MoE experts to promote to VRAM)");
     } else if skip(has_moe_vram_margin) {
         println!("(skipped: moe-vram-margin winner already cached)");
@@ -10793,7 +10849,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 6/10: batch_size");
     println!("--------");
-    if skip(has_batch_size) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_batch_size) {
         println!("(skipped: batch_size winner already cached)");
     } else {
         // `batch_candidates` / `batch_repeats` are already the effective
@@ -10859,7 +10917,9 @@ fn cmd_tune_all(
     // Tree spec needs a NextN head, so SKIP a non-MTP model cheaply (the stage
     // would self-SKIP after a full model load otherwise). Run FIRST: the Stage 9b
     // best-drafter sweep's Tree candidate reuses this winner.
-    if !cap_mtp {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if !cap_mtp {
         println!("(skipped: model has no NextN/MTP head — tree spec N/A)");
     } else if skip(has_tree_widths) {
         println!("(skipped: tree_widths winner already cached)");
@@ -10882,7 +10942,9 @@ fn cmd_tune_all(
     // model (one may beat classic even without a NextN head); the measurement's
     // own capability probes skip the Mtp/Tree candidates when there's no head.
     // Per-model winner (keyed by stem), so it runs once per distinct model.
-    if skip(has_spec_strategy) {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if skip(has_spec_strategy) {
         println!("(skipped: spec_strategy winner already cached for this model)");
     } else if let Err(e) = run_tune_stage_subprocess(
         config_path,
@@ -10898,7 +10960,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 10/10: chunked SSM prefill (prefill tok/s)");
     println!("--------");
-    if !cap_ssm {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if !cap_ssm {
         println!("(skipped: model has no SSM layers — chunked SSM prefill N/A)");
     } else if skip(has_ssm_prefill_chunked) {
         println!("(skipped: ssm_prefill_chunked winner already cached)");
@@ -10952,7 +11016,9 @@ fn cmd_tune_all(
     println!();
     println!("Stage 10c/10: DeltaNet prefill chunk length (prefill tok/s)");
     println!("--------");
-    if !cap_ssm {
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if !cap_ssm {
         println!("(skipped: model has no SSM layers — DeltaNet chunk length N/A)");
     } else if skip(has_ssm_chunk) {
         println!("(skipped: ssm_chunk winner already cached)");
@@ -13587,8 +13653,11 @@ fn models_rm(hub_ref_or_path: &str) -> anyhow::Result<()> {
     if !path.exists() {
         anyhow::bail!("not in cache: {}", path.display());
     }
-    std::fs::remove_file(&path)?;
-    println!("removed {}", path.display());
+    // A split model is every file of its set.
+    for p in rustllama_gguf::model_files(&path) {
+        std::fs::remove_file(&p)?;
+        println!("removed {}", p.display());
+    }
 
     // Clean up an empty owner__repo directory if applicable.
     if let Some(parent) = path.parent() {
@@ -13681,7 +13750,7 @@ fn models_inspect(path: &std::path::Path, list_tensors: bool, as_json: bool) -> 
         entry.0 += 1;
         entry.1 += t.byte_size;
     }
-    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let file_size = rustllama_gguf::model_file_bytes(path.as_ref());
 
     if as_json {
         let dtype_json: Vec<_> = dtype_counts
@@ -14000,16 +14069,27 @@ fn vram_capped_auto_ctx(
     };
     // Weight bytes of the models already loaded, shared tensors counted once.
     let earlier = rustllama_models::accel::loaded_weight_bytes();
-    let file_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let file_bytes = rustllama_gguf::model_file_bytes(model_path.as_ref());
     let shared = rustllama_models::accel::weights_shared_with_loaded(model_path).min(file_bytes);
     let new_weights = file_bytes - shared;
+    // A MoE model under the expert placement keeps the routed experts that do not fit
+    // in host memory: they do not bound the window (see `AutoCtxFit::max_ctx`). Without
+    // this, a model larger than the GPU always took the 2048-token floor.
+    let (expert_bytes, expert_layer_max) = if rustllama_engine::moe_expert_placement_applies() {
+        gguf_routed_expert_bytes(model_path)
+    } else {
+        (0, 0)
+    };
+    let flex = expert_bytes.min(new_weights);
     let fit = AutoCtxFit {
         n_layers: dims.n_layers,
         n_kv_heads: dims.n_kv_heads,
         head_dim: dims.head_dim,
         mirror_elem_bytes: rustllama_models::accel::kv_mirror_elem_bytes(dims.head_dim as usize)
             as u64,
-        device_weights: earlier + new_weights,
+        device_weights: earlier + new_weights - flex,
+        flex_weights: flex,
+        flex_stage: if flex > 0 { expert_layer_max } else { 0 },
         device_capacity: free + rustllama_models::accel::cuda_weight_cache_bytes(),
         host_weights: if rustllama_models::accel::zerocopy_weights() {
             0
@@ -14023,12 +14103,21 @@ fn vram_capped_auto_ctx(
     if resolved_ctx <= ctx_cap {
         return (resolved_ctx, None);
     }
+    let experts = if flex > 0 {
+        format!(
+            ", plus ~{} of routed experts that the GPU shares with the window (half each at \
+             most; the rest stay in host memory)",
+            human_bytes(flex)
+        )
+    } else {
+        String::new()
+    };
     let note = format!(
         "auto ctx {resolved_ctx} → {ctx_cap}: per 1K ctx tokens the device KV mirror ({} layers, \
          {}-bit) takes ~{} of VRAM and the host KV cache ~{} of RAM; with ~{} of weights to hold \
-         ({} shared with loaded models) on a GPU with ~{} available, {resolved_ctx} ctx does not \
-         fit. Set [inference].ctx_size explicitly to override, or use multi-GPU to serve the \
-         full trained window across both GPUs.",
+         ({} shared with loaded models){experts} on a GPU with ~{} available, {resolved_ctx} ctx \
+         does not fit. Set [inference].ctx_size explicitly to override, or use multi-GPU to serve \
+         the full trained window across both GPUs.",
         dims.n_layers,
         fit.mirror_elem_bytes * 8,
         human_bytes(fit.vram_per_ctx() * 1024),
@@ -14038,6 +14127,32 @@ fn vram_capped_auto_ctx(
         human_bytes(fit.device_capacity),
     );
     (ctx_cap, Some(note))
+}
+
+/// A GGUF's routed MoE expert bytes (`*_exps` tensors): `(total, largest layer's)`;
+/// `(0, 0)` for a dense model or an unreadable file. The largest layer is the staging
+/// buffer the expert placement holds once a layer's experts stay on the host.
+fn gguf_routed_expert_bytes(path: &std::path::Path) -> (u64, u64) {
+    let Ok(gguf) = rustllama_gguf::Gguf::open(path) else {
+        return (0, 0);
+    };
+    let mut per_layer: std::collections::BTreeMap<u32, u64> = Default::default();
+    for t in gguf.tensors() {
+        if !t.name.contains("_exps") {
+            continue;
+        }
+        let layer = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(u32::MAX);
+        *per_layer.entry(layer).or_default() += t.byte_size;
+    }
+    (
+        per_layer.values().sum(),
+        per_layer.values().copied().max().unwrap_or(0),
+    )
 }
 
 /// The AUTO-context fit off CUDA, where every K/V copy lives in system RAM: the host cache,
@@ -14059,7 +14174,7 @@ fn host_memory_capped_auto_ctx(
     if avail == u64::MAX {
         return (resolved_ctx, None);
     }
-    let file_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let file_bytes = rustllama_gguf::model_file_bytes(model_path.as_ref());
     let shared_gpu = rustllama_models::accel::unified_memory_gpu_active();
     let host_weights = if rustllama_models::accel::zerocopy_weights() {
         0
@@ -14113,8 +14228,15 @@ struct AutoCtxFit {
     head_dim: u32,
     /// Device KV mirror element size: 2 (f16) or 4 (f32).
     mirror_elem_bytes: u64,
-    /// Weight bytes the device must hold: this model's unshared bytes + earlier models'.
+    /// Weight bytes the device must hold: this model's unshared bytes + earlier models'
+    /// (without `flex_weights`).
     device_weights: u64,
+    /// Routed MoE expert bytes that need not be on the device: under the MoE expert
+    /// placement the experts that do not fit stay in host memory (0 otherwise).
+    flex_weights: u64,
+    /// The staging buffer host-expert layers stream through (one layer's experts), held
+    /// once any expert stays on the host.
+    flex_stage: u64,
     /// Device memory available to this process: free + what it already holds in weights.
     device_capacity: u64,
     /// Private host RAM this model's weights will take (0 when mapped from the file).
@@ -14147,10 +14269,17 @@ impl AutoCtxFit {
         if vram == 0 {
             return u32::MAX;
         }
-        let budget = (((self.device_capacity as f64) * 0.95) as u64)
-            .saturating_sub(self.device_weights)
-            .saturating_sub(Self::OVERHEAD);
-        let by_vram = budget / vram;
+        let room = ((self.device_capacity as f64) * 0.95) as u64;
+        let fixed = self.device_weights.saturating_add(Self::OVERHEAD);
+        let mut by_vram = room.saturating_sub(fixed.saturating_add(self.flex_weights)) / vram;
+        if self.flex_weights > 0 {
+            // MoE expert placement: the experts that do not fit stay in host memory, so
+            // they do not bound the window. It takes at most half of the room left after
+            // the other weights and the staging buffer — the GPU-resident experts keep the
+            // rest — so a long trained window never puts every expert on the CPU.
+            by_vram =
+                by_vram.max(room.saturating_sub(fixed.saturating_add(self.flex_stage)) / 2 / vram);
+        }
         let by_ram = if self.host_avail == u64::MAX {
             u64::MAX
         } else {
@@ -14182,7 +14311,7 @@ fn pp_window_ctx_estimate(
     for i in 0..n as u32 {
         agg_free += rustllama_runtime::gpu_detect::nvidia_free_vram_bytes(i)?;
     }
-    let weights = (std::fs::metadata(model_path).ok()?.len() as f64 * 1.1) as u64;
+    let weights = (rustllama_gguf::model_file_bytes(model_path.as_ref()) as f64 * 1.1) as u64;
     const PER_GPU_RESERVE: u64 = 512 << 20;
     let budget = (((agg_free as f64) * 0.80) as u64)
         .saturating_sub(PER_GPU_RESERVE * n as u64)
@@ -16034,6 +16163,8 @@ mod tests {
             head_dim: 128,
             mirror_elem_bytes: 2,
             device_weights: 2500 << 20,
+            flex_weights: 0,
+            flex_stage: 0,
             device_capacity: 7900 << 20,
             host_weights: 0,
             host_avail: u64::MAX,
@@ -16104,5 +16235,45 @@ mod tests {
             ..base
         };
         assert_eq!(no_kv.max_ctx(), u32::MAX);
+    }
+
+    /// Under the MoE expert placement the routed experts that do not fit stay in host
+    /// memory: a model larger than the GPU is bounded by its other weights, and the
+    /// window takes at most half of what is left, not the 2048-token floor.
+    #[test]
+    fn auto_ctx_fit_moe_experts_flex_to_host() {
+        // Qwen1.5-MoE-like (24 layers, 16 KV heads, head_dim 128, f16 mirror):
+        // 196608 bytes a token.
+        let moe = AutoCtxFit {
+            n_layers: 24,
+            n_kv_heads: 16,
+            head_dim: 128,
+            mirror_elem_bytes: 2,
+            device_weights: 1000 << 20,
+            flex_weights: 7900 << 20,
+            flex_stage: 260 << 20,
+            device_capacity: 8000 << 20,
+            host_weights: 0,
+            host_avail: u64::MAX,
+            host_bytes_per_32: 128,
+        };
+        assert_eq!(moe.vram_per_ctx(), 196_608);
+        // Counted as device weights, the experts overflow the GPU: the floor.
+        let rigid = AutoCtxFit {
+            device_weights: 8900 << 20,
+            flex_weights: 0,
+            flex_stage: 0,
+            ..moe
+        };
+        assert_eq!(rigid.max_ctx(), 2_048);
+        // (8000 * 0.95 - 1000 - 1536 - 260) MiB / 2 / 196608 B = 12810 -> 12800.
+        assert_eq!(moe.max_ctx(), 12_800);
+        // Experts that all fit beside a larger window: the whole-model fit wins,
+        // (7600 - 1000 - 1536 - 1000) MiB / 196608 B = 21674 -> 21504.
+        let fits = AutoCtxFit {
+            flex_weights: 1000 << 20,
+            ..moe
+        };
+        assert_eq!(fits.max_ctx(), 21_504);
     }
 }
