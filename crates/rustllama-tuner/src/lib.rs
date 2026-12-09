@@ -239,6 +239,23 @@ pub const VERDICT_GEMM_MOE_DOWN_W8A8: &str = "gemm:moe_down_w8a8";
 /// launches' tiles), exactly as the host counting sort orders them. Backs
 /// `moe_dev_sort_enabled`.
 pub const VERDICT_MOE_DEV_SORT: &str = "moe:dev_sort";
+/// The 512-wide f16-mirror prefill attention (Gemma 4's global layers) on tensor cores —
+/// fp16 Q and P, graded like `attn:prefill_tc_f16kv` against the CPU flash prefill — AND
+/// faster than the CUDA-core GQA-shared kernel at a 512-token prefill. Backs
+/// `attn_wide_tc_enabled`.
+pub const VERDICT_ATTN_WIDE_TC: &str = "attn:rows_f16_wide_tc";
+/// The CUDA hybrid forward's chunked gated delta rule (prefill): matches the per-row kernel
+/// to float order AND is faster at a 512-row prefill.
+pub const VERDICT_HYB_DELTA_CHUNKED: &str = "hyb:delta_chunked";
+/// The CUDA hybrid forward's per-row delta rule as a state column a thread (rows staged
+/// through shared memory, no per-row barrier): matches the multi-warp kernel to float order
+/// AND is faster at a 512-row prefill. Backs `hyb_delta_col_enabled`.
+pub const VERDICT_HYB_DELTA_COL: &str = "hyb:delta_col";
+/// The SYCL hybrid (qwen35) device forward's own kernels (conv + SiLU, the delta rule a row
+/// at a time and chunked, the gated norm, the attention's q / k / v post and output gate)
+/// match a CPU reference of the host forward's arithmetic. Backs `sycl_hyb_enabled` (with
+/// the decode / prefill blocks' verdicts, whose matvecs, GEMMs and flash kernels it runs).
+pub const VERDICT_HYB_DEV_SYCL: &str = "hyb:dev_sycl";
 /// Q4_K prefill GEMM via int8 tensor cores (W8A8, LOSSY). Backs `q4k_w8a8_tc`,
 /// wired onto the batched/prefill CUDA path ABOVE the bit-exact f32 GEMM (it is
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.

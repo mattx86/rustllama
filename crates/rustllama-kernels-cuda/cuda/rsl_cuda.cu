@@ -550,213 +550,6 @@ extern "C" int rsl_cuda_matvec_f32(const float *W, const float *x, float *out,
     return err == cudaSuccess ? 0 : -3;
 }
 
-// ---- P17: Gated-DeltaNet chunked-prefill recurrence (host-copy, f32) -------
-// WRITE-BLIND CUDA mirror of the SYCL `rsl_delta_net_chunk_f32_usm` + the CPU
-// reference `delta_rule_prefill_chunked_with_chunk`, batched over all V-heads.
-// Phase 1 builds every (head,chunk) plan in parallel (one thread per pair, state-
-// independent O(L²) operators); phase 2 threads the recurrent state serially
-// through the chunk boundaries (one thread per head). Numerically equivalent to
-// the per-token scan within f32 tolerance (≈1e-3). Validated vs the CPU chunked
-// reference by `doctor --cuda-parity ssm:delta_net` on the pod; dispatch is
-// verdict-gated + fail-closed. See the SYCL twin for the derivation + layouts.
-__global__ void delta_net_chunk_phase1_kernel(
-    const float *q, const float *k, const float *v, const float *g, const float *beta,
-    float *plans, int H, int T, int QK, int VD, int L0, int n_chunks) {
-    long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long total = (long long)H * n_chunks;
-    if (gid >= total) return;
-    int hh = (int)(gid / n_chunks);
-    int cc = (int)(gid % n_chunks);
-    int start = cc * L0;
-    if (start >= T) return;
-    int len = min(start + L0, T) - start;
-
-    const float *qh = q + (size_t)hh * T * QK;
-    const float *kh = k + (size_t)hh * T * QK;
-    const float *vh = v + (size_t)hh * T * VD;
-    const float *gh = g + (size_t)hh * T;
-    const float *bh = beta + (size_t)hh * T;
-
-    size_t off_ulocal = (size_t)L0;
-    size_t off_w = off_ulocal + (size_t)L0 * VD;
-    size_t off_ointra = off_w + (size_t)L0 * QK;
-    size_t off_bw = off_ointra + (size_t)L0 * VD;
-    size_t off_qg = off_bw + (size_t)L0 * QK;
-    size_t off_kd = off_qg + (size_t)L0 * QK;
-    size_t off_lastdec = off_kd + (size_t)L0 * QK;
-    size_t plan_stride = off_lastdec + 1;
-
-    float *P = plans + ((size_t)hh * n_chunks + cc) * plan_stride;
-    float *cg = P; // off_cg == 0
-    float *u_local = P + off_ulocal;
-    float *w = P + off_w;
-    float *o_intra = P + off_ointra;
-    float *bw = P + off_bw;
-    float *qg = P + off_qg;
-    float *kd = P + off_kd;
-
-    float acc = 0.f;
-    for (int t = 0; t < len; ++t) { acc += gh[start + t]; cg[t] = acc; }
-    for (int t = 0; t < len; ++t) {
-        int gt = start + t; float bt = bh[gt];
-        for (int j = 0; j < VD; ++j) u_local[t*VD+j] = bt * vh[gt*VD+j];
-        float neg_bg = -bt * expf(cg[t]);
-        for (int i = 0; i < QK; ++i) w[t*QK+i] = neg_bg * kh[gt*QK+i];
-        for (int r = 0; r < t; ++r) {
-            int gr = start + r;
-            float kk = 0.f;
-            for (int i = 0; i < QK; ++i) kk += kh[gt*QK+i]*kh[gr*QK+i];
-            float coeff = bt * expf(cg[t]-cg[r]) * kk;
-            if (coeff != 0.f) {
-                for (int j = 0; j < VD; ++j) u_local[t*VD+j] -= coeff*u_local[r*VD+j];
-                for (int i = 0; i < QK; ++i) w[t*QK+i] -= coeff*w[r*QK+i];
-            }
-        }
-    }
-    for (int idx = 0; idx < len*VD; ++idx) o_intra[idx] = 0.f;
-    for (int idx = 0; idx < len*QK; ++idx) bw[idx] = 0.f;
-    for (int t = 0; t < len; ++t) {
-        int gt = start + t;
-        for (int r = 0; r <= t; ++r) {
-            int gr = start + r;
-            float kq = 0.f;
-            for (int i = 0; i < QK; ++i) kq += qh[gt*QK+i]*kh[gr*QK+i];
-            float b = expf(cg[t]-cg[r]) * kq;
-            if (b != 0.f) {
-                for (int j = 0; j < VD; ++j) o_intra[t*VD+j] += b*u_local[r*VD+j];
-                for (int i = 0; i < QK; ++i) bw[t*QK+i] += b*w[r*QK+i];
-            }
-        }
-    }
-    float cg_last = cg[len-1];
-    for (int t = 0; t < len; ++t) {
-        int gt = start + t;
-        float eg = expf(cg[t]);
-        float ekd = expf(cg_last - cg[t]);
-        for (int i = 0; i < QK; ++i) {
-            qg[t*QK+i] = eg * qh[gt*QK+i];
-            kd[t*QK+i] = ekd * kh[gt*QK+i];
-        }
-    }
-    P[off_lastdec] = expf(cg_last);
-}
-
-__global__ void delta_net_chunk_phase2_kernel(
-    float *state, float *out, const float *plans, float *fold,
-    int H, int T, int QK, int VD, int L0, int n_chunks) {
-    int hh = blockIdx.x * blockDim.x + threadIdx.x;
-    if (hh >= H) return;
-    size_t off_ulocal = (size_t)L0;
-    size_t off_w = off_ulocal + (size_t)L0 * VD;
-    size_t off_ointra = off_w + (size_t)L0 * QK;
-    size_t off_bw = off_ointra + (size_t)L0 * VD;
-    size_t off_qg = off_bw + (size_t)L0 * QK;
-    size_t off_kd = off_qg + (size_t)L0 * QK;
-    size_t off_lastdec = off_kd + (size_t)L0 * QK;
-    size_t plan_stride = off_lastdec + 1;
-    size_t fold_stride = (size_t)L0 * VD + 3u * (size_t)VD;
-
-    float *state_h = state + (size_t)hh * QK * VD;
-    float *out_h = out + (size_t)hh * T * VD;
-    float *F = fold + (size_t)hh * fold_stride;
-    float *u = F;
-    float *ws = F + (size_t)L0 * VD;
-    float *oiv = ws + VD;
-    float *ocv = oiv + VD;
-
-    for (int cc = 0; cc < n_chunks; ++cc) {
-        int start = cc * L0;
-        if (start >= T) break;
-        int len = min(start + L0, T) - start;
-        const float *P = plans + ((size_t)hh * n_chunks + cc) * plan_stride;
-        const float *u_local = P + off_ulocal;
-        const float *w = P + off_w;
-        const float *o_intra = P + off_ointra;
-        const float *bw = P + off_bw;
-        const float *qg = P + off_qg;
-        const float *kd = P + off_kd;
-        for (int t = 0; t < len; ++t) {
-            for (int j = 0; j < VD; ++j) { ws[j]=0.f; oiv[j]=0.f; ocv[j]=0.f; }
-            for (int i = 0; i < QK; ++i) {
-                float wi = w[t*QK+i], qi = qg[t*QK+i], bi = bw[t*QK+i];
-                const float *srow = state_h + (size_t)i*VD;
-                for (int j = 0; j < VD; ++j) {
-                    float sv = srow[j];
-                    ws[j] += wi*sv; oiv[j] += qi*sv; ocv[j] += bi*sv;
-                }
-            }
-            for (int j = 0; j < VD; ++j) {
-                float uj = u_local[t*VD+j] + ws[j];
-                u[t*VD+j] = uj;
-                out_h[(size_t)(start+t)*VD+j] = o_intra[t*VD+j] + ocv[j] + oiv[j];
-            }
-        }
-        float decay = P[off_lastdec];
-        for (int idx = 0; idx < QK*VD; ++idx) state_h[idx] *= decay;
-        for (int t = 0; t < len; ++t) {
-            for (int i = 0; i < QK; ++i) {
-                float ki = kd[t*QK+i];
-                if (ki != 0.f) {
-                    float *srow = state_h + (size_t)i*VD;
-                    for (int j = 0; j < VD; ++j) srow[j] += ki * u[t*VD+j];
-                }
-            }
-        }
-    }
-}
-
-extern "C" int rsl_cuda_delta_net_chunk_f32(
-    const float *q, const float *k, const float *v, const float *g, const float *beta,
-    float *state, float *out, int n_heads, int seq_len, int head_qk_dim,
-    int head_v_dim, int chunk_len) {
-    if (n_heads <= 0 || seq_len <= 0 || head_qk_dim <= 0 || head_v_dim <= 0) return -1;
-    int H = n_heads, T = seq_len, QK = head_qk_dim, VD = head_v_dim;
-    int L0 = (chunk_len <= 0) ? 64 : chunk_len;
-    int n_chunks = (T + L0 - 1) / L0;
-
-    size_t plan_stride = (size_t)L0 + 2u*(size_t)L0*VD + 4u*(size_t)L0*QK + 1u;
-    size_t fold_stride = (size_t)L0*VD + 3u*(size_t)VD;
-    size_t nq = (size_t)H*T*QK, nv = (size_t)H*T*VD, ng = (size_t)H*T, ns = (size_t)H*QK*VD;
-    size_t nplans = (size_t)H*n_chunks*plan_stride, nfold = (size_t)H*fold_stride;
-
-    float *dq=nullptr,*dk=nullptr,*dv=nullptr,*dg=nullptr,*db=nullptr,*ds=nullptr,
-          *dout=nullptr,*dplans=nullptr,*dfold=nullptr;
-    #define RSL_DN_FREE() do { \
-        if (dq) cudaFree(dq); if (dk) cudaFree(dk); if (dv) cudaFree(dv); \
-        if (dg) cudaFree(dg); if (db) cudaFree(db); if (ds) cudaFree(ds); \
-        if (dout) cudaFree(dout); if (dplans) cudaFree(dplans); if (dfold) cudaFree(dfold); \
-    } while (0)
-    if (cudaMalloc(&dq, nq*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&dk, nq*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&dv, nv*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&dg, ng*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&db, ng*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&ds, ns*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&dout, nv*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&dplans, nplans*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    if (cudaMalloc(&dfold, nfold*sizeof(float)) != cudaSuccess) { RSL_DN_FREE(); return -2; }
-    cudaMemcpy(dq, q, nq*sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dk, k, nq*sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dv, v, nv*sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dg, g, ng*sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(db, beta, ng*sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ds, state, ns*sizeof(float), cudaMemcpyHostToDevice);
-    long long p1 = (long long)H * n_chunks;
-    int threads = 64;
-    int grid1 = (int)((p1 + threads - 1) / threads);
-    delta_net_chunk_phase1_kernel<<<grid1, threads>>>(dq,dk,dv,dg,db, dplans, H,T,QK,VD,L0,n_chunks);
-    int grid2 = (H + threads - 1) / threads;
-    delta_net_chunk_phase2_kernel<<<grid2, threads>>>(ds, dout, dplans, dfold, H,T,QK,VD,L0,n_chunks);
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err == cudaSuccess) {
-        cudaMemcpy(out, dout, nv*sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(state, ds, ns*sizeof(float), cudaMemcpyDeviceToHost);
-    }
-    RSL_DN_FREE();
-    #undef RSL_DN_FREE
-    return err == cudaSuccess ? 0 : -3;
-}
-
 // ============================================================
 // Device-resident path: stream + device buffers + packed kernels
 // ============================================================
@@ -3096,10 +2889,14 @@ static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const 
 #define RSL_GEN_IQ2_S 12
 #define RSL_GEN_IQ1_S 13
 #define RSL_GEN_IQ1_M 14
-#define RSL_GEN_NFMT 15
+// GGUF type 40 NVFP4 kept as stored: 36-byte blocks of 64 weights — four E4M3 scales, then
+// four 8-byte runs of 16 E2M1 codes (byte j: weight j low nibble, j + 8 high). The family
+// walks K in 256-weight units, here four blocks (144 bytes).
+#define RSL_GEN_NVFP4G 15
+#define RSL_GEN_NFMT 16
 // Whether a format has only the W8A8 body.
 __host__ __device__ constexpr bool rsl_gen_w8only(int f) {
-    return f >= RSL_GEN_IQ3_XXS && f <= RSL_GEN_IQ1_M;
+    return f >= RSL_GEN_IQ3_XXS && f <= RSL_GEN_NVFP4G;
 }
 // Q5_K as a raw-block format of the int8 GEMMs' register-direct kernel only (RslW8Raw's K5;
 // rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format.
@@ -3124,6 +2921,7 @@ template <int FMT> struct RslGen {
                               : FMT == RSL_GEN_IQ2_S                        ? 82
                               : FMT == RSL_GEN_IQ1_S                        ? 50
                               : FMT == RSL_GEN_IQ1_M                        ? 56
+                              : FMT == RSL_GEN_NVFP4G                       ? 144
                                                                               : 84;
 };
 
@@ -3906,6 +3704,23 @@ __device__ __forceinline__ unsigned int rsl_ld16(const unsigned char *p) {
 __device__ __forceinline__ unsigned int rsl_ld32_a2(const unsigned char *p) {
     return rsl_ld16(p) | (rsl_ld16(p + 2) << 16);
 }
+// The doubled E2M1 values (2 x {0, 0.5, 1, 1.5, 2, 3, 4, 6}: the int8 {0, 1, 2, 3, 4, 6, 8,
+// 12}, codes 8..15 their negatives) of a word's eight nibbles: byte j's low nibble -> byte j
+// of `lo`, its high nibble -> byte j of `hi`. rsl_iq4_word's lookup over this codebook (each
+// half one byte permute, the code's top bit picking the half per byte).
+__device__ __forceinline__ void rsl_e2m1x2_word(unsigned int w, unsigned int &lo,
+                                                unsigned int &hi) {
+    const unsigned int s = w & 0x77777777u, s2 = s >> 16;
+    const unsigned int al = rsl_prmt(0x03020100u, 0x0C080604u, s);
+    const unsigned int ah = rsl_prmt(0xFDFEFF00u, 0xF4F8FAFCu, s);
+    const unsigned int bl = rsl_prmt(0x03020100u, 0x0C080604u, s2);
+    const unsigned int bh = rsl_prmt(0xFDFEFF00u, 0xF4F8FAFCu, s2);
+    const unsigned int ma = ((w >> 1) & 0x44444444u) | 0x32103210u, mb = ma >> 16;
+    const unsigned int a = rsl_prmt(al, ah, ma), b = rsl_prmt(bl, bh, mb);
+    lo = rsl_prmt(a, b, 0x6420u);
+    hi = rsl_prmt(a, b, 0x7531u);
+}
+__device__ __forceinline__ float rsl_e4m3_to_f32(unsigned char b);
 template <int FMT, int R>
 __device__ __forceinline__ void rsl_gen_rows_iq_w8(const unsigned char *wbase, size_t rstride,
                                                    int nrows, const signed char *xq,
@@ -3951,6 +3766,14 @@ __device__ __forceinline__ void rsl_gen_rows_iq_w8(const unsigned char *wbase, s
                 f0[r] = rsl_ld16(blk);
                 f1[r] = rsl_ld16(blk + 2 + 4 * ib + 2 * h);
                 f2[r] = rsl_ld16(blk + 34 + 2 * ib);
+                f3[r] = 0u;
+            } else if constexpr (FMT == RSL_GEN_NVFP4G) {
+                // four type-40 blocks: thread t takes block t / 4's run t % 4 (its 16 weights
+                // are elements 16t.. of the unit) — the run's E4M3 scale and its two code words
+                const unsigned char *b40 = blk + 36 * (t >> 2);
+                f0[r] = b40[t & 3];
+                f1[r] = *reinterpret_cast<const unsigned int *>(b40 + 4 + 8 * (t & 3));
+                f2[r] = *reinterpret_cast<const unsigned int *>(b40 + 8 + 8 * (t & 3));
                 f3[r] = 0u;
             } else {
                 // IQ1_M { qs[32], qh[16], scales 4 x u16 (3-bit scales; d in the top nibbles) }:
@@ -4011,6 +3834,17 @@ __device__ __forceinline__ void rsl_gen_rows_iq_w8(const unsigned char *wbase, s
                 I = rsl_iq1_dot8(tb[g1], pos, xv.z, xv.w, rsl_iq1_dot8(tb[g0], pos, xv.x, xv.y, 0));
                 mul = 2u * ((qh >> 12) & 7u) + 1u;
                 d = rsl_f16_bits_to_f32((unsigned short)f0[r]) * 0.125f;
+            } else if constexpr (FMT == RSL_GEN_NVFP4G) {
+                // word 0: weights 0..3 (low nibbles) and 8..11 (high); word 1: 4..7, 12..15
+                unsigned int l0, h0, l1, h1;
+                rsl_e2m1x2_word(f1[r], l0, h0);
+                rsl_e2m1x2_word(f2[r], l1, h1);
+                I = __dp4a((int)l0, xv.x, 0);
+                I = __dp4a((int)l1, xv.y, I);
+                I = __dp4a((int)h0, xv.z, I);
+                I = __dp4a((int)h1, xv.w, I);
+                mul = 1u;
+                d = rsl_e4m3_to_f32((unsigned char)f0[r]) * 0.5f; // the values are doubled
             } else {
                 const unsigned int qh = f3[r];
                 const unsigned int g0 = (f2[r] & 0xFFu) | ((qh & 7u) << 8);
@@ -4110,12 +3944,17 @@ matvec_gen_w8_kernel(const unsigned char *w, const signed char *xq, const float 
                      int M, int K, int accum) {
     __shared__ float part[R * 8];
     __shared__ unsigned int g3[RslGenTab<FMT>::N];
+    // grid.y: a token of a batched launch (rsl_gen_try_batched), its own activation and output
+    xq += (size_t)blockIdx.y * K;
+    xs += (size_t)blockIdx.y * (K / 128);
+    out += (size_t)blockIdx.y * M;
     const int row0 = blockIdx.x * R;
     const int nrows = min(R, M - row0);
     const int nw = blockDim.y;
     const int tid = threadIdx.y * 32 + threadIdx.x;
     if constexpr (FMT == RSL_GEN_IQ3_S) rsl_iq3s_grid_stage_raw(g3, tid, 32 * nw);
-    if constexpr (rsl_gen_w8only(FMT)) rsl_gen_tab_stage<FMT>(g3, tid, 32 * nw);
+    if constexpr (rsl_gen_w8only(FMT) && RslGenTab<FMT>::N > 1)
+        rsl_gen_tab_stage<FMT>(g3, tid, 32 * nw);
     const size_t rstride = (size_t)(K / 256) * RslGen<FMT>::BB;
     float acc[R];
     rsl_gen_rows_w8<FMT, R, T8>(w + (size_t)row0 * rstride, rstride, nrows, xq, xs, K, tid, nw,
@@ -4180,7 +4019,8 @@ matvec_gen_multi_kernel(RslMmvqMulti p, const float *x, int K, const signed char
         else
             rsl_iq3s_grid_stage_b7(g3, tid, 32 * nw);
     }
-    if constexpr (rsl_gen_w8only(FMT)) rsl_gen_tab_stage<FMT>(g3, tid, 32 * nw);
+    if constexpr (rsl_gen_w8only(FMT) && RslGenTab<FMT>::N > 1)
+        rsl_gen_tab_stage<FMT>(g3, tid, 32 * nw);
     const size_t rstride = (size_t)(K / RslGen<FMT>::QK) * RslGen<FMT>::BB;
     const int row0 = lb * R;
     const int nrows = min(R, m - row0);
@@ -4445,6 +4285,7 @@ static bool rsl_gen_multi_fmt(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigne
     case RSL_GEN_IQ2_S: CALL(RSL_GEN_IQ2_S); break;                                        \
     case RSL_GEN_IQ1_S: CALL(RSL_GEN_IQ1_S); break;                                        \
     case RSL_GEN_IQ1_M: CALL(RSL_GEN_IQ1_M); break;                                        \
+    case RSL_GEN_NVFP4G: CALL(RSL_GEN_NVFP4G); break;                                      \
     default: CALL(RSL_GEN_Q2_K); break;                                                    \
     }
 // Launch where the kernels apply (true; *rc the launch check), else nothing (false).
@@ -4459,6 +4300,44 @@ static bool rsl_gen_try(rsl_cuda_stream *s, int fmt, const void *w, const float 
 #undef RSL_GEN_L
     if (!launched) return false;
     *rc = rsl_cuda_check("rsl_cuda_matvec_gen_f32");
+    return true;
+}
+// A batched matvec (N tokens, out[n * M + m]) of an int8-only format through its W8A8 body:
+// every token's activation quantized in one launch, then the decode kernel with a token a
+// grid row — each token re-reads the weights (from L2 for an expert-sized matrix), where the
+// row-dot kernel ran a THREAD a row and token. Only where the body's verdict is on and no
+// raw-block GEMM takes the format (type-40 NVFP4: per-16 E4M3 scales). false = nothing
+// launched: the caller runs the row-dot kernel.
+template <int FMT>
+static void rsl_gen_w8_launch_batched(rsl_cuda_stream *s, const unsigned char *w, float *out,
+                                      int M, int K, int N) {
+    if constexpr (rsl_gen_w8only(FMT)) {
+        const dim3 b(32, (unsigned)rsl_gen_w8_nw(FMT, K));
+        const int RW = rsl_gen_w8_rows(false);
+        const unsigned g = (unsigned)((M + RW - 1) / RW);
+        for (int n0 = 0; n0 < N; n0 += 65535) {
+            const dim3 grid(g, (unsigned)min(N - n0, 65535));
+            const signed char *xq = s->q4k_act_xq + (size_t)n0 * K;
+            const float *xs = s->q4k_act_xs + (size_t)n0 * (K / 128);
+            float *o = out + (size_t)n0 * M;
+            if (RW == 4)
+                matvec_gen_w8_kernel<FMT, 4, false><<<grid, b, 0, s->stream>>>(w, xq, xs, o, M, K, 0);
+            else if (RW == 1)
+                matvec_gen_w8_kernel<FMT, 1, false><<<grid, b, 0, s->stream>>>(w, xq, xs, o, M, K, 0);
+            else
+                matvec_gen_w8_kernel<FMT, 2, false><<<grid, b, 0, s->stream>>>(w, xq, xs, o, M, K, 0);
+        }
+    }
+}
+static bool rsl_gen_try_batched(rsl_cuda_stream *s, int fmt, const void *w, const float *x,
+                                float *out, int M, int K, int N, int *rc) {
+    if (!s || !out || N < 1 || fmt != RSL_GEN_NVFP4G || !rsl_gen_w8(fmt) ||
+        !rsl_gen_ok(fmt, w, x, M, K) || (long long)N * K > 0x7FFFFF00LL)
+        return false;
+    cudaSetDevice(s->device);
+    if (!rsl_gen_w8_quant(s, x, N * K)) return false;
+    rsl_gen_w8_launch_batched<RSL_GEN_NVFP4G>(s, (const unsigned char *)w, out, M, K, N);
+    *rc = rsl_cuda_check("rsl_cuda_matvec_gen_w8_batched");
     return true;
 }
 // out += W·x (the FFN down's residual fold) through these kernels: 0 = done, 1 = not
@@ -5966,15 +5845,35 @@ static bool rsl_hyb_delta_mw_on() {
     return on != 0;
 }
 
+static bool rsl_hyb_delta_chunked(rsl_cuda_stream *s, const float *qkv, const float *alpha,
+                                  const float *beta, const float *ssm_a, const float *dt_bias,
+                                  float *S, float *o, int n, int n_v, int n_qk, int QK, int C,
+                                  int VD, float *scr, long long scr_floats, int *rc);
+static bool rsl_hyb_delta_col(rsl_cuda_stream *s, const float *qkv, const float *alpha,
+                              const float *beta, const float *ssm_a, const float *dt_bias,
+                              float *S, float *o, int n, int n_v, int n_qk, int QK, int C,
+                              int VD, int *rc);
+// `scr` (`scr_floats` of device scratch, may be null): the chunked form runs there where it
+// applies (rsl_cuda_hyb_delta_chunk_floats), else the per-row kernels.
 extern "C" int rsl_cuda_hyb_delta_rule(rsl_cuda_stream *s, const float *qkv, const float *alpha,
                                        const float *beta, const float *ssm_a,
                                        const float *dt_bias, float *S, float *o, int n, int n_v,
-                                       int n_qk, int QK, int C, int VD) {
+                                       int n_qk, int QK, int C, int VD, float *scr,
+                                       long long scr_floats) {
     if (!s || !qkv || !alpha || !beta || !ssm_a || !dt_bias || !S || !o || n <= 0 ||
         n_v <= 0 || n_qk <= 0 || (n_v % n_qk) != 0 || VD <= 0 || (VD % 32) != 0 ||
         C < 2 * n_qk * QK + n_v * VD)
         return -1;
     cudaSetDevice(s->device);
+    {
+        int rc = 0;
+        if (rsl_hyb_delta_chunked(s, qkv, alpha, beta, ssm_a, dt_bias, S, o, n, n_v, n_qk, QK, C,
+                                  VD, scr, scr_floats, &rc))
+            return rc;
+        if (rsl_hyb_delta_col(s, qkv, alpha, beta, ssm_a, dt_bias, S, o, n, n_v, n_qk, QK, C, VD,
+                              &rc))
+            return rc;
+    }
     const dim3 grid((unsigned)n_v, (unsigned)(VD / 32));
     if (rsl_hyb_delta_mw_on()) {
         switch (QK) {
@@ -6003,6 +5902,472 @@ extern "C" int rsl_cuda_hyb_delta_rule(rsl_cuda_stream *s, const float *qkv, con
         return -1;
     }
     return rsl_cuda_check("rsl_cuda_hyb_delta_rule");
+}
+
+// ---- The chunked delta rule (prefill) ----
+// The same recurrence over chunks of RSL_DR_L = 32 rows (the UT / WY form, as the CPU's
+// delta_rule_prefill_chunked). In a chunk, with Γ_i = Π_{s<=i} g_s counted from its first
+// row, A_ij = b_i (Γ_i/Γ_j) k_i·k_j (j < i), T = (I + A)^-1, Tb = T diag(b),
+// P_ij = (Γ_i/Γ_j) q_i·k_j (j <= i), Mb = P Tb and S0 the state entering the chunk:
+//   U  = Tb V - W S0,           W  = Tb diag(Γ) K      (the rows written into the state)
+//   O  = Q~ S0 + Mb V,          Q~ = diag(Γ) Q - Mb diag(Γ) K
+//   S1 = Γ_L S0 + K~^T U,       K~_j = (Γ_L/Γ_j) k_j
+// hyb_dr_prep_kernel computes W, Q~, K~, Tb, Mb and Γ_L for every (chunk, v head) at once;
+// hyb_dr_scan_kernel carries S over the chunks, a block a (v head, 32 state columns) — the
+// per-row kernel's ~2x the arithmetic, but as tiles: the per-row kernel waited on a barrier
+// and two reductions every row (Qwen 3.5 4B, 512 rows: 583 us a layer). Pad rows past `n`
+// (b = 0, g = 1, q = k = v = 0) add nothing. Float summation order only differs.
+#define RSL_DR_L 32
+template <int QK> struct RslDr {
+    static constexpr int L = RSL_DR_L;
+    // Per (chunk, v head): W^T [QK][L], Q~^T [QK][L], K~ [L][QK], Tb [L][L], Mb [L][L], Γ_L.
+    static constexpr int WT = 0, QT = QK * L, KD = 2 * QK * L, TB = 3 * QK * L,
+                         MB = 3 * QK * L + L * L, GE = 3 * QK * L + 2 * L * L,
+                         PER = 3 * QK * L + 2 * L * L + 4;
+};
+
+// Where the chunked delta rule reads and writes: element e of head h's row t at base +
+// head * hs + t * ts + e — q / k for key head h % n_qk, v / o for v head h — and alpha /
+// beta one float at base + h * a_hs + t * a_ts. RAW (ssm_a set; the hybrid forward's conv'd
+// rows): alpha / beta are the projections (decay exp(ssm_a softplus(alpha + dt_bias)), gate
+// sigmoid(beta)) and q / k are l2-normed here, q times 1/sqrt(QK). PRE (ssm_a null; the host
+// forward's head-major packing): alpha is the log decay, beta the gate, q / k normed already.
+struct RslDrIO {
+    const float *q, *k, *v, *alpha, *beta, *ssm_a, *dt_bias;
+    float *o;
+    long long qk_hs, qk_ts, v_hs, v_ts, a_hs, a_ts, o_hs, o_ts;
+    int n_qk;
+};
+
+template <int QK>
+__global__ void __launch_bounds__(128) hyb_dr_prep_kernel(const RslDrIO io,
+                                                          float *__restrict__ scr, int n,
+                                                          int n_v) {
+    using D = RslDr<QK>;
+    constexpr int L = D::L, NE = QK / 32;
+    const int c = blockIdx.x, h = blockIdx.y;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int kh = h % io.n_qk, r0 = c * L;
+    const int nr = min(L, n - r0);
+    const bool raw = io.ssm_a != nullptr;
+    __shared__ __align__(16) float ks[L][QK + 4]; // normalized k rows
+    __shared__ __align__(16) float qs[L][QK + 4]; // normalized, scaled q rows
+    __shared__ float A[L][L + 1];                 // A, then T, then Tb diag(Γ)
+    __shared__ float P[L][L + 1];                 // P, then Mb diag(Γ)
+    __shared__ float G[L], eg[L], bb[L];
+    float *out = scr + ((size_t)c * n_v + h) * D::PER;
+    if (w == 0) {
+        // log decay and gate a row (as the per-row kernels), then the inclusive scan
+        float lg = 0.0f, b = 0.0f;
+        if (lane < nr) {
+            const long long ai = (long long)h * io.a_hs + (long long)(r0 + lane) * io.a_ts;
+            if (raw) {
+                const float av = io.alpha[ai] + io.dt_bias[h];
+                const float sp =
+                    av > 20.0f ? av : (av < -20.0f ? expf(av) : logf(1.0f + expf(av)));
+                lg = io.ssm_a[h] * sp;
+                const float bv = io.beta[ai];
+                b = bv >= 0.0f ? 1.0f / (1.0f + expf(-bv)) : expf(bv) / (1.0f + expf(bv));
+            } else {
+                lg = io.alpha[ai];
+                b = io.beta[ai];
+            }
+        }
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float t = __shfl_up_sync(0xffffffffu, lg, off);
+            if (lane >= off) lg += t;
+        }
+        G[lane] = lg;
+        eg[lane] = expf(lg);
+        bb[lane] = b;
+    }
+    // q and k rows; RAW: l2-normed as the per-row kernels do (eps 1e-6, q times 1/sqrt(QK))
+    const float q_scale = 1.0f / sqrtf((float)QK);
+    for (int i = w; i < L; i += 4) {
+        float qv[NE], kv[NE], sq = 0.0f, sk = 0.0f;
+        const long long ro = (long long)kh * io.qk_hs + (long long)(r0 + min(i, nr - 1)) * io.qk_ts;
+#pragma unroll
+        for (int e = 0; e < NE; ++e) {
+            qv[e] = i < nr ? io.q[ro + lane + 32 * e] : 0.0f;
+            kv[e] = i < nr ? io.k[ro + lane + 32 * e] : 0.0f;
+            sq += qv[e] * qv[e];
+            sk += kv[e] * kv[e];
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            sk += __shfl_xor_sync(0xffffffffu, sk, off);
+        }
+        const float qi = raw ? 1.0f / sqrtf(sq + 1e-6f) * q_scale : 1.0f;
+        const float ki = raw ? 1.0f / sqrtf(sk + 1e-6f) : 1.0f;
+#pragma unroll
+        for (int e = 0; e < NE; ++e) {
+            qs[i][lane + 32 * e] = qv[e] * qi;
+            ks[i][lane + 32 * e] = kv[e] * ki;
+        }
+    }
+    __syncthreads();
+    // A and P: a thread 8 entries of each, row i = tid / 4, columns tid % 4 + 4 m
+    {
+        const int i = tid >> 2, j0 = tid & 3;
+        float ak[8], aq[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) ak[m] = aq[m] = 0.0f;
+#pragma unroll 2
+        for (int e = 0; e < QK; e += 4) {
+            const float4 ki4 = *reinterpret_cast<const float4 *>(&ks[i][e]);
+            const float4 qi4 = *reinterpret_cast<const float4 *>(&qs[i][e]);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const float4 kj = *reinterpret_cast<const float4 *>(&ks[j0 + 4 * m][e]);
+                ak[m] += ki4.x * kj.x + ki4.y * kj.y + ki4.z * kj.z + ki4.w * kj.w;
+                aq[m] += qi4.x * kj.x + qi4.y * kj.y + qi4.z * kj.z + qi4.w * kj.w;
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int j = j0 + 4 * m;
+            const float dec = expf(G[i] - G[j]);
+            A[i][j] = j < i ? bb[i] * dec * ak[m] : 0.0f;
+            P[i][j] = j <= i ? dec * aq[m] : 0.0f;
+        }
+    }
+    __syncthreads();
+    // T = (I + A)^-1 by forward substitution, lane c holding column c: T_ic = -Σ_{j<i}
+    // A_ij T_jc (T_cc = 1, T_jc = 0 for j < c).
+    if (w == 0) {
+        float t[L];
+#pragma unroll
+        for (int i = 0; i < L; ++i) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < i; ++j) acc += A[i][j] * t[j];
+            t[i] = i == lane ? 1.0f : (i < lane ? 0.0f : -acc);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < L; ++i) A[i][lane] = t[i];
+    }
+    __syncthreads();
+    // Mb = P T diag(b) and Tb = T diag(b) out; A, P become the W / Q~ coefficients
+    // Tb diag(Γ) and Mb diag(Γ).
+    {
+        const int i = tid >> 2, j0 = tid & 3;
+        float mt[8], tt[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int cc = j0 + 4 * m;
+            float acc = 0.0f;
+#pragma unroll 8
+            for (int j = 0; j < L; ++j) acc += P[i][j] * A[j][cc];
+            mt[m] = acc * bb[cc];
+            tt[m] = A[i][cc] * bb[cc];
+            out[D::TB + i * L + cc] = tt[m];
+            out[D::MB + i * L + cc] = mt[m];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int cc = j0 + 4 * m;
+            A[i][cc] = tt[m] * eg[cc];
+            P[i][cc] = mt[m] * eg[cc];
+        }
+    }
+    __syncthreads();
+    // W and Q~ (stored transposed): a thread a (column, matrix), k read from shared memory
+    // (a column of k in registers per thread spilled the kernel: 255 registers + 3.7 KB of
+    // stack)
+    for (int x = tid; x < 2 * QK; x += 128) {
+        const int e = x % QK;
+        const bool isq = x >= QK;
+        const float(*cm)[L + 1] = isq ? P : A;
+        float *dst = out + (isq ? D::QT : D::WT) + (size_t)e * L;
+        for (int i = 0; i < L; i += 4) {
+            float r4[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float a = 0.0f;
+                for (int j = 0; j <= i + r; ++j) a += cm[i + r][j] * ks[j][e];
+                r4[r] = isq ? eg[i + r] * qs[i + r][e] - a : a;
+            }
+            *reinterpret_cast<float4 *>(dst + i) = make_float4(r4[0], r4[1], r4[2], r4[3]);
+        }
+    }
+    // K~
+    const float gl = G[L - 1];
+    for (int idx = tid; idx < L * QK; idx += 128) {
+        const int j = idx / QK, e = idx % QK;
+        out[D::KD + idx] = expf(gl - G[j]) * ks[j][e];
+    }
+    if (tid == 0) out[D::GE] = expf(G[L - 1]);
+}
+
+// A block a (v head h, 32 state columns c0..): thread r < QK holds state row r of those
+// columns in registers, mirrored in shared memory for the chunk's products. A chunk:
+//   X = W S, Y = Q~ S          (64 x 32 outputs, a thread a 4x4 tile; W~^T / Q~^T from L1)
+//   U = Tb V - X, O = Y + Mb V (the W-row threads take U, the Q~-row threads O)
+//   S = Γ_L S + K~^T U         (thread r its row)
+template <int QK>
+__global__ void __launch_bounds__(QK) hyb_dr_scan_kernel(const RslDrIO io,
+                                                         const float *__restrict__ scr,
+                                                         float *__restrict__ S, int n, int n_v,
+                                                         int VD) {
+    using D = RslDr<QK>;
+    constexpr int L = D::L, VC = 32;
+    // 2L x VC outputs over QK threads in 4-column tiles: R rows a thread.
+    constexpr int R = (2 * L * VC) / (QK * 4);
+    static_assert(R == 4 || R == 8, "QK 128 or 64");
+    const int h = blockIdx.x, c0 = blockIdx.y * VC;
+    const int tid = threadIdx.x;
+    const float *vh = io.v + (long long)h * io.v_hs + c0;
+    float *oh = io.o + (long long)h * io.o_hs + c0;
+    __shared__ __align__(16) float Ss[QK][VC + 4];
+    __shared__ __align__(16) float Vs[L][VC + 4];
+    __shared__ __align__(16) float Us[L][VC + 4];
+    float s[VC];
+    float *Sh = S + ((size_t)h * QK + tid) * VD + c0;
+#pragma unroll
+    for (int j = 0; j < VC; j += 4) {
+        const float4 v4 = *reinterpret_cast<const float4 *>(Sh + j);
+        s[j] = v4.x;
+        s[j + 1] = v4.y;
+        s[j + 2] = v4.z;
+        s[j + 3] = v4.w;
+        *reinterpret_cast<float4 *>(&Ss[tid][j]) = v4;
+    }
+    // the output tile: columns cg*4.., rows rg*R.. of [W; Q~] (rows >= L are Q~'s)
+    const int cg = tid & 7, rg = tid >> 3;
+    const int row0 = rg * R;
+    const bool is_q = row0 >= L;
+    const int lr0 = is_q ? row0 - L : row0;
+    const int n_chunks = (n + L - 1) / L;
+    for (int c = 0; c < n_chunks; ++c) {
+        const float *pc = scr + ((size_t)c * n_v + h) * D::PER;
+        const int r0 = c * L, nr = min(L, n - r0);
+        // the chunk's v columns
+        for (int idx = tid; idx < L * (VC / 4); idx += QK) {
+            const int i = idx / (VC / 4), j4 = (idx % (VC / 4)) * 4;
+            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (i < nr)
+                v4 = *reinterpret_cast<const float4 *>(vh + (long long)(r0 + i) * io.v_ts + j4);
+            *reinterpret_cast<float4 *>(&Vs[i][j4]) = v4;
+        }
+        __syncthreads();
+        float acc[R][4];
+#pragma unroll
+        for (int a = 0; a < R; ++a)
+#pragma unroll
+            for (int b = 0; b < 4; ++b) acc[a][b] = 0.0f;
+        const float *mt = pc + (is_q ? D::QT : D::WT) + lr0;
+#pragma unroll 4
+        for (int r = 0; r < QK; ++r) {
+            const float4 s4 = *reinterpret_cast<const float4 *>(&Ss[r][cg * 4]);
+#pragma unroll
+            for (int a4 = 0; a4 < R; a4 += 4) {
+                const float4 m4 = __ldg(reinterpret_cast<const float4 *>(mt + (size_t)r * L + a4));
+                const float mv[4] = {m4.x, m4.y, m4.z, m4.w};
+#pragma unroll
+                for (int a = 0; a < 4; ++a) {
+                    acc[a4 + a][0] += mv[a] * s4.x;
+                    acc[a4 + a][1] += mv[a] * s4.y;
+                    acc[a4 + a][2] += mv[a] * s4.z;
+                    acc[a4 + a][3] += mv[a] * s4.w;
+                }
+            }
+        }
+        // + Tb V (negating X) or + Mb V
+        const float *cm = pc + (is_q ? D::MB : D::TB);
+#pragma unroll
+        for (int a = 0; a < R; ++a) {
+            const int i = lr0 + a;
+            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+            for (int j = 0; j <= i; ++j) {
+                const float cf = __ldg(cm + i * L + j);
+                const float4 v4 = *reinterpret_cast<const float4 *>(&Vs[j][cg * 4]);
+                t0 += cf * v4.x;
+                t1 += cf * v4.y;
+                t2 += cf * v4.z;
+                t3 += cf * v4.w;
+            }
+            if (is_q) {
+                if (i < nr)
+                    *reinterpret_cast<float4 *>(oh + (long long)(r0 + i) * io.o_ts + cg * 4) =
+                        make_float4(acc[a][0] + t0, acc[a][1] + t1, acc[a][2] + t2,
+                                    acc[a][3] + t3);
+            } else {
+                *reinterpret_cast<float4 *>(&Us[i][cg * 4]) =
+                    make_float4(t0 - acc[a][0], t1 - acc[a][1], t2 - acc[a][2], t3 - acc[a][3]);
+            }
+        }
+        __syncthreads();
+        // S = Γ_L S + K~^T U, row tid
+        const float ge = __ldg(pc + D::GE);
+#pragma unroll
+        for (int j = 0; j < VC; ++j) s[j] *= ge;
+        const float *kd = pc + D::KD + tid;
+#pragma unroll 4
+        for (int i = 0; i < L; ++i) {
+            const float kv = __ldg(kd + (size_t)i * QK);
+#pragma unroll
+            for (int j = 0; j < VC; j += 4) {
+                const float4 u4 = *reinterpret_cast<const float4 *>(&Us[i][j]);
+                s[j] += kv * u4.x;
+                s[j + 1] += kv * u4.y;
+                s[j + 2] += kv * u4.z;
+                s[j + 3] += kv * u4.w;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < VC; j += 4)
+            *reinterpret_cast<float4 *>(&Ss[tid][j]) = make_float4(s[j], s[j + 1], s[j + 2], s[j + 3]);
+        // (the next chunk's first barrier orders these stores before its reads)
+    }
+#pragma unroll
+    for (int j = 0; j < VC; j += 4)
+        *reinterpret_cast<float4 *>(Sh + j) = make_float4(s[j], s[j + 1], s[j + 2], s[j + 3]);
+}
+
+// The chunked delta rule: RUSTLLAMA_HYB_DELTA_CHUNK=0 off; accel pushes the
+// hyb:delta_chunked verdict (rsl_cuda_set_hyb_delta_chunk, -1 = the env default, on).
+static int g_hyb_delta_chunk = -1;
+extern "C" void rsl_cuda_set_hyb_delta_chunk(int v) { rsl_cfg_set(g_hyb_delta_chunk, v); }
+static bool rsl_hyb_delta_chunk_on() {
+    if (g_hyb_delta_chunk >= 0) return g_hyb_delta_chunk != 0;
+    static int e = -1;
+    if (e < 0) {
+        const char *s = std::getenv("RUSTLLAMA_HYB_DELTA_CHUNK");
+        e = (s && s[0] == '0') ? 0 : 1;
+    }
+    return e != 0;
+}
+// Rows from which the chunked form runs (RUSTLLAMA_HYB_DELTA_CHUNK_MIN, default 64).
+static int rsl_hyb_delta_chunk_min() {
+    static int m = -1;
+    if (m < 0) {
+        const char *s = std::getenv("RUSTLLAMA_HYB_DELTA_CHUNK_MIN");
+        const int v = s ? atoi(s) : 64;
+        m = v > 1 ? v : 1;
+    }
+    return m;
+}
+// Scratch floats the chunked form needs for `n` rows (0 where it does not apply).
+extern "C" long long rsl_cuda_hyb_delta_chunk_floats(int n, int n_v, int QK) {
+    if (n <= 0 || n_v <= 0 || (QK != 64 && QK != 128)) return 0;
+    const long long per = QK == 64 ? RslDr<64>::PER : RslDr<128>::PER;
+    return (long long)((n + RSL_DR_L - 1) / RSL_DR_L) * n_v * per;
+}
+static bool rsl_dr_al16(const void *p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; }
+// Both kernels over `n` rows of `n_v` heads on `st` (`scr` holding
+// rsl_cuda_hyb_delta_chunk_floats); false where the shapes do not fit (nothing launched).
+static bool rsl_dr_chunked_launch(cudaStream_t st, const RslDrIO &io, float *S, int n, int n_v,
+                                  int QK, int VD, float *scr) {
+    if (n <= 0 || n_v <= 0 || io.n_qk <= 0 || (QK != 64 && QK != 128) || VD <= 0 ||
+        (VD % 32) != 0 || !rsl_dr_al16(scr) || !rsl_dr_al16(S) || !rsl_dr_al16(io.v) ||
+        !rsl_dr_al16(io.o) || ((io.v_hs | io.v_ts | io.o_hs | io.o_ts) & 3) != 0)
+        return false;
+    const dim3 g1((unsigned)((n + RSL_DR_L - 1) / RSL_DR_L), (unsigned)n_v);
+    const dim3 g2((unsigned)n_v, (unsigned)(VD / 32));
+    if (QK == 128) {
+        hyb_dr_prep_kernel<128><<<g1, 128, 0, st>>>(io, scr, n, n_v);
+        hyb_dr_scan_kernel<128><<<g2, 128, 0, st>>>(io, scr, S, n, n_v, VD);
+    } else {
+        hyb_dr_prep_kernel<64><<<g1, 128, 0, st>>>(io, scr, n, n_v);
+        hyb_dr_scan_kernel<64><<<g2, 64, 0, st>>>(io, scr, S, n, n_v, VD);
+    }
+    return true;
+}
+// The hybrid forward's rows (RAW) where the chunked form applies and is on: true =
+// launched (`*rc` its status).
+static bool rsl_hyb_delta_chunked(rsl_cuda_stream *s, const float *qkv, const float *alpha,
+                                  const float *beta, const float *ssm_a, const float *dt_bias,
+                                  float *S, float *o, int n, int n_v, int n_qk, int QK, int C,
+                                  int VD, float *scr, long long scr_floats, int *rc) {
+    if (!scr || n < rsl_hyb_delta_chunk_min() || !rsl_hyb_delta_chunk_on() || (C % 4) != 0 ||
+        rsl_cuda_hyb_delta_chunk_floats(n, n_v, QK) > scr_floats)
+        return false;
+    const int qb = n_qk * QK;
+    RslDrIO io;
+    io.q = qkv;
+    io.k = qkv + qb;
+    io.v = qkv + 2 * qb;
+    io.alpha = alpha;
+    io.beta = beta;
+    io.ssm_a = ssm_a;
+    io.dt_bias = dt_bias;
+    io.o = o;
+    io.qk_hs = QK;
+    io.qk_ts = C;
+    io.v_hs = VD;
+    io.v_ts = C;
+    io.a_hs = 1;
+    io.a_ts = n_v;
+    io.o_hs = VD;
+    io.o_ts = (long long)n_v * VD;
+    io.n_qk = n_qk;
+    if (!rsl_dr_chunked_launch(s->stream, io, S, n, n_v, QK, VD, scr)) return false;
+    *rc = rsl_cuda_check("rsl_cuda_hyb_delta_rule_chunked");
+    return true;
+}
+
+// The host forward's chunked prefill (host copies, the PRE form): q / k head-major
+// `[H][T][QK]` normed (q scaled), v / out `[H][T][VD]`, g (log decay) / beta (the gate)
+// `[H][T]`, state `[H][QK][VD]` in and out. `chunk_len` is not read: the device chunks are
+// RSL_DR_L rows (the length only moves float rounding). QK 64 / 128, VD % 32 == 0, else -1.
+extern "C" int rsl_cuda_delta_net_chunk_f32(const float *q, const float *k, const float *v,
+                                            const float *g, const float *beta, float *state,
+                                            float *out, int n_heads, int seq_len,
+                                            int head_qk_dim, int head_v_dim, int chunk_len) {
+    (void)chunk_len;
+    const int H = n_heads, T = seq_len, QK = head_qk_dim, VD = head_v_dim;
+    if (H <= 0 || T <= 0 || (QK != 64 && QK != 128) || VD <= 0 || (VD % 32) != 0) return -1;
+    const size_t nq = (size_t)H * T * QK, nv = (size_t)H * T * VD, ng = (size_t)H * T,
+                 ns = (size_t)H * QK * VD,
+                 nscr = (size_t)rsl_cuda_hyb_delta_chunk_floats(T, H, QK);
+    float *buf = nullptr;
+    // q, k, v, out, g, beta, state, scratch: each a multiple of 4 floats past the first
+    // (16-byte aligned), as the kernels' float4 loads need.
+    const size_t a4 = 4, pq = (nq + 3) / a4 * a4, pv = (nv + 3) / a4 * a4,
+                 pg = (ng + 3) / a4 * a4, ps = (ns + 3) / a4 * a4;
+    const size_t total = 2 * pq + 2 * pv + 2 * pg + ps + nscr;
+    if (cudaMalloc(&buf, total * sizeof(float)) != cudaSuccess) return -2;
+    float *dq = buf, *dk = dq + pq, *dv = dk + pq, *dout = dv + pv, *dg = dout + pv,
+          *db = dg + pg, *ds = db + pg, *dscr = ds + ps;
+    cudaMemcpy(dq, q, nq * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, k, nq * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, v, nv * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, g, ng * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(db, beta, ng * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(ds, state, ns * sizeof(float), cudaMemcpyHostToDevice);
+    RslDrIO io;
+    io.q = dq;
+    io.k = dk;
+    io.v = dv;
+    io.alpha = dg;
+    io.beta = db;
+    io.ssm_a = nullptr;
+    io.dt_bias = nullptr;
+    io.o = dout;
+    io.qk_hs = (long long)T * QK;
+    io.qk_ts = QK;
+    io.v_hs = (long long)T * VD;
+    io.v_ts = VD;
+    io.a_hs = T;
+    io.a_ts = 1;
+    io.o_hs = (long long)T * VD;
+    io.o_ts = VD;
+    io.n_qk = H;
+    if (!rsl_dr_chunked_launch(0, io, ds, T, H, QK, VD, dscr)) {
+        cudaFree(buf);
+        return -1;
+    }
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err == cudaSuccess) {
+        cudaMemcpy(out, dout, nv * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(state, ds, ns * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    cudaFree(buf);
+    return err == cudaSuccess ? 0 : -3;
 }
 
 // o[r] = rmsnorm(o[r]) * w * silu(z[r]) over `rows` rows of `width` (the host's
@@ -8387,6 +8752,240 @@ template <int N> __device__ __forceinline__ void rsl_cp_async_wait() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 #endif
+}
+
+// ---- The delta rule a state column a few threads (prefill) ----
+// The per-row recurrence with each state column split over TPC lanes of one warp, each lane
+// holding QK / TPC of its rows in registers: a block TPC warps over (v head h, 32 columns),
+// a warp 32 / TPC columns. Rows come in chunks of RSL_DC_R through shared memory by
+// cp.async, double-buffered (the next chunk's copies fly while this chunk's rows run); a
+// chunk's q / k norms, decays and gates are computed by every warp at once before its rows;
+// a row is then two passes over the lane's registers reading broadcast float4s — D = s.k,
+// then s = g s + k u and o = s.q — the column's lanes summing their D and o partials by
+// XOR shuffles (a butterfly: every lane of a column gets the same bits, a + b = b + a), with
+// no barrier or global load inside it. A column a lane (s[128] for QK 128) left ptxas
+// spilling at 255 registers — 144 bytes of stack, every row through L1 — and ran no faster
+// than the MW kernel, which spends ~1 us a row on its block barrier, cross-warp sums and
+// global loads (Qwen 3.5 4B, 512 rows x 32 heads: ~560 us a layer). The same arithmetic but
+// where the decay is applied (D = g (s.k), the new state g s + k u in one FMA): float order
+// only. RUSTLLAMA_HYB_DELTA_COL=0 / the hyb:delta_col verdict; RUSTLLAMA_HYB_DELTA_COL_TPC
+// = 2 | 4 the lanes a column (default 4).
+#define RSL_DC_R 8
+__device__ __forceinline__ void rsl_cp_async_ca4(void *smem, const void *gmem) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const unsigned a = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(a), "l"(gmem) : "memory");
+#endif
+}
+template <int QK, int NC> struct RslDcSmem {
+    float kq[2][RSL_DC_R][2 * QK]; // a row's k, then q (raw; normed / scaled by the prep)
+    float v[2][RSL_DC_R][NC];      // the block's columns of v
+    float ab[2][RSL_DC_R][4];      // raw alpha, beta; then decay g, gate b
+};
+// Chunk c's rows into buffer `b` by the block's NT threads (rows past n - 1 repeat row n - 1:
+// valid, never used).
+template <int QK, int NC, int NT>
+__device__ __forceinline__ void rsl_dc_stage(RslDcSmem<QK, NC> &sm, int b, int c,
+                                             const float *qkv, const float *alpha,
+                                             const float *beta, int n, int n_v, int C, int kh,
+                                             int qb, int h, int VD, int j0, int tid) {
+    constexpr int R = RSL_DC_R, KQ4 = 2 * QK / 4, V4 = NC / 4;
+    for (int e = tid; e < R * KQ4; e += NT) {
+        const int r = e / KQ4, x = e % KQ4;
+        const float *row = qkv + (size_t)min(c * R + r, n - 1) * C;
+        const float *src =
+            x < QK / 4 ? row + qb + kh * QK + 4 * x : row + kh * QK + 4 * (x - QK / 4);
+        rsl_cp_async_cg16(&sm.kq[b][r][4 * x], src);
+    }
+    for (int e = tid; e < R * V4; e += NT) {
+        const int r = e / V4, x = e % V4;
+        rsl_cp_async_cg16(&sm.v[b][r][4 * x], qkv + (size_t)min(c * R + r, n - 1) * C + 2 * qb +
+                                                  (size_t)h * VD + j0 + 4 * x);
+    }
+    if (tid < 2 * R) {
+        const int r = tid >> 1;
+        const float *src = (tid & 1) ? beta : alpha;
+        rsl_cp_async_ca4(&sm.ab[b][r][tid & 1], src + (size_t)min(c * R + r, n - 1) * n_v + h);
+    }
+}
+template <int QK, int TPC>
+__global__ void __launch_bounds__(32 * TPC) hyb_delta_rule_col_kernel(
+    const float *__restrict__ qkv, const float *__restrict__ alpha,
+    const float *__restrict__ beta, const float *__restrict__ ssm_a,
+    const float *__restrict__ dt_bias, float *__restrict__ S, float *__restrict__ o, int n,
+    int n_v, int n_qk, int C, int VD) {
+    constexpr int R = RSL_DC_R, NW = TPC, NT = 32 * NW, NC = 32, NE = QK / 32;
+    constexpr int CPW = 32 / TPC, RT = QK / TPC; // columns a warp, state rows a lane
+    static_assert(RT % 8 == 0, "a lane's rows run as 8 accumulators");
+    __shared__ __align__(16) RslDcSmem<QK, NC> sm;
+    const int h = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int part = lane / CPW, col = w * CPW + lane % CPW;
+    const int j0 = blockIdx.y * NC;
+    const int kh = h % n_qk, qb = n_qk * QK;
+    const float a_h = ssm_a[h], dt = dt_bias[h];
+    const float q_scale = 1.0f / sqrtf((float)QK);
+    float *Sh = S + ((size_t)h * QK + (size_t)part * RT) * VD + j0 + col;
+    float s[RT];
+#pragma unroll
+    for (int i = 0; i < RT; ++i) s[i] = Sh[(size_t)i * VD];
+    float *oh = o + (size_t)h * VD + j0 + col;
+    const size_t ots = (size_t)n_v * VD;
+    const int nc = (n + R - 1) / R;
+    rsl_dc_stage<QK, NC, NT>(sm, 0, 0, qkv, alpha, beta, n, n_v, C, kh, qb, h, VD, j0, tid);
+    rsl_cp_async_commit();
+#pragma unroll 1
+    for (int c = 0; c < nc; ++c) {
+        const int b = c & 1;
+        // Chunk c landed for every thread, and chunk c - 1's rows are done everywhere (its
+        // buffer, b ^ 1, is free for chunk c + 1).
+        rsl_cp_async_wait<0>();
+        __syncthreads();
+        // The chunk's norms (as hyb_delta_rule_kernel: eps 1e-6, q times 1/sqrt(QK)), decays
+        // and gates, a row a warp.
+        for (int r = w; r < R; r += NW) {
+            float *kr = sm.kq[b][r], *qr = kr + QK;
+            float kv[NE], qv[NE], sk = 0.0f, sq = 0.0f;
+#pragma unroll
+            for (int e = 0; e < NE; ++e) {
+                kv[e] = kr[lane + 32 * e];
+                qv[e] = qr[lane + 32 * e];
+                sk += kv[e] * kv[e];
+                sq += qv[e] * qv[e];
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, off);
+                sk += __shfl_xor_sync(0xffffffffu, sk, off);
+            }
+            const float qi = 1.0f / sqrtf(sq + 1e-6f), ki = 1.0f / sqrtf(sk + 1e-6f);
+#pragma unroll
+            for (int e = 0; e < NE; ++e) {
+                kr[lane + 32 * e] = kv[e] * ki;
+                qr[lane + 32 * e] = qv[e] * qi * q_scale;
+            }
+            if (lane == 0) {
+                const float av = sm.ab[b][r][0] + dt, be = sm.ab[b][r][1];
+                const float sp =
+                    av > 20.0f ? av : (av < -20.0f ? expf(av) : logf(1.0f + expf(av)));
+                sm.ab[b][r][2] = expf(a_h * sp);
+                sm.ab[b][r][3] =
+                    be >= 0.0f ? 1.0f / (1.0f + expf(-be)) : expf(be) / (1.0f + expf(be));
+            }
+        }
+        __syncthreads();
+        if (c + 1 < nc)
+            rsl_dc_stage<QK, NC, NT>(sm, b ^ 1, c + 1, qkv, alpha, beta, n, n_v, C, kh, qb, h,
+                                     VD, j0, tid);
+        rsl_cp_async_commit();
+        const int nr = min(R, n - c * R);
+#pragma unroll 1
+        for (int r = 0; r < nr; ++r) {
+            const float4 *k4 = reinterpret_cast<const float4 *>(sm.kq[b][r] + part * RT);
+            const float4 *q4 = reinterpret_cast<const float4 *>(sm.kq[b][r] + QK + part * RT);
+            const float g = sm.ab[b][r][2], bt = sm.ab[b][r][3], vj = sm.v[b][r][col];
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f, d6 = 0.0f,
+                  d7 = 0.0f;
+#pragma unroll
+            for (int i4 = 0; i4 < RT / 4; i4 += 2) {
+                const float4 ka = k4[i4], kb = k4[i4 + 1];
+                const int i = 4 * i4;
+                d0 = fmaf(s[i], ka.x, d0);
+                d1 = fmaf(s[i + 1], ka.y, d1);
+                d2 = fmaf(s[i + 2], ka.z, d2);
+                d3 = fmaf(s[i + 3], ka.w, d3);
+                d4 = fmaf(s[i + 4], kb.x, d4);
+                d5 = fmaf(s[i + 5], kb.y, d5);
+                d6 = fmaf(s[i + 6], kb.z, d6);
+                d7 = fmaf(s[i + 7], kb.w, d7);
+            }
+            float D = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+#pragma unroll
+            for (int off = 16; off >= CPW; off >>= 1) D += __shfl_xor_sync(0xffffffffu, D, off);
+            const float u = bt * (vj - g * D);
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f, o4 = 0.0f, o5 = 0.0f, o6 = 0.0f,
+                  o7 = 0.0f;
+#pragma unroll
+            for (int i4 = 0; i4 < RT / 4; i4 += 2) {
+                const float4 ka = k4[i4], kb = k4[i4 + 1], qa = q4[i4], qc = q4[i4 + 1];
+                const int i = 4 * i4;
+                s[i] = fmaf(g, s[i], ka.x * u);
+                s[i + 1] = fmaf(g, s[i + 1], ka.y * u);
+                s[i + 2] = fmaf(g, s[i + 2], ka.z * u);
+                s[i + 3] = fmaf(g, s[i + 3], ka.w * u);
+                s[i + 4] = fmaf(g, s[i + 4], kb.x * u);
+                s[i + 5] = fmaf(g, s[i + 5], kb.y * u);
+                s[i + 6] = fmaf(g, s[i + 6], kb.z * u);
+                s[i + 7] = fmaf(g, s[i + 7], kb.w * u);
+                o0 = fmaf(s[i], qa.x, o0);
+                o1 = fmaf(s[i + 1], qa.y, o1);
+                o2 = fmaf(s[i + 2], qa.z, o2);
+                o3 = fmaf(s[i + 3], qa.w, o3);
+                o4 = fmaf(s[i + 4], qc.x, o4);
+                o5 = fmaf(s[i + 5], qc.y, o5);
+                o6 = fmaf(s[i + 6], qc.z, o6);
+                o7 = fmaf(s[i + 7], qc.w, o7);
+            }
+            float ov = ((o0 + o1) + (o2 + o3)) + ((o4 + o5) + (o6 + o7));
+#pragma unroll
+            for (int off = 16; off >= CPW; off >>= 1) ov += __shfl_xor_sync(0xffffffffu, ov, off);
+            if (part == 0) oh[(size_t)(c * R + r) * ots] = ov;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < RT; ++i) Sh[(size_t)i * VD] = s[i];
+}
+
+static void rsl_dev_caps(int dev, int *cc_major, int *sms);
+// The column kernel: RUSTLLAMA_HYB_DELTA_COL=0 off; accel pushes the hyb:delta_col verdict
+// (rsl_cuda_set_hyb_delta_col, -1 = the env default, on).
+static int g_hyb_delta_col = -1;
+extern "C" void rsl_cuda_set_hyb_delta_col(int v) { rsl_cfg_set(g_hyb_delta_col, v); }
+static bool rsl_hyb_delta_col_on() {
+    if (g_hyb_delta_col >= 0) return g_hyb_delta_col != 0;
+    static int e = -1;
+    if (e < 0) {
+        const char *s = std::getenv("RUSTLLAMA_HYB_DELTA_COL");
+        e = (s && s[0] == '0') ? 0 : 1;
+    }
+    return e != 0;
+}
+// Threads a column (RUSTLLAMA_HYB_DELTA_COL_TPC=2|4, default 4): 4 = 128 threads a block, a
+// thread QK/4 state rows (QK 128: 128 registers, 8 bytes of stack); 2 = 64 threads, QK/2 rows
+// (222 registers). RTX 3070 Ti, 512 rows x 32 heads: 2 = 0.491 ms, 4 = 0.379 (the MW kernel 0.517).
+static int rsl_hyb_delta_col_tpc() {
+    static int t = 0;
+    if (t == 0) {
+        const char *s = std::getenv("RUSTLLAMA_HYB_DELTA_COL_TPC");
+        t = (s && s[0] == '2') ? 2 : 4;
+    }
+    return t;
+}
+// Two rows or more on sm_80+ (cp.async), the 16-byte copies aligned: true = launched (`*rc`
+// its status). A block 32 columns of one v head.
+static bool rsl_hyb_delta_col(rsl_cuda_stream *s, const float *qkv, const float *alpha,
+                              const float *beta, const float *ssm_a, const float *dt_bias,
+                              float *S, float *o, int n, int n_v, int n_qk, int QK, int C,
+                              int VD, int *rc) {
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    if (n < 2 || !rsl_hyb_delta_col_on() || cc < 8 || (QK != 64 && QK != 128) || (C % 4) != 0 ||
+        (VD % 32) != 0 || (reinterpret_cast<uintptr_t>(qkv) & 15) != 0)
+        return false;
+    const int tpc = rsl_hyb_delta_col_tpc();
+    const dim3 grid((unsigned)n_v, (unsigned)(VD / 32));
+#define RSL_DC_LAUNCH(Q, T)                                                                     \
+    hyb_delta_rule_col_kernel<Q, T><<<grid, 32 * T, 0, s->stream>>>(                            \
+        qkv, alpha, beta, ssm_a, dt_bias, S, o, n, n_v, n_qk, C, VD)
+    if (QK == 128) {
+        if (tpc == 4) RSL_DC_LAUNCH(128, 4);
+        else RSL_DC_LAUNCH(128, 2);
+    } else {
+        if (tpc == 4) RSL_DC_LAUNCH(64, 4);
+        else RSL_DC_LAUNCH(64, 2);
+    }
+#undef RSL_DC_LAUNCH
+    *rc = rsl_cuda_check("rsl_cuda_hyb_delta_rule");
+    return true;
 }
 
 // Small-batch (<= 48 tokens) direct-Q4_K GEMM with no block-wide staging: each warp owns 32
@@ -16622,6 +17221,28 @@ __device__ __forceinline__ float nvfp4_row_dot(const unsigned char *row,
     return acc;
 }
 
+// GGUF type-40 NVFP4 as stored (RSL_GEN_NVFP4G): 36 B / 64 wts. { e4m3 scales[4], then four
+// 8-byte runs of 16 codes (byte j: weight j low nibble, weight j + 8 high) }. K % 64 == 0.
+// The row-dot fallback of the generic family's W8A8 body.
+__device__ __forceinline__ float nvfp4g_row_dot(const unsigned char *row, const float *x,
+                                                int bpr) {
+    float acc = 0.0f;
+    for (int b = 0; b < bpr; ++b) {
+        const unsigned char *blk = row + b * 36;
+        for (int s = 0; s < 4; ++s) {
+            const unsigned char *q = blk + 4 + 8 * s;
+            const float *xo = x + b * 64 + 16 * s;
+            float sub = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                sub += RSL_NVFP4_CODEBOOK[q[j] & 0x0F] * xo[j];
+                sub += RSL_NVFP4_CODEBOOK[q[j] >> 4] * xo[j + 8];
+            }
+            acc += rsl_e4m3_to_f32(blk[s]) * sub;
+        }
+    }
+    return acc;
+}
+
 // ---------- OCP Microscaling (MXFP4 / MXFP6 / MXFP8) ----------
 // 32 elements per block, each with a trailing E8M0 shared-scale byte that
 // multiplies every decoded element. Byte-exact ports of the gguf CPU
@@ -16743,7 +17364,10 @@ extern "C" int rsl_cuda_matvec_q5_k_accum_f32(rsl_cuda_stream *s, const void *w,
     extern "C" int rsl_cuda_##NAME##_batched(rsl_cuda_stream *s, const void *w,             \
                                              const float *x, float *out, int M, int K,      \
                                              int N) {                                       \
-        return rsl_cuda_##INNER##_batched(s, w, x, out, M, K, N);                           \
+        int rc = 0;                                                                         \
+        return rsl_gen_try_batched(s, FMT, w, x, out, M, K, N, &rc)                         \
+                   ? rc                                                                     \
+                   : rsl_cuda_##INNER##_batched(s, w, x, out, M, K, N);                     \
     }
 RSL_PACKED_MATVEC(matvec_q2_k_rowdot,       q2_k_row_dot,   256,  84, 256)
 RSL_GEN_PUBLIC(matvec_q2_k_packed_f32, matvec_q2_k_rowdot, RSL_GEN_Q2_K)
@@ -16774,6 +17398,8 @@ RSL_PACKED_MATVEC(matvec_iq1_s_rowdot,      iq1_s_row_dot,  256,  50, 256)
 RSL_GEN_PUBLIC(matvec_iq1_s_packed_f32, matvec_iq1_s_rowdot, RSL_GEN_IQ1_S)
 RSL_PACKED_MATVEC(matvec_iq1_m_rowdot,      iq1_m_row_dot,  256,  56, 256)
 RSL_GEN_PUBLIC(matvec_iq1_m_packed_f32, matvec_iq1_m_rowdot, RSL_GEN_IQ1_M)
+RSL_PACKED_MATVEC(matvec_nvfp4g_rowdot,     nvfp4g_row_dot,   64,  36,  64)
+RSL_GEN_PUBLIC(matvec_nvfp4g_packed_f32, matvec_nvfp4g_rowdot, RSL_GEN_NVFP4G)
 RSL_PACKED_MATVEC(matvec_nvfp4_packed_f32,  nvfp4_row_dot,   16,   9,  16)
 RSL_PACKED_MATVEC(matvec_mxfp4_packed_f32,  mxfp4_row_dot,   32,  17,  32)
 RSL_PACKED_MATVEC(matvec_mxfp6_packed_f32,  mxfp6_row_dot,   32,  25,  32)
@@ -22839,6 +23465,10 @@ static inline int rsl_attn_wide_on() {
     return e;
 }
 
+static bool rsl_wide_tc_prefill(rsl_cuda_stream *s, const float *q, const void *k,
+                                const void *v, float *out, int n_heads, int n_kv_heads,
+                                int max_ctx, int kv_base, int n_rows, int window, float softcap,
+                                float scale);
 // `n_rows` query rows (`q` / `out` `[n_rows][n_heads][head_dim]`) over the f16 mirror:
 // decode with `d_pos` (one row), prefill with `d_pos == NULL` from position `kv_base`.
 // Head widths up to 512, a multiple of 32 past 256.
@@ -22855,6 +23485,11 @@ extern "C" int rsl_cuda_flash_attn_rows_f16(rsl_cuda_stream *s, const float *q,
     cudaSetDevice(s->device);
     const int n_gqa = n_heads / n_kv_heads;
     const float scale = 1.0f / sqrtf((float)head_dim);
+    // A 512-wide prefill on tensor cores (sm_80+, the attn:rows_f16_wide_tc verdict).
+    if (!d_pos && head_dim == 512 &&
+        rsl_wide_tc_prefill(s, q, k, v, out, n_heads, n_kv_heads, max_ctx, kv_base, n_rows,
+                            window, softcap, scale))
+        return rsl_cuda_check("rsl_cuda_flash_attn_rows_f16 (wide tc)");
     // 512-wide heads in groups of up to 8: the GQA-shared kernel. Its decode needs the
     // split partials (rsl_cuda_ensure_fd_scratch sized for this head width) — one block a
     // kv head would scan the whole window — else the rows kernel below.
@@ -24440,6 +25075,245 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
     (void)xq; (void)xs; (void)xsum;
 #endif
+}
+
+// 512-wide heads (Gemma 4's global layers) PREFILL on tensor cores, sm_80+. The GQA kernel
+// above holds a row's whole head in registers (Q fragments D / 4, O D / 2 a lane): at 512
+// that is 384 registers, and the CUDA-core wide kernel ran these layers at ~705 us each
+// (512 tokens, RTX 3070 Ti). Here the head is SPLIT across warps: a block takes 32 query rows
+// (position-major x the GQA group's heads, as the GQA kernel; 32 / G positions) in two
+// 16-row groups, x four 128-dim slices — 8 warps, warp w the row group w >> 2 and the slice
+// w & 3. Each 16-key K / V tile is staged once for the block (cp.async, double buffered:
+// 2 x 2 x 16 x 520 halves). A warp's Q K^T covers its own 128 dims; the four slices' partial
+// scores are summed through shared memory IN SLICE ORDER, so the four warps of a row group
+// hold the same sums, bit for bit, and run the same online softmax; each then accumulates
+// P V over its own 128 dims of O (64 registers). fp16 Q and P, f32 accumulation — the GQA
+// kernel's arithmetic, graded like it (attn:rows_f16_wide_tc). Two barriers a tile: the next
+// tile is staged only once every warp has passed this tile's first barrier (so it is done
+// with the buffer and the score exchange of the tile before).
+constexpr int RSL_WTC_KT = 16, RSL_WTC_P = 512 + 8;
+constexpr int RSL_WTC_SMEM =
+    2 * 2 * RSL_WTC_KT * RSL_WTC_P * (int)sizeof(half) + 2 * 4 * 8 * 32 * (int)sizeof(float);
+__global__ void __launch_bounds__(256, 1) flash_attn_prefill_wide_tc_kernel(
+    const float *__restrict__ q, const half *__restrict__ k, const half *__restrict__ v,
+    float *__restrict__ out, int n_heads, int G, int max_ctx, int kv_len_base, int n_new,
+    float scale, int window, float softcap) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int D = 512, KT = RSL_WTC_KT, P = RSL_WTC_P, SL = 128, NC = SL / 16, NO = SL / 8;
+    extern __shared__ __align__(16) unsigned char wtc_smem[];
+    half *Ks = reinterpret_cast<half *>(wtc_smem);           // [2][KT][P]
+    half *Vs = Ks + 2 * KT * P;                              // [2][KT][P]
+    float *Sx = reinterpret_cast<float *>(Vs + 2 * KT * P);  // [row group][slice][8][lane]
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, t4 = lane & 3;
+    const int rg = warp >> 2, sl = warp & 3;
+    const int ppb = 32 / G;                                  // positions per block
+    const int q0 = (gridDim.x - 1 - blockIdx.x) * ppb;       // longest blocks first
+    const int kv_h = blockIdx.y;
+
+    int pos[2], head[2], p_self[2], t_start[2];
+    bool valid[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = rg * 16 + gid + 8 * r;
+        pos[r] = q0 + row / G;
+        head[r] = kv_h * G + row % G;
+        valid[r] = row < ppb * G && pos[r] < n_new;
+        p_self[r] = kv_len_base + pos[r];
+        t_start[r] = (window > 0 && p_self[r] - window + 1 > 0) ? p_self[r] - window + 1 : 0;
+    }
+    // Q fragments of the slice's 8 d-chunks, f32 -> f16 once.
+    unsigned qa[NC][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float *qr = q + ((size_t)min(pos[r], n_new - 1) * n_heads + head[r]) * D + sl * SL;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float2 lo = *reinterpret_cast<const float2 *>(qr + c * 16 + 2 * t4);
+            float2 hi = *reinterpret_cast<const float2 *>(qr + c * 16 + 8 + 2 * t4);
+            if (!valid[r]) lo = hi = make_float2(0.f, 0.f);
+            qa[c][r] = rsl_pack2h(__float2half(lo.x), __float2half(lo.y));
+            qa[c][2 + r] = rsl_pack2h(__float2half(hi.x), __float2half(hi.y));
+        }
+    }
+    float o[NO][4];
+#pragma unroll
+    for (int i = 0; i < NO; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m2[2] = {-INFINITY, -INFINITY}, l2[2] = {0.f, 0.f};
+
+    const int last_pos = min(q0 + ppb - 1, n_new - 1);
+    const int t_hi = kv_len_base + last_pos;
+    int t_lo = 0;
+    if (window > 0) {
+        const int lo = kv_len_base + q0 - window + 1;
+        t_lo = lo > 0 ? (lo / KT) * KT : 0;
+    }
+    const size_t kvbase = (size_t)kv_h * max_ctx * D;
+    // Tile [t0, t0 + KT) into buffer b: KT * D / 8 = 1024 16-byte pieces an array, 4 + 4 a
+    // thread. Keys past t_hi are zero (never attended; keeps NaN out of P V).
+    auto stage = [&](int t0, int b) {
+        half *kd = Ks + b * KT * P, *vd = Vs + b * KT * P;
+#pragma unroll
+        for (int j = 0; j < KT * D / 8 / 256; ++j) {
+            const int e = tid + 256 * j, row = e / (D / 8), col = (e % (D / 8)) * 8;
+            const int t = t0 + row;
+            if (t <= t_hi) {
+                const size_t off = kvbase + (size_t)t * D + col;
+                __pipeline_memcpy_async(kd + row * P + col, k + off, 16);
+                __pipeline_memcpy_async(vd + row * P + col, v + off, 16);
+            } else {
+                *reinterpret_cast<int4 *>(kd + row * P + col) = make_int4(0, 0, 0, 0);
+                *reinterpret_cast<int4 *>(vd + row * P + col) = make_int4(0, 0, 0, 0);
+            }
+        }
+    };
+    const int n_tiles = t_hi >= t_lo ? (t_hi - t_lo) / KT + 1 : 0;
+    if (n_tiles > 0) stage(t_lo, 0);
+    __pipeline_commit();
+    float *sx_own = Sx + (rg * 4 + sl) * 8 * 32 + lane;
+    const float *sx_grp = Sx + rg * 4 * 8 * 32 + lane;
+    for (int it = 0; it < n_tiles; ++it) {
+        const int b = it & 1, t0 = t_lo + it * KT;
+        __pipeline_wait_prior(0);
+        __syncthreads(); // tile it landed; every warp is done with tile it - 1
+        if (it + 1 < n_tiles) stage(t0 + KT, b ^ 1);
+        __pipeline_commit();
+        const half *kb = Ks + b * KT * P, *vb = Vs + b * KT * P;
+
+        // This slice's partial S = Q K^T: 16 rows x 16 keys (two n-tiles of 8 keys).
+        float sacc[2][4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) sacc[j][0] = sacc[j][1] = sacc[j][2] = sacc[j][3] = 0.f;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            unsigned b0, b1, b2, b3;
+            rsl_ldsm_x4(b0, b1, b2, b3,
+                        kb + ((lane & 7) + (lane >> 4) * 8) * P + sl * SL + c * 16 +
+                            ((lane >> 3) & 1) * 8);
+            rsl_mma_f16(sacc[0], qa[c][0], qa[c][1], qa[c][2], qa[c][3], b0, b1);
+            rsl_mma_f16(sacc[1], qa[c][0], qa[c][1], qa[c][2], qa[c][3], b2, b3);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sx_own[i * 32] = sacc[i >> 2][i & 3];
+        __syncthreads(); // the row group's four partials are in
+        float s8[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s8[i] = sx_grp[i * 32];
+#pragma unroll
+        for (int s = 1; s < 4; ++s)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s8[i] += sx_grp[(s * 8 + i) * 32];
+
+        // Online softmax per row (the GQA kernel's expressions); P as the A operand.
+        unsigned pa[4];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float sv[4];
+            float lm = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int kpos = t0 + j * 8 + 2 * t4 + e;
+                    float x = s8[j * 4 + 2 * r + e] * scale;
+                    if (softcap > 0.f) x = softcap * tanhf(x / softcap);
+                    const bool ok = valid[r] && kpos <= p_self[r] && kpos >= t_start[r];
+                    sv[j * 2 + e] = ok ? x : -INFINITY;
+                    lm = fmaxf(lm, sv[j * 2 + e]);
+                }
+            lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 1));
+            lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, 2));
+            const float m_old = m2[r];
+            const float m_new = fmaxf(m_old, lm);
+            const float rescale = isfinite(m_old) ? __expf(m_old - m_new) : 0.f;
+            float ls = 0.f;
+            float e4[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                e4[i] = isfinite(sv[i]) ? __expf(sv[i] - m_new) : 0.f;
+                ls += e4[i];
+            }
+            ls += __shfl_xor_sync(0xffffffffu, ls, 1);
+            ls += __shfl_xor_sync(0xffffffffu, ls, 2);
+            l2[r] = l2[r] * rescale + ls;
+            m2[r] = m_new;
+#pragma unroll
+            for (int i = 0; i < NO; ++i) {
+                o[i][2 * r] *= rescale;
+                o[i][2 * r + 1] *= rescale;
+            }
+            pa[r] = rsl_pack2h(__float2half(e4[0]), __float2half(e4[1]));
+            pa[2 + r] = rsl_pack2h(__float2half(e4[2]), __float2half(e4[3]));
+        }
+        // O += P V over this slice's 128 dims: one k-step of 16 keys x 16 n-tiles of 8 d.
+#pragma unroll
+        for (int dp = 0; dp < SL / 16; ++dp) {
+            unsigned b0, b1, b2, b3;
+            rsl_ldsm_x4_t(b0, b1, b2, b3,
+                          vb + ((lane & 7) + ((lane >> 3) & 1) * 8) * P + sl * SL + dp * 16 +
+                              (lane >> 4) * 8);
+            rsl_mma_f16(o[2 * dp], pa[0], pa[1], pa[2], pa[3], b0, b1);
+            rsl_mma_f16(o[2 * dp + 1], pa[0], pa[1], pa[2], pa[3], b2, b3);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if (!valid[r]) continue;
+        const float inv = l2[r] > 0.f ? 1.f / l2[r] : 0.f;
+        float *orow = out + ((size_t)pos[r] * n_heads + head[r]) * D + sl * SL;
+#pragma unroll
+        for (int i = 0; i < NO; ++i)
+            *reinterpret_cast<float2 *>(orow + i * 8 + 2 * t4) =
+                make_float2(o[i][2 * r] * inv, o[i][2 * r + 1] * inv);
+    }
+#else
+    (void)q; (void)k; (void)v; (void)out; (void)n_heads; (void)G; (void)max_ctx;
+    (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
+#endif
+}
+
+// The tensor-core 512-wide prefill: RUSTLLAMA_ATTN_WIDE_TC=0 off; accel pushes the
+// attn:rows_f16_wide_tc verdict (rsl_cuda_set_attn_wide_tc, -1 = the env default, on).
+static int g_attn_wide_tc = -1;
+extern "C" void rsl_cuda_set_attn_wide_tc(int v) { rsl_cfg_set(g_attn_wide_tc, v); }
+static bool rsl_attn_wide_tc_on() {
+    if (g_attn_wide_tc >= 0) return g_attn_wide_tc != 0;
+    static int e = -1;
+    if (e < 0) {
+        const char *s = std::getenv("RUSTLLAMA_ATTN_WIDE_TC");
+        e = (s && s[0] == '0') ? 0 : 1;
+    }
+    return e != 0;
+}
+// Launches it for a 512-wide prefill; false where it does not apply (nothing launched).
+static bool rsl_wide_tc_prefill(rsl_cuda_stream *s, const float *q, const void *k,
+                                const void *v, float *out, int n_heads, int n_kv_heads,
+                                int max_ctx, int kv_base, int n_rows, int window, float softcap,
+                                float scale) {
+    const int G = n_heads / n_kv_heads;
+    if (!rsl_attn_wide_tc_on() || G > 32 || n_kv_heads > 65535) return false;
+    if ((((size_t)k | (size_t)v) & 15) != 0 || (((size_t)q | (size_t)out) & 7) != 0) return false;
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    if (cc < 8) return false;
+    static signed char attr[16] = {0}; // 0 unknown, 1 set, -1 refused
+    const int dv = s->device;
+    if (dv < 0 || dv >= 16) return false;
+    if (attr[dv] == 0) {
+        attr[dv] = cudaFuncSetAttribute(flash_attn_prefill_wide_tc_kernel,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        RSL_WTC_SMEM) == cudaSuccess
+                       ? 1
+                       : -1;
+        if (attr[dv] < 0) cudaGetLastError();
+    }
+    if (attr[dv] < 0) return false;
+    const int ppb = 32 / G;
+    dim3 grid((unsigned)((n_rows + ppb - 1) / ppb), (unsigned)n_kv_heads);
+    flash_attn_prefill_wide_tc_kernel<<<grid, 256, RSL_WTC_SMEM, s->stream>>>(
+        q, (const half *)k, (const half *)v, out, n_heads, G, max_ctx, kv_base, n_rows, scale,
+        window, softcap);
+    return true;
 }
 
 // Launcher for the TC flash-attn prefill. Same signature as the scalar

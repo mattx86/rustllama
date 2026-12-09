@@ -390,7 +390,8 @@ int rsl_mlx_decode_attn_block_f32(rsl_mlx_stream *s,
                                   void *k_mirror, void *v_mirror,
                                   int n_heads, int n_kv_heads, int head_dim,
                                   int d_model, int pos, int max_ctx, int kv_len,
-                                  float rms_eps, int window, float softcap);
+                                  float rms_eps, int window, float softcap,
+                                  int rope_il);
 
 /* Consume + reset this thread's kernel error latch (mirrors the CUDA/SYCL
  * crates' per-thread error tracking so the Rust wrapper can fall back to
@@ -408,6 +409,40 @@ int rsl_mlx_fast_get_mask(void);
 int rsl_mlx_fast_available(rsl_mlx_stream *s);
 int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, const float *x,
                         float *out, int M, int K, int N);
+
+/* The hybrid (qwen35) device forward (rustllama-models llama_arch/hybrid_mlx.rs; kernels in
+ * mlx/rsl_mlx_hyb.metal, an optional metallib, plus the base library's). `available` = 1
+ * where every hybrid pipeline builds. A forward's ops are ENCODED between `begin` and
+ * `end` into one command buffer; `end` commits it and waits (0 = ran, -1 = GPU failure,
+ * latched). Every op returns 0 = encoded, -1 = declined / not encoded; pointers are
+ * registered device buffers (interior addresses allowed). */
+int rsl_mlx_hyb_available(rsl_mlx_stream *s);
+int rsl_mlx_hyb_begin(rsl_mlx_stream *s);
+int rsl_mlx_hyb_end(rsl_mlx_stream *s);
+int rsl_mlx_hyb_rmsnorm(rsl_mlx_stream *s, float *x, const float *branch, const float *w,
+                        float *y, int n, int d, float eps);
+int rsl_mlx_hyb_add(rsl_mlx_stream *s, float *dst, const float *src, int len);
+int rsl_mlx_hyb_silu_mul(rsl_mlx_stream *s, const float *g, const float *u, float *out,
+                         int len);
+int rsl_mlx_hyb_mm(rsl_mlx_stream *s, const void *w, int code, const float *x, float *y,
+                   int M, int K, int N);
+int rsl_mlx_hyb_conv_silu(rsl_mlx_stream *s, const float *x, const float *w, float *state,
+                          float *out, int n, int C, int K);
+int rsl_mlx_hyb_delta_rule(rsl_mlx_stream *s, const float *qkv, const float *alpha,
+                           const float *beta, const float *ssm_a, const float *dt_bias,
+                           float *S, float *o, int n, int n_v, int n_qk, int QK, int C,
+                           int VD);
+int rsl_mlx_hyb_gated_rmsnorm(rsl_mlx_stream *s, float *o, const float *z, const float *w,
+                              int rows, int width, float eps);
+int rsl_mlx_hyb_attn_post(rsl_mlx_stream *s, const float *qg, const float *k, const float *v,
+                          const float *qn, const float *kn, const float *inv, float *q,
+                          unsigned short *km, unsigned short *vm, float *kst, float *vst,
+                          int sst, int shs, int n, int nh, int nkv, int hd, int rd, int cap,
+                          int pos0, float eps);
+int rsl_mlx_hyb_attn(rsl_mlx_stream *s, const float *q, const unsigned short *km,
+                     const unsigned short *vm, float *out, int nh, int nkv, int hd, int cap,
+                     int pos0, int n);
+int rsl_mlx_hyb_attn_gate(rsl_mlx_stream *s, float *a, const float *qg, int n, int nh, int hd);
 
 #ifdef __cplusplus
 }

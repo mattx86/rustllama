@@ -374,6 +374,8 @@ mod imp {
             slot: c_int,
             n_slots: c_int,
             flags: c_int,
+            // the generic forward's extras (`RslGenExt`), null = none
+            gx: *const super::RslGenExt,
         ) -> c_int;
 
         // Complete the chained decode-block layers (see `decode_block_drain`).
@@ -446,6 +448,7 @@ mod imp {
             window: c_int,
             softcap: f32,
             flags: c_int,
+            gx: *const super::RslGenExt,
         ) -> c_int;
 
         // Read back the residual the prefill block kept (see `prefill_block_fetch_hidden`).
@@ -6775,6 +6778,147 @@ mod imp {
         }
         consume_error()
     }
+
+    // The hybrid device forward's submit-only entry points (`rsl_hyb_*` in
+    // rsl_kernels.cpp): 0 = queued, -1 = declined (nothing queued), -2 = a SYCL exception
+    // (latched for `consume_error`).
+    extern "C" {
+        pub(super) fn rsl_hyb_delta_floats(n: c_int, n_v: c_int, qk: c_int) -> i64;
+        pub(super) fn rsl_hyb_qscr_bytes(k: c_int, n: c_int) -> i64;
+        pub(super) fn rsl_hyb_attn_part_floats(nh: c_int, hd: c_int) -> i64;
+        pub(super) fn rsl_hyb_wait(s: *mut rsl_stream) -> c_int;
+        pub(super) fn rsl_hyb_rmsnorm_usm(
+            s: *mut rsl_stream,
+            x: *mut f32,
+            branch: *const f32,
+            w: *const f32,
+            y: *mut f32,
+            n: c_int,
+            d: c_int,
+            eps: f32,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_add_usm(
+            s: *mut rsl_stream,
+            dst: *mut f32,
+            src: *const f32,
+            len: i64,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_mm_usm(
+            s: *mut rsl_stream,
+            mats: *const super::HybMat,
+            n_mats: c_int,
+            x: *const f32,
+            k: c_int,
+            n: c_int,
+            accum: c_int,
+            w8a8: u32,
+            qscr: *mut std::ffi::c_void,
+            qscr_bytes: i64,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_swiglu_usm(
+            s: *mut rsl_stream,
+            wg: *const std::ffi::c_void,
+            kg: c_int,
+            wu: *const std::ffi::c_void,
+            ku: c_int,
+            wd: *const std::ffi::c_void,
+            kd: c_int,
+            x: *const f32,
+            g: *mut f32,
+            u: *mut f32,
+            out: *mut f32,
+            dff: c_int,
+            d: c_int,
+            n: c_int,
+            w8a8: u32,
+            qscr: *mut std::ffi::c_void,
+            qscr_bytes: i64,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_conv_silu_usm(
+            s: *mut rsl_stream,
+            x: *const f32,
+            w: *const f32,
+            state: *mut f32,
+            out: *mut f32,
+            n: c_int,
+            c: c_int,
+            k: c_int,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_delta_rule_usm(
+            s: *mut rsl_stream,
+            qkv: *const f32,
+            alpha: *const f32,
+            beta: *const f32,
+            ssm_a: *const f32,
+            dt_bias: *const f32,
+            state: *mut f32,
+            o: *mut f32,
+            n: c_int,
+            n_v: c_int,
+            n_qk: c_int,
+            qk: c_int,
+            c: c_int,
+            vd: c_int,
+            scr: *mut f32,
+            scr_floats: i64,
+            chunk_min: c_int,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_gated_rmsnorm_usm(
+            s: *mut rsl_stream,
+            o: *mut f32,
+            z: *const f32,
+            w: *const f32,
+            rows: c_int,
+            width: c_int,
+            eps: f32,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_attn_post_usm(
+            s: *mut rsl_stream,
+            qg: *const f32,
+            k: *const f32,
+            v: *const f32,
+            qn: *const f32,
+            kn: *const f32,
+            inv: *const f32,
+            q_out: *mut f32,
+            km: *mut std::ffi::c_void,
+            vm: *mut std::ffi::c_void,
+            kst: *mut f32,
+            vst: *mut f32,
+            sst: i64,
+            shs: i64,
+            n: c_int,
+            nh: c_int,
+            nkv: c_int,
+            hd: c_int,
+            rd: c_int,
+            cap: c_int,
+            pos0: c_int,
+            eps: f32,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_attn_usm(
+            s: *mut rsl_stream,
+            q: *const f32,
+            km: *const std::ffi::c_void,
+            vm: *const std::ffi::c_void,
+            out: *mut f32,
+            part: *mut f32,
+            nh: c_int,
+            nkv: c_int,
+            hd: c_int,
+            cap: c_int,
+            pos0: c_int,
+            n: c_int,
+        ) -> c_int;
+        pub(super) fn rsl_hyb_attn_gate_usm(
+            s: *mut rsl_stream,
+            a: *mut f32,
+            qg: *const f32,
+            n: c_int,
+            nh: c_int,
+            hd: c_int,
+        ) -> c_int;
+    }
 }
 
 pub fn device_count() -> Result<u32> {
@@ -7174,7 +7318,12 @@ pub unsafe fn decode_attn_block_usm_raw(
         chain.slot as std::os::raw::c_int,
         chain.n_slots as std::os::raw::c_int,
         (chain.hidden_resident as std::os::raw::c_int)
-            | ((chain.defer as std::os::raw::c_int) << 1),
+            | ((chain.defer as std::os::raw::c_int) << 1)
+            | ((extras.rope_interleaved as std::os::raw::c_int) << 2),
+        extras
+            .gen_ext()
+            .as_ref()
+            .map_or(std::ptr::null(), |g| g as *const RslGenExt),
     );
     imp::consume_error()?;
     Ok((ran == 1, ran == 1 && ffn_ran == 1))
@@ -7324,10 +7473,14 @@ pub struct PrefillBlockShape {
 /// The host K/V caches [`prefill_block_usm_raw`] writes a chunk's rows into (head-major
 /// `[n_kv_heads][max_ctx][head_dim]`): f32, or f16 bits — those are the f16 mirror's rows,
 /// copied (the same round-to-nearest-even of the same f32 values).
+///
+/// `None`: no host copy at all — the caller reads the chunk's rows out of the mirror
+/// (the generic per-layer forward, whose host K/V is position-major).
 #[derive(Clone, Copy, Debug)]
 pub enum HostKvPtr {
     F32 { k: *mut f32, v: *mut f32 },
     F16 { k: *mut u16, v: *mut u16 },
+    None,
 }
 
 /// Run one DENSE layer (attention + SwiGLU FFN) over an `n_new`-token prefill chunk on
@@ -7378,7 +7531,13 @@ pub unsafe fn prefill_block_usm_raw(
     let (k_cache, v_cache, host_f16) = match host_kv {
         HostKvPtr::F32 { k, v } => (k.cast(), v.cast(), false),
         HostKvPtr::F16 { k, v } => (k.cast(), v.cast(), true),
+        HostKvPtr::None => (std::ptr::null_mut(), std::ptr::null_mut(), false),
     };
+    let gen = DecodeBlockExtras {
+        no_host_kv: matches!(host_kv, HostKvPtr::None),
+        ..extras
+    }
+    .gen_ext();
     let ran = imp::rsl_prefill_block_usm(
         stream.raw,
         w.q.ptr,
@@ -7423,7 +7582,10 @@ pub unsafe fn prefill_block_usm_raw(
             | ((keep_hidden as c_int) << 1)
             | ((host_f16 as c_int) << 2)
             | (((w.d_ff == 0) as c_int) << 3)
+            | ((extras.rope_interleaved as c_int) << 4)
             | (((w8a8_codes & 0x7FFFF) as c_int) << 8),
+        gen.as_ref()
+            .map_or(std::ptr::null(), |g| g as *const RslGenExt),
     );
     imp::consume_error()?;
     Ok(ran == 1)
@@ -7639,9 +7801,18 @@ pub unsafe fn moe_prefill_usm(
     Ok(ok == 1)
 }
 
-/// The optional per-layer vectors of [`decode_attn_block_usm_raw`]: Qwen3 per-head
-/// q/k RMSNorm weights (`head_dim` each) and Qwen2 q/k/v biases (`n_heads·head_dim`,
-/// `n_kv_heads·head_dim` ×2). Host f32; null = absent.
+/// The optional per-layer vectors of [`decode_attn_block_usm_raw`] and
+/// [`prefill_block_usm_raw`]: Qwen3 per-head q/k RMSNorm weights (`head_dim` each) and
+/// Qwen2 q/k/v biases (`n_heads·head_dim`, `n_kv_heads·head_dim` ×2). Host f32; null =
+/// absent. `rope_interleaved`: q / k (and their biases / head norms) are stored with
+/// INTERLEAVED rotation pairs (2j, 2j + 1) — the llama family's GGUF layout — and RoPE
+/// turns those; false = half-split (j, j + head_dim/2).
+///
+/// The generic per-layer forward's (`gen_arch`: Gemma, GLM-4) extras: `post_attn_norm`
+/// / `post_ffn_norm` (`d_model` each, null = absent) — the sandwich norms, the
+/// attention / FFN output RMSNormed before its residual add — and `gelu`, the FFN gate's
+/// activation (GELU, tanh form; false = SiLU). `no_host_kv` is set by
+/// [`prefill_block_usm_raw`] itself from [`HostKvPtr::None`].
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeBlockExtras {
     pub q_norm: *const f32,
@@ -7649,6 +7820,11 @@ pub struct DecodeBlockExtras {
     pub b_q: *const f32,
     pub b_k: *const f32,
     pub b_v: *const f32,
+    pub rope_interleaved: bool,
+    pub post_attn_norm: *const f32,
+    pub post_ffn_norm: *const f32,
+    pub gelu: bool,
+    pub no_host_kv: bool,
 }
 
 impl Default for DecodeBlockExtras {
@@ -7660,8 +7836,40 @@ impl Default for DecodeBlockExtras {
             b_q: n,
             b_k: n,
             b_v: n,
+            rope_interleaved: false,
+            post_attn_norm: n,
+            post_ffn_norm: n,
+            gelu: false,
+            no_host_kv: false,
         }
     }
+}
+
+impl DecodeBlockExtras {
+    /// The C side's `RslGenExt`, where any of the generic forward's extras is set (`None`:
+    /// the blocks get a null pointer and run exactly the llama path).
+    fn gen_ext(&self) -> Option<RslGenExt> {
+        let any = !self.post_attn_norm.is_null()
+            || !self.post_ffn_norm.is_null()
+            || self.gelu
+            || self.no_host_kv;
+        any.then_some(RslGenExt {
+            post_attn_norm: self.post_attn_norm,
+            post_ffn_norm: self.post_ffn_norm,
+            gelu: self.gelu as std::os::raw::c_int,
+            no_host_kv: self.no_host_kv as std::os::raw::c_int,
+        })
+    }
+}
+
+/// `RslGenExt` (rsl_kernels.h): the generic forward's per-layer extras for the blocks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RslGenExt {
+    post_attn_norm: *const f32,
+    post_ffn_norm: *const f32,
+    gelu: std::os::raw::c_int,
+    no_host_kv: std::os::raw::c_int,
 }
 
 /// Raw-pointer variant of [`rmsnorm_usm`]. Same SAFETY contract as
@@ -9741,13 +9949,11 @@ pub unsafe fn down_residual_f32_usm_raw(
     imp::down_residual_f32_usm(stream, ff, wmat, resid, y, n_rows, k, m)
 }
 
-/// P17: Gated-DeltaNet chunked-prefill recurrence on the GPU — the hybrid-model
-/// (Qwen3.5 / Ornith) tok/s ceiling. A direct port of the CPU reference
-/// `rustllama_kernels_cpu::delta_net::delta_rule_prefill_chunked_with_chunk`,
-/// batched over all V-heads: the intra-chunk O(L²) operators are built in
-/// parallel (over heads × chunks) and only the recurrent state is threaded
-/// serially through the chunk boundaries (per head). Numerically equivalent to
-/// the per-token scan within f32 reordered-accumulation tolerance (≈1e-3).
+/// P17: the Gated-DeltaNet chunked prefill on the GPU, batched over all V-heads — the
+/// CUDA kernels' design (chunks of 32 rows in the UT / WY form: every chunk's operators
+/// built at once, a work-group a chunk and head; the state carried over the chunks a
+/// work-group a (head, 32 state columns), in SLM). Equal to the per-token scan up to float
+/// summation order.
 ///
 /// Layouts (all f32 USM on `stream`, head-major; `H`=n_heads, `T`=seq_len,
 /// `QK`=head_qk_dim, `VD`=head_v_dim):
@@ -9756,8 +9962,8 @@ pub unsafe fn down_residual_f32_usm_raw(
 ///   - `g` / `beta`: `[H, T]` — per-token log-decay (≤ 0) / sigmoid'd learning rate.
 ///   - `state`: `[H, QK, VD]` — recurrent state (K-dim outer), IN and OUT in place.
 ///   - `out`: `[H, T, VD]` — per-token outputs (written).
-/// `chunk_len` matches the CPU `ssm_chunk_len()` (0 ⇒ 64). Per-(head,chunk) plan
-/// + per-head fold scratch are `malloc_device` internally and freed before return.
+/// `chunk_len` is not read (the device chunks are 32 rows). Key dims 64 / 128 and value
+/// dims a multiple of 32; any other shape is an `Err` (the caller's CPU path runs).
 ///
 /// # Safety
 /// Every pointer is a USM allocation on `stream`, sized per the layouts above;
@@ -12610,6 +12816,411 @@ pub fn matvec_nvfp4_f16(
     k: u32,
 ) -> Result<()> {
     imp::matvec_nvfp4_f16(stream, w_nvfp4, x, out, m, k)
+}
+
+// ---- The hybrid (Gated DeltaNet + gated attention) device forward's ops ----------------
+//
+// Submit-only: each queues on `stream`'s in-order queue and returns; [`hyb_wait`] is the
+// forward's one sync. `Ok(true)` = queued, `Ok(false)` = declined (nothing queued: a shape
+// or format the kernels do not take), `Err` = a SYCL exception. Every pointer is a USM
+// allocation on `stream`'s device, live until the stream next syncs.
+
+/// One matrix of a [`hyb_mm`] group: `y = W x`, `W` `[m][K]` packed bytes of the block
+/// format `kind` (the decode / prefill blocks' codes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HybMat {
+    pub w: *const std::ffi::c_void,
+    pub kind: i32,
+    pub y: *mut f32,
+    pub m: i32,
+}
+
+fn hyb_rc(rc: std::os::raw::c_int) -> Result<bool> {
+    imp::consume_error()?;
+    Ok(rc == 0)
+}
+
+fn hyb_i(v: usize) -> Option<std::os::raw::c_int> {
+    std::os::raw::c_int::try_from(v).ok()
+}
+
+/// Scratch floats the chunked delta rule needs for `n` rows of `n_v` heads with key dim
+/// `qk` (0 = it does not apply).
+pub fn hyb_delta_floats(n: usize, n_v: usize, qk: usize) -> usize {
+    match (hyb_i(n), hyb_i(n_v), hyb_i(qk)) {
+        // SAFETY: pure arithmetic on the C side.
+        (Some(a), Some(b), Some(c)) => {
+            unsafe { imp::rsl_hyb_delta_floats(a, b, c) }.max(0) as usize
+        }
+        _ => 0,
+    }
+}
+
+/// Bytes of int8 activation scratch a [`hyb_mm`] / [`hyb_swiglu`] over `n` rows of `k`
+/// needs.
+pub fn hyb_qscr_bytes(k: usize, n: usize) -> usize {
+    match (hyb_i(k), hyb_i(n)) {
+        // SAFETY: pure arithmetic on the C side.
+        (Some(a), Some(b)) => unsafe { imp::rsl_hyb_qscr_bytes(a, b) }.max(0) as usize,
+        _ => usize::MAX,
+    }
+}
+
+/// Floats of the decode attention's split partials for `nh` heads of `hd`.
+pub fn hyb_attn_part_floats(nh: usize, hd: usize) -> usize {
+    match (hyb_i(nh), hyb_i(hd)) {
+        // SAFETY: pure arithmetic on the C side.
+        (Some(a), Some(b)) => unsafe { imp::rsl_hyb_attn_part_floats(a, b) }.max(0) as usize,
+        _ => usize::MAX,
+    }
+}
+
+/// Wait for everything queued on `stream` (a SYCL exception from any of it is `Err`).
+pub fn hyb_wait(stream: &SyclStream) -> Result<()> {
+    // SAFETY: a live stream.
+    let rc = unsafe { imp::rsl_hyb_wait(stream.raw) };
+    imp::consume_error()?;
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(SyclError::Runtime(format!("rsl_hyb_wait returned {rc}")))
+    }
+}
+
+/// `y = rmsnorm(x) w` over `n` rows of `d`; with `branch`, `x += branch` first (written
+/// back). `y` may alias `x` or `branch`.
+///
+/// # Safety
+/// USM pointers on `stream`, `n · d` floats each (`w`: `d`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_rmsnorm(
+    stream: &SyclStream,
+    x: *mut f32,
+    branch: *const f32,
+    w: *const f32,
+    y: *mut f32,
+    n: usize,
+    d: usize,
+    eps: f32,
+) -> Result<bool> {
+    let (Some(n), Some(d)) = (hyb_i(n), hyb_i(d)) else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_rmsnorm_usm(
+        stream.raw, x, branch, w, y, n, d, eps,
+    ))
+}
+
+/// `dst += src` over `len` floats.
+///
+/// # Safety
+/// USM pointers on `stream`, `len` floats each.
+pub unsafe fn hyb_add(
+    stream: &SyclStream,
+    dst: *mut f32,
+    src: *const f32,
+    len: usize,
+) -> Result<bool> {
+    hyb_rc(imp::rsl_hyb_add_usm(stream.raw, dst, src, len as i64))
+}
+
+/// `n` rows of `x` (`[n][k]`) through each matrix of `mats` (`accum`: `y += W x`). One
+/// row: the MMVQ matvecs; more: the prefill block's GEMMs — int8 for a format whose bit is
+/// in `w8a8` (the input quantized once into `qscr`, [`hyb_qscr_bytes`]), f32 otherwise.
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes and formats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_mm(
+    stream: &SyclStream,
+    mats: &[HybMat],
+    x: *const f32,
+    k: usize,
+    n: usize,
+    accum: bool,
+    w8a8: u32,
+    qscr: *mut std::ffi::c_void,
+    qscr_bytes: usize,
+) -> Result<bool> {
+    let (Some(nm), Some(k), Some(n)) = (hyb_i(mats.len()), hyb_i(k), hyb_i(n)) else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_mm_usm(
+        stream.raw,
+        mats.as_ptr(),
+        nm,
+        x,
+        k,
+        n,
+        accum as std::os::raw::c_int,
+        w8a8,
+        qscr,
+        qscr_bytes as i64,
+    ))
+}
+
+/// The dense SwiGLU FFN of `n` rows: `out = W_down (silu(W_gate x) * (W_up x))`, `g` / `u`
+/// `[n][dff]` scratch. Weights `(pointer, format code)`.
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes and formats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_swiglu(
+    stream: &SyclStream,
+    gate: (*const std::ffi::c_void, i32),
+    up: (*const std::ffi::c_void, i32),
+    down: (*const std::ffi::c_void, i32),
+    x: *const f32,
+    g: *mut f32,
+    u: *mut f32,
+    out: *mut f32,
+    dff: usize,
+    d: usize,
+    n: usize,
+    w8a8: u32,
+    qscr: *mut std::ffi::c_void,
+    qscr_bytes: usize,
+) -> Result<bool> {
+    let (Some(dff), Some(d), Some(n)) = (hyb_i(dff), hyb_i(d), hyb_i(n)) else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_swiglu_usm(
+        stream.raw,
+        gate.0,
+        gate.1,
+        up.0,
+        up.1,
+        down.0,
+        down.1,
+        x,
+        g,
+        u,
+        out,
+        dff,
+        d,
+        n,
+        w8a8,
+        qscr,
+        qscr_bytes as i64,
+    ))
+}
+
+/// The causal depthwise conv + SiLU over `n` rows of `c` channels (`k` taps; `state`
+/// `[k - 1][c]`, in and out).
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_conv_silu(
+    stream: &SyclStream,
+    x: *const f32,
+    w: *const f32,
+    state: *mut f32,
+    out: *mut f32,
+    n: usize,
+    c: usize,
+    k: usize,
+) -> Result<bool> {
+    let (Some(n), Some(c), Some(k)) = (hyb_i(n), hyb_i(c), hyb_i(k)) else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_conv_silu_usm(
+        stream.raw, x, w, state, out, n, c, k,
+    ))
+}
+
+/// The gated delta rule over `n` conv'd rows (`qkv` `c` wide: q heads | k heads | v heads;
+/// `state` `[n_v][qk][vd]`, in and out; `o` `[n][n_v][vd]`). From `chunk_min` rows (0 =
+/// never) the chunked form runs in `scr` ([`hyb_delta_floats`]), else the per-row kernel.
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_delta_rule(
+    stream: &SyclStream,
+    qkv: *const f32,
+    alpha: *const f32,
+    beta: *const f32,
+    ssm_a: *const f32,
+    dt_bias: *const f32,
+    state: *mut f32,
+    o: *mut f32,
+    n: usize,
+    n_v: usize,
+    n_qk: usize,
+    qk: usize,
+    c: usize,
+    vd: usize,
+    scr: *mut f32,
+    scr_floats: usize,
+    chunk_min: usize,
+) -> Result<bool> {
+    let dims = [n, n_v, n_qk, qk, c, vd, chunk_min].map(hyb_i);
+    let [Some(n), Some(n_v), Some(n_qk), Some(qk), Some(c), Some(vd), Some(cm)] = dims else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_delta_rule_usm(
+        stream.raw,
+        qkv,
+        alpha,
+        beta,
+        ssm_a,
+        dt_bias,
+        state,
+        o,
+        n,
+        n_v,
+        n_qk,
+        qk,
+        c,
+        vd,
+        scr,
+        scr_floats as i64,
+        cm,
+    ))
+}
+
+/// `o = rmsnorm(o) w silu(z)` over `rows` rows of `width`.
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes.
+pub unsafe fn hyb_gated_rmsnorm(
+    stream: &SyclStream,
+    o: *mut f32,
+    z: *const f32,
+    w: *const f32,
+    rows: usize,
+    width: usize,
+    eps: f32,
+) -> Result<bool> {
+    let (Some(rows), Some(width)) = (hyb_i(rows), hyb_i(width)) else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_gated_rmsnorm_usm(
+        stream.raw, o, z, w, rows, width, eps,
+    ))
+}
+
+/// The gated attention's q / k / v after their projections (`n` rows at `pos0`): q / k
+/// head norms (`qn` / `kn`, null = none), the partial RoPE (`rd` dims, `inv` its
+/// frequencies), q into `q_out`, k / v into the f16 mirrors (`cap` positions a head) and
+/// as f32 into `kst` / `vst` (row stride `sst`, head stride `shs`).
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_attn_post(
+    stream: &SyclStream,
+    qg: *const f32,
+    k: *const f32,
+    v: *const f32,
+    qn: *const f32,
+    kn: *const f32,
+    inv: *const f32,
+    q_out: *mut f32,
+    km: *mut u16,
+    vm: *mut u16,
+    kst: *mut f32,
+    vst: *mut f32,
+    sst: usize,
+    shs: usize,
+    n: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    rd: usize,
+    cap: usize,
+    pos0: usize,
+    eps: f32,
+) -> Result<bool> {
+    let dims = [n, nh, nkv, hd, rd, cap, pos0].map(hyb_i);
+    let [Some(n), Some(nh), Some(nkv), Some(hd), Some(rd), Some(cap), Some(pos0)] = dims else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_attn_post_usm(
+        stream.raw,
+        qg,
+        k,
+        v,
+        qn,
+        kn,
+        inv,
+        q_out,
+        km as *mut std::ffi::c_void,
+        vm as *mut std::ffi::c_void,
+        kst,
+        vst,
+        sst as i64,
+        shs as i64,
+        n,
+        nh,
+        nkv,
+        hd,
+        rd,
+        cap,
+        pos0,
+        eps,
+    ))
+}
+
+/// Causal attention of `n` rows at `pos0` over the f16 mirrors (one row: the split
+/// decode kernel, `part` [`hyb_attn_part_floats`]; more: the tiled prefill kernel).
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_attn(
+    stream: &SyclStream,
+    q: *const f32,
+    km: *const u16,
+    vm: *const u16,
+    out: *mut f32,
+    part: *mut f32,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    cap: usize,
+    pos0: usize,
+    n: usize,
+) -> Result<bool> {
+    let dims = [nh, nkv, hd, cap, pos0, n].map(hyb_i);
+    let [Some(nh), Some(nkv), Some(hd), Some(cap), Some(pos0), Some(n)] = dims else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_attn_usm(
+        stream.raw,
+        q,
+        km as *const std::ffi::c_void,
+        vm as *const std::ffi::c_void,
+        out,
+        part,
+        nh,
+        nkv,
+        hd,
+        cap,
+        pos0,
+        n,
+    ))
+}
+
+/// `a *= sigmoid(gate)` over `n` rows of `nh` heads, the gate the second half of each `qg`
+/// head (`[n][nh][2 hd]`).
+///
+/// # Safety
+/// USM pointers on `stream` of the stated shapes.
+pub unsafe fn hyb_attn_gate(
+    stream: &SyclStream,
+    a: *mut f32,
+    qg: *const f32,
+    n: usize,
+    nh: usize,
+    hd: usize,
+) -> Result<bool> {
+    let (Some(n), Some(nh), Some(hd)) = (hyb_i(n), hyb_i(nh), hyb_i(hd)) else {
+        return Ok(false);
+    };
+    hyb_rc(imp::rsl_hyb_attn_gate_usm(stream.raw, a, qg, n, nh, hd))
 }
 
 #[cfg(test)]

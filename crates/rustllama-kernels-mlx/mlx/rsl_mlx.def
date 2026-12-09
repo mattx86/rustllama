@@ -150,3 +150,18 @@ EXPORTS
     rsl_mlx_fast_get_mask
     rsl_mlx_fast_available
     rsl_mlx_fast_matvec
+
+    ; The hybrid (qwen35) device forward (rsl_mlx_hyb.metal + the base kernels)
+    rsl_mlx_hyb_available
+    rsl_mlx_hyb_begin
+    rsl_mlx_hyb_end
+    rsl_mlx_hyb_rmsnorm
+    rsl_mlx_hyb_add
+    rsl_mlx_hyb_silu_mul
+    rsl_mlx_hyb_mm
+    rsl_mlx_hyb_conv_silu
+    rsl_mlx_hyb_delta_rule
+    rsl_mlx_hyb_gated_rmsnorm
+    rsl_mlx_hyb_attn_post
+    rsl_mlx_hyb_attn
+    rsl_mlx_hyb_attn_gate

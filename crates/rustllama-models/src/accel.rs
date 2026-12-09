@@ -107,7 +107,7 @@ fn cuda_cache() -> Option<&'static Mutex<ck::CudaMatvecCache>> {
 /// Push the generic-format W8A8 decode matvecs' per-format gate into the CUDA backend
 /// once, before any matvec runs or a step graph is captured: bit `fmt` (the generic
 /// family's format code — Q3_K 6, Q2_K 7, IQ3_S 8, and the int8-only IQ3_XXS 9, IQ2_XXS 10,
-/// IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14) where `matvec:gen_w8a8:<fmt>` passed (int8
+/// IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-40 NVFP4 15) where `matvec:gen_w8a8:<fmt>` passed (int8
 /// activations, one scale a 128 — LOSSY, graded vs the fair per-128 W8A8 reference AND
 /// faster than the f32 MMVQ, or for the int8-only formats than their row-dot kernel). Fail-closed; `RUSTLLAMA_QX_W8A8=0|1` overrides in the
 /// backend. Reads the tuner cache only (no `cuda_active()`: this runs inside the cache's
@@ -126,6 +126,7 @@ fn push_gen_w8a8_mask() {
             (12, "iq2_s"),
             (13, "iq1_s"),
             (14, "iq1_m"),
+            (15, "nvfp4g"),
         ] {
             if kernel_verdict(&format!(
                 "{}{name}",
@@ -426,6 +427,7 @@ fn dtype_to_packed_kind(dtype: Dtype) -> Option<PackedKind> {
         Dtype::IQ1_SRaw => Some(PackedKind::Iq1_S),
         Dtype::IQ1_MRaw => Some(PackedKind::Iq1_M),
         Dtype::Nvfp4Raw => Some(PackedKind::Nvfp4),
+        Dtype::Nvfp4GgmlRaw => Some(PackedKind::Nvfp4Ggml),
         Dtype::Q3_KRaw => Some(PackedKind::Q3_K),
         Dtype::PQ2_0Raw => Some(PackedKind::Pq2_0),
         Dtype::Mxfp4Raw => Some(PackedKind::Mxfp4),
@@ -781,7 +783,7 @@ fn sycl_fused_backend_trustworthy() -> bool {
 /// device is a TC-capable Blackwell (`ck::blackwell_tc_available`). Fail-closed:
 /// if either FP4 kernel hasn't been validated or miscomputed, the whole FP4 TC
 /// path stays off and the scalar path runs. Cached once (process-wide).
-fn fp4_tc_enabled() -> bool {
+pub(crate) fn fp4_tc_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| {
         kernel_verdict(rustllama_tuner::VERDICT_GEMM_NVFP4_TC)
@@ -1196,6 +1198,48 @@ fn moe_down_w8a8_enabled() -> bool {
             && verdict_gate(
                 "RUSTLLAMA_GEMM_MOE_DOWN_W8A8",
                 rustllama_tuner::VERDICT_GEMM_MOE_DOWN_W8A8,
+            )
+    })
+}
+
+/// The 512-wide f16-mirror prefill attention on tensor cores — the `attn:rows_f16_wide_tc`
+/// verdict (correct and faster than the CUDA-core kernel); `RUSTLLAMA_ATTN_WIDE_TC=0|1`
+/// overrides it.
+fn attn_wide_tc_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active()
+            && verdict_gate(
+                "RUSTLLAMA_ATTN_WIDE_TC",
+                rustllama_tuner::VERDICT_ATTN_WIDE_TC,
+            )
+    })
+}
+
+/// The hybrid forward's chunked delta rule in prefill — the `hyb:delta_chunked` verdict
+/// (matches the per-row kernel to float order and is faster); `RUSTLLAMA_HYB_DELTA_CHUNK=0|1`
+/// overrides it.
+fn hyb_delta_chunk_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active()
+            && verdict_gate(
+                "RUSTLLAMA_HYB_DELTA_CHUNK",
+                rustllama_tuner::VERDICT_HYB_DELTA_CHUNKED,
+            )
+    })
+}
+
+/// The hybrid forward's per-row delta rule in prefill as a state column a thread — the
+/// `hyb:delta_col` verdict (matches the multi-warp kernel to float order and is faster);
+/// `RUSTLLAMA_HYB_DELTA_COL=0|1` overrides it.
+fn hyb_delta_col_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active()
+            && verdict_gate(
+                "RUSTLLAMA_HYB_DELTA_COL",
+                rustllama_tuner::VERDICT_HYB_DELTA_COL,
             )
     })
 }
@@ -4069,32 +4113,18 @@ pub fn ssm_chunk() -> u32 {
 // P17: GPU DeltaNet chunked-prefill dispatch (the hybrid-model tok/s ceiling).
 // ============================================================
 
-/// Whether the GPU DeltaNet chunked-prefill kernel (`ssm:delta_net`) is
-/// auto-enabled for the hybrid SSM prefill. **AUTOMATIC, no env var** and
-/// fail-closed:
-///   1. the on-device PARITY verdict [`rustllama_tuner::VERDICT_SSM_DELTA_NET`]
-///      (banked per-backend by `tune --validate-kernels` → `doctor --sycl-parity`
-///      / `--cuda-parity` / `--metal-parity` grading the kernel ≡ the CPU chunked
-///      reference within ≈1e-3), AND
-///   2. a conservative PERF proxy — an active **CUDA** GPU, an active Apple
-///      **MLX** GPU, or a **dedicated-VRAM SYCL** GPU ([`sycl_dedicated_vram_bytes`]
-///      is `Some`). On a unified-memory integrated iGPU (Iris Xe: USM *is* host RAM,
-///      and the per-head work underutilizes the EUs) the chunked GPU scan is no
-///      faster than the SIMD+rayon CPU path, so it stays OFF — the same
-///      integrated-GPU fail-closed reasoning the MoE device tier uses. A measured
-///      on-device A/B (a `tune` SSM-prefill stage) is the follow-up that would
-///      replace this proxy with a real "measured faster".
-///
-/// When this is `false` (the Iris Xe box here, any non-GPU host, or an unvalidated
-/// device) the hybrid DeltaNet forward is BYTE-IDENTICAL to the CPU path.
+/// Whether the GPU DeltaNet chunked prefill (`ssm:delta_net`) is on for the host hybrid
+/// forward. **AUTOMATIC, no env var**, fail-closed: the on-device verdict
+/// [`rustllama_tuner::VERDICT_SSM_DELTA_NET`] (banked by `tune --validate-kernels`:
+/// `doctor --cuda-parity` / `--metal-parity` grade the kernel against the CPU chunked
+/// reference; `--sycl-parity` also times it, copies included, against the CPU path the
+/// forward runs otherwise and passes it only where it is faster — on an integrated GPU it
+/// may not be), and an active CUDA / MLX GPU or a SYCL stream on this thread
+/// ([`try_delta_net_chunk_prefill`] checks the last per call). When this is `false` the
+/// hybrid DeltaNet forward is BYTE-IDENTICAL to the CPU path.
 fn delta_net_chunk_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        if !kernel_verdict(rustllama_tuner::VERDICT_SSM_DELTA_NET) {
-            return false;
-        }
-        cuda_active() || mlx_active() || sycl_dedicated_vram_bytes().is_some()
-    })
+    *ON.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_SSM_DELTA_NET))
 }
 
 /// P17: run the Gated-DeltaNet chunked-prefill recurrence for ALL V-heads on the
@@ -4174,58 +4204,62 @@ pub fn try_delta_net_chunk_prefill(
         .is_ok();
     }
 
-    // SYCL USM path (dedicated-VRAM Intel GPU) — validatable here.
-    let stream = match sk::create_stream(0) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let bufs = (
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, q.len()),
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, k.len()),
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, v.len()),
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, g.len()),
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, beta.len()),
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, state.len()),
-        sk::SyclSharedBuffer::<f32>::alloc(&stream, out.len()),
-    );
-    let (mut qb, mut kb, mut vb, mut gb, mut bb, mut sb, mut ob) = match bufs {
-        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(gg)) => (a, b, c, d, e, f, gg),
-        _ => return false,
-    };
-    qb.as_mut_slice().copy_from_slice(q);
-    kb.as_mut_slice().copy_from_slice(k);
-    vb.as_mut_slice().copy_from_slice(v);
-    gb.as_mut_slice().copy_from_slice(g);
-    bb.as_mut_slice().copy_from_slice(beta);
-    sb.as_mut_slice().copy_from_slice(state); // incoming recurrent state
-    ob.as_mut_slice().fill(0.0);
-    // SAFETY: seven live USM allocations on `stream`, sized to the slices above;
-    // the kernel `.wait()`s before returning.
-    let res = unsafe {
-        sk::delta_net_chunk_f32_usm_raw(
-            &stream,
-            qb.as_ptr(),
-            kb.as_ptr(),
-            vb.as_ptr(),
-            gb.as_ptr(),
-            bb.as_ptr(),
-            sb.as_mut_ptr(),
-            ob.as_mut_ptr(),
-            n_heads as u32,
-            seq_len as u32,
-            head_qk_dim as u32,
-            head_v_dim as u32,
-            chunk_len as u32,
-        )
-    };
-    match res {
-        Ok(()) => {
-            out.copy_from_slice(ob.as_slice());
-            state.copy_from_slice(sb.as_slice());
-            true
-        }
-        Err(_) => false,
+    // SYCL: the thread's stream (the forward's), USM buffers on it.
+    if !sycl_healthy() {
+        return false;
     }
+    SYCL_STREAM.with(|slot| {
+        let slot = slot.borrow();
+        let Some(stream) = slot.as_ref() else {
+            return false;
+        };
+        let bufs = (
+            sk::SyclSharedBuffer::<f32>::alloc(stream, q.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, k.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, v.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, g.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, beta.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, state.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, out.len()),
+        );
+        let (mut qb, mut kb, mut vb, mut gb, mut bb, mut sb, mut ob) = match bufs {
+            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(gg)) => (a, b, c, d, e, f, gg),
+            _ => return false,
+        };
+        qb.as_mut_slice().copy_from_slice(q);
+        kb.as_mut_slice().copy_from_slice(k);
+        vb.as_mut_slice().copy_from_slice(v);
+        gb.as_mut_slice().copy_from_slice(g);
+        bb.as_mut_slice().copy_from_slice(beta);
+        sb.as_mut_slice().copy_from_slice(state); // incoming recurrent state
+                                                  // SAFETY: seven live USM allocations on `stream`, sized to the slices above; the
+                                                  // kernel `.wait()`s before returning.
+        let res = unsafe {
+            sk::delta_net_chunk_f32_usm_raw(
+                stream,
+                qb.as_ptr(),
+                kb.as_ptr(),
+                vb.as_ptr(),
+                gb.as_ptr(),
+                bb.as_ptr(),
+                sb.as_mut_ptr(),
+                ob.as_mut_ptr(),
+                n_heads as u32,
+                seq_len as u32,
+                head_qk_dim as u32,
+                head_v_dim as u32,
+                chunk_len as u32,
+            )
+        };
+        match res {
+            Ok(()) => {
+                out.copy_from_slice(ob.as_slice());
+                state.copy_from_slice(sb.as_slice());
+                true
+            }
+            Err(_) => false,
+        }
+    })
 }
 
 /// P16: apply `[inference].lock_usm`. Forwards to the SYCL USM-pin gate.
@@ -8606,6 +8640,13 @@ struct UsmAttnContext {
     /// computes at a time. Sized `n_heads * head_dim`.
     q_scratch_f32: Option<sk::SyclSharedBuffer<'static, f32>>,
     out_scratch_f32: Option<sk::SyclSharedBuffer<'static, f32>>,
+    /// The generic per-layer forward's (`gen_arch::GenModel`) f16 K/V mirrors (see
+    /// [`SyclGenKv`]); `None` until a `GenModel` runs on the SYCL blocks.
+    gen_kv: Option<SyclGenKv>,
+    /// The hybrid (qwen35) device forward's data on this thread (`llama_arch/hybrid_sycl.rs`:
+    /// one model's small tensors and scratch, one sequence's state). Its USM buffers borrow
+    /// `stream`, so `Drop` clears it first.
+    hyb: Option<Box<dyn std::any::Any>>,
     /// The queue every buffer above was allocated on (and is freed through). BOXED: a
     /// buffer keeps a pointer to the stream, and `try_new` allocates the K/V caches before
     /// the context moves into its thread-local — an inline stream left those pointers at
@@ -8696,6 +8737,8 @@ impl UsmAttnContext {
             matvec_f16_x: None,
             matvec_f16_out: None,
             prefill_q_f32: None,
+            gen_kv: None,
+            hyb: None,
             prefill_k_f32: None,
             prefill_v_f32: None,
             prefill_out_f32: None,
@@ -9142,6 +9185,8 @@ impl Drop for UsmAttnContext {
         // F32 prefill flash-attention scratch — same Drop-before-
         // stream ordering as everything else.
         self.prefill_q_f32 = None;
+        self.gen_kv = None;
+        self.hyb = None;
         self.prefill_k_f32 = None;
         self.prefill_v_f32 = None;
         self.prefill_out_f32 = None;
@@ -13482,14 +13527,6 @@ pub fn dev_attn_capable() -> bool {
     cuda_active() || usm_attn_enabled() || mlx_active()
 }
 
-/// Whether a SYCL or Metal device block may run models here rather than CUDA's: their RoPE
-/// kernels rotate half-split pairs only (the CPU and CUDA ones also rotate interleaved), so
-/// where this holds the interleaved-RoPE families keep their load-time q / k reorder
-/// (`llama_arch::rope_native_interleaved`) and those blocks keep running them.
-pub(crate) fn half_split_rope_device() -> bool {
-    !cuda_active() && (usm_attn_enabled() || mlx_active())
-}
-
 /// The device blocks' format of a weight dtype — one numbering for every backend
 /// (`BlockFmt`, emitted to the kernels as `rsl_formats.h`).
 fn block_fmt(dtype: Dtype) -> Option<BlockFmt> {
@@ -13687,6 +13724,8 @@ pub fn try_decode_attn_block_sycl_f32(
     // q/k/v biases (Qwen2), each optional.
     qkv_bias: (Option<&[f32]>, Option<&[f32]>, Option<&[f32]>),
     inv_freq: &[f32],
+    // q / k stored with interleaved rotation pairs (the llama family's GGUF layout).
+    rope_interleaved: bool,
     hidden: &mut [f32],
     h_norm2: &mut [f32],
     k_buf: &mut [f32],
@@ -13748,6 +13787,8 @@ pub fn try_decode_attn_block_sycl_f32(
         b_q: ptr(b_q),
         b_k: ptr(b_k),
         b_v: ptr(b_v),
+        rope_interleaved,
+        ..Default::default()
     };
     if hidden.len() != d_model
         || h_norm2.len() != d_model
@@ -14433,6 +14474,7 @@ pub fn try_prefill_block_sycl_f32(
     k_norm: Option<&[f32]>,
     qkv_bias: (Option<&[f32]>, Option<&[f32]>, Option<&[f32]>),
     inv_freq: &[f32],
+    rope_interleaved: bool,
     hidden: &mut [f32],
     mut host_kv: HostKvRows<'_>,
     dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
@@ -14536,6 +14578,8 @@ pub fn try_prefill_block_sycl_f32(
         b_q: ptr(b_q),
         b_k: ptr(b_k),
         b_v: ptr(b_v),
+        rope_interleaved,
+        ..Default::default()
     };
     let ran = USM_ATTN.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -14686,6 +14730,553 @@ pub fn fetch_resident_prefill_hidden_sycl_f32(hidden: &mut [f32]) -> bool {
         tracing::warn!("SYCL prefill block: the device-resident residual could not be read back");
     }
     ok
+}
+
+// ---- the generic per-layer forward (`gen_arch::GenModel`) on the SYCL blocks ----------
+//
+// Gemma 1 / 2 / 3 and GLM-4's dense layers run through the same decode and prefill blocks
+// as the llama path, with the generic forward's extras (`DecodeBlockExtras`: sandwich
+// norms, GeGLU) — the SYCL counterpart of the CUDA per-layer device forward
+// (`gen_arch/dev.rs`). The host forward drove the GPU one projection at a time, or (below
+// the tuned crossover, as on an Iris Xe) not at all: Gemma 3 1B prefilled 512 tokens in
+// ~5.7 s on the CPU there. Each K/V slot has its own f16 mirror here (head-major, every
+// position); the host `KvStore` stays the source of truth — every block's rows are copied
+// into it — so the host forward can take over at any layer.
+
+/// `GenModel`'s f16 K/V mirrors in the thread's USM context: per K/V slot, head-major
+/// `[n_kv][cap][hd]` K and V. `valid[s]`: rows `< valid[s]` of slot `s` hold the sequence
+/// `tag`'s K/V.
+struct SyclGenKv {
+    k: Vec<sk::SyclSharedBuffer<'static, u16>>,
+    v: Vec<sk::SyclSharedBuffer<'static, u16>>,
+    geo: Vec<(usize, usize)>,
+    cap: usize,
+    tag: u64,
+    valid: Vec<usize>,
+}
+
+/// Whether `GenModel` layers run on the SYCL device blocks: `RUSTLLAMA_GEN_SYCL=0|1`
+/// off / forced, else where the SYCL prefill block's verdicts are on (the same parity and
+/// perf verdicts the llama path's prefill block reads) and no CUDA GPU is active.
+pub fn sycl_gen_enabled() -> bool {
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = *ON.get_or_init(
+        || match std::env::var("RUSTLLAMA_GEN_SYCL").ok().as_deref() {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        },
+    );
+    !cuda_active() && usm_attn_enabled() && forced.unwrap_or_else(sycl_prefill_block_enabled)
+}
+
+/// Whether a `GenModel` decode step runs on the SYCL decode block (the llama path's
+/// decode-block verdicts; `RUSTLLAMA_GEN_SYCL=0` off).
+pub fn sycl_gen_decode_enabled() -> bool {
+    sycl_gen_enabled() && dev_attn_sycl_enabled()
+}
+
+/// The thread's USM context, built with minimal dims where there is none (the gen
+/// mirrors are sized apart from the llama path's `cfg`).
+fn with_gen_ctx<R>(f: impl FnOnce(&mut UsmAttnContext) -> Option<R>) -> Option<R> {
+    USM_ATTN.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        if slot.is_none() {
+            *slot = UsmAttnContext::try_new(UsmAttnConfig {
+                n_layers: 1,
+                n_heads: 1,
+                n_kv_heads: 1,
+                head_dim: 128,
+                max_ctx: 16,
+                d: 0,
+                d_ff: 0,
+            });
+        }
+        f(slot.as_mut()?)
+    })
+}
+
+/// Get the thread's gen mirrors ready for a call writing positions `[pos0, end)` of the
+/// sequence `tag` with slot geometry `geo` (`(n_kv, hd)` per K/V slot): room for `end`
+/// positions (a grown allocation starts empty), and every slot's rows `[0, pos0)` valid —
+/// the rows it holds for `tag` stay (at most `prefix_ok`: the sequence may have been cut
+/// back and rewritten since), the rest `seed(slot, from, k, v, cap)` copies in from the
+/// host K/V (rows `[from, pos0)`, head-major f16 bits; a windowed slot needs only its
+/// window). False = no SYCL context, or an allocation failed.
+pub(crate) fn sycl_gen_prepare(
+    tag: u64,
+    geo: &[(usize, usize)],
+    prefix_ok: usize,
+    pos0: usize,
+    end: usize,
+    mut seed: impl FnMut(usize, usize, &mut [u16], &mut [u16], usize),
+) -> bool {
+    with_gen_ctx(|ctx| {
+        let fits = ctx
+            .gen_kv
+            .as_ref()
+            .is_some_and(|g| g.geo == geo && g.cap >= end);
+        if !fits {
+            let old_cap = ctx.gen_kv.as_ref().map_or(0, |g| g.cap);
+            // Free the old mirrors first: on an iGPU they are host RAM.
+            ctx.gen_kv = None;
+            let cap = end.max(old_cap * 2).max(1024).next_multiple_of(256);
+            let mut k = Vec::with_capacity(geo.len());
+            let mut v = Vec::with_capacity(geo.len());
+            for &(nkv, hd) in geo {
+                let n = (nkv * hd * cap).max(1);
+                // SAFETY: the `'static` is the context's lie (see `k_caches`): the buffers
+                // live in `ctx.gen_kv`, which `Drop` clears before the stream.
+                let kb = sk::SyclSharedBuffer::<u16>::alloc(&ctx.stream, n).ok()?;
+                let vb = sk::SyclSharedBuffer::<u16>::alloc(&ctx.stream, n).ok()?;
+                unsafe {
+                    k.push(std::mem::transmute::<
+                        sk::SyclSharedBuffer<'_, u16>,
+                        sk::SyclSharedBuffer<'static, u16>,
+                    >(kb));
+                    v.push(std::mem::transmute::<
+                        sk::SyclSharedBuffer<'_, u16>,
+                        sk::SyclSharedBuffer<'static, u16>,
+                    >(vb));
+                }
+            }
+            ctx.gen_kv = Some(SyclGenKv {
+                k,
+                v,
+                geo: geo.to_vec(),
+                cap,
+                tag,
+                valid: vec![0; geo.len()],
+            });
+        }
+        let g = ctx.gen_kv.as_mut()?;
+        if g.tag != tag {
+            g.tag = tag;
+            g.valid.iter_mut().for_each(|v| *v = 0);
+        }
+        for s in 0..geo.len() {
+            let have = g.valid[s].min(prefix_ok);
+            if have < pos0 {
+                seed(s, have, g.k[s].as_mut_slice(), g.v[s].as_mut_slice(), g.cap);
+            }
+            g.valid[s] = pos0;
+        }
+        Some(())
+    })
+    .is_some()
+}
+
+/// `f(k, v, cap)` over K/V slot `slot`'s gen mirrors (head-major f16 bits), read after the
+/// blocks that wrote them synced. `None` where there are none.
+pub(crate) fn sycl_gen_mirror<R>(
+    slot: usize,
+    f: impl FnOnce(&[u16], &[u16], usize) -> R,
+) -> Option<R> {
+    USM_ATTN.with(|cell| {
+        let mut slot_ref = cell.try_borrow_mut().ok()?;
+        let g = slot_ref.as_mut()?.gen_kv.as_mut()?;
+        let (k, v) = (g.k.get(slot)?, g.v.get(slot)?);
+        Some(f(k.as_slice(), v.as_slice(), g.cap))
+    })
+}
+
+/// One `GenModel` layer as the SYCL blocks take it (dense FFN; head norms, biases,
+/// sandwich norms optional).
+pub(crate) struct SyclGenLayer<'a> {
+    pub wq: &'a Tensor,
+    pub wk: &'a Tensor,
+    pub wv: &'a Tensor,
+    pub wo: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub up: &'a Tensor,
+    pub down: &'a Tensor,
+    pub d_ff: usize,
+    pub attn_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub post_attn_norm: Option<&'a [f32]>,
+    pub post_ffn_norm: Option<&'a [f32]>,
+    pub q_norm: Option<&'a [f32]>,
+    pub k_norm: Option<&'a [f32]>,
+    pub bias: (Option<&'a [f32]>, Option<&'a [f32]>, Option<&'a [f32]>),
+    pub inv_freq: &'a [f32],
+    pub n_heads: usize,
+    pub n_kv: usize,
+    pub hd: usize,
+    pub d_model: usize,
+    pub eps: f32,
+    /// Keys a query sees, itself included (0 = every earlier one).
+    pub window: u32,
+    pub softcap: f32,
+    pub gelu: bool,
+}
+
+impl SyclGenLayer<'_> {
+    fn extras(&self) -> sk::DecodeBlockExtras {
+        let p = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+        sk::DecodeBlockExtras {
+            q_norm: p(self.q_norm),
+            k_norm: p(self.k_norm),
+            b_q: p(self.bias.0),
+            b_k: p(self.bias.1),
+            b_v: p(self.bias.2),
+            post_attn_norm: p(self.post_attn_norm),
+            post_ffn_norm: p(self.post_ffn_norm),
+            gelu: self.gelu,
+            ..Default::default()
+        }
+    }
+
+    /// The shapes every block checks again, so a decline here costs nothing queued.
+    fn shapes_ok(&self) -> bool {
+        let (d, nq, nk) = (self.d_model, self.n_heads * self.hd, self.n_kv * self.hd);
+        let len_ok = |v: Option<&[f32]>, n: usize| v.is_none_or(|v| v.len() == n);
+        self.hd % 16 == 0
+            && self.hd <= 256
+            && self.n_kv > 0
+            && self.n_heads % self.n_kv == 0
+            && self.d_ff > 0
+            && self.attn_norm.len() == d
+            && self.ffn_norm.len() == d
+            && self.inv_freq.len() == self.hd / 2
+            && len_ok(self.post_attn_norm, d)
+            && len_ok(self.post_ffn_norm, d)
+            && len_ok(self.q_norm, self.hd)
+            && len_ok(self.k_norm, self.hd)
+            && len_ok(self.bias.0, nq)
+            && len_ok(self.bias.1, nk)
+            && len_ok(self.bias.2, nk)
+    }
+}
+
+/// Layer `l` over the `n` rows at positions `pos0..` on the SYCL prefill block, K/V into
+/// slot `slot`'s gen mirror (rows `[0, pos0)` there: [`sycl_gen_prepare`]). The residual
+/// stays on the device ([`fetch_resident_prefill_hidden_sycl_f32`]); `resident`: the
+/// previous call left it there and `hidden` is not read. Waits before returning, so the
+/// chunk's K/V rows can be read out ([`sycl_gen_mirror`]). False = declined, nothing
+/// changed (with `resident`, the residual is still the previous layer's).
+pub(crate) fn sycl_gen_prefill(
+    l: &SyclGenLayer,
+    slot: usize,
+    pos0: usize,
+    n: usize,
+    hidden: &mut [f32],
+    resident: bool,
+) -> bool {
+    if n == 0 || !l.shapes_ok() || (!resident && hidden.len() != n * l.d_model) {
+        return false;
+    }
+    let d = l.d_model;
+    let kind =
+        |t: &Tensor, k: usize| sycl_prefill_weight_kind(t.dtype).filter(|&(_, a)| k % a == 0);
+    let fmts = [
+        kind(l.wq, d),
+        kind(l.wk, d),
+        kind(l.wv, d),
+        kind(l.wo, l.n_heads * l.hd),
+        kind(l.gate, d),
+        kind(l.up, d),
+        kind(l.down, l.d_ff),
+    ];
+    if fmts.iter().any(|f| f.is_none()) {
+        return false;
+    }
+    let ran = with_gen_ctx(|ctx| {
+        let (cap, valid) = {
+            let g = ctx.gen_kv.as_ref()?;
+            (g.cap, *g.valid.get(slot)?)
+        };
+        if valid < pos0 || pos0 + n > cap {
+            return None;
+        }
+        let mut w = [None; 7];
+        for (i, t) in [l.wq, l.wk, l.wv, l.wo, l.gate, l.up, l.down]
+            .into_iter()
+            .enumerate()
+        {
+            let p = resolve_block_weight_usm(ctx, t)?;
+            w[i] = Some(sk::BlockWeight {
+                ptr: p as *const std::ffi::c_void,
+                kind: fmts[i]?.0,
+            });
+        }
+        let weights = sk::PrefillBlockWeights {
+            q: w[0]?,
+            k: w[1]?,
+            v: w[2]?,
+            o: w[3]?,
+            gate: w[4]?,
+            up: w[5]?,
+            down: w[6]?,
+            d_ff: l.d_ff as u32,
+        };
+        let shape = sk::PrefillBlockShape {
+            n_heads: l.n_heads as u32,
+            n_kv_heads: l.n_kv as u32,
+            head_dim: l.hd as u32,
+            d_model: d as u32,
+            kv_len_base: pos0 as u32,
+            n_new: n as u32,
+            max_ctx: cap as u32,
+            rms_eps: l.eps,
+            window: l.window,
+            softcap: l.softcap,
+        };
+        let g = ctx.gen_kv.as_mut()?;
+        let (kmir, vmir) = (g.k[slot].as_mut_ptr(), g.v[slot].as_mut_ptr());
+        // SAFETY: the weights are this context's USM uploads of the validated formats and
+        // shapes; the norms / inv_freq / extras are host slices of the checked lengths;
+        // `hidden` holds `n · d_model` floats (unread when resident); the mirrors are slot
+        // `slot`'s `[n_kv][cap][hd]` f16 buffers on this stream, valid through `pos0`. No
+        // host K/V is written. The call waits before returning.
+        let r = unsafe {
+            sk::prefill_block_usm_raw(
+                &ctx.stream,
+                &weights,
+                l.attn_norm.as_ptr(),
+                l.ffn_norm.as_ptr(),
+                l.inv_freq.as_ptr(),
+                l.extras(),
+                hidden.as_mut_ptr(),
+                sk::HostKvPtr::None,
+                kmir,
+                vmir,
+                shape,
+                resident,
+                true,
+                sycl_prefill_w8a8_codes(),
+            )
+        };
+        match r {
+            Ok(true) => {
+                if let Some(g) = ctx.gen_kv.as_mut() {
+                    g.valid[slot] = pos0 + n;
+                }
+                Some(true)
+            }
+            Ok(false) => Some(false),
+            Err(_) => {
+                note_sycl_failure();
+                Some(false)
+            }
+        }
+    })
+    .unwrap_or(false);
+    if ran {
+        note_sycl_success();
+    }
+    ran
+}
+
+/// Layer `l` over the one row at `pos` on the SYCL decode block, CHAINED: submitted with
+/// no sync, the residual left on the device for the next layer (`resident`: the previous
+/// call left it there, `hidden` is not read) until [`sycl_gen_decode_drain`]. K/V into slot
+/// `slot`'s gen mirror (valid through `pos`); `step` (`< n_steps`) is this layer's staging
+/// slot in the token's chain. False = declined, nothing queued.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sycl_gen_decode(
+    l: &SyclGenLayer,
+    slot: usize,
+    step: usize,
+    n_steps: usize,
+    pos: usize,
+    hidden: &mut [f32],
+    resident: bool,
+) -> bool {
+    let d = l.d_model;
+    if !l.shapes_ok() || hidden.len() != d || step >= n_steps {
+        return false;
+    }
+    let kind = |t: &Tensor, k: usize| sycl_block_weight_kind(t.dtype).filter(|&(_, a)| k % a == 0);
+    let fmts = [
+        kind(l.wq, d),
+        kind(l.wk, d),
+        kind(l.wv, d),
+        kind(l.wo, l.n_heads * l.hd),
+        kind(l.gate, d),
+        kind(l.up, d),
+        kind(l.down, l.d_ff),
+    ];
+    if fmts.iter().any(|f| f.is_none()) {
+        return false;
+    }
+    let mut h_norm2 = vec![0f32; d];
+    let mut k_row = vec![0f32; l.n_kv * l.hd];
+    let mut v_row = vec![0f32; l.n_kv * l.hd];
+    let ran = with_gen_ctx(|ctx| {
+        let (cap, valid) = {
+            let g = ctx.gen_kv.as_ref()?;
+            (g.cap, *g.valid.get(slot)?)
+        };
+        if valid < pos || pos >= cap {
+            return None;
+        }
+        let mut w = [std::ptr::null::<std::ffi::c_void>(); 7];
+        for (i, t) in [l.wq, l.wk, l.wv, l.wo, l.gate, l.up, l.down]
+            .into_iter()
+            .enumerate()
+        {
+            w[i] = resolve_block_weight_usm(ctx, t)? as *const std::ffi::c_void;
+        }
+        let k = |i: usize| fmts[i].map_or(0, |f| f.0);
+        let g = ctx.gen_kv.as_mut()?;
+        let (kmir, vmir) = (g.k[slot].as_mut_ptr(), g.v[slot].as_mut_ptr());
+        // SAFETY: as `sycl_gen_prefill`; the decode block stages the host vectors into its
+        // slot `step` before returning, and `h_norm2` / `k_row` / `v_row` are only written
+        // without `defer` (never here).
+        let r = unsafe {
+            sk::decode_attn_block_usm_raw(
+                &ctx.stream,
+                w[0],
+                k(0),
+                w[1],
+                k(1),
+                w[2],
+                k(2),
+                w[3],
+                k(3),
+                Some((w[4], k(4), w[5], k(5), w[6], k(6), l.d_ff as u32)),
+                l.attn_norm.as_ptr(),
+                l.ffn_norm.as_ptr(),
+                l.inv_freq.as_ptr(),
+                hidden.as_mut_ptr(),
+                h_norm2.as_mut_ptr(),
+                k_row.as_mut_ptr(),
+                v_row.as_mut_ptr(),
+                kmir,
+                vmir,
+                l.n_heads as u32,
+                l.n_kv as u32,
+                l.hd as u32,
+                d as u32,
+                pos as u32,
+                cap as u32,
+                pos as u32 + 1,
+                l.eps,
+                l.window,
+                l.softcap,
+                l.extras(),
+                sk::DecodeBlockChain {
+                    slot: step as u32,
+                    n_slots: n_steps as u32,
+                    hidden_resident: resident,
+                    defer: true,
+                },
+            )
+        };
+        match r {
+            Ok((true, true)) => {
+                if let Some(g) = ctx.gen_kv.as_mut() {
+                    g.valid[slot] = pos + 1;
+                }
+                Some(true)
+            }
+            Ok(_) => Some(false),
+            Err(_) => {
+                note_sycl_failure();
+                Some(false)
+            }
+        }
+    })
+    .unwrap_or(false);
+    if ran {
+        note_sycl_success();
+    }
+    ran
+}
+
+/// Complete the layers [`sycl_gen_decode`] chained: wait, and copy the residual they left
+/// on the device into `hidden`. False = it could not be read (`hidden` is then stale).
+pub(crate) fn sycl_gen_decode_drain(hidden: &mut [f32]) -> bool {
+    let ok = USM_ATTN
+        .with(|cell| {
+            let slot = cell.try_borrow().ok()?;
+            let ctx = slot.as_ref()?;
+            // SAFETY: `hidden` is a live host slice; the slots it returns are not read.
+            unsafe { sk::decode_block_drain(&ctx.stream, Some(hidden)) }
+                .ok()
+                .flatten()
+                .map(|_| ())
+        })
+        .is_some();
+    if !ok {
+        note_sycl_failure();
+    }
+    ok
+}
+
+/// Whether the hybrid (qwen35) forward runs device-resident on the SYCL GPU
+/// (`llama_arch/hybrid_sycl.rs`): its own kernels' parity verdict (`hyb:dev_sycl`) and the
+/// decode / prefill blocks' gates, whose matvecs, GEMMs and flash kernels it runs.
+/// `RUSTLLAMA_HYBRID_DEVICE=0|1` overrides (as for the CUDA forward).
+pub(crate) fn sycl_hyb_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cuda_active()
+        && usm_attn_enabled()
+        && *ON.get_or_init(|| {
+            env_override("RUSTLLAMA_HYBRID_DEVICE").unwrap_or_else(|| {
+                sycl_prefill_block_enabled()
+                    && dev_attn_sycl_enabled()
+                    && kernel_verdict(rustllama_tuner::VERDICT_HYB_DEV_SYCL)
+            })
+        })
+}
+
+/// Whether the SYCL hybrid forward runs `w` with K = `k` at every row count: a format both
+/// the decode block's matvec and the prefill block's GEMM take, K a whole number of its
+/// blocks.
+pub(crate) fn sycl_hyb_fits(w: &Tensor, k: usize) -> bool {
+    [
+        sycl_block_weight_kind(w.dtype),
+        sycl_prefill_weight_kind(w.dtype),
+    ]
+    .iter()
+    .all(|kd| kd.is_some_and(|(_, bl)| k % bl == 0))
+}
+
+/// The SYCL hybrid forward's view of the thread's USM context: its stream and the weights'
+/// USM copies.
+pub(crate) struct SyclHybCtx<'a> {
+    ctx: &'a mut UsmAttnContext,
+}
+
+impl SyclHybCtx<'_> {
+    pub(crate) fn stream(&self) -> &sk::SyclStream {
+        &self.ctx.stream
+    }
+
+    /// `w`'s USM bytes and block format code for a call over `n` rows of K = `k` (the decode
+    /// block's matvec formats at one row, the prefill block's GEMM formats past it); `None`
+    /// = a format or K the kernels do not take, or the upload was declined.
+    pub(crate) fn weight(
+        &mut self,
+        w: &Tensor,
+        k: usize,
+        n: usize,
+    ) -> Option<(*const std::ffi::c_void, i32)> {
+        let (code, bl) = if n <= 1 {
+            sycl_block_weight_kind(w.dtype)?
+        } else {
+            sycl_prefill_weight_kind(w.dtype)?
+        };
+        if k % bl != 0 {
+            return None;
+        }
+        let p = resolve_block_weight_usm(self.ctx, w)?;
+        Some((p as *const std::ffi::c_void, code))
+    }
+}
+
+/// Run `f` over the thread's USM context (built where there is none) and its hybrid slot
+/// (taken out for the call, put back after). `None` = no SYCL context.
+pub(crate) fn with_sycl_hyb<R>(
+    f: impl FnOnce(&mut SyclHybCtx<'_>, &mut Option<Box<dyn std::any::Any>>) -> Option<R>,
+) -> Option<R> {
+    with_gen_ctx(|ctx| {
+        let mut slot = ctx.hyb.take();
+        let r = f(&mut SyclHybCtx { ctx: &mut *ctx }, &mut slot);
+        ctx.hyb = slot;
+        r
+    })
 }
 
 /// Read the FFN input an attention-only [`try_prefill_block_sycl_f32`] call (`dense_ffn`
@@ -14999,6 +15590,8 @@ pub fn try_decode_attn_block_mlx_f32(
     k_norm: Option<&[f32]>,
     qkv_bias: [Option<&[f32]>; 3],
     inv_freq: &[f32],
+    // q / k stored with interleaved rotation pairs (the llama family's GGUF layout).
+    rope_interleaved: bool,
     hidden: &mut [f32],
     h_norm2: &mut [f32],
     k_buf: &mut [f32],
@@ -15227,6 +15820,7 @@ pub fn try_decode_attn_block_mlx_f32(
                 rms_eps,
                 window as i32,
                 softcap,
+                rope_interleaved,
             )
         };
         match res {
@@ -20295,6 +20889,9 @@ fn sync_cuda_prefill_flags(g: &mut ck::CudaMatvecCache) {
     g.set_prefill_moe_grouped(moe_grouped_enabled());
     g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
     g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
+    ck::set_attn_wide_tc(Some(attn_wide_tc_enabled()));
+    ck::set_hyb_delta_chunk(Some(hyb_delta_chunk_enabled()));
+    ck::set_hyb_delta_col(Some(hyb_delta_col_enabled()));
 }
 
 /// A per-layer forward's hold on the default CUDA device for one forward pass

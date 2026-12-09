@@ -23,6 +23,21 @@ extern "C" {
 
 typedef struct rsl_stream rsl_stream;
 
+/* Per-layer extras of the generic per-layer forward (`gen_arch::GenModel`: Gemma, GLM-4)
+ * for the decode and prefill blocks (`rsl_decode_attn_block_usm`, `rsl_prefill_block_usm`);
+ * a null pointer = none of them (the llama path, unchanged). */
+typedef struct RslGenExt {
+    /* d_model each (host f32), null = absent: Gemma 2 / 3's and GLM-4's sandwich norms —
+     * the attention output, and the FFN output, RMSNormed before its residual add. */
+    const float* post_attn_norm;
+    const float* post_ffn_norm;
+    /* The gate's activation: 0 = SiLU (SwiGLU), 1 = GELU, tanh form (GeGLU). */
+    int gelu;
+    /* Prefill: no host K/V copy (`k_cache` / `v_cache` may be null) — the caller reads
+     * the chunk's rows out of the mirror itself. */
+    int no_host_kv;
+} RslGenExt;
+
 /* Init / teardown */
 rsl_stream* rsl_stream_create(int device_index);
 void        rsl_stream_destroy(rsl_stream* s);
@@ -1393,8 +1408,10 @@ int rsl_decode_attn_block_usm(rsl_stream* s,
                               const float* b_v,
                               /* chaining: the layer's K/V + staging slot, the
                                  slot count, flags (bit 0 = residual already in
-                                 the slab, bit 1 = defer the sync + copy-out). */
-                              int slot, int n_slots, int flags);
+                                 the slab, bit 1 = defer the sync + copy-out,
+                                 bit 2 = interleaved RoPE pairs). `gx`: the
+                                 generic forward's extras, null = none. */
+                              int slot, int n_slots, int flags, const RslGenExt* gx);
 
 /* Complete every chained decode-block layer: sync, copy the residual into
  * `hidden` (non-null), return the per-layer K/V slots (layer l's K row at
@@ -1423,7 +1440,7 @@ int rsl_prefill_block_usm(rsl_stream* s,
                           float* v_cache, uint16_t* k_mirror, uint16_t* v_mirror,
                           int n_heads, int n_kv_heads, int head_dim, int d_model,
                           int kv_len_base, int n_new, int max_ctx, float rms_eps,
-                          int window, float softcap, int flags);
+                          int window, float softcap, int flags, const RslGenExt* gx);
 
 /* Copy the residual the last prefill block kept on the device (n_elems floats) into
  * `hidden`. 1 = done, 0 = no such residual. */
@@ -1434,6 +1451,45 @@ int rsl_prefill_block_fetch_hidden(rsl_stream* s, float* hidden, long long n_ele
  * int8 path (w8a8 = 1), `iters` times, then a wait. 1 = done, 0 = declined. */
 int rsl_block_gemm_probe_usm(rsl_stream* s, int kind, const void* w_usm, const float* x_usm,
                              float* out_usm, int M, int K, int N, int w8a8, int iters);
+
+/* The hybrid (Gated DeltaNet + gated attention: qwen35) device-resident forward's ops
+ * (rustllama-models llama_arch/hybrid_sycl.rs). Every entry point only SUBMITS on the
+ * stream's in-order queue (rsl_hyb_wait syncs): 0 = queued, -1 = declined (nothing
+ * queued), -2 = a SYCL exception (latched for rsl_consume_error_count). */
+typedef struct RslHybMat {
+    const void* w; /* packed weight bytes (USM), block format `kind` */
+    int kind;
+    float* y;      /* [N][M] output */
+    int M;
+} RslHybMat;
+long long rsl_hyb_delta_floats(int n, int n_v, int QK);
+long long rsl_hyb_qscr_bytes(int K, int N);
+long long rsl_hyb_attn_part_floats(int nh, int hd);
+int rsl_hyb_wait(rsl_stream* s);
+int rsl_hyb_rmsnorm_usm(rsl_stream* s, float* x, const float* branch, const float* w,
+                        float* y, int n, int d, float eps);
+int rsl_hyb_add_usm(rsl_stream* s, float* dst, const float* src, long long len);
+int rsl_hyb_mm_usm(rsl_stream* s, const RslHybMat* mats, int n_mats, const float* x, int K,
+                   int N, int accum, unsigned w8a8, void* qscr, long long qscr_bytes);
+int rsl_hyb_swiglu_usm(rsl_stream* s, const void* wg, int kg, const void* wu, int ku,
+                       const void* wd, int kd, const float* x, float* g, float* u, float* out,
+                       int dff, int d, int N, unsigned w8a8, void* qscr, long long qscr_bytes);
+int rsl_hyb_conv_silu_usm(rsl_stream* s, const float* x, const float* w, float* state,
+                          float* out, int n, int C, int K);
+int rsl_hyb_delta_rule_usm(rsl_stream* s, const float* qkv, const float* alpha,
+                           const float* beta, const float* ssm_a, const float* dt_bias,
+                           float* S, float* o, int n, int n_v, int n_qk, int QK, int C, int VD,
+                           float* scr, long long scr_floats, int chunk_min);
+int rsl_hyb_gated_rmsnorm_usm(rsl_stream* s, float* o, const float* z, const float* w,
+                              int rows, int width, float eps);
+int rsl_hyb_attn_post_usm(rsl_stream* s, const float* qg, const float* k, const float* v,
+                          const float* qn, const float* kn, const float* inv, float* q_out,
+                          void* km, void* vm, float* kst, float* vst, long long sst,
+                          long long shs, int n, int nh, int nkv, int hd, int rd, int cap,
+                          int pos0, float eps);
+int rsl_hyb_attn_usm(rsl_stream* s, const float* q, const void* km, const void* vm,
+                     float* out, float* part, int nh, int nkv, int hd, int cap, int pos0, int n);
+int rsl_hyb_attn_gate_usm(rsl_stream* s, float* a, const float* qg, int n, int nh, int hd);
 
 #ifdef __cplusplus
 }

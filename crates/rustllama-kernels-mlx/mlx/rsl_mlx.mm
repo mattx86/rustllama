@@ -94,6 +94,10 @@ struct rsl_mlx_stream {
     id<MTLDevice> device;       // strong
     id<MTLCommandQueue> queue;  // strong
     int device_index;
+    // The hybrid forward's open command buffer + encoder (rsl_mlx_hyb_begin .. _end; nil
+    // outside one): its ops encode into them, one commit and wait a forward.
+    id<MTLCommandBuffer> hyb_cb;           // strong
+    id<MTLComputeCommandEncoder> hyb_enc;  // strong
 };
 #endif
 
@@ -1245,7 +1249,7 @@ extern "C" int rsl_mlx_rope_f32(rsl_mlx_stream *s, float *qk, int n_heads,
     id<MTLBuffer> bq = mlx_resolve(qk, &oq);
     id<MTLBuffer> bf = mlx_resolve(inv_freq, &of);
     if (bq == nil || bf == nil) { g_rsl_mlx_errors++; return -1; }
-    int nh = n_heads, hd = head_dim, pp = pos;
+    int nh = n_heads, hd = head_dim, pp = pos, il = 0;
     const NSUInteger total = (NSUInteger)n_heads * (NSUInteger)(head_dim / 2);
     const NSUInteger tg = 256;
     MTLSize grid = MTLSizeMake((total + tg - 1) / tg, 1, 1);
@@ -1256,6 +1260,7 @@ extern "C" int rsl_mlx_rope_f32(rsl_mlx_stream *s, float *qk, int n_heads,
         [enc setBytes:&nh length:sizeof(int) atIndex:2];
         [enc setBytes:&hd length:sizeof(int) atIndex:3];
         [enc setBytes:&pp length:sizeof(int) atIndex:4];
+        [enc setBytes:&il length:sizeof(int) atIndex:5];
     });
 #else
     (void)s;(void)qk;(void)n_heads;(void)head_dim;(void)pos;(void)inv_freq; RSL_MLX_STUB_KERNEL
@@ -1820,52 +1825,70 @@ static NSString *mlx_block_matvec_kernel(int code, int *k_align) {
 // f = the decode matvec of format f, bit 8 + f = the prefill GEMM. Formats: 0 Q4_K,
 // 1 Q6_K, 2 Q8_0, 3 Q4_0. Nothing here latches an error for "not available": only a
 // failed command buffer does.
-static id<MTLLibrary> g_mlxf_library = nil;     // strong
-static id<MTLDevice> g_mlxf_library_dev = nil;  // strong
-static bool g_mlxf_library_failed = false;
-static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *g_mlxf_psos = nil;
-static NSMutableSet<NSString *> *g_mlxf_bad = nil;  // names whose pipeline did not build
-static std::mutex g_mlxf_mutex;
+// An optional metallib of its own (the fast kernels; the hybrid forward's, rsl_mlx_hyb.metal):
+// build.rs compiles each TOLERANTLY, so its bytes may be empty or fail to load — then
+// `pipeline` returns nil and every caller runs without it. Pipelines are cached per device; a
+// name whose pipeline did not build is remembered and never retried.
+struct MlxOptLib {
+    const unsigned char *bytes;
+    unsigned long len;
+    const char *what;
+    id<MTLLibrary> library;  // strong
+    id<MTLDevice> dev;       // strong (which device the library / pipelines are for)
+    bool failed;
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *psos;
+    NSMutableSet<NSString *> *bad;
+    std::mutex mu;
 
-static id<MTLComputePipelineState> mlxf_pipeline(id<MTLDevice> dev, NSString *name) {
-    std::lock_guard<std::mutex> lk(g_mlxf_mutex);
-    if (rsl_mlx_fast_metallib_len == 0 || dev == nil) return nil;
-    if (g_mlxf_library_dev != dev) {
-        g_mlxf_library_dev = dev;
-        g_mlxf_library = nil;
-        g_mlxf_library_failed = false;
-        g_mlxf_psos = [NSMutableDictionary dictionary];
-        g_mlxf_bad = [NSMutableSet set];
-    }
-    if (g_mlxf_library_failed) return nil;
-    if (g_mlxf_library == nil) {
+    MlxOptLib(const unsigned char *b, unsigned long n, const char *w)
+        : bytes(b), len(n), what(w), library(nil), dev(nil), failed(false), psos(nil), bad(nil) {}
+
+    id<MTLComputePipelineState> pipeline(id<MTLDevice> d, NSString *name) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (len == 0 || d == nil || name == nil) return nil;
+        if (dev != d) {
+            dev = d;
+            library = nil;
+            failed = false;
+            psos = [NSMutableDictionary dictionary];
+            bad = [NSMutableSet set];
+        }
+        if (failed) return nil;
+        if (library == nil) {
+            NSError *err = nil;
+            dispatch_data_t dd =
+                dispatch_data_create(bytes, (size_t)len, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            library = [d newLibraryWithData:dd error:&err];
+            if (library == nil) {
+                std::fprintf(stderr, "rsl_mlx: %s library failed to load: %s\n", what,
+                             err ? err.localizedDescription.UTF8String : "(nil)");
+                failed = true;
+                return nil;
+            }
+        }
+        id<MTLComputePipelineState> cached = [psos objectForKey:name];
+        if (cached != nil) return cached;
+        if ([bad containsObject:name]) return nil;
+        id<MTLFunction> fn = [library newFunctionWithName:name];
         NSError *err = nil;
-        dispatch_data_t dd = dispatch_data_create(
-            rsl_mlx_fast_metallib, (size_t)rsl_mlx_fast_metallib_len, nullptr,
-            DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        g_mlxf_library = [dev newLibraryWithData:dd error:&err];
-        if (g_mlxf_library == nil) {
-            std::fprintf(stderr, "rsl_mlx: fast-kernel library failed to load: %s\n",
-                         err ? err.localizedDescription.UTF8String : "(nil)");
-            g_mlxf_library_failed = true;
+        id<MTLComputePipelineState> pso =
+            fn == nil ? nil : [d newComputePipelineStateWithFunction:fn error:&err];
+        if (pso == nil) {
+            std::fprintf(stderr, "rsl_mlx: %s kernel %s unavailable: %s\n", what,
+                         name.UTF8String, err ? err.localizedDescription.UTF8String
+                                              : "(not in library)");
+            [bad addObject:name];
             return nil;
         }
+        [psos setObject:pso forKey:name];
+        return pso;
     }
-    id<MTLComputePipelineState> cached = [g_mlxf_psos objectForKey:name];
-    if (cached != nil) return cached;
-    if ([g_mlxf_bad containsObject:name]) return nil;
-    id<MTLFunction> fn = [g_mlxf_library newFunctionWithName:name];
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso =
-        fn == nil ? nil : [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (pso == nil) {
-        std::fprintf(stderr, "rsl_mlx: fast kernel %s unavailable: %s\n", name.UTF8String,
-                     err ? err.localizedDescription.UTF8String : "(not in library)");
-        [g_mlxf_bad addObject:name];
-        return nil;
-    }
-    [g_mlxf_psos setObject:pso forKey:name];
-    return pso;
+};
+
+static MlxOptLib g_mlxf_lib(rsl_mlx_fast_metallib, rsl_mlx_fast_metallib_len, "fast-kernel");
+
+static id<MTLComputePipelineState> mlxf_pipeline(id<MTLDevice> dev, NSString *name) {
+    return g_mlxf_lib.pipeline(dev, name);
 }
 
 static NSString *mlxf_name(int fmt, bool gemm) {
@@ -2032,7 +2055,10 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     // Per-layer SWA window (0 = full causal) + Gemma2 attention-logit soft-cap
     // (0 = off) for THIS layer's internal flash-decode. Passthrough no-ops at 0,
     // so a non-SWA / non-Gemma2 layer is byte-identical to the pre-feature block.
-    int window, float softcap) {
+    int window, float softcap,
+    // Non-zero: q / k (and their biases / head norms) are stored with INTERLEAVED
+    // rotation pairs (2j, 2j+1), the llama family's GGUF layout; RoPE turns those.
+    int rope_il) {
 #if RSL_MLX_HAVE_METAL
     if (ffn_ran) *ffn_ran = 0;
     if (!s || !wq_dev || !wk_dev || !wv_dev || !wo_dev || !attn_norm || !ffn_norm
@@ -2197,7 +2223,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         // `device`-address-space binding on Apple-family GPUs (the one HW this
         // real path runs on).
         const int dm = d_model, nh = n_heads, nkv = n_kv_heads, hd = head_dim;
-        const int pp = pos, mc = max_ctx, kl = kv_len, one = 1;
+        const int pp = pos, mc = max_ctx, kl = kv_len, one = 1, ril = rope_il != 0;
         // Per-layer SWA window + Gemma2 soft-cap for the fused flash-decode step.
         const int win = window;
         const float sc = softcap;
@@ -2265,6 +2291,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
           [enc setBytes:&nh length:sizeof(int) atIndex:2];
           [enc setBytes:&hd length:sizeof(int) atIndex:3];
           [enc setBytes:&pp length:sizeof(int) atIndex:4];
+          [enc setBytes:&ril length:sizeof(int) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
         { const NSUInteger total = (NSUInteger)n_kv_heads * (NSUInteger)half;
           const NSUInteger tg = 256;
@@ -2274,6 +2301,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
           [enc setBytes:&nkv length:sizeof(int) atIndex:2];
           [enc setBytes:&hd length:sizeof(int) atIndex:3];
           [enc setBytes:&pp length:sizeof(int) atIndex:4];
+          [enc setBytes:&ril length:sizeof(int) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
 
         // --- 4. Scatter post-RoPE k / plain v into the F32 mirror at `pos` ---
@@ -2389,8 +2417,498 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     (void)inv_freq; (void)hidden; (void)h_norm2; (void)k_row; (void)v_row;
     (void)k_mirror; (void)v_mirror; (void)n_heads; (void)n_kv_heads;
     (void)head_dim; (void)d_model; (void)pos; (void)max_ctx; (void)kv_len;
-    (void)rms_eps; (void)window; (void)softcap;
+    (void)rms_eps; (void)window; (void)softcap; (void)rope_il;
     if (ffn_ran) *ffn_ran = 0;
     return 0;  // inert off Apple Silicon — the caller runs the per-op/CPU ladder
+#endif
+}
+
+// ===========================================================================
+// The hybrid (Gated DeltaNet + gated attention: qwen35) device forward's ops
+// ===========================================================================
+//
+// rustllama-models llama_arch/hybrid_mlx.rs runs the layer sequence shared with the CUDA
+// and SYCL forwards (llama_arch/hybrid_ops.rs) over these: every op of a forward is
+// ENCODED into one command buffer (rsl_mlx_hyb_begin), and rsl_mlx_hyb_end commits it and
+// waits once — the per-op path's commit + wait an op was the cost the decode block
+// removed for dense layers. The serial compute encoder runs the dispatches in order (the
+// shared, tracked buffers need no explicit barrier; see the decode block's note). The
+// norms, adds, SwiGLU product and packed matvecs / GEMMs are the base library's (the fast
+// kernels where their mask bits are on); the hybrid's own kernels are rsl_mlx_hyb.metal's,
+// a library build.rs compiles tolerantly. Every pointer is a registered buffer's (an
+// interior address resolves to buffer + offset). Each op returns 0 = encoded, -1 =
+// declined or failed (the Rust side ends the forward and the host runs it).
+//
+// !!! WRITE-BLIND — never compiled or run; `doctor --metal-parity`'s `hyb:dev_mlx` probe
+// grades these before the forward is enabled.
+
+#if RSL_MLX_HAVE_METAL
+static MlxOptLib g_mlxh_lib(rsl_mlx_hyb_metallib, rsl_mlx_hyb_metallib_len, "hybrid");
+
+static const char *const k_mlxh_kernels[] = {
+    "rsl_mlxh_conv_silu",     "rsl_mlxh_delta_rule_64", "rsl_mlxh_delta_rule_128",
+    "rsl_mlxh_gated_rmsnorm", "rsl_mlxh_attn_post",     "rsl_mlxh_attn_gate",
+    "rsl_mlxh_attn_f16",
+};
+
+// The operand structs of rsl_mlx_hyb.metal (the same layout there).
+struct RslHybDeltaP {
+    int n, n_v, n_qk, C, VD;
+};
+struct RslHybPostP {
+    int n, nh, nkv, hd, rd, cap, pos0, sst, shs, has_qn, has_kn;
+    float eps;
+};
+struct RslHybAttnP {
+    int nh, nkv, hd, cap, pos0;
+    float scale;
+};
+
+static id<MTLComputePipelineState> mlxh_pso(rsl_mlx_stream *s, const char *name) {
+    return g_mlxh_lib.pipeline(s->device, [NSString stringWithUTF8String:name]);
+}
+
+// One dispatch into the forward's open encoder; false where there is none, no pipeline,
+// or the pipeline takes fewer threads a threadgroup.
+static bool mlxh_dispatch(rsl_mlx_stream *s, id<MTLComputePipelineState> pso, MTLSize grid,
+                          MTLSize tpg, MlxBindBlock bind) {
+    if (s == nullptr || s->hyb_enc == nil || pso == nil) return false;
+    if (pso.maxTotalThreadsPerThreadgroup < tpg.width * tpg.height * tpg.depth) return false;
+    if (grid.width == 0 || grid.height == 0 || grid.depth == 0) return true;
+    [s->hyb_enc setComputePipelineState:pso];
+    bind(s->hyb_enc);
+    [s->hyb_enc dispatchThreadgroups:grid threadsPerThreadgroup:tpg];
+    return true;
+}
+
+// `ptr`'s buffer and offset into `var` / `var_o`; -1 from the op where no registered
+// buffer holds it.
+#define MLXH_RES(var, ptr)                         \
+    size_t var##_o = 0;                            \
+    id<MTLBuffer> var = mlx_resolve((ptr), &var##_o); \
+    if (var == nil) return -1;
+#endif
+
+extern "C" int rsl_mlx_hyb_available(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr) return 0;
+    @autoreleasepool {
+        for (const char *k : k_mlxh_kernels)
+            if (mlxh_pso(s, k) == nil) return 0;
+        return 1;
+    }
+#else
+    (void)s;
+    return 0;
+#endif
+}
+
+extern "C" int rsl_mlx_hyb_begin(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || s->hyb_cb != nil) return -1;
+    @autoreleasepool {
+        s->hyb_cb = [s->queue commandBuffer];
+        s->hyb_enc = s->hyb_cb == nil ? nil : [s->hyb_cb computeCommandEncoder];
+        if (s->hyb_enc == nil) {
+            s->hyb_cb = nil;
+            return -1;
+        }
+        return 0;
+    }
+#else
+    (void)s;
+    return -1;
+#endif
+}
+
+// Commit what the forward encoded and wait for it (also after a failed op: whatever was
+// encoded runs to the end before the host reads or reuses anything). 0 = it ran, -1 = the
+// GPU failed (latched) or no forward was open.
+extern "C" int rsl_mlx_hyb_end(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || s->hyb_cb == nil) return -1;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = s->hyb_cb;
+        [s->hyb_enc endEncoding];
+        s->hyb_enc = nil;
+        s->hyb_cb = nil;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            g_rsl_mlx_errors++;
+            return -1;
+        }
+        return 0;
+    }
+#else
+    (void)s;
+    return -1;
+#endif
+}
+
+// y = rmsnorm(x) w over n rows of d; with `branch`: x += branch first (y may be branch).
+extern "C" int rsl_mlx_hyb_rmsnorm(rsl_mlx_stream *s, float *x, const float *branch,
+                                   const float *w, float *y, int n, int d, float eps) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || x == nullptr || w == nullptr || y == nullptr || n <= 0 || d <= 0)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bx, x)
+        MLXH_RES(bw, w)
+        MLXH_RES(by, y)
+        const int dd = d;
+        const float ee = eps;
+        const MTLSize grid = MTLSizeMake((NSUInteger)n, 1, 1), tpg = MTLSizeMake(32, 1, 1);
+        if (branch != nullptr) {
+            MLXH_RES(bb, branch)
+            id<MTLComputePipelineState> pso =
+                mlx_pipeline(s->device, @"rsl_mlx_add_rmsnorm_f32_kernel");
+            return mlxh_dispatch(s, pso, grid, tpg, ^(id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:bx offset:bx_o atIndex:0];
+                [enc setBuffer:bb offset:bb_o atIndex:1];
+                [enc setBuffer:bw offset:bw_o atIndex:2];
+                [enc setBuffer:by offset:by_o atIndex:3];
+                [enc setBytes:&dd length:sizeof(int) atIndex:4];
+                [enc setBytes:&ee length:sizeof(float) atIndex:5];
+            }) ? 0 : -1;
+        }
+        id<MTLComputePipelineState> pso = mlx_pipeline(s->device, @"rsl_mlx_rmsnorm_f32_kernel");
+        return mlxh_dispatch(s, pso, grid, tpg, ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bx offset:bx_o atIndex:0];
+            [enc setBuffer:bw offset:bw_o atIndex:1];
+            [enc setBuffer:by offset:by_o atIndex:2];
+            [enc setBytes:&dd length:sizeof(int) atIndex:3];
+            [enc setBytes:&ee length:sizeof(float) atIndex:4];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)x; (void)branch; (void)w; (void)y; (void)n; (void)d; (void)eps;
+    return -1;
+#endif
+}
+
+// dst += src over `len` floats.
+extern "C" int rsl_mlx_hyb_add(rsl_mlx_stream *s, float *dst, const float *src, int len) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || dst == nullptr || src == nullptr || len <= 0) return -1;
+    @autoreleasepool {
+        MLXH_RES(bd, dst)
+        MLXH_RES(bs, src)
+        const int nn = len;
+        id<MTLComputePipelineState> pso = mlx_pipeline(s->device, @"rsl_mlx_add_f32_kernel");
+        return mlxh_dispatch(s, pso, MTLSizeMake((NSUInteger)((len + 255) / 256), 1, 1),
+                             MTLSizeMake(256, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bd offset:bd_o atIndex:0];
+            [enc setBuffer:bs offset:bs_o atIndex:1];
+            [enc setBytes:&nn length:sizeof(int) atIndex:2];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)dst; (void)src; (void)len;
+    return -1;
+#endif
+}
+
+// out = silu(g) * u over `len` floats (out may be g).
+extern "C" int rsl_mlx_hyb_silu_mul(rsl_mlx_stream *s, const float *g, const float *u,
+                                    float *out, int len) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || g == nullptr || u == nullptr || out == nullptr || len <= 0) return -1;
+    @autoreleasepool {
+        MLXH_RES(bg, g)
+        MLXH_RES(bu, u)
+        MLXH_RES(bo, out)
+        const int nn = len;
+        id<MTLComputePipelineState> pso = mlx_pipeline(s->device, @"rsl_mlx_silu_mul_f32_kernel");
+        return mlxh_dispatch(s, pso, MTLSizeMake((NSUInteger)((len + 255) / 256), 1, 1),
+                             MTLSizeMake(256, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bg offset:bg_o atIndex:0];
+            [enc setBuffer:bu offset:bu_o atIndex:1];
+            [enc setBuffer:bo offset:bo_o atIndex:2];
+            [enc setBytes:&nn length:sizeof(int) atIndex:3];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)g; (void)u; (void)out; (void)len;
+    return -1;
+#endif
+}
+
+// y[N][M] = W x over N rows of K: W a block-format weight (rsl_formats.h code). One row
+// the decode matvec (the fast kernel where its mask bit is on and the offsets suit it),
+// more the fast simdgroup GEMM where its bit is on, else the base packed kernel over (M, N)
+// threadgroups. -1 for a format or K it does not take.
+extern "C" int rsl_mlx_hyb_mm(rsl_mlx_stream *s, const void *w, int code, const float *x,
+                              float *y, int M, int K, int N) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || w == nullptr || x == nullptr || y == nullptr || M <= 0 || K <= 0 ||
+        N <= 0)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bw, w)
+        MLXH_RES(bx, x)
+        MLXH_RES(by, y)
+        int align = 0;
+        NSString *base = mlx_block_matvec_kernel(code, &align);
+        if (base == nil || align <= 0 || (K % align) != 0) return -1;
+        const int kk = K, mm = M, nn = N;
+        const int fmt = code == RSL_FMT_Q4_K ? 0 : code == RSL_FMT_Q6_K ? 1
+                      : code == RSL_FMT_Q8_0 ? 2 : code == RSL_FMT_Q4_0 ? 3 : -1;
+        if (N == 1) {
+            id<MTLComputePipelineState> fast = mlx_block_fast_pso(s->device, code, bw_o);
+            if (fast != nil && (bx_o % 16) == 0 && (by_o % 4) == 0) {
+                return mlxh_dispatch(s, fast, MTLSizeMake((NSUInteger)((M + 3) / 4), 1, 1),
+                                     MTLSizeMake(64, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:bw offset:bw_o atIndex:0];
+                    [enc setBuffer:bx offset:bx_o atIndex:1];
+                    [enc setBuffer:by offset:by_o atIndex:2];
+                    [enc setBytes:&kk length:sizeof(int) atIndex:3];
+                    [enc setBytes:&mm length:sizeof(int) atIndex:4];
+                }) ? 0 : -1;
+            }
+        } else if (fmt >= 0 && ((g_mlxf_mask.load() >> (8 + fmt)) & 1) != 0 &&
+                   (K % mlxf_k_align(fmt)) == 0 && (bw_o % mlxf_w_align(fmt)) == 0 &&
+                   (bx_o % 16) == 0 && (by_o % 4) == 0) {
+            id<MTLComputePipelineState> gemm = mlxf_pipeline(s->device, mlxf_name(fmt, true));
+            if (gemm != nil && gemm.maxTotalThreadsPerThreadgroup >= 128) {
+                return mlxh_dispatch(s, gemm,
+                                     MTLSizeMake((NSUInteger)((M + 63) / 64),
+                                                 (NSUInteger)((N + 31) / 32), 1),
+                                     MTLSizeMake(128, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:bw offset:bw_o atIndex:0];
+                    [enc setBuffer:bx offset:bx_o atIndex:1];
+                    [enc setBuffer:by offset:by_o atIndex:2];
+                    [enc setBytes:&kk length:sizeof(int) atIndex:3];
+                    [enc setBytes:&mm length:sizeof(int) atIndex:4];
+                    [enc setBytes:&nn length:sizeof(int) atIndex:5];
+                }) ? 0 : -1;
+            }
+        }
+        id<MTLComputePipelineState> pso = mlx_pipeline(s->device, base);
+        return mlxh_dispatch(s, pso, MTLSizeMake((NSUInteger)M, (NSUInteger)N, 1),
+                             MTLSizeMake(32, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bw offset:bw_o atIndex:0];
+            [enc setBuffer:bx offset:bx_o atIndex:1];
+            [enc setBuffer:by offset:by_o atIndex:2];
+            [enc setBytes:&kk length:sizeof(int) atIndex:3];
+            [enc setBytes:&mm length:sizeof(int) atIndex:4];
+            [enc setBytes:&nn length:sizeof(int) atIndex:5];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)w; (void)code; (void)x; (void)y; (void)M; (void)K; (void)N;
+    return -1;
+#endif
+}
+
+// The causal depthwise conv + SiLU over n rows of C channels, K (2..5) taps.
+extern "C" int rsl_mlx_hyb_conv_silu(rsl_mlx_stream *s, const float *x, const float *w,
+                                     float *state, float *out, int n, int C, int K) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || x == nullptr || w == nullptr || state == nullptr || out == nullptr ||
+        n <= 0 || C <= 0 || K < 2 || K > 5)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bx, x)
+        MLXH_RES(bw, w)
+        MLXH_RES(bs, state)
+        MLXH_RES(bo, out)
+        const int nn = n, cc = C, kk = K;
+        return mlxh_dispatch(s, mlxh_pso(s, "rsl_mlxh_conv_silu"),
+                             MTLSizeMake((NSUInteger)((C + 127) / 128), (NSUInteger)((n + 31) / 32), 1),
+                             MTLSizeMake(128, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bx offset:bx_o atIndex:0];
+            [enc setBuffer:bw offset:bw_o atIndex:1];
+            [enc setBuffer:bs offset:bs_o atIndex:2];
+            [enc setBuffer:bo offset:bo_o atIndex:3];
+            [enc setBytes:&nn length:sizeof(int) atIndex:4];
+            [enc setBytes:&cc length:sizeof(int) atIndex:5];
+            [enc setBytes:&kk length:sizeof(int) atIndex:6];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)x; (void)w; (void)state; (void)out; (void)n; (void)C; (void)K;
+    return -1;
+#endif
+}
+
+// The gated delta rule a row at a time over n conv'd rows (QK 64 / 128, VD % 32 == 0).
+extern "C" int rsl_mlx_hyb_delta_rule(rsl_mlx_stream *s, const float *qkv, const float *alpha,
+                                      const float *beta, const float *ssm_a,
+                                      const float *dt_bias, float *S, float *o, int n, int n_v,
+                                      int n_qk, int QK, int C, int VD) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || qkv == nullptr || alpha == nullptr || beta == nullptr ||
+        ssm_a == nullptr || dt_bias == nullptr || S == nullptr || o == nullptr || n <= 0 ||
+        n_v <= 0 || n_qk <= 0 || (n_v % n_qk) != 0 || (QK != 64 && QK != 128) || VD <= 0 ||
+        (VD % 32) != 0 || C < 2 * n_qk * QK + n_v * VD)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bq, qkv)
+        MLXH_RES(ba, alpha)
+        MLXH_RES(bb, beta)
+        MLXH_RES(bA, ssm_a)
+        MLXH_RES(bd, dt_bias)
+        MLXH_RES(bS, S)
+        MLXH_RES(bo, o)
+        const RslHybDeltaP p = {n, n_v, n_qk, C, VD};
+        return mlxh_dispatch(s, mlxh_pso(s, QK == 128 ? "rsl_mlxh_delta_rule_128"
+                                                     : "rsl_mlxh_delta_rule_64"),
+                             MTLSizeMake((NSUInteger)n_v, (NSUInteger)(VD / 32), 1),
+                             MTLSizeMake(128, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bq offset:bq_o atIndex:0];
+            [enc setBuffer:ba offset:ba_o atIndex:1];
+            [enc setBuffer:bb offset:bb_o atIndex:2];
+            [enc setBuffer:bA offset:bA_o atIndex:3];
+            [enc setBuffer:bd offset:bd_o atIndex:4];
+            [enc setBuffer:bS offset:bS_o atIndex:5];
+            [enc setBuffer:bo offset:bo_o atIndex:6];
+            [enc setBytes:&p length:sizeof(p) atIndex:7];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)qkv; (void)alpha; (void)beta; (void)ssm_a; (void)dt_bias; (void)S;
+    (void)o; (void)n; (void)n_v; (void)n_qk; (void)QK; (void)C; (void)VD;
+    return -1;
+#endif
+}
+
+// o[r] = rmsnorm(o[r]) w silu(z[r]) over `rows` rows of `width`.
+extern "C" int rsl_mlx_hyb_gated_rmsnorm(rsl_mlx_stream *s, float *o, const float *z,
+                                         const float *w, int rows, int width, float eps) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || o == nullptr || z == nullptr || w == nullptr || rows <= 0 || width <= 0)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bo, o)
+        MLXH_RES(bz, z)
+        MLXH_RES(bw, w)
+        const int ww = width;
+        const float ee = eps;
+        return mlxh_dispatch(s, mlxh_pso(s, "rsl_mlxh_gated_rmsnorm"),
+                             MTLSizeMake((NSUInteger)rows, 1, 1), MTLSizeMake(32, 1, 1),
+                             ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bo offset:bo_o atIndex:0];
+            [enc setBuffer:bz offset:bz_o atIndex:1];
+            [enc setBuffer:bw offset:bw_o atIndex:2];
+            [enc setBytes:&ww length:sizeof(int) atIndex:3];
+            [enc setBytes:&ee length:sizeof(float) atIndex:4];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)o; (void)z; (void)w; (void)rows; (void)width; (void)eps;
+    return -1;
+#endif
+}
+
+// The gated attention's q / k / v post (see rsl_mlxh_attn_post); qn / kn may be null.
+extern "C" int rsl_mlx_hyb_attn_post(rsl_mlx_stream *s, const float *qg, const float *k,
+                                     const float *v, const float *qn, const float *kn,
+                                     const float *inv, float *q, unsigned short *km,
+                                     unsigned short *vm, float *kst, float *vst, int sst,
+                                     int shs, int n, int nh, int nkv, int hd, int rd, int cap,
+                                     int pos0, float eps) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || qg == nullptr || k == nullptr || v == nullptr || inv == nullptr ||
+        q == nullptr || km == nullptr || vm == nullptr || kst == nullptr || vst == nullptr ||
+        n <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || (hd % 32) != 0 || hd > 512 || rd < 0 ||
+        rd > hd || (rd % 2) != 0 || cap < pos0 + n)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bqg, qg)
+        MLXH_RES(bk, k)
+        MLXH_RES(bv, v)
+        MLXH_RES(bi, inv)
+        MLXH_RES(bq, q)
+        MLXH_RES(bkm, km)
+        MLXH_RES(bvm, vm)
+        MLXH_RES(bks, kst)
+        MLXH_RES(bvs, vst)
+        // A missing head norm binds `qg` in its place (never read: has_* = 0).
+        MLXH_RES(bqn, qn != nullptr ? qn : qg)
+        MLXH_RES(bkn, kn != nullptr ? kn : qg)
+        const RslHybPostP p = {n,   nh,   nkv, hd,  rd, cap, pos0, sst, shs,
+                               qn != nullptr ? 1 : 0, kn != nullptr ? 1 : 0, eps};
+        return mlxh_dispatch(s, mlxh_pso(s, "rsl_mlxh_attn_post"),
+                             MTLSizeMake((NSUInteger)(nh + nkv), (NSUInteger)n, 1),
+                             MTLSizeMake((NSUInteger)hd, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bqg offset:bqg_o atIndex:0];
+            [enc setBuffer:bk offset:bk_o atIndex:1];
+            [enc setBuffer:bv offset:bv_o atIndex:2];
+            [enc setBuffer:bqn offset:bqn_o atIndex:3];
+            [enc setBuffer:bkn offset:bkn_o atIndex:4];
+            [enc setBuffer:bi offset:bi_o atIndex:5];
+            [enc setBuffer:bq offset:bq_o atIndex:6];
+            [enc setBuffer:bkm offset:bkm_o atIndex:7];
+            [enc setBuffer:bvm offset:bvm_o atIndex:8];
+            [enc setBuffer:bks offset:bks_o atIndex:9];
+            [enc setBuffer:bvs offset:bvs_o atIndex:10];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)qg; (void)k; (void)v; (void)qn; (void)kn; (void)inv; (void)q; (void)km;
+    (void)vm; (void)kst; (void)vst; (void)sst; (void)shs; (void)n; (void)nh; (void)nkv;
+    (void)hd; (void)rd; (void)cap; (void)pos0; (void)eps;
+    return -1;
+#endif
+}
+
+// Causal attention of n rows at pos0 over the f16 mirrors (see rsl_mlxh_attn_f16).
+extern "C" int rsl_mlx_hyb_attn(rsl_mlx_stream *s, const float *q, const unsigned short *km,
+                                const unsigned short *vm, float *out, int nh, int nkv, int hd,
+                                int cap, int pos0, int n) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || q == nullptr || km == nullptr || vm == nullptr || out == nullptr ||
+        n <= 0 || nh <= 0 || nkv <= 0 || (nh % nkv) != 0 || hd <= 0 || (hd % 32) != 0 ||
+        hd > 512 || cap < pos0 + n)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(bq, q)
+        MLXH_RES(bkm, km)
+        MLXH_RES(bvm, vm)
+        MLXH_RES(bo, out)
+        if ((bkm_o % 8) != 0) return -1;  // half4 loads
+        const RslHybAttnP p = {nh, nkv, hd, cap, pos0, 1.0f / std::sqrt((float)hd)};
+        return mlxh_dispatch(s, mlxh_pso(s, "rsl_mlxh_attn_f16"),
+                             MTLSizeMake((NSUInteger)nh, (NSUInteger)n, 1), MTLSizeMake(32, 1, 1),
+                             ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:bq offset:bq_o atIndex:0];
+            [enc setBuffer:bkm offset:bkm_o atIndex:1];
+            [enc setBuffer:bvm offset:bvm_o atIndex:2];
+            [enc setBuffer:bo offset:bo_o atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)q; (void)km; (void)vm; (void)out; (void)nh; (void)nkv; (void)hd; (void)cap;
+    (void)pos0; (void)n;
+    return -1;
+#endif
+}
+
+// a *= sigmoid(gate) over n rows of nh heads of hd, the gate the second half of each `qg`
+// head.
+extern "C" int rsl_mlx_hyb_attn_gate(rsl_mlx_stream *s, float *a, const float *qg, int n,
+                                     int nh, int hd) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || a == nullptr || qg == nullptr || n <= 0 || nh <= 0 || hd <= 0)
+        return -1;
+    @autoreleasepool {
+        MLXH_RES(ba, a)
+        MLXH_RES(bg, qg)
+        const int total = n * nh * hd, hh = hd;
+        return mlxh_dispatch(s, mlxh_pso(s, "rsl_mlxh_attn_gate"),
+                             MTLSizeMake((NSUInteger)((total + 255) / 256), 1, 1),
+                             MTLSizeMake(256, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:ba offset:ba_o atIndex:0];
+            [enc setBuffer:bg offset:bg_o atIndex:1];
+            [enc setBytes:&total length:sizeof(int) atIndex:2];
+            [enc setBytes:&hh length:sizeof(int) atIndex:3];
+        }) ? 0 : -1;
+    }
+#else
+    (void)s; (void)a; (void)qg; (void)n; (void)nh; (void)hd;
+    return -1;
 #endif
 }

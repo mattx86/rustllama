@@ -367,21 +367,25 @@ commands in the chat REPL/TUI mirror this verb set):
   Llama 2/3, Mistral/Mixtral-as-`llama` — `granite`, `granitemoe`, `deci`, `minicpm`,
   `baichuan`, `internlm2`, `xverse`, `smollm3`, `arcee`, `deepseek`, `mistral3`:
   `INTERLEAVED_ROPE_ARCHES` in `llama_arch.rs`) store q / k for the INTERLEAVED rotation
-  (dims 2i, 2i+1); Qwen et al. are stored HALF-SPLIT (i, i + head_dim/2). Where every
-  backend that may run the model rotates interleaved pairs natively — the CPU and CUDA
-  kernels do (`rope_apply_cs_interleaved`, the CUDA RoPE kernels' `il` argument, set per
-  call by `CudaMatvecCache::set_rope_il` and keyed into every captured graph) — the rows
-  stay as stored (`LlamaConfig::rope_interleaved`, decided by `LlamaModel::load` via
+  (dims 2i, 2i+1); Qwen et al. are stored HALF-SPLIT (i, i + head_dim/2). Every backend
+  rotates interleaved pairs natively — the CPU kernels (`rope_apply_cs_interleaved`), the
+  CUDA RoPE kernels' `il` argument (set per call by `CudaMatvecCache::set_rope_il` and
+  keyed into every captured graph), the SYCL decode / prefill blocks' qkv-post and RoPE
+  kernels (flags bit 2 / bit 4, `DecodeBlockExtras::rope_interleaved`) and the Metal
+  decode block's RoPE kernel (`rope_il`) — so the rows stay as stored
+  (`LlamaConfig::rope_interleaved`, decided by `LlamaModel::load` via
   `rope_native_interleaved`, once per process): no second copy of q / k, they stay
-  zero-copy. Where a SYCL or Metal device block would run the model instead
-  (`accel::half_split_rope_device`: those blocks are half-split only, and decline an
-  interleaved model) `LlamaWeights::from_gguf` reorders each head's attn_q / attn_k rows
-  (+ their biases / head norms) half-split as they load (`qk_unpermute_head_dim`, row
-  j·half + i ← 2i + j; `Tensor::permute_rows`, any block format, an owned interned copy
-  written straight from the mapped rows; an owned copy of the source first, dropped once
-  permuted, stayed resident). Either way pair i turns by the same angle, so the values
-  are the same, permuted within each head. `RUSTLLAMA_ROPE_INTERLEAVED=0` forces the
-  reorder, `=1` the stored layout. LoRA adapters for a reordered base get the same
+  zero-copy. (The SYCL and Metal blocks were half-split only, and a SYCL / Metal host
+  reordered at load: Granite / Llama ran an owned copy of every q / k there.) With
+  `RUSTLLAMA_ROPE_INTERLEAVED=0` `LlamaWeights::from_gguf` reorders each head's attn_q /
+  attn_k rows (+ their biases / head norms) half-split as they load
+  (`qk_unpermute_head_dim`, row j·half + i ← 2i + j; `Tensor::permute_rows`, any block
+  format, an owned interned copy written straight from the mapped rows). Either way pair
+  i turns by the same angle, so the values are the same, permuted within each head.
+  `doctor --sycl-parity`'s block probes run the layer both ways (`il_k_exact`: the K rows
+  the same bits, permuted; `il_err`: the residual to float order); `--metal-parity` runs
+  its llama-style layer interleaved. `RUSTLLAMA_ROPE_INTERLEAVED=0` forces the reorder,
+  `=1` the stored layout. LoRA adapters for a reordered base get the same
   reorder of their q / k `B` rows (`LoraAdapter::align_to_base`, at every merge / attach
   site — it reads the same config flag). The K/V persistence sidecar records the layout
   (`RLKV` v2): K rows of one layout are never restored into the other, and the context
@@ -509,7 +513,20 @@ commands in the chat REPL/TUI mirror this verb set):
   group's q heads, so each K / V row is read once for the group; decode split-KV over ~64
   positions a split with a last-block combine; graded by `attn:rows_f16_wide`;
   `RUSTLLAMA_ATTN_WIDE=0` the per-(row, head) kernel, which ran a decode as 8 blocks — 167
-  us a layer at depth ~576 — and a 512-row prefill at 1.26 ms a layer). GenModel scope: the dense
+  us a layer at depth ~576 — and a 512-row prefill at 1.26 ms a layer); its PREFILL on tensor
+  cores (`flash_attn_prefill_wide_tc_kernel`, sm_80+: a block 32 (position, q head) rows of
+  one kv head, 8 warps = 2 row groups x 4 slices of 128 dims over 16-key K / V tiles
+  double-buffered by cp.async; each slice's partial scores go through shared memory and are
+  summed in slice order, so a row group's four warps carry the same softmax state; fp16 Q / P,
+  f32 accumulation — LOSSY as the head-256 TC prefill, graded by `attn:rows_f16_wide_tc` and
+  on only where also faster than the CUDA-core kernel, `RUSTLLAMA_ATTN_WIDE_TC=0|1`): 512
+  tokens 0.708 -> 0.144 ms a layer. Gemma 3n / 4's last `shared_kv_layers` layers write no
+  K/V (they read an earlier layer's), so in prefill only the last row's state matters from the
+  first of them on, and nothing at all in a chunk whose logits are not wanted: both forwards
+  carry just that row there (`GenModel::tail_from`, host and device; the device tail runs the
+  decode-form layers at the last row's position; `RUSTLLAMA_GEN_SHARED_TAIL=0` runs every row)
+  — Gemma 4 E2B's 20 shared layers were ~26 ms of a 512-token prefill. Greedy text identical
+  either way (Gemma 4 E2B / 3n E2B, device and host, prompts to 980 tokens). GenModel scope: the dense
   layers (Gemma 1 / 2 / 3 / 3n / 4 E2B-E4B, GLM-4 dense, Ouro, `RUSTLLAMA_GEN_FORWARD`
   models) incl. per-layer inputs, K/V sharing, AltUp, LAuReL, the sparse gate; no MoE,
   sinks, chunked attention, NoPE temperature (those stay on the host forward).
@@ -523,8 +540,53 @@ commands in the chat REPL/TUI mirror this verb set):
   `drain_kv_rows_async`). Its delta rule runs a block a (v head, 32 state columns), each
   warp holding 32 state rows in registers across the chunk, a row's norms and gates
   computed a row ahead (`hyb_delta_rule_mw_kernel`; `RUSTLLAMA_HYB_DELTA_MW=0` the
-  one-warp kernel). Hybrid scope: dense-FFN `qwen35` without the Prism Hadamard
-  rotation, key heads 64 / 128, attention heads to 256; `RUSTLLAMA_HYBRID_DEVICE=0|1`.
+  one-warp kernel) — in decode. Prefill (two rows or more, sm_80+) runs a state COLUMN a
+  few lanes (`hyb_delta_rule_col_kernel`: each column's QK rows split over 4 lanes of one
+  warp, QK / 4 a lane in registers, rows staged 8 at a time into shared memory by cp.async,
+  double-buffered, a chunk's norms / decays / gates computed by every warp before its rows;
+  a row is two register passes over broadcast float4s, the column's lanes summing their
+  partials by XOR shuffles — a butterfly, so every lane holds the same bits — with no
+  barrier or global load — the MW kernel spent ~1 us a row on those). A column a thread
+  (all 128 rows) spilled at 255 registers and was no faster than the MW kernel; 2 lanes 222
+  registers, 4 lanes 128 (`RUSTLLAMA_HYB_DELTA_COL_TPC=2|4`, default 4). 512 rows x 32 heads:
+  MW 0.517 ms, 2 lanes 0.491, 4 lanes 0.379 (llama.cpp's delta rule ~0.33); Qwen3.5-4B pp512
+  98.5 -> 95.0 ms (llama.cpp 91.5-93.8), greedy text and teacher-forced logprobs the same.
+  Float order only, verdict `hyb:delta_col` (vs the MW kernel, AND faster),
+  `RUSTLLAMA_HYB_DELTA_COL=0|1`. A CHUNKED form (the UT / WY products over 32-row chunks:
+  `hyb_dr_prep_kernel` + `hyb_dr_scan_kernel`, its scratch the FFN's dead gate / up rows)
+  runs prefill from `RUSTLLAMA_HYB_DELTA_CHUNK_MIN` rows (default 64) where the
+  `hyb:delta_chunked` verdict says it is faster (`RUSTLLAMA_HYB_DELTA_CHUNK=0|1`): exact to
+  float order (greedy text and teacher-forced logprobs the same), but on the RTX 3070 Ti it
+  LOST — 0.670 vs 0.517 ms a 512-row x 32-head layer, Qwen3.5-4B pp512 102.0 vs 98.7 ms —
+  so it stays off there. The layer sequence is written ONCE for every backend
+  (`llama_arch/hybrid_ops.rs`: `HybPlan` — the layers, their small tensors packed, the
+  geometry — `HybLayout`, the scratch, and `LlamaModel::hyb_layers` over `HybOps`, the
+  dozen device ops a backend provides); `hybrid_dev.rs` is the CUDA ops (`CudaHyb`), the
+  sequence state, the step graph and the drain. Hybrid scope: dense-FFN `qwen35` without
+  the Prism Hadamard rotation, key heads 64 / 128, attention heads to 256;
+  `RUSTLLAMA_HYBRID_DEVICE=0|1`.
+- **SYCL hybrid forward** (`llama_arch/hybrid_sycl.rs`, the `rsl_hyb_*` ops in
+  rsl_kernels.cpp): the same `hyb_layers` over SYCL ops — the decode block's MMVQ matvecs
+  (one stacked launch for a one-format q / k / v, the fused SwiGLU pair), the prefill
+  block's GEMMs (int8 per format by `sycl_prefill_w8a8_codes`, one activation quantization
+  a group) and flash kernels, plus its own: conv + SiLU, the delta rule a row at a time (a
+  work-group a (v head, 16 columns), each sub-group holding QK/8 state rows in registers
+  across the rows) or as 32-row chunks (the SYCL chunked rule, `RUSTLLAMA_HYB_DELTA_CHUNK` /
+  `_MIN`), the gated norm, the attention's q / k / v post (head norms, partial RoPE, the f16
+  mirror rows) and its output gate. A forward queues every op of a 256-row run on the
+  in-order queue and waits once. The SYCL context is per thread and a request may run on
+  any blocking thread, so the device never holds a sequence's only copy: after every run
+  the conv / recurrent state goes back into the `DeltaNetCache` and the attention rows
+  into the host K/V; the device copy (in the thread's USM context) is reused where it
+  continues exactly that state (`SeqTag`: the cache's id + a generation every host write
+  bumps, the position, the K/V cache), else re-seeded. Gate: `hyb:dev_sycl` (its kernels
+  vs a CPU reference of the host arithmetic, `doctor --sycl-parity`) + the decode / prefill
+  blocks' gates; `RUSTLLAMA_HYBRID_DEVICE=0|1`. Qwen3.5-4B Q4_K_S on the Iris Xe (a
+  throttling laptop, two interleaved rounds): pp512 16-22 s (host) -> 5.5-6.3 s (llama.cpp
+  SYCL 6.3-8.3), pp16 0.55-0.76 s (2.5-2.8), decode 2.7-3.1 -> 6.3-7.2 tok/s (7.2-7.8);
+  device vs host greedy text the same over four prompts to 454 tokens, top-1 every
+  position. The chunked delta rule wins in the model (pp512 5.5-6.3 vs 7.1-7.5 s a row at
+  a time) though the probe's lone 256-row call times it slower.
   A `SeqModel` request continues the last request's live state where its tokens are a
   prefix of the prompt, or cuts it back to the common prefix where the model can drop
   positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
@@ -533,11 +595,33 @@ commands in the chat REPL/TUI mirror this verb set):
   pooled by the commit; the next request no longer stashes that same state again
   (`PrefixCachePool::has_hybrid_anchor`: Qwen3.5-4B's ~50 MB of recurrent state was copied a
   second time inside the next request's time to first token). RTX 3070 Ti, pp512 ms / decode
-  tok/s, host forward -> device (llama.cpp): Gemma 3 1B Q4_K_M ~930 / ~52 -> 26.6 / 382.9
-  (28.6 / 322.6); Gemma 2 2B 46.7 / 212.6 (52.1 / 214.4); Gemma 3n E2B Q4_0 77.7 / 174.5
-  (107.6 / 171.0); Gemma 1.1 2B 43.4 / 261.3 (45.4 / 264.4); Gemma 4 E2B Q4_0 48.2 / 214.7
-  (27.7 / 209.0; the wide attention kernel took decode from 175.6, prefill from 53.4); Qwen3.5-4B
-  Q4_K_S 5467 / 48.9 -> 102.8 / 146.5 (91.5 / 145.3).
+  tok/s, host forward -> device (llama.cpp): Gemma 3 1B Q4_K_M ~930 / ~52 -> 26.7 / 385.1
+  (28.7 / 320.6); Gemma 2 2B 46.6 / 212.5 (52.3 / 214.2); Gemma 3n E2B Q4_0 77.7 -> 61.4 /
+  174.6 (106.1 / 170.9; the shared tail); Gemma 1.1 2B 43.4 / 261.0 (45.7 / 264.4); Gemma 4
+  E2B Q4_0 53.4 -> 48.2 -> 21.6 / 215.5 (27.9 / 208.7; the wide attention kernel took decode
+  from 175.6, its tensor-core prefill and the shared tail the rest); Qwen3.5-4B Q4_K_S 5467 /
+  48.9 -> 95.0 / 146.3 (91.5 / 145.3).
+- **SYCL generic forward** (`gen_arch/sycl.rs`, the accel helpers `sycl_gen_*`): a
+  `GenModel` whose layers are all plain (no per-layer inputs, AltUp, K/V sharing, shared
+  tail, sinks; a q-scale other than 1/√head_dim only through a q head norm, which takes it)
+  runs every layer through the llama SYCL blocks — the prefill block over a chunk, the
+  decode block chained across layers (`defer`, one drain a token). What GenModel needs
+  beyond them rides `RslGenExt` (`DecodeBlockExtras::{post_attn_norm, post_ffn_norm,
+  gelu}`): the sandwich norms on the attention and FFN outputs (Gemma 2 / 3, GLM-4: the o
+  output normed before its residual add; the down output normed, then added) and GeGLU (the
+  fused gate / up epilogue and the unfused pass take `glu` 2 = gelu-tanh). Its K/V: each
+  layer's f16 head-major mirror lives in the thread's USM context (`SyclGenKv`, one slot a
+  layer, capacity grown by doubling), the prefill block writes no host K/V
+  (`HostKvPtr::None`, `no_host_kv`), and every block's new rows are copied out into the
+  host `KvStore` after it — the host copy stays the truth for the CPU forward. A request is
+  identified by a tag (`GenState::sycl_tag`); `sycl_ok` bounds the prefix the mirrors hold
+  (cut by `truncate`, raised only where every layer ran on the device), and a mirror is
+  re-seeded from the host store (ring-aware for windowed layers) past it. Any decline sends
+  the remaining layers to the host forward. `RUSTLLAMA_GEN_SYCL=0|1` overrides its gate
+  (default: the prefill block's gate; decode also the decode block's).
+  `doctor --sycl-parity`'s block probes run a gen layer (sandwich norms + GeGLU; the
+  prefill one with no host K/V, its mirror rows graded): `gen_cos` / `gen_err` /
+  `gen_kv_cos`.
 - **Qwen3-Next (`qwen3next`: Qwen3-Next-80B-A3B, Qwen3-Coder-Next)** runs on the Qwen3.5
   hybrid forward. Its GGUFs keep HF's layout: each DeltaNet layer's q / k / v / z fused in
   `ssm_in` (per key head q | k | v | z) and b / a in `ssm_ba` (per key head b | a), the
@@ -709,7 +793,9 @@ commands in the chat REPL/TUI mirror this verb set):
   (`Dtype::Nvfp4GgmlRaw` / `Dtype::Q2_0Raw`: borrowed from the mapping under zero-copy, CPU
   matvecs reading them in place — `nvfp4::matvec_nvfp4_ggml_w_f32_a`, `matvec_q2_0_w_f32_a`,
   AVX2 + scalar); re-laid, Inkling-2-Mini UD-IQ3_XXS's 3.6 GiB of type-40 experts were an
-  owned copy. Where one is, they are re-laid losslessly for its kernels: 40 into `Nvfp4Raw`,
+  owned copy. Where one is, they are re-laid losslessly for its kernels: 40 into `Nvfp4Raw`
+  (Metal, and CUDA where the Blackwell FP4 tensor-core GEMM is on; other CUDA devices read
+  type 40 as stored, `RSL_GEN_NVFP4G` below),
   42 into `Q4_0Raw` (nibble = code + 7 — every backend's Q4_0 kernels, at twice its bytes).
   Ids 39 / 40 / 42 re-lay straight from the file's bytes (they went through a whole f32
   dequantize first: 2.7 GB a 2304 x 2304 x 128 expert tensor) and a re-laid tensor never
@@ -1667,6 +1753,13 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   top-1 191 / 192 (the miss a 0.1-margin tie), mean |d| on the top token 0.006-0.024, the decode
   path's 120 generated positions 120 / 120. With these verdicts stale (a rebuild, no tune) the
   same model decodes 26.7 tok/s on the row-dot kernels: run `tune --validate-kernels` first.
+  GGUF type-40 NVFP4 (Inkling-2-Mini's experts) is gen code 15 (`RSL_GEN_NVFP4G`, int8 body
+  only, verdict `matvec:gen_w8a8:nvfp4g`), read AS STORED — four 36-byte blocks a 256-weight
+  unit, a thread one block's 16-code run: its E4M3 scale and two code words, each word's
+  E2M1 nibbles to doubled int8 by `rsl_e2m1x2_word`, four DP4As, the scale halved; the
+  batched (prefill) form runs the same body a token at a time. It was re-laid into our own
+  NVFP4 blocks for the f32 row-dot kernel: 4096x4096 kernel-bench, matvec 285.0 -> 49.6 us,
+  512 tokens 64.6 -> 10.3 ms, and the tensor stays borrowed from the mapping.
 - (No env var) **CUDA batched routing — one ladder for every caller.** A batched (prefill)
   matvec of a packed weight goes through `CudaMatvecCache::packed_batched_launch` whoever
   calls it: the device-resident blocks (`matvec_packed_batched_dev_io`), the host-in / host-out

@@ -150,13 +150,15 @@ kernel void rsl_mlx_add_rmsnorm_f32_kernel(
 
 // NEOX split-half RoPE: rotate the (j, j+head_dim/2) pair of each head by
 // angle = pos * inv_freq[j]. Flat grid over n_heads*(head_dim/2). Ports
-// rsl_rope_usm.
+// rsl_rope_usm. `il` != 0: the pairs are INTERLEAVED, (2j, 2j+1) — the llama
+// family's stored GGUF q / k layout (pair j turns by inv_freq[j] either way).
 kernel void rsl_mlx_rope_f32_kernel(
     device       float *qk       [[buffer(0)]],
     device const float *inv_freq [[buffer(1)]],
     constant int &n_heads        [[buffer(2)]],
     constant int &head_dim       [[buffer(3)]],
     constant int &pos            [[buffer(4)]],
+    constant int &il             [[buffer(5)]],
     uint gid                     [[thread_position_in_grid]])
 {
     const int half = head_dim / 2;
@@ -169,10 +171,12 @@ kernel void rsl_mlx_rope_f32_kernel(
     const float c = cos(angle);
     const float si = sin(angle);
     const int b = head * head_dim;
-    const float x0 = qk[b + j];
-    const float x1 = qk[b + j + half];
-    qk[b + j]        = x0 * c - x1 * si;
-    qk[b + j + half] = x0 * si + x1 * c;
+    const int i0 = il != 0 ? 2 * j : j;
+    const int i1 = il != 0 ? 2 * j + 1 : j + half;
+    const float x0 = qk[b + i0];
+    const float x1 = qk[b + i1];
+    qk[b + i0] = x0 * c - x1 * si;
+    qk[b + i1] = x0 * si + x1 * c;
 }
 
 // Scatter one decode token's K (or V) row [n_kv_heads*head_dim] (head-major,

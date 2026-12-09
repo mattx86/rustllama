@@ -1148,6 +1148,8 @@ extern "C" {
         // Per-layer SWA window (0=full) + Gemma2 attention-logit soft-cap (0=off).
         window: c_int,
         softcap: f32,
+        // Non-zero: q / k are stored with INTERLEAVED rotation pairs (2j, 2j + 1).
+        rope_il: c_int,
     ) -> c_int;
 
     fn rsl_mlx_consume_error_count() -> c_int;
@@ -1166,6 +1168,398 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+
+    // The hybrid forward's ops (mlx/rsl_mlx_hyb.metal + the base kernels). See [`hyb`].
+    fn rsl_mlx_hyb_available(s: *mut RslMlxStreamRaw) -> c_int;
+    fn rsl_mlx_hyb_begin(s: *mut RslMlxStreamRaw) -> c_int;
+    fn rsl_mlx_hyb_end(s: *mut RslMlxStreamRaw) -> c_int;
+    fn rsl_mlx_hyb_rmsnorm(
+        s: *mut RslMlxStreamRaw,
+        x: *mut f32,
+        branch: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        n: c_int,
+        d: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_mlx_hyb_add(
+        s: *mut RslMlxStreamRaw,
+        dst: *mut f32,
+        src: *const f32,
+        len: c_int,
+    ) -> c_int;
+    fn rsl_mlx_hyb_silu_mul(
+        s: *mut RslMlxStreamRaw,
+        g: *const f32,
+        u: *const f32,
+        out: *mut f32,
+        len: c_int,
+    ) -> c_int;
+    fn rsl_mlx_hyb_mm(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        code: c_int,
+        x: *const f32,
+        y: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_hyb_conv_silu(
+        s: *mut RslMlxStreamRaw,
+        x: *const f32,
+        w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        n: c_int,
+        c: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_hyb_delta_rule(
+        s: *mut RslMlxStreamRaw,
+        qkv: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        state: *mut f32,
+        o: *mut f32,
+        n: c_int,
+        n_v: c_int,
+        n_qk: c_int,
+        qk: c_int,
+        c: c_int,
+        vd: c_int,
+    ) -> c_int;
+    fn rsl_mlx_hyb_gated_rmsnorm(
+        s: *mut RslMlxStreamRaw,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        rows: c_int,
+        width: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_mlx_hyb_attn_post(
+        s: *mut RslMlxStreamRaw,
+        qg: *const f32,
+        k: *const f32,
+        v: *const f32,
+        qn: *const f32,
+        kn: *const f32,
+        inv: *const f32,
+        q: *mut f32,
+        km: *mut u16,
+        vm: *mut u16,
+        kst: *mut f32,
+        vst: *mut f32,
+        sst: c_int,
+        shs: c_int,
+        n: c_int,
+        nh: c_int,
+        nkv: c_int,
+        hd: c_int,
+        rd: c_int,
+        cap: c_int,
+        pos0: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_mlx_hyb_attn(
+        s: *mut RslMlxStreamRaw,
+        q: *const f32,
+        km: *const u16,
+        vm: *const u16,
+        out: *mut f32,
+        nh: c_int,
+        nkv: c_int,
+        hd: c_int,
+        cap: c_int,
+        pos0: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_hyb_attn_gate(
+        s: *mut RslMlxStreamRaw,
+        a: *mut f32,
+        qg: *const f32,
+        n: c_int,
+        nh: c_int,
+        hd: c_int,
+    ) -> c_int;
+}
+
+/// The hybrid (Gated DeltaNet + gated attention: `qwen35`) device forward's ops
+/// (`mlx/rsl_mlx_hyb.metal`, an optional metallib, plus the base library's norms, adds and
+/// packed matvecs), driven by rustllama-models' `llama_arch/hybrid_mlx.rs`. A forward's ops
+/// are ENCODED between [`hyb::begin`] and [`hyb::end`] into one command buffer, which `end`
+/// commits and waits for once. Every op returns true where it was encoded; false = declined
+/// (a shape or format it does not take, no forward open, a pointer no registered buffer
+/// holds) — the caller still calls `end`, then runs the host forward. All pointers must be
+/// device buffers allocated on `s` (interior addresses allowed), sized for the shapes given.
+/// Off Apple Silicon every op declines. WRITE-BLIND (never compiled with `xcrun metal`).
+pub mod hyb {
+    use super::*;
+
+    fn i(v: usize) -> c_int {
+        v.min(c_int::MAX as usize) as c_int
+    }
+
+    /// Every hybrid pipeline builds on `s`'s device.
+    pub fn available(s: &MlxStream) -> bool {
+        // SAFETY: FFI on a live stream.
+        unsafe { rsl_mlx_hyb_available(s.raw()) == 1 }
+    }
+
+    /// Open a forward's command buffer.
+    pub fn begin(s: &MlxStream) -> bool {
+        // SAFETY: FFI on a live stream.
+        unsafe { rsl_mlx_hyb_begin(s.raw()) == 0 }
+    }
+
+    /// Commit what the forward encoded and wait; false = the GPU failed (or none was open).
+    pub fn end(s: &MlxStream) -> bool {
+        // SAFETY: FFI on a live stream.
+        unsafe { rsl_mlx_hyb_end(s.raw()) == 0 }
+    }
+
+    /// `y = rmsnorm(x) w` over `n` rows of `d`; with `branch`, `x += branch` first (`y` may
+    /// be `branch`).
+    ///
+    /// # Safety
+    /// See the module docs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rmsnorm(
+        s: &MlxStream,
+        x: *mut f32,
+        branch: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        n: usize,
+        d: usize,
+        eps: f32,
+    ) -> bool {
+        rsl_mlx_hyb_rmsnorm(s.raw(), x, branch, w, y, i(n), i(d), eps) == 0
+    }
+
+    /// `dst += src` over `len` floats.
+    ///
+    /// # Safety
+    /// See the module docs.
+    pub unsafe fn add(s: &MlxStream, dst: *mut f32, src: *const f32, len: usize) -> bool {
+        rsl_mlx_hyb_add(s.raw(), dst, src, i(len)) == 0
+    }
+
+    /// `out = silu(g) * u` over `len` floats (`out` may be `g`).
+    ///
+    /// # Safety
+    /// See the module docs.
+    pub unsafe fn silu_mul(
+        s: &MlxStream,
+        g: *const f32,
+        u: *const f32,
+        out: *mut f32,
+        len: usize,
+    ) -> bool {
+        rsl_mlx_hyb_silu_mul(s.raw(), g, u, out, i(len)) == 0
+    }
+
+    /// `y[n][m] = W x` over `n` rows of `k`, `W` a block-format weight (`code`: the shared
+    /// block-format codes, rustllama-kernels-common's `BlockFmt`).
+    ///
+    /// # Safety
+    /// See the module docs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn mm(
+        s: &MlxStream,
+        w: *const c_void,
+        code: i32,
+        x: *const f32,
+        y: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        rsl_mlx_hyb_mm(s.raw(), w, code, x, y, i(m), i(k), i(n)) == 0
+    }
+
+    /// The causal depthwise conv + SiLU over `n` rows of `c` channels, `k` (2..=5) taps.
+    ///
+    /// # Safety
+    /// See the module docs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn conv_silu(
+        s: &MlxStream,
+        x: *const f32,
+        w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        n: usize,
+        c: usize,
+        k: usize,
+    ) -> bool {
+        rsl_mlx_hyb_conv_silu(s.raw(), x, w, state, out, i(n), i(c), i(k)) == 0
+    }
+
+    /// The gated delta rule a row at a time over `n` conv'd rows (`qk` 64 / 128).
+    ///
+    /// # Safety
+    /// See the module docs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn delta_rule(
+        s: &MlxStream,
+        qkv: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        state: *mut f32,
+        o: *mut f32,
+        n: usize,
+        n_v: usize,
+        n_qk: usize,
+        qk: usize,
+        c: usize,
+        vd: usize,
+    ) -> bool {
+        rsl_mlx_hyb_delta_rule(
+            s.raw(),
+            qkv,
+            alpha,
+            beta,
+            ssm_a,
+            dt_bias,
+            state,
+            o,
+            i(n),
+            i(n_v),
+            i(n_qk),
+            i(qk),
+            i(c),
+            i(vd),
+        ) == 0
+    }
+
+    /// `o = rmsnorm(o) w silu(z)` over `rows` rows of `width`.
+    ///
+    /// # Safety
+    /// See the module docs.
+    pub unsafe fn gated_rmsnorm(
+        s: &MlxStream,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        rows: usize,
+        width: usize,
+        eps: f32,
+    ) -> bool {
+        rsl_mlx_hyb_gated_rmsnorm(s.raw(), o, z, w, i(rows), i(width), eps) == 0
+    }
+
+    /// The gated attention's q / k / v post: head norms (`qn` / `kn` may be null), the
+    /// partial RoPE over the first `rd` dims, q into `q`, k / v into the f16 mirrors and
+    /// the host staging (`kst` / `vst`, row stride `sst`, head stride `shs`).
+    ///
+    /// # Safety
+    /// See the module docs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_post(
+        s: &MlxStream,
+        qg: *const f32,
+        k: *const f32,
+        v: *const f32,
+        qn: *const f32,
+        kn: *const f32,
+        inv: *const f32,
+        q: *mut f32,
+        km: *mut u16,
+        vm: *mut u16,
+        kst: *mut f32,
+        vst: *mut f32,
+        sst: usize,
+        shs: usize,
+        n: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        rd: usize,
+        cap: usize,
+        pos0: usize,
+        eps: f32,
+    ) -> bool {
+        rsl_mlx_hyb_attn_post(
+            s.raw(),
+            qg,
+            k,
+            v,
+            qn,
+            kn,
+            inv,
+            q,
+            km,
+            vm,
+            kst,
+            vst,
+            i(sst),
+            i(shs),
+            i(n),
+            i(nh),
+            i(nkv),
+            i(hd),
+            i(rd),
+            i(cap),
+            i(pos0),
+            eps,
+        ) == 0
+    }
+
+    /// Causal attention of `n` rows at `pos0` over the f16 head-major mirrors.
+    ///
+    /// # Safety
+    /// See the module docs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn(
+        s: &MlxStream,
+        q: *const f32,
+        km: *const u16,
+        vm: *const u16,
+        out: *mut f32,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        cap: usize,
+        pos0: usize,
+        n: usize,
+    ) -> bool {
+        rsl_mlx_hyb_attn(
+            s.raw(),
+            q,
+            km,
+            vm,
+            out,
+            i(nh),
+            i(nkv),
+            i(hd),
+            i(cap),
+            i(pos0),
+            i(n),
+        ) == 0
+    }
+
+    /// `a *= sigmoid(gate)` over `n` rows of `nh` heads of `hd`, the gate the second half
+    /// of each `qg` head.
+    ///
+    /// # Safety
+    /// See the module docs.
+    pub unsafe fn attn_gate(
+        s: &MlxStream,
+        a: *mut f32,
+        qg: *const f32,
+        n: usize,
+        nh: usize,
+        hd: usize,
+    ) -> bool {
+        rsl_mlx_hyb_attn_gate(s.raw(), a, qg, i(n), i(nh), i(hd)) == 0
+    }
 }
 
 /// Number of usable Metal GPU devices exposed through MLX (0 when none /
@@ -3041,6 +3435,9 @@ pub unsafe fn decode_attn_block_f32(
     // no-ops at 0 so a non-SWA / non-Gemma2 layer is byte-identical.
     window: i32,
     softcap: f32,
+    // q / k are stored with INTERLEAVED rotation pairs (2j, 2j + 1; the llama family's
+    // GGUF layout): the block's RoPE turns those pairs.
+    rope_interleaved: bool,
 ) -> Result<(bool, bool), MlxError> {
     // Unpack the optional dense-FFN tuple into the raw C args (null pointers +
     // d_ff=0 when absent ⇒ attention-only, fail-closed on the Metal side).
@@ -3092,6 +3489,7 @@ pub unsafe fn decode_attn_block_f32(
         rms_eps,
         window as c_int,
         softcap,
+        rope_interleaved as c_int,
     );
     // A non-zero kernel-error latch means an encode/launch failure even if the
     // return code didn't capture it — treat it as a decline (fall back to CPU).
@@ -3938,6 +4336,9 @@ impl MlxMatvecCache {
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
+                // Type 40 is re-laid into Nvfp4 wherever Metal may run it (llama_arch's
+                // load rule): no kernel for the stored layout here.
+                MlxPackedKind::Nvfp4Ggml => Err(MlxError::Kernel(-1)),
                 MlxPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
@@ -4282,6 +4683,7 @@ impl MlxMatvecCache {
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }
+                MlxPackedKind::Nvfp4Ggml => Err(MlxError::Kernel(-1)),
                 MlxPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }

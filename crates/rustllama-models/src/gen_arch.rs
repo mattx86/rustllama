@@ -59,6 +59,7 @@ use crate::llama_config::ConfigError;
 
 /// The CUDA device-resident form of [`GenModel`]'s forward.
 mod dev;
+mod sycl;
 
 /// A sequence model that brings its own forward + per-request state, driven by the
 /// engine's generation loop in place of the transformer backend (its `LlamaModel` slot
@@ -283,6 +284,12 @@ pub struct GenModel {
     output_norm: Vec<f32>,
     layers: Vec<GenLayer>,
     steps: Vec<Step>,
+    /// The K/V-sharing TAIL: the first step of the unbroken run of layers at the end that
+    /// write no K/V (Gemma 3n / 4's last `shared_kv_layers`). Past it a row's states reach
+    /// nothing but that row's own output — no K/V a later position reads — so a prefill
+    /// chunk runs the tail for its last row alone, and not at all where no logits are
+    /// wanted (`RUSTLLAMA_GEN_SHARED_TAIL=0`: every row through every layer).
+    tail_from: Option<usize>,
     n_kv_slots: usize,
     rope_tables: Vec<Vec<f32>>,
     attn_scale: f32,
@@ -299,6 +306,9 @@ pub struct GenModel {
     /// The CUDA device-resident forward's weights and scratch ([`dev`]), decided at the
     /// first forward: `None` where it does not apply.
     dev: std::sync::OnceLock<Option<dev::GenDev>>,
+    /// What the SYCL device-block path needs ([`sycl`]), decided at its first use: `None`
+    /// where a layer is outside its scope.
+    sycl: std::sync::OnceLock<Option<sycl::SyclPlan>>,
 }
 
 /// One virtual layer's K/V: f16 rows of `n_kv * head_dim`, addressed by position — or,
@@ -345,6 +355,11 @@ pub struct GenState {
     /// The K/V on the CUDA device where the device-resident forward runs this request
     /// (`kv` stays empty then); `None` on the host path.
     dev: Option<crate::dev_seq::DevKv>,
+    /// This sequence's identity for the SYCL path's K/V mirrors ([`sycl`]), and how many
+    /// leading positions those may hold for it: lowered by a truncation (the host may
+    /// rewrite what follows), raised only when the device wrote every layer's rows.
+    sycl_tag: u64,
+    sycl_ok: usize,
 }
 
 impl GenState {
@@ -362,6 +377,7 @@ impl GenState {
             return false;
         }
         self.len = len;
+        self.sycl_ok = self.sycl_ok.min(len);
         true
     }
 }
@@ -959,6 +975,15 @@ impl GenModel {
             }
         }
         let kv = slots.len();
+        let tail_from = {
+            let mut i = steps.len();
+            while i > 0
+                && matches!(steps[i - 1], Step::Layer { layer, .. } if !layers[layer].writes_kv)
+            {
+                i -= 1;
+            }
+            (i > 0 && i < steps.len() && shared_tail_on()).then_some(i)
+        };
         let ple = if gguf.tensor("per_layer_model_proj.weight").is_some() {
             Some(PleInput {
                 tok: if gguf.tensor("per_layer_token_embd.weight").is_some() {
@@ -1019,6 +1044,7 @@ impl GenModel {
             output_norm,
             layers,
             steps,
+            tail_from,
             n_kv_slots: kv,
             rope_tables,
             attn_scale,
@@ -1034,6 +1060,7 @@ impl GenModel {
             gpu_layers: 0,
             head_on_gpu: false,
             dev: std::sync::OnceLock::new(),
+            sycl: std::sync::OnceLock::new(),
         };
         m.plan_gpu();
         tracing::info!(
@@ -1046,6 +1073,7 @@ impl GenModel {
             gpu_layers = m.gpu_layers,
             head_on_gpu = m.head_on_gpu,
             kv_shared = shared_kv,
+            shared_tail = ?m.tail_from,
             ple = m.ple.is_some(),
             altup = m.altup.is_some(),
             "generic transformer forward (gen_arch) loaded"
@@ -1130,6 +1158,8 @@ impl GenModel {
             kv,
             len: 0,
             dev: None,
+            sycl_tag: sycl::next_tag(),
+            sycl_ok: 0,
         }
     }
 
@@ -1159,9 +1189,10 @@ impl GenModel {
     }
 
     fn run_rows(&self, ids: &[i32], st: &mut GenState, logits: Option<&mut [f32]>) {
-        let n = ids.len();
+        let n_all = ids.len();
+        let mut n = n_all;
         let d = self.d_model;
-        let pos0 = st.len;
+        let mut pos0 = st.len;
         let mut h = vec![0f32; n * d];
         k::embed_lookup_tensor(&self.token_embd, ids, &mut h, d);
         if let Some(s) = self.embd_scale {
@@ -1171,11 +1202,41 @@ impl GenModel {
         if tr {
             trace(&format!("embed rows {n} pos0 {pos0}"), &h[(n - 1) * d..]);
         }
-        let ple_in = self.ple.as_ref().map(|p| self.ple_inputs(p, ids, &h, n));
+        let mut ple_in = self.ple.as_ref().map(|p| self.ple_inputs(p, ids, &h, n));
         // Gemma 3n: the layers run over the AltUp streams; `h` is stream 0 going in and
         // the streams' average coming out.
         let mut streams = self.altup.as_ref().map(|a| self.altup_expand(a, &h, n));
-        for s in &self.steps {
+        // The SYCL device blocks take the leading layers where they apply ([`sycl`]); the
+        // host goes on from the first one they did not run.
+        let start = if streams.is_none() && ple_in.is_none() {
+            self.sycl_rows(st, &mut h, n, pos0).unwrap_or(0)
+        } else {
+            0
+        };
+        for (i, s) in self.steps.iter().enumerate().skip(start) {
+            if Some(i) == self.tail_from {
+                // The K/V-sharing tail (see `tail_from`): nothing past here unless logits
+                // are wanted, and then the last row alone.
+                if logits.is_none() {
+                    break;
+                }
+                if n > 1 {
+                    h.drain(..(n - 1) * d);
+                    if let Some(sv) = streams.as_mut() {
+                        let nd = n * d;
+                        *sv = sv
+                            .chunks_exact(nd)
+                            .flat_map(|c| c[(n - 1) * d..].iter().copied())
+                            .collect();
+                    }
+                    if let Some(p) = ple_in.as_mut() {
+                        let w = p.len() / n;
+                        p.drain(..(n - 1) * w);
+                    }
+                    pos0 += n - 1;
+                    n = 1;
+                }
+            }
             match *s {
                 Step::Norm => {
                     rows_rmsnorm_inplace(&mut h, &self.output_norm, d, self.eps);
@@ -1202,11 +1263,11 @@ impl GenModel {
                 }
             }
         }
+        st.len += n_all;
+        let Some(logits) = logits else { return };
         if let (Some(a), Some(sv)) = (self.altup.as_ref(), streams.as_ref()) {
             self.altup_collapse(a, sv, &mut h, n);
         }
-        st.len += n;
-        let Some(logits) = logits else { return };
         let mut x = vec![0f32; d];
         k::rmsnorm_f32(&h[(n - 1) * d..], &self.output_norm, &mut x, self.eps);
         crate::accel::set_current_layer_idx(0);
@@ -2301,6 +2362,12 @@ fn add_bias(x: &mut [f32], b: Option<&[f32]>) {
 fn gelu_tanh(x: f32) -> f32 {
     const C: f32 = 0.797_884_6; // sqrt(2/pi)
     0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh())
+}
+
+/// The K/V-sharing tail's last-row prefill ([`GenModel`]'s `tail_from`): on unless
+/// `RUSTLLAMA_GEN_SHARED_TAIL=0`.
+fn shared_tail_on() -> bool {
+    !std::env::var("RUSTLLAMA_GEN_SHARED_TAIL").is_ok_and(|v| v == "0")
 }
 
 /// `RUSTLLAMA_GEN_TRACE=1`: print each step's hidden-state RMS and non-finite count

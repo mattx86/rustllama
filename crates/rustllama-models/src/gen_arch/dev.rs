@@ -429,7 +429,7 @@ impl GenModel {
             let a = take(rows * dev.max_nq);
             let (g, u) = (take(rows * dev.max_ff), take(rows * dev.max_ff));
             let logits = take(self.vocab);
-            let pos = take(1);
+            let pos = take(2); // the chunk's first position, its last row's
             let (pw, pd) = self
                 .ple
                 .as_ref()
@@ -506,8 +506,15 @@ impl GenModel {
             ids,
             d,
             self.embd_scale,
-        ) || !g.dev_upload(&s.buf, s.pos * 4, &(pos0 as i32).to_ne_bytes())
-        {
+        ) || !g.dev_upload(
+            &s.buf,
+            s.pos * 4,
+            &[
+                (pos0 as i32).to_ne_bytes(),
+                ((pos0 + n - 1) as i32).to_ne_bytes(),
+            ]
+            .concat(),
+        ) {
             return false;
         }
         if let Some((t, p)) = self
@@ -537,7 +544,7 @@ impl GenModel {
         let ok = if n == 1 && dev_graph_on() {
             self.decode_step(dev, g, s, kv, head_in)
         } else {
-            self.body(dev, g, s, kv, n, pos0, head_in)
+            self.body(dev, g, s, kv, n, pos0, head_in, logits.is_some())
         };
         prof::finish(g, tf, "gen_arch", n);
         if !ok {
@@ -611,7 +618,7 @@ impl GenModel {
         let buf = kv.buf.as_ref().map_or(0, |b| b.ptr() as usize);
         let key = StepGraph::key(g, &[buf, kv.cap, s.buf.ptr() as usize, head as usize]);
         let mut graph = std::mem::take(&mut kv.graph);
-        let ok = graph.run(g, key, |g| self.body(dev, g, s, kv, 1, 0, head));
+        let ok = graph.run(g, key, |g| self.body(dev, g, s, kv, 1, 0, head, true));
         kv.graph = graph;
         ok
     }
@@ -619,7 +626,10 @@ impl GenModel {
     /// The forward of the scratch's `n` rows as launches on `g`'s stream: the steps, the
     /// last row's output norm into `x`, and (with `head`) the LM head into `logits`. At
     /// `n == 1` nothing depends on the position but the device int (`pos0` is unused), so
-    /// a decode step captured once replays at every position.
+    /// a decode step captured once replays at every position. Without `want` (no logits)
+    /// the K/V-sharing tail is not run at all; with it, a multi-row chunk runs the tail for
+    /// its last row alone (`GenModel::tail_from`), as one-row decode-form layers at the
+    /// last row's device position (`s.pos + 1`).
     #[allow(clippy::too_many_arguments)]
     fn body(
         &self,
@@ -630,7 +640,9 @@ impl GenModel {
         n: usize,
         pos0: usize,
         head: bool,
+        want: bool,
     ) -> bool {
+        let (mut n, mut pos0, mut dslot) = (n, pos0, 0usize);
         let d = self.d_model;
         let eps = self.eps;
         let w = |o: Off| dev.small.at::<f32>(o) as *const f32;
@@ -695,6 +707,20 @@ impl GenModel {
         // `x` holds the next layer's attention norm of `h` (a layer's last add computes it).
         let mut normed = false;
         for (i, st) in self.steps.iter().enumerate() {
+            if Some(i) == self.tail_from {
+                if !want {
+                    return true;
+                }
+                if n > 1 {
+                    if !self.tail_rows_dev(dev, g, s, n) {
+                        return false;
+                    }
+                    pos0 += n - 1;
+                    n = 1;
+                    dslot = 1;
+                    normed = false;
+                }
+            }
             match *st {
                 Step::Norm => {
                     // SAFETY: device rows of the scratch; in place is per-element safe.
@@ -715,7 +741,7 @@ impl GenModel {
                     normed = false;
                 }
                 Step::Layer { layer, kv: slot } if self.altup.is_some() => {
-                    if !self.layer_altup_dev(dev, g, s, kv, layer, slot, n, pos0) {
+                    if !self.layer_altup_dev(dev, g, s, kv, layer, slot, n, pos0, dslot) {
                         return false;
                     }
                 }
@@ -739,7 +765,7 @@ impl GenModel {
                         }
                         _ => None,
                     };
-                    if !self.layer_dev(dev, g, s, kv, layer, slot, n, pos0, next) {
+                    if !self.layer_dev(dev, g, s, kv, layer, slot, n, pos0, dslot, next) {
                         return false;
                     }
                     normed = next.is_some();
@@ -795,10 +821,44 @@ impl GenModel {
         })
     }
 
+    /// The K/V-sharing tail's rows: the last of the chunk's `n` rows of every per-row
+    /// state the tail reads moved to row 0 — the residual, the per-layer inputs, the AltUp
+    /// streams (stream i's to `i * d`, in order: no copy overwrites a later one's source).
+    fn tail_rows_dev(
+        &self,
+        dev: &GenDev,
+        g: &mut ck::CudaMatvecCache,
+        s: &Scratch,
+        n: usize,
+    ) -> bool {
+        let d = self.d_model;
+        let mv = |g: &mut ck::CudaMatvecCache, dst: usize, src: usize, len: usize| {
+            g.dev_copy(&s.buf, dst * 4, &s.buf, src * 4, len * 4)
+        };
+        if !mv(g, s.h, s.h + (n - 1) * d, d) {
+            return false;
+        }
+        if let (Some(p), Some(_)) = (&self.ple, dev.ple_norm) {
+            let pw = self.layers.len() * p.dim;
+            if !mv(g, s.pin, s.pin + (n - 1) * pw, pw) {
+                return false;
+            }
+        }
+        if self.altup.is_some() {
+            for i in 0..dev.ni {
+                if !mv(g, s.st + i * d, s.st + i * n * d + (n - 1) * d, d) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Layer `li` over the scratch's `n` rows, its K/V in slot `slot`. On entry `x` holds
     /// `attn_norm(h)`; on exit `h` has the layer added, and `x` holds `next`'s norm of it
     /// where `next` names the following layer's attention norm (the add and the norm one
-    /// launch).
+    /// launch). A one-row layer (decode form) reads its position from the device int
+    /// `s.pos + dslot`.
     #[allow(clippy::too_many_arguments)]
     fn layer_dev(
         &self,
@@ -810,6 +870,7 @@ impl GenModel {
         slot: usize,
         n: usize,
         pos0: usize,
+        dslot: usize,
         next: Option<Off>,
     ) -> bool {
         let l = &self.layers[li];
@@ -832,7 +893,7 @@ impl GenModel {
             s.p(s.g),
             s.p(s.u),
         );
-        let dpos = s.p(s.pos) as *const std::ffi::c_int;
+        let dpos = s.p(s.pos + dslot) as *const std::ffi::c_int;
         let inv = l.rope.map(|r| w(dev.ropes[r]));
         let window = l.window.map_or(0, |w| w as i32);
         let softcap = self.attn_softcap.unwrap_or(0.0);
@@ -1101,6 +1162,7 @@ impl GenModel {
         slot: usize,
         n: usize,
         pos0: usize,
+        dslot: usize,
     ) -> bool {
         let (d, eps, ni) = (self.d_model, self.eps, dev.ni);
         let ld = &dev.layers[li];
@@ -1122,7 +1184,7 @@ impl GenModel {
         if unsafe { ck::rmsnorm_dev_f32(g.stream(), h, w(ld.attn_norm), x, n, d, eps) }.is_err() {
             return false;
         }
-        if !self.layer_dev(dev, g, s, kv, li, slot, n, pos0, None) {
+        if !self.layer_dev(dev, g, s, kv, li, slot, n, pos0, dslot, None) {
             return false;
         }
         // SAFETY: as above.

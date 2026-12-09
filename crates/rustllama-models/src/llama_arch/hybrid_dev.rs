@@ -5,7 +5,10 @@
 //! head: Qwen3.5-4B Q4_K_S on an RTX 3070 Ti prefilled 512 tokens in ~5.5 s and decoded
 //! ~48 tok/s that way (llama.cpp: ~91 ms, ~146 tok/s). Here the residual, every layer's
 //! projections, the conv, the delta rule, the norms, RoPE and attention stay on the GPU,
-//! and the host embeds the tokens and reads the last row's logits.
+//! and the host embeds the tokens and reads the last row's logits. The layers themselves
+//! are [`LlamaModel::hyb_layers`] (`hybrid_ops.rs`, shared with the SYCL forward,
+//! `hybrid_sycl.rs`); this file holds the CUDA ops under them ([`CudaHyb`]), the
+//! sequence's device state, the decode step graph and the async K/V drain.
 //!
 //! State lives with the sequence's caches. A [`HybState`] in the [`DeltaNetCache`] holds
 //! each DeltaNet layer's conv and recurrent state on the device, and an f16 mirror of the
@@ -25,7 +28,10 @@
 //! The delta rule runs a block a (v head, 32 state columns), each warp holding 32 rows of
 //! those columns in registers across the chunk's rows (`hyb_delta_rule_mw_kernel`), so the
 //! state is read and written once a launch, not once a token; a row's norms and scalars
-//! are computed a row ahead, off the state's dependency chain.
+//! are computed a row ahead, off the state's dependency chain. In prefill (64+ rows, the
+//! `hyb:delta_chunked` verdict) it runs as 32-row chunks instead (`hyb_dr_prep_kernel` +
+//! `hyb_dr_scan_kernel`, the UT / WY form, scratch in the FFN's dead gate / up rows): the
+//! per-row kernel waited on a barrier and two reductions every row.
 //!
 //! Scope: dense-FFN hybrids without the Prism Hadamard rotation, every matrix a packed
 //! quant the CUDA cache runs, key heads of 64 or 128, attention heads up to 256 wide (a
@@ -34,25 +40,23 @@
 //! the host forward. `RUSTLLAMA_HYBRID_DEVICE=0|1` overrides the gate (default: the f16
 //! tensor-core prefill and f16 K/V decode verdicts, as the generic per-layer forward's).
 
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use half::f16;
 use rustllama_kernels_cuda as ck;
 use rustllama_tensor::Tensor;
 
+use super::hybrid_ops::{AttnPostArgs, DeltaArgs, HybLayout, HybOps, HybPlan, ROWS};
 use super::{
-    debug_hybrid_enabled, dump_acts_dir, include_mtp_layers, no_qgate_enabled, no_rope_enabled,
-    DeltaNetCache, HybridFfn, HybridLayer, KvCache, KvLayer, LlamaModel,
+    debug_hybrid_enabled, dump_acts_dir, no_qgate_enabled, no_rope_enabled, DeltaNetCache, KvCache,
+    KvLayer, LlamaModel,
 };
 use crate::accel::{self, CudaSeq};
 use crate::dev_seq::{
-    align, bytes_of, bytes_of_mut, graph_on, head_after_step, head_logits, prof, upload_rows,
-    DevKv, Off, Packer, StepGraph,
+    bytes_of, bytes_of_mut, graph_on, head_after_step, head_logits, prof, upload_rows, DevKv, Off,
+    StepGraph,
 };
-
-/// Rows a device forward runs at a time (a longer prefill chunk runs as several).
-const ROWS: usize = 512;
 
 /// A chunk's input rows: already embedded (an image's, a caller's), or token ids whose
 /// rows are looked up on the device.
@@ -66,50 +70,12 @@ enum HybIn<'a> {
 /// layer's rows are staged (head-major K then V, `[heads][n][head_dim]` each).
 type KvDrainFn<'a> = &'a mut dyn FnMut(&mut ck::CudaMatvecCache, usize, usize, *const f32);
 
-/// One layer's small device tensors (offsets into [`HybDev::small`]).
-enum LayerDev {
-    Ssm {
-        attn_norm: Off,
-        conv_w: Off,
-        ssm_a: Off,
-        dt_bias: Off,
-        ssm_norm: Off,
-        post_norm: Off,
-        /// Index among the DeltaNet layers (its state's place in [`HybState::ssm`]).
-        idx: usize,
-    },
-    Attn {
-        attn_norm: Off,
-        q_norm: Option<Off>,
-        k_norm: Option<Off>,
-        post_norm: Off,
-        /// Index among the attention layers (its K/V mirror slot, its staging rows).
-        slot: usize,
-    },
-}
-
 /// The model's device-side constants and scratch.
 pub(crate) struct HybDev {
+    plan: HybPlan,
+    /// The plan's small tensors on the device.
     small: ck::DevBuf,
-    layers: Vec<LayerDev>,
-    output_norm: Off,
-    /// The partial RoPE's inverse frequencies (`rd / 2`), the host's `theta^(-2i / rd)`.
-    inv: Off,
-    /// Per attention layer: (kv heads, head width).
-    slot_geo: Vec<(usize, usize)>,
     head_dev: bool,
-    n_main: usize,
-    n_ssm: usize,
-    /// DeltaNet geometry: conv channels (the fused q|k|v width), conv taps, v heads, key
-    /// heads, key / value head widths.
-    c: usize,
-    conv_k: usize,
-    n_v: usize,
-    n_qk: usize,
-    qk: usize,
-    vd: usize,
-    /// Floats of one DeltaNet layer's state: the conv's `(k - 1) c`, then `n_v qk vd`.
-    ssm_floats: usize,
     scratch: Mutex<Option<Scratch>>,
     /// A forward failed on the device: later requests stay on the host.
     failed: AtomicBool,
@@ -118,34 +84,10 @@ pub(crate) struct HybDev {
     proven: [AtomicBool; 2],
 }
 
-/// Activation scratch for up to `rows` rows (offsets into `buf`).
+/// Activation scratch for up to `lay.rows` rows.
 struct Scratch {
     buf: ck::DevBuf,
-    rows: usize,
-    h: Off,
-    x: Off,
-    qkv: Off,
-    cv: Off,
-    z: Off,
-    al: Off,
-    be: Off,
-    o: Off,
-    qg: Off,
-    q: Off,
-    k: Off,
-    v: Off,
-    a: Off,
-    g: Off,
-    u: Off,
-    logits: Off,
-    /// One i32: the decode row's position.
-    pos: Off,
-    /// The attention layers' K and V rows for the host cache, a run of `n` rows: slot s's
-    /// at `st + 2 s n w` (`w = nkv hd`), K head-major `[nkv][n][hd]`, its V `n w` after —
-    /// what [`ck::CudaMatvecCache::drain_kv_rows_async`] copies (a decode row: every slot's
-    /// K then V, one after another). `sst` (`2 slots w`) floats a row of capacity.
-    st: Off,
-    sst: usize,
+    lay: HybLayout,
 }
 
 impl Scratch {
@@ -158,7 +100,7 @@ impl Scratch {
 pub struct HybState {
     /// The attention layers' f16 K/V mirror (a slot each).
     kv: DevKv,
-    /// Each DeltaNet layer's conv state then recurrent state, [`HybDev::ssm_floats`] apart.
+    /// Each DeltaNet layer's conv state then recurrent state, [`HybPlan::ssm_floats`] apart.
     ssm: Option<ck::DevBuf>,
     /// A copy of `ssm` from before a forward not yet proven on this model, restored if it
     /// fails part-way (the state is not append-only, as K/V is).
@@ -197,6 +139,7 @@ fn hybrid_device_on() -> bool {
 /// back first, and mark the device copy stale (it is re-seeded before the next device
 /// forward).
 pub(super) fn take_to_host(dn: &mut DeltaNetCache) {
+    dn.sycl.host_wrote();
     sync_to_host(dn);
     if let Some(st) = dn.dev.as_mut() {
         st.valid = false;
@@ -205,6 +148,7 @@ pub(super) fn take_to_host(dn: &mut DeltaNetCache) {
 
 /// The host's state was overwritten (reset, restore): the device copy is stale.
 pub(super) fn host_wrote(dn: &mut DeltaNetCache) {
+    dn.sycl.host_wrote();
     if let Some(st) = dn.dev.as_mut() {
         st.valid = false;
         st.owns = false;
@@ -256,128 +200,16 @@ pub(super) fn sync_to_host(dn: &mut DeltaNetCache) {
 
 impl LlamaModel {
     /// Whether this model's layers are ones the device forward runs (see the module doc),
-    /// and their geometry.
+    /// and their small tensors uploaded.
     fn hyb_dev_build(&self, seq: &mut CudaSeq) -> Option<HybDev> {
         let cfg = &self.cfg;
-        let hyb = cfg.hybrid.as_ref()?;
-        let layers = self.weights.hybrid_layers.as_ref()?;
-        if self.weights.hadamard.is_some() {
-            return None;
-        }
-        let n_mtp = hyb.nextn_predict_layers as usize;
-        let n_main = if include_mtp_layers() {
-            cfg.n_layers
-        } else {
-            cfg.n_layers.saturating_sub(n_mtp)
-        };
-        let d = cfg.d_model;
-        let (nh, nkv, hd, rd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rope_dim);
-        let inner = hyb.ssm_inner_size as usize;
-        let conv_k = hyb.ssm_conv_kernel as usize;
-        let first = layers.iter().find_map(|l| match l {
-            HybridLayer::Ssm(s) => Some(s),
-            _ => None,
-        })?;
-        let n_v = first.ssm_a.len();
-        if n_v == 0 || inner % n_v != 0 {
-            return None;
-        }
-        let vd = inner / n_v;
-        let qk = vd;
-        let n_qk = if hyb.ssm_group_count > 1 {
-            hyb.ssm_group_count as usize
-        } else {
-            d / qk
-        };
-        let c = 2 * n_qk * qk + inner;
-        let geo_ok = (qk == 64 || qk == 128)
-            && vd % 32 == 0
-            && n_qk > 0
-            && n_v % n_qk == 0
-            // Its delta rule reads key head h % n_qk (TILED value heads).
-            && !hyb.v_grouped
-            && (2..=5).contains(&conv_k)
-            && hd % 32 == 0
-            && hd <= 256
-            && rd <= hd
-            && rd % 2 == 0
-            && d % 4 == 0;
-        if !geo_ok {
-            return None;
-        }
-        let d_ff = cfg.d_ff;
-        let (nq, inner_k) = (nh * hd, inner);
         // A packed quant the CUDA cache runs, its K a whole number of the format's blocks.
-        let fits = |w: &Tensor, k: usize| accel::cuda_dev_fits(w, k);
-        let mut pk = Packer(Vec::new());
-        let (mut n_ssm, mut n_attn) = (0, 0);
-        let mut devs = Vec::with_capacity(n_main);
-        for l in layers.iter().take(n_main) {
-            let ffn_ok = |f: &HybridFfn| match f {
-                HybridFfn::Dense {
-                    w_gate,
-                    w_up,
-                    w_down,
-                } => fits(w_gate, d) && fits(w_up, d) && fits(w_down, d_ff),
-                HybridFfn::Moe { .. } => false,
-            };
-            match l {
-                HybridLayer::Ssm(b) => {
-                    let ok = ffn_ok(&b.ffn)
-                        && [&b.attn_qkv, &b.attn_gate, &b.ssm_alpha, &b.ssm_beta]
-                            .iter()
-                            .all(|w| fits(w, d))
-                        && fits(&b.ssm_out, inner_k)
-                        && b.ssm_conv1d_f32.len() == conv_k * c
-                        && b.ssm_a.len() == n_v
-                        && b.ssm_dt_bias.len() == n_v
-                        && b.ssm_norm.len() == vd;
-                    if !ok {
-                        return None;
-                    }
-                    devs.push(LayerDev::Ssm {
-                        attn_norm: pk.push(&b.attn_norm),
-                        conv_w: pk.push(&b.ssm_conv1d_f32),
-                        ssm_a: pk.push(&b.ssm_a),
-                        dt_bias: pk.push(&b.ssm_dt_bias),
-                        ssm_norm: pk.push(&b.ssm_norm),
-                        post_norm: pk.push(&b.post_attention_norm),
-                        idx: n_ssm,
-                    });
-                    n_ssm += 1;
-                }
-                HybridLayer::FullAttention(b) => {
-                    let ok = ffn_ok(&b.ffn)
-                        && [&b.w_q, &b.w_k, &b.w_v].iter().all(|w| fits(w, d))
-                        && fits(&b.w_o, nq)
-                        && b.q_norm.as_ref().is_none_or(|w| w.len() == hd)
-                        && b.k_norm.as_ref().is_none_or(|w| w.len() == hd);
-                    if !ok {
-                        return None;
-                    }
-                    devs.push(LayerDev::Attn {
-                        attn_norm: pk.push(&b.attn_norm),
-                        q_norm: pk.opt(b.q_norm.as_deref()),
-                        k_norm: pk.opt(b.k_norm.as_deref()),
-                        post_norm: pk.push(&b.post_attention_norm),
-                        slot: n_attn,
-                    });
-                    n_attn += 1;
-                }
-            }
-        }
-        if n_ssm == 0 {
-            return None;
-        }
-        let output_norm = pk.push(&self.weights.output_norm);
-        let inv: Vec<f32> = (0..rd / 2)
-            .map(|i| cfg.rope_theta.powf(-(2.0 * i as f32) / rd as f32))
-            .collect();
-        let inv = pk.push(&inv);
+        let plan = self.hyb_plan(accel::cuda_dev_fits)?;
         let g = seq.cache();
-        let small = g.dev_alloc(pk.0.len() * 4)?;
-        if !g.dev_upload(&small, 0, bytes_of(&pk.0))
-            || (n_attn > 0 && !g.ensure_decode_attn_scratch(nh, hd))
+        let small = g.dev_alloc(plan.small.len() * 4)?;
+        if !g.dev_upload(&small, 0, bytes_of(&plan.small))
+            || (!plan.slot_geo.is_empty()
+                && !g.ensure_decode_attn_scratch(cfg.n_heads, cfg.head_dim))
         {
             return None;
         }
@@ -386,30 +218,18 @@ impl LlamaModel {
             .output
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
-        let head_dev = fits(head, d);
+        let head_dev = accel::cuda_dev_fits(head, cfg.d_model);
         tracing::info!(
             arch = %cfg.arch,
-            layers = n_main,
-            deltanet_layers = n_ssm,
+            layers = plan.n_main,
+            deltanet_layers = plan.n_ssm,
             head_on_device = head_dev,
             "hybrid: CUDA device-resident forward"
         );
         Some(HybDev {
+            plan,
             small,
-            layers: devs,
-            output_norm,
-            inv,
-            slot_geo: vec![(nkv, hd); n_attn],
             head_dev,
-            n_main,
-            n_ssm,
-            c,
-            conv_k,
-            n_v,
-            n_qk,
-            qk,
-            vd,
-            ssm_floats: (conv_k - 1) * c + n_v * qk * vd,
             scratch: Mutex::new(None),
             failed: AtomicBool::new(false),
             proven: [AtomicBool::new(false), AtomicBool::new(false)],
@@ -424,62 +244,11 @@ impl LlamaModel {
         sc: &'s mut Option<Scratch>,
         n: usize,
     ) -> Option<&'s Scratch> {
-        if sc.as_ref().is_none_or(|s| s.rows < n) {
+        if sc.as_ref().is_none_or(|s| s.lay.rows < n) {
             *sc = None;
-            let rows = if n <= 1 { 1 } else { ROWS };
-            let cfg = &self.cfg;
-            let d = cfg.d_model;
-            let (nq, nk) = (cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim);
-            let inner = dev.n_v * dev.vd;
-            let mut at = 0;
-            let mut take = |len: usize| {
-                let o = at;
-                at += align(len);
-                o
-            };
-            let (h, x) = (take(rows * d), take(rows * d));
-            let (qkv, cv, z) = (take(rows * dev.c), take(rows * dev.c), take(rows * inner));
-            let (al, be, o) = (
-                take(rows * dev.n_v),
-                take(rows * dev.n_v),
-                take(rows * inner),
-            );
-            let (qg, q, k, v, a) = (
-                take(rows * 2 * nq),
-                take(rows * nq),
-                take(rows * nk),
-                take(rows * nk),
-                take(rows * nq),
-            );
-            let (g, u) = (take(rows * cfg.d_ff), take(rows * cfg.d_ff));
-            let logits = take(cfg.vocab_size);
-            let pos = take(1);
-            let sst = 2 * dev.slot_geo.len() * nk;
-            let st = take(rows * sst);
-            let buf = seq.cache().dev_alloc(at * 4)?;
-            *sc = Some(Scratch {
-                buf,
-                rows,
-                h,
-                x,
-                qkv,
-                cv,
-                z,
-                al,
-                be,
-                o,
-                qg,
-                q,
-                k,
-                v,
-                a,
-                g,
-                u,
-                logits,
-                pos,
-                st,
-                sst,
-            });
+            let lay = self.hyb_layout(&dev.plan, if n <= 1 { 1 } else { ROWS });
+            let buf = seq.cache().dev_alloc(lay.total * 4)?;
+            *sc = Some(Scratch { buf, lay });
         }
         sc.as_ref()
     }
@@ -522,8 +291,8 @@ impl LlamaModel {
             return false;
         };
         if dev.failed.load(Ordering::Relaxed)
-            || (accel::n_gpu_layers() as usize) < dev.n_main
-            || !self.hyb_host_kv_ok(dev, kv)
+            || (accel::n_gpu_layers() as usize) < dev.plan.n_main
+            || !self.hyb_host_kv_ok(&dev.plan, kv)
         {
             return false;
         }
@@ -532,7 +301,7 @@ impl LlamaModel {
                 kv: DevKv::new(),
                 ssm: None,
                 backup: None,
-                n_ssm: dev.n_ssm,
+                n_ssm: dev.plan.n_ssm,
                 len: 0,
                 kv_addr: 0,
                 valid: false,
@@ -632,27 +401,6 @@ impl LlamaModel {
         true
     }
 
-    /// Whether `kv`'s attention layers are host types the device forward reads and writes
-    /// (f32 or f16 / bf16, full-length slabs).
-    fn hyb_host_kv_ok(&self, dev: &HybDev, kv: &KvCache) -> bool {
-        let layers = kv.layers.shape();
-        self.weights.hybrid_layers.as_ref().is_some_and(|hl| {
-            hl.iter()
-                .take(dev.n_main)
-                .enumerate()
-                .all(|(li, l)| match l {
-                    HybridLayer::FullAttention(_) => {
-                        !kv.is_ring_layer(li)
-                            && matches!(
-                                layers.get(li),
-                                Some(KvLayer::F32 { .. } | KvLayer::Half { .. })
-                            )
-                    }
-                    HybridLayer::Ssm(_) => true,
-                })
-        })
-    }
-
     /// Seed the device state from the host: the attention layers' K/V rows `< len` into the
     /// mirror and every DeltaNet layer's conv and recurrent state.
     fn hyb_seed(
@@ -664,18 +412,19 @@ impl LlamaModel {
         dn: &DeltaNetCache,
         len: usize,
     ) -> bool {
+        let plan = &dev.plan;
         if st.ssm.is_none() {
-            st.ssm = seq.cache().dev_alloc(dev.n_ssm * dev.ssm_floats * 4);
+            st.ssm = seq.cache().dev_alloc(plan.n_ssm * plan.ssm_floats * 4);
         }
         let Some(ssm) = st.ssm.as_ref() else {
             return false;
         };
         let mut at = 0usize;
-        for l in dn.layers.iter().take(dev.n_main) {
+        for l in dn.layers.iter().take(plan.n_main) {
             if l.recurrent_state.is_empty() {
                 continue;
             }
-            if l.conv_state.len() + l.recurrent_state.len() != dev.ssm_floats {
+            if l.conv_state.len() + l.recurrent_state.len() != plan.ssm_floats {
                 return false;
             }
             let g = seq.cache();
@@ -688,66 +437,26 @@ impl LlamaModel {
             {
                 return false;
             }
-            at += dev.ssm_floats;
+            at += plan.ssm_floats;
         }
-        if dev.slot_geo.is_empty() {
+        if plan.slot_geo.is_empty() {
             return true;
         }
-        if !st.kv.reserve(seq, &dev.slot_geo, 0, len.max(1)) {
+        if !st.kv.reserve(seq, &plan.slot_geo, 0, len.max(1)) {
             return false;
         }
         if len == 0 {
             return true;
         }
-        let max_ctx = kv.max_ctx;
-        let host = kv.layers.host();
-        let layers = self.weights.hybrid_layers.as_ref().expect("hybrid");
-        let mut tmp: Vec<u16> = Vec::new();
-        for (li, l) in layers.iter().take(dev.n_main).enumerate() {
-            let HybridLayer::FullAttention(_) = l else {
-                continue;
-            };
-            let Some(LayerDev::Attn { slot, .. }) = dev.layers.get(li) else {
-                return false;
-            };
-            let (nkv, hd) = dev.slot_geo[*slot];
-            for half in 0..2 {
-                for h in 0..nkv {
-                    let lo = h * max_ctx * hd;
-                    let hi = lo + len * hd;
-                    tmp.clear();
-                    match &host[li] {
-                        KvLayer::F32 { k, v } => {
-                            let src = if half == 0 { &k[lo..hi] } else { &v[lo..hi] };
-                            tmp.extend(src.iter().map(|x| f16::from_f32(*x).to_bits()));
-                        }
-                        KvLayer::Half { bf16, k, v } => {
-                            let src = if half == 0 { &k[lo..hi] } else { &v[lo..hi] };
-                            if *bf16 {
-                                tmp.extend(src.iter().map(|b| {
-                                    f16::from_f32(half::bf16::from_bits(*b).to_f32()).to_bits()
-                                }));
-                            } else {
-                                tmp.extend_from_slice(src);
-                            }
-                        }
-                        _ => return false,
-                    }
-                    // SAFETY: u16 has no padding; same memory, byte view.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(tmp.as_ptr() as *const u8, tmp.len() * 2)
-                    };
-                    let off = st.kv.row_off(&dev.slot_geo, *slot, half, h, 0);
-                    if !seq
-                        .cache()
-                        .dev_upload(st.kv.buf.as_ref().expect("reserved"), off, bytes)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        let dkv = &st.kv;
+        self.hyb_seed_kv(plan, kv, len, |slot, half, h, rows| {
+            // SAFETY: u16 has no padding; same memory, byte view.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 2) };
+            let off = dkv.row_off(&plan.slot_geo, slot, half, h, 0);
+            seq.cache()
+                .dev_upload(dkv.buf.as_ref().expect("reserved"), off, bytes)
+        })
     }
 
     /// One run of `rows.len() / d` rows at `pos0`: uploaded, the layers, the K/V rows into
@@ -769,7 +478,8 @@ impl LlamaModel {
             HybIn::Rows(r) => r.len() / d,
             HybIn::Tokens(t) => t.len(),
         };
-        if !dev.slot_geo.is_empty() && !st.kv.reserve(seq, &dev.slot_geo, pos0, pos0 + n) {
+        if !dev.plan.slot_geo.is_empty() && !st.kv.reserve(seq, &dev.plan.slot_geo, pos0, pos0 + n)
+        {
             return false;
         }
         let Some(s) = self.hyb_scratch(dev, seq, sc, n) else {
@@ -778,7 +488,7 @@ impl LlamaModel {
         let dec = n == 1;
         let proven = &dev.proven[dec as usize];
         let backup = !proven.load(Ordering::Relaxed);
-        let bytes = dev.n_ssm * dev.ssm_floats * 4;
+        let bytes = dev.plan.n_ssm * dev.plan.ssm_floats * 4;
         if backup && st.backup.is_none() {
             st.backup = seq.cache().dev_alloc(bytes);
         }
@@ -793,13 +503,13 @@ impl LlamaModel {
             let tu = prof::begin(g);
             // Token rows staged raw in `x` (the first layer's norm writes it after).
             let up = match rows {
-                HybIn::Rows(r) => g.dev_upload(&s.buf, s.h * 4, bytes_of(r)),
+                HybIn::Rows(r) => g.dev_upload(&s.buf, s.lay.h * 4, bytes_of(r)),
                 HybIn::Tokens(t) => upload_rows(
                     g,
                     &s.buf,
-                    s.h,
-                    s.x,
-                    s.rows * d,
+                    s.lay.h,
+                    s.lay.x,
+                    s.lay.rows * d,
                     &self.weights.token_embd,
                     t,
                     d,
@@ -807,7 +517,7 @@ impl LlamaModel {
                 ),
             };
             if !up
-                || !g.dev_upload(&s.buf, s.pos * 4, &(pos0 as i32).to_ne_bytes())
+                || !g.dev_upload(&s.buf, s.lay.pos * 4, &(pos0 as i32).to_ne_bytes())
                 || (backup && !g.dev_copy(st.backup.as_ref().expect("allocated"), 0, ssm, 0, bytes))
             {
                 return false;
@@ -825,7 +535,7 @@ impl LlamaModel {
         let head_after = head && head_after_step(head_w, self.cfg.vocab_size);
         let head_in = head && !head_after;
         // Which attention slots' K/V rows went down on the drain helper (the rest in line).
-        let mut async_drained = vec![false; dev.slot_geo.len()];
+        let mut async_drained = vec![false; dev.plan.slot_geo.len()];
         let ok = {
             let g = seq.cache();
             let ok = if dec && graph_on() {
@@ -844,7 +554,7 @@ impl LlamaModel {
                 });
                 st.kv.graph = graph;
                 ok
-            } else if dec || dev.slot_geo.is_empty() {
+            } else if dec || dev.plan.slot_geo.is_empty() {
                 self.hyb_body(dev, g, s, &st.kv, ssm, n, pos0, head_in, None)
             } else {
                 // A prefill run: each attention layer's K/V go down on the drain helper while
@@ -857,7 +567,7 @@ impl LlamaModel {
                               li: usize,
                               slot: usize,
                               stg: *const f32| {
-                    let (nkv, hd) = dev.slot_geo[slot];
+                    let (nkv, hd) = dev.plan.slot_geo[slot];
                     if let KvLayer::F32 { k, v } = &mut host[li] {
                         // SAFETY: `stg` is this slot's staging (2 nkv n hd floats of the
                         // scratch, untouched until the join below); the slabs are this
@@ -891,17 +601,17 @@ impl LlamaModel {
         // failed copy) into the host cache in line (the stream drains first: a download
         // syncs it).
         if async_drained.iter().any(|d| !d) {
-            let mut stg = vec![0f32; n * s.sst];
+            let mut stg = vec![0f32; n * s.lay.sst];
             let td = prof::begin(seq.cache());
             if !seq
                 .cache()
-                .dev_download(&s.buf, s.st * 4, bytes_of_mut(&mut stg))
+                .dev_download(&s.buf, s.lay.st * 4, bytes_of_mut(&mut stg))
             {
                 return false;
             }
             prof::end(seq.cache(), td, || "K/V drain: download".into());
             let td = prof::begin(seq.cache());
-            self.hyb_drain(dev, kv, &stg, &async_drained, n, pos0);
+            self.hyb_drain(&dev.plan, kv, &stg, &async_drained, n, pos0);
             prof::end(seq.cache(), td, || "K/V drain: host rows".into());
         }
         let Some(logits) = logits else {
@@ -918,8 +628,8 @@ impl LlamaModel {
                 seq.cache(),
                 head_w,
                 &s.buf,
-                s.x,
-                s.logits,
+                s.lay.x,
+                s.lay.logits,
                 logits,
                 v,
                 d,
@@ -930,7 +640,7 @@ impl LlamaModel {
         } else if head {
             if !seq
                 .cache()
-                .dev_download(&s.buf, s.logits * 4, bytes_of_mut(&mut logits[..v]))
+                .dev_download(&s.buf, s.lay.logits * 4, bytes_of_mut(&mut logits[..v]))
             {
                 return false;
             }
@@ -938,7 +648,7 @@ impl LlamaModel {
             let mut x = vec![0f32; d];
             if !seq
                 .cache()
-                .dev_download(&s.buf, s.x * 4, bytes_of_mut(&mut x))
+                .dev_download(&s.buf, s.lay.x * 4, bytes_of_mut(&mut x))
             {
                 return false;
             }
@@ -953,67 +663,10 @@ impl LlamaModel {
         true
     }
 
-    /// The staged K/V rows of a run (`stg`, laid out as [`Scratch::st`]) into the host
-    /// cache's attention layers at `pos0..`, but for the slots already `done`.
-    fn hyb_drain(
-        &self,
-        dev: &HybDev,
-        kv: &mut KvCache,
-        stg: &[f32],
-        done: &[bool],
-        n: usize,
-        pos0: usize,
-    ) {
-        let max_ctx = kv.max_ctx;
-        let host = kv.layers.host();
-        for (li, ld) in dev.layers.iter().enumerate() {
-            let LayerDev::Attn { slot, .. } = ld else {
-                continue;
-            };
-            if done[*slot] {
-                continue;
-            }
-            let (nkv, hd) = dev.slot_geo[*slot];
-            let w = nkv * hd;
-            let base = 2 * slot * n * w;
-            for r in 0..n {
-                let p = pos0 + r;
-                for h in 0..nkv {
-                    let ko = base + (h * n + r) * hd;
-                    let ks = &stg[ko..ko + hd];
-                    let vs = &stg[ko + n * w..ko + n * w + hd];
-                    let o = (h * max_ctx + p) * hd;
-                    match &mut host[li] {
-                        KvLayer::F32 { k, v } => {
-                            k[o..o + hd].copy_from_slice(ks);
-                            v[o..o + hd].copy_from_slice(vs);
-                        }
-                        KvLayer::Half { bf16, k, v } => {
-                            let enc = |x: f32| {
-                                if *bf16 {
-                                    half::bf16::from_f32(x).to_bits()
-                                } else {
-                                    f16::from_f32(x).to_bits()
-                                }
-                            };
-                            for (t, x) in k[o..o + hd].iter_mut().zip(ks) {
-                                *t = enc(*x);
-                            }
-                            for (t, x) in v[o..o + hd].iter_mut().zip(vs) {
-                                *t = enc(*x);
-                            }
-                        }
-                        _ => unreachable!("hyb_host_kv_ok"),
-                    }
-                }
-            }
-        }
-    }
-
-    /// The forward of the scratch's `n` rows as launches on `g`'s stream: every layer, the
-    /// last row's output norm into `x`, and (with `head`) the LM head into `logits`. At
-    /// `n == 1` nothing depends on the position but the device int (`pos0` is unused), so
-    /// a decode step captured once replays at every position.
+    /// The forward of the scratch's `n` rows as launches on `g`'s stream
+    /// ([`LlamaModel::hyb_layers`] over [`CudaHyb`]). At `n == 1` nothing depends on the
+    /// position but the device int (`pos0` is unused), so a decode step captured once
+    /// replays at every position.
     #[allow(clippy::too_many_arguments)]
     fn hyb_body(
         &self,
@@ -1027,291 +680,278 @@ impl LlamaModel {
         head: bool,
         // A prefill run's per-layer K/V drain (layer index, slot, the slot's staging),
         // called right after the staging kernel is queued; not in a captured decode step.
-        mut drain: Option<KvDrainFn<'_>>,
+        drain: Option<KvDrainFn<'_>>,
     ) -> bool {
-        let cfg = &self.cfg;
-        let d = cfg.d_model;
-        let eps = cfg.rms_eps;
-        let (nh, nkv, hd, rd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.rope_dim);
-        let (nq, nk, ff) = (nh * hd, nkv * hd, cfg.d_ff);
-        let inner = dev.n_v * dev.vd;
-        let layers = self.weights.hybrid_layers.as_ref().expect("hybrid");
-        let w = |o: Off| dev.small.at::<f32>(o) as *const f32;
-        let (h, x) = (s.p(s.h), s.p(s.x));
-        let dec = n == 1;
-        let dpos = s.p(s.pos) as *const std::ffi::c_int;
-        macro_rules! ok {
-            ($e:expr) => {
-                if $e.is_err() {
-                    return false;
-                }
-            };
-        }
-        macro_rules! mm {
-            ($w:expr, $x:expr, $y:expr, $m:expr, $k:expr) => {
-                if !accel::cuda_mm(g, $w, $x, $y, $m, $k, n) {
-                    return false;
-                }
-            };
-        }
-        let attn_norm = |ld: &LayerDev| match ld {
-            LayerDev::Ssm { attn_norm, .. } | LayerDev::Attn { attn_norm, .. } => *attn_norm,
+        let mut ops = CudaHyb {
+            g,
+            plan: &dev.plan,
+            small: &dev.small,
+            s,
+            kv,
+            ssm,
+            dpos: s.p(s.lay.pos) as *const c_int,
+            drain,
         };
-        // SAFETY (every launch below): the pointers are rows of this forward's own device
-        // buffers on the cache's stream, sized for `n` rows of these widths (the scratch
-        // for ROWS rows, the K/V mirror for `kv.cap >= pos0 + n` positions, the state for
-        // every DeltaNet layer).
-        unsafe {
-            ok!(ck::rmsnorm_dev_f32(
-                g.stream(),
-                h,
-                w(attn_norm(&dev.layers[0])),
-                x,
-                n,
-                d,
-                eps
-            ));
-            for (li, ld) in dev.layers.iter().enumerate() {
-                let (ffn, post_norm) = match (ld, &layers[li]) {
-                    (
-                        &LayerDev::Ssm {
-                            conv_w,
-                            ssm_a,
-                            dt_bias,
-                            ssm_norm,
-                            post_norm,
-                            idx,
-                            ..
-                        },
-                        HybridLayer::Ssm(b),
-                    ) => {
-                        let (qkv, cv, z, al, be, o) = (
-                            s.p(s.qkv),
-                            s.p(s.cv),
-                            s.p(s.z),
-                            s.p(s.al),
-                            s.p(s.be),
-                            s.p(s.o),
-                        );
-                        if dec {
-                            if !accel::cuda_mm_multi(
-                                g,
-                                &[(&b.attn_qkv, qkv, dev.c), (&b.attn_gate, z, inner)],
-                                x,
-                                d,
-                            ) || !accel::cuda_mm_multi(
-                                g,
-                                &[(&b.ssm_alpha, al, dev.n_v), (&b.ssm_beta, be, dev.n_v)],
-                                x,
-                                d,
-                            ) {
-                                return false;
-                            }
-                        } else if !accel::cuda_mm_shared(
-                            g,
-                            &[
-                                (&b.attn_qkv, qkv, dev.c),
-                                (&b.attn_gate, z, inner),
-                                (&b.ssm_alpha, al, dev.n_v),
-                                (&b.ssm_beta, be, dev.n_v),
-                            ],
-                            x,
-                            d,
-                            n,
-                        ) {
-                            return false;
-                        }
-                        let conv = ssm.at::<f32>(idx * dev.ssm_floats);
-                        let state = ssm.at::<f32>(idx * dev.ssm_floats + (dev.conv_k - 1) * dev.c);
-                        let tp = prof::begin(g);
-                        ok!(ck::hyb_conv_silu(
-                            g.stream(),
-                            qkv,
-                            w(conv_w),
-                            conv,
-                            cv,
-                            n,
-                            dev.c,
-                            dev.conv_k
-                        ));
-                        prof::end(g, tp, || "conv".into());
-                        let tp = prof::begin(g);
-                        ok!(ck::hyb_delta_rule(
-                            g.stream(),
-                            cv,
-                            al,
-                            be,
-                            w(ssm_a),
-                            w(dt_bias),
-                            state,
-                            o,
-                            n,
-                            dev.n_v,
-                            dev.n_qk,
-                            dev.qk,
-                            dev.c,
-                            dev.vd
-                        ));
-                        ok!(ck::hyb_gated_rmsnorm(
-                            g.stream(),
-                            o,
-                            z,
-                            w(ssm_norm),
-                            n * dev.n_v,
-                            dev.vd,
-                            eps
-                        ));
-                        prof::end(g, tp, || "delta rule + gated norm".into());
-                        mm!(&b.ssm_out, o, x, d, inner);
-                        (&b.ffn, post_norm)
-                    }
-                    (
-                        &LayerDev::Attn {
-                            q_norm,
-                            k_norm,
-                            post_norm,
-                            slot,
-                            ..
-                        },
-                        HybridLayer::FullAttention(b),
-                    ) => {
-                        let (qg, q, k, v, a) = (s.p(s.qg), s.p(s.q), s.p(s.k), s.p(s.v), s.p(s.a));
-                        if !accel::cuda_mm_shared(
-                            g,
-                            &[(&b.w_q, qg, 2 * nq), (&b.w_k, k, nk), (&b.w_v, v, nk)],
-                            x,
-                            d,
-                            n,
-                        ) {
-                            return false;
-                        }
-                        let (km, vm) = kv.kv(&dev.slot_geo, slot);
-                        let kst = s.p(s.st + 2 * slot * n * nk);
-                        let tp = prof::begin(g);
-                        ok!(ck::hyb_attn_post(
-                            g.stream(),
-                            qg,
-                            k,
-                            v,
-                            q_norm.map(w),
-                            k_norm.map(w),
-                            w(dev.inv),
-                            q,
-                            km as *mut std::ffi::c_void,
-                            vm as *mut std::ffi::c_void,
-                            kst,
-                            kst.add(n * nk),
-                            hd,
-                            n * hd,
-                            n,
-                            nh,
-                            nkv,
-                            hd,
-                            rd,
-                            kv.cap,
-                            if dec { dpos } else { std::ptr::null() },
-                            pos0,
-                            eps
-                        ));
-                        // This layer's rows start down to the host now, beside the layers
-                        // that follow.
-                        if let Some(dr) = drain.as_deref_mut() {
-                            dr(g, li, slot, kst);
-                        }
-                        if dec {
-                            ok!(ck::flash_attn_decode_f16_dpos(
-                                g.stream(),
-                                q,
-                                km as *const std::ffi::c_void,
-                                vm as *const std::ffi::c_void,
-                                a,
-                                nh,
-                                nkv,
-                                hd,
-                                kv.cap,
-                                dpos,
-                                0,
-                                0.0
-                            ));
-                        } else {
-                            ok!(ck::flash_attn_prefill_f16_tc(
-                                g.stream(),
-                                q,
-                                km as *const f32,
-                                vm as *const f32,
-                                a,
-                                nh,
-                                nkv,
-                                hd,
-                                kv.cap,
-                                pos0,
-                                n,
-                                0,
-                                0.0,
-                                true
-                            ));
-                        }
-                        ok!(ck::hyb_attn_gate(g.stream(), a, qg, n, nh, hd));
-                        prof::end(g, tp, || "attn post + flash + gate".into());
-                        mm!(&b.w_o, a, x, d, nq);
-                        (&b.ffn, post_norm)
-                    }
-                    _ => return false,
-                };
-                // The branch's residual add and the FFN norm in one launch, the FFN, then its
-                // add with the next layer's attention norm.
-                ok!(ck::add_rmsnorm_f32(
-                    g.stream(),
-                    h,
-                    x,
-                    w(post_norm),
-                    x,
-                    n,
-                    d,
-                    eps
-                ));
-                let HybridFfn::Dense {
-                    w_gate,
-                    w_up,
-                    w_down,
-                } = ffn
-                else {
-                    return false;
-                };
-                let (gt, up) = (s.p(s.g), s.p(s.u));
-                if !accel::cuda_swiglu_ffn(g, w_gate, w_up, w_down, x, gt, up, x, ff, d, n, false) {
-                    return false;
-                }
-                match dev.layers.get(li + 1) {
-                    Some(nl) => ok!(ck::add_rmsnorm_f32(
-                        g.stream(),
-                        h,
-                        x,
-                        w(attn_norm(nl)),
-                        x,
-                        n,
-                        d,
-                        eps
-                    )),
-                    None => ok!(ck::add_f32(g.stream(), h, x, n * d)),
-                }
-            }
-            let last = s.p(s.h + (n - 1) * d);
-            ok!(ck::rmsnorm_dev_f32(
-                g.stream(),
-                last,
-                w(dev.output_norm),
-                x,
-                1,
-                d,
-                eps
-            ));
+        self.hyb_layers(&dev.plan, &mut ops, &s.lay, n, pos0, head)
+    }
+}
+
+/// The CUDA ops under the shared hybrid forward: launches on the cache's stream (the
+/// packed projections through the dispatch's helpers, so their GEMM / MMVQ choices and
+/// fusions are the dense forward's). A decode row reads its position from the device int
+/// (`dpos`), so a captured step replays at every position.
+struct CudaHyb<'a, 'd> {
+    g: &'a mut ck::CudaMatvecCache,
+    plan: &'a HybPlan,
+    small: &'a ck::DevBuf,
+    s: &'a Scratch,
+    kv: &'a DevKv,
+    ssm: &'a ck::DevBuf,
+    dpos: *const c_int,
+    drain: Option<KvDrainFn<'d>>,
+}
+
+// SAFETY (every launch below): the pointers are rows of this forward's own device buffers
+// on the cache's stream, sized for the shapes the shared forward passes (the scratch for
+// its layout's rows, the K/V mirror for `kv.cap >= pos0 + n` positions, the state for
+// every DeltaNet layer).
+impl HybOps for CudaHyb<'_, '_> {
+    fn small(&self, off: Off) -> *const f32 {
+        self.small.at::<f32>(off) as *const f32
+    }
+
+    fn sp(&self, off: Off) -> *mut f32 {
+        self.s.p(off)
+    }
+
+    fn ssm(&self, idx: usize) -> (*mut f32, *mut f32) {
+        let at = idx * self.plan.ssm_floats;
+        (
+            self.ssm.at::<f32>(at),
+            self.ssm
+                .at::<f32>(at + (self.plan.conv_k - 1) * self.plan.c),
+        )
+    }
+
+    fn kv(&self, slot: usize) -> (*mut u16, *mut u16, usize) {
+        let (km, vm) = self.kv.kv(&self.plan.slot_geo, slot);
+        (km, vm, self.kv.cap)
+    }
+
+    fn rmsnorm(
+        &mut self,
+        x: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        n: usize,
+        d: usize,
+        eps: f32,
+    ) -> bool {
+        unsafe { ck::rmsnorm_dev_f32(self.g.stream(), x, w, y, n, d, eps) }.is_ok()
+    }
+
+    fn add_rmsnorm(
+        &mut self,
+        h: *mut f32,
+        x: *mut f32,
+        w: *const f32,
+        n: usize,
+        d: usize,
+        eps: f32,
+    ) -> bool {
+        unsafe { ck::add_rmsnorm_f32(self.g.stream(), h, x, w, x, n, d, eps) }.is_ok()
+    }
+
+    fn add(&mut self, h: *mut f32, x: *const f32, len: usize) -> bool {
+        unsafe { ck::add_f32(self.g.stream(), h, x, len) }.is_ok()
+    }
+
+    fn mm(&mut self, w: &Tensor, x: *const f32, y: *mut f32, m: usize, k: usize, n: usize) -> bool {
+        accel::cuda_mm(self.g, w, x, y, m, k, n)
+    }
+
+    fn mm_group(
+        &mut self,
+        mats: &[(&Tensor, *mut f32, usize)],
+        x: *const f32,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        if n == 1 {
+            accel::cuda_mm_multi(self.g, mats, x, k)
+        } else {
+            accel::cuda_mm_shared(self.g, mats, x, k, n)
         }
-        let head_w = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.token_embd);
-        !head || accel::cuda_mm(g, head_w, x, s.p(s.logits), cfg.vocab_size, d, 1)
+    }
+
+    fn swiglu_ffn(
+        &mut self,
+        gate: &Tensor,
+        up: &Tensor,
+        down: &Tensor,
+        x: *mut f32,
+        g: *mut f32,
+        u: *mut f32,
+        ff: usize,
+        d: usize,
+        n: usize,
+    ) -> bool {
+        accel::cuda_swiglu_ffn(self.g, gate, up, down, x, g, u, x, ff, d, n, false)
+    }
+
+    fn conv_silu(
+        &mut self,
+        x: *const f32,
+        w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        n: usize,
+        c: usize,
+        k: usize,
+    ) -> bool {
+        unsafe { ck::hyb_conv_silu(self.g.stream(), x, w, state, out, n, c, k) }.is_ok()
+    }
+
+    fn delta_rule(&mut self, a: &DeltaArgs) -> bool {
+        unsafe {
+            ck::hyb_delta_rule(
+                self.g.stream(),
+                a.qkv,
+                a.al,
+                a.be,
+                a.ssm_a,
+                a.dt_bias,
+                a.state,
+                a.o,
+                a.n,
+                a.n_v,
+                a.n_qk,
+                a.qk,
+                a.c,
+                a.vd,
+                a.scr,
+                a.scr_floats,
+            )
+        }
+        .is_ok()
+    }
+
+    fn gated_rmsnorm(
+        &mut self,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        rows: usize,
+        width: usize,
+        eps: f32,
+    ) -> bool {
+        unsafe { ck::hyb_gated_rmsnorm(self.g.stream(), o, z, w, rows, width, eps) }.is_ok()
+    }
+
+    fn attn_post(&mut self, a: &AttnPostArgs) -> bool {
+        let dpos = if a.n == 1 {
+            self.dpos
+        } else {
+            std::ptr::null()
+        };
+        unsafe {
+            ck::hyb_attn_post(
+                self.g.stream(),
+                a.qg,
+                a.k,
+                a.v,
+                a.qn,
+                a.kn,
+                a.inv,
+                a.q,
+                a.km as *mut c_void,
+                a.vm as *mut c_void,
+                a.kst,
+                a.vst,
+                a.sst,
+                a.shs,
+                a.n,
+                a.nh,
+                a.nkv,
+                a.hd,
+                a.rd,
+                a.cap,
+                dpos,
+                a.pos0,
+                a.eps,
+            )
+        }
+        .is_ok()
+    }
+
+    fn attn(
+        &mut self,
+        q: *const f32,
+        km: *const u16,
+        vm: *const u16,
+        out: *mut f32,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        cap: usize,
+        pos0: usize,
+        n: usize,
+    ) -> bool {
+        if n == 1 {
+            unsafe {
+                ck::flash_attn_decode_f16_dpos(
+                    self.g.stream(),
+                    q,
+                    km as *const c_void,
+                    vm as *const c_void,
+                    out,
+                    nh,
+                    nkv,
+                    hd,
+                    cap,
+                    self.dpos,
+                    0,
+                    0.0,
+                )
+            }
+            .is_ok()
+        } else {
+            unsafe {
+                ck::flash_attn_prefill_f16_tc(
+                    self.g.stream(),
+                    q,
+                    km as *const f32,
+                    vm as *const f32,
+                    out,
+                    nh,
+                    nkv,
+                    hd,
+                    cap,
+                    pos0,
+                    n,
+                    0,
+                    0.0,
+                    true,
+                )
+            }
+            .is_ok()
+        }
+    }
+
+    fn attn_gate(&mut self, a: *mut f32, qg: *const f32, n: usize, nh: usize, hd: usize) -> bool {
+        unsafe { ck::hyb_attn_gate(self.g.stream(), a, qg, n, nh, hd) }.is_ok()
+    }
+
+    fn kv_staged(&mut self, li: usize, slot: usize, kst: *const f32) {
+        if let Some(dr) = self.drain.as_deref_mut() {
+            dr(self.g, li, slot, kst);
+        }
+    }
+
+    fn timed(&mut self, label: &'static str, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        let tp = prof::begin(self.g);
+        let ok = f(self);
+        prof::end(self.g, tp, || label.into());
+        ok
     }
 }

@@ -869,16 +869,14 @@ pub(crate) fn rope_interleaved_enabled() -> bool {
     rope_interleaved_env() == Some(true)
 }
 
-/// Whether every backend that may run a model in this process rotates INTERLEAVED RoPE
-/// pairs natively: the CPU and CUDA kernels do; the SYCL and Metal device blocks rotate
-/// half-split only, so where one of them would run the model (no CUDA GPU, an active SYCL
-/// / Metal device) the interleaved families keep their load-time reorder — and those
-/// blocks. Once per process: a loaded model's q / k layout must not change under it.
+/// Whether the interleaved-RoPE families keep their stored q / k layout: every backend
+/// rotates INTERLEAVED pairs natively — the CPU kernels, CUDA's, and the SYCL and Metal
+/// device blocks (their qkv-post / RoPE kernels' interleave flag) — so only
+/// `RUSTLLAMA_ROPE_INTERLEAVED=0` asks for the load-time half-split reorder. Once per
+/// process: a loaded model's q / k layout must not change under it.
 fn rope_native_backend() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| {
-        rope_interleaved_env().unwrap_or_else(|| !crate::accel::half_split_rope_device())
-    })
+    *C.get_or_init(|| rope_interleaved_env().unwrap_or(true))
 }
 
 /// Flash-decode KV-length threshold (`RUSTLLAMA_FLASH_KV_LEN_MIN`,
@@ -3657,8 +3655,12 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let w8a8_cpu = rustllama_kernels_cpu::q8act::cpu_ok();
     // Types 40 / 42 have host kernels for their own layouts and GPU kernels for re-laid
-    // ones: re-lay only where a CUDA / Metal device may run them.
-    let relay_for_gpu = crate::accel::cuda_active() || crate::accel::mlx_active();
+    // ones: re-lay only where a CUDA / Metal device may run them. CUDA reads type 40 as
+    // stored (the generic decode family's int8 body, `RSL_GEN_NVFP4G`) — except where the
+    // Blackwell FP4 tensor-core GEMM is on, which takes the re-laid NVFP4 blocks.
+    let cuda = crate::accel::cuda_active();
+    let relay_for_gpu = cuda || crate::accel::mlx_active();
+    let relay_nvfp4 = crate::accel::mlx_active() || (cuda && crate::accel::fp4_tc_enabled());
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let w8a8_cpu = false;
 
@@ -3753,7 +3755,9 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
         // applied by the model that reads it (`inkling_arch`).
         // Type 40 where the CPU runs it: as stored (`Nvfp4GgmlRaw`, a view of the mapping —
         // re-laid, each was an owned copy: 3.6 GiB of Inkling-2-Mini UD-IQ3_XXS).
-        GgmlType::Nvfp4Ggml if (w8a8_cpu || !fits_in_l3) && !relay_for_gpu => Dtype::Nvfp4GgmlRaw,
+        GgmlType::Nvfp4Ggml if (w8a8_cpu || !fits_in_l3 || cuda) && !relay_nvfp4 => {
+            Dtype::Nvfp4GgmlRaw
+        }
         GgmlType::Nvfp4 | GgmlType::Nvfp4Ggml if w8a8_cpu || !fits_in_l3 => Dtype::Nvfp4Raw,
         other => {
             // Every raw-passthrough quant above accepts big tensors, so a
@@ -4016,6 +4020,10 @@ pub struct DeltaNetCache {
     /// (`llama_arch/hybrid_dev.rs`); it may run ahead of `layers` until
     /// [`sync_from_device`](Self::sync_from_device).
     pub(crate) dev: Option<Box<hybrid_dev::HybState>>,
+    /// Identity + host-write generation, for the SYCL device forward's copy of the state
+    /// (`llama_arch/hybrid_sycl.rs`: kept in the thread's USM context, valid only while it
+    /// continues exactly this host state).
+    sycl: hybrid_sycl::SeqTag,
 }
 
 impl DeltaNetCache {
@@ -4123,7 +4131,11 @@ impl DeltaNetCache {
                 HybridLayer::FullAttention(_) => DeltaNetLayerState::empty(),
             })
             .collect();
-        Ok(Self { layers, dev: None })
+        Ok(Self {
+            layers,
+            dev: None,
+            sycl: hybrid_sycl::SeqTag::new(),
+        })
     }
 
     pub fn reset(&mut self) {
@@ -6709,6 +6721,8 @@ pub struct LlamaModel {
     /// The hybrid forward's CUDA device-resident form, built on first use
     /// (`llama_arch/hybrid_dev.rs`; `None` where it does not apply).
     hyb_dev: std::sync::OnceLock<Option<hybrid_dev::HybDev>>,
+    /// The SYCL device-resident hybrid forward's per-model data (`hybrid_sycl.rs`).
+    hyb_sycl: std::sync::OnceLock<Option<hybrid_sycl::SyclHybModel>>,
 }
 
 /// MoE expert placement, per model: whether the engine placed this model so (every
@@ -7027,6 +7041,7 @@ impl LlamaModel {
             yarn_mscale,
             rope_cs,
             hyb_dev: Default::default(),
+            hyb_sycl: Default::default(),
         }
     }
 }
@@ -8463,6 +8478,7 @@ impl LlamaModel {
             yarn_mscale,
             rope_cs,
             hyb_dev: Default::default(),
+            hyb_sycl: Default::default(),
         }
     }
 
@@ -9965,8 +9981,11 @@ impl LlamaModel {
         dn_cache: &mut DeltaNetCache,
         logits_out: &mut [f32],
     ) {
-        // The CUDA device-resident form (`hybrid_dev.rs`) where it applies.
-        if self.hybrid_dev_forward(&[token_id], None, pos as usize, kv, dn_cache, logits_out) {
+        // The CUDA / SYCL device-resident forms (`hybrid_dev.rs`, `hybrid_sycl.rs`) where
+        // they apply.
+        if self.hybrid_dev_forward(&[token_id], None, pos as usize, kv, dn_cache, logits_out)
+            || self.hybrid_sycl_forward(&[token_id], None, pos as usize, kv, dn_cache, logits_out)
+        {
             return;
         }
         let hidden = self.forward_one_hybrid_to_hidden(token_id, pos, kv, dn_cache);
@@ -11705,11 +11724,19 @@ impl LlamaModel {
             start_pos as usize + n <= kv.max_ctx,
             "chunk exceeds max_ctx"
         );
-        // The CUDA device-resident form (`hybrid_dev.rs`) where it applies (last row's
-        // logits only: the speculation path's every-row logits stay here).
+        // The CUDA / SYCL device-resident forms (`hybrid_dev.rs`, `hybrid_sycl.rs`) where
+        // they apply (last row's logits only: the speculation path's every-row logits stay
+        // here).
         if all_logits.is_none() {
             let mut logits = vec![0.0f32; cfg.vocab_size];
             if self.hybrid_dev_forward(
+                tokens,
+                embeds,
+                start_pos as usize,
+                kv,
+                dn_cache,
+                &mut logits,
+            ) || self.hybrid_sycl_forward(
                 tokens,
                 embeds,
                 start_pos as usize,
@@ -14706,10 +14733,7 @@ impl LlamaModel {
                         // next layer's block (`hidden_on_sycl`), no host sync per layer;
                         // `sycl_decode_chain_drain` completes the chain where the host
                         // needs `hidden` (a declined layer, the end of the loop).
-                        let (sycl_ran, sycl_ffn, sycl_chained) = if self.cfg.rope_interleaved {
-                            // Interleaved RoPE pairs: the SYCL block is half-split only.
-                            (false, false, false)
-                        } else {
+                        let (sycl_ran, sycl_ffn, sycl_chained) =
                             crate::accel::try_decode_attn_block_sycl_f32(
                                 block.w_q(),
                                 block.w_k(),
@@ -14725,6 +14749,7 @@ impl LlamaModel {
                                     block.b_v().map(|b| b.as_slice()),
                                 ),
                                 &self.rope_inv_freq,
+                                self.cfg.rope_interleaved,
                                 &mut hidden,
                                 &mut h_norm,
                                 &mut k_buf,
@@ -14746,8 +14771,7 @@ impl LlamaModel {
                                 cross_layer
                                     && !is_stage_last
                                     && crate::accel::sycl_block_chain_enabled(),
-                            )
-                        };
+                            );
                         device_attn_is_sycl = sycl_ran;
                         if sycl_ran {
                             device_dense_ffn = sycl_ffn;
@@ -14771,44 +14795,40 @@ impl LlamaModel {
                             // Attention-only (mlx_ffn=false, host FFN runs) for
                             // MoE/hybrid layers or non-dispatchable FFN weights.
                             // Fed the same scaled rope table as the CUDA/SYCL blocks.
-                            let (mlx_ran, mlx_ffn) = if self.cfg.rope_interleaved {
-                                // Interleaved RoPE pairs: the Metal block is half-split only.
-                                (false, false)
-                            } else {
-                                crate::accel::try_decode_attn_block_mlx_f32(
-                                    block.w_q(),
-                                    block.w_k(),
-                                    block.w_v(),
-                                    block.w_o(),
-                                    block.attn_norm(),
-                                    block.ffn_norm(),
-                                    block.q_norm(),
-                                    block.k_norm(),
-                                    [
-                                        block.b_q().map(|b| b.as_slice()),
-                                        block.b_k().map(|b| b.as_slice()),
-                                        block.b_v().map(|b| b.as_slice()),
-                                    ],
-                                    &self.rope_inv_freq,
-                                    &mut hidden,
-                                    &mut h_norm,
-                                    &mut k_buf,
-                                    &mut v_buf,
-                                    host_kv.reborrow(),
-                                    dense_ffn_arg,
-                                    n_heads,
-                                    n_kv_heads,
-                                    head_dim,
-                                    d,
-                                    cur_pos,
-                                    kv_max_ctx,
-                                    cfg.n_layers,
-                                    layer_idx,
-                                    cfg.rms_eps,
-                                    dev_window,
-                                    dev_softcap,
-                                )
-                            };
+                            let (mlx_ran, mlx_ffn) = crate::accel::try_decode_attn_block_mlx_f32(
+                                block.w_q(),
+                                block.w_k(),
+                                block.w_v(),
+                                block.w_o(),
+                                block.attn_norm(),
+                                block.ffn_norm(),
+                                block.q_norm(),
+                                block.k_norm(),
+                                [
+                                    block.b_q().map(|b| b.as_slice()),
+                                    block.b_k().map(|b| b.as_slice()),
+                                    block.b_v().map(|b| b.as_slice()),
+                                ],
+                                &self.rope_inv_freq,
+                                self.cfg.rope_interleaved,
+                                &mut hidden,
+                                &mut h_norm,
+                                &mut k_buf,
+                                &mut v_buf,
+                                host_kv.reborrow(),
+                                dense_ffn_arg,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                d,
+                                cur_pos,
+                                kv_max_ctx,
+                                cfg.n_layers,
+                                layer_idx,
+                                cfg.rms_eps,
+                                dev_window,
+                                dev_softcap,
+                            );
                             device_attn_is_mlx = mlx_ran;
                             if mlx_ran {
                                 device_dense_ffn = mlx_ffn;
@@ -19568,7 +19588,6 @@ impl LlamaModel {
                 };
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
-                    || self.cfg.rope_interleaved
                     || self.weights.is_hybrid()
                     || self.weights.is_mla()
                     || skip_attn_enabled()
@@ -19604,6 +19623,7 @@ impl LlamaModel {
                         block.b_v().map(|b| b.as_slice()),
                     ),
                     &self.rope_inv_freq,
+                    self.cfg.rope_interleaved,
                     &mut hidden,
                     host_kv,
                     None,
@@ -19673,8 +19693,6 @@ impl LlamaModel {
             let sycl_ran = 'sycl: {
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
-                    // The SYCL block's RoPE is half-split only.
-                    || self.cfg.rope_interleaved
                     || moe_cfg.is_some()
                     || self.weights.moe_blocks.is_some()
                     || self.weights.is_hybrid()
@@ -19710,6 +19728,7 @@ impl LlamaModel {
                         block.b_v().map(|b| b.as_slice()),
                     ),
                     &self.rope_inv_freq,
+                    self.cfg.rope_interleaved,
                     &mut hidden,
                     host_kv,
                     Some((
@@ -20627,6 +20646,8 @@ mod kv_slabs;
 pub use kv_slabs::KvSlabs;
 
 mod hybrid_dev;
+mod hybrid_ops;
+mod hybrid_sycl;
 
 #[cfg(test)]
 mod tests;

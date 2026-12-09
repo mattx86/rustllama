@@ -996,6 +996,25 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // GGUF type-40 NVFP4 as stored: 36 B / 64 weights, K%64==0 (the generic family's W8A8
+    // body where its verdict is on and K%256==0, else the row-dot kernel).
+    fn rsl_cuda_matvec_nvfp4g_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_nvfp4g_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     // OCP Microscaling FP4/FP6/FP8. 32-elem blocks + trailing E8M0 scale
     // byte; K%32==0. MXFP4: 17 B, MXFP6: 25 B, MXFP8: 33 B per block.
     fn rsl_cuda_matvec_mxfp4_packed_f32(
@@ -1436,7 +1455,12 @@ extern "C" {
         qk: c_int,
         c: c_int,
         vd: c_int,
+        scr: *mut f32,
+        scr_floats: i64,
     ) -> c_int;
+    fn rsl_cuda_hyb_delta_chunk_floats(n: c_int, n_v: c_int, qk: c_int) -> i64;
+    fn rsl_cuda_set_hyb_delta_chunk(v: c_int);
+    fn rsl_cuda_set_hyb_delta_col(v: c_int);
     fn rsl_cuda_hyb_gated_rmsnorm(
         s: *mut RslCudaStreamRaw,
         o: *mut f32,
@@ -1907,6 +1931,8 @@ extern "C" {
     fn rsl_cuda_set_gemm_ws_sk(v: c_int);
     // Force the raw register-direct GEMM's stream-K form (1 on / 0 off / -1 env + size rule).
     fn rsl_cuda_set_gemm_reg_sk(v: c_int);
+    // The tensor-core 512-wide flash prefill (1 on / 0 the CUDA-core kernel / -1 env default).
+    fn rsl_cuda_set_attn_wide_tc(v: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
     fn rsl_cuda_gemm_q4_k_group(
         s: *mut RslCudaStreamRaw,
@@ -2771,12 +2797,14 @@ pub fn matvec_f32(
     }
 }
 
-/// P17: Gated-DeltaNet chunked-prefill recurrence over ALL V-heads (host-copy).
-/// WRITE-BLIND CUDA mirror of the SYCL `delta_net_chunk_f32_usm_raw` + the CPU
-/// chunked reference. Head-major: `q`/`k` are `[n_heads*seq_len*head_qk_dim]`,
-/// `v`/`out` `[n_heads*seq_len*head_v_dim]`, `g`/`beta` `[n_heads*seq_len]`,
-/// `state` `[n_heads*head_qk_dim*head_v_dim]` read as incoming and overwritten
-/// with the post-sequence recurrent state. `chunk_len == 0` ⇒ 64.
+/// P17: Gated-DeltaNet chunked-prefill recurrence over ALL V-heads (host-copy): the
+/// hybrid forward's chunked delta rule ([`hyb_delta_rule`]) on host data, in its
+/// pre-normalized form. Head-major: `q`/`k` are `[n_heads*seq_len*head_qk_dim]`
+/// (l2-normed, `q` scaled), `v`/`out` `[n_heads*seq_len*head_v_dim]`, `g` (log decay) /
+/// `beta` (the gate) `[n_heads*seq_len]`, `state` `[n_heads*head_qk_dim*head_v_dim]` read
+/// as incoming and overwritten with the post-sequence recurrent state. `head_qk_dim` 64
+/// or 128 and `head_v_dim` a multiple of 32, else an error (the caller's CPU path runs);
+/// `chunk_len` is not read (the device's chunks are 32 rows).
 #[allow(clippy::too_many_arguments)]
 pub fn delta_net_chunk_f32(
     q: &[f32],
@@ -4432,6 +4460,9 @@ pub unsafe fn launch_packed_matvec(
             CudaPackedKind::Iq1_S => matvec_iq1_s_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Iq1_M => matvec_iq1_m_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Nvfp4 => matvec_nvfp4_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Nvfp4Ggml => {
+                matvec_nvfp4g_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k)
+            }
             CudaPackedKind::Mxfp4 => matvec_mxfp4_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Mxfp6 => matvec_mxfp6_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Mxfp8 => matvec_mxfp8_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
@@ -4524,6 +4555,9 @@ pub unsafe fn launch_packed_matvec_batched(
             }
             CudaPackedKind::Nvfp4 => {
                 matvec_nvfp4_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Nvfp4Ggml => {
+                matvec_nvfp4g_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
             }
             CudaPackedKind::Mxfp4 => {
                 matvec_mxfp4_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
@@ -5332,6 +5366,9 @@ pub fn q8_0_mmvq_on() -> bool {
     unsafe { rsl_cuda_q8_0_mmvq_on() != 0 }
 }
 
+/// The generic MMVQ family's format count (`RSL_GEN_NFMT`): codes `0..GEN_NFMT`.
+pub const GEN_NFMT: i32 = 16;
+
 /// The format code (`RSL_GEN_*` in rsl_cuda.cu) of a kind whose decode matvecs run the
 /// generic MMVQ family — the formats with no MMVQ kernel of their own — else `None`.
 pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
@@ -5352,6 +5389,7 @@ pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
         CudaPackedKind::Iq2_S => Some(12),
         CudaPackedKind::Iq1_S => Some(13),
         CudaPackedKind::Iq1_M => Some(14),
+        CudaPackedKind::Nvfp4Ggml => Some(15),
         _ => None,
     }
 }
@@ -5402,7 +5440,7 @@ pub unsafe fn matvec_gen_multi_f32(
     x: *const f32,
     k: usize,
 ) -> Result<bool, CudaError> {
-    if mats.is_empty() || mats.len() > 3 || !(0..15).contains(&fmt) {
+    if mats.is_empty() || mats.len() > 3 || !(0..GEN_NFMT).contains(&fmt) {
         return Ok(false);
     }
     let mut w = [std::ptr::null::<c_void>(); 3];
@@ -6873,6 +6911,12 @@ cuda_packed_matvec!(
     rsl_cuda_matvec_nvfp4_packed_f32_batched
 );
 cuda_packed_matvec!(
+    matvec_nvfp4g_packed_f32,
+    matvec_nvfp4g_packed_f32_batched,
+    rsl_cuda_matvec_nvfp4g_packed_f32,
+    rsl_cuda_matvec_nvfp4g_packed_f32_batched
+);
+cuda_packed_matvec!(
     matvec_mxfp4_packed_f32,
     matvec_mxfp4_packed_f32_batched,
     rsl_cuda_matvec_mxfp4_packed_f32,
@@ -7711,10 +7755,12 @@ pub unsafe fn hyb_conv_silu(
 /// The gated delta rule over `n` rows: `qkv` rows `c` wide (q heads, k heads — `n_qk` of
 /// `qk` each — then `n_v` v heads of `vd`), `alpha` / `beta` `[n][n_v]` (raw projections),
 /// `ssm_a` / `dt_bias` `[n_v]`, the state `[n_v][qk][vd]` updated in place, `o` `[n][n_v
-/// vd]`. `qk` 64 or 128, `vd` a multiple of 32.
+/// vd]`. `qk` 64 or 128, `vd` a multiple of 32. `scratch` (`scratch_floats` of device
+/// memory, may be null): where it holds [`hyb_delta_chunk_floats`] the rows run as chunks
+/// (the `hyb:delta_chunked` form, [`set_hyb_delta_chunk`]), else row by row.
 ///
 /// # Safety
-/// Live device pointers on `stream`, sized as above.
+/// Live device pointers on `stream`, sized as above; `scratch` dead for the call.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn hyb_delta_rule(
     stream: &CudaStream,
@@ -7731,6 +7777,8 @@ pub unsafe fn hyb_delta_rule(
     qk: usize,
     c: usize,
     vd: usize,
+    scratch: *mut f32,
+    scratch_floats: usize,
 ) -> Result<(), CudaError> {
     rc(rsl_cuda_hyb_delta_rule(
         stream.raw(),
@@ -7747,7 +7795,44 @@ pub unsafe fn hyb_delta_rule(
         qk as c_int,
         c as c_int,
         vd as c_int,
+        scratch,
+        scratch_floats.min(i64::MAX as usize) as i64,
     ))
+}
+
+/// Device scratch floats the chunked delta rule needs for `n` rows of `n_v` heads (0: it
+/// does not apply to this `qk`).
+pub fn hyb_delta_chunk_floats(n: usize, n_v: usize, qk: usize) -> usize {
+    // SAFETY: arithmetic only, no pointers.
+    unsafe { rsl_cuda_hyb_delta_chunk_floats(n as c_int, n_v as c_int, qk as c_int) }.max(0)
+        as usize
+}
+
+/// The chunked delta rule on (`Some(true)`) or off (`Some(false)`); `None` = the
+/// `RUSTLLAMA_HYB_DELTA_CHUNK` env default (on). accel pushes the `hyb:delta_chunked`
+/// verdict; the parity harness grades each form with it.
+pub fn set_hyb_delta_chunk(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_hyb_delta_chunk(v) }
+}
+
+/// The per-row delta rule's column kernel (a state column a thread, rows staged through
+/// shared memory; prefill, two rows or more) on (`Some(true)`) or off (`Some(false)`, the
+/// multi-warp kernel); `None` = the `RUSTLLAMA_HYB_DELTA_COL` env default (on). accel pushes
+/// the `hyb:delta_col` verdict; the parity harness grades each form with it.
+pub fn set_hyb_delta_col(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_hyb_delta_col(v) }
 }
 
 /// `o[r] = rmsnorm(o[r]) * w * silu(z[r])` over `rows` rows of `width` (`w` `[width]`).
@@ -8608,6 +8693,20 @@ pub fn set_gemm_ws_sk(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_gemm_ws_sk(v) }
+}
+
+/// The 512-wide f16-mirror PREFILL attention on tensor cores (`Some(true)`) or the CUDA-core
+/// GQA-shared kernel (`Some(false)`); `None` = the `RUSTLLAMA_ATTN_WIDE_TC` env default (on).
+/// accel pushes the `attn:rows_f16_wide_tc` verdict before every forward; the parity harness
+/// grades each kernel with it.
+pub fn set_attn_wide_tc(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_attn_wide_tc(v) }
 }
 
 /// Force the raw-block register-direct prefill GEMM's stream-K form (Q3_K / Q2_K at 9..24
@@ -12684,6 +12783,9 @@ impl CudaMatvecCache {
                 CudaPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
+                CudaPackedKind::Nvfp4Ggml => {
+                    matvec_nvfp4g_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
                 CudaPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
@@ -13105,6 +13207,9 @@ impl CudaMatvecCache {
                 }
                 CudaPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
+                }
+                CudaPackedKind::Nvfp4Ggml => {
+                    matvec_nvfp4g_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
                 }
                 CudaPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)

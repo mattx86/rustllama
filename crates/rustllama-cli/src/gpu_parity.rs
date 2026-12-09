@@ -57,6 +57,16 @@ struct QuantLayout {
     f16_scales: &'static [usize],
 }
 
+/// GGUF type-40 NVFP4 as stored (36-byte blocks of 64: four E4M3 scales, then four 8-byte
+/// code runs) — CUDA's generic W8A8 decode format 15 only, so not in [`LAYOUTS`] (whose
+/// every entry each backend's matvec probes run).
+const NVFP4G_LAYOUT: QuantLayout = QuantLayout {
+    name: "nvfp4g",
+    block_elems: 64,
+    block_bytes: 36,
+    f16_scales: &[],
+};
+
 const LAYOUTS: &[QuantLayout] = &[
     QuantLayout {
         name: "q8_0",
@@ -284,6 +294,7 @@ fn cpu_matvec_for(name: &str) -> CpuMatvec {
         "q3_k" => k::matvec_q3_k_w_f32_a,
         "q8_k" => k::matvec_q8_k_w_f32_a,
         "pq2_0" => k::matvec_pq2_0_w_f32_a,
+        "nvfp4g" => k::nvfp4::matvec_nvfp4_ggml_w_f32_a,
         _ => unreachable!("unknown dtype {name}"),
     }
 }
@@ -465,6 +476,9 @@ fn probe_names() -> Vec<String> {
     // ceiling) vs the CPU chunked reference. f32 end to end; banked before the
     // matvec families like the other small f32 USM kernels.
     v.push("ssm:delta_net".to_string());
+    // The SYCL hybrid (qwen35) device forward's own kernels vs a CPU reference of the host
+    // forward's arithmetic. Banks `hyb:dev_sycl`.
+    v.push(rustllama_tuner::VERDICT_HYB_DEV_SYCL.to_string());
     for l in LAYOUTS {
         v.push(format!("matvec:{}", l.name));
     }
@@ -571,6 +585,12 @@ fn gen_quant_bytes(layout: &QuantLayout, rows: usize, k_dim: usize, seed: u32) -
             // Stamp a small sane magnitude so d·i8 stays O(1) and finite.
             let val = 0.004 + 0.002 * (b % 5) as f32;
             bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        } else if layout.name == "nvfp4g" {
+            // Four E4M3 run scales at the block head: 0x30..0x34 = 0.5 .. 1.0 (random bytes
+            // could be the 0x7F / 0xFF NaN slot).
+            for s in 0..4 {
+                bytes[off + s] = 0x30 + ((b + s) % 5) as u8;
+            }
         } else if layout.f16_scales.is_empty() {
             // IQ1_M: scales live packed inside the 8-byte scale words
             // (including the split f16 delta). A fixed moderate bit
@@ -636,6 +656,20 @@ fn scale_err(gpu: &[f32], cpu: &[f32]) -> f64 {
     } else {
         worst / scale
     }
+}
+
+/// The INTERLEAVED-RoPE layout of half-split head-major data (the llama family's stored q
+/// / k layout): within each `hd`-wide group of `unit`-element rows, row j·hd/2 + i moves to
+/// 2i + j. `unit` = a packed weight row's bytes for a matrix, 1 for a bias / norm / K row.
+fn rope_il_perm<T: Copy>(v: &[T], unit: usize, hd: usize) -> Vec<T> {
+    let half = hd / 2;
+    let mut out = v.to_vec();
+    for r in 0..v.len() / unit {
+        let d = r % hd;
+        let dst = r - d + if d < half { 2 * d } else { 2 * (d - half) + 1 };
+        out[dst * unit..(dst + 1) * unit].copy_from_slice(&v[r * unit..(r + 1) * unit]);
+    }
+    out
 }
 
 /// Absolute-error floor for the whole-layer / whole-block CUDA-graph grade.
@@ -1174,6 +1208,7 @@ pub fn run_probe(name: &str) -> anyhow::Result<()> {
         "xmx" => probe_xmx(&stream, name, started),
         // P17: GPU DeltaNet chunked-prefill recurrence.
         "ssm" => probe_delta_net(&stream, name, rest, started),
+        "hyb" => probe_hyb_sycl(&stream, name, started),
         // F17: IQ1_S GPU quant-encoder vs CPU reference.
         "encoder" => probe_iq_encoder(&stream, name, rest, started),
         // PP-0s: SYCL cross-device USM peer-copy transport.
@@ -1246,6 +1281,11 @@ const MOE_COH_ROUTE_W: [f32; MOE_COH_EXPERTS] = [0.6, 0.3, 0.1];
 /// fused gate output feeds through before the elementwise `·up`.
 fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
+}
+
+/// GeGLU gate activation (the tanh form Gemma uses).
+fn gelu_tanh(g: f32) -> f32 {
+    0.5 * g * (1.0 + (0.797_884_6 * (g + 0.044_715 * g * g * g)).tanh())
 }
 
 /// Generate a quant weight tensor of shape `(m, k)` whose CPU-reference matvec
@@ -1904,111 +1944,634 @@ fn probe_silu_mul_f32(stream: &sk::SyclStream, name: &str, started: Instant) {
     }
 }
 
-/// P17: parity for the GPU Gated-DeltaNet chunked-prefill kernel
-/// (`rsl_delta_net_chunk_f32_usm`) vs the CPU chunked reference
-/// (`delta_rule_prefill_chunked_with_chunk`) at the same chunk length, batched
-/// over all V-heads. Grades BOTH the per-token outputs and the final recurrent
-/// state (the recurrence carries state across chunks, so a boundary bug shows in
-/// the state even when the early tokens look right). f32 end to end; the chunked
-/// scan is tolerance-equal to the per-token recurrence (≈1e-3).
+/// P17: the GPU Gated-DeltaNet chunked prefill (`rsl_delta_net_chunk_f32_usm`) vs the CPU
+/// chunked reference (`delta_rule_prefill_chunked_with_chunk`), batched over all V-heads.
+/// Grades BOTH the per-token outputs and the final recurrent state (the recurrence carries
+/// state across chunks, so a boundary bug shows in the state even when the early tokens
+/// look right), at a ragged shape (T = 100: three full 32-row chunks and a part one) and at
+/// Qwen 3.5 4B's (32 heads, 128 x 128 state, 512 rows). PERF-gated: OK only where the GPU
+/// call — the dispatch's own copies into and out of USM included — beats the CPU path the
+/// forward runs otherwise (each head's chunked scan, heads across every core); on an
+/// integrated GPU it may not, and the forward then stays on the CPU.
 fn probe_delta_net(stream: &sk::SyclStream, name: &str, _rest: &str, started: Instant) {
-    const H: usize = 4; // V-heads
-    const T: usize = 40; // sequence length (spans several chunks)
-    const QK: usize = 16; // head_qk_dim
-    const VD: usize = 24; // head_v_dim
-    const L0: usize = 8; // chunk length
-
-    // Head-major packed inputs, identical for CPU and GPU. q/k are L2-normed per
-    // token (as the real call site does before packing); g ≤ 0; beta ∈ (0.1,0.9).
-    let mut q = gen_x(H * T * QK, 71);
-    let mut kk = gen_x(H * T * QK, 72);
-    let v = gen_x(H * T * VD, 73);
-    for row in 0..H * T {
-        k::delta_net::l2norm_f32_inplace(&mut q[row * QK..(row + 1) * QK], 1e-6);
-        k::delta_net::l2norm_f32_inplace(&mut kk[row * QK..(row + 1) * QK], 1e-6);
+    struct Case {
+        h: usize,
+        t: usize,
+        qk: usize,
+        vd: usize,
+        q: Vec<f32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+        g: Vec<f32>,
+        beta: Vec<f32>,
     }
-    let graw = gen_x(H * T, 74);
-    let braw = gen_x(H * T, 75);
-    let g: Vec<f32> = graw.iter().map(|x| -0.05 - 0.25 * x.abs()).collect();
-    let beta: Vec<f32> = braw.iter().map(|x| 0.1 + 0.8 * x.abs()).collect();
-
-    // CPU reference, per head, state starting at zero.
-    let mut cpu_out = vec![0f32; H * T * VD];
-    let mut cpu_state = vec![0f32; H * QK * VD];
-    for h in 0..H {
-        k::delta_net::delta_rule_prefill_chunked_with_chunk(
-            &q[h * T * QK..(h + 1) * T * QK],
-            &kk[h * T * QK..(h + 1) * T * QK],
-            &v[h * T * VD..(h + 1) * T * VD],
-            &g[h * T..(h + 1) * T],
-            &beta[h * T..(h + 1) * T],
-            &mut cpu_state[h * QK * VD..(h + 1) * QK * VD],
-            &mut cpu_out[h * T * VD..(h + 1) * T * VD],
-            T,
-            QK,
-            VD,
-            L0,
-        );
-    }
-
-    // GPU: seven USM buffers, run the kernel, read out + state back.
-    let bufs = (
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * T * QK),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * T * QK),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * T * VD),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * T),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * T),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * QK * VD),
-        sk::SyclSharedBuffer::<f32>::alloc(stream, H * T * VD),
-    );
-    let (mut qb, mut kb, mut vb, mut gb, mut bb, mut sb, mut ob) = match bufs {
-        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(gg)) => (a, b, c, d, e, f, gg),
-        _ => {
-            emit(name, "KERNEL_ERR", "usm-alloc-failed");
-            return;
+    fn case(h: usize, t: usize, qk: usize, vd: usize, seed: u32) -> Case {
+        // Head-major packed inputs, identical for CPU and GPU. q/k L2-normed per token (as
+        // the real call site does before packing); g <= 0; beta in (0.1, 0.9).
+        let mut q = gen_x(h * t * qk, seed);
+        let mut k = gen_x(h * t * qk, seed + 1);
+        let v = gen_x(h * t * vd, seed + 2);
+        for row in 0..h * t {
+            k::delta_net::l2norm_f32_inplace(&mut q[row * qk..(row + 1) * qk], 1e-6);
+            k::delta_net::l2norm_f32_inplace(&mut k[row * qk..(row + 1) * qk], 1e-6);
         }
+        let g = gen_x(h * t, seed + 3)
+            .iter()
+            .map(|x| -0.05 - 0.25 * x.abs())
+            .collect();
+        let beta = gen_x(h * t, seed + 4)
+            .iter()
+            .map(|x| 0.1 + 0.8 * x.abs())
+            .collect();
+        Case {
+            h,
+            t,
+            qk,
+            vd,
+            q,
+            k,
+            v,
+            g,
+            beta,
+        }
+    }
+    // The CPU path: each head's chunked scan, heads spread over the cores (the forward's
+    // rayon split). Returns (out, state).
+    fn cpu(c: &Case) -> (Vec<f32>, Vec<f32>) {
+        let (h, t, qk, vd) = (c.h, c.t, c.qk, c.vd);
+        let mut out = vec![0f32; h * t * vd];
+        let mut state = vec![0f32; h * qk * vd];
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(h);
+        let per = h.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for ((hi, o), st) in out
+                .chunks_mut(per * t * vd)
+                .enumerate()
+                .zip(state.chunks_mut(per * qk * vd))
+            {
+                sc.spawn(move || {
+                    for (j, (oh, sh)) in
+                        o.chunks_mut(t * vd).zip(st.chunks_mut(qk * vd)).enumerate()
+                    {
+                        let hd = hi * per + j;
+                        k::delta_net::delta_rule_prefill_chunked(
+                            &c.q[hd * t * qk..(hd + 1) * t * qk],
+                            &c.k[hd * t * qk..(hd + 1) * t * qk],
+                            &c.v[hd * t * vd..(hd + 1) * t * vd],
+                            &c.g[hd * t..(hd + 1) * t],
+                            &c.beta[hd * t..(hd + 1) * t],
+                            sh,
+                            oh,
+                            t,
+                            qk,
+                            vd,
+                        );
+                    }
+                });
+            }
+        });
+        (out, state)
+    }
+    // The GPU call as the dispatch makes it: seven USM buffers, the inputs copied in, the
+    // kernel, the outputs copied out. Returns (out, state).
+    fn gpu(stream: &sk::SyclStream, c: &Case) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let (h, t, qk, vd) = (c.h, c.t, c.qk, c.vd);
+        let bufs = (
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * t * qk),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * t * qk),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * t * vd),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * t),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * t),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * qk * vd),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, h * t * vd),
+        );
+        let (mut qb, mut kb, mut vb, mut gb, mut bb, mut sb, mut ob) = match bufs {
+            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f), Ok(gg)) => (a, b, c, d, e, f, gg),
+            _ => return Err("usm-alloc-failed".into()),
+        };
+        qb.as_mut_slice().copy_from_slice(&c.q);
+        kb.as_mut_slice().copy_from_slice(&c.k);
+        vb.as_mut_slice().copy_from_slice(&c.v);
+        gb.as_mut_slice().copy_from_slice(&c.g);
+        bb.as_mut_slice().copy_from_slice(&c.beta);
+        sb.as_mut_slice().fill(0.0); // state starts at zero
+        ob.as_mut_slice().fill(f32::NAN);
+        // SAFETY: seven USM allocations on `stream`, sized above; the kernel waits.
+        unsafe {
+            sk::delta_net_chunk_f32_usm_raw(
+                stream,
+                qb.as_ptr(),
+                kb.as_ptr(),
+                vb.as_ptr(),
+                gb.as_ptr(),
+                bb.as_ptr(),
+                sb.as_mut_ptr(),
+                ob.as_mut_ptr(),
+                h as u32,
+                t as u32,
+                qk as u32,
+                vd as u32,
+                0,
+            )
+        }
+        .map_err(|e| format!("{e}"))?;
+        Ok((ob.as_slice().to_vec(), sb.as_slice().to_vec()))
+    }
+    let mut cos_min = 1.0f64;
+    let mut rel_max = 0.0f64;
+    let (mut cpu_ms, mut gpu_ms) = (0.0f64, 0.0f64);
+    for (ci, c) in [case(4, 100, 64, 64, 71), case(32, 512, 128, 128, 81)]
+        .iter()
+        .enumerate()
+    {
+        let (cpu_out, cpu_state) = cpu(c);
+        let (gpu_out, gpu_state) = match gpu(stream, c) {
+            Ok(r) => r,
+            Err(e) => {
+                let ms = started.elapsed().as_millis();
+                emit(name, "KERNEL_ERR", &format!("{e} ms={ms}"));
+                return;
+            }
+        };
+        let (co, ro) = compare(&gpu_out, &cpu_out);
+        let (cs, rs) = compare(&gpu_state, &cpu_state);
+        cos_min = cos_min.min(co.min(cs));
+        rel_max = rel_max.max(ro.max(rs));
+        if ci == 1 {
+            // best of 3 each, after the run above warmed both
+            let (mut bc, mut bg) = (f64::MAX, f64::MAX);
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                let _ = cpu(c);
+                bc = bc.min(t0.elapsed().as_secs_f64() * 1e3);
+                let t0 = Instant::now();
+                let _ = gpu(stream, c);
+                bg = bg.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            cpu_ms = bc;
+            gpu_ms = bg;
+        }
+    }
+    let ms = started.elapsed().as_millis();
+    let verdict = if !(cos_min > 0.999 && rel_max < 0.02) {
+        "MISCOMPUTE"
+    } else if gpu_ms < cpu_ms {
+        "OK"
+    } else {
+        "SLOW"
     };
-    qb.as_mut_slice().copy_from_slice(&q);
-    kb.as_mut_slice().copy_from_slice(&kk);
-    vb.as_mut_slice().copy_from_slice(&v);
-    gb.as_mut_slice().copy_from_slice(&g);
-    bb.as_mut_slice().copy_from_slice(&beta);
-    sb.as_mut_slice().fill(0.0); // state starts at zero
-    ob.as_mut_slice().fill(f32::NAN);
-    // SAFETY: seven USM allocations on `stream`, sized above; kernel waits.
-    let res = unsafe {
-        sk::delta_net_chunk_f32_usm_raw(
-            stream,
-            qb.as_ptr(),
-            kb.as_ptr(),
-            vb.as_ptr(),
-            gb.as_ptr(),
-            bb.as_ptr(),
-            sb.as_mut_ptr(),
-            ob.as_mut_ptr(),
-            H as u32,
-            T as u32,
-            QK as u32,
-            VD as u32,
-            L0 as u32,
-        )
+    emit(
+        name,
+        verdict,
+        &format!(
+            "cos={cos_min:.6} max_rel={rel_max:.4} cpu_ms={cpu_ms:.2} gpu_ms={gpu_ms:.2} ms={ms}"
+        ),
+    );
+}
+
+/// `hyb:dev_sycl`: the SYCL hybrid (qwen35) device forward's own kernels against a CPU
+/// reference written from the host forward's arithmetic, on random inputs: the causal conv +
+/// SiLU (output and the carried state), the gated delta rule a row at a time AND as 32-row
+/// chunks (every output row and the final state; one row, a tail chunk, several chunks; key
+/// dims 128 and 64), the gated RMSNorm, the attention's q / k / v post (head norms, the
+/// partial RoPE, the f16 mirror rows and the f32 staging) and the output gate. Then the
+/// device delta rule timed at Qwen3.5-4B's shape over 256 rows against the host's chunked
+/// rule — reported, not gated: the forward also keeps every projection's input on the
+/// device, which the per-op host path round-trips. The forward's matvecs / GEMMs and flash
+/// kernels are the decode / prefill blocks', graded by their own probes.
+fn probe_hyb_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
+    fn alloc<'s>(
+        stream: &'s sk::SyclStream,
+        v: &[f32],
+    ) -> Result<sk::SyclSharedBuffer<'s, f32>, String> {
+        let mut b = sk::SyclSharedBuffer::<f32>::alloc(stream, v.len().max(1))
+            .map_err(|e| format!("{e}"))?;
+        b.as_mut_slice()[..v.len()].copy_from_slice(v);
+        Ok(b)
+    }
+    fn sigmoid(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
+    }
+    fn silu(x: f32) -> f32 {
+        x * sigmoid(x)
+    }
+    fn softplus(x: f32) -> f32 {
+        if x > 20.0 {
+            x
+        } else if x < -20.0 {
+            x.exp()
+        } else {
+            (1.0 + x.exp()).ln()
+        }
+    }
+    fn ok(r: sk::Result<bool>, what: &str) -> Result<(), String> {
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("{what} declined")),
+            Err(e) => Err(format!("{what}: {e}")),
+        }
+    }
+    // The worst (cos, scale error) over every compared pair.
+    let mut cos_min = 1.0f64;
+    let mut err_max = 0.0f64;
+    let mut note = |g: &[f32], c: &[f32]| {
+        cos_min = cos_min.min(compare(g, c).0);
+        err_max = err_max.max(scale_err(g, c));
+    };
+    let mut run = || -> Result<(f64, f64), String> {
+        // --- conv + SiLU (K 4 and 2; a chunk shorter than K - 1 rows) -----------------
+        for &(n, c, kk, seed) in &[
+            (77usize, 96usize, 4usize, 401u32),
+            (2, 40, 4, 411),
+            (33, 64, 2, 421),
+        ] {
+            let x = gen_x(n * c, seed);
+            let w = gen_x(c * kk, seed + 1);
+            let st0 = gen_x((kk - 1) * c, seed + 2);
+            let mut cpu_out = vec![0f32; n * c];
+            let mut cpu_st = st0.clone();
+            for ch in 0..c {
+                let mut win: Vec<f32> = (0..kk - 1).map(|k| st0[k * c + ch]).collect();
+                for t in 0..n {
+                    let xt = x[t * c + ch];
+                    let mut acc = 0f32;
+                    for k in 0..kk - 1 {
+                        acc += w[ch * kk + k] * win[k];
+                    }
+                    acc += w[ch * kk + kk - 1] * xt;
+                    cpu_out[t * c + ch] = silu(acc);
+                    win.remove(0);
+                    win.push(xt);
+                }
+                for k in 0..kk - 1 {
+                    cpu_st[k * c + ch] = win[k];
+                }
+            }
+            let (xb, wb, mut sb, mut ob) = (
+                alloc(stream, &x)?,
+                alloc(stream, &w)?,
+                alloc(stream, &st0)?,
+                alloc(stream, &vec![f32::NAN; n * c])?,
+            );
+            // SAFETY: USM buffers of the sizes the op reads / writes.
+            ok(
+                unsafe {
+                    sk::hyb_conv_silu(
+                        stream,
+                        xb.as_ptr(),
+                        wb.as_ptr(),
+                        sb.as_mut_ptr(),
+                        ob.as_mut_ptr(),
+                        n,
+                        c,
+                        kk,
+                    )
+                },
+                "conv",
+            )?;
+            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
+            note(ob.as_slice(), &cpu_out);
+            note(sb.as_slice(), &cpu_st);
+        }
+        // --- the gated delta rule: per row and chunked --------------------------------
+        // (rows, v heads, key heads, key dim, value dim, seed)
+        let cases: [(usize, usize, usize, usize, usize, u32); 4] = [
+            (1, 4, 2, 128, 64, 431),
+            (77, 4, 2, 128, 64, 441),
+            (100, 6, 3, 64, 32, 451),
+            (200, 4, 4, 128, 128, 461),
+        ];
+        for &(n, n_v, n_qk, qk, vd, seed) in &cases {
+            let qb_w = n_qk * qk;
+            let cw = 2 * qb_w + n_v * vd;
+            let qkv: Vec<f32> = gen_x(n * cw, seed).iter().map(|x| x * 2.0).collect();
+            let al = gen_x(n * n_v, seed + 1);
+            let be: Vec<f32> = gen_x(n * n_v, seed + 2).iter().map(|x| x * 4.0).collect();
+            let ssm_a: Vec<f32> = gen_x(n_v, seed + 3)
+                .iter()
+                .map(|x| -(0.05 + 2.8 * (x + 0.7)))
+                .collect();
+            let dt = gen_x(n_v, seed + 4);
+            let st0: Vec<f32> = gen_x(n_v * qk * vd, seed + 5)
+                .iter()
+                .map(|x| x * 0.3)
+                .collect();
+            // CPU: the host forward's per-row arithmetic (f64 accumulation).
+            let mut s = st0.clone();
+            let mut cpu_o = vec![0f32; n * n_v * vd];
+            for t in 0..n {
+                let row = &qkv[t * cw..(t + 1) * cw];
+                for h in 0..n_v {
+                    let kh = h % n_qk;
+                    let qv = &row[kh * qk..(kh + 1) * qk];
+                    let kv = &row[qb_w + kh * qk..qb_w + (kh + 1) * qk];
+                    let qn = 1.0 / (qv.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+                    let kn = 1.0 / (kv.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+                    let qs: Vec<f32> = qv.iter().map(|x| x * qn / (qk as f32).sqrt()).collect();
+                    let ks: Vec<f32> = kv.iter().map(|x| x * kn).collect();
+                    let g = (ssm_a[h] * softplus(al[t * n_v + h] + dt[h])).exp();
+                    let b = sigmoid(be[t * n_v + h]);
+                    let sh = &mut s[h * qk * vd..(h + 1) * qk * vd];
+                    sh.iter_mut().for_each(|x| *x *= g);
+                    for j in 0..vd {
+                        let sk_j: f64 = (0..qk).map(|i| sh[i * vd + j] as f64 * ks[i] as f64).sum();
+                        let vt = (row[2 * qb_w + h * vd + j] - sk_j as f32) * b;
+                        for i in 0..qk {
+                            sh[i * vd + j] += ks[i] * vt;
+                        }
+                        let o: f64 = (0..qk).map(|i| sh[i * vd + j] as f64 * qs[i] as f64).sum();
+                        cpu_o[(t * n_v + h) * vd + j] = o as f32;
+                    }
+                }
+            }
+            for chunk_min in [0usize, 1] {
+                let scr_n = sk::hyb_delta_floats(n, n_v, qk).max(1);
+                if chunk_min > 0 && sk::hyb_delta_floats(n, n_v, qk) == 0 {
+                    continue;
+                }
+                let (qb, ab, bb, sab, dtb) = (
+                    alloc(stream, &qkv)?,
+                    alloc(stream, &al)?,
+                    alloc(stream, &be)?,
+                    alloc(stream, &ssm_a)?,
+                    alloc(stream, &dt)?,
+                );
+                let (mut sb, mut ob, mut scr) = (
+                    alloc(stream, &st0)?,
+                    alloc(stream, &vec![f32::NAN; n * n_v * vd])?,
+                    alloc(stream, &vec![0f32; scr_n])?,
+                );
+                // SAFETY: USM buffers of the sizes the op reads / writes.
+                ok(
+                    unsafe {
+                        sk::hyb_delta_rule(
+                            stream,
+                            qb.as_ptr(),
+                            ab.as_ptr(),
+                            bb.as_ptr(),
+                            sab.as_ptr(),
+                            dtb.as_ptr(),
+                            sb.as_mut_ptr(),
+                            ob.as_mut_ptr(),
+                            n,
+                            n_v,
+                            n_qk,
+                            qk,
+                            cw,
+                            vd,
+                            scr.as_mut_ptr(),
+                            scr_n,
+                            chunk_min,
+                        )
+                    },
+                    "delta rule",
+                )?;
+                sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
+                note(ob.as_slice(), &cpu_o);
+                note(sb.as_slice(), &s);
+            }
+        }
+        // --- gated RMSNorm -------------------------------------------------------------
+        {
+            let (rows, width, eps) = (37usize, 128usize, 1e-6f32);
+            let o = gen_x(rows * width, 471);
+            let z = gen_x(rows * width, 472);
+            let w = gen_x(width, 473);
+            let mut cpu = o.clone();
+            for r in 0..rows {
+                let x = &mut cpu[r * width..(r + 1) * width];
+                let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
+                for i in 0..width {
+                    x[i] = x[i] * inv * w[i] * silu(z[r * width + i]);
+                }
+            }
+            let (mut ob, zb, wb) = (alloc(stream, &o)?, alloc(stream, &z)?, alloc(stream, &w)?);
+            // SAFETY: USM buffers of the sizes the op reads / writes.
+            ok(
+                unsafe {
+                    sk::hyb_gated_rmsnorm(
+                        stream,
+                        ob.as_mut_ptr(),
+                        zb.as_ptr(),
+                        wb.as_ptr(),
+                        rows,
+                        width,
+                        eps,
+                    )
+                },
+                "gated norm",
+            )?;
+            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
+            note(ob.as_slice(), &cpu);
+        }
+        // --- attention q / k / v post + output gate (Qwen3.5's 256-wide heads, rope 64) --
+        for &(n, pos0, norms) in &[(5usize, 3usize, true), (1, 40, true), (9, 0, false)] {
+            let (nh, nkv, hd, rd, cap, eps) = (4usize, 2usize, 256usize, 64usize, 64usize, 1e-6f32);
+            let qg = gen_x(n * nh * 2 * hd, 481);
+            let kx = gen_x(n * nkv * hd, 482);
+            let vx = gen_x(n * nkv * hd, 483);
+            let qn: Vec<f32> = gen_x(hd, 484).iter().map(|x| 1.0 + x).collect();
+            let kn: Vec<f32> = gen_x(hd, 485).iter().map(|x| 1.0 + x).collect();
+            let inv: Vec<f32> = (0..rd / 2)
+                .map(|i| 1e7f32.powf(-(2.0 * i as f32) / rd as f32))
+                .collect();
+            let post = |src: &[f32], nw: Option<&[f32]>, pos: usize| -> Vec<f32> {
+                let mut x = src.to_vec();
+                if let Some(w) = nw {
+                    let ss = x.iter().map(|v| v * v).sum::<f32>();
+                    let r = 1.0 / (ss / hd as f32 + eps).sqrt();
+                    for i in 0..hd {
+                        x[i] = x[i] * r * w[i];
+                    }
+                }
+                let h = rd / 2;
+                let y = x.clone();
+                for i in 0..h {
+                    let a = pos as f32 * inv[i];
+                    let (sn, cs) = a.sin_cos();
+                    x[i] = y[i] * cs - y[i + h] * sn;
+                    x[i + h] = y[i] * sn + y[i + h] * cs;
+                }
+                x
+            };
+            let (mut cq, mut ckm, mut cvm, mut ckst) = (
+                vec![0f32; n * nh * hd],
+                vec![0f32; nkv * cap * hd],
+                vec![0f32; nkv * cap * hd],
+                vec![0f32; 2 * n * nkv * hd],
+            );
+            for r in 0..n {
+                for j in 0..nh {
+                    let s0 = (r * nh + j) * 2 * hd;
+                    let y = post(&qg[s0..s0 + hd], norms.then_some(&qn[..]), pos0 + r);
+                    cq[(r * nh + j) * hd..(r * nh + j + 1) * hd].copy_from_slice(&y);
+                }
+                for j in 0..nkv {
+                    let s0 = (r * nkv + j) * hd;
+                    let y = post(&kx[s0..s0 + hd], norms.then_some(&kn[..]), pos0 + r);
+                    let mo = (j * cap + pos0 + r) * hd;
+                    for i in 0..hd {
+                        // the mirrors hold f16: compare at f16
+                        ckm[mo + i] = half::f16::from_f32(y[i]).to_f32();
+                        cvm[mo + i] = half::f16::from_f32(vx[s0 + i]).to_f32();
+                        // staging: K head-major [nkv][n][hd], V n nkv hd after
+                        ckst[(j * n + r) * hd + i] = y[i];
+                        ckst[n * nkv * hd + (j * n + r) * hd + i] = vx[s0 + i];
+                    }
+                }
+            }
+            let (qgb, kb, vb, qnb, knb, ib) = (
+                alloc(stream, &qg)?,
+                alloc(stream, &kx)?,
+                alloc(stream, &vx)?,
+                alloc(stream, &qn)?,
+                alloc(stream, &kn)?,
+                alloc(stream, &inv)?,
+            );
+            let mut qo = alloc(stream, &vec![f32::NAN; n * nh * hd])?;
+            let mut stg = alloc(stream, &vec![f32::NAN; 2 * n * nkv * hd])?;
+            let mut km = sk::SyclSharedBuffer::<u16>::alloc(stream, nkv * cap * hd)
+                .map_err(|e| format!("{e}"))?;
+            let mut vm = sk::SyclSharedBuffer::<u16>::alloc(stream, nkv * cap * hd)
+                .map_err(|e| format!("{e}"))?;
+            km.as_mut_slice().fill(0);
+            vm.as_mut_slice().fill(0);
+            let kst = stg.as_mut_ptr();
+            let null = std::ptr::null();
+            // SAFETY: USM buffers of the sizes the op reads / writes (the staging 2 n nkv hd).
+            ok(
+                unsafe {
+                    sk::hyb_attn_post(
+                        stream,
+                        qgb.as_ptr(),
+                        kb.as_ptr(),
+                        vb.as_ptr(),
+                        if norms { qnb.as_ptr() } else { null },
+                        if norms { knb.as_ptr() } else { null },
+                        ib.as_ptr(),
+                        qo.as_mut_ptr(),
+                        km.as_mut_ptr(),
+                        vm.as_mut_ptr(),
+                        kst,
+                        kst.add(n * nkv * hd),
+                        hd,
+                        n * hd,
+                        n,
+                        nh,
+                        nkv,
+                        hd,
+                        rd,
+                        cap,
+                        pos0,
+                        eps,
+                    )
+                },
+                "attn post",
+            )?;
+            // The output gate over the post's q rows (as attention output stand-ins).
+            let mut cgate = cq.clone();
+            for r in 0..n {
+                for j in 0..nh {
+                    for i in 0..hd {
+                        cgate[(r * nh + j) * hd + i] *= sigmoid(qg[(r * nh + j) * 2 * hd + hd + i]);
+                    }
+                }
+            }
+            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
+            note(qo.as_slice(), &cq);
+            note(stg.as_slice(), &ckst);
+            let f = |b: &sk::SyclSharedBuffer<'_, u16>| {
+                b.as_slice()
+                    .iter()
+                    .map(|&x| half::f16::from_bits(x).to_f32())
+                    .collect::<Vec<f32>>()
+            };
+            note(&f(&km), &ckm);
+            note(&f(&vm), &cvm);
+            // SAFETY: as above.
+            ok(
+                unsafe { sk::hyb_attn_gate(stream, qo.as_mut_ptr(), qgb.as_ptr(), n, nh, hd) },
+                "attn gate",
+            )?;
+            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
+            note(qo.as_slice(), &cgate);
+        }
+        // --- timing: the delta rule at Qwen3.5-4B's shape, 256 rows ---------------------
+        let (n, n_v, n_qk, qk, vd) = (256usize, 32usize, 16usize, 128usize, 128usize);
+        let cw = 2 * n_qk * qk + n_v * vd;
+        let qkv: Vec<f32> = gen_x(n * cw, 491).iter().map(|x| x * 2.0).collect();
+        let al = gen_x(n * n_v, 492);
+        let be = gen_x(n * n_v, 493);
+        let ssm_a: Vec<f32> = gen_x(n_v, 494)
+            .iter()
+            .map(|x| -(0.05 + 2.8 * (x + 0.7)))
+            .collect();
+        let dt = gen_x(n_v, 495);
+        let scr_n = sk::hyb_delta_floats(n, n_v, qk).max(1);
+        let (qb, ab, bb, sab, dtb) = (
+            alloc(stream, &qkv)?,
+            alloc(stream, &al)?,
+            alloc(stream, &be)?,
+            alloc(stream, &ssm_a)?,
+            alloc(stream, &dt)?,
+        );
+        let (mut sb, mut ob, mut scr) = (
+            alloc(stream, &vec![0f32; n_v * qk * vd])?,
+            alloc(stream, &vec![0f32; n * n_v * vd])?,
+            alloc(stream, &vec![0f32; scr_n])?,
+        );
+        let mut best = [f64::MAX; 2];
+        for (bi, chunk_min) in [0usize, 64].into_iter().enumerate() {
+            for it in 0..4 {
+                let t0 = Instant::now();
+                // SAFETY: USM buffers of the sizes the op reads / writes.
+                ok(
+                    unsafe {
+                        sk::hyb_delta_rule(
+                            stream,
+                            qb.as_ptr(),
+                            ab.as_ptr(),
+                            bb.as_ptr(),
+                            sab.as_ptr(),
+                            dtb.as_ptr(),
+                            sb.as_mut_ptr(),
+                            ob.as_mut_ptr(),
+                            n,
+                            n_v,
+                            n_qk,
+                            qk,
+                            cw,
+                            vd,
+                            scr.as_mut_ptr(),
+                            scr_n,
+                            chunk_min,
+                        )
+                    },
+                    "delta rule (timed)",
+                )?;
+                sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
+                if it > 0 {
+                    best[bi] = best[bi].min(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+        Ok((best[0], best[1]))
     };
     let ms = started.elapsed().as_millis();
-    match res {
+    match run() {
         Err(e) => emit(name, "KERNEL_ERR", &format!("{e} ms={ms}")),
-        Ok(()) => {
-            let (co, ro) = compare(ob.as_slice(), &cpu_out);
-            let (cs, rs) = compare(sb.as_slice(), &cpu_state);
-            let (cos, max_rel) = (co.min(cs), ro.max(rs));
-            let verdict = if cos > 0.999 && max_rel < 0.02 {
-                "OK"
-            } else {
-                "MISCOMPUTE"
-            };
+        Ok((per_row, chunked)) => {
+            let ms = started.elapsed().as_millis();
+            let ok = cos_min > 0.9999 && err_max < 2e-3;
             emit(
                 name,
-                verdict,
-                &format!("cos={cos:.6} max_rel={max_rel:.4} ms={ms}"),
+                if ok { "OK" } else { "MISCOMPUTE" },
+                &format!(
+                    "cos={cos_min:.6} err={err_max:.1e} (conv, delta rule per row + chunked, gated norm, attn post / gate); delta rule 256 rows x 32 heads: per row {per_row:.2} ms, chunked {chunked:.2} ms; ms={ms}"
+                ),
             );
         }
     }
@@ -3162,13 +3725,7 @@ fn probe_moe_ffn_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
                     EPS,
                     0,
                     0.0,
-                    sk::DecodeBlockExtras {
-                        q_norm: std::ptr::null(),
-                        k_norm: std::ptr::null(),
-                        b_q: std::ptr::null(),
-                        b_k: std::ptr::null(),
-                        b_v: std::ptr::null(),
-                    },
+                    sk::DecodeBlockExtras::default(),
                     sk::DecodeBlockChain {
                         slot: 0,
                         n_slots: 1,
@@ -3791,6 +4348,61 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
             return;
         }
     };
+    // The same layer with q / k stored INTERLEAVED (rows, biases, head norms, the K
+    // history), run with `rope_interleaved` — graded after the cases below.
+    let q4k_row = D_MODEL / layout.block_elems * layout.block_bytes;
+    let (wq_il, wk_il) = (
+        rope_il_perm(&wq, q4k_row, HEAD_DIM),
+        rope_il_perm(&wk, q4k_row, HEAD_DIM),
+    );
+    let (b_q_il, b_k_il) = (
+        rope_il_perm(&b_q, 1, HEAD_DIM),
+        rope_il_perm(&b_k, 1, HEAD_DIM),
+    );
+    let (q_norm_il, k_norm_il) = (
+        rope_il_perm(&q_norm, 1, HEAD_DIM),
+        rope_il_perm(&k_norm, 1, HEAD_DIM),
+    );
+    let k_hist_il = rope_il_perm(&k_hist_f16, 1, HEAD_DIM);
+    let alloc_il = (|| -> sk::Result<_> {
+        let mut q = sk::SyclSharedBuffer::<u8>::alloc(stream, wq_il.len())?;
+        q.as_mut_slice().copy_from_slice(&wq_il);
+        let mut k = sk::SyclSharedBuffer::<u8>::alloc(stream, wk_il.len())?;
+        k.as_mut_slice().copy_from_slice(&wk_il);
+        Ok((q, k))
+    })();
+    let Ok((wqb_il, wkb_il)) = alloc_il else {
+        emit(name, "KERNEL_ERR", "usm-alloc-failed");
+        return;
+    };
+    let extras_hs = sk::DecodeBlockExtras {
+        q_norm: q_norm.as_ptr(),
+        k_norm: k_norm.as_ptr(),
+        b_q: b_q.as_ptr(),
+        b_k: b_k.as_ptr(),
+        b_v: b_v.as_ptr(),
+        rope_interleaved: false,
+        ..Default::default()
+    };
+    let extras_il = sk::DecodeBlockExtras {
+        q_norm: q_norm_il.as_ptr(),
+        k_norm: k_norm_il.as_ptr(),
+        b_q: b_q_il.as_ptr(),
+        b_k: b_k_il.as_ptr(),
+        b_v: b_v.as_ptr(),
+        rope_interleaved: true,
+        ..Default::default()
+    };
+    // The generic per-layer forward's extras (Gemma 2 / 3, GLM-4): the sandwich norms on
+    // the attention and FFN outputs, and GeGLU.
+    let post_attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let post_ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let extras_gen = sk::DecodeBlockExtras {
+        post_attn_norm: post_attn_norm.as_ptr(),
+        post_ffn_norm: post_ffn_norm.as_ptr(),
+        gelu: true,
+        ..extras_hs
+    };
 
     // Three cases drive the ONE `attn:dev_resident_block_sycl` verdict:
     //   (0, 0.0)          passthrough — MUST stay bit-identical to the
@@ -3804,8 +4416,14 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     // (fail-closed). A latent-bug guard: before this feature an SWA model reaching
     // the device block attended the FULL history (no window arg) — the window
     // case here would MISCOMPUTE on that pre-fix path.
+    // A fourth runs the generic forward's extras (`extras_gen`) on the passthrough case.
     const DEV_WINDOW: usize = 3;
-    let cases: [(u32, f32); 3] = [(0, 0.0), (DEV_WINDOW as u32, 0.0), (0, 50.0)];
+    let cases: [(u32, f32, bool); 4] = [
+        (0, 0.0, false),
+        (DEV_WINDOW as u32, 0.0, false),
+        (0, 50.0, false),
+        (0, 0.0, true),
+    ];
     // One block call on the probe's layer. Raw mirror pointers so the mirrors can be
     // re-seeded between calls.
     let (kmir_p, vmir_p) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
@@ -3815,13 +4433,19 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
         hidden_resident: false,
         defer: false,
     };
-    let call = |hidden: &mut [f32],
-                hnorm2: &mut [f32],
-                k_row: &mut [f32],
-                v_row: &mut [f32],
-                window: u32,
-                softcap: f32,
-                chain: sk::DecodeBlockChain| {
+    let call_il = |hidden: &mut [f32],
+                   hnorm2: &mut [f32],
+                   k_row: &mut [f32],
+                   v_row: &mut [f32],
+                   window: u32,
+                   softcap: f32,
+                   chain: sk::DecodeBlockChain,
+                   extras: sk::DecodeBlockExtras| {
+        let (wq_p, wk_p) = if extras.rope_interleaved {
+            (wqb_il.as_ptr(), wkb_il.as_ptr())
+        } else {
+            (wqb.as_ptr(), wkb.as_ptr())
+        };
         // SAFETY: all USM buffers (weights, FFN weights, mirrors) live on `stream`;
         // the norm / hidden / inv_freq / out slices are host-sized to the dims; an
         // unchained block syncs before returning (a chained one is completed by
@@ -3830,9 +4454,9 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
         unsafe {
             sk::decode_attn_block_usm_raw(
                 stream,
-                wqb.as_ptr() as *const c_void,
+                wq_p as *const c_void,
                 0,
-                wkb.as_ptr() as *const c_void,
+                wk_p as *const c_void,
                 0,
                 wvb.as_ptr() as *const c_void,
                 0,
@@ -3866,16 +4490,21 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
                 EPS,
                 window,
                 softcap,
-                sk::DecodeBlockExtras {
-                    q_norm: q_norm.as_ptr(),
-                    k_norm: k_norm.as_ptr(),
-                    b_q: b_q.as_ptr(),
-                    b_k: b_k.as_ptr(),
-                    b_v: b_v.as_ptr(),
-                },
+                extras,
                 chain,
             )
         }
+    };
+    let call = |hidden: &mut [f32],
+                hnorm2: &mut [f32],
+                k_row: &mut [f32],
+                v_row: &mut [f32],
+                window: u32,
+                softcap: f32,
+                chain: sk::DecodeBlockChain| {
+        call_il(
+            hidden, hnorm2, k_row, v_row, window, softcap, chain, extras_hs,
+        )
     };
     let mut ok_all = true;
     let mut worst_cos = 1.0f64;
@@ -3883,7 +4512,7 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
     let mut any_decline = false;
     let mut ffn_ran_all = true;
     let mut kernel_err: Option<String> = None;
-    for (window, softcap) in cases {
+    for (window, softcap, gen) in cases {
         // CPU reference attention + o-proj + residual + post-norm + dense FFN for
         // THIS (window, softcap). Only the attention step depends on the uniforms.
         let mut attn_ref = vec![0f32; d_q];
@@ -3902,6 +4531,10 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
         );
         let mut o_ref = vec![0f32; D_MODEL];
         cpu_mv(&wo, &attn_ref, &mut o_ref, D_MODEL, d_q);
+        if gen {
+            let src = o_ref.clone();
+            k::rmsnorm_f32_row(&src, &post_attn_norm, &mut o_ref, EPS);
+        }
         let mut hidden_ref = hidden0.clone();
         for i in 0..D_MODEL {
             hidden_ref[i] += o_ref[i];
@@ -3916,9 +4549,19 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
         cpu_mv(&wgate, &hnorm2_ref, &mut gate_ref, D_FF, D_MODEL);
         cpu_mv(&wup, &hnorm2_ref, &mut up_ref, D_FF, D_MODEL);
         let mut act_ref = vec![0f32; D_FF];
-        k::silu_mul_f32(&gate_ref, &up_ref, &mut act_ref);
+        if gen {
+            for ((a, g), u) in act_ref.iter_mut().zip(&gate_ref).zip(&up_ref) {
+                *a = gelu_tanh(*g) * u;
+            }
+        } else {
+            k::silu_mul_f32(&gate_ref, &up_ref, &mut act_ref);
+        }
         let mut ffn_out_ref = vec![0f32; D_MODEL];
         cpu_mv(&wdown, &act_ref, &mut ffn_out_ref, D_MODEL, D_FF);
+        if gen {
+            let src = ffn_out_ref.clone();
+            k::rmsnorm_f32_row(&src, &post_ffn_norm, &mut ffn_out_ref, EPS);
+        }
         for i in 0..D_MODEL {
             hidden_ref[i] += ffn_out_ref[i];
         }
@@ -3935,7 +4578,7 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
         let mut k_row_dev = vec![0f32; d_kv];
         let mut v_row_dev = vec![0f32; d_kv];
         // `window`/`softcap` are this case's SWA / Gemma2 uniforms.
-        let res = call(
+        let res = call_il(
             &mut hidden_dev,
             &mut hnorm2_dev,
             &mut k_row_dev,
@@ -3943,6 +4586,7 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
             window,
             softcap,
             solo(0, 1),
+            if gen { extras_gen } else { extras_hs },
         );
         match res {
             // `ffn_ran` must be true — the probe always supplies dispatchable Q4_K
@@ -4059,13 +4703,49 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
             any_decline = true;
         }
     }
+    // INTERLEAVED RoPE: the K row the interleaved layer writes is the half-split one's,
+    // permuted, bit for bit (every work-item holds the same rotation pair in both
+    // layouts), and the residual matches to float order (the attention's dots run over
+    // the permuted dims).
+    let mut il_k_exact = true;
+    let mut il_err = 0f64;
+    if kernel_err.is_none() && !any_decline {
+        let mut run = |il: bool| -> sk::Result<Option<(Vec<f32>, Vec<f32>)>> {
+            kmir.as_mut_slice()
+                .copy_from_slice(if il { &k_hist_il } else { &k_hist_f16 });
+            vmir.as_mut_slice().copy_from_slice(&v_hist_f16);
+            let mut h = hidden0.clone();
+            let (mut hn, mut k, mut v) = (vec![0f32; D_MODEL], vec![0f32; d_kv], vec![0f32; d_kv]);
+            let extras = if il { extras_il } else { extras_hs };
+            if call_il(&mut h, &mut hn, &mut k, &mut v, 0, 0.0, solo(0, 1), extras)? != (true, true)
+            {
+                return Ok(None);
+            }
+            Ok(Some((h, k)))
+        };
+        match (run(false), run(true)) {
+            (Ok(Some((h_hs, k_hs))), Ok(Some((h_il, k_il)))) => {
+                il_k_exact = rope_il_perm(&k_hs, 1, HEAD_DIM)
+                    .iter()
+                    .zip(&k_il)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                let delta = |h: &[f32]| -> Vec<f32> {
+                    h.iter().zip(&hidden0).map(|(a, b)| a - b).collect()
+                };
+                il_err = scale_err(&delta(&h_il), &delta(&h_hs));
+            }
+            (Err(e), _) | (_, Err(e)) => kernel_err = Some(format!("{e}")),
+            _ => any_decline = true,
+        }
+    }
+    let il_ok = il_k_exact && il_err < 1e-4;
     let ms = started.elapsed().as_millis();
     if let Some(e) = kernel_err {
         emit(name, "KERNEL_ERR", &format!("{e} ms={ms}"));
     } else if any_decline {
         emit(name, "SKIP", &format!("block-declined ms={ms}"));
     } else {
-        let verdict = if ok_all && chain_exact {
+        let verdict = if ok_all && chain_exact && il_ok {
             "OK"
         } else {
             "MISCOMPUTE"
@@ -4075,7 +4755,8 @@ fn probe_decode_block(stream: &sk::SyclStream, name: &str, started: Instant) {
             verdict,
             &format!(
                 "cos={worst_cos:.6} max_rel={worst_rel:.4} ffn_ran={ffn_ran_all} \
-                 chain_exact={chain_exact} (pass+swa{DEV_WINDOW}+cap50) ms={ms}"
+                 chain_exact={chain_exact} il_k_exact={il_k_exact} il_err={il_err:.1e} \
+                 (pass+swa{DEV_WINDOW}+cap50+il+gen) ms={ms}"
             ),
         );
     }
@@ -4175,6 +4856,9 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
     let b_v: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
     let q_norm: Vec<f32> = (0..HEAD_DIM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
     let k_norm: Vec<f32> = (0..HEAD_DIM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    // The generic per-layer forward's sandwich norms (with GeGLU: `gen` below).
+    let post_attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let post_ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
     let hist_elems = N_KV * MAX_CTX * HEAD_DIM;
     // The seeded history (f16 values, as the mirror holds them) for rows [0, base).
     let mut k_hist = vec![0u16; hist_elems];
@@ -4185,80 +4869,100 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
     }
     let f16r = |x: f32| half::f16::from_f32(x).to_f32();
     // The CPU reference layer over `n` tokens at `base`: (output residual, K rows, V
-    // rows), K / V token-major, post-RoPE / biased.
-    let reference = |hidden0: &[f32], base: usize, n: usize, window: usize, softcap: f32| {
-        let mut hn = vec![0f32; n * D_MODEL];
-        for t in 0..n {
-            let r = t * D_MODEL..(t + 1) * D_MODEL;
-            k::rmsnorm_f32_row(&hidden0[r.clone()], &attn_norm, &mut hn[r], EPS);
-        }
-        let mut q = mv(0, &hn, n);
-        let mut kk = mv(1, &hn, n);
-        let mut vv = mv(2, &hn, n);
-        let post = |x: &mut [f32], b: &[f32], w: Option<&[f32]>, width: usize| {
+    // rows), K / V token-major, post-RoPE / biased. `gen`: the generic forward's layer
+    // (sandwich norms on the attention and FFN outputs, GeGLU).
+    let reference =
+        |hidden0: &[f32], base: usize, n: usize, window: usize, softcap: f32, gen: bool| {
+            let mut hn = vec![0f32; n * D_MODEL];
             for t in 0..n {
-                let row = &mut x[t * width..(t + 1) * width];
-                for (e, bb) in row.iter_mut().zip(b) {
-                    *e += bb;
+                let r = t * D_MODEL..(t + 1) * D_MODEL;
+                k::rmsnorm_f32_row(&hidden0[r.clone()], &attn_norm, &mut hn[r], EPS);
+            }
+            let mut q = mv(0, &hn, n);
+            let mut kk = mv(1, &hn, n);
+            let mut vv = mv(2, &hn, n);
+            let post = |x: &mut [f32], b: &[f32], w: Option<&[f32]>, width: usize| {
+                for t in 0..n {
+                    let row = &mut x[t * width..(t + 1) * width];
+                    for (e, bb) in row.iter_mut().zip(b) {
+                        *e += bb;
+                    }
+                    let Some(w) = w else { continue };
+                    for hrow in row.chunks_exact_mut(HEAD_DIM) {
+                        let src = hrow.to_vec();
+                        k::rmsnorm_f32_row(&src, w, hrow, EPS);
+                        for j in 0..half {
+                            let (s, c) = ((base + t) as f32 * inv_freq[j]).sin_cos();
+                            let (x0, x1) = (hrow[j], hrow[j + half]);
+                            hrow[j] = x0 * c - x1 * s;
+                            hrow[j + half] = x0 * s + x1 * c;
+                        }
+                    }
                 }
-                let Some(w) = w else { continue };
-                for hrow in row.chunks_exact_mut(HEAD_DIM) {
-                    let src = hrow.to_vec();
-                    k::rmsnorm_f32_row(&src, w, hrow, EPS);
-                    for j in 0..half {
-                        let (s, c) = ((base + t) as f32 * inv_freq[j]).sin_cos();
-                        let (x0, x1) = (hrow[j], hrow[j + half]);
-                        hrow[j] = x0 * c - x1 * s;
-                        hrow[j + half] = x0 * s + x1 * c;
+            };
+            post(&mut q, &b_q, Some(&q_norm), d_q);
+            post(&mut kk, &b_k, Some(&k_norm), d_kv);
+            post(&mut vv, &b_v, None, d_kv);
+            let mut kc = vec![0f32; hist_elems];
+            let mut vc = vec![0f32; hist_elems];
+            for h in 0..N_KV {
+                for p in 0..base {
+                    for e in 0..HEAD_DIM {
+                        let i = (h * MAX_CTX + p) * HEAD_DIM + e;
+                        kc[i] = half::f16::from_bits(k_hist[i]).to_f32();
+                        vc[i] = half::f16::from_bits(v_hist[i]).to_f32();
+                    }
+                }
+                for t in 0..n {
+                    for e in 0..HEAD_DIM {
+                        let i = (h * MAX_CTX + base + t) * HEAD_DIM + e;
+                        kc[i] = f16r(kk[t * d_kv + h * HEAD_DIM + e]);
+                        vc[i] = f16r(vv[t * d_kv + h * HEAD_DIM + e]);
                     }
                 }
             }
-        };
-        post(&mut q, &b_q, Some(&q_norm), d_q);
-        post(&mut kk, &b_k, Some(&k_norm), d_kv);
-        post(&mut vv, &b_v, None, d_kv);
-        let mut kc = vec![0f32; hist_elems];
-        let mut vc = vec![0f32; hist_elems];
-        for h in 0..N_KV {
-            for p in 0..base {
-                for e in 0..HEAD_DIM {
-                    let i = (h * MAX_CTX + p) * HEAD_DIM + e;
-                    kc[i] = half::f16::from_bits(k_hist[i]).to_f32();
-                    vc[i] = half::f16::from_bits(v_hist[i]).to_f32();
+            let mut attn = vec![0f32; n * d_q];
+            k::gqa_attention_flash_prefill_capped_windowed(
+                &q, &kc, &vc, &mut attn, N_HEADS, N_KV, HEAD_DIM, MAX_CTX, base, n, window, softcap,
+            );
+            let mut o = mv(3, &attn, n);
+            if gen {
+                for row in o.chunks_exact_mut(D_MODEL) {
+                    let src = row.to_vec();
+                    k::rmsnorm_f32_row(&src, &post_attn_norm, row, EPS);
                 }
             }
+            let mut h = hidden0.to_vec();
+            let mut hn2 = vec![0f32; n * D_MODEL];
             for t in 0..n {
-                for e in 0..HEAD_DIM {
-                    let i = (h * MAX_CTX + base + t) * HEAD_DIM + e;
-                    kc[i] = f16r(kk[t * d_kv + h * HEAD_DIM + e]);
-                    vc[i] = f16r(vv[t * d_kv + h * HEAD_DIM + e]);
+                let r = t * D_MODEL..(t + 1) * D_MODEL;
+                for (x, y) in h[r.clone()].iter_mut().zip(&o[r.clone()]) {
+                    *x += y;
+                }
+                k::rmsnorm_f32_row(&h[r.clone()], &ffn_norm, &mut hn2[r], EPS);
+            }
+            let g = mv(4, &hn2, n);
+            let u = mv(5, &hn2, n);
+            let mut act = vec![0f32; n * D_FF];
+            if gen {
+                for ((a, gg), uu) in act.iter_mut().zip(&g).zip(&u) {
+                    *a = gelu_tanh(*gg) * uu;
+                }
+            } else {
+                k::silu_mul_f32(&g, &u, &mut act);
+            }
+            let mut dn = mv(6, &act, n);
+            if gen {
+                for row in dn.chunks_exact_mut(D_MODEL) {
+                    let src = row.to_vec();
+                    k::rmsnorm_f32_row(&src, &post_ffn_norm, row, EPS);
                 }
             }
-        }
-        let mut attn = vec![0f32; n * d_q];
-        k::gqa_attention_flash_prefill_capped_windowed(
-            &q, &kc, &vc, &mut attn, N_HEADS, N_KV, HEAD_DIM, MAX_CTX, base, n, window, softcap,
-        );
-        let o = mv(3, &attn, n);
-        let mut h = hidden0.to_vec();
-        let mut hn2 = vec![0f32; n * D_MODEL];
-        for t in 0..n {
-            let r = t * D_MODEL..(t + 1) * D_MODEL;
-            for (x, y) in h[r.clone()].iter_mut().zip(&o[r.clone()]) {
+            for (x, y) in h.iter_mut().zip(&dn) {
                 *x += y;
             }
-            k::rmsnorm_f32_row(&h[r.clone()], &ffn_norm, &mut hn2[r], EPS);
-        }
-        let g = mv(4, &hn2, n);
-        let u = mv(5, &hn2, n);
-        let mut act = vec![0f32; n * D_FF];
-        k::silu_mul_f32(&g, &u, &mut act);
-        let dn = mv(6, &act, n);
-        for (x, y) in h.iter_mut().zip(&dn) {
-            *x += y;
-        }
-        (h, kk, vv)
-    };
+            (h, kk, vv)
+        };
     // ---- device: weights + mirrors once ----
     let alloc = (|| -> sk::Result<_> {
         let mut bufs = Vec::with_capacity(7);
@@ -4278,6 +4982,36 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
             return;
         }
     };
+    // q / k stored INTERLEAVED (rows, biases, head norms, the K history) for the
+    // `rope_interleaved` check below.
+    let row_bytes = |i: usize| {
+        let l = layout(specs[i].0);
+        specs[i].2 / l.block_elems * l.block_bytes
+    };
+    let (wq_il, wk_il) = (
+        rope_il_perm(&wbytes[0], row_bytes(0), HEAD_DIM),
+        rope_il_perm(&wbytes[1], row_bytes(1), HEAD_DIM),
+    );
+    let (b_q_il, b_k_il) = (
+        rope_il_perm(&b_q, 1, HEAD_DIM),
+        rope_il_perm(&b_k, 1, HEAD_DIM),
+    );
+    let (q_norm_il, k_norm_il) = (
+        rope_il_perm(&q_norm, 1, HEAD_DIM),
+        rope_il_perm(&k_norm, 1, HEAD_DIM),
+    );
+    let k_hist_il = rope_il_perm(&k_hist, 1, HEAD_DIM);
+    let alloc_il = (|| -> sk::Result<_> {
+        let mut q = sk::SyclSharedBuffer::<u8>::alloc(stream, wq_il.len())?;
+        q.as_mut_slice().copy_from_slice(&wq_il);
+        let mut k = sk::SyclSharedBuffer::<u8>::alloc(stream, wk_il.len())?;
+        k.as_mut_slice().copy_from_slice(&wk_il);
+        Ok((q, k))
+    })();
+    let Ok((wqb_il, wkb_il)) = alloc_il else {
+        emit(name, "KERNEL_ERR", "usm-alloc-failed");
+        return;
+    };
     let bw = |i: usize| sk::BlockWeight {
         ptr: bufs[i].as_ptr() as *const c_void,
         kind: code(specs[i].0),
@@ -4292,12 +5026,40 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
         down: bw(6),
         d_ff: D_FF as u32,
     };
+    let weights_il = sk::PrefillBlockWeights {
+        q: sk::BlockWeight {
+            ptr: wqb_il.as_ptr() as *const c_void,
+            kind: code(specs[0].0),
+        },
+        k: sk::BlockWeight {
+            ptr: wkb_il.as_ptr() as *const c_void,
+            kind: code(specs[1].0),
+        },
+        ..weights
+    };
     let extras = sk::DecodeBlockExtras {
         q_norm: q_norm.as_ptr(),
         k_norm: k_norm.as_ptr(),
         b_q: b_q.as_ptr(),
         b_k: b_k.as_ptr(),
         b_v: b_v.as_ptr(),
+        rope_interleaved: false,
+        ..Default::default()
+    };
+    let extras_il = sk::DecodeBlockExtras {
+        q_norm: q_norm_il.as_ptr(),
+        k_norm: k_norm_il.as_ptr(),
+        b_q: b_q_il.as_ptr(),
+        b_k: b_k_il.as_ptr(),
+        b_v: b_v.as_ptr(),
+        rope_interleaved: true,
+        ..Default::default()
+    };
+    let extras_gen = sk::DecodeBlockExtras {
+        post_attn_norm: post_attn_norm.as_ptr(),
+        post_ffn_norm: post_ffn_norm.as_ptr(),
+        gelu: true,
+        ..extras
     };
     let (kmir_p, vmir_p) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
     // (chunk, flags): `(base, n, window, softcap)` + (residual resident, keep it).
@@ -4306,11 +5068,17 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
         k: kc.as_mut_ptr(),
         v: vc.as_mut_ptr(),
     };
-    let call = |hidden: &mut [f32],
-                host: sk::HostKvPtr,
-                (base, n, window, softcap): Chunk,
-                (resident, keep): (bool, bool),
-                w8: bool| {
+    let call_il = |hidden: &mut [f32],
+                   host: sk::HostKvPtr,
+                   (base, n, window, softcap): Chunk,
+                   (resident, keep): (bool, bool),
+                   w8: bool,
+                   ex: sk::DecodeBlockExtras| {
+        let w = if ex.rope_interleaved {
+            &weights_il
+        } else {
+            &weights
+        };
         // SAFETY: the weights and mirrors are USM on `stream`, sized to the shapes;
         // norms / inv_freq / extras / `hidden` (n·D_MODEL) / caches (N_KV·MAX_CTX·
         // HEAD_DIM elements, live across the call) are host slices of their sizes;
@@ -4318,11 +5086,11 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
         unsafe {
             sk::prefill_block_usm_raw(
                 stream,
-                &weights,
+                w,
                 attn_norm.as_ptr(),
                 ffn_norm.as_ptr(),
                 inv_freq.as_ptr(),
-                extras,
+                ex,
                 hidden.as_mut_ptr(),
                 host,
                 kmir_p,
@@ -4345,6 +5113,10 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
             )
         }
     };
+    let call =
+        |hidden: &mut [f32], host: sk::HostKvPtr, chunk: Chunk, flags: (bool, bool), w8: bool| {
+            call_il(hidden, host, chunk, flags, w8, extras)
+        };
     // The 64-token tile with a partial tile, a chunk at position 0 on the 32-token tile,
     // the SWA window, and the soft-cap on the 16-token tile.
     let cases: [Chunk; 4] = [
@@ -4368,7 +5140,7 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
         let (base, n, window, softcap) = case;
         let mut hrng = XorShift(0xDEC0DE ^ (n as u32 * 977 + base as u32));
         let hidden0: Vec<f32> = (0..n * D_MODEL).map(|_| hrng.f32_pm(0.6)).collect();
-        let (h_ref, k_ref, v_ref) = reference(&hidden0, base, n, window as usize, softcap);
+        let (h_ref, k_ref, v_ref) = reference(&hidden0, base, n, window as usize, softcap, false);
         if !h_ref.iter().all(|v| v.is_finite()) {
             emit(name, "SKIP", "cpu-reference-nonfinite");
             return;
@@ -4512,6 +5284,108 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
             _ => any_decline = true,
         }
     }
+    // INTERLEAVED RoPE: the chunk's host K rows of the interleaved layer are the
+    // half-split one's, permuted, bit for bit; the residual matches to float order.
+    let mut il_k_exact = true;
+    let mut il_err = 0f64;
+    if kernel_err.is_none() && !any_decline {
+        let chunk: Chunk = (5, 37, 0, 0.0);
+        let mut hrng = XorShift(0x0001_1EAF);
+        let hidden0: Vec<f32> = (0..chunk.1 * D_MODEL).map(|_| hrng.f32_pm(0.6)).collect();
+        let mut run = |il: bool| -> sk::Result<Option<(Vec<f32>, Vec<f32>)>> {
+            kmir.as_mut_slice()
+                .copy_from_slice(if il { &k_hist_il } else { &k_hist });
+            vmir.as_mut_slice().copy_from_slice(&v_hist);
+            let mut h = hidden0.clone();
+            let mut kc = vec![0f32; hist_elems];
+            let mut vc = vec![0f32; hist_elems];
+            let host = f32_host(&mut kc, &mut vc);
+            let ex = if il { extras_il } else { extras };
+            if !call_il(&mut h, host, chunk, (false, false), w8a8, ex)? {
+                return Ok(None);
+            }
+            // The chunk's rows only (the rest of the host cache is never written).
+            let mut rows = Vec::with_capacity(N_KV * chunk.1 * HEAD_DIM);
+            for hh in 0..N_KV {
+                let r = (hh * MAX_CTX + chunk.0) * HEAD_DIM;
+                rows.extend_from_slice(&kc[r..r + chunk.1 * HEAD_DIM]);
+            }
+            Ok(Some((h, rows)))
+        };
+        match (run(false), run(true)) {
+            (Ok(Some((h_hs, k_hs))), Ok(Some((h_il, k_il)))) => {
+                il_k_exact = rope_il_perm(&k_hs, 1, HEAD_DIM)
+                    .iter()
+                    .zip(&k_il)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                let delta = |h: &[f32]| -> Vec<f32> {
+                    h.iter().zip(&hidden0).map(|(a, b)| a - b).collect()
+                };
+                il_err = scale_err(&delta(&h_il), &delta(&h_hs));
+            }
+            (Err(e), _) | (_, Err(e)) => kernel_err = Some(format!("{e}")),
+            _ => any_decline = true,
+        }
+    }
+    // W8A8: the permuted attention output can round an activation the other way.
+    let il_ok = il_k_exact && il_err < if w8a8 { 2e-2 } else { 1e-4 };
+    // The generic per-layer forward's layer (sandwich norms + GeGLU) with NO host K/V
+    // (`HostKvPtr::None`: its K/V live in the mirror alone): the residual vs the CPU
+    // reference, and the chunk's mirror rows vs its K / V rows rounded to f16.
+    let mut gen_cos = 1.0f64;
+    let mut gen_err = 0.0f64;
+    let mut gen_kv_cos = 1.0f64;
+    if kernel_err.is_none() && !any_decline {
+        let chunk: Chunk = (5, 37, 7, 0.0);
+        let (base, n) = (chunk.0, chunk.1);
+        let mut hrng = XorShift(0x0006_E0E0);
+        let hidden0: Vec<f32> = (0..n * D_MODEL).map(|_| hrng.f32_pm(0.6)).collect();
+        let (h_ref, k_ref, v_ref) = reference(&hidden0, base, n, chunk.2 as usize, 0.0, true);
+        kmir.as_mut_slice().copy_from_slice(&k_hist);
+        vmir.as_mut_slice().copy_from_slice(&v_hist);
+        let mut h = hidden0.clone();
+        match call_il(
+            &mut h,
+            sk::HostKvPtr::None,
+            chunk,
+            (false, false),
+            w8a8,
+            extras_gen,
+        ) {
+            Ok(true) => {
+                let delta = |h: &[f32]| -> Vec<f32> {
+                    h.iter().zip(&hidden0).map(|(a, b)| a - b).collect()
+                };
+                let (gd, cd) = (delta(&h), delta(&h_ref));
+                gen_cos = compare(&gd, &cd).0;
+                gen_err = scale_err(&gd, &cd);
+                let mirror_rows = |m: &[u16]| -> Vec<f32> {
+                    let mut out = vec![0f32; n * d_kv];
+                    for t in 0..n {
+                        for hh in 0..N_KV {
+                            let src = (hh * MAX_CTX + base + t) * HEAD_DIM;
+                            let dst = t * d_kv + hh * HEAD_DIM;
+                            for e in 0..HEAD_DIM {
+                                out[dst + e] = half::f16::from_bits(m[src + e]).to_f32();
+                            }
+                        }
+                    }
+                    out
+                };
+                let rnd = |x: &[f32]| -> Vec<f32> { x.iter().map(|&v| f16r(v)).collect() };
+                let kcs = compare(&mirror_rows(kmir.as_mut_slice()), &rnd(&k_ref)).0;
+                let vcs = compare(&mirror_rows(vmir.as_mut_slice()), &rnd(&v_ref)).0;
+                gen_kv_cos = kcs.min(vcs);
+            }
+            Ok(false) => any_decline = true,
+            Err(e) => kernel_err = Some(format!("{e}")),
+        }
+    }
+    let gen_ok = if w8a8 {
+        gen_cos > 0.9999 && gen_err < 2e-2
+    } else {
+        gen_cos > 0.995 && gen_err < 2e-3
+    } && gen_kv_cos > 0.9999;
     // W8A8 perf: a 128-token chunk at position 0, the f32 GEMMs vs W8A8, alternating,
     // best of five each (the call's host staging and wait are the same in both).
     let mut speed = String::new();
@@ -4556,7 +5430,7 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
     } else if any_decline {
         emit(name, "SKIP", &format!("block-declined ms={ms}"));
     } else {
-        let verdict = if !(ok_all && resident_exact && f16_host_exact) {
+        let verdict = if !(ok_all && resident_exact && f16_host_exact && il_ok && gen_ok) {
             "MISCOMPUTE"
         } else if !faster {
             "SLOW"
@@ -4569,7 +5443,9 @@ fn probe_prefill_block(stream: &sk::SyclStream, name: &str, started: Instant, w8
             &format!(
                 "cos={worst_cos:.6} scale_err={worst_nerr:.2e} max_rel={worst_rel:.4} \
                  kv_cos={kv_cos:.6} kv_rel={kv_rel:.4} resident_exact={resident_exact} \
-                 f16_host_exact={f16_host_exact} (n37+n20@0+swa7+cap50@n9){speed} ms={ms}"
+                 f16_host_exact={f16_host_exact} il_k_exact={il_k_exact} il_err={il_err:.1e} \
+                 gen_cos={gen_cos:.6} gen_err={gen_err:.1e} gen_kv_cos={gen_kv_cos:.6} \
+                 (n37+n20@0+swa7+cap50@n9+il+gen){speed} ms={ms}"
             ),
         );
     }
@@ -6216,12 +7092,17 @@ fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static 
         "iq2_s" => ck::CudaPackedKind::Iq2_S,
         "iq1_s" => ck::CudaPackedKind::Iq1_S,
         "iq1_m" => ck::CudaPackedKind::Iq1_M,
+        "nvfp4g" => ck::CudaPackedKind::Nvfp4Ggml,
         _ => ck::CudaPackedKind::Q2_K,
     };
     let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
         return ("SKIP", "no generic MMVQ format".into());
     };
-    let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+    let layout = if dt == "nvfp4g" {
+        &NVFP4G_LAYOUT
+    } else {
+        LAYOUTS.iter().find(|l| l.name == dt).expect("layout")
+    };
     let q4k = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
     let w8 = |on: bool| ck::set_gen_w8a8_mask(if on { 1 << fmt_bit } else { 0 });
 
@@ -6374,6 +7255,53 @@ fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static 
             return (
                 "MISCOMPUTE",
                 format!("@{fk} vs the per-128 W8A8 reference: cos={cos:.6} max_rel={max_rel:.4}"),
+            );
+        }
+        worst = (worst.0.min(cos), worst.1.max(max_rel));
+    }
+    // Type-40 NVFP4 has no raw-block GEMM: its batched (prefill) matvec runs the same body a
+    // token a grid row (rsl_gen_try_batched). 5 tokens of a 193 x 2560 matrix, each graded
+    // against its own per-128 W8A8 reference.
+    if dt == "nvfp4g" {
+        const BM: usize = 193;
+        const BK: usize = 2560;
+        const BN: usize = 5;
+        let w = gen_quant_bytes(layout, BM, BK, 0xB40B);
+        let xs: Vec<f32> = (0..BN).flat_map(|t| gen_x(BK, 0xB410 + t as u32)).collect();
+        let mut cpu = vec![0f32; BN * BM];
+        for t in 0..BN {
+            let xr = int8_act_roundtrip_by(&xs[t * BK..(t + 1) * BK], 128);
+            cpu_matvec_for(dt)(&w, &xr, &mut cpu[t * BM..(t + 1) * BM], BM, BK);
+        }
+        let (Some(wb), Some(xb), Some(mut ob)) = (
+            ck::CudaDeviceBuffer::from_host(stream, &w),
+            cu_upload_f32(stream, &xs),
+            ck::CudaDeviceBuffer::alloc(stream, BN * BM * 4),
+        ) else {
+            return ("KERNEL_ERR", "device-alloc-failed (batched)".into());
+        };
+        // SAFETY: wb holds (BM, BK) type-40 bytes, xb BN x BK f32s, ob BN x BM f32s.
+        let r = unsafe {
+            ck::launch_packed_matvec_batched(
+                stream,
+                kind,
+                wb.as_ptr(),
+                xb.as_ptr() as *const f32,
+                ob.as_mut_ptr() as *mut f32,
+                BM,
+                BK,
+                BN,
+            )
+        };
+        if let Err(e) = r {
+            return ("KERNEL_ERR", format!("batched: {e}"));
+        }
+        let gpu = cu_download_f32(&ob, BN * BM);
+        let (cos, max_rel) = compare(&gpu, &cpu);
+        if !(cos > 0.999 && max_rel < 0.05) {
+            return (
+                "MISCOMPUTE",
+                format!("batched x{BN} vs the per-128 W8A8 reference: cos={cos:.6} max_rel={max_rel:.4}"),
             );
         }
         worst = (worst.0.min(cos), worst.1.max(max_rel));
@@ -8865,6 +9793,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ("iq2_s", 12),
             ("iq1_s", 13),
             ("iq1_m", 14),
+            ("nvfp4g", 15),
         ] {
             let name = format!("{}{dt}", rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX);
             if !ck::gen_mmvq_on() || std::env::var_os("RUSTLLAMA_QX_W8A8").is_some() {
@@ -13887,16 +14816,18 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         }
     }
 
-    // ---- P17: Gated-DeltaNet chunked-prefill recurrence (write-blind) ----
-    // Same construction as the SYCL `ssm:delta_net` probe: head-major packed
-    // inputs (q/k L2-normed per token), CPU chunked reference per head, graded
-    // against the CUDA kernel's per-token output AND the final recurrent state
-    // (concatenated). Validated on the pod; the dispatch gate reads this verdict.
+    // ---- P17: Gated-DeltaNet chunked-prefill recurrence ----
+    // The SYCL `ssm:delta_net` probe's construction: head-major packed inputs (q/k
+    // L2-normed per token), CPU chunked reference per head, graded against the CUDA
+    // kernel's per-token output AND the final recurrent state (concatenated). The CUDA
+    // kernel is the hybrid forward's chunked delta rule (its PRE form; key dims 64 / 128,
+    // value dims a multiple of 32, its own 32-row chunks); the dispatch gate reads this
+    // verdict.
     {
         const H: usize = 4;
-        const T: usize = 40;
-        const QK: usize = 16;
-        const VD: usize = 24;
+        const T: usize = 100;
+        const QK: usize = 64;
+        const VD: usize = 64;
         const L0: usize = 8;
         let mut q = gen_x(H * T * QK, 71);
         let mut kk = gen_x(H * T * QK, 72);
@@ -15235,10 +16166,102 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
         // The 512-wide f16-mirror attention (Gemma 4's global layers): the GQA-shared kernel
         // over prefill rows, and its split-KV decode (device position, last-block combine),
-        // vs the CPU flash prefill on the same f16-rounded K/V.
+        // vs the CPU flash prefill on the same f16-rounded K/V (attn:rows_f16_wide, the
+        // tensor-core prefill held off); then the tensor-core prefill (attn:rows_f16_wide_tc):
+        // fp16 Q and P, graded like attn:prefill_tc_f16kv, AND timed against the CUDA-core
+        // kernel at a 512-token prefill.
         {
             // (n_heads, n_kv_heads, kv_base, n_new, window, softcap, decode)
-            let cases: [(usize, usize, usize, usize, i32, f32, bool); 8] = [
+            type WideCase = (usize, usize, usize, usize, i32, f32, bool);
+            let (hd, max_ctx) = (512usize, 768usize);
+            let mut err: Option<String> = None;
+            if !ck::ensure_decode_attn_scratch(&stream, 8, hd) {
+                err = Some("decode scratch".to_string());
+            }
+            let to_f16 = |x: &[f32]| -> Vec<u8> {
+                x.iter()
+                    .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                    .collect()
+            };
+            // One case: (cos, max_rel) vs the CPU reference, and the launch's wall time over
+            // `iters` repeats (0: none timed).
+            let wide_case =
+                |ci: usize, c: WideCase, iters: u32| -> Result<(f64, f64, f64), String> {
+                    let (nh, nkv, base, nn, win, cap, dec) = c;
+                    let qv: Vec<f32> = gen_x(nn * nh * hd, 201 + ci as u32)
+                        .iter()
+                        .map(|x| x * 3.0)
+                        .collect();
+                    let kf: Vec<f32> = gen_x(nkv * max_ctx * hd, 203 + ci as u32)
+                        .iter()
+                        .map(|&x| half::f16::from_f32(x).to_f32())
+                        .collect();
+                    let vf: Vec<f32> = gen_x(nkv * max_ctx * hd, 207 + ci as u32)
+                        .iter()
+                        .map(|&x| half::f16::from_f32(x).to_f32())
+                        .collect();
+                    let mut cpu = vec![0f32; nn * nh * hd];
+                    k::gqa_attention_flash_prefill_capped_windowed(
+                        &qv,
+                        &kf,
+                        &vf,
+                        &mut cpu,
+                        nh,
+                        nkv,
+                        hd,
+                        max_ctx,
+                        base,
+                        nn,
+                        win as usize,
+                        cap,
+                    );
+                    let (Some(qb), Some(kb), Some(vb), Some(mut ob), Some(pb)) = (
+                        cu_upload_f32(&stream, &qv),
+                        ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&kf)),
+                        ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&vf)),
+                        ck::CudaDeviceBuffer::alloc(&stream, nn * nh * hd * 4),
+                        cu_upload_i32(&stream, &[base as i32]),
+                    ) else {
+                        return Err("alloc".to_string());
+                    };
+                    // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device, the
+                    // position one int; base + nn <= max_ctx.
+                    let launch = |ob: &mut ck::CudaDeviceBuffer| unsafe {
+                        ck::flash_attn_rows_f16(
+                            &stream,
+                            qb.as_ptr() as *const f32,
+                            kb.as_ptr() as *const std::ffi::c_void,
+                            vb.as_ptr() as *const std::ffi::c_void,
+                            ob.as_mut_ptr() as *mut f32,
+                            nh,
+                            nkv,
+                            hd,
+                            max_ctx,
+                            if dec {
+                                pb.as_ptr() as *const i32
+                            } else {
+                                std::ptr::null()
+                            },
+                            if dec { 0 } else { base },
+                            nn,
+                            win,
+                            cap,
+                        )
+                    };
+                    launch(&mut ob).map_err(|e| format!("case {ci}: {e}"))?;
+                    let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
+                    let mut ms = 0.0;
+                    if iters > 0 {
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            launch(&mut ob).map_err(|e| format!("case {ci}: {e}"))?;
+                        }
+                        let _ = cu_download_f32(&ob, 1);
+                        ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    }
+                    Ok((cos, max_rel, ms))
+                };
+            let cases: [WideCase; 8] = [
                 (8, 1, 0, 77, 0, 0.0, false),
                 (8, 1, 150, 40, 64, 30.0, false),
                 (4, 2, 3, 50, 0, 0.0, false),
@@ -15248,93 +16271,23 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 (4, 2, 300, 1, 0, 0.0, true),
                 (8, 1, 5, 1, 0, 0.0, true),
             ];
-            let (hd, max_ctx) = (512usize, 768usize);
+            ck::set_attn_wide_tc(Some(false));
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
-            let mut err: Option<String> = None;
-            if !ck::ensure_decode_attn_scratch(&stream, 8, hd) {
-                err = Some("decode scratch".to_string());
-            }
-            for (ci, &(nh, nkv, base, nn, win, cap, dec)) in cases.iter().enumerate() {
+            for (ci, &c) in cases.iter().enumerate() {
                 if err.is_some() {
                     break;
                 }
-                let qv: Vec<f32> = gen_x(nn * nh * hd, 201 + ci as u32)
-                    .iter()
-                    .map(|x| x * 3.0)
-                    .collect();
-                let kf: Vec<f32> = gen_x(nkv * max_ctx * hd, 203 + ci as u32)
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_f32())
-                    .collect();
-                let vf: Vec<f32> = gen_x(nkv * max_ctx * hd, 207 + ci as u32)
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_f32())
-                    .collect();
-                let to_f16 = |x: &[f32]| -> Vec<u8> {
-                    x.iter()
-                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-                        .collect()
-                };
-                let mut cpu = vec![0f32; nn * nh * hd];
-                k::gqa_attention_flash_prefill_capped_windowed(
-                    &qv,
-                    &kf,
-                    &vf,
-                    &mut cpu,
-                    nh,
-                    nkv,
-                    hd,
-                    max_ctx,
-                    base,
-                    nn,
-                    win as usize,
-                    cap,
-                );
-                let (Some(qb), Some(kb), Some(vb), Some(mut ob), Some(pb)) = (
-                    cu_upload_f32(&stream, &qv),
-                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&kf)),
-                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&vf)),
-                    ck::CudaDeviceBuffer::alloc(&stream, nn * nh * hd * 4),
-                    cu_upload_i32(&stream, &[base as i32]),
-                ) else {
-                    err = Some("alloc".to_string());
-                    break;
-                };
-                // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device, the
-                // position one int; base + nn <= max_ctx.
-                let res = unsafe {
-                    ck::flash_attn_rows_f16(
-                        &stream,
-                        qb.as_ptr() as *const f32,
-                        kb.as_ptr() as *const std::ffi::c_void,
-                        vb.as_ptr() as *const std::ffi::c_void,
-                        ob.as_mut_ptr() as *mut f32,
-                        nh,
-                        nkv,
-                        hd,
-                        max_ctx,
-                        if dec {
-                            pb.as_ptr() as *const i32
-                        } else {
-                            std::ptr::null()
-                        },
-                        if dec { 0 } else { base },
-                        nn,
-                        win,
-                        cap,
-                    )
-                };
-                if let Err(e) = res {
-                    err = Some(format!("case {ci}: {e}"));
-                    break;
+                match wide_case(ci, c, 0) {
+                    Ok((cos, rel, _)) => {
+                        worst_cos = worst_cos.min(cos);
+                        worst_rel = worst_rel.max(rel);
+                    }
+                    Err(e) => err = Some(e),
                 }
-                let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
-                worst_cos = worst_cos.min(cos);
-                worst_rel = worst_rel.max(max_rel);
             }
-            match err {
+            match &err {
                 Some(e) => {
-                    cu_emit("attn:rows_f16_wide", "KERNEL_ERR", &e);
+                    cu_emit("attn:rows_f16_wide", "KERNEL_ERR", e);
                     *counts.entry("KERNEL_ERR").or_default() += 1;
                 }
                 None => {
@@ -15352,6 +16305,268 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             "cos={worst_cos:.7} max_rel={worst_rel:.2e} (hd 512, gqa 8/2/2; prefill, swa64, cap; split decode)"
                         ),
                     );
+                }
+            }
+            if err.is_none() {
+                // The tensor-core prefill: the prefill cases above, a group of 3 (pad rows),
+                // one of 32 (one position a block) and a long prefix.
+                let tc_cases: [WideCase; 7] = [
+                    cases[0],
+                    cases[1],
+                    cases[2],
+                    cases[3],
+                    (6, 2, 10, 45, 0, 0.0, false),
+                    (32, 1, 0, 19, 0, 20.0, false),
+                    (8, 1, 300, 200, 100, 0.0, false),
+                ];
+                ck::set_attn_wide_tc(Some(true));
+                let (mut tc_cos, mut tc_rel) = (1.0f64, 0.0f64);
+                for (ci, &c) in tc_cases.iter().enumerate() {
+                    match wide_case(ci, c, 0) {
+                        Ok((cos, rel, _)) => {
+                            tc_cos = tc_cos.min(cos);
+                            tc_rel = tc_rel.max(rel);
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                // Timing: Gemma 4 E2B's global layer at 512 tokens, each kernel.
+                let big: WideCase = (8, 1, 0, 512, 0, 0.0, false);
+                let mut times = (0.0f64, 0.0f64);
+                if err.is_none() && tc_cos > 0.999 {
+                    let tc = wide_case(100, big, 10);
+                    ck::set_attn_wide_tc(Some(false));
+                    let cc = wide_case(100, big, 10);
+                    match (tc, cc) {
+                        (Ok((cos, rel, t1)), Ok((_, _, t0))) => {
+                            tc_cos = tc_cos.min(cos);
+                            tc_rel = tc_rel.max(rel);
+                            times = (t1, t0);
+                        }
+                        (Err(e), _) | (_, Err(e)) => err = Some(e),
+                    }
+                }
+                match err {
+                    Some(e) => {
+                        cu_emit("attn:rows_f16_wide_tc", "KERNEL_ERR", &e);
+                        *counts.entry("KERNEL_ERR").or_default() += 1;
+                    }
+                    None => {
+                        let key: &'static str = if tc_cos <= 0.999 {
+                            "MISCOMPUTE"
+                        } else if times.0 < times.1 {
+                            "OK"
+                        } else {
+                            "SLOW"
+                        };
+                        *counts.entry(key).or_default() += 1;
+                        cu_emit(
+                            rustllama_tuner::VERDICT_ATTN_WIDE_TC,
+                            key,
+                            &format!(
+                                "cos={tc_cos:.6} max_rel={tc_rel:.2e} (hd 512, gqa 8/2/2/3/32, swa, cap); 512 tokens {:.3} ms vs {:.3} ms CUDA cores",
+                                times.0, times.1
+                            ),
+                        );
+                    }
+                }
+            }
+            ck::set_attn_wide_tc(None);
+        }
+
+        // The hybrid forward's per-row delta rule as a state column a thread (hyb:delta_col)
+        // and the chunked form (hyb:delta_chunked) vs the multi-warp per-row kernel on the
+        // same device inputs — every output row and the final state (only the float
+        // summation order differs) — then all three timed at Qwen 3.5 4B's shape over 512
+        // rows. The chunked form must beat the faster per-row kernel.
+        {
+            // (rows, v heads, key heads, key dim, value dim)
+            type DrCase = (usize, usize, usize, usize, usize);
+            // mode 0: the multi-warp kernel, 1: the column kernel, 2: chunked
+            let dr_run = |c: DrCase,
+                          seed: u32,
+                          mode: u8,
+                          iters: u32|
+             -> Result<(Vec<f32>, Vec<f32>, f64), String> {
+                let (n, n_v, n_qk, qk, vd) = c;
+                let cw = 2 * n_qk * qk + n_v * vd;
+                let qkv: Vec<f32> = gen_x(n * cw, seed).iter().map(|x| x * 2.0).collect();
+                let al = gen_x(n * n_v, seed + 1);
+                let be: Vec<f32> = gen_x(n * n_v, seed + 2).iter().map(|x| x * 4.0).collect();
+                // decays from ~0.95 to ~0.02 a row (-exp(A_log) times softplus)
+                let ssm_a: Vec<f32> = gen_x(n_v, seed + 3)
+                    .iter()
+                    .map(|x| -(0.05 + 2.8 * (x + 0.7)))
+                    .collect();
+                let dt = gen_x(n_v, seed + 4);
+                let st0: Vec<f32> = gen_x(n_v * qk * vd, seed + 5)
+                    .iter()
+                    .map(|x| x * 0.3)
+                    .collect();
+                let scr_n = ck::hyb_delta_chunk_floats(n, n_v, qk).max(1);
+                let (
+                    Some(qb),
+                    Some(ab),
+                    Some(bb),
+                    Some(sab),
+                    Some(dtb),
+                    Some(mut sb),
+                    Some(mut ob),
+                    Some(mut scr),
+                ) = (
+                    cu_upload_f32(&stream, &qkv),
+                    cu_upload_f32(&stream, &al),
+                    cu_upload_f32(&stream, &be),
+                    cu_upload_f32(&stream, &ssm_a),
+                    cu_upload_f32(&stream, &dt),
+                    cu_upload_f32(&stream, &st0),
+                    ck::CudaDeviceBuffer::alloc(&stream, n * n_v * vd * 4),
+                    ck::CudaDeviceBuffer::alloc(&stream, scr_n * 4),
+                )
+                else {
+                    return Err("alloc".to_string());
+                };
+                ck::set_hyb_delta_chunk(Some(mode == 2));
+                ck::set_hyb_delta_col(Some(mode == 1));
+                // SAFETY: every pointer is a device buffer of the sizes the call reads /
+                // writes (qkv n x cw, alpha / beta n x n_v, state n_v x qk x vd, o n x n_v x
+                // vd, scr_n floats of scratch).
+                let mut launch = |sb: &mut ck::CudaDeviceBuffer, ob: &mut ck::CudaDeviceBuffer| unsafe {
+                    ck::hyb_delta_rule(
+                        &stream,
+                        qb.as_ptr() as *const f32,
+                        ab.as_ptr() as *const f32,
+                        bb.as_ptr() as *const f32,
+                        sab.as_ptr() as *const f32,
+                        dtb.as_ptr() as *const f32,
+                        sb.as_mut_ptr() as *mut f32,
+                        ob.as_mut_ptr() as *mut f32,
+                        n,
+                        n_v,
+                        n_qk,
+                        qk,
+                        cw,
+                        vd,
+                        scr.as_mut_ptr() as *mut f32,
+                        scr_n,
+                    )
+                    .map_err(|e| format!("{e}"))
+                };
+                let r = launch(&mut sb, &mut ob);
+                let out = (
+                    cu_download_f32(&ob, n * n_v * vd),
+                    cu_download_f32(&sb, n_v * qk * vd),
+                );
+                let mut ms = 0.0;
+                if r.is_ok() && iters > 0 {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        if let Err(e) = launch(&mut sb, &mut ob) {
+                            ck::set_hyb_delta_chunk(None);
+                            ck::set_hyb_delta_col(None);
+                            return Err(e);
+                        }
+                    }
+                    let _ = cu_download_f32(&ob, 1);
+                    ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                }
+                ck::set_hyb_delta_chunk(None);
+                ck::set_hyb_delta_col(None);
+                r?;
+                Ok((out.0, out.1, ms))
+            };
+            let cases: [(DrCase, u32); 3] = [
+                ((200, 4, 2, 128, 64), 301),
+                ((77, 6, 3, 64, 32), 311),
+                ((512, 32, 16, 128, 128), 321),
+            ];
+            // Per form (column, chunked): (o cos, o err, state cos, state err), and the
+            // 512-row times of the three forms.
+            let mut stats = [(1.0f64, 0.0f64, 1.0f64, 0.0f64); 2];
+            let mut times = [0.0f64; 3];
+            let mut err: Option<String> = None;
+            'cases: for (ci, &(c, seed)) in cases.iter().enumerate() {
+                let iters = if ci == 2 { 10 } else { 0 };
+                let (o0, s0, t0) = match dr_run(c, seed, 0, iters) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        err = Some(format!("case {ci}: {e}"));
+                        break;
+                    }
+                };
+                if ci == 2 {
+                    times[0] = t0;
+                }
+                for (fi, mode) in [1u8, 2].into_iter().enumerate() {
+                    match dr_run(c, seed, mode, iters) {
+                        Ok((o1, s1, t1)) => {
+                            let st = &mut stats[fi];
+                            st.0 = st.0.min(compare(&o1, &o0).0);
+                            st.1 = st.1.max(scale_err(&o1, &o0));
+                            st.2 = st.2.min(compare(&s1, &s0).0);
+                            st.3 = st.3.max(scale_err(&s1, &s0));
+                            if ci == 2 {
+                                times[mode as usize] = t1;
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(format!("case {ci} mode {mode}: {e}"));
+                            break 'cases;
+                        }
+                    }
+                }
+            }
+            let names = [
+                rustllama_tuner::VERDICT_HYB_DELTA_COL,
+                rustllama_tuner::VERDICT_HYB_DELTA_CHUNKED,
+            ];
+            match err {
+                Some(e) => {
+                    for v in names {
+                        cu_emit(v, "KERNEL_ERR", &e);
+                        *counts.entry("KERNEL_ERR").or_default() += 1;
+                    }
+                }
+                None => {
+                    let ok = |st: &(f64, f64, f64, f64)| {
+                        st.0 > 0.99999 && st.2 > 0.99999 && st.1 < 1e-4 && st.3 < 1e-4
+                    };
+                    let col_ok = ok(&stats[0]);
+                    // The per-row kernel the forward runs: the column kernel where it passes
+                    // and is faster.
+                    let col_on = col_ok && times[1] < times[0];
+                    let per_row = if col_on { times[1] } else { times[0] };
+                    for (fi, v) in names.into_iter().enumerate() {
+                        let st = &stats[fi];
+                        let (t, base) = if fi == 0 {
+                            (times[1], times[0])
+                        } else {
+                            (times[2], per_row)
+                        };
+                        let key: &'static str = if !ok(st) {
+                            "MISCOMPUTE"
+                        } else if t < base {
+                            "OK"
+                        } else {
+                            "SLOW"
+                        };
+                        *counts.entry(key).or_default() += 1;
+                        cu_emit(
+                            v,
+                            key,
+                            &format!(
+                                "o cos={:.7} err={:.1e}, state cos={:.7} err={:.1e} (n 200/77/512, qk 128/64, tail chunks); 512 rows x 32 heads {t:.3} ms vs {base:.3} ms {}",
+                                st.0,
+                                st.1,
+                                st.2,
+                                st.3,
+                                if fi == 0 { "multi-warp" } else { "per row" }
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -20017,6 +21232,19 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         vcache[idx] = v_ref[h * HEAD_DIM + d];
                     }
                 }
+                // The llama-style layer runs in that family's stored layout: its q / k rows
+                // and the K history INTERLEAVED (2i + j for half-split j·hd/2 + i), rotated
+                // as such (`rope_interleaved`). The reference stays half-split: the residual
+                // is the same to float order (the attention's dots over permuted dims).
+                let il = !qwen;
+                let il_rows = |w: &[u8], i: usize| {
+                    if il {
+                        let row = D_MODEL / lay(i).block_elems * lay(i).block_bytes;
+                        rope_il_perm(w, row, HEAD_DIM)
+                    } else {
+                        w.to_vec()
+                    }
+                };
                 // Allocate device weights + the F32 KV mirror ONCE. q_ref/k_ref/v_ref/
                 // kcache/vcache above are case-independent; the per-case loop only
                 // recomputes the attention + downstream reference and resets
@@ -20034,14 +21262,21 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     Some(mut kmir),
                     Some(mut vmir),
                 ) = (
-                    mk::MlxDeviceBuffer::from_host(&fs, &wq),
-                    mk::MlxDeviceBuffer::from_host(&fs, &wk),
+                    mk::MlxDeviceBuffer::from_host(&fs, &il_rows(&wq, 0)),
+                    mk::MlxDeviceBuffer::from_host(&fs, &il_rows(&wk, 1)),
                     mk::MlxDeviceBuffer::from_host(&fs, &wv),
                     mk::MlxDeviceBuffer::from_host(&fs, &wo),
                     mk::MlxDeviceBuffer::from_host(&fs, &wgate),
                     mk::MlxDeviceBuffer::from_host(&fs, &wup),
                     mk::MlxDeviceBuffer::from_host(&fs, &wdown),
-                    mk_upload_f32(&fs, &k_hist),
+                    mk_upload_f32(
+                        &fs,
+                        &if il {
+                            rope_il_perm(&k_hist, 1, HEAD_DIM)
+                        } else {
+                            k_hist.clone()
+                        },
+                    ),
                     mk_upload_f32(&fs, &v_hist),
                 ) {
                     // Three cases drive the ONE `attn:dev_resident_block_mlx` verdict:
@@ -20166,6 +21401,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 EPS,
                                 window as i32,
                                 softcap,
+                                il,
                             )
                         };
                         mk::set_fast_mask(saved_mask);
@@ -20224,7 +21460,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         key,
                         &format!(
                             "cos={worst_cos:.6} max_rel={worst_rel:.4} \
-                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama/qwen variants, base + \
+                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen variants, base + \
                                  fast matvecs)"
                         ),
                     );

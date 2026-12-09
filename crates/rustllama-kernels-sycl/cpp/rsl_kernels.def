@@ -202,3 +202,18 @@ EXPORTS
     rsl_sycl_gemm_bf16_xmx_f32
     ; XMX capability probe (1/0). Always exported; 0 in a non-XMX build.
     rsl_sycl_xmx_available
+    ; The hybrid (qwen35) device-resident forward's ops (llama_arch/hybrid_sycl.rs).
+    rsl_hyb_delta_floats
+    rsl_hyb_qscr_bytes
+    rsl_hyb_attn_part_floats
+    rsl_hyb_wait
+    rsl_hyb_rmsnorm_usm
+    rsl_hyb_add_usm
+    rsl_hyb_mm_usm
+    rsl_hyb_swiglu_usm
+    rsl_hyb_conv_silu_usm
+    rsl_hyb_delta_rule_usm
+    rsl_hyb_gated_rmsnorm_usm
+    rsl_hyb_attn_post_usm
+    rsl_hyb_attn_usm
+    rsl_hyb_attn_gate_usm

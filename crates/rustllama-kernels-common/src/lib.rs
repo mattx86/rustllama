@@ -46,6 +46,8 @@ pub enum PackedKind {
     Iq1_M,
     // NVIDIA FP4 (E2M1 + FP8 E4M3 per-16 scale)
     Nvfp4,
+    // GGUF type 40 NVFP4 as stored: 36-byte blocks of 64 (four E4M3 scales, four code runs)
+    Nvfp4Ggml,
     // OCP Microscaling FP4/FP6/FP8 (E8M0 shared scale, 32-elem blocks)
     Mxfp4,
     Mxfp6,
@@ -62,6 +64,7 @@ impl PackedKind {
         use PackedKind::*;
         match self {
             Nvfp4 => 16,
+            Nvfp4Ggml => 64,
             Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4_Nl | Mxfp4 | Mxfp6 | Mxfp8 => 32,
             Ptq1_0 | Pq2_0 => 128,
             Q4_K | Q6_K | Q5_K | Q2_K | Q8_K | Q3_K | Iq4_Xs | Iq2_Xxs | Iq2_Xs | Iq2_S
@@ -94,6 +97,7 @@ impl PackedKind {
             Iq1_S => (k / 256) * 50,
             Iq1_M => (k / 256) * 56,
             Nvfp4 => (k / 16) * 9,
+            Nvfp4Ggml => (k / 64) * 36,
             Mxfp4 => (k / 32) * 17,
             Mxfp6 => (k / 32) * 25,
             Mxfp8 => (k / 32) * 33,

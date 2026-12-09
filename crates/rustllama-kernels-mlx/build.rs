@@ -47,6 +47,7 @@ fn main() {
     println!("cargo:rerun-if-changed=mlx/rsl_mlx.mm");
     println!("cargo:rerun-if-changed=mlx/rsl_mlx.metal");
     println!("cargo:rerun-if-changed=mlx/rsl_mlx_fast.metal");
+    println!("cargo:rerun-if-changed=mlx/rsl_mlx_hyb.metal");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=MLX_INCLUDE_DIR");
@@ -256,42 +257,32 @@ fn build_metallib_header(out_path: &std::path::Path) {
     h.push_str(" * loads it via dispatch_data_create + [dev newLibraryWithData:]. */\n");
     push_c_array(&mut h, "rsl_mlx_metallib", &bytes);
 
-    // The fast kernels (rsl_mlx_fast.metal) go in a library of their own, and a failure
-    // to compile them is NOT fatal: they were written without a Mac, and the base
-    // kernels above cover every format. The header then carries an empty library, the
-    // .mm finds no fast pipeline, and every dispatch runs the base kernel.
-    let fast_air = out_path.join("rsl_mlx_fast.air");
-    let fast_lib = out_path.join("rsl_mlx_fast.metallib");
-    let fast_ok = try_xcrun(&[
-        "-sdk",
-        "macosx",
-        "metal",
-        &inc,
-        "-c",
-        "mlx/rsl_mlx_fast.metal",
-        "-o",
-        fast_air.to_str().expect("OUT_DIR path is valid UTF-8"),
-    ]) && try_xcrun(&[
-        "-sdk",
-        "macosx",
-        "metallib",
-        fast_air.to_str().expect("OUT_DIR path is valid UTF-8"),
-        "-o",
-        fast_lib.to_str().expect("OUT_DIR path is valid UTF-8"),
-    ]);
-    let fast_bytes = if fast_ok {
-        std::fs::read(&fast_lib).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    if fast_bytes.is_empty() {
-        println!(
-            "cargo:warning=rustllama-kernels-mlx: mlx/rsl_mlx_fast.metal did not compile; \
-             building without the fast Metal kernels (the base kernels run every format; \
-             please report the compiler output above)"
-        );
+    // The fast kernels (rsl_mlx_fast.metal) and the hybrid forward's (rsl_mlx_hyb.metal) go
+    // in libraries of their own, and a failure to compile either is NOT fatal: they were
+    // written without a Mac, and the base kernels above cover every format (the hybrid
+    // forward then stays on the host). The header then carries an empty library, the .mm
+    // finds no pipeline in it, and every dispatch runs without it.
+    for (src, name, without) in [
+        (
+            "mlx/rsl_mlx_fast.metal",
+            "rsl_mlx_fast",
+            "the fast Metal kernels (the base kernels run every format)",
+        ),
+        (
+            "mlx/rsl_mlx_hyb.metal",
+            "rsl_mlx_hyb",
+            "the hybrid forward's Metal kernels (hybrid models run on the host)",
+        ),
+    ] {
+        let bytes = optional_metallib(out_path, &inc, src, name);
+        if bytes.is_empty() {
+            println!(
+                "cargo:warning=rustllama-kernels-mlx: {src} did not compile; building \
+                 without {without}; please report the compiler output above"
+            );
+        }
+        push_c_array(&mut h, &format!("{name}_metallib"), &bytes);
     }
-    push_c_array(&mut h, "rsl_mlx_fast_metallib", &fast_bytes);
     let hdr = out_path.join("rsl_mlx_metallib.h");
     std::fs::write(&hdr, h).unwrap_or_else(|e| {
         panic!(
@@ -324,8 +315,24 @@ fn push_c_array(h: &mut String, name: &str, bytes: &[u8]) {
     ));
 }
 
+/// Compile `src` into `$OUT/<name>.metallib` and return its bytes; empty where `xcrun` could
+/// not compile or link it (an optional library).
+fn optional_metallib(out_path: &std::path::Path, inc: &str, src: &str, name: &str) -> Vec<u8> {
+    let air = out_path.join(format!("{name}.air"));
+    let lib = out_path.join(format!("{name}.metallib"));
+    let air_s = air.to_str().expect("OUT_DIR path is valid UTF-8");
+    let lib_s = lib.to_str().expect("OUT_DIR path is valid UTF-8");
+    let ok = try_xcrun(&["-sdk", "macosx", "metal", inc, "-c", src, "-o", air_s])
+        && try_xcrun(&["-sdk", "macosx", "metallib", air_s, "-o", lib_s]);
+    if ok {
+        std::fs::read(&lib).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Run `xcrun <args>`; false (after the tool's own diagnostics) where it could not be
-/// run or failed. For the optional fast-kernel library.
+/// run or failed. For the optional libraries.
 fn try_xcrun(args: &[&str]) -> bool {
     Command::new("xcrun")
         .args(args)
