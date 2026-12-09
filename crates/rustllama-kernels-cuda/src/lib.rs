@@ -1999,6 +1999,7 @@ extern "C" {
     fn rsl_cuda_set_attn_wide_tc(v: c_int);
     // The GQA flash prefill's fp16-accumulate P V (1 on / 0 off / -1 env default, off).
     fn rsl_cuda_set_attn_pvh(v: c_int);
+    fn rsl_cuda_set_attn_split_force(f: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
     fn rsl_cuda_gemm_q4_k_group(
         s: *mut RslCudaStreamRaw,
@@ -8958,6 +8959,15 @@ pub fn set_attn_pvh(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_attn_pvh(v) }
+}
+
+/// The GQA flash prefill's tail key split (see `rsl_attn_prefill_split` in the .cu): `f >= 2`
+/// cuts the later half of EVERY call's blocks into `f` pieces (at most 8) merged by their last
+/// piece — the parity probe's way to reach the merge at small shapes; `0` = the default rule
+/// (only a short last wave, deep into a long prompt). Process-global.
+pub fn set_attn_split_force(f: i32) {
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_attn_split_force(f as c_int) }
 }
 
 /// Force the raw-block register-direct prefill GEMM's stream-K form (Q3_K / Q2_K at 9..24

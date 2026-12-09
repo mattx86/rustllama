@@ -720,6 +720,13 @@ struct rsl_cuda_stream {
     // (decode-step sync). A stable device address is required for the captured launch.
     int *fd_counter = nullptr;
     size_t fd_counter_cap = 0; // ints
+    // The GQA flash prefill's tail key split (flash_attn_prefill_gqa_kernel's SPL form): a
+    // piece's partial O / m / l, (NO + 1) float4 a thread, and an arrival counter per split
+    // block (self-reset by the block that merges). Grown on an eager launch only.
+    float *ap_part = nullptr;
+    size_t ap_part_cap = 0; // floats
+    int *ap_cnt = nullptr;
+    size_t ap_cnt_cap = 0; // ints
 };
 
 extern "C" rsl_cuda_stream *rsl_cuda_stream_create(int device_index) {
@@ -768,6 +775,8 @@ extern "C" void rsl_cuda_stream_destroy(rsl_cuda_stream *s) {
     }
     if (s->fd_partials) cudaFree(s->fd_partials);
     if (s->fd_counter) cudaFree(s->fd_counter);
+    if (s->ap_part) cudaFree(s->ap_part);
+    if (s->ap_cnt) cudaFree(s->ap_cnt);
     if (s->side_ev) cudaEventDestroy(s->side_ev);
     for (int i = 0; i < 8; ++i)
         if (s->side_slot_ev[i]) cudaEventDestroy(s->side_slot_ev[i]);
@@ -23047,14 +23056,85 @@ static inline int rsl_f16_decode_n_splits(int max_ctx) {
 // Qwen3-4B at depth 8K 112.1 -> 115.2, 16K 83.0 -> 88.3; Llama-3.2-3B 143.9 -> 148.6, 104.8
 // -> 111.9. Below ~4K the count is unchanged (doubled there it lost ~2% at 2K: 149.1 ->
 // 146.3). RUSTLLAMA_DECODE_F16_TILE_MAX_SPLITS=<n> (1..64) moves the cap (16 = the old one).
-static inline int rsl_f16_tile_max_splits() {
-    static int e = -1;
+static inline int rsl_f16_tile_max_splits(bool *pinned = nullptr) {
+    static int e = -1, pin = 0;
     if (e < 0) {
         const char *s = std::getenv("RUSTLLAMA_DECODE_F16_TILE_MAX_SPLITS");
         const int v = s ? std::atoi(s) : 0;
-        e = (v >= 1 && v <= RSL_F16_GQA_MAX_SPLITS) ? v : 32;
+        pin = (v >= 1 && v <= RSL_F16_GQA_MAX_SPLITS) ? 1 : 0;
+        e = pin ? v : 32;
     }
+    if (pinned) *pinned = pin != 0;
     return e;
+}
+// WAVE FIT of the tiled kernel's grid (n_kv_heads x splits blocks, each a split's share of
+// the window): a step's time goes about as (waves of the GPU's block slots) x (positions a
+// split), so the split count c <= ns minimizing ceil(n_kv c / slots) / c is taken, the
+// smaller on a tie (fewer partials to combine). slots = SMs x the kernel's blocks a SM (the
+// occupancy API: its shared memory bounds it). An RTX 3070 Ti holds 2 of the group-of-4 / 3 /
+// 2 blocks a SM — 96 slots — and 8 kv heads x 32 splits was 2.67 waves: Qwen3-4B decode tok/s
+// at depth 16384 by split count 20 / 24 / 28 / 30 / 32 / 36 / 48 / 64: 93.2 / 94.9 / 89.1 /
+// 90.3 / 92.2 / 93.4 / 92.5 / 87.5 — in the order of waves / splits, whole waves counting,
+// not an even spread over the SMs. The fit takes 12 (one wave): depth 16384 / 8192 / 4096,
+// Qwen3-4B 92.4 / 115.2 / 132.9 -> 96.4 / 120.9 / 139.0 tok/s (llama.cpp 95.1 / 119.0 /
+// 135.9), Llama-3.2-3B 118.7 / 148.3 / 170.1 -> 123.4 / 154.6 / 177.1 (122.4 / 153.3 /
+// 175.7), Qwen3-0.6B 191.5 / 276.5 / 366.9 -> 195.1 / 286.2 / 374.9 (177.3 / 251.6 / 317.4).
+// A grid within one wave (fewer kv heads, a short window, a larger GPU) is left as it is.
+// RUSTLLAMA_DECODE_F16_WAVE_FIT=0, or a pinned RUSTLLAMA_DECODE_F16_TILE_MAX_SPLITS, keeps
+// the count.
+static inline bool rsl_f16_wave_fit_on() {
+    static int e = -1;
+    if (e < 0) {
+        const char *s = std::getenv("RUSTLLAMA_DECODE_F16_WAVE_FIT");
+        e = (s && s[0] == '0') ? 0 : 1;
+    }
+    return e != 0;
+}
+static inline int rsl_f16_tile_wave_fit(int ns, int n_kv, int slots) {
+    if (slots <= 0 || n_kv <= 0 || ns <= 1) return ns;
+    long long bw = ((long long)n_kv * ns + slots - 1) / slots, bc = ns;
+    int best = ns;
+    for (int c = ns - 1; c >= 1; --c) {
+        const long long w = ((long long)n_kv * c + slots - 1) / slots;
+        if (w * bc <= bw * c) { // w / c <= bw / bc
+            best = c;
+            bw = w;
+            bc = c;
+        }
+    }
+    return best;
+}
+// Blocks a SM of the tiled kernel instance at its shared memory, per device (cached; a
+// host-side query, no stream work — capture-safe). 0 = unknown (no fit).
+template <int VC, int NG> static int rsl_f16_tile_occ1(int dev, size_t shmem) {
+    static int nb[16] = {0};
+    if (dev < 0 || dev >= 16) return 0;
+    if (!nb[dev]) {
+        int v = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &v, flash_attn_decode_gqa_tile_f16_kernel<VC, NG>, 32 * RSL_FLASH_DECODE_W,
+                shmem) != cudaSuccess ||
+            v < 1) {
+            cudaGetLastError();
+            v = -1;
+        }
+        nb[dev] = v;
+    }
+    return nb[dev] > 0 ? nb[dev] : 0;
+}
+static int rsl_f16_tile_slots(int dev, int ngt, bool vc2, size_t shmem) {
+    int cc = 0, sms = 0;
+    rsl_dev_caps(dev, &cc, &sms);
+    int occ = 0;
+    switch (ngt * 10 + (vc2 ? 2 : 1)) {
+    case 21: occ = rsl_f16_tile_occ1<1, 2>(dev, shmem); break;
+    case 22: occ = rsl_f16_tile_occ1<2, 2>(dev, shmem); break;
+    case 41: occ = rsl_f16_tile_occ1<1, 4>(dev, shmem); break;
+    case 42: occ = rsl_f16_tile_occ1<2, 4>(dev, shmem); break;
+    case 81: occ = rsl_f16_tile_occ1<1, 8>(dev, shmem); break;
+    case 82: occ = rsl_f16_tile_occ1<2, 8>(dev, shmem); break;
+    }
+    return sms * occ;
 }
 
 
@@ -23084,8 +23164,15 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
         }
         int ns_g = ns_base * rsl_f16_gqa_split_mult();
         if (ns_g > RSL_F16_GQA_MAX_SPLITS) ns_g = RSL_F16_GQA_MAX_SPLITS;
-        const size_t need_g = (size_t)n_heads * ns_g * (head_dim + 2);
         const size_t shmem_g = rsl_gqa_shmem_bytes(ngt, head_dim);
+        if (tile && rsl_f16_wave_fit_on()) {
+            bool pinned = false;
+            rsl_f16_tile_max_splits(&pinned);
+            if (!pinned)
+                ns_g = rsl_f16_tile_wave_fit(ns_g, n_kv_heads,
+                                             rsl_f16_tile_slots(s->device, ngt, vc2, shmem_g));
+        }
+        const size_t need_g = (size_t)n_heads * ns_g * (head_dim + 2);
         // Past 48 KB (a group of 8 at width 256: Gemma 1.1's MQA, 64.5 KB) the per-head
         // kernel below runs. TRIED: opting the tiled kernel into the larger carve-out — one
         // kv head makes its grid a few blocks: Gemma 1.1 2B decode 272 -> 263 tok/s at depth
@@ -25432,12 +25519,20 @@ __device__ __forceinline__ float rsl_ex2f(float x) {
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
-template <int D, bool QZ, bool BI = false, bool PVH = false>
+// SPL: a 1-D grid over the call's blocks in the 2-D grid's order (block lin: x = lin % gx,
+// kv head lin / gx). The first b0 run whole; each one after them is cut into `nsplit`
+// pieces over its key tiles (grid b0 + (gx * n_kv - b0) * nsplit). A piece leaves its
+// partial O / m / l in `part`, and the last of a block's pieces to arrive (`cnt`) sums them
+// IN PIECE ORDER — the same bits whichever arrives last — and stores the rows as the whole
+// block would. See rsl_attn_prefill_split for why.
+template <int D, bool QZ, bool BI = false, bool PVH = false, bool SPL = false>
 __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     const float *__restrict__ q, const half *__restrict__ k, const half *__restrict__ v,
     float *__restrict__ out, int n_heads, int G, int max_ctx, int kv_len_base, int n_new,
     float scale, int window, float softcap, signed char *__restrict__ xq = nullptr,
-    float *__restrict__ xs = nullptr, int *__restrict__ xsum = nullptr, int future = 0) {
+    float *__restrict__ xs = nullptr, int *__restrict__ xsum = nullptr, int future = 0,
+    int gx = 0, int b0 = 0, int nsplit = 1, float *__restrict__ part = nullptr,
+    int *__restrict__ cnt = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int KT = RslFa3<D>::KT, P = RslFa3<D>::P;
     constexpr int NC = D / 16, NO = D / 8, NT = KT / 8, NKS = KT / 16, PR = D / 8;
@@ -25448,8 +25543,20 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gid = lane >> 2, t4 = lane & 3;
     const int ppb = 64 / G;                                  // positions per block
-    const int q0 = (gridDim.x - 1 - blockIdx.x) * ppb;       // longest blocks first
-    const int kv_h = blockIdx.y;
+    int bx = blockIdx.x, nbx = gridDim.x, kv_h = blockIdx.y, piece = 0, ns = 1, pt = 0;
+    if constexpr (SPL) {
+        int lin = blockIdx.x;
+        if (lin >= b0) { // a piece: pt = its index past the whole blocks
+            pt = lin - b0;
+            ns = nsplit;
+            lin = b0 + pt / ns;
+            piece = pt % ns;
+        }
+        bx = lin % gx;
+        nbx = gx;
+        kv_h = lin / gx;
+    }
+    const int q0 = (nbx - 1 - bx) * ppb;                     // longest blocks first
 
     // This lane's two rows (gid, gid + 8 of the warp's 16); a row sees keys t_start..p_hi.
     int pos[2], head[2], p_self[2], t_start[2], p_hi[2];
@@ -25517,11 +25624,16 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
         }
     };
     const int n_tiles = t_hi >= t_lo ? (t_hi - t_lo) / KT + 1 : 0;
-    if (n_tiles > 0) stage(t_lo, 0);
+    int it0 = 0, it1 = n_tiles;
+    if constexpr (SPL) {
+        it0 = (int)((long long)piece * n_tiles / ns);
+        it1 = (int)((long long)(piece + 1) * n_tiles / ns);
+    }
+    if (it1 > it0) stage(t_lo + it0 * KT, it0 & 1);
     __pipeline_commit();
-    for (int it = 0; it < n_tiles; ++it) {
+    for (int it = it0; it < it1; ++it) {
         const int b = it & 1, t0 = t_lo + it * KT;
-        if (it + 1 < n_tiles) {
+        if (it + 1 < it1) {
             stage(t0 + KT, b ^ 1);
             __pipeline_commit();
             __pipeline_wait_prior(1);
@@ -25693,6 +25805,56 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
         __syncthreads(); // buffer b is restaged two tiles later
     }
 
+    if constexpr (SPL) {
+        if (ns > 1) {
+            // This piece's partial, (NO + 1) float4 a thread: O unnormalized, then m / l.
+            constexpr int PW = NO + 1;
+            float4 *pp = reinterpret_cast<float4 *>(part) + (size_t)pt * PW * 128;
+#pragma unroll
+            for (int i = 0; i < NO; ++i)
+                pp[i * 128 + tid] = make_float4(o[i][0], o[i][1], o[i][2], o[i][3]);
+            pp[NO * 128 + tid] = make_float4(m2[0], m2[1], l2[0], l2[1]);
+            __threadfence();
+            __syncthreads();
+            const int bt = pt / ns; // this cut block's index
+            int *s_last = reinterpret_cast<int *>(fa3_smem); // the tiles are dead
+            if (tid == 0) s_last[0] = atomicAdd(cnt + bt, 1) == ns - 1;
+            __syncthreads();
+            if (!s_last[0]) return;
+            __threadfence();
+            // The last piece in: every piece's partial (its own too, from memory) in piece
+            // order, so the sum does not depend on which arrived last.
+            const float4 *pb = reinterpret_cast<const float4 *>(part) + (size_t)bt * ns * PW * 128;
+            auto exm = [&](float x) { return softcap <= 0.f ? rsl_ex2f(x) : __expf(x); };
+            float mx0 = -INFINITY, mx1 = -INFINITY;
+            for (int sp = 0; sp < ns; ++sp) {
+                const float4 ml = __ldcg(pb + ((size_t)sp * PW + NO) * 128 + tid);
+                mx0 = fmaxf(mx0, ml.x);
+                mx1 = fmaxf(mx1, ml.y);
+            }
+#pragma unroll
+            for (int i = 0; i < NO; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+            l2[0] = l2[1] = 0.f;
+            for (int sp = 0; sp < ns; ++sp) {
+                const float4 *ps = pb + (size_t)sp * PW * 128;
+                const float4 ml = __ldcg(ps + NO * 128 + tid);
+                const float w0 = isfinite(ml.x) ? exm(ml.x - mx0) : 0.f;
+                const float w1 = isfinite(ml.y) ? exm(ml.y - mx1) : 0.f;
+#pragma unroll
+                for (int i = 0; i < NO; ++i) {
+                    const float4 pv = __ldcg(ps + i * 128 + tid);
+                    o[i][0] += w0 * pv.x;
+                    o[i][1] += w0 * pv.y;
+                    o[i][2] += w1 * pv.z;
+                    o[i][3] += w1 * pv.w;
+                }
+                l2[0] += w0 * ml.z;
+                l2[1] += w1 * ml.w;
+            }
+            if (tid == 0) cnt[bt] = 0;
+        }
+    }
+
     if constexpr (!QZ) {
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -25752,7 +25914,8 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
 #else
     (void)q; (void)k; (void)v; (void)out; (void)n_heads; (void)G; (void)max_ctx;
     (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
-    (void)xq; (void)xs; (void)xsum; (void)future;
+    (void)xq; (void)xs; (void)xsum; (void)future; (void)gx; (void)b0; (void)nsplit;
+    (void)part; (void)cnt;
 #endif
 }
 
@@ -26010,6 +26173,105 @@ static bool rsl_attn_pvh_on() {
     return e != 0;
 }
 
+// The GQA flash prefill's TAIL KEY SPLIT. Deep into a long prompt a chunk's blocks are of
+// nearly one length (their keys differ by at most the chunk), so they run in waves of SMs x
+// blocks a SM, and the last wave holds the remainder: Qwen3-0.6B (8 kv heads, a group of 2 —
+// 32 positions a block) at a 2048-token chunk is 512 blocks on an RTX 3070 Ti's 96 slots,
+// 5.33 waves, the last a third full — two thirds of the GPU idle for a block's whole length.
+// Here the whole waves run as before and each block past them is cut along its key tiles into
+// nsplit = slots / tail pieces (<= 8), so the tail is one full wave of shorter pieces, merged
+// by the last piece of each block in (flash_attn_prefill_gqa_kernel's SPL form). Only where
+// the tail is at most half a wave (a fuller one gains less than the partials cost; the WS
+// GEMMs' stream-K found the same) and the keys start at least a chunk back (a shorter prefix
+// gives blocks of very different lengths, which the longest-first order already packs).
+// Float order only. RUSTLLAMA_ATTN_PREFILL_SPLIT=0 off; rsl_cuda_set_attn_split_force(f)
+// cuts the later half of any call's blocks into f pieces (the parity probe).
+static int g_rsl_attn_split_force = 0;
+extern "C" void rsl_cuda_set_attn_split_force(int f) { rsl_cfg_set(g_rsl_attn_split_force, f); }
+template <int DD> static int rsl_gqa_prefill_occ(int dev) {
+    static int nb[16] = {0};
+    if (dev < 0 || dev >= 16) return 0;
+    if (!nb[dev]) {
+        int v = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &v, flash_attn_prefill_gqa_kernel<DD, false>, 128, RslFa3<DD>::SMEM) !=
+                cudaSuccess ||
+            v < 1) {
+            cudaGetLastError();
+            v = -1;
+        }
+        nb[dev] = v;
+    }
+    return nb[dev] > 0 ? nb[dev] : 0;
+}
+// -> the blocks run whole (*b0, in launch order) and the pieces each later block is cut
+// into (*ns; 1 = none). Grows the stream's scratch eagerly; under a capture it only uses
+// what is there (a capture must not allocate), else no split.
+static void rsl_attn_prefill_split(rsl_cuda_stream *s, int D, int nb, int kv_len_base,
+                                   int n_new, int *b0, int *ns) {
+    *b0 = nb;
+    *ns = 1;
+    static int env = -1;
+    if (env < 0) {
+        const char *e = std::getenv("RUSTLLAMA_ATTN_PREFILL_SPLIT");
+        env = (e && e[0] == '0') ? 0 : 1;
+    }
+    int cut = nb, pieces = 1;
+    const int force = g_rsl_attn_split_force;
+    if (force >= 2) {
+        cut = nb / 2;
+        pieces = force > 8 ? 8 : force;
+    } else {
+        if (!env || kv_len_base < n_new) return;
+        int cc = 0, sms = 0;
+        rsl_dev_caps(s->device, &cc, &sms);
+        const int occ = D == 128 ? rsl_gqa_prefill_occ<128>(s->device)
+                                 : rsl_gqa_prefill_occ<256>(s->device);
+        const int slots = sms * occ;
+        if (slots <= 0 || nb <= slots) return; // one wave: nothing after it
+        const int tail = nb % slots;
+        if (tail == 0 || 2 * tail > slots) return;
+        pieces = slots / tail;
+        if (pieces > 8) pieces = 8;
+        // each piece at least two key tiles (the shortest block has kv_len_base keys)
+        const int kt = D == 128 ? RslFa3<128>::KT : RslFa3<256>::KT;
+        while (pieces > 1 && kv_len_base / kt < 2 * pieces) --pieces;
+        if (pieces < 2) return;
+        cut = nb - tail;
+    }
+    const size_t n_cut = (size_t)(nb - cut);
+    const size_t need = n_cut * pieces * (size_t)(D / 8 + 1) * 128 * 4; // floats
+    if (s->ap_part_cap < need || s->ap_cnt_cap < n_cut) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(s->stream, &cap);
+        if (cap != cudaStreamCaptureStatusNone) return;
+        if (s->ap_part_cap < need) {
+            if (s->ap_part) cudaFree(s->ap_part);
+            s->ap_part = nullptr;
+            s->ap_part_cap = 0;
+            if (cudaMalloc(&s->ap_part, need * sizeof(float)) != cudaSuccess) {
+                s->ap_part = nullptr;
+                return;
+            }
+            s->ap_part_cap = need;
+        }
+        if (s->ap_cnt_cap < n_cut) {
+            if (s->ap_cnt) cudaFree(s->ap_cnt);
+            s->ap_cnt = nullptr;
+            s->ap_cnt_cap = 0;
+            if (cudaMalloc(&s->ap_cnt, n_cut * sizeof(int)) != cudaSuccess) {
+                s->ap_cnt = nullptr;
+                return;
+            }
+            // zeroed once; the merging block resets its slot
+            if (cudaMemset(s->ap_cnt, 0, n_cut * sizeof(int)) != cudaSuccess) return;
+            s->ap_cnt_cap = n_cut;
+        }
+    }
+    *b0 = cut;
+    *ns = pieces;
+}
+
 // Launcher for the TC flash-attn prefill. Same signature as the scalar
 // `rsl_cuda_flash_attn_prefill_f32`; returns -1 (→ Rust falls back to the scalar
 // kernel) when head_dim is not 16-aligned or the shape is otherwise unsupported.
@@ -26068,12 +26330,32 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
         if (gqa_env && (D == 128 || D == 256) && kv_f16 && dev_cc >= 8 && n_gqa <= 64 &&
             (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) == 0) {
             const int ppb = 64 / n_gqa;
-            dim3 g3((unsigned)((n_new + ppb - 1) / ppb), (unsigned)n_kv_heads);
+            const int gx = (n_new + ppb - 1) / ppb;
+            dim3 g3((unsigned)gx, (unsigned)n_kv_heads);
             s->act_quant_armed = qz_req;
             const bool qz = rsl_take_act_quant(s, n_new, n_heads * D);
+            int sb0 = 0, sns = 1;
+            rsl_attn_prefill_split(s, D, gx * n_kv_heads, kv_len_base, n_new, &sb0, &sns);
             auto run = [&](auto dc, auto pc) {
                 constexpr int DD = decltype(dc)::value;
                 constexpr bool PH = decltype(pc)::value;
+                if (sns > 1) {
+                    const unsigned grid = (unsigned)(sb0 + (gx * n_kv_heads - sb0) * sns);
+                    if (qz)
+                        flash_attn_prefill_gqa_kernel<DD, true, false, PH, true>
+                            <<<grid, 128, RslFa3<DD>::SMEM, s->stream>>>(
+                                q, (const half *)k, (const half *)v, out, n_heads, n_gqa,
+                                max_ctx, kv_len_base, n_new, scale, window, softcap,
+                                s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum, 0, gx, sb0, sns,
+                                s->ap_part, s->ap_cnt);
+                    else
+                        flash_attn_prefill_gqa_kernel<DD, false, false, PH, true>
+                            <<<grid, 128, RslFa3<DD>::SMEM, s->stream>>>(
+                                q, (const half *)k, (const half *)v, out, n_heads, n_gqa,
+                                max_ctx, kv_len_base, n_new, scale, window, softcap, nullptr,
+                                nullptr, nullptr, 0, gx, sb0, sns, s->ap_part, s->ap_cnt);
+                    return;
+                }
                 if (qz)
                     flash_attn_prefill_gqa_kernel<DD, true, false, PH>
                         <<<g3, 128, RslFa3<DD>::SMEM, s->stream>>>(

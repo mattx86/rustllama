@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath> // INFINITY — MSVC leaks it via <windows.h>; clang/icpx needs this
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -26,6 +27,8 @@
 #include <stdexcept> // std::runtime_error (P17 delta-net scratch alloc failure)
 #include <type_traits> // std::void_t (the SG_SHUF lane trait)
 #include <string>
+#include <utility>
+#include <vector>
 
 // Stash the most-recent USM allocation diagnostic. Set on every
 // failed `sycl::malloc_shared`; consumed (and cleared) by the Rust
@@ -9536,7 +9539,53 @@ static inline sycl::event rsl_kv_write_f16_nowait(
 constexpr int RSL_FD_SPLIT_POS = 16;
 constexpr int RSL_FD_MAX_SPLIT = 64;
 
-template <int DPL>
+// A lane's DPL contiguous f16 of one K / V row. VEC (DPL even, the mirrors 16-byte
+// aligned): DPL / 2 32-bit words read as 16-byte loads where DPL % 8 == 0, 8-byte where
+// DPL % 4 == 0, else 4-byte — one load message a row for head_dim 128. Read as DPL 2-byte
+// loads, a row was 8 messages, each a 16-lane gather touching 4 cache lines for 32 bytes,
+// and the attention ran ~13 GB/s at depth (Iris Xe, Qwen3-0.6B at 8K positions).
+template <int DPL, bool VEC>
+struct RslFdRow {
+    static constexpr int NW = VEC ? DPL / 2 : DPL;
+    uint32_t w[NW];
+    inline void load(const uint16_t* p) {
+        if constexpr (VEC && DPL % 8 == 0) {
+            const auto* v = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(p);
+#pragma unroll
+            for (int c = 0; c < DPL / 8; ++c) {
+                const sycl::vec<uint32_t, 4> x = v[c];
+                w[4 * c + 0] = x.x();
+                w[4 * c + 1] = x.y();
+                w[4 * c + 2] = x.z();
+                w[4 * c + 3] = x.w();
+            }
+        } else if constexpr (VEC && DPL % 4 == 0) {
+            const auto* v = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(p);
+#pragma unroll
+            for (int c = 0; c < DPL / 4; ++c) {
+                const sycl::vec<uint32_t, 2> x = v[c];
+                w[2 * c + 0] = x.x();
+                w[2 * c + 1] = x.y();
+            }
+        } else if constexpr (VEC) {
+            const auto* v = reinterpret_cast<const uint32_t*>(p);
+#pragma unroll
+            for (int c = 0; c < NW; ++c) w[c] = v[c];
+        } else {
+#pragma unroll
+            for (int c = 0; c < NW; ++c) w[c] = p[c];
+        }
+    }
+    // element i (a compile-time index once unrolled)
+    inline float operator[](int i) const {
+        if constexpr (VEC)
+            return bits_to_f32(static_cast<uint16_t>((i & 1) ? (w[i >> 1] >> 16) : (w[i >> 1] & 0xFFFFu)));
+        else
+            return bits_to_f32(static_cast<uint16_t>(w[i]));
+    }
+};
+
+template <int DPL, bool VEC>
 static inline sycl::event rsl_flash_decode_split_submit(
     sycl::queue& q, const float* q_in, const uint16_t* k_mir, const uint16_t* v_mir,
     float* out, float* part, int n_heads, int n_gqa, int head_dim, int max_ctx,
@@ -9566,9 +9615,13 @@ static inline sycl::event rsl_flash_decode_split_submit(
             for (int t = t0; t < t1; ++t) {
                 const std::size_t off =
                     (static_cast<std::size_t>(kv_h) * max_ctx + t) * head_dim + d0;
+                // the V row is requested with the K row: it does not depend on the score
+                RslFdRow<DPL, VEC> kr, vr;
+                kr.load(k_mir + off);
+                vr.load(v_mir + off);
                 float pdot = 0.0f;
 #pragma unroll
-                for (int i = 0; i < DPL; ++i) pdot += qv[i] * bits_to_f32(k_mir[off + i]);
+                for (int i = 0; i < DPL; ++i) pdot += qv[i] * kr[i];
                 float s_dot = sycl::reduce_over_group(sg, pdot, sycl::plus<float>()) * scale;
                 if (softcap > 0.0f) s_dot = softcap * sycl::tanh(s_dot / softcap);
                 const float m_new = sycl::fmax(m, s_dot);
@@ -9576,8 +9629,7 @@ static inline sycl::event rsl_flash_decode_split_submit(
                 const float p = sycl::exp(s_dot - m_new);
                 l = l * rescale + p;
 #pragma unroll
-                for (int i = 0; i < DPL; ++i)
-                    acc[i] = acc[i] * rescale + p * bits_to_f32(v_mir[off + i]);
+                for (int i = 0; i < DPL; ++i) acc[i] = acc[i] * rescale + p * vr[i];
                 m = m_new;
             }
             if (n_split == 1) {
@@ -9614,7 +9666,7 @@ static bool rsl_sycl_decode_tile() {
     return on;
 }
 
-template <int DPL>
+template <int DPL, bool VEC>
 static inline sycl::event rsl_flash_decode_tiled_submit(
     sycl::queue& q, const float* q_in, const uint16_t* k_mir, const uint16_t* v_mir,
     float* out, float* part, int n_heads, int n_gqa, int head_dim, int max_ctx,
@@ -9650,14 +9702,23 @@ static inline sycl::event rsl_flash_decode_tiled_submit(
             for (int tb = t0; tb < t1; tb += P) {
                 // past t1 a step re-reads row t1 − 1 (a live row: the mirror past the window
                 // is not written) and its weight is 0
-                float sv[P];
+                // HV: the step's V rows are requested with its K rows (they do not depend
+                // on the scores), so a sub-group has both in flight at once; not at width
+                // 256, whose 8 rows would not fit the registers
+                constexpr bool HV = VEC && DPL <= 8;
+                RslFdRow<DPL, VEC> kr[P], vr[P];
 #pragma unroll
                 for (int p = 0; p < P; ++p) {
                     const int t = (tb + p < t1) ? (tb + p) : (t1 - 1);
-                    const uint16_t* kr = k_mir + (hb + t) * head_dim + d0;
+                    kr[p].load(k_mir + (hb + t) * head_dim + d0);
+                    if constexpr (HV) vr[p].load(v_mir + (hb + t) * head_dim + d0);
+                }
+                float sv[P];
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
                     float pd = 0.0f;
 #pragma unroll
-                    for (int i = 0; i < DPL; ++i) pd += qv[i] * bits_to_f32(kr[i]);
+                    for (int i = 0; i < DPL; ++i) pd += qv[i] * kr[p][i];
                     sv[p] = pd;
                 }
                 // transposed butterfly: lanes with bit 8 keep positions 2, 3, the rest 0, 1;
@@ -9696,10 +9757,12 @@ static inline sycl::event rsl_flash_decode_tiled_submit(
                 for (int i = 0; i < DPL; ++i) acc[i] *= rescale;
 #pragma unroll
                 for (int p = 0; p < P; ++p) {
-                    const int t = (tb + p < t1) ? (tb + p) : (t1 - 1);
-                    const uint16_t* vr = v_mir + (hb + t) * head_dim + d0;
+                    if constexpr (!HV) {
+                        const int t = (tb + p < t1) ? (tb + p) : (t1 - 1);
+                        vr[p].load(v_mir + (hb + t) * head_dim + d0);
+                    }
 #pragma unroll
-                    for (int i = 0; i < DPL; ++i) acc[i] += e[p] * bits_to_f32(vr[i]);
+                    for (int i = 0; i < DPL; ++i) acc[i] += e[p] * vr[p][i];
                 }
                 m = m_new;
             }
@@ -9720,6 +9783,57 @@ static inline sycl::event rsl_flash_decode_tiled_submit(
     });
 }
 
+// The device's sub-group slots: EUs x hardware threads an EU (a SIMD16 sub-group is one
+// hardware thread), 0 where the device does not say. Cached per device.
+static int rsl_dev_sg_slots(const sycl::queue& q) {
+    static std::mutex mu;
+    static std::vector<std::pair<sycl::device, int>> cache;
+    const sycl::device d = q.get_device();
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto& e : cache)
+        if (e.first == d) return e.second;
+    int slots = 0;
+    try {
+        if (d.is_gpu() && d.has(sycl::aspect::ext_intel_gpu_hw_threads_per_eu)) {
+            const int cu = static_cast<int>(d.get_info<sycl::info::device::max_compute_units>());
+            const int tpe = static_cast<int>(
+                d.get_info<sycl::ext::intel::info::device::gpu_hw_threads_per_eu>());
+            if (cu > 0 && tpe > 0) slots = cu * tpe;
+        }
+    } catch (...) {
+        slots = 0;
+    }
+    cache.emplace_back(d, slots);
+    return slots;
+}
+
+// WAVE FIT of the split count (CUDA's `rsl_f16_tile_wave_fit`): every split is a serial
+// walk of its positions by n_heads sub-groups, so a step takes about (waves of the device's
+// sub-group slots) x (positions a split) — the count c <= ns minimizing
+// ceil(n_heads c / slots) / c, the smaller on a tie. An Iris Xe has 96 EUs x 7 threads =
+// 672 slots: 16 heads x 64 splits (the cap, from 1024 positions) was 1.52 waves, the fit
+// takes 42, one. RUSTLLAMA_SYCL_DECODE_WAVE_FIT=0 keeps the count.
+static int rsl_fd_wave_fit(const sycl::queue& q, int ns, int n_heads) {
+    static const bool on = [] {
+        const char* e = std::getenv("RUSTLLAMA_SYCL_DECODE_WAVE_FIT");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    if (!on || ns <= 1 || n_heads <= 0) return ns;
+    const long long slots = rsl_dev_sg_slots(q);
+    if (slots <= 0) return ns;
+    long long bw = (static_cast<long long>(n_heads) * ns + slots - 1) / slots, bc = ns;
+    int best = ns;
+    for (int c = ns - 1; c >= 1; --c) {
+        const long long w = (static_cast<long long>(n_heads) * c + slots - 1) / slots;
+        if (w * bc <= bw * c) {  // w / c <= bw / bc
+            best = c;
+            bw = w;
+            bc = c;
+        }
+    }
+    return best;
+}
+
 // Returns false (nothing submitted) for a head_dim the sub-group layout does not take
 // (head_dim % 16 != 0 or > 256) — the caller then declines the block.
 static inline bool rsl_flash_decode_f32q_f16kv_nowait(
@@ -9734,25 +9848,44 @@ static inline bool rsl_flash_decode_f32q_f16kv_nowait(
     int n_split = (span + RSL_FD_SPLIT_POS - 1) / RSL_FD_SPLIT_POS;
     if (n_split < 1) n_split = 1;
     if (n_split > RSL_FD_MAX_SPLIT) n_split = RSL_FD_MAX_SPLIT;
+    n_split = rsl_fd_wave_fit(q, n_split, n_heads);
     const int per = (span + n_split - 1) / n_split;
     n_split = (span + per - 1) / per;
     // a query group of at most 16 heads a work-group (256 work-items)
     const bool tile = rsl_sycl_decode_tile() && n_gqa <= 16 && n_heads % n_kv_heads == 0;
+    // word loads: the lane's slice 4-byte aligned (an even DPL) and the mirrors 16-byte
+    // aligned (every row a multiple of 32 bytes, the slice of 2 DPL bytes)
+    const bool vec = ((reinterpret_cast<std::uintptr_t>(k_mir) |
+                       reinterpret_cast<std::uintptr_t>(v_mir)) & 15u) == 0;
     switch (head_dim / 16) {
+#define RSL_FD_LAUNCH(D, V)                                                                 \
+            if (tile)                                                                       \
+                rsl_flash_decode_tiled_submit<D, V>(q, q_in, k_mir, v_mir, out, part,       \
+                                                    n_heads, n_gqa, head_dim, max_ctx,      \
+                                                    t_start, kv_len, per, n_split, scale,   \
+                                                    softcap);                               \
+            else                                                                            \
+                rsl_flash_decode_split_submit<D, V>(q, q_in, k_mir, v_mir, out, part,       \
+                                                    n_heads, n_gqa, head_dim, max_ctx,      \
+                                                    t_start, kv_len, per, n_split, scale,   \
+                                                    softcap);
 #define RSL_FD_CASE(D)                                                                      \
         case D:                                                                             \
-            if (tile)                                                                       \
-                rsl_flash_decode_tiled_submit<D>(q, q_in, k_mir, v_mir, out, part, n_heads, \
-                                                 n_gqa, head_dim, max_ctx, t_start, kv_len, \
-                                                 per, n_split, scale, softcap);             \
-            else                                                                            \
-                rsl_flash_decode_split_submit<D>(q, q_in, k_mir, v_mir, out, part, n_heads, \
-                                                 n_gqa, head_dim, max_ctx, t_start, kv_len, \
-                                                 per, n_split, scale, softcap);             \
+            if (vec) {                                                                      \
+                RSL_FD_LAUNCH(D, true)                                                      \
+            } else {                                                                        \
+                RSL_FD_LAUNCH(D, false)                                                     \
+            }                                                                               \
             break;
-        RSL_FD_CASE(4) RSL_FD_CASE(5) RSL_FD_CASE(6) RSL_FD_CASE(7) RSL_FD_CASE(8)
+#define RSL_FD_CASE_ODD(D)                                                                  \
+        case D:                                                                             \
+            RSL_FD_LAUNCH(D, false)                                                         \
+            break;
+        RSL_FD_CASE(4) RSL_FD_CASE_ODD(5) RSL_FD_CASE(6) RSL_FD_CASE_ODD(7) RSL_FD_CASE(8)
         RSL_FD_CASE(16)
+#undef RSL_FD_CASE_ODD
 #undef RSL_FD_CASE
+#undef RSL_FD_LAUNCH
         default:
             return false;
     }

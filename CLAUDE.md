@@ -174,7 +174,14 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   kernel's 16 (`rsl_f16_tile_max_splits`, `RUSTLLAMA_DECODE_F16_TILE_MAX_SPLITS=<n>`): at a
   16K window 16 splits of 8 kv heads were 128 blocks on 48 SMs, each streaming 1024
   positions — Qwen3-4B decode at depth 16384 86.7 -> 92.4 tok/s (llama.cpp 95.1),
-  Llama-3.2-3B 111.0 -> 118.8 (122.4). The Q4_K
+  Llama-3.2-3B 111.0 -> 118.8 (122.4). That count is then WAVE-FITTED (`rsl_f16_tile_wave_fit`:
+  the split count c <= it minimizing ceil(n_kv c / slots) / c, the smaller on a tie; slots =
+  SMs x the occupancy API's blocks a SM): an RTX 3070 Ti holds 2 such blocks a SM, 96 slots,
+  so 8 kv heads x 32 splits was 2.67 waves and the fit takes 12, one wave — at depth 16384 /
+  8192 / 4096, Qwen3-4B 92.4 / 115.2 / 132.9 -> 96.4 / 120.9 / 139.0 tok/s (llama.cpp 95.1 /
+  119.0 / 135.9), Llama-3.2-3B 118.7 / 148.3 / 170.1 -> 123.4 / 154.6 / 177.1 (122.4 / 153.3 /
+  175.7), Qwen3-0.6B 191.5 / 276.5 / 366.9 -> 195.1 / 286.2 / 374.9 (177.3 / 251.6 / 317.4).
+  `RUSTLLAMA_DECODE_F16_WAVE_FIT=0` (or a pinned `..._TILE_MAX_SPLITS`) keeps the count. The Q4_K
   decode matvecs can also run **W4A8** (int8 activations, LOSSY, graph-capturable +
   fused — one quant pass per q/k/v or gate/up group), auto-enabled only where the
   `matvec:q4_k_w4a8` verdict is correct AND faster, `RUSTLLAMA_Q4K_W4A8=0|1` to
@@ -333,9 +340,12 @@ commands in the chat REPL/TUI mirror this verb set):
   path. `resolve_prefill_chunk` (engine) does the resolution per-prefill; the
   device-resident prefill GEMM's OOM fallback is the safety net. Any explicit
   non-zero `batch_size` is pinned as-is (manual override), and the autotuner's
-  `tune --batch-size` sweep can bank a per-(system,model) winner — the sweep now
-  engages the batched device-resident path (`set_prefill_batched`) so it measures
-  where chunk size actually matters.
+  `tune --batch-size` sweep can bank a winner FOR THE TUNED MODEL — a model reads only its
+  own (`TuningResult::for_model` clears the system-wide value, as for the K/V type): an
+  inherited chunk cost another model 2-4% of pp16384 against AUTO. The sweep engages the
+  batched device-resident path (`set_prefill_batched`) so it measures where chunk size
+  actually matters. On a CUDA host `tune --all` leaves it AUTO without measuring (the
+  device chunk is sized to free VRAM; `--thorough` measures).
 - **Host K/V type on CUDA:** the device-resident blocks attend over their own device
   mirror; the host K/V cache is only where a token's K/V is written back and what the
   mirror is re-seeded from. So `kv_dtype = "f32"` or `"f16"` is a STORAGE choice there
@@ -1247,7 +1257,15 @@ graphs, lazy host K/V, the weight arena or the drain) — the stage banked the f
 and the K/V type rule above then did not apply. `serve` picks the mirror type once a process,
 so it never sees it; root cause not found. As children: 145.1 vs 159.8 tok/s, ENABLE, 10 s.
 Cold `tune --all`, the same model and GPU: 142 -> 97 s (kernel verdicts 33, the device block
-A/Bs ~40, per-device perf 6).
+A/Bs ~40, per-device perf 6). On CUDA three more of those A/Bs are rules (`cuda_rule_verdicts`,
+read off the verdicts Stage 1c just banked; `--thorough` measures them): the device-resident
+prefill block on (1e — it runs the host path's kernels without the round trips), the f16 K/V
+mirror on wherever its parity passed (1e-b — it halves the bytes a decode step reads), the
+direct Q4_K GEMM on (1e-g — no int8 copy of the weights), each a `(rule, CUDA: …)` line; and
+the batch-size sweep (6) leaves `batch_size` AUTO there (the device chunk is sized to free
+VRAM; its short-prompt pick, inside the noise, had cost pp16384 2-4% against AUTO). Each A/B
+loaded the model twice. The decode-graph A/Bs (1d, 1e-c) stay measured: the whole-step graph
+LOST on an sm_120 MIG slice. 97 -> 70 s.
 
 The sweep's `--validate-kernels` stage runs the GPU kernel parity probes and
 caches a pass/fail **verdict** per kernel (`TuningResult.kernel_verdicts`); the
@@ -1366,8 +1384,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_ZEROCOPY_WEIGHTS=0|1` — force zero-copy weights off / on (config:
   `[inference].zerocopy_weights`; env wins). Unset = AUTO: raw quant tensors are
   borrowed from the GGUF mmap (no private copy — ready in ~1/10 the time, weights are
-  reclaimable file pages) whenever a CUDA GPU is active, including layers a partial
-  offload leaves in RAM, and on every Linux host: there the CPU decodes FASTER from the
+  reclaimable file pages) whenever a GPU backend holds the weights in its own buffers —
+  CUDA (including layers a partial offload leaves in RAM), a SYCL device, Metal: there
+  a private copy was a second resident copy of the model beside the device one — and on
+  every Linux host: there the CPU decodes FASTER from the
   mapping (advised for 2 MiB pages, see `RUSTLLAMA_HUGE_PAGES`) than from a copy —
   10-core Broadwell, copy vs mapped: Qwen3-0.6B Q8_0 36.9 vs 39.6 tok/s, Qwen3-4B
   Q4_K_M 13.7 vs 14.6, Llama-3.2-3B 16.2 vs 18.1. Other CPU-only hosts copy unless the
@@ -1513,6 +1533,34 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   Iris Xe: 24.7 -> 29.4 tok/s. The block's verdict (`attn:dev_resident_block_sycl`) is
   PERF-gated by `tune --dev-attn` and build-stamped: after a rebuild run it (and
   `--validate-kernels`) before benching, or the block is off.
+- `RUSTLLAMA_SYCL_DECODE_WAVE_FIT=0` — keep the SYCL decode attention's split count (the
+  f16-mirror flash decode of the decode block, split-KV per 16 positions, up to 64). Default:
+  wave-fitted as CUDA's (`rsl_fd_wave_fit`: the count c <= it minimizing ceil(n_heads c /
+  slots) / c, slots = EUs x hardware threads an EU, `rsl_dev_sg_slots`) — an Iris Xe has 672,
+  so 16 heads x 64 splits was 1.52 waves and the fit takes 42. Both decode kernels (the tiled
+  and the per-head one) read a lane's slice of a K / V row as 32-bit words in 16-byte loads
+  where the mirrors are 16-byte aligned (`RslFdRow`; one load message a row at head_dim 128,
+  where 2-byte loads were 8, each a 16-lane gather touching 4 cache lines for 32 bytes — the
+  attention ran ~13 GB/s at depth), and request a step's V rows with its K rows (they do not
+  depend on the scores; not at width 256, whose rows would not fit the registers). Same bits.
+  Qwen3-0.6B Q8_0 decode on the Iris Xe at depth 512 / 2048 / 8192: 28.5 / 18.9 / 10.0 ->
+  28-33 / 20.5-24.5 / 12.2-15.5 tok/s (llama.cpp SYCL 21.0-22.6 / 14.6-18.7 / 7.5-8.6; the
+  laptop throttles, two interleaved rounds). The fit itself measured inside that noise here.
+- `RUSTLLAMA_SYCL_UNIFIED_KV=0|1` — keep a separate device K/V mirror on a unified-memory SYCL
+  GPU / use the host K/V as the mirror on any SYCL device (default: on where the SYCL GPU
+  shares the host's memory — `unified_memory_gpu_active`, no CUDA or Metal device active). An
+  iGPU's "device" mirror is the same LPDDR as the host K/V cache, so an f16 cache held every
+  K/V row twice and the blocks copied each between them. Here the f16 `KvCache` slabs are
+  allocated in shared USM (`KvBuf::Usm`, unzeroed: every reader is bounded by `seq_len`) and
+  handed to the SYCL decode / prefill blocks as `HostKvRows::Dev16`: they attend over them
+  directly — nothing seeded, the valid length the position, no host write-back (the prefill
+  block runs with `HostKvPtr::None`, the chain drain skips them). The context's own f16
+  mirrors are allocated only when a path still needs them (`UsmAttnContext::
+  ensure_kv_mirrors`: the per-op decode, a non-unified block). Greedy text identical unified
+  / mirror / host prefill. Qwen3-0.6B Q8_0 at ctx 8448, pp8192 (with the zero-copy weights
+  under `RUSTLLAMA_ZEROCOPY_WEIGHTS`): peak private 3479 -> 1946 MB, working set 3050 -> 2472,
+  GPU shared 1456 -> 1432 (llama.cpp SYCL 2823 / 3341 / 2318); prefill at depth 2048
+  5.1-5.3 -> 4.3-4.5 s (the block no longer copies the chunk's rows down); decode unchanged.
 - `RUSTLLAMA_SYCL_MMVQ_ROWS=1|2|4` (rows a work-group, default 2) /
   `RUSTLLAMA_SYCL_MMVQ_NW=1|2|4` (sub-groups a work-group; default 4 for rows of >= 32
   sub-group passes, else 2 — the fixed 4 spent short rows on the barrier + combine) — the
@@ -2351,6 +2399,23 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   the softmax instructions, which sit between the QK and P·V MMAs. pp16384 Qwen3-4B 4381 ->
   4280 ms (llama.cpp 4279), Llama-3.2-3B 3159 -> 3128 (3222), Qwen3-0.6B 1225 -> 1181
   (1141); pp4096 720 (749), 560 (557), 163 (169).
+- `RUSTLLAMA_ATTN_PREFILL_SPLIT=0` — keep every block of that kernel whole (default: a TAIL
+  KEY SPLIT, `rsl_attn_prefill_split`). Deep into a long prompt a chunk's blocks are of
+  nearly one length, so they run in waves of SMs x blocks a SM and the last wave holds the
+  remainder: Qwen3-0.6B (8 kv heads, a group of 2 — 32 positions a block) at a 2048-token
+  chunk is 512 blocks on an RTX 3070 Ti's 96 slots, 5.33 waves, the last a third full. The
+  whole waves run as before and each block past them is cut along its key tiles into
+  slots / tail pieces (<= 8, each at least two key tiles), so the tail is one full wave of
+  shorter pieces; each piece leaves its partial O / max / sum and the last of a block's
+  pieces to arrive merges them IN PIECE ORDER (the same bits whichever arrives last) — the
+  kernel's `SPL` form, a 1-D grid in the 2-D grid's block order. Only where the tail is at
+  most half a wave (a fuller one gains less than the partials cost, as the WS GEMMs'
+  stream-K found) and the keys start at least a chunk back (a shorter prefix gives blocks of
+  very different lengths, which the longest-first order already packs); under a graph
+  capture only with scratch already there. Float order only, graded by
+  `attn:prefill_tc_f16kv` with the split forced (`rsl_cuda_set_attn_split_force`: the later
+  half of any call's blocks cut in 3). Qwen3-0.6B pp16384 1181 -> 1139-1146 ms (llama.cpp
+  1137).
 - `RUSTLLAMA_QUANT_HOLD=0` — let every int8 prefill GEMM quantize its own input again
   (default: q/k/v share one activation quantization, gate/up another — 5 launches per
   layer down to 2; same values).

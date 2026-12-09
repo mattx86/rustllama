@@ -1374,10 +1374,17 @@ impl TuningResult {
     /// inherited: the K/V stage grades it on the tuned model alone (exact vs f32
     /// with the mirror rebuilt, the coherence guardrail), so another model's
     /// pick — possibly lossy — would reach this one ungraded, and a model whose
-    /// own tune banked none keeps the configured type.
+    /// own tune banked none keeps the configured type. Nor the prefill chunk
+    /// (`batch_size`): it amortizes the model's own GEMM weight passes against its
+    /// K/V and scratch, and another model's pick replaced the AUTO chunk — a
+    /// system-wide 1024 (one model's tune, at a 2048-token prompt, where 1024 and
+    /// 2048 were within noise) cost Qwen3-0.6B / Qwen3-4B 2% / 4% of a
+    /// 16384-token prefill against AUTO's 2048 (RTX 3070 Ti: 1185 vs 1163 ms, 4285
+    /// vs 4127).
     pub fn for_model(mut self, model: &str) -> Self {
         self.kv_dtype = None;
         self.kv_dtype_groups = None;
+        self.batch_size = None;
         if let Some(w) = self.model_winners.get(model).cloned() {
             macro_rules! overlay {
                 ($t:ident, $w:ident; $($f:ident),*) => {
@@ -2637,9 +2644,10 @@ mod tests {
         assert_eq!(va.kv_dtype.as_deref(), Some("f16"));
         assert_eq!(va.multi_gpu_mode.as_deref(), Some("pp"));
         assert_eq!(va.threads.as_ref().map(|p| p.gen_threads), Some(4));
-        // Never banked by A → the system-wide value.
+        // Never banked by A → the system-wide value; but never the prefill chunk,
+        // which is per model or AUTO.
         assert_eq!(va.flash_attention, Some(true));
-        assert_eq!(va.batch_size, Some(512));
+        assert_eq!(va.batch_size, None);
 
         let vb = back.for_model("B");
         // The K/V type is graded per model: B never inherits A's (or the

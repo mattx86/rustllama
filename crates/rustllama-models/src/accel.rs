@@ -3861,10 +3861,13 @@ pub fn set_moe_expert_cache_max_bytes(bytes: u64) {
 /// copy allocated among the loader's temporaries. CPU-only decode on a 10-core
 /// Broadwell, copy (on 2 MiB pages) vs mapped: Qwen3-0.6B Q8_0 36.9 vs 39.6 tok/s
 /// (42.8 from small folios), Qwen3-4B Q4_K_M 13.7 vs 14.6, Llama-3.2-3B Q4_K_M 16.2
-/// vs 18.1 — so Linux maps whatever the device. Elsewhere CPU-only hosts keep
-/// copying (unmeasured with this layout; force `zerocopy_weights = true` to map).
+/// vs 18.1 — so Linux maps whatever the device. A SYCL (Level Zero) or Metal GPU
+/// holds the weights in its own buffers too — shared USM / unified-memory buffers,
+/// host RAM on an integrated GPU — so a private copy was a SECOND resident copy of
+/// the model there. Elsewhere CPU-only hosts keep copying (unmeasured with this
+/// layout; force `zerocopy_weights = true` to map).
 pub fn zerocopy_weights_default() -> bool {
-    cuda_active() || cfg!(target_os = "linux")
+    cuda_active() || usm_attn_enabled() || mlx_active() || cfg!(target_os = "linux")
 }
 
 /// `RUSTLLAMA_ZEROCOPY_WEIGHTS` — borrow raw quant tensors from the GGUF
@@ -4573,6 +4576,24 @@ pub fn unified_memory_gpu_active() -> bool {
         && first_enabled_sycl_device_index()
             .and_then(|i| sk::device_info(i).ok())
             .is_some_and(|d| d.is_integrated)
+}
+
+/// True where a model's f16 K/V cache is allocated in shared USM and the SYCL decode /
+/// prefill blocks attend over it IN PLACE ([`HostKvRows::Dev16`]): an integrated SYCL GPU
+/// (no CUDA / Metal device active), whose shared USM is the same host memory. Elsewhere
+/// the blocks keep a device mirror of their own, seeded from the host cache and written
+/// back to it — on an iGPU that was a second full copy of the K/V in the same RAM
+/// (Qwen3-0.6B at 8K positions: ~0.9 GB) and a host write-back of every row.
+/// `RUSTLLAMA_SYCL_UNIFIED_KV=0|1` overrides.
+pub fn sycl_unified_kv() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(
+        || match std::env::var("RUSTLLAMA_SYCL_UNIFIED_KV").as_deref() {
+            Ok("0") => false,
+            Ok("1") => !cuda_active() && !mlx_active() && usm_attn_enabled(),
+            _ => !cuda_active() && !mlx_active() && unified_memory_gpu_active(),
+        },
+    )
 }
 
 /// VRAM (bytes) of the first enabled DEDICATED (non-integrated) SYCL device, for
@@ -8731,7 +8752,7 @@ impl UsmAttnContext {
             n_kv_heads = cfg.n_kv_heads,
             max_ctx = cfg.max_ctx,
             head_dim = cfg.head_dim,
-            "UsmAttnContext::try_new — beginning K/V cache allocation",
+            "UsmAttnContext::try_new (K/V mirrors on first need)",
         );
         let mut ctx = UsmAttnContext {
             cfg,
@@ -8807,9 +8828,45 @@ impl UsmAttnContext {
             q_scratch_f32: None,
             out_scratch_f32: None,
         };
+        let q_len = (cfg.n_heads as usize) * (cfg.head_dim as usize);
+        ctx.q_scratch = Some(unsafe {
+            std::mem::transmute::<sk::SyclSharedBuffer<'_, u16>, sk::SyclSharedBuffer<'static, u16>>(
+                sk::SyclSharedBuffer::alloc(&ctx.stream, q_len).ok()?,
+            )
+        });
+        ctx.out_scratch = Some(unsafe {
+            std::mem::transmute::<sk::SyclSharedBuffer<'_, u16>, sk::SyclSharedBuffer<'static, u16>>(
+                sk::SyclSharedBuffer::alloc(&ctx.stream, q_len).ok()?,
+            )
+        });
+        Some(ctx)
+    }
+
+    /// The per-layer f16 K/V mirrors, allocated (and zeroed) on first need: a context
+    /// whose model's host K/V slabs ARE the mirror ([`HostKvRows::Dev16`], an integrated
+    /// GPU) never allocates them — they were ~0.9 GB of a Qwen3-0.6B context at 8K
+    /// positions, a second copy of the host K/V. `false` = an allocation failed (the
+    /// caller declines to the host path); the context stays usable.
+    fn ensure_kv_mirrors(&mut self) -> bool {
+        let cfg = self.cfg;
+        if self.k_caches.len() == cfg.n_layers as usize {
+            return true;
+        }
+        self.k_caches.clear();
+        self.v_caches.clear();
+        let tid = std::thread::current().id();
         let kv_buf_len =
             (cfg.n_kv_heads as usize) * (cfg.max_ctx as usize) * (cfg.head_dim as usize);
-        let q_len = (cfg.n_heads as usize) * (cfg.head_dim as usize);
+        tracing::info!(
+            thread_id = ?tid,
+            n_layers = cfg.n_layers,
+            n_kv_heads = cfg.n_kv_heads,
+            max_ctx = cfg.max_ctx,
+            head_dim = cfg.head_dim,
+            kv_cache_mib = (2 * cfg.n_layers as usize * kv_buf_len * 2) >> 20,
+            "UsmAttnContext — allocating the f16 K/V mirrors",
+        );
+        let ctx = self;
         // SAFETY: each alloc borrows `&ctx.stream` for `'static`,
         // which is a lie. The Drop impl below frees them before
         // ctx.stream is destroyed. We never lend these buffers
@@ -8827,7 +8884,9 @@ impl UsmAttnContext {
                         error = ?e,
                         "UsmAttnContext::try_new — K cache allocation failed",
                     );
-                    return None;
+                    ctx.k_caches.clear();
+                    ctx.v_caches.clear();
+                    return false;
                 }
             };
             let k = unsafe {
@@ -8847,7 +8906,9 @@ impl UsmAttnContext {
                         error = ?e,
                         "UsmAttnContext::try_new — V cache allocation failed",
                     );
-                    return None;
+                    ctx.k_caches.clear();
+                    ctx.v_caches.clear();
+                    return false;
                 }
             };
             let v = unsafe {
@@ -8859,16 +8920,6 @@ impl UsmAttnContext {
             ctx.k_caches.push(k);
             ctx.v_caches.push(v);
         }
-        ctx.q_scratch = Some(unsafe {
-            std::mem::transmute::<sk::SyclSharedBuffer<'_, u16>, sk::SyclSharedBuffer<'static, u16>>(
-                sk::SyclSharedBuffer::alloc(&ctx.stream, q_len).ok()?,
-            )
-        });
-        ctx.out_scratch = Some(unsafe {
-            std::mem::transmute::<sk::SyclSharedBuffer<'_, u16>, sk::SyclSharedBuffer<'static, u16>>(
-                sk::SyclSharedBuffer::alloc(&ctx.stream, q_len).ok()?,
-            )
-        });
         // Zero the K/V caches so any unwritten positions don't
         // leak garbage into the attention output (the kernel
         // reads positions 0..kv_len; if kv_len > what we've
@@ -8884,7 +8935,7 @@ impl UsmAttnContext {
                 *slot = 0;
             }
         }
-        Some(ctx)
+        true
     }
 
     /// AirLLM streaming (SYCL): record that `key` (`bytes` long, in the device
@@ -10311,14 +10362,11 @@ pub fn prepare_usm_context(
         slot.is_some()
     });
     if result {
-        // K/V cache total: 2 (K+V) * n_layers * n_kv_heads * max_ctx
-        // * head_dim * 2 bytes (f16). Match the size SyclSharedBuffer
-        // allocates inside UsmAttnContext::try_new.
-        let kv_total_bytes =
-            2u64 * n_layers as u64 * n_kv_heads as u64 * max_ctx as u64 * head_dim as u64 * 2;
+        // The f16 K/V mirrors come on first need (`ensure_kv_mirrors`; never where the
+        // model's own slabs are the unified K/V).
         tracing::info!(
-            kv_cache_mib = kv_total_bytes / (1024 * 1024),
-            "USM attention context built — K/V caches committed to USM-shared memory"
+            unified_kv = sycl_unified_kv(),
+            "USM attention context built (K/V mirrors on first need)"
         );
     } else {
         tracing::warn!("prepare_usm_context failed: USM allocator returned Err — engine will run on CPU/host-pointer SYCL path");
@@ -10675,6 +10723,9 @@ pub fn try_flash_attn_decode_usm_f32(
         let valid = ctx.kv_valid_len[layer_idx];
         if pos > valid {
             log_usm_kv_gap_once(layer_idx, pos, valid);
+            return false;
+        }
+        if !ctx.ensure_kv_mirrors() {
             return false;
         }
 
@@ -13672,8 +13723,22 @@ impl KvSrc<'_> {
 /// round-to-nearest-even of the block's f32 row — what the host attention path writes,
 /// and what the SYCL f16 mirror holds.
 pub enum HostKvRows<'a> {
-    F32 { k: &'a mut [f32], v: &'a mut [f32] },
-    F16 { k: &'a mut [u16], v: &'a mut [u16] },
+    F32 {
+        k: &'a mut [f32],
+        v: &'a mut [f32],
+    },
+    F16 {
+        k: &'a mut [u16],
+        v: &'a mut [u16],
+    },
+    /// f16 slabs in shared USM on an integrated SYCL GPU ([`sycl_unified_kv`]): the SYCL
+    /// decode and prefill blocks attend over THESE as their K/V mirror and write each
+    /// token's rows into them — no mirror of their own, no seed, no write-back. Every
+    /// other reader takes them as [`Self::F16`] (host-addressable f16 memory).
+    Dev16 {
+        k: &'a mut [u16],
+        v: &'a mut [u16],
+    },
 }
 
 /// [`HostKvRows`] as raw pointers, for a layer the SYCL decode chain writes back later.
@@ -13681,6 +13746,8 @@ pub enum HostKvRows<'a> {
 enum HostKvRaw {
     F32(*mut f32, *mut f32),
     F16(*mut u16, *mut u16),
+    /// The rows are already in the slab (the block's mirror): nothing to write back.
+    Dev16,
 }
 
 impl HostKvRows<'_> {
@@ -13688,13 +13755,22 @@ impl HostKvRows<'_> {
         match self {
             HostKvRows::F32 { k, v } => HostKvRows::F32 { k, v },
             HostKvRows::F16 { k, v } => HostKvRows::F16 { k, v },
+            HostKvRows::Dev16 { k, v } => HostKvRows::Dev16 { k, v },
         }
     }
 
     fn src(&self) -> (KvSrc<'_>, KvSrc<'_>) {
         match self {
             HostKvRows::F32 { k, v } => (KvSrc::F32(k), KvSrc::F32(v)),
-            HostKvRows::F16 { k, v } => (KvSrc::F16(k), KvSrc::F16(v)),
+            HostKvRows::F16 { k, v } | HostKvRows::Dev16 { k, v } => (KvSrc::F16(k), KvSrc::F16(v)),
+        }
+    }
+
+    /// The slabs ARE the SYCL blocks' K/V mirror ([`Self::Dev16`]): their pointers.
+    fn dev_mirror(&mut self) -> Option<(*mut u16, *mut u16)> {
+        match self {
+            HostKvRows::Dev16 { k, v } => Some((k.as_mut_ptr(), v.as_mut_ptr())),
+            _ => None,
         }
     }
 
@@ -13708,6 +13784,7 @@ impl HostKvRows<'_> {
         match self {
             HostKvRows::F32 { k, v } => HostKvRaw::F32(k.as_mut_ptr(), v.as_mut_ptr()),
             HostKvRows::F16 { k, v } => HostKvRaw::F16(k.as_mut_ptr(), v.as_mut_ptr()),
+            HostKvRows::Dev16 { .. } => HostKvRaw::Dev16,
         }
     }
 
@@ -13730,7 +13807,7 @@ impl HostKvRows<'_> {
                     k[dst..dst + head_dim].copy_from_slice(&k_row[s.clone()]);
                     v[dst..dst + head_dim].copy_from_slice(&v_row[s]);
                 }
-                HostKvRows::F16 { k, v } => {
+                HostKvRows::F16 { k, v } | HostKvRows::Dev16 { k, v } => {
                     for (d, &x) in k[dst..dst + head_dim].iter_mut().zip(&k_row[s.clone()]) {
                         *d = half::f16::from_f32(x).to_bits();
                     }
@@ -13899,19 +13976,23 @@ pub fn try_decode_attn_block_sycl_f32(
     // this call re-enters USM_ATTN itself, so it must not nest inside our own
     // borrow. After it, `kv_valid_len[layer_idx] == pos` (so the gap check passes)
     // and the context exists with the matching cfg. Identical to the seed the
-    // per-op SYCL flash-decode path runs.
-    let (k_src, v_src) = host_kv.src();
-    usm_decode_seed_kv_rows(
-        k_src,
-        v_src,
-        layer_idx,
-        pos as u32,
-        n_heads as u32,
-        n_kv_heads as u32,
-        head_dim as u32,
-        max_ctx as u32,
-        n_layers as u32,
-    );
+    // per-op SYCL flash-decode path runs. Slabs that ARE the mirror (`Dev16`) hold
+    // every row already: nothing to seed or to check.
+    let unified = host_kv.dev_mirror();
+    if unified.is_none() {
+        let (k_src, v_src) = host_kv.src();
+        usm_decode_seed_kv_rows(
+            k_src,
+            v_src,
+            layer_idx,
+            pos as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            max_ctx as u32,
+            n_layers as u32,
+        );
+    }
     let kv_len = (pos + 1) as u32;
     // Returns `(ran, ffn_ran)`: `ran` = the device block handled this layer's
     // attention; `ffn_ran` = the fused dense FFN also ran on device (so the host
@@ -13940,7 +14021,13 @@ pub fn try_decode_attn_block_sycl_f32(
             }
             ctx.kv_epoch = epoch;
         }
-        let valid = ctx.kv_valid_len[layer_idx];
+        let valid = if unified.is_some() {
+            pos as u32
+        } else if ctx.ensure_kv_mirrors() {
+            ctx.kv_valid_len[layer_idx]
+        } else {
+            return (false, false, false);
+        };
         if pos as u32 > valid {
             return (false, false, false);
         }
@@ -13993,8 +14080,13 @@ pub fn try_decode_attn_block_sycl_f32(
         let defer = chain && dense_ffn_raw.is_some();
         // Extract the remaining raw pointers (raw ptrs don't hold the borrow).
         let stream_raw: *const sk::SyclStream = &*ctx.stream;
-        let kmir = ctx.k_caches[layer_idx].as_mut_ptr();
-        let vmir = ctx.v_caches[layer_idx].as_mut_ptr();
+        let (kmir, vmir) = match unified {
+            Some(m) => m,
+            None => (
+                ctx.k_caches[layer_idx].as_mut_ptr(),
+                ctx.v_caches[layer_idx].as_mut_ptr(),
+            ),
+        };
         // SAFETY: weight USM pointers are live (cached on this ctx's stream or
         // preloaded); the host slices (`hidden`/`h_norm2`/`k_buf`/`v_buf`/norms/
         // `inv_freq`) are sized to the dims (validated above); `kmir`/`vmir` are
@@ -14045,7 +14137,7 @@ pub fn try_decode_attn_block_sycl_f32(
             Ok((true, ffn)) => {
                 // The device scatter wrote mirror row [pos]; advance the valid
                 // range the same way the per-op decode path does.
-                if pos as u32 == valid {
+                if unified.is_none() && pos as u32 == valid {
                     ctx.kv_valid_len[layer_idx] = pos as u32 + 1;
                 }
                 note_sycl_success();
@@ -14073,11 +14165,12 @@ pub fn try_decode_attn_block_sycl_f32(
             }
         }
     });
-    if ran && !chained {
+    if ran && !chained && unified.is_none() {
         // Append this token's post-RoPE K / plain V (just written into k_buf/v_buf
         // by the block) into the host KV cache at `pos` (head-major), so the host
         // cache stays coherent for a later CPU fallback / the next mirror seed. (A
-        // chained layer's row is written by the drain.)
+        // chained layer's row is written by the drain; slabs that are the mirror
+        // already hold it.)
         host_kv.write_token(k_buf, v_buf, pos, n_kv_heads, head_dim, max_ctx);
     }
     // Chained or not, the block ran this layer (`tune --dev-attn` reads this count to
@@ -14397,6 +14490,8 @@ fn sycl_blk_scatter_pending(ctx: &mut UsmAttnContext, hidden: Option<&mut [f32]>
                     k: std::slice::from_raw_parts_mut(k, n),
                     v: std::slice::from_raw_parts_mut(v, n),
                 },
+                // the block wrote the row into the slab itself
+                HostKvRaw::Dev16 => continue,
             };
             rows.write_token(
                 &src[..d_kv],
@@ -14641,19 +14736,23 @@ pub fn try_prefill_block_sycl_f32(
         d_ff: 0,
     };
     // Mirror rows [valid, kv_len_base) from the host cache (a no-op once resident) —
-    // before borrowing the context: the seed borrows it itself.
-    let (k_src, v_src) = host_kv.src();
-    usm_decode_seed_kv_rows(
-        k_src,
-        v_src,
-        layer_idx,
-        kv_len_base as u32,
-        n_heads as u32,
-        n_kv_heads as u32,
-        head_dim as u32,
-        max_ctx as u32,
-        n_layers as u32,
-    );
+    // before borrowing the context: the seed borrows it itself. Slabs that ARE the
+    // mirror (`Dev16`) need none.
+    let unified = host_kv.dev_mirror();
+    if unified.is_none() {
+        let (k_src, v_src) = host_kv.src();
+        usm_decode_seed_kv_rows(
+            k_src,
+            v_src,
+            layer_idx,
+            kv_len_base as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            max_ctx as u32,
+            n_layers as u32,
+        );
+    }
     let ptr = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
     let extras = sk::DecodeBlockExtras {
         q_norm: ptr(q_norm),
@@ -14667,7 +14766,14 @@ pub fn try_prefill_block_sycl_f32(
     let ran = USM_ATTN.with(|cell| {
         let mut slot = cell.borrow_mut();
         // A rebuilt context would be a new stream (and lose a resident residual):
-        // only the seed above builds it.
+        // only the seed above builds it — or, with no seed, this call where there is
+        // no context of this shape and so no residual to lose.
+        if unified.is_some() && !slot.as_ref().is_some_and(|c| c.cfg == cfg) {
+            if hidden_resident {
+                return false;
+            }
+            *slot = UsmAttnContext::try_new(cfg);
+        }
         let Some(ctx) = slot.as_mut().filter(|c| c.cfg == cfg) else {
             return false;
         };
@@ -14680,9 +14786,14 @@ pub fn try_prefill_block_sycl_f32(
         }
         // The attention reads mirror rows [0, kv_len_base + n_new): the history must be
         // there (the seed fills it; a gap means it could not).
-        let valid = ctx.kv_valid_len[layer_idx] as usize;
-        if kv_len_base > valid {
-            return false;
+        if unified.is_none() {
+            if !ctx.ensure_kv_mirrors() {
+                return false;
+            }
+            let valid = ctx.kv_valid_len[layer_idx] as usize;
+            if kv_len_base > valid {
+                return false;
+            }
         }
         let mut res = |t: &Tensor, kind: i32| {
             resolve_block_weight_usm(ctx, t).map(|p| sk::BlockWeight {
@@ -14731,8 +14842,13 @@ pub fn try_prefill_block_sycl_f32(
             window,
             softcap,
         };
-        let kmir = ctx.k_caches[layer_idx].as_mut_ptr();
-        let vmir = ctx.v_caches[layer_idx].as_mut_ptr();
+        let (kmir, vmir) = match unified {
+            Some(m) => m,
+            None => (
+                ctx.k_caches[layer_idx].as_mut_ptr(),
+                ctx.v_caches[layer_idx].as_mut_ptr(),
+            ),
+        };
         let w8a8 = sycl_prefill_w8a8_codes();
         // SAFETY: the weight pointers are this context's USM uploads (or preloaded USM
         // tensors) of the validated shapes; the norms / inv_freq / extras / `hidden` are
@@ -14751,6 +14867,8 @@ pub fn try_prefill_block_sycl_f32(
                 match host_kv.raw() {
                     HostKvRaw::F32(k, v) => sk::HostKvPtr::F32 { k, v },
                     HostKvRaw::F16(k, v) => sk::HostKvPtr::F16 { k, v },
+                    // the mirror IS the host slab: no copy down
+                    HostKvRaw::Dev16 => sk::HostKvPtr::None,
                 },
                 kmir,
                 vmir,
@@ -14763,7 +14881,7 @@ pub fn try_prefill_block_sycl_f32(
         match r {
             Ok(true) => {
                 let end = (kv_len_base + n_new) as u32;
-                if end > ctx.kv_valid_len[layer_idx] {
+                if unified.is_none() && end > ctx.kv_valid_len[layer_idx] {
                     ctx.kv_valid_len[layer_idx] = end;
                 }
                 note_sycl_success();
@@ -16446,6 +16564,9 @@ fn usm_decode_seed_kv_rows(
         let valid = ctx.kv_valid_len[layer_idx] as usize;
         if valid >= posu {
             return true; // already resident up to here — nothing to seed
+        }
+        if !ctx.ensure_kv_mirrors() {
+            return false;
         }
         // Mirror layout == host layout ((h*mc+row)*hd + d), so src and dst
         // indices coincide and a head's rows [valid, pos) are one run; f32 is

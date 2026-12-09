@@ -3525,6 +3525,23 @@ fn f16_kv_mirror_on(
     mirror && tc && hd % 16 == 0
 }
 
+/// The CUDA perf A/Bs `tune --all` banks by rule instead of measuring (unless
+/// `--thorough`), read off the verdicts Stage 1c just banked: `None` off CUDA (the CUDA
+/// parity harness alone banks `attn:kv_mirror_f16`), else whether that parity passed.
+/// Each of those A/Bs could only confirm what the GPU's arithmetic decides — the
+/// device-resident prefill block runs the host path's kernels without its round trips;
+/// an f16 K/V mirror halves the bytes every decode step reads (Qwen3-4B 145 vs 160
+/// tok/s on an RTX 3070 Ti); the direct Q4_K GEMM keeps no int8 copy of the weights
+/// (VRAM), where the repack's only case was a card with room to spare — and each
+/// loaded the model twice: ~25 s of a cold `tune --all`. The decode-graph A/Bs (Stage
+/// 1d, 1e-c) stay measured: the whole-step graph LOST on an sm_120 MIG slice.
+fn cuda_rule_verdicts(cache_dir: Option<&std::path::Path>, cache_key: &str) -> Option<bool> {
+    let t = cache_dir.and_then(|d| rustllama_tuner::load_cache(d, cache_key).ok().flatten())?;
+    t.kernel_verdicts
+        .get(rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16)
+        .copied()
+}
+
 /// Whether the GGUF is an MLA model (DeepSeek V2 / V3, GLM-5.x, Kimi K2): its attention
 /// runs on the MLA path, not in the device decode blocks.
 fn gguf_is_mla(model_path: &std::path::Path) -> bool {
@@ -10767,6 +10784,20 @@ fn cmd_tune_all(
             tracing::warn!(error = %e, "stage 1c (validate kernels) failed; continuing");
         }
     }
+    // CUDA: three perf A/Bs below are rules (see `cuda_rule_verdicts`); `--thorough`
+    // measures them.
+    let cuda_rules = if thorough {
+        None
+    } else {
+        cuda_rule_verdicts(cache_dir.as_deref(), &cache_key)
+    };
+    let bank_rule = |name: &str, on: bool, why: &str| {
+        let verdict = [(name.to_string(), on)];
+        match persist_kernel_verdicts(&verdict) {
+            Ok(()) => println!("(rule, CUDA: {why}: {name} = {on}; --thorough measures it)"),
+            Err(e) => tracing::warn!(error = %e, "could not bank rule verdict {name}"),
+        }
+    };
 
     println!();
     println!("Stage 1d/10: dev-attn perf (A/B the #2 device-resident attention block, f32 KV)");
@@ -10797,6 +10828,12 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_dev_prefill) {
         println!("(skipped: dev-prefill verdict already cached for this build)");
+    } else if cuda_rules.is_some() {
+        bank_rule(
+            rustllama_tuner::VERDICT_PREFILL_DEV_RESIDENT_BLOCK,
+            true,
+            "the device-resident prefill block runs the host path's kernels without its round trips",
+        );
     } else {
         // Model-dependent f32-KV prefill A/B; CUDA-only (the stage self-skips off
         // CUDA). Subprocess like the others for a clean GPU context.
@@ -10845,6 +10882,16 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_kv_mirror_f16) {
         println!("(skipped: kv-mirror-f16 verdict already cached for this build)");
+    } else if let Some(parity) = cuda_rules {
+        bank_rule(
+            rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16_FASTER,
+            parity,
+            if parity {
+                "an f16 K/V mirror halves the bytes each decode step reads"
+            } else {
+                "the f16 K/V mirror failed its parity check here"
+            },
+        );
     } else {
         // Model-dependent f32-KV-storage decode A/B; CUDA-only (the stage self-skips
         // off CUDA). Runs AFTER Stage 1c — `--validate-kernels` banks `attn:prefill_tc`,
@@ -10965,6 +11012,12 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_q4k_direct) {
         println!("(skipped: q4k-direct verdict already cached for this build)");
+    } else if cuda_rules.is_some() {
+        bank_rule(
+            rustllama_tuner::VERDICT_GEMM_Q4K_DIRECT_FASTER,
+            true,
+            "the direct Q4_K GEMM keeps no int8 copy of the weights",
+        );
     } else {
         // End-to-end prefill A/B; CUDA-only (the stage self-skips off CUDA). Fresh load per
         // arm so the repack arm re-incurs its ~3.3GB reclaim-thrash (the real cost an
@@ -11335,6 +11388,14 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_batch_size) {
         println!("(skipped: batch_size winner already cached)");
+    } else if cuda_rules.is_some() {
+        // A rule on CUDA: the AUTO chunk already sizes the device-resident prefill to
+        // the measured sweet spot (2048) under free VRAM, falling back on OOM; the
+        // sweep, at its short prompt, picked among candidates within noise of each
+        // other, and a pick under AUTO's cost the long prompts (pp16384 2-4%).
+        println!(
+            "(rule, CUDA: batch_size stays AUTO — the device prefill chunk is sized to free VRAM; --thorough measures it)"
+        );
     } else {
         // `batch_candidates` / `batch_repeats` are already the effective
         // (quick/thorough-resolved) values; the child re-applies the same
@@ -12693,9 +12754,9 @@ pub fn placement_cache_lookup(model_key: &str) -> Option<u32> {
 }
 
 /// Consumer-side hook for the batch-size axis: `model`'s own `batch_size`
-/// winner, else the system-wide one (the last tune of any model), else
-/// `config_default`. Per model because the prefill GEMM shapes the chunk
-/// amortizes are the model's.
+/// winner, else `config_default` (0 = AUTO) — never the system-wide value (the
+/// last tune of any model; `TuningResult::for_model`). Per model because the
+/// prefill GEMM shapes the chunk amortizes are the model's.
 pub fn batch_size_from_cache_or_default(config_default: u32, auto_apply: bool, model: &str) -> u32 {
     if !auto_apply {
         return config_default;
@@ -12835,7 +12896,7 @@ pub fn cmd_tuning_show(config_path: &std::path::Path) -> anyhow::Result<()> {
     println!();
     println!("system-wide winners (the most recent tune of any model; used for a model with no value of its own):");
     println!();
-    println!("batch_size winner:");
+    println!("batch_size winner (the last tune's; a model reads only its own):");
     match tuning.batch_size {
         Some(b) => println!("  {b}"),
         None => {

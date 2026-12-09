@@ -174,8 +174,9 @@ fn placement_consumer_returns_default_when_cache_absent() {
     assert_eq!(applied, 999, "absent cache → default wins");
 }
 
-/// Batch-size consumer mirrors placement: writes round-trip and
-/// reads back via the consumer.
+/// Batch-size consumer: a model's own winner round-trips through the consumer;
+/// a system-wide value alone (no tune model named) reaches no model — the prefill
+/// chunk is per model, else the configured / AUTO value.
 #[test]
 fn batch_size_consumer_reads_back_persisted_winner() {
     let dir = std::env::temp_dir().join("rustllama-cli-tune-consume-batch");
@@ -183,6 +184,11 @@ fn batch_size_consumer_reads_back_persisted_winner() {
     let device = synth_device();
 
     persist_batch_size_winner_to(&dir, KEY, &device, 1024).expect("persist");
+    let applied = batch_size_from_cache_or_default_to(&dir, KEY, "any-model", 512);
+    assert_eq!(applied, 512, "a system-wide chunk is never inherited");
+    let mut t = load_cache(&dir, KEY).unwrap().unwrap();
+    t.set_winner_for(Some("any-model"), |w| w.batch_size = Some(1024));
+    save_cache(&dir, &t).expect("save");
     let applied = batch_size_from_cache_or_default_to(&dir, KEY, "any-model", 512);
     assert_eq!(applied, 1024);
 
@@ -233,7 +239,7 @@ fn placement_persist_overwrites_same_model_key() {
 }
 
 /// A model reads its OWN winner over the system-wide one; a model with no entry
-/// of its own reads the system-wide value (the last tune of any model). Before
+/// of its own keeps the configured value (never another model's chunk). Before
 /// per-model winners, the second model's tune overwrote the first's.
 #[test]
 fn batch_size_consumer_reads_the_models_own_winner() {
@@ -256,10 +262,11 @@ fn batch_size_consumer_reads_the_models_own_winner() {
         batch_size_from_cache_or_default_to(&dir, KEY, "model-b", 1),
         512
     );
-    // The last set_winner_for also set the system-wide value.
+    // The last set_winner_for also set the system-wide value, which a model
+    // without its own winner does not inherit.
     assert_eq!(
         batch_size_from_cache_or_default_to(&dir, KEY, "model-c", 1),
-        512
+        1
     );
 
     let _ = std::fs::remove_dir_all(&dir);

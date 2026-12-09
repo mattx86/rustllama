@@ -16799,33 +16799,43 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     err = Some("alloc".to_string());
                     break;
                 };
-                // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device;
-                // base + nn <= max_ctx.
-                let res = unsafe {
-                    ck::flash_attn_prefill_f16_tc(
-                        &stream,
-                        qb.as_ptr() as *const f32,
-                        kb.as_ptr() as *const f32,
-                        vb.as_ptr() as *const f32,
-                        ob.as_mut_ptr() as *mut f32,
-                        nh,
-                        nkv,
-                        hd,
-                        max_ctx,
-                        base,
-                        nn,
-                        win,
-                        cap,
-                        true,
-                    )
-                };
-                if let Err(e) = res {
-                    err = Some(format!("case {ci}: {e}"));
+                // Each case whole, then with the later half of its blocks cut into 3 key
+                // pieces merged by their last piece (the tail split's form; by default it
+                // runs only deep into long prompts).
+                for force in [0, 3] {
+                    ck::set_attn_split_force(force);
+                    // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device;
+                    // base + nn <= max_ctx.
+                    let res = unsafe {
+                        ck::flash_attn_prefill_f16_tc(
+                            &stream,
+                            qb.as_ptr() as *const f32,
+                            kb.as_ptr() as *const f32,
+                            vb.as_ptr() as *const f32,
+                            ob.as_mut_ptr() as *mut f32,
+                            nh,
+                            nkv,
+                            hd,
+                            max_ctx,
+                            base,
+                            nn,
+                            win,
+                            cap,
+                            true,
+                        )
+                    };
+                    if let Err(e) = res {
+                        err = Some(format!("case {ci} (split {force}): {e}"));
+                        break;
+                    }
+                    let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
+                    worst_cos = worst_cos.min(cos);
+                    worst_rel = worst_rel.max(max_rel);
+                }
+                ck::set_attn_split_force(0);
+                if err.is_some() {
                     break;
                 }
-                let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
-                worst_cos = worst_cos.min(cos);
-                worst_rel = worst_rel.max(max_rel);
             }
             match err {
                 Some(e) => {
@@ -16844,7 +16854,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         "attn:prefill_tc_f16kv",
                         key,
                         &format!(
-                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 128/256)"
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 128/256; whole + key split 3)"
                         ),
                     );
                 }
