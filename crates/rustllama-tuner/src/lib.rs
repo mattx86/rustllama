@@ -244,6 +244,11 @@ pub const VERDICT_MOE_DEV_SORT: &str = "moe:dev_sort";
 /// faster than the CUDA-core GQA-shared kernel at a 512-token prefill. Backs
 /// `attn_wide_tc_enabled`.
 pub const VERDICT_ATTN_WIDE_TC: &str = "attn:rows_f16_wide_tc";
+/// The GQA flash prefill (head_dim 128) with each 32-key tile's P V accumulated in fp16 by
+/// the tensor cores — LOSSY, graded like `attn:prefill_tc_f16kv` against the CPU flash
+/// prefill, an overflowing tile redone at f32 — AND faster than the f32-accumulate kernel at
+/// a long key range. Backs `attn_pvh_enabled`.
+pub const VERDICT_ATTN_PVH: &str = "attn:prefill_pvh";
 /// The CUDA hybrid forward's chunked gated delta rule (prefill): matches the per-row kernel
 /// to float order AND is faster at a 512-row prefill.
 pub const VERDICT_HYB_DELTA_CHUNKED: &str = "hyb:delta_chunked";

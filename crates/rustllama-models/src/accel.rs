@@ -431,6 +431,7 @@ fn dtype_to_packed_kind(dtype: Dtype) -> Option<PackedKind> {
         Dtype::Q3_KRaw => Some(PackedKind::Q3_K),
         Dtype::PQ2_0Raw => Some(PackedKind::Pq2_0),
         Dtype::Mxfp4Raw => Some(PackedKind::Mxfp4),
+        Dtype::Mxfp4GgmlRaw => Some(PackedKind::Mxfp4Ggml),
         Dtype::Mxfp6Raw => Some(PackedKind::Mxfp6),
         Dtype::Mxfp8Raw => Some(PackedKind::Mxfp8),
         _ => None,
@@ -1213,6 +1214,16 @@ fn attn_wide_tc_enabled() -> bool {
                 "RUSTLLAMA_ATTN_WIDE_TC",
                 rustllama_tuner::VERDICT_ATTN_WIDE_TC,
             )
+    })
+}
+
+/// The GQA flash prefill's fp16-accumulate P V (head_dim 128) — the `attn:prefill_pvh`
+/// verdict (correct vs the CPU reference AND faster than the f32-accumulate kernel at a long
+/// key range); `RUSTLLAMA_ATTN_PVH=0|1` overrides it.
+fn attn_pvh_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        cuda_active() && verdict_gate("RUSTLLAMA_ATTN_PVH", rustllama_tuner::VERDICT_ATTN_PVH)
     })
 }
 
@@ -13825,6 +13836,7 @@ pub fn try_decode_attn_block_sycl_f32(
         b_k: ptr(b_k),
         b_v: ptr(b_v),
         rope_interleaved,
+        w8a8_codes: sycl_decode_w8a8_codes(),
         ..Default::default()
     };
     if hidden.len() != d_model
@@ -14467,6 +14479,40 @@ pub fn sycl_prefill_w8a8_codes() -> u32 {
             }
         },
     )
+}
+
+/// The SYCL DECODE matvecs' int8-activation codes: bit `c` = block code `c`'s matvecs
+/// (decode block, the hybrid forward's single rows, the single-row dispatch) on int8
+/// activations — the input quantized once per 32 into records and the format's int8
+/// words dotted by dp4a (`RslMmvqW8`). LOSSY: each format from its own
+/// `matvec:w8a8_sycl:<fmt>` verdict — graded vs the fair W8A8 reference AND faster than
+/// the f32 lanes at the decode shapes. `RUSTLLAMA_SYCL_W8A8_DECODE=1` = every format,
+/// `=0` = none. Fail-closed.
+pub fn sycl_decode_w8a8_codes() -> u32 {
+    static CODES: OnceLock<u32> = OnceLock::new();
+    *CODES.get_or_init(
+        || match std::env::var("RUSTLLAMA_SYCL_W8A8_DECODE").ok().as_deref() {
+            Some("1") => 0x7FFFF,
+            Some("0") => 0,
+            _ => BlockFmt::ALL.iter().fold(0, |m, f| {
+                if kernel_verdict(&format!("matvec:w8a8_sycl:{}", f.name())) {
+                    m | (1 << f.code())
+                } else {
+                    m
+                }
+            }),
+        },
+    )
+}
+
+/// The per-op single-row SYCL matvec's flags for block format `f`: wait, and int8
+/// activations where [`sycl_decode_w8a8_codes`] has the format.
+fn sycl_decode_mv_flags(f: BlockFmt) -> i32 {
+    if sycl_decode_w8a8_codes() & (1u32 << f.code()) != 0 {
+        sk::BLOCK_WAIT | sk::BLOCK_W8A8
+    } else {
+        sk::BLOCK_WAIT
+    }
 }
 
 /// Whether a device-resident PREFILL block can run on this host at all — the CUDA block
@@ -15191,7 +15237,10 @@ pub(crate) fn sycl_gen_decode(
                 l.eps,
                 l.window,
                 l.softcap,
-                l.extras(),
+                sk::DecodeBlockExtras {
+                    w8a8_codes: sycl_decode_w8a8_codes(),
+                    ..l.extras()
+                },
                 sk::DecodeBlockChain {
                     slot: step as u32,
                     n_slots: n_steps as u32,
@@ -18580,9 +18629,10 @@ pub fn try_rope_usm_f32(
 }
 
 /// Which packed-layout USM matvec kernel to dispatch against the
-/// cached weight bytes. Today only Q8_0Raw and Q4_KRaw are wired;
-/// the table grows as more quants get USM matvecs (Q5_K_M, Q6_K
-/// are the natural next adds).
+/// cached weight bytes (and the failure latch's slot). The GGUF block
+/// formats (`block_fmt`) all run the generic block FFIs
+/// (`sk::block_mv_usm_raw` / `block_mm_usm_raw`); the rest — PTQ1_0,
+/// Q8_K, PQ2_0, MXFP4/6/8 — their own kernels.
 #[allow(non_camel_case_types)] // names mirror the GGUF / Dtype naming.
 #[derive(Clone, Copy)]
 enum PackedMatvecKind {
@@ -19268,333 +19318,102 @@ pub fn try_matvec_tensor_usm_f32(
         };
         let x_ptr = ctx.matvec_x_f32.as_ref().unwrap().as_ptr();
         let out_ptr = ctx.matvec_out_f32.as_mut().unwrap().as_mut_ptr();
-        let ok = match kind {
-            // SAFETY: all USM pointers on `stream`; sizes validated
-            // above; the kernel `.wait()`s before returning.
-            // `lws = 0` selects the kernel TU's hand-picked default
-            // (64). The autotuner cache returns the tuned value per
-            // `(kernel, M, K)` if present; otherwise 0 → default.
-            PackedMatvecKind::Q8_0 => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q8_0_PACKED_USM, m, k);
-                sk::matvec_q8_0_packed_f32_usm_raw(
+        let ok = if let Some(f) = block_fmt(w.dtype) {
+            // SAFETY: all USM pointers on `stream`; sizes validated above; `BLOCK_WAIT`
+            // waits before returning.
+            unsafe {
+                sk::block_mv_usm_raw(
                     &*stream_raw,
+                    f.code(),
                     w_ptr,
+                    std::ptr::null(),
                     x_ptr,
                     out_ptr,
+                    std::ptr::null_mut(),
                     m as u32,
                     k as u32,
-                    lws,
+                    sycl_decode_mv_flags(f),
                 )
             }
-            .is_ok(),
-            PackedMatvecKind::Q4_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q4K_PACKED_USM, m, k);
-                sk::matvec_q4_k_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
+            .unwrap_or(false)
+        } else {
+            match kind {
+                PackedMatvecKind::PTQ1_0 => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
+                    sk::matvec_ptq1_0_packed_f32_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Q8_K => unsafe {
+                    sk::matvec_q8_k_packed_f32_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::PQ2_0 => unsafe {
+                    sk::matvec_pq2_0_packed_f32_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Mxfp4 => unsafe {
+                    sk::matvec_mxfp4_packed_f32_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Mxfp6 => unsafe {
+                    sk::matvec_mxfp6_packed_f32_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                PackedMatvecKind::Mxfp8 => unsafe {
+                    sk::matvec_mxfp8_packed_f32_usm_raw(
+                        &*stream_raw,
+                        w_ptr,
+                        x_ptr,
+                        out_ptr,
+                        m as u32,
+                        k as u32,
+                        0,
+                    )
+                }
+                .is_ok(),
+                // The block formats took the `if` above.
+                _ => false,
             }
-            .is_ok(),
-            PackedMatvecKind::Q5_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q5K_PACKED_USM, m, k);
-                sk::matvec_q5_k_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q6_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q6K_PACKED_USM, m, k);
-                sk::matvec_q6_k_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ4_NL => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM, m, k);
-                sk::matvec_iq4_nl_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ4_XS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM, m, k);
-                sk::matvec_iq4_xs_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ1_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_S_PACKED_USM, m, k);
-                sk::matvec_iq1_s_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_XXS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM, m, k);
-                sk::matvec_iq2_xxs_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ1_M => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_M_PACKED_USM, m, k);
-                sk::matvec_iq1_m_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_XS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM, m, k);
-                sk::matvec_iq2_xs_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_S_PACKED_USM, m, k);
-                sk::matvec_iq2_s_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ3_XXS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM, m, k);
-                sk::matvec_iq3_xxs_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ3_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_S_PACKED_USM, m, k);
-                sk::matvec_iq3_s_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::PTQ1_0 => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
-                sk::matvec_ptq1_0_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            // The CPU-parity + MX packed formats (legacy Q4_0/Q5_0/Q4_1/
-            // Q5_1, K-quant Q2_K/Q3_K/Q8_K, PrismML PQ2_0, MXFP4/6/8) route
-            // through the DIRECT single-row call with `lws = 0` — the
-            // kernel-TU-picked default work-group size. These have no
-            // autotuner `KERNEL_*` const, so we skip `tuned_lws_for` (no new
-            // tuner consts needed). Each now has a batched twin below (same
-            // lws=0), so PREFILL reaches the GPU too — no CPU-prefill fallback.
-            PackedMatvecKind::Q4_0 => unsafe {
-                sk::matvec_q4_0_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q5_0 => unsafe {
-                sk::matvec_q5_0_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q4_1 => unsafe {
-                sk::matvec_q4_1_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q5_1 => unsafe {
-                sk::matvec_q5_1_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q2_K => unsafe {
-                sk::matvec_q2_k_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q3_K => unsafe {
-                sk::matvec_q3_k_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q8_K => unsafe {
-                sk::matvec_q8_k_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::PQ2_0 => unsafe {
-                sk::matvec_pq2_0_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Mxfp4 => unsafe {
-                sk::matvec_mxfp4_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Mxfp6 => unsafe {
-                sk::matvec_mxfp6_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Mxfp8 => unsafe {
-                sk::matvec_mxfp8_packed_f32_usm_raw(
-                    &*stream_raw,
-                    w_ptr,
-                    x_ptr,
-                    out_ptr,
-                    m as u32,
-                    k as u32,
-                    0,
-                )
-            }
-            .is_ok(),
         };
         note_packed_kind_result(kind, ok);
         if !ok {
@@ -19784,7 +19603,8 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
     if !matvec_above_min_flops(4u64 * m as u64 * k as u64) {
         return false;
     }
-    // Only dtypes with a fused kernel land here. The rest return
+    // Only dtypes with a fused kernel land here: every GGUF block format
+    // (one generic launch for both matrices) and PTQ1_0. The rest return
     // false (caller dispatches via two `try_matvec_tensor_usm_f32`).
     let kind = match w_gate.dtype {
         Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
@@ -19801,10 +19621,8 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
         Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
         Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
         Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        // Mapped for kind-consistency with the single-row gate; there is
-        // no fused gate+up kernel for these 8 formats, so they land on
-        // the `_ => return false` launch arm below and the caller falls
-        // back to two separate `try_matvec_tensor_usm_f32` calls.
+        // Q8_K / PQ2_0 have no fused kernel: they land on the launch's
+        // `_ => return false` arm and the caller runs two matvecs.
         Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
         Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
         Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
@@ -19894,11 +19712,12 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
         let x_ptr = ctx.matvec_x_f32.as_ref().unwrap().as_ptr();
         let gate_ptr = ctx.matvec_out_f32.as_mut().unwrap().as_mut_ptr();
         let up_ptr = ctx.matvec_out2_f32.as_mut().unwrap().as_mut_ptr();
-        let ok = match kind {
-            PackedMatvecKind::Q4_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q4K_PACKED_USM, m, k);
-                sk::matvec_q4_k_gate_up_fused_usm_raw(
+        let ok = if let Some(f) = block_fmt(w_gate.dtype) {
+            // SAFETY: as the single-row call; gate and up are one format and shape.
+            unsafe {
+                sk::block_mv_usm_raw(
                     &*stream_raw,
+                    f.code(),
                     g_ptr,
                     u_ptr,
                     x_ptr,
@@ -19906,211 +19725,32 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
                     up_ptr,
                     m as u32,
                     k as u32,
-                    lws,
+                    sycl_decode_mv_flags(f),
                 )
             }
-            .is_ok(),
-            PackedMatvecKind::Q8_0 => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q8_0_PACKED_USM, m, k);
-                sk::matvec_q8_0_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
+            .unwrap_or(false)
+        } else {
+            match kind {
+                // PTQ1_0 (Bonsai ternary) fused gate+up (its tuned LWS). Q8_K /
+                // PQ2_0 have no fused kernel and fall to `_ => return false`
+                // (the caller runs two separate matvecs).
+                PackedMatvecKind::PTQ1_0 => unsafe {
+                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
+                    sk::matvec_ptq1_0_gate_up_fused_usm_raw(
+                        &*stream_raw,
+                        g_ptr,
+                        u_ptr,
+                        x_ptr,
+                        gate_ptr,
+                        up_ptr,
+                        m as u32,
+                        k as u32,
+                        lws,
+                    )
+                }
+                .is_ok(),
+                _ => return false,
             }
-            .is_ok(),
-            PackedMatvecKind::Q5_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q5K_PACKED_USM, m, k);
-                sk::matvec_q5_k_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::Q6_K => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q6K_PACKED_USM, m, k);
-                sk::matvec_q6_k_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ4_NL => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM, m, k);
-                sk::matvec_iq4_nl_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ4_XS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM, m, k);
-                sk::matvec_iq4_xs_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ1_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_S_PACKED_USM, m, k);
-                sk::matvec_iq1_s_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_XXS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM, m, k);
-                sk::matvec_iq2_xxs_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ1_M => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_M_PACKED_USM, m, k);
-                sk::matvec_iq1_m_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_XS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM, m, k);
-                sk::matvec_iq2_xs_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ2_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_S_PACKED_USM, m, k);
-                sk::matvec_iq2_s_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ3_XXS => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM, m, k);
-                sk::matvec_iq3_xxs_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            PackedMatvecKind::IQ3_S => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_S_PACKED_USM, m, k);
-                sk::matvec_iq3_s_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            // PTQ1_0 (Bonsai ternary) fused gate+up — mirrors the Q8_0/
-            // Q4_K arms above (same guards, tuner-const LWS source). The
-            // remaining 8 packed formats have no fused gate+up kernel and
-            // fall to the `_ => return false` arm (caller runs two
-            // separate matvecs).
-            PackedMatvecKind::PTQ1_0 => unsafe {
-                let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
-                sk::matvec_ptq1_0_gate_up_fused_usm_raw(
-                    &*stream_raw,
-                    g_ptr,
-                    u_ptr,
-                    x_ptr,
-                    gate_ptr,
-                    up_ptr,
-                    m as u32,
-                    k as u32,
-                    lws,
-                )
-            }
-            .is_ok(),
-            _ => return false,
         };
         note_packed_kind_result(kind, ok);
         if !ok {
@@ -20211,10 +19851,8 @@ pub fn try_matvec_out_proj_add_rmsnorm_usm_f32(
         Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
         Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
         Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        // Mapped for kind-consistency; there is no fused
-        // matvec+add+rmsnorm path for these 8 formats, so stage 1's
-        // launch match falls them to `_ => return false` and the caller
-        // takes the legacy unfused matvec + F16 add_rmsnorm pair.
+        // Q8_K / PQ2_0 have no stage-1 arm: they fall to `_ => return
+        // false` and the caller takes the unfused matvec + add_rmsnorm pair.
         Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
         Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
         Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
@@ -20301,75 +19939,42 @@ pub fn try_matvec_out_proj_add_rmsnorm_usm_f32(
                 .is_ok()
             };
         }
-        let ok_matvec = match kind {
-            PackedMatvecKind::Q8_0 => h6_matvec!(
-                sk::matvec_q8_0_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q8_0_PACKED_USM
-            ),
-            PackedMatvecKind::Q4_K => h6_matvec!(
-                sk::matvec_q4_k_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q4K_PACKED_USM
-            ),
-            PackedMatvecKind::Q5_K => h6_matvec!(
-                sk::matvec_q5_k_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q5K_PACKED_USM
-            ),
-            PackedMatvecKind::Q6_K => h6_matvec!(
-                sk::matvec_q6_k_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_Q6K_PACKED_USM
-            ),
-            PackedMatvecKind::IQ4_NL => h6_matvec!(
-                sk::matvec_iq4_nl_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM
-            ),
-            PackedMatvecKind::IQ4_XS => h6_matvec!(
-                sk::matvec_iq4_xs_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ1_S => h6_matvec!(
-                sk::matvec_iq1_s_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ1_S_PACKED_USM
-            ),
-            PackedMatvecKind::IQ1_M => h6_matvec!(
-                sk::matvec_iq1_m_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ1_M_PACKED_USM
-            ),
-            PackedMatvecKind::IQ2_XXS => h6_matvec!(
-                sk::matvec_iq2_xxs_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ2_XS => h6_matvec!(
-                sk::matvec_iq2_xs_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ2_S => h6_matvec!(
-                sk::matvec_iq2_s_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ2_S_PACKED_USM
-            ),
-            PackedMatvecKind::IQ3_XXS => h6_matvec!(
-                sk::matvec_iq3_xxs_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM
-            ),
-            PackedMatvecKind::IQ3_S => h6_matvec!(
-                sk::matvec_iq3_s_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_IQ3_S_PACKED_USM
-            ),
-            // PTQ1_0 stage-1 matvec — mirrors the Q8_0/Q4_K arms (packed
-            // matvec into `dot`, then the SHARED stage-2
-            // `add_rmsnorm_f32_usm` below). We deliberately route through
-            // `matvec_ptq1_0_packed_f32_usm_raw`, NOT the single-kernel
-            // `matvec_ptq1_0_add_rmsnorm_usm`: this function was rewritten
-            // (2026-05-29) to chain two proven kernels precisely because
-            // the 1-workgroup fused `matvec_X_add_rmsnorm_usm` topology
-            // produced gibberish on Q4_K. The packed matvec keeps PTQ1_0
-            // on that proven two-stage path.
-            PackedMatvecKind::PTQ1_0 => h6_matvec!(
-                sk::matvec_ptq1_0_packed_f32_usm_raw,
-                rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM
-            ),
-            // The 8 CPU-parity packed formats have no H6 arm — signal
-            // miss so the caller takes the unfused ladder.
-            _ => return false,
+        let ok_matvec = if let Some(f) = block_fmt(w.dtype) {
+            // SAFETY: as the single-row call, into the dot buffer.
+            unsafe {
+                sk::block_mv_usm_raw(
+                    &*stream_raw,
+                    f.code(),
+                    w_ptr,
+                    std::ptr::null(),
+                    x_ptr,
+                    dot_ptr,
+                    std::ptr::null_mut(),
+                    m as u32,
+                    k as u32,
+                    sycl_decode_mv_flags(f),
+                )
+            }
+            .unwrap_or(false)
+        } else {
+            match kind {
+                // PTQ1_0 stage-1 matvec — as the block formats' (packed
+                // matvec into `dot`, then the SHARED stage-2
+                // `add_rmsnorm_f32_usm` below). We deliberately route through
+                // `matvec_ptq1_0_packed_f32_usm_raw`, NOT the single-kernel
+                // `matvec_ptq1_0_add_rmsnorm_usm`: this function was rewritten
+                // (2026-05-29) to chain two proven kernels precisely because
+                // the 1-workgroup fused `matvec_X_add_rmsnorm_usm` topology
+                // produced gibberish on Q4_K. The packed matvec keeps PTQ1_0
+                // on that proven two-stage path.
+                PackedMatvecKind::PTQ1_0 => h6_matvec!(
+                    sk::matvec_ptq1_0_packed_f32_usm_raw,
+                    rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM
+                ),
+                // Q8_K / PQ2_0 have no H6 arm — signal miss so the caller
+                // takes the unfused ladder.
+                _ => return false,
+            }
         };
         note_packed_kind_result(kind, ok_matvec);
         if !ok_matvec {
@@ -21018,6 +20623,7 @@ fn sync_cuda_prefill_flags(g: &mut ck::CudaMatvecCache) {
     g.set_prefill_moe_down_w8a8(moe_down_w8a8_enabled());
     g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
     ck::set_attn_wide_tc(Some(attn_wide_tc_enabled()));
+    ck::set_attn_pvh(Some(attn_pvh_enabled()));
     ck::set_hyb_delta_chunk(Some(hyb_delta_chunk_enabled()));
     ck::set_hyb_delta_col(Some(hyb_delta_col_enabled()));
 }
@@ -21785,145 +21391,35 @@ pub fn try_matvec_tensor_batched_usm_f32(
         };
         let x_ptr = ctx.matvec_x_f32.as_ref().unwrap().as_ptr();
         let out_ptr = ctx.matvec_out_f32.as_mut().unwrap().as_mut_ptr();
-        // The prefill block's int8 GEMM where this format's W8A8 verdict is on (the f32
-        // entries below run the block's tiled GEMM): the host path — every per-layer
-        // forward's prefill projections, a pipeline stage's — now takes the block's whole
-        // ladder, not just its f32 half.
-        let w8_code = sycl_block_weight_code(w.dtype)
-            .map(|(c, _)| c)
-            .filter(|&c| sycl_prefill_w8a8_codes() & (1u32 << c) != 0);
-        // SAFETY: all USM pointers on `stream`; sizes validated above; the call waits.
-        let w8_done = w8_code.is_some_and(|c| unsafe {
-            sk::batched_gemm_w8a8_usm_raw(
-                &*stream_raw,
-                c,
-                w_ptr,
-                x_ptr,
-                out_ptr,
-                m as u32,
-                k as u32,
-                n as u32,
-            )
+        let ok = if let Some(f) = block_fmt(w.dtype) {
+            // The prefill block's GEMMs — int8 where this format's W8A8 verdict is on, else
+            // its tiled f32 GEMM: every per-layer forward's prefill projections and a
+            // pipeline stage's take the block's whole ladder.
+            let w8 = if sycl_prefill_w8a8_codes() & (1u32 << f.code()) != 0 {
+                sk::BLOCK_W8A8
+            } else {
+                0
+            };
+            // SAFETY: all USM pointers on `stream`; sizes validated above; `BLOCK_WAIT`
+            // waits before returning.
+            unsafe {
+                sk::block_mm_usm_raw(
+                    &*stream_raw,
+                    f.code(),
+                    w_ptr,
+                    x_ptr,
+                    out_ptr,
+                    m as u32,
+                    k as u32,
+                    n as u32,
+                    sk::BLOCK_WAIT | w8,
+                )
+            }
             .unwrap_or(false)
-        });
-        // Batched reuses the single-row kernel's tuned LWS — the M-dim
-        // work distribution per work-group is identical (each work-item
-        // still produces one output row), so the LWS sweet spot is
-        // (M, K)-driven and doesn't shift with N. Avoids a parallel
-        // batched-only cache.
-        let ok = w8_done
-            || match kind {
-                // SAFETY: all USM pointers on `stream`; sizes validated
-                // above; the kernel `.wait()`s before returning.
-                PackedMatvecKind::Q8_0 => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q8_0_PACKED_USM, m, k);
-                    sk::matvec_q8_0_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q4_K => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q4K_PACKED_USM, m, k);
-                    sk::matvec_q4_k_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q5_K => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q5K_PACKED_USM, m, k);
-                    sk::matvec_q5_k_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                // F4 follow-up: batched IQ4_NL / IQ4_XS prefill kernels.
-                // Same M/K/N shape as the K-family batched matvecs.
-                PackedMatvecKind::IQ4_NL => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_NL_PACKED_USM, m, k);
-                    sk::matvec_iq4_nl_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ4_XS => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ4_XS_PACKED_USM, m, k);
-                    sk::matvec_iq4_xs_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                // Q4_0 batched prefill (no dedicated tuner LWS key yet → 0 = the
-                // kernel's RSL_LWS default); same per-row work distribution as the
-                // single-row q4_0 decode kernel.
-                PackedMatvecKind::Q4_0 => unsafe {
-                    sk::matvec_q4_0_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        0,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q6_K => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_Q6K_PACKED_USM, m, k);
-                    sk::matvec_q6_k_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                // G1: IQ-quant + PTQ1_0 batched USM kernels — same
-                // arithmetic as the single-row paths above, just iterating
-                // over N input activations in one kernel launch. With the
-                // dtype→kind gate above now mapping these 8 formats (see the
-                // note there), batched PREFILL reaches these GPU arms, so
-                // the prior GPU-decode / CPU-prefill asymmetry is closed for
-                // every packed format — not just the K-quants.
+        } else {
+            match kind {
+                // G1: the non-block formats' batched USM kernels — the
+                // single-row arithmetic over N input activations a launch.
                 PackedMatvecKind::PTQ1_0 => unsafe {
                     let lws = tuned_lws_for(rustllama_tuner::KERNEL_PTQ1_0_PACKED_USM, m, k);
                     sk::matvec_ptq1_0_packed_f32_batched_usm_raw(
@@ -21935,175 +21431,6 @@ pub fn try_matvec_tensor_batched_usm_f32(
                         k as u32,
                         n as u32,
                         lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ1_S => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_S_PACKED_USM, m, k);
-                    sk::matvec_iq1_s_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ2_XXS => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XXS_PACKED_USM, m, k);
-                    sk::matvec_iq2_xxs_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ1_M => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ1_M_PACKED_USM, m, k);
-                    sk::matvec_iq1_m_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ2_XS => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_XS_PACKED_USM, m, k);
-                    sk::matvec_iq2_xs_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ2_S => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ2_S_PACKED_USM, m, k);
-                    sk::matvec_iq2_s_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ3_XXS => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_XXS_PACKED_USM, m, k);
-                    sk::matvec_iq3_xxs_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::IQ3_S => unsafe {
-                    let lws = tuned_lws_for(rustllama_tuner::KERNEL_IQ3_S_PACKED_USM, m, k);
-                    sk::matvec_iq3_s_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        lws,
-                    )
-                }
-                .is_ok(),
-                // The remaining CPU-parity + MX packed formats: batched prefill
-                // twins of the single-row decode kernels above. None has a
-                // dedicated tuner LWS key (same as their single-row arms), so they
-                // pass lws=0 = the kernel's RSL_LWS default. With the dtype gate
-                // above now mapping these, batched PREFILL reaches the GPU for every
-                // packed format — the GPU-decode / CPU-prefill asymmetry is closed.
-                PackedMatvecKind::Q5_0 => unsafe {
-                    sk::matvec_q5_0_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        0,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q4_1 => unsafe {
-                    sk::matvec_q4_1_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        0,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q5_1 => unsafe {
-                    sk::matvec_q5_1_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        0,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q2_K => unsafe {
-                    sk::matvec_q2_k_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        0,
-                    )
-                }
-                .is_ok(),
-                PackedMatvecKind::Q3_K => unsafe {
-                    sk::matvec_q3_k_packed_f32_batched_usm_raw(
-                        &*stream_raw,
-                        w_ptr,
-                        x_ptr,
-                        out_ptr,
-                        m as u32,
-                        k as u32,
-                        n as u32,
-                        0,
                     )
                 }
                 .is_ok(),
@@ -22172,7 +21499,10 @@ pub fn try_matvec_tensor_batched_usm_f32(
                     )
                 }
                 .is_ok(),
-            };
+                // The block formats took the `if` above.
+                _ => false,
+            }
+        };
         note_packed_kind_result(kind, ok);
         if !ok {
             log_matvec_batched_skip_once("kernel call returned Err");

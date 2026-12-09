@@ -195,6 +195,102 @@ fn matvec_mxfp4_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: us
     }
 }
 
+/// MXFP4 as GGUF type 39 stores it (`Dtype::Mxfp4GgmlRaw`, gpt-oss), read in place: 17-byte
+/// blocks of 32, the E8M0 scale FIRST, then 16 bytes whose low nibbles are elements 0..15 and
+/// high nibbles 16..31 (IQ4_NL's nibble order) — no re-lay into [`matvec_mxfp4_w_f32_a`]'s
+/// interleaved blocks, so the tensor can stay a view of the mapped file. `k % 32 == 0`.
+pub fn matvec_mxfp4_ggml_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    assert_eq!(
+        k % MXFP4_BLOCK_ELEMS,
+        0,
+        "type-39 MXFP4 matvec requires k % 32 == 0"
+    );
+    assert_eq!(
+        w_bytes.len(),
+        m * (k / MXFP4_BLOCK_ELEMS) * MXFP4_BLOCK_BYTES
+    );
+    assert_eq!(x.len(), k);
+    assert_eq!(out.len(), m);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: runtime feature detection; the kernel reads exactly the asserted
+            // `m × k / 32` blocks and `k` activations, and writes `m` outputs.
+            unsafe { matvec_mxfp4_ggml_w_f32_a_avx2(w_bytes, x, out, m, k) };
+            return;
+        }
+    }
+    matvec_mxfp4_ggml_w_f32_a_scalar(w_bytes, x, out, m, k);
+}
+
+pub(crate) fn matvec_mxfp4_ggml_w_f32_a_scalar(
+    w_bytes: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+) {
+    let bpr = k / MXFP4_BLOCK_ELEMS;
+    for i in 0..m {
+        let row = i * bpr * MXFP4_BLOCK_BYTES;
+        let mut acc = 0.0f32;
+        for b in 0..bpr {
+            let blk = &w_bytes[row + b * MXFP4_BLOCK_BYTES..row + (b + 1) * MXFP4_BLOCK_BYTES];
+            let scale = e8m0_to_f32(blk[0]);
+            let xc = &x[b * MXFP4_BLOCK_ELEMS..(b + 1) * MXFP4_BLOCK_ELEMS];
+            for j in 0..16 {
+                let q = blk[1 + j];
+                acc += scale * E2M1_CODEBOOK[(q & 0x0F) as usize] * xc[j];
+                acc += scale * E2M1_CODEBOOK[(q >> 4) as usize] * xc[j + 16];
+            }
+        }
+        out[i] = acc;
+    }
+}
+
+/// AVX2 form: a block's 16 code bytes through a `pshufb` lookup of the E2M1 codebook doubled
+/// to integers (`E2M1_X2_I8`, exact; the 2 folded into the scale) — the low nibbles elements
+/// 0..15, the high 16..31 — each half widened to f32 eight at a time and FMA'd against its
+/// contiguous activations.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,fma,ssse3")]
+unsafe fn matvec_mxfp4_ggml_w_f32_a_avx2(
+    w_bytes: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let lut = _mm_loadu_si128(E2M1_X2_I8.as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0F);
+    let bpr = k / MXFP4_BLOCK_ELEMS;
+    let row_bytes = bpr * MXFP4_BLOCK_BYTES;
+    for i in 0..m {
+        let row = w_bytes.as_ptr().add(i * row_bytes);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        for b in 0..bpr {
+            let blk = row.add(b * MXFP4_BLOCK_BYTES);
+            let scale = _mm256_set1_ps(e8m0_to_f32(*blk) * 0.5);
+            let q = _mm_loadu_si128(blk.add(1) as *const __m128i);
+            let lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask));
+            let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(q), mask));
+            let w = |v: __m128i| _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)), scale);
+            let xs = x.as_ptr().add(b * MXFP4_BLOCK_ELEMS);
+            acc0 = _mm256_fmadd_ps(w(lo), _mm256_loadu_ps(xs), acc0);
+            acc1 = _mm256_fmadd_ps(w(_mm_srli_si128::<8>(lo)), _mm256_loadu_ps(xs.add(8)), acc1);
+            acc0 = _mm256_fmadd_ps(w(hi), _mm256_loadu_ps(xs.add(16)), acc0);
+            acc1 = _mm256_fmadd_ps(
+                w(_mm_srli_si128::<8>(hi)),
+                _mm256_loadu_ps(xs.add(24)),
+                acc1,
+            );
+        }
+        out[i] = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    }
+}
+
 /// MXFP6 weight matvec (E3M2 + E8M0). 25-byte blocks; the 24 code bytes
 /// are a little-endian bitstream of 32 six-bit codes. Dispatches to
 /// AVX-512 / AVX2 / scalar at runtime (equivalent up to FMA order).
@@ -1026,6 +1122,43 @@ mod tests {
                     assert_close(&o, &scalar, "mxfp4 avx512");
                 }
             }
+        }
+    }
+
+    /// Our 17-byte MXFP4 blocks re-laid as GGUF type 39's (the scale first, element j in byte
+    /// j's low nibble and j + 16 in its high one): the same weights.
+    fn to_ggml_layout(ours: &[u8]) -> Vec<u8> {
+        let mut g = vec![0u8; ours.len()];
+        for (src, dst) in ours
+            .as_chunks::<MXFP4_BLOCK_BYTES>()
+            .0
+            .iter()
+            .zip(g.as_chunks_mut::<MXFP4_BLOCK_BYTES>().0)
+        {
+            let code = |e: usize| (src[e / 2] >> (4 * (e & 1))) & 0x0F;
+            dst[0] = src[16];
+            for j in 0..16 {
+                dst[1 + j] = code(j) | (code(j + 16) << 4);
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn mxfp4_ggml_matches_ours() {
+        let mut st = 0x3939_3939_0bad_cafeu64;
+        for &(m, k) in &SIMD_SHAPES {
+            let w = build_mxfp4(&mut st, m, k);
+            let g = to_ggml_layout(&w);
+            let x = rand_x(&mut st, k);
+            let mut ours = vec![0f32; m];
+            matvec_mxfp4_w_f32_a_scalar(&w, &x, &mut ours, m, k);
+            let mut scalar = vec![0f32; m];
+            matvec_mxfp4_ggml_w_f32_a_scalar(&g, &x, &mut scalar, m, k);
+            assert_close(&scalar, &ours, "mxfp4 ggml scalar");
+            let mut disp = vec![0f32; m];
+            matvec_mxfp4_ggml_w_f32_a(&g, &x, &mut disp, m, k);
+            assert_close(&disp, &ours, "mxfp4 ggml dispatch");
         }
     }
 

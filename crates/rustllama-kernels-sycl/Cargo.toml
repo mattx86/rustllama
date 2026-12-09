@@ -27,6 +27,8 @@ tracing.workspace = true
 thiserror.workspace = true
 half.workspace = true
 rustllama-gguf = { path = "../rustllama-gguf", default-features = false }
+# The device blocks' format codes (`BlockFmt`), re-exported for the block FFIs' callers.
+rustllama-kernels-common = { path = "../rustllama-kernels-common" }
 
 # Unix-only: a tiny stderr-fd silencer wraps the one-time oneAPI UR adapter
 # init (first SYCL enumeration) so its benign "UR adapter initialization

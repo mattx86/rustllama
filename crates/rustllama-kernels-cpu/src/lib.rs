@@ -232,6 +232,7 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
             Dtype::IQ1_MRaw => Some(matvec_iq1_m_w_f32_a),
             Dtype::Nvfp4Raw => Some(nvfp4::matvec_nvfp4_w_f32_a),
             Dtype::Mxfp4Raw => Some(mxfp::matvec_mxfp4_w_f32_a),
+            Dtype::Mxfp4GgmlRaw => Some(mxfp::matvec_mxfp4_ggml_w_f32_a),
             Dtype::Mxfp6Raw => Some(mxfp::matvec_mxfp6_w_f32_a),
             Dtype::Mxfp8Raw => Some(mxfp::matvec_mxfp8_w_f32_a),
             Dtype::PQ2_0Raw => Some(matvec_pq2_0_w_f32_a),
@@ -299,6 +300,7 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
         Dtype::Nvfp4Raw => Some(q8act::Fmt::Nvfp4),
         Dtype::Nvfp4GgmlRaw => Some(q8act::Fmt::Nvfp4G),
         Dtype::Mxfp4Raw => Some(q8act::Fmt::Mxfp4),
+        Dtype::Mxfp4GgmlRaw => Some(q8act::Fmt::Mxfp4G),
         Dtype::Q2_0Raw => Some(q8act::Fmt::Q2_0),
         _ => None,
     }
@@ -706,6 +708,7 @@ pub fn matvec_tensor_serial(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k:
         Dtype::IQ1_MRaw => matvec_iq1_m_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::Nvfp4Raw => nvfp4::matvec_nvfp4_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::Mxfp4Raw => mxfp::matvec_mxfp4_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Mxfp4GgmlRaw => mxfp::matvec_mxfp4_ggml_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::Mxfp6Raw => mxfp::matvec_mxfp6_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::Mxfp8Raw => mxfp::matvec_mxfp8_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::PQ2_0Raw => matvec_pq2_0_w_f32_a(as_bytes(w), x, out, m, k),

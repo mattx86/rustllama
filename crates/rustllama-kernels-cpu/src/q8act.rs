@@ -84,6 +84,9 @@ pub enum Fmt {
     /// GGUF type 40 (`Dtype::Nvfp4GgmlRaw`): 36-byte super-blocks of 64.
     Nvfp4G,
     Mxfp4,
+    /// GGUF type 39 (`Dtype::Mxfp4GgmlRaw`, gpt-oss): 17 bytes a 32 — the E8M0 scale, then
+    /// IQ4_NL's nibble order (element j in byte j's low nibble, j + 16 in its high).
+    Mxfp4G,
     /// GGUF type 42 (`Dtype::Q2_0Raw`): `{f16 d, 16 bytes}` a 64, weight `d (code - 1)`.
     Q2_0,
 }
@@ -115,10 +118,11 @@ impl Fmt {
             Fmt::Mxfp4 => 1 << 20,
             Fmt::Q2_0 => 1 << 21,
             Fmt::IQ1M => 1 << 22,
+            Fmt::Mxfp4G => 1 << 23,
         }
     }
     /// All formats.
-    pub const ALL: [Fmt; 23] = [
+    pub const ALL: [Fmt; 24] = [
         Fmt::Q8_0,
         Fmt::Q4_0,
         Fmt::Q4_1,
@@ -141,6 +145,7 @@ impl Fmt {
         Fmt::Nvfp4,
         Fmt::Nvfp4G,
         Fmt::Mxfp4,
+        Fmt::Mxfp4G,
         Fmt::Q2_0,
     ];
     /// The verdict / log name.
@@ -168,6 +173,7 @@ impl Fmt {
             Fmt::Nvfp4 => "nvfp4",
             Fmt::Nvfp4G => "nvfp4_ggml",
             Fmt::Mxfp4 => "mxfp4",
+            Fmt::Mxfp4G => "mxfp4_ggml",
             Fmt::Q2_0 => "q2_0",
         }
     }
@@ -181,7 +187,8 @@ impl Fmt {
             | Fmt::Q5_1
             | Fmt::IQ4NL
             | Fmt::Nvfp4
-            | Fmt::Mxfp4 => 32,
+            | Fmt::Mxfp4
+            | Fmt::Mxfp4G => 32,
             Fmt::Nvfp4G | Fmt::Q2_0 => 64,
             Fmt::Q4K
             | Fmt::Q5K
@@ -219,7 +226,7 @@ impl Fmt {
             Fmt::IQ1S => 50,
             Fmt::IQ1M => 56,
             Fmt::Nvfp4 | Fmt::Q2_0 => 18,
-            Fmt::Mxfp4 => 17,
+            Fmt::Mxfp4 | Fmt::Mxfp4G => 17,
             Fmt::Nvfp4G => 36,
         }
     }
@@ -572,6 +579,9 @@ const L_NL: u8 = 3;
 const L_Q40: u8 = 4;
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const L_Q80: u8 = 5;
+/// GGUF type-39 MXFP4: IQ4_NL's layout with the E8M0 scale in byte 0 and the E2M1 codebook
+/// doubled to int8 (`E2M1_X2_I8`; the 2 folded into the scale, [`e8m0_half`]).
+const L_MXG: u8 = 6;
 
 /// The grid formats `row_iq_grid` takes (a const parameter).
 const IQ_2XXS: u8 = 0;
@@ -591,7 +601,23 @@ const fn l32_layout(kind: u8) -> (usize, usize) {
         L_Q50 => (22, 6),
         L_Q51 => (24, 8),
         L_Q80 => (34, 2),
+        L_MXG => (17, 1),
         _ => (18, 2),
+    }
+}
+
+/// An E8M0 block scale times ½ (the doubled E2M1 codebook's 2 folded in): 2^(e − 128),
+/// exact; the reserved 0xFF is NaN.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn e8m0_half(e: u8) -> f32 {
+    if (2..0xFF).contains(&e) {
+        f32::from_bits(((e - 1) as u32) << 23)
+    } else {
+        crate::mxfp::e8m0_to_f32(e) * 0.5
     }
 }
 
@@ -660,8 +686,9 @@ static E4M3_F32: [f32; 256] = {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{
-        l32_layout, q4k_scales, rd16, rd32, Fmt, Q8Act, E4M3_F32, FP4_MX, FP4_NV, FP4_NVG, IQ_2S,
-        IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1, L_NL, L_Q40, L_Q41, L_Q50, L_Q51, L_Q80, QK,
+        e8m0_half, l32_layout, q4k_scales, rd16, rd32, Fmt, Q8Act, E4M3_F32, FP4_MX, FP4_NV,
+        FP4_NVG, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1, L_MXG, L_NL, L_Q40, L_Q41, L_Q50,
+        L_Q51, L_Q80, QK,
     };
     use std::arch::x86_64::*;
 
@@ -983,14 +1010,22 @@ mod x86 {
                 3, 3, 3, 3,
             );
             let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                crate::KVALUES_IQ4XS.as_ptr() as *const __m128i
-            ));
+            let book = if F == L_MXG {
+                crate::mxfp::E2M1_X2_I8.as_ptr()
+            } else {
+                crate::KVALUES_IQ4XS.as_ptr()
+            };
+            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(book as *const __m128i));
+            let nl = F == L_NL || F == L_MXG;
             let mut acc = [_mm256_setzero_ps(); NT];
             let mut accm = [0f32; NT];
             for b in 0..nb {
                 let blk = row.add(b * bb);
-                let dw = f16_bits(rd16(blk));
+                let dw = if F == L_MXG {
+                    e8m0_half(*blk)
+                } else {
+                    f16_bits(rd16(blk))
+                };
                 let q = _mm_loadu_si128(blk.add(qo) as *const __m128i);
                 let lo = _mm_and_si128(q, m4);
                 let hi = _mm_and_si128(_mm_srli_epi16::<4>(q), m4);
@@ -1001,13 +1036,10 @@ mod x86 {
                     let set = _mm256_cmpeq_epi8(_mm256_and_si256(hb, bitm), bitm);
                     w = _mm256_or_si256(w, _mm256_and_si256(set, m10));
                 }
-                // IQ4_NL: the signed code values (none is 0), |w| into maddubs
+                // IQ4_NL / MXFP4: the signed code values, |w| into maddubs (a zero code
+                // zeroes its activation too)
                 let ws = _mm256_shuffle_epi8(lut, w);
-                let wu = if F == L_NL {
-                    _mm256_sign_epi8(ws, ws)
-                } else {
-                    w
-                };
+                let wu = if nl { _mm256_sign_epi8(ws, ws) } else { w };
                 let mn = if has_min {
                     f16_bits(rd16(blk.add(2)))
                 } else {
@@ -1017,7 +1049,7 @@ mod x86 {
                     let tt = t0 + t;
                     let mut x =
                         _mm256_loadu_si256(a.qs.as_ptr().add(tt * k + b * QK) as *const __m256i);
-                    if F == L_NL {
+                    if nl {
                         x = _mm256_sign_epi8(x, ws);
                     }
                     let mut p = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, x), ones);
@@ -2170,14 +2202,18 @@ mod x86 {
             let (bb, qo) = l32_layout(F);
             let five = F == L_Q50 || F == L_Q51;
             let has_min = F == L_Q41 || F == L_Q51;
-            let signed = F == L_Q80 || F == L_NL;
+            let nl = F == L_NL || F == L_MXG;
+            let signed = F == L_Q80 || nl;
             let ones = _mm256_set1_epi16(1);
             let m4 = _mm256_set1_epi8(0x0F);
             let m10 = _mm256_set1_epi8(0x10);
             let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                crate::KVALUES_IQ4XS.as_ptr() as *const __m128i
-            ));
+            let book = if F == L_MXG {
+                crate::mxfp::E2M1_X2_I8.as_ptr()
+            } else {
+                crate::KVALUES_IQ4XS.as_ptr()
+            };
+            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(book as *const __m128i));
             let lay = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
             let mut acc = [_mm256_setzero_ps(); NT];
             let pd = super::prefetch_dist();
@@ -2199,7 +2235,18 @@ mod x86 {
                         lay,
                     )
                 };
-                let dv = h4(0);
+                let dv = if F == L_MXG {
+                    // the E8M0 bytes: [s0 s0 s2 s2 | s1 s1 s3 s3]
+                    let (s0, s1, s2, s3) = (
+                        e8m0_half(*b0),
+                        e8m0_half(*b1),
+                        e8m0_half(*b2),
+                        e8m0_half(*b3),
+                    );
+                    _mm256_setr_ps(s0, s0, s2, s2, s1, s1, s3, s3)
+                } else {
+                    h4(0)
+                };
                 // codes 8j..8j+7 of rows 0, 2 | 1, 3
                 let mut w = [_mm256_setzero_si256(); 4];
                 if F == L_Q80 {
@@ -2283,7 +2330,7 @@ mod x86 {
                             *wj = _mm256_or_si256(*wj, _mm256_and_si256(set, m10));
                         }
                     }
-                    if F == L_NL {
+                    if nl {
                         for wj in w.iter_mut() {
                             *wj = _mm256_shuffle_epi8(lut, *wj);
                         }
@@ -2373,6 +2420,7 @@ mod x86 {
                 | Fmt::Q5_0
                 | Fmt::Q5_1
                 | Fmt::IQ4NL
+                | Fmt::Mxfp4G
         ) && super::rows4_env()
     }
 
@@ -2394,6 +2442,7 @@ mod x86 {
                 Fmt::Q5_0 => rows4_b32::<NT, L_Q50>(row, rb, a, t0),
                 Fmt::Q5_1 => rows4_b32::<NT, L_Q51>(row, rb, a, t0),
                 Fmt::IQ4NL => rows4_b32::<NT, L_NL>(row, rb, a, t0),
+                Fmt::Mxfp4G => rows4_b32::<NT, L_MXG>(row, rb, a, t0),
                 _ => unreachable!("rows4_ok gates the formats"),
             }
         }
@@ -2430,6 +2479,7 @@ mod x86 {
                 Fmt::Nvfp4 => row_e2m1::<NT, FP4_NV>(row, a, t0),
                 Fmt::Nvfp4G => row_e2m1::<NT, FP4_NVG>(row, a, t0),
                 Fmt::Mxfp4 => row_e2m1::<NT, FP4_MX>(row, a, t0),
+                Fmt::Mxfp4G => row_l32::<NT, L_MXG>(row, a, t0),
                 Fmt::Q2_0 => row_q2_0::<NT>(row, a, t0),
             }
         }
@@ -2443,8 +2493,9 @@ mod x86 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{
-        iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, Fmt, Q8Act, E4M3_F32, FP4_MX,
-        FP4_NV, FP4_NVG, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1, L_NL, L_Q41, L_Q50, L_Q51, QK,
+        e8m0_half, iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, Fmt, Q8Act,
+        E4M3_F32, FP4_MX, FP4_NV, FP4_NVG, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1, L_MXG, L_NL,
+        L_Q41, L_Q50, L_Q51, QK,
     };
     use std::arch::aarch64::*;
     use std::arch::asm;
@@ -2605,9 +2656,9 @@ mod neon {
         }
     }
 
-    /// One row × NT tokens of Q4_1 / Q5_0 / Q5_1 / IQ4_NL (the x86 kernel's layout notes
-    /// apply): the fifth bits tested out of qh (`cmtst`), Q5_0's −16 into the signed codes,
-    /// IQ4_NL's codes through one table lookup, a minimum one scalar FMA a block and token.
+    /// One row × NT tokens of Q4_1 / Q5_0 / Q5_1 / IQ4_NL / type-39 MXFP4 (the x86 kernel's
+    /// layout notes apply): the fifth bits tested out of qh (`cmtst`), Q5_0's −16 into the
+    /// signed codes, IQ4_NL's / MXFP4's codes through one table lookup, a minimum one scalar FMA a block and token.
     #[target_feature(enable = "neon,dotprod")]
     #[inline]
     unsafe fn row_l32<const NT: usize, const F: u8>(
@@ -2625,12 +2676,20 @@ mod neon {
             let m10 = vdupq_n_u8(0x10);
             let v16 = vdupq_n_s8(16);
             let bitm = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-            let lut = vld1q_s8(crate::KVALUES_IQ4XS.as_ptr());
+            let lut = vld1q_s8(if F == L_MXG {
+                crate::mxfp::E2M1_X2_I8.as_ptr()
+            } else {
+                crate::KVALUES_IQ4XS.as_ptr()
+            });
             let mut acc = [vdupq_n_f32(0.0); NT];
             let mut accm = [0f32; NT];
             for b in 0..nb {
                 let blk = row.add(b * bb);
-                let dw = f16_bits(rd16(blk));
+                let dw = if F == L_MXG {
+                    e8m0_half(*blk)
+                } else {
+                    f16_bits(rd16(blk))
+                };
                 let q = vld1q_u8(blk.add(qo));
                 let mut lo = vandq_u8(q, m4);
                 let mut hi = vshrq_n_u8::<4>(q);
@@ -2641,7 +2700,7 @@ mod neon {
                     lo = vorrq_u8(lo, vandq_u8(vtstq_u8(hl, bitm), m10));
                     hi = vorrq_u8(hi, vandq_u8(vtstq_u8(hh, bitm), m10));
                 }
-                let (wl, wh) = if F == L_NL {
+                let (wl, wh) = if F == L_NL || F == L_MXG {
                     (vqtbl1q_s8(lut, lo), vqtbl1q_s8(lut, hi))
                 } else if F == L_Q50 {
                     (
@@ -3482,6 +3541,7 @@ mod neon {
                 Fmt::Nvfp4 => row_e2m1::<NT, FP4_NV>(row, a, t0),
                 Fmt::Nvfp4G => row_e2m1::<NT, FP4_NVG>(row, a, t0),
                 Fmt::Mxfp4 => row_e2m1::<NT, FP4_MX>(row, a, t0),
+                Fmt::Mxfp4G => row_l32::<NT, L_MXG>(row, a, t0),
                 Fmt::Q2_0 => row_q2_0::<NT>(row, a, t0),
             }
         }
@@ -3794,6 +3854,7 @@ pub fn synth_weights(fmt: Fmt, m: usize, k: usize, seed: u64) -> Vec<u8> {
                 }
             }
             Fmt::Mxfp4 => blk[16] = 120 + (r.next() % 8) as u8,
+            Fmt::Mxfp4G => blk[0] = 120 + (r.next() % 8) as u8,
         }
     }
     w
@@ -3825,6 +3886,7 @@ fn f32_kernel(fmt: Fmt, w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize
         Fmt::Nvfp4 => crate::nvfp4::matvec_nvfp4_w_f32_a(w, x, out, m, k),
         Fmt::Nvfp4G => crate::nvfp4::matvec_nvfp4_ggml_w_f32_a(w, x, out, m, k),
         Fmt::Mxfp4 => crate::mxfp::matvec_mxfp4_w_f32_a(w, x, out, m, k),
+        Fmt::Mxfp4G => crate::mxfp::matvec_mxfp4_ggml_w_f32_a(w, x, out, m, k),
         Fmt::Q2_0 => crate::matvec_q2_0_w_f32_a(w, x, out, m, k),
     }
 }

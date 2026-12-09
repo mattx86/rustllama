@@ -4336,9 +4336,9 @@ impl MlxMatvecCache {
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
-                // Type 40 is re-laid into Nvfp4 wherever Metal may run it (llama_arch's
-                // load rule): no kernel for the stored layout here.
-                MlxPackedKind::Nvfp4Ggml => Err(MlxError::Kernel(-1)),
+                // Types 40 / 39 are re-laid into Nvfp4 / Mxfp4 wherever Metal may run them
+                // (llama_arch's load rule): no kernel for the stored layouts here.
+                MlxPackedKind::Nvfp4Ggml | MlxPackedKind::Mxfp4Ggml => Err(MlxError::Kernel(-1)),
                 MlxPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
@@ -4683,7 +4683,7 @@ impl MlxMatvecCache {
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }
-                MlxPackedKind::Nvfp4Ggml => Err(MlxError::Kernel(-1)),
+                MlxPackedKind::Nvfp4Ggml | MlxPackedKind::Mxfp4Ggml => Err(MlxError::Kernel(-1)),
                 MlxPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }

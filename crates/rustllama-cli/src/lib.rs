@@ -6199,14 +6199,14 @@ fn cmd_tune(
     use rustllama_tuner::{
         cache_path_for, default_cache_dir, fingerprint_device, load_cache, save_cache,
         set_tuned_lws_for, sweep, SweepConfig, TuningResult, KERNEL_PTQ1_0_PACKED_USM,
-        KERNEL_Q4K_PACKED_USM, KERNEL_Q5K_PACKED_USM, KERNEL_Q6K_PACKED_USM,
-        KERNEL_Q8_0_PACKED_USM, PACKED_USM_LWS_CANDIDATES,
+        PACKED_USM_LWS_CANDIDATES,
     };
 
-    // Describe one tunable packed-quant single-row matvec kernel.
-    // Adding a new packed quant = add an entry here + match arm in
-    // the `dispatch` field. The closure-based dispatch lets us reuse
-    // one sweep loop for every kernel without per-kernel duplication.
+    // Describe one tunable packed-quant single-row matvec kernel. Only the
+    // kernels that READ a local work-group size belong here: the GGUF block
+    // formats (Q4_K, Q8_0, Q6_K and the generic lanes) run fixed-geometry MMVQ
+    // launches that ignore it, and sweeping them only timed the same launch
+    // eight times a shape.
     struct PackedKernel {
         kernel: &'static str,
         ggml_type: GgmlType,
@@ -6223,38 +6223,12 @@ fn cmd_tune(
     // (w_buf, x_buf, out_buf) live for the duration of the closure
     // (enclosing scope), the stream outlives every call, and each
     // kernel `.wait()`s before returning.
-    let kernels: &[PackedKernel] = &[
-        PackedKernel {
-            kernel: KERNEL_Q4K_PACKED_USM,
-            ggml_type: GgmlType::Q4_K,
-            row_bytes: |k| (k / 256) * 144,
-            k_align: 256,
-        },
-        PackedKernel {
-            kernel: KERNEL_PTQ1_0_PACKED_USM,
-            ggml_type: GgmlType::PTQ1_0,
-            row_bytes: |k| (k / 128) * 28,
-            k_align: 128,
-        },
-        PackedKernel {
-            kernel: KERNEL_Q5K_PACKED_USM,
-            ggml_type: GgmlType::Q5_K,
-            row_bytes: |k| (k / 256) * 176,
-            k_align: 256,
-        },
-        PackedKernel {
-            kernel: KERNEL_Q6K_PACKED_USM,
-            ggml_type: GgmlType::Q6_K,
-            row_bytes: |k| (k / 256) * 210,
-            k_align: 256,
-        },
-        PackedKernel {
-            kernel: KERNEL_Q8_0_PACKED_USM,
-            ggml_type: GgmlType::Q8_0,
-            row_bytes: |k| (k / 32) * 34,
-            k_align: 32,
-        },
-    ];
+    let kernels: &[PackedKernel] = &[PackedKernel {
+        kernel: KERNEL_PTQ1_0_PACKED_USM,
+        ggml_type: GgmlType::PTQ1_0,
+        row_bytes: |k| (k / 128) * 28,
+        k_align: 128,
+    }];
 
     // 1. Resolve device + model.
     let device_idx: u32 = match device_spec.as_deref() {
@@ -6481,19 +6455,7 @@ fn cmd_tune(
             let result = sweep(PACKED_USM_LWS_CANDIDATES, sweep_cfg, |lws| {
                 let r = unsafe {
                     match kname {
-                        n if n == KERNEL_Q4K_PACKED_USM => sk::matvec_q4_k_packed_f32_usm_raw(
-                            &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                        ),
                         n if n == KERNEL_PTQ1_0_PACKED_USM => sk::matvec_ptq1_0_packed_f32_usm_raw(
-                            &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                        ),
-                        n if n == KERNEL_Q5K_PACKED_USM => sk::matvec_q5_k_packed_f32_usm_raw(
-                            &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                        ),
-                        n if n == KERNEL_Q6K_PACKED_USM => sk::matvec_q6_k_packed_f32_usm_raw(
-                            &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                        ),
-                        n if n == KERNEL_Q8_0_PACKED_USM => sk::matvec_q8_0_packed_f32_usm_raw(
                             &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
                         ),
                         other => Err(sk::SyclError::InvalidShape(format!(
@@ -6515,28 +6477,8 @@ fn cmd_tune(
                     let baseline = sweep(&[0u32], sweep_cfg, |lws| {
                         let r = unsafe {
                             match kname {
-                                n if n == KERNEL_Q4K_PACKED_USM => {
-                                    sk::matvec_q4_k_packed_f32_usm_raw(
-                                        &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                                    )
-                                }
                                 n if n == KERNEL_PTQ1_0_PACKED_USM => {
                                     sk::matvec_ptq1_0_packed_f32_usm_raw(
-                                        &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                                    )
-                                }
-                                n if n == KERNEL_Q5K_PACKED_USM => {
-                                    sk::matvec_q5_k_packed_f32_usm_raw(
-                                        &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                                    )
-                                }
-                                n if n == KERNEL_Q6K_PACKED_USM => {
-                                    sk::matvec_q6_k_packed_f32_usm_raw(
-                                        &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
-                                    )
-                                }
-                                n if n == KERNEL_Q8_0_PACKED_USM => {
-                                    sk::matvec_q8_0_packed_f32_usm_raw(
                                         &stream, w_ptr, x_ptr, out_ptr, m_u32, k_u32, lws,
                                     )
                                 }

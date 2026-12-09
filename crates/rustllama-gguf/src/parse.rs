@@ -175,8 +175,9 @@ pub enum GgmlType {
     /// nibble → element `j`, high nibble → element `j + 16` — same
     /// convention as `block_q4_0`), whereas ours puts the scale LAST and
     /// pairs nibbles adjacently (byte `j` → elements `2j`, `2j+1`). So
-    /// id 39 is NOT a drop-in alias for 1025: the loader repacks it to our
-    /// [`Dtype::Mxfp4Raw`] layout at load time (see
+    /// id 39 is NOT a drop-in alias for 1025: the loader keeps it as stored
+    /// (`Dtype::Mxfp4GgmlRaw`) where the CPU / CUDA kernels read it, else
+    /// repacks it to our [`Dtype::Mxfp4Raw`] layout at load time (see
     /// `rustllama_tensor::load_tensor_bytes` + `dequant::repack_mxfp4_ggml_to_ours`).
     /// The E8M0 scale byte and the E2M1 nibble codes are OCP-standard and
     /// identical between the two (ggml's internal ×2-codebook / half-scale
@@ -298,8 +299,8 @@ impl GgmlType {
             26 => Self::I32,
             27 => Self::I64,
             28 => Self::F64,
-            // Upstream ggml MXFP4 (gpt-oss). Repacked to our Mxfp4Raw
-            // layout at load time — see the variant doc above.
+            // Upstream ggml MXFP4 (gpt-oss). Kept as stored or repacked to
+            // our Mxfp4Raw layout at load time — see the variant doc above.
             39 => Self::Mxfp4Ggml,
             40 => Self::Nvfp4Ggml,
             42 => Self::Q2_0,

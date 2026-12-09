@@ -67,6 +67,24 @@ const NVFP4G_LAYOUT: QuantLayout = QuantLayout {
     f16_scales: &[],
 };
 
+/// GGUF type-39 MXFP4 as stored (17-byte blocks of 32: the E8M0 scale, then IQ4_NL's nibble
+/// order) — CUDA's generic decode format 16 and raw int8 GEMM only, so not in [`LAYOUTS`].
+const MXFP4G_LAYOUT: QuantLayout = QuantLayout {
+    name: "mxfp4g",
+    block_elems: 32,
+    block_bytes: 17,
+    f16_scales: &[],
+};
+
+/// [`LAYOUTS`]' entry `name`, or one of the CUDA-only layouts above.
+fn layout_of(name: &str) -> &'static QuantLayout {
+    match name {
+        "nvfp4g" => &NVFP4G_LAYOUT,
+        "mxfp4g" => &MXFP4G_LAYOUT,
+        _ => LAYOUTS.iter().find(|l| l.name == name).expect("layout"),
+    }
+}
+
 const LAYOUTS: &[QuantLayout] = &[
     QuantLayout {
         name: "q8_0",
@@ -295,35 +313,45 @@ fn cpu_matvec_for(name: &str) -> CpuMatvec {
         "q8_k" => k::matvec_q8_k_w_f32_a,
         "pq2_0" => k::matvec_pq2_0_w_f32_a,
         "nvfp4g" => k::nvfp4::matvec_nvfp4_ggml_w_f32_a,
+        "mxfp4g" => k::mxfp::matvec_mxfp4_ggml_w_f32_a,
         _ => unreachable!("unknown dtype {name}"),
     }
 }
 
+/// The generic block-format FFI shim `$shim` (`sk::block_matvec_raw` / `_batched_raw` /
+/// `_fused_raw`) for block format `$f`: every GGUF block format runs one kernel family
+/// (the decode block's MMVQ lanes, the prefill block's tiled GEMM), selected by code.
+macro_rules! block_shim {
+    ($shim:ident, $f:ident) => {
+        sk::$shim::<{ sk::BlockFmt::$f as i32 }>
+    };
+}
+
 fn gpu_matvec_for(name: &str) -> GpuMatvecRaw {
     match name {
-        "q8_0" => sk::matvec_q8_0_packed_f32_usm_raw,
-        "q4_0" => sk::matvec_q4_0_packed_f32_usm_raw,
-        "q4_k" => sk::matvec_q4_k_packed_f32_usm_raw,
-        "q5_k" => sk::matvec_q5_k_packed_f32_usm_raw,
-        "q6_k" => sk::matvec_q6_k_packed_f32_usm_raw,
-        "iq4_nl" => sk::matvec_iq4_nl_packed_f32_usm_raw,
-        "iq4_xs" => sk::matvec_iq4_xs_packed_f32_usm_raw,
-        "iq1_s" => sk::matvec_iq1_s_packed_f32_usm_raw,
-        "iq1_m" => sk::matvec_iq1_m_packed_f32_usm_raw,
-        "iq2_xxs" => sk::matvec_iq2_xxs_packed_f32_usm_raw,
-        "iq2_xs" => sk::matvec_iq2_xs_packed_f32_usm_raw,
-        "iq2_s" => sk::matvec_iq2_s_packed_f32_usm_raw,
-        "iq3_xxs" => sk::matvec_iq3_xxs_packed_f32_usm_raw,
-        "iq3_s" => sk::matvec_iq3_s_packed_f32_usm_raw,
+        "q8_0" => block_shim!(block_matvec_raw, Q8_0),
+        "q4_0" => block_shim!(block_matvec_raw, Q4_0),
+        "q4_k" => block_shim!(block_matvec_raw, Q4K),
+        "q5_k" => block_shim!(block_matvec_raw, Q5K),
+        "q6_k" => block_shim!(block_matvec_raw, Q6K),
+        "iq4_nl" => block_shim!(block_matvec_raw, Iq4Nl),
+        "iq4_xs" => block_shim!(block_matvec_raw, Iq4Xs),
+        "iq1_s" => block_shim!(block_matvec_raw, Iq1S),
+        "iq1_m" => block_shim!(block_matvec_raw, Iq1M),
+        "iq2_xxs" => block_shim!(block_matvec_raw, Iq2Xxs),
+        "iq2_xs" => block_shim!(block_matvec_raw, Iq2Xs),
+        "iq2_s" => block_shim!(block_matvec_raw, Iq2S),
+        "iq3_xxs" => block_shim!(block_matvec_raw, Iq3Xxs),
+        "iq3_s" => block_shim!(block_matvec_raw, Iq3S),
         "ptq1_0" => sk::matvec_ptq1_0_packed_f32_usm_raw,
         "mxfp4" => sk::matvec_mxfp4_packed_f32_usm_raw,
         "mxfp6" => sk::matvec_mxfp6_packed_f32_usm_raw,
         "mxfp8" => sk::matvec_mxfp8_packed_f32_usm_raw,
-        "q5_0" => sk::matvec_q5_0_packed_f32_usm_raw,
-        "q4_1" => sk::matvec_q4_1_packed_f32_usm_raw,
-        "q5_1" => sk::matvec_q5_1_packed_f32_usm_raw,
-        "q2_k" => sk::matvec_q2_k_packed_f32_usm_raw,
-        "q3_k" => sk::matvec_q3_k_packed_f32_usm_raw,
+        "q5_0" => block_shim!(block_matvec_raw, Q5_0),
+        "q4_1" => block_shim!(block_matvec_raw, Q4_1),
+        "q5_1" => block_shim!(block_matvec_raw, Q5_1),
+        "q2_k" => block_shim!(block_matvec_raw, Q2K),
+        "q3_k" => block_shim!(block_matvec_raw, Q3K),
         "q8_k" => sk::matvec_q8_k_packed_f32_usm_raw,
         "pq2_0" => sk::matvec_pq2_0_packed_f32_usm_raw,
         _ => unreachable!("unknown dtype {name}"),
@@ -336,26 +364,26 @@ fn gpu_matvec_for(name: &str) -> GpuMatvecRaw {
 /// the batched kernels (the matvec probes above exercise the single-row path).
 fn gpu_matvec_batched_for(name: &str) -> Option<GpuMatvecBatchedRaw> {
     Some(match name {
-        "q8_0" => sk::matvec_q8_0_packed_f32_batched_usm_raw,
-        "q4_0" => sk::matvec_q4_0_packed_f32_batched_usm_raw,
-        "q4_k" => sk::matvec_q4_k_packed_f32_batched_usm_raw,
-        "q5_k" => sk::matvec_q5_k_packed_f32_batched_usm_raw,
-        "q6_k" => sk::matvec_q6_k_packed_f32_batched_usm_raw,
-        "iq4_nl" => sk::matvec_iq4_nl_packed_f32_batched_usm_raw,
-        "iq4_xs" => sk::matvec_iq4_xs_packed_f32_batched_usm_raw,
-        "iq1_s" => sk::matvec_iq1_s_packed_f32_batched_usm_raw,
-        "iq1_m" => sk::matvec_iq1_m_packed_f32_batched_usm_raw,
-        "iq2_xxs" => sk::matvec_iq2_xxs_packed_f32_batched_usm_raw,
-        "iq2_xs" => sk::matvec_iq2_xs_packed_f32_batched_usm_raw,
-        "iq2_s" => sk::matvec_iq2_s_packed_f32_batched_usm_raw,
-        "iq3_xxs" => sk::matvec_iq3_xxs_packed_f32_batched_usm_raw,
-        "iq3_s" => sk::matvec_iq3_s_packed_f32_batched_usm_raw,
+        "q8_0" => block_shim!(block_batched_raw, Q8_0),
+        "q4_0" => block_shim!(block_batched_raw, Q4_0),
+        "q4_k" => block_shim!(block_batched_raw, Q4K),
+        "q5_k" => block_shim!(block_batched_raw, Q5K),
+        "q6_k" => block_shim!(block_batched_raw, Q6K),
+        "iq4_nl" => block_shim!(block_batched_raw, Iq4Nl),
+        "iq4_xs" => block_shim!(block_batched_raw, Iq4Xs),
+        "iq1_s" => block_shim!(block_batched_raw, Iq1S),
+        "iq1_m" => block_shim!(block_batched_raw, Iq1M),
+        "iq2_xxs" => block_shim!(block_batched_raw, Iq2Xxs),
+        "iq2_xs" => block_shim!(block_batched_raw, Iq2Xs),
+        "iq2_s" => block_shim!(block_batched_raw, Iq2S),
+        "iq3_xxs" => block_shim!(block_batched_raw, Iq3Xxs),
+        "iq3_s" => block_shim!(block_batched_raw, Iq3S),
         "ptq1_0" => sk::matvec_ptq1_0_packed_f32_batched_usm_raw,
-        "q5_0" => sk::matvec_q5_0_packed_f32_batched_usm_raw,
-        "q4_1" => sk::matvec_q4_1_packed_f32_batched_usm_raw,
-        "q5_1" => sk::matvec_q5_1_packed_f32_batched_usm_raw,
-        "q2_k" => sk::matvec_q2_k_packed_f32_batched_usm_raw,
-        "q3_k" => sk::matvec_q3_k_packed_f32_batched_usm_raw,
+        "q5_0" => block_shim!(block_batched_raw, Q5_0),
+        "q4_1" => block_shim!(block_batched_raw, Q4_1),
+        "q5_1" => block_shim!(block_batched_raw, Q5_1),
+        "q2_k" => block_shim!(block_batched_raw, Q2K),
+        "q3_k" => block_shim!(block_batched_raw, Q3K),
         "q8_k" => sk::matvec_q8_k_packed_f32_batched_usm_raw,
         "pq2_0" => sk::matvec_pq2_0_packed_f32_batched_usm_raw,
         "mxfp4" => sk::matvec_mxfp4_packed_f32_batched_usm_raw,
@@ -367,19 +395,25 @@ fn gpu_matvec_batched_for(name: &str) -> Option<GpuMatvecBatchedRaw> {
 
 fn gpu_fused_for(name: &str) -> Option<GpuFusedRaw> {
     Some(match name {
-        "q8_0" => sk::matvec_q8_0_gate_up_fused_usm_raw,
-        "q4_k" => sk::matvec_q4_k_gate_up_fused_usm_raw,
-        "q5_k" => sk::matvec_q5_k_gate_up_fused_usm_raw,
-        "q6_k" => sk::matvec_q6_k_gate_up_fused_usm_raw,
-        "iq4_nl" => sk::matvec_iq4_nl_gate_up_fused_usm_raw,
-        "iq4_xs" => sk::matvec_iq4_xs_gate_up_fused_usm_raw,
-        "iq1_s" => sk::matvec_iq1_s_gate_up_fused_usm_raw,
-        "iq1_m" => sk::matvec_iq1_m_gate_up_fused_usm_raw,
-        "iq2_xxs" => sk::matvec_iq2_xxs_gate_up_fused_usm_raw,
-        "iq2_xs" => sk::matvec_iq2_xs_gate_up_fused_usm_raw,
-        "iq2_s" => sk::matvec_iq2_s_gate_up_fused_usm_raw,
-        "iq3_xxs" => sk::matvec_iq3_xxs_gate_up_fused_usm_raw,
-        "iq3_s" => sk::matvec_iq3_s_gate_up_fused_usm_raw,
+        "q8_0" => block_shim!(block_fused_raw, Q8_0),
+        "q4_k" => block_shim!(block_fused_raw, Q4K),
+        "q5_k" => block_shim!(block_fused_raw, Q5K),
+        "q6_k" => block_shim!(block_fused_raw, Q6K),
+        "iq4_nl" => block_shim!(block_fused_raw, Iq4Nl),
+        "iq4_xs" => block_shim!(block_fused_raw, Iq4Xs),
+        "iq1_s" => block_shim!(block_fused_raw, Iq1S),
+        "iq1_m" => block_shim!(block_fused_raw, Iq1M),
+        "iq2_xxs" => block_shim!(block_fused_raw, Iq2Xxs),
+        "iq2_xs" => block_shim!(block_fused_raw, Iq2Xs),
+        "iq2_s" => block_shim!(block_fused_raw, Iq2S),
+        "iq3_xxs" => block_shim!(block_fused_raw, Iq3Xxs),
+        "iq3_s" => block_shim!(block_fused_raw, Iq3S),
+        "q4_0" => block_shim!(block_fused_raw, Q4_0),
+        "q4_1" => block_shim!(block_fused_raw, Q4_1),
+        "q5_0" => block_shim!(block_fused_raw, Q5_0),
+        "q5_1" => block_shim!(block_fused_raw, Q5_1),
+        "q2_k" => block_shim!(block_fused_raw, Q2K),
+        "q3_k" => block_shim!(block_fused_raw, Q3K),
         _ => return None,
     })
 }
@@ -443,6 +477,16 @@ fn probe_names() -> Vec<String> {
     for l in LAYOUTS {
         if sycl_block_w8_code(l.name).is_some() {
             v.push(format!("gemm:w8a8_sycl:{}", l.name));
+        }
+    }
+    // The DECODE matvecs on int8 activations, per block format (Q4_K / Q8_0 / Q6_K too):
+    // graded vs the fair W8A8 reference, one matrix and the gate/up pair, and SLOW unless
+    // faster than the f32 lanes at two decode shapes. Backs
+    // `accel::sycl_decode_w8a8_codes` (the decode block, the hybrid forward's single rows,
+    // the per-op single-row dispatch).
+    for l in LAYOUTS {
+        if sycl_block_code(l.name).is_some() {
+            v.push(format!("matvec:w8a8_sycl:{}", l.name));
         }
     }
     // GPU paged attention (Phase E): the SYCL block-table flash-decode against a
@@ -563,7 +607,10 @@ fn gen_quant_bytes(layout: &QuantLayout, rows: usize, k_dim: usize, seed: u32) -
             let val = 0.004 + 0.002 * ((b + i) % 5) as f32;
             bytes[off + s..off + s + 2].copy_from_slice(&half::f16::from_f32(val).to_le_bytes());
         }
-        if layout.name.starts_with("mxfp") {
+        if layout.name == "mxfp4g" {
+            // Type 39: the E8M0 scale byte at the block HEAD (2^-2 .. 2^2).
+            bytes[off] = (125 + (b % 5)) as u8;
+        } else if layout.name.starts_with("mxfp") {
             // OCP MX: one E8M0 scale byte at the block tail. Random fill
             // could leave it 0xFF (the E8M0 NaN); stamp a sane exponent
             // near 2^0 so block magnitudes stay O(1) and finite. For
@@ -1190,7 +1237,10 @@ pub fn run_probe(name: &str) -> anyhow::Result<()> {
         .split_once(':')
         .ok_or_else(|| anyhow::anyhow!("bad probe name {name}"))?;
     match kind {
-        "matvec" => probe_matvec(&stream, name, rest, started),
+        "matvec" => match rest.strip_prefix("w8a8_sycl:") {
+            Some(dt) => probe_block_mv_w8a8(&stream, name, dt, started),
+            None => probe_matvec(&stream, name, rest, started),
+        },
         "matvecb" => probe_matvec_batched(&stream, name, rest, started),
         "gemm" => match rest.strip_prefix("w8a8_sycl:") {
             Some(dt) => probe_block_gemm_w8a8(&stream, name, dt, started),
@@ -1567,6 +1617,211 @@ fn sycl_block_w8_code(dtype: &str) -> Option<i32> {
         "iq1_m" => 18,
         _ => return None,
     })
+}
+
+/// Every GGUF block format's code (`sk::BlockFmt`), for the generic block FFIs.
+fn sycl_block_code(dtype: &str) -> Option<sk::BlockFmt> {
+    sk::BlockFmt::ALL
+        .iter()
+        .copied()
+        .find(|f| f.name() == dtype)
+}
+
+/// `matvec:w8a8_sycl:<fmt>` — the SYCL DECODE matvec on int8 activations for one format
+/// (`block_mv_usm_raw` with `BLOCK_W8A8`: the input quantized once per 32 into 48-byte
+/// records, the format's int8 words dotted by dp4a — the decode block's own launch).
+/// LOSSY, so graded against the CPU matvec over the int8 round-tripped input (the fair
+/// W8A8 reference), one matrix and the two-matrix (gate / up) form; then timed against
+/// the f32 lanes at five decode shapes (a 4B model's K = 4096, a 0.6B's K = 1024 / 3072):
+/// SLOW (verdict off) unless the int8 form is at least 3% faster summed AND no shape is
+/// more than 2% slower.
+fn probe_block_mv_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
+    let (Some(fmt), Some(layout)) = (
+        sycl_block_code(dtype),
+        LAYOUTS.iter().find(|l| l.name == dtype),
+    ) else {
+        emit(name, "SKIP", "not-a-block-format");
+        return;
+    };
+    let code = fmt.code();
+    let cpu = cpu_matvec_for(dtype);
+    let x = gen_x(MV_K, 44);
+    let xr = int8_act_roundtrip(&x);
+    let Some((w, ref0)) = finite_ref(layout, cpu, &xr) else {
+        emit(name, "SKIP", "no-finite-reference");
+        return;
+    };
+    let w1 = gen_quant_bytes(layout, MV_M, MV_K, 0xBEEF);
+    let mut ref1 = vec![0f32; MV_M];
+    cpu(&w1, &xr, &mut ref1, MV_M, MV_K);
+    if !ref1.iter().all(|v| v.is_finite()) {
+        emit(name, "SKIP", "no-finite-reference");
+        return;
+    }
+    let (mut wb, mut w1b, mut xb, mut ob, mut o1b) = match (
+        sk::SyclSharedBuffer::<u8>::alloc(stream, w.len()),
+        sk::SyclSharedBuffer::<u8>::alloc(stream, w1.len()),
+        sk::SyclSharedBuffer::<f32>::alloc(stream, MV_K),
+        sk::SyclSharedBuffer::<f32>::alloc(stream, MV_M),
+        sk::SyclSharedBuffer::<f32>::alloc(stream, MV_M),
+    ) {
+        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+        _ => {
+            emit(name, "KERNEL_ERR", "usm-alloc-failed");
+            return;
+        }
+    };
+    wb.as_mut_slice().copy_from_slice(&w);
+    w1b.as_mut_slice().copy_from_slice(&w1);
+    xb.as_mut_slice().copy_from_slice(&x);
+    let flags = sk::BLOCK_W8A8 | sk::BLOCK_WAIT;
+    let mut worst_cos = 1f64;
+    let mut worst_nerr = 0f64;
+    for pair in [false, true] {
+        ob.as_mut_slice().fill(f32::NAN);
+        o1b.as_mut_slice().fill(f32::NAN);
+        // SAFETY: live USM allocations on `stream` sized (M,K) / K / M; the call waits.
+        let r = unsafe {
+            sk::block_mv_usm_raw(
+                stream,
+                code,
+                wb.as_ptr(),
+                if pair { w1b.as_ptr() } else { std::ptr::null() },
+                xb.as_ptr(),
+                ob.as_mut_ptr(),
+                if pair {
+                    o1b.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                MV_M as u32,
+                MV_K as u32,
+                flags,
+            )
+        };
+        match r {
+            Ok(true) => {}
+            Ok(false) => {
+                emit(name, "KERNEL_ERR", &format!("declined pair={pair}"));
+                return;
+            }
+            Err(e) => {
+                emit(name, "KERNEL_ERR", &format!("{e} pair={pair}"));
+                return;
+            }
+        }
+        let mut grade = |g: &[f32], c: &[f32]| {
+            let (cos, _) = compare(g, c);
+            worst_cos = worst_cos.min(cos);
+            worst_nerr = worst_nerr.max(scale_err(g, c));
+        };
+        grade(ob.as_slice(), &ref0);
+        if pair {
+            grade(o1b.as_slice(), &ref1);
+        }
+    }
+    // A rounding tie can land one activation code apart from the reference's, so the
+    // grade is near-exact, not bit-exact (as the prefill GEMM's).
+    let correct = worst_cos > 0.99999 && worst_nerr < 2e-3;
+    // perf: each shape best of 3 rounds of 16 queued launches + one waiting launch. The
+    // shapes span a 4B model's (K 4096) and a 0.6B's (K 1024 / 3072): at a short row the
+    // activation quantization's launch is a larger share, and Q5_K, 3% faster summed over
+    // the two K = 4096 shapes alone, decoded Qwen3-0.6B Q5_K 8-23% SLOWER on the Iris Xe.
+    // As the CUDA `matvec:gen_w8a8` rule: >= 3% faster summed, no shape > 2% slower.
+    let mut f32_ms = 0f64;
+    let mut w8_ms = 0f64;
+    let mut worst_shape = 0f64;
+    let mut per_shape = String::new();
+    for (m, k) in [
+        (4096usize, 4096usize),
+        (1024, 4096),
+        (2048, 1024),
+        (3072, 1024),
+        (1024, 3072),
+    ] {
+        let wbig = gen_quant_bytes(layout, m, k, 0x5EED);
+        let (mut wb, mut xb, mut ob) = match (
+            sk::SyclSharedBuffer::<u8>::alloc(stream, wbig.len()),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, k),
+            sk::SyclSharedBuffer::<f32>::alloc(stream, m),
+        ) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            _ => {
+                emit(name, "KERNEL_ERR", "usm-alloc-failed (perf)");
+                return;
+            }
+        };
+        wb.as_mut_slice().copy_from_slice(&wbig);
+        xb.as_mut_slice().copy_from_slice(&gen_x(k, 45));
+        // SAFETY: live USM allocations on `stream` sized (m,k) / k / m; the last call of
+        // each round waits, so nothing queued outlives the buffers.
+        let mut call = |f: i32| unsafe {
+            sk::block_mv_usm_raw(
+                stream,
+                code,
+                wb.as_ptr(),
+                std::ptr::null(),
+                xb.as_ptr(),
+                ob.as_mut_ptr(),
+                std::ptr::null_mut(),
+                m as u32,
+                k as u32,
+                f,
+            )
+            .unwrap_or(false)
+        };
+        let mut time = |w8: i32| -> Option<f64> {
+            if !call(w8 | sk::BLOCK_WAIT) {
+                return None;
+            }
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let t = Instant::now();
+                for _ in 0..16 {
+                    if !call(w8) {
+                        return None;
+                    }
+                }
+                if !call(w8 | sk::BLOCK_WAIT) {
+                    return None;
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e3 / 17.0);
+            }
+            Some(best)
+        };
+        match (time(0), time(sk::BLOCK_W8A8)) {
+            (Some(a), Some(b)) => {
+                f32_ms += a;
+                w8_ms += b;
+                worst_shape = worst_shape.max(b / a);
+                per_shape.push_str(&format!(" {m}x{k}:{:.3}", b / a));
+            }
+            _ => {
+                let ms = started.elapsed().as_millis();
+                emit(
+                    name,
+                    "KERNEL_ERR",
+                    &format!("timing run failed m={m} ms={ms}"),
+                );
+                return;
+            }
+        }
+    }
+    let ms = started.elapsed().as_millis();
+    let verdict = if !correct {
+        "MISCOMPUTE"
+    } else if w8_ms < 0.97 * f32_ms && worst_shape <= 1.02 {
+        "OK"
+    } else {
+        "SLOW"
+    };
+    emit(
+        name,
+        verdict,
+        &format!(
+            "cos={worst_cos:.6} scale_err={worst_nerr:.2e} f32_ms={f32_ms:.4} w8a8_ms={w8_ms:.4} w8/f32{per_shape} ms={ms}"
+        ),
+    );
 }
 
 /// `gemm:w8a8_sycl:<fmt>` — the SYCL prefill block's int8 GEMM for one format: the
@@ -3300,7 +3555,7 @@ fn probe_down_residual(stream: &sk::SyclStream, name: &str, started: Instant) {
 
 /// P6-fusions: parity for the out-proj + residual + post-attn-norm fusion. Runs
 /// the EXACT chained kernels the `try_matvec_out_proj_add_rmsnorm_usm_f32`
-/// dispatcher uses — a packed Q4_K matvec (`matvec_q4_k_packed_f32_usm`) into a
+/// dispatcher uses — a packed Q4_K matvec (the generic block matvec, `block_mv_usm_raw`) into a
 /// dot buffer, then `add_rmsnorm_f32_usm` (`hidden += dot`; `y = rmsnorm(hidden)
 /// · w_norm`) — vs the CPU reference (Q4_K matvec, `add_inplace_f32`,
 /// `rmsnorm_f32_row`). Grades BOTH the normalized output AND the written-back
@@ -3350,7 +3605,7 @@ fn probe_out_proj_norm(stream: &sk::SyclStream, name: &str, started: Instant) {
     yb.as_mut_slice().fill(f32::NAN);
     // Stage 1: packed Q4_K matvec → dot. SAFETY: USM allocations on `stream`.
     let r1 = unsafe {
-        sk::matvec_q4_k_packed_f32_usm_raw(
+        sk::block_matvec_raw::<{ sk::BlockFmt::Q4K as i32 }>(
             stream,
             wb.as_ptr(),
             ab.as_ptr(),
@@ -9887,7 +10142,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // and the matvecs graded vs the CPU reference. 193 rows (tail blocks at 2 and 4 rows a
     // block); K = 2560 and, for the 32-weight blocks, 1408 (44 blocks a row, not a multiple
     // of 256; every other Q4_0 / Q5_0 block starts 2 bytes off a word), 9728 / 4096 for some
-    // super-block formats (several passes of a block's warps over a row).
+    // super-block formats (several passes of a block's warps over a row). Type-39 MXFP4 also
+    // at 2880 (gpt-oss's width: 90 blocks a row, every other row 2 bytes off a word).
     for &(dt, fk) in &[
         ("q4_0", 2560usize),
         ("q4_0", 1408),
@@ -9903,6 +10159,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         ("q2_k", 9728),
         ("iq3_s", 2560),
         ("iq3_s", 4096),
+        ("mxfp4g", 2560),
+        ("mxfp4g", 2880),
     ] {
         let name = format!("matvec:gen_mmvq_multi:{dt}@{fk}");
         let name = name.as_str();
@@ -9915,6 +10173,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             "iq4_xs" => ck::CudaPackedKind::Iq4_Xs,
             "q3_k" => ck::CudaPackedKind::Q3_K,
             "iq3_s" => ck::CudaPackedKind::Iq3_S,
+            "mxfp4g" => ck::CudaPackedKind::Mxfp4Ggml,
             _ => ck::CudaPackedKind::Q2_K,
         };
         let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
@@ -9926,7 +10185,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             continue;
         }
         let shapes: [usize; 3] = [193, 64, 96];
-        let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+        let layout = layout_of(dt);
         let x = gen_x(fk, 4747);
         let mut ws = Vec::new();
         let mut cpu_all = Vec::new();
@@ -9996,6 +10255,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         }
                         ck::CudaPackedKind::Iq3_S => {
                             ck::matvec_iq3_s_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        ck::CudaPackedKind::Mxfp4Ggml => {
+                            ck::matvec_mxfp4g_packed_f32(&stream, wp, xp, op, m, fk)
                         }
                         _ => ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk),
                     };
@@ -13341,7 +13603,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
     // ---- raw-block int8 tensor-core GEMM (verdict: gemm:raw_w8a8_tc, W8A8 LOSSY) ----
     // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K / IQ3_XXS / IQ2_XXS /
-    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M prefill straight off the GGUF blocks
+    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M / type-39 MXFP4 prefill straight off the GGUF blocks
     // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
     // add their block minimum times the activation sum in the fold). Per format: (1) every
     // batch-size class — the register-direct kernel's one, two and three token fragments and
@@ -13350,7 +13612,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // and with its tail tiles stream-K split — at a full
     // and a ragged (200-row) shape, within the fair W8A8 reference's tolerance
     // (int8-round-tripped activations through the format's CPU matvec); (2) faster than the
-    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the fifteen formats.
+    // batched matvec it replaces, at 8 and at 512 tokens. One verdict for the sixteen formats.
     #[allow(clippy::never_loop)]
     'raw: for _tc in 0..1usize {
         let name = "gemm:raw_w8a8_tc";
@@ -13366,7 +13628,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             usize,
             usize,
         ) -> Result<(), ck::CudaError>;
-        let fmts: [(&str, ck::CudaPackedKind, Bmv); 15] = [
+        let fmts: [(&str, ck::CudaPackedKind, Bmv); 16] = [
             (
                 "q4_0",
                 ck::CudaPackedKind::Q4_0,
@@ -13442,13 +13704,18 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 ck::CudaPackedKind::Iq1_M,
                 ck::matvec_iq1_m_packed_f32_batched,
             ),
+            (
+                "mxfp4g",
+                ck::CudaPackedKind::Mxfp4Ggml,
+                ck::matvec_mxfp4g_packed_f32_batched,
+            ),
         ];
         let mut failed: Option<(&str, String)> = None;
         let mut worst_cos = 1.0f64;
         let mut pdetail: Vec<String> = Vec::new();
         let mut slow = false;
         'fmt: for &(dt, kind, bmv) in &fmts {
-            let layout = LAYOUTS.iter().find(|l| l.name == dt).expect("layout");
+            let layout = layout_of(dt);
             let cpu = cpu_matvec_for(dt);
             for &(gm, gk) in &[(MV_M, MV_K), (200usize, 2560usize)] {
                 let w = gen_quant_bytes(layout, gm, gk, 0x7A11 ^ gm as u32);
@@ -13666,19 +13933,24 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // bit-identical to one quantizing the product itself.
         let mut gdetail = String::new();
         if failed.is_none() {
-            let (gm, gk, dm) = (1536usize, 2560usize, 512usize);
+            let (gm, dm) = (1536usize, 512usize);
             let q40 = ck::CudaPackedKind::Q4_0;
             ck::set_gemm_ws_sk(Some(false));
-            'grp: for (tag, kind) in [
-                ("q4_0", ck::CudaPackedKind::Q4_0),
-                ("q4_1", ck::CudaPackedKind::Q4_1),
-                ("q3_k", ck::CudaPackedKind::Q3_K),
-                ("iq4_xs", ck::CudaPackedKind::Iq4_Xs),
-                ("iq2_xxs", ck::CudaPackedKind::Iq2_Xxs),
-                ("iq2_s", ck::CudaPackedKind::Iq2_S),
-                ("iq1_m", ck::CudaPackedKind::Iq1_M),
+            // K = 1152: a 32-weight format's K % 128 row (Gemma 3 1B), whole 128-weight rounds
+            // of the warp-specialized kernel, one by one and grouped.
+            'grp: for (tag, kind, gk) in [
+                ("q4_0", ck::CudaPackedKind::Q4_0, 2560usize),
+                ("q4_1", ck::CudaPackedKind::Q4_1, 2560),
+                ("q3_k", ck::CudaPackedKind::Q3_K, 2560),
+                ("iq4_xs", ck::CudaPackedKind::Iq4_Xs, 2560),
+                ("iq2_xxs", ck::CudaPackedKind::Iq2_Xxs, 2560),
+                ("iq2_s", ck::CudaPackedKind::Iq2_S, 2560),
+                ("iq1_m", ck::CudaPackedKind::Iq1_M, 2560),
+                ("q5_0", ck::CudaPackedKind::Q5_0, 1152),
+                ("q4_1", ck::CudaPackedKind::Q4_1, 1152),
+                ("mxfp4g", ck::CudaPackedKind::Mxfp4Ggml, 1152),
             ] {
-                let lay = LAYOUTS.iter().find(|l| l.name == tag).expect("layout");
+                let lay = layout_of(tag);
                 let ld = LAYOUTS.iter().find(|l| l.name == "q4_0").expect("layout");
                 let wg = gen_quant_bytes(lay, gm, gk, 0x6A10);
                 let wu = gen_quant_bytes(lay, gm, gk, 0x6A11);
@@ -13771,11 +14043,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ck::set_gemm_ws_sk(None);
             if failed.is_none() {
                 gdetail =
-                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m); ".into();
+                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m; k%128 q5_0, q4_1, mxfp4g); ".into();
             }
         }
-        // (5) Q8_0 / Q5_0 rows of 128-weight multiples that are not whole 256s (Gemma 3 1B's
-        // 1152, Qwen2.5-0.5B's 896): the raw blocks' int8 GEMM in its K % 128 form
+        // (5) Q8_0 / Q5_0 / Q4_0 / IQ4_NL / MXFP4 rows of 128-weight multiples that are not
+        // whole 256s (Gemma 3 1B's 1152, Qwen2.5-0.5B's 896): the raw blocks' int8 GEMM in its K % 128 form
         // (gemm_legacy_w8a8_dense), within the fair W8A8 reference's tolerance at both tile
         // widths and ragged rows / tokens; and its time vs the batched matvec at 512 tokens.
         let mut ldetail = String::new();
@@ -13783,8 +14055,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             'leg: for (tag, kind) in [
                 ("q8_0", ck::CudaPackedKind::Q8_0),
                 ("q5_0", ck::CudaPackedKind::Q5_0),
+                ("q4_0", ck::CudaPackedKind::Q4_0),
+                ("iq4_nl", ck::CudaPackedKind::Iq4_Nl),
+                ("mxfp4g", ck::CudaPackedKind::Mxfp4Ggml),
             ] {
-                let lay = LAYOUTS.iter().find(|l| l.name == tag).expect("layout");
+                let lay = layout_of(tag);
                 let cpu = cpu_matvec_for(tag);
                 for &(lm, lk) in &[(1000usize, 1152usize), (200, 896)] {
                     let w = gen_quant_bytes(lay, lm, lk, 0x1E6A ^ lm as u32);
@@ -13862,17 +14137,16 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     xpb.as_ptr() as *const f32,
                     opb.as_mut_ptr() as *mut f32,
                 );
-                let bmv: Bmv = if kind == ck::CudaPackedKind::Q8_0 {
-                    ck::matvec_q8_0_packed_f32_batched
-                } else {
-                    ck::matvec_q5_0_packed_f32_batched
+                let bmv = |w, x, o| {
+                    // SAFETY: the caller's live device buffers sized for (pm, pk, pn).
+                    unsafe { ck::launch_packed_matvec_batched(&stream, kind, w, x, o, pm, pk, pn) }
                 };
                 // SAFETY: live device buffers sized for (pm, pk, pn); each wrapper syncs.
                 let (t_l, t_mv) = unsafe {
                     for _ in 0..2 {
                         let _ =
                             ck::gemm_legacy_w8a8_dense(&stream, kind, wptr, xptr, optr, pm, pk, pn);
-                        let _ = bmv(&stream, wptr, xptr, optr, pm, pk, pn);
+                        let _ = bmv(wptr, xptr, optr);
                     }
                     let t0 = std::time::Instant::now();
                     for _ in 0..5 {
@@ -13882,7 +14156,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     let tl = t0.elapsed().as_secs_f64();
                     let t1 = std::time::Instant::now();
                     for _ in 0..5 {
-                        let _ = bmv(&stream, wptr, xptr, optr, pm, pk, pn);
+                        let _ = bmv(wptr, xptr, optr);
                     }
                     (tl, t1.elapsed().as_secs_f64())
                 };
@@ -16571,6 +16845,176 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         key,
                         &format!(
                             "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 128/256)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // attn:prefill_pvh — the GQA prefill (head_dim 128) with each 32-key tile's P V
+        // accumulated in fp16: the f16kv cases at head_dim 128 vs the CPU reference; a case
+        // whose softmax is near-uniform over large positive V (~20000), so every tile's fp16
+        // sum overflows and must be redone at f32 (finite, at the f32 kernel's error); then
+        // both forms timed at a long key range (Qwen3-4B's 32 / 8 heads, 1024 rows over a
+        // 3072-key prefix) — on only where it is also faster there.
+        {
+            // (n_heads, n_kv_heads, kv_base, n_new, window, softcap, q scale, v scale, v offset)
+            type PvCase = (usize, usize, usize, usize, i32, f32, f32, f32, f32);
+            let hd = 128usize;
+            let to_f16 = |x: &[f32]| -> Vec<u8> {
+                x.iter()
+                    .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                    .collect()
+            };
+            // (gpu output, CPU reference (empty when `cpu_ref` is false), ms a launch)
+            let pv_case = |ci: usize,
+                           c: PvCase,
+                           max_ctx: usize,
+                           pvh: bool,
+                           cpu_ref: bool,
+                           iters: u32|
+             -> Result<(Vec<f32>, Vec<f32>, f64), String> {
+                let (nh, nkv, base, nn, win, cap, qs, vs, vo) = c;
+                let qv: Vec<f32> = gen_x(nn * nh * hd, 301 + ci as u32)
+                    .iter()
+                    .map(|x| x * qs)
+                    .collect();
+                let kf: Vec<f32> = gen_x(nkv * max_ctx * hd, 303 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let vf: Vec<f32> = gen_x(nkv * max_ctx * hd, 307 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x * vs + vo).to_f32())
+                    .collect();
+                let mut cpu = Vec::new();
+                if cpu_ref {
+                    cpu = vec![0f32; nn * nh * hd];
+                    k::gqa_attention_flash_prefill_capped_windowed(
+                        &qv,
+                        &kf,
+                        &vf,
+                        &mut cpu,
+                        nh,
+                        nkv,
+                        hd,
+                        max_ctx,
+                        base,
+                        nn,
+                        win as usize,
+                        cap,
+                    );
+                }
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    cu_upload_f32(&stream, &qv),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&kf)),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&vf)),
+                    ck::CudaDeviceBuffer::alloc(&stream, nn * nh * hd * 4),
+                ) else {
+                    return Err("alloc".to_string());
+                };
+                ck::set_attn_pvh(Some(pvh));
+                // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device;
+                // base + nn <= max_ctx.
+                let launch = |ob: &mut ck::CudaDeviceBuffer| unsafe {
+                    ck::flash_attn_prefill_f16_tc(
+                        &stream,
+                        qb.as_ptr() as *const f32,
+                        kb.as_ptr() as *const f32,
+                        vb.as_ptr() as *const f32,
+                        ob.as_mut_ptr() as *mut f32,
+                        nh,
+                        nkv,
+                        hd,
+                        max_ctx,
+                        base,
+                        nn,
+                        win,
+                        cap,
+                        true,
+                    )
+                };
+                launch(&mut ob).map_err(|e| format!("case {ci}: {e}"))?;
+                let gpu = cu_download_f32(&ob, nn * nh * hd);
+                let mut ms = 0.0;
+                if iters > 0 {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        launch(&mut ob).map_err(|e| format!("case {ci}: {e}"))?;
+                    }
+                    let _ = cu_download_f32(&ob, 1);
+                    ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                }
+                Ok((gpu, cpu, ms))
+            };
+            let cases: [PvCase; 8] = [
+                (32, 8, 0, 200, 0, 0.0, 3.0, 1.0, 0.0),
+                (32, 8, 61, 77, 40, 0.0, 3.0, 1.0, 0.0),
+                (32, 8, 5, 45, 0, 50.0, 3.0, 1.0, 0.0),
+                (32, 4, 3, 50, 0, 0.0, 3.0, 1.0, 0.0),
+                (16, 16, 0, 33, 0, 0.0, 3.0, 1.0, 0.0),
+                (24, 8, 29, 85, 40, 0.0, 3.0, 1.0, 0.0),
+                (28, 4, 0, 130, 0, 30.0, 3.0, 1.0, 0.0),
+                // the overflow case: q ~0, V ~20000 — a 32-key tile sums to ~640000
+                (32, 8, 0, 200, 0, 0.0, 0.01, 1000.0, 20000.0),
+            ];
+            let mut err: Option<String> = None;
+            let (mut worst_cos, mut worst_rel, mut ovf_cos) = (1.0f64, 0.0f64, 1.0f64);
+            let mut ovf_finite = true;
+            for (ci, &c) in cases.iter().enumerate() {
+                match pv_case(ci, c, 320, true, true, 0) {
+                    Ok((gpu, cpu, _)) => {
+                        let (cos, rel) = compare(&gpu, &cpu);
+                        if ci + 1 == cases.len() {
+                            ovf_finite = gpu.iter().all(|v| v.is_finite());
+                            ovf_cos = cos;
+                        } else {
+                            worst_cos = worst_cos.min(cos);
+                            worst_rel = worst_rel.max(rel);
+                        }
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let mut times = (0.0f64, 0.0f64);
+            let mut big_cos = 1.0f64;
+            let correct = worst_cos > 0.999 && ovf_finite && ovf_cos > 0.99999;
+            if err.is_none() && correct {
+                let big: PvCase = (32, 8, 3072, 1024, 0, 0.0, 3.0, 1.0, 0.0);
+                let h = pv_case(100, big, 4096, true, false, 10);
+                let f = pv_case(100, big, 4096, false, false, 10);
+                match (h, f) {
+                    (Ok((gh, _, th)), Ok((gf, _, tf))) => {
+                        big_cos = compare(&gh, &gf).0;
+                        times = (th, tf);
+                    }
+                    (Err(e), _) | (_, Err(e)) => err = Some(e),
+                }
+            }
+            ck::set_attn_pvh(None);
+            match err {
+                Some(e) => {
+                    cu_emit(rustllama_tuner::VERDICT_ATTN_PVH, "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    let key: &'static str = if !correct || big_cos <= 0.9999 {
+                        "MISCOMPUTE"
+                    } else if times.0 < 0.97 * times.1 {
+                        "OK"
+                    } else {
+                        "SLOW"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        rustllama_tuner::VERDICT_ATTN_PVH,
+                        key,
+                        &format!(
+                            "cos={worst_cos:.6} max_rel={worst_rel:.2e} overflow_cos={ovf_cos:.7} finite={ovf_finite} big_cos={big_cos:.6}; 1024 rows x 4096 keys {:.3} ms vs {:.3} ms f32-accumulate",
+                            times.0, times.1
                         ),
                     );
                 }

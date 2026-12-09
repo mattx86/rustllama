@@ -170,7 +170,11 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   `RUSTLLAMA_DECODE_F16_SHORT_SPLITS=0` the old count). A group of 8 at width 256 (Gemma
   1.1's MQA) needs 64.5 KB of shared memory in the tiled kernel and takes the per-head one;
   opting the tiled kernel into the larger carve-out LOST (one kv head: a grid of a few
-  blocks, 272 -> 263 tok/s). The Q4_K
+  blocks, 272 -> 263 tok/s). The tiled kernel's split count stops at 32, not the per-head
+  kernel's 16 (`rsl_f16_tile_max_splits`, `RUSTLLAMA_DECODE_F16_TILE_MAX_SPLITS=<n>`): at a
+  16K window 16 splits of 8 kv heads were 128 blocks on 48 SMs, each streaming 1024
+  positions — Qwen3-4B decode at depth 16384 86.7 -> 92.4 tok/s (llama.cpp 95.1),
+  Llama-3.2-3B 111.0 -> 118.8 (122.4). The Q4_K
   decode matvecs can also run **W4A8** (int8 activations, LOSSY, graph-capturable +
   fused — one quant pass per q/k/v or gate/up group), auto-enabled only where the
   `matvec:q4_k_w4a8` verdict is correct AND faster, `RUSTLLAMA_Q4K_W4A8=0|1` to
@@ -516,10 +520,16 @@ commands in the chat REPL/TUI mirror this verb set):
   down under one quantization — SwiGLU or GeGLU, the activation passed down per stream,
   `rsl_cuda_set_glu_act`, into every fused gate/up epilogue; graded by `gemm:q4_k_group`'s
   GeGLU case); F32 / F16 / BF16 matrices (Gemma 3n / 4 keep some, and one kept a whole
-  model on the host) through `rsl_cuda_dense_mm`. Q8_0 / Q5_0 matrices with K % 128 == 0
-  but not 256 (Gemma 3 1B's d_model 1152) take an int8 tensor-core GEMM off the raw
-  blocks (`gemm_legacy_w8a8_dense`, graded with `gemm:raw_w8a8_tc`); they ran the batched
-  matvec. Attention: decode the split-KV f16 flash decode, prefill the f16 tensor-core
+  model on the host) through `rsl_cuda_dense_mm`. Matrices whose K is a multiple of 128
+  but not 256 (Gemma 3 1B's d_model 1152) take the int8 tensor-core GEMMs off the raw
+  blocks: to 32 tokens the legacy register kernel (`gemm_legacy_w8a8_dense`: Q8_0 / Q5_0 /
+  Q4_0 / IQ4_NL / MXFP4 type 39), past that the warp-specialized raw GEMM, whose rounds are
+  128 weights (`rsl_w8raw_kmod_ws`: the 32-weight-block formats and Q8_0 at K % 128), gate
+  / up fused with the GeGLU epilogue as at K % 256; graded with `gemm:raw_w8a8_tc` (6912 x
+  1152 at 512 tokens 0.145 ms, the batched matvec ~12.6). They ran the batched matvec, then
+  the legacy kernel alone, which re-reads its weights for every 16 / 24-token tile (~32
+  TOPS at 512 tokens; the warp-specialized kernel ~50): Gemma 3 1B pp512 25.8 -> 18.1 ms,
+  pp4096 219 -> 146 (llama.cpp 28.0 / 204), pp32 4.9 (7.0), pp128 6.9 (12.0). Attention: decode the split-KV f16 flash decode, prefill the f16 tensor-core
   flash prefill (head widths to 256, soft-cap and window masks in the kernels), a 512-wide
   head (Gemma 4's global layers) the GQA-shared wide kernel (`flash_attn_wide_f16_kernel`
   behind `flash_attn_rows_f16`: a block a (kv head, split, query row) whose warps are the
@@ -1399,7 +1409,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   IQ2_S's sign bytes by compare; aarch64 looks the entries up and multiplies by the ±1
   bytes; the per-32 or per-16 scale in the `madd` / `mla`), IQ1_S / IQ1_M (`8·(g ± 1/8)`
   = `8g ± 1`, an odd int8: magnitude 1 / 7 / 9 into `maddubs`, sign onto the activation,
-  the 1/8 into the float scale), NVFP4 (ours and type 40) / MXFP4 (`row_e2m1`: a `pshufb`
+  the 1/8 into the float scale), NVFP4 (ours and type 40) / MXFP4 (ours and type 39; `row_e2m1`: a `pshufb`
   of the doubled E2M1 codebook; NVFP4's two per-16 E4M3 scales of a 32 one float vector),
   Q2_0 (type 42: unsigned codes, the −1 the activation block's code sum) — per-32
   activation scale for the FP4s and Q2_0 (`act_block` 32 under a 64-weight block for type
@@ -1514,21 +1524,29 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   plus 1, 2 or 4 scale groups' (scale, offset) pairs, and the dot is Σ_g sc_g·Σ q·a +
   mo_g·S_g with each group's activation sum S_g computed ONCE as the activation is loaded
   (the offset / minimum terms cost one FMA a group, not one a weight). K-quant 6-bit
-  scales / mins unpack two at a time from three words (`rsl_kq_scale_min2`). IQ4_XS's
-  codebook comes through the sub-group (lane i holds entry i, each code a
-  `select_from_group`; every lane of a sub-group is in the same super-block) — indexing a
-  constant array was a gather load per code. IQ3_S's lane takes half a 32-group: its qs
+  scales / mins unpack two at a time from three words (`rsl_kq_scale_min2`). IQ4_XS's and
+  IQ4_NL's codebook comes through the sub-group (lane i holds entry i, each code a
+  `select_from_group`) — indexing a constant array was a gather load per code; the int8
+  GEMM's IQ4 words take it the same way. A shuffle needs the sub-group CONVERGED, so the
+  matvec's block loop (`rsl_mmvq_blocks`) runs whole passes for these lanes, a lane past
+  the row's last block adding 0. IQ3_S's lane takes half a 32-group: its qs
   bytes one 2-byte-aligned word, its 16 sign bits one halfword, each grid word's signs
   applied as int8 by `rsl_iq3s_sword` — a negative odd magnitude is the byte XOR 0xFE, the
   four sign bits spread to each byte's bit 0 by one multiply, times 0xFE (no carries); the
   same word feeds its int8 GEMM form (`RslW8IQ3S`). The six 2- / 3- / 1-bit IQ formats share
   ONE decode (`RslIqIQ*::oct`: an 8-weight entry as int8 bytes, the signs applied by a mask
-  XOR + add — `KSIGN_MASK`, IQ2_S's raw sign byte spread by two multiplies — IQ1's `8g ± 1`
+  XOR + add — `KSIGN_MASK` COMPUTED, `rsl_ksign_mask`: the eighth sign is the parity of the
+  seven, so a popcount and the spread, not a gather from a 1 KB table, each lane a different
+  line — IQ2_S's raw sign byte spread by two multiplies — IQ1's `8g ± 1`
   from `IQ1S_NIB` by a multiply-add + XOR; `dl` the half's scale in those units) behind the
   matvec lanes, the tiled GEMM's `deq8` and the int8 GEMM's words (`RslDeqIQ` / `RslW8IQ`);
   they ran a work-item a row (and a row and token in prefill) before. Qwen3-0.6B IQ3_M on the Iris Xe (it ran
   the host path before): pp128 5795 -> 226-325 ms, pp512 20965 -> ~1150 ms, decode at
-  depth 16 7.5 -> 14-23 tok/s (llama.cpp SYCL 309-491 ms, 1069-1235 ms, 13.2-13.4). Graded per
+  depth 16 7.5 -> 14-23 tok/s (llama.cpp SYCL 309-491 ms, 1069-1235 ms, 13.2-13.4); with the
+  computed masks and the sub-group codebook (its IQ4_XS tensors), another session, two
+  interleaved rounds: pp512 670-679 ms (llama.cpp 754-767), decode 26.7-27.3 (17-20); IQ4_XS
+  606-780 ms (803-827), 33-37 tok/s (18-22). IQ3_XXS's lane still gathers four grid words a
+  16 weights (1.7x IQ2_XXS's matvec time). Graded per
   format by `matvec:<fmt>` (decode block) / `matvecb:<fmt>` (prefill block);
   fail-closed per format. Iris Xe, Qwen3-0.6B decode at depth 16 vs llama.cpp SYCL
   (interleaved rounds): Q8_0 33-37 / 27-28, Q4_K_M 43-49 / 32, Q3_K 45.5 / 32, Q2_K 46 /
@@ -1539,6 +1557,28 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   on up to nine launches (default: one, a work-group per head row).
   `RUSTLLAMA_SYCL_MMVQ_SWIGLU=0` — the decode gate / up pair, then a silu·up launch again
   (default: the pair stores `silu(gate) * up` straight from its sums).
+  Every block format (codes 0..18) goes through ONE pair of entry points — `rsl_block_mv_usm`
+  / `rsl_block_mm_usm` (a format code; flags accumulate / GLU / W8A8 / wait; returns 0 where
+  declined), `sk::block_mv_usm_raw` / `block_mm_usm_raw` — where each format had three or four
+  FFIs of its own (~3.5K lines of C++, the .def, the Rust wrappers). The codes are
+  `rustllama_kernels_common::BlockFmt` (re-exported as `sk::BlockFmt`), the CUDA and Metal
+  ones' source too. `tune`'s LWS sweep keeps only PTQ1_0's packed kernel: the block formats
+  run fixed-geometry MMVQ launches that never read a local size.
+- `RUSTLLAMA_SYCL_W8A8_DECODE=0|1` — the SYCL decode matvecs on f32 activations again / force
+  int8 for every format (default, PER FORMAT: the `matvec:w8a8_sycl:<fmt>` verdict — LOSSY,
+  graded vs the fair W8A8 reference, one matrix and the gate / up pair, AND >= 3% faster summed
+  over five decode shapes, a 4B model's K = 4096 and a 0.6B's K = 1024 / 3072, with none > 2%
+  slower). The input is quantized once a launch into 48-byte RECORDS a 32-group (the codes,
+  the scale, the two 16-halves' code sums; `rsl_quant_rec_nowait`) and the format's int8 words
+  — the prefill GEMM's `RslW8*` — are dp4a'd in the MMVQ layout (`RslMmvqW8`: a lane 16
+  weights, one 16-byte record load). The decode block's flags carry the codes in bits 8..26
+  (`DecodeBlockExtras::w8a8_codes`, `accel::sycl_decode_w8a8_codes`); the hybrid forward's
+  single-row projections take them too. Iris Xe, 4096x4096 + 1024x4096, f32 -> int8 ms: Q2_K
+  0.31 -> 0.20, IQ1_S 0.74 -> 0.50, IQ2_S 0.82 -> 0.58, IQ2_XXS 0.96 -> 0.74, IQ3_S 1.16 ->
+  0.98 — the formats whose f32 lanes are decode-bound; it loses where the f32 lanes already
+  stream at the memory's rate (Q4_0 0.20 -> 0.26, Q8_0, Q4_K, Q6_K). In-model, Qwen3-0.6B at
+  depth 16: Q2_K +10-20%; Q5_K, 3% faster over the two K = 4096 shapes alone, decoded 8-23%
+  SLOWER (hence the small-K shapes).
 - `RUSTLLAMA_SYCL_PREFILL_BLOCK=0|1` — the SYCL device-resident PREFILL block
   (`rsl_prefill_block_usm`, `accel::try_prefill_block_sycl_f32`: one DENSE layer over the
   chunk on the in-order queue — GEMMs, batched qkv post writing the f16 K/V mirror, flash
@@ -1876,7 +1916,12 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `RUSTLLAMA_QX_W8A8_ROWS=1|2|4` sets the standalone rows (T8 default 2). Qwen3-4B decode
   d0 / d512 vs llama.cpp: Q2_K 185.8 / 179.4 -> 206.3 / 197.5 -> (T8, its Q3_K tensors) 216.6
   / 206.8 (194.3 / 189.2), IQ3_M 150.1 / 145.2 -> 173.5 / 166.9 (157.4 / 154.2), Q3_K_M
-  171.8 / 166.7 -> 184.8 / 178.1 (157.1 / 153.7).
+  171.8 / 166.7 -> 184.8 / 178.1 (157.1 / 153.7). Q2_K takes T8 too (`rsl_gen_rows_q2k_w8_t8`:
+  a thread's 8 qs bytes a plane lie in one 16-weight scale group, as the 16-thread map's 4
+  do): its 16-thread form ran the 2560x9728 probe shape 26.5 -> 28.5 us, and the format's
+  verdict, which allows no shape 2% slower, had gone OFF — the model's Q2_K tensors back on
+  the f32 body. T8: o 10.8 -> 8.8, down 26.4 -> 21.3, verdict on; Qwen3-4B Q2_K d8 / d512
+  222.1 / 206.5 tok/s (f32 body 186.7 / 176.0; llama.cpp 193.8 / 188.8).
   The six other IQ formats (IQ3_XXS 9, IQ2_XXS 10, IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14 —
   the gen codes, mask bit = code) are generic MMVQ members with an int8 body ONLY: their f32
   form is the old row-dot kernel, so with the verdict off (or `=0`) the launcher reports "not
@@ -1902,6 +1947,20 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   batched (prefill) form runs the same body a token at a time. It was re-laid into our own
   NVFP4 blocks for the f32 row-dot kernel: 4096x4096 kernel-bench, matvec 285.0 -> 49.6 us,
   512 tokens 64.6 -> 10.3 ms, and the tensor stays borrowed from the mapping.
+  GGUF type-39 MXFP4 (gpt-oss) is gen code 16 (`RSL_GEN_MXFP4G`, `Dtype::Mxfp4GgmlRaw`), read
+  AS STORED by the CUDA and CPU kernels: its 17-byte blocks (the E8M0 scale FIRST, then
+  IQ4_NL's nibble order — low nibbles elements 0..15, high 16..31) go through IQ4_NL's PRMT
+  codebook lookup with the doubled E2M1 codebook and the scale halved — the f32 MMVQ body, the
+  raw int8 GEMM (register-direct / warp-specialized, the grouped SwiGLU form; graded with
+  `gemm:raw_w8a8_tc`), and on the CPU `mxfp::matvec_mxfp4_ggml_w_f32_a` + the W8A8 row
+  kernels. It was re-laid at load into our interleaved MXFP4 blocks (scale last), whose CUDA
+  kernels are the row-dot form: 4096x4096 kernel-bench, RTX 3070 Ti, matvec 252.7 -> 47.7 us,
+  512 tokens 62.1 -> 2.17 ms; gpt-oss's 2880x2880 matvec 113.0 -> 37.5 us. 10-core Broadwell:
+  matvec 305.5 -> 249.6 us, 64 tokens 12.6 -> 8.9 ms. A zero-copy tensor stays a view of the
+  mapping; it is re-laid into `Mxfp4Raw` only where the Blackwell FP4 tensor-core GEMM runs
+  it or no CUDA / CPU kernel reads it. OPEN: gpt-oss's 2880-wide K is 90 blocks of 32, not
+  a multiple of 128, so its prefill takes the batched matvec (2880x2880 at 8 tokens 325 us)
+  — the raw GEMMs need K % 128 (past 32 tokens) or % 256.
 - (No env var) **CUDA batched routing — one ladder for every caller.** A batched (prefill)
   matvec of a packed weight goes through `CudaMatvecCache::packed_batched_launch` whoever
   calls it: the device-resident blocks (`matvec_packed_batched_dev_io`), the host-in / host-out
@@ -1919,7 +1978,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_GEMM_RAW=0` — Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K and
   the six other IQ formats' prefill on the batched matvec again (default on sm_80+, K % 256
   == 0 — the 2-byte-aligned super-blocks, Q3_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S /
-  IQ1_S: % 512: int8 tensor
+  IQ1_S: % 512; the 32-weight-block formats past 32 tokens: % 128, Gemma 3 1B's 1152: int8 tensor
   cores straight off the GGUF blocks, each kernel decoding them into its int8 slab as it
   stages — NO repacked copy; register-direct to 32 tokens, 25..32 in ONE pass of four 8-token
   fragments a warp (no spill; two 16-token chunks each decoded every weight — one layer of
@@ -2272,6 +2331,26 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   a group that does not divide 64 (Llama-3.2-3B's 3) a block takes 64 / G positions and
   masks its pad rows — that model went to the per-head kernel before, pp512 68.1 -> 64.1
   ms, pp2048 301 -> 257.5 (llama.cpp 62.5 / 258.9).
+- `RUSTLLAMA_ATTN_PVH=0|1` — that kernel's P·V MMAs (head_dim 128) accumulate in f32 / in
+  fp16 (default: the `attn:prefill_pvh` verdict — correct AND faster; fail-closed). GeForce
+  Ampere runs fp16-accumulate MMAs at twice the f32-accumulate rate, and at 16K positions
+  the prefill's attention ran at ~92% of the f32-accumulate peak. Each 32-key tile's P·V
+  sums into fresh fp16 registers, added to the f32 O once a tile; a tile whose half sums
+  overflowed (an all-ones exponent: `(h & 0x7C00) + 0x0400` sets the top bit there alone,
+  one add a pair, then one warp vote) is redone in f32. LOSSY (an fp16 sum of at most 32
+  keys, each P <= 1): graded vs the CPU reference, plus a V of ~20000 that overflows a tile.
+  Not at width 256 (its O already fills the registers). Qwen3-4B pp16384 4600 -> 4381 ms
+  (llama.cpp 4279), Llama-3.2-3B 3315 -> 3159 (3222), Qwen3-0.6B 1326 -> 1225 (1140); pp4096
+  1-3% (4B 738 -> 724, llama.cpp 749).
+- (No env var) That kernel's online softmax (every head width): a tile that every row of
+  the warp sees whole (below the diagonal, inside the window; never a pad row) takes no
+  mask, and O is rescaled only where some row's running max moved — a rescale of exactly 1
+  is the identity, so both give the same bits; without a soft-cap the scores are kept in
+  log2 units (log2 e folded into the scale) so each exponent is one `ex2` (`__expf`
+  multiplies first) — float rounding only. In a long prefill most tiles are both: ~1/3 of
+  the softmax instructions, which sit between the QK and P·V MMAs. pp16384 Qwen3-4B 4381 ->
+  4280 ms (llama.cpp 4279), Llama-3.2-3B 3159 -> 3128 (3222), Qwen3-0.6B 1225 -> 1181
+  (1141); pp4096 720 (749), 560 (557), 163 (169).
 - `RUSTLLAMA_QUANT_HOLD=0` — let every int8 prefill GEMM quantize its own input again
   (default: q/k/v share one activation quantization, gate/up another — 5 launches per
   layer down to 2; same values).

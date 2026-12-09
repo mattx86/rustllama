@@ -95,6 +95,7 @@ impl HvBackend for Sycl {
             cx,
             p,
             w8a8: accel::sycl_prefill_w8a8_codes(),
+            w8a8_dec: accel::sycl_decode_w8a8_codes(),
             chunk_min: chunk_min(),
         };
         m.hyb_layers(plan, &mut ops, lay, rows, at, head)
@@ -117,7 +118,10 @@ impl HvBackend for Sycl {
 struct SyclOps<'a, 'c> {
     cx: &'a mut SyclHybCtx<'c>,
     p: &'a HvPtrs,
+    /// Int8-activation codes of the GEMMs (two rows or more) and of the one-row
+    /// matvecs (`sycl_prefill_w8a8_codes` / `sycl_decode_w8a8_codes`).
     w8a8: u32,
+    w8a8_dec: u32,
     chunk_min: usize,
 }
 
@@ -263,7 +267,7 @@ impl HybOps for SyclOps<'_, '_> {
                     k,
                     n,
                     false,
-                    o.w8a8,
+                    if n == 1 { o.w8a8_dec } else { o.w8a8 },
                     o.p.qscr as *mut std::ffi::c_void,
                     o.p.qbytes,
                 )
@@ -304,7 +308,7 @@ impl HybOps for SyclOps<'_, '_> {
                         ff,
                         d,
                         n,
-                        o.w8a8,
+                        if n == 1 { o.w8a8_dec } else { o.w8a8 },
                         o.p.qscr as *mut std::ffi::c_void,
                         o.p.qbytes,
                     )

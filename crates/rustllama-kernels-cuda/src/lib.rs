@@ -1049,6 +1049,25 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // GGUF type-39 MXFP4 as stored (gpt-oss): 17 B / 32 weights, the scale first, K%32==0
+    // (the generic family's f32 body where K%64==0, else the row-dot kernel).
+    fn rsl_cuda_matvec_mxfp4g_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_mxfp4g_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     // OCP Microscaling FP4/FP6/FP8. 32-elem blocks + trailing E8M0 scale
     // byte; K%32==0. MXFP4: 17 B, MXFP6: 25 B, MXFP8: 33 B per block.
     fn rsl_cuda_matvec_mxfp4_packed_f32(
@@ -1978,6 +1997,8 @@ extern "C" {
     fn rsl_cuda_set_gemm_reg_sk(v: c_int);
     // The tensor-core 512-wide flash prefill (1 on / 0 the CUDA-core kernel / -1 env default).
     fn rsl_cuda_set_attn_wide_tc(v: c_int);
+    // The GQA flash prefill's fp16-accumulate P V (1 on / 0 off / -1 env default, off).
+    fn rsl_cuda_set_attn_pvh(v: c_int);
     fn rsl_cuda_q4k_quant_hold(s: *mut RslCudaStreamRaw, on: c_int);
     fn rsl_cuda_gemm_q4_k_group(
         s: *mut RslCudaStreamRaw,
@@ -4527,6 +4548,9 @@ pub unsafe fn launch_packed_matvec(
             CudaPackedKind::Nvfp4Ggml => {
                 matvec_nvfp4g_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k)
             }
+            CudaPackedKind::Mxfp4Ggml => {
+                matvec_mxfp4g_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k)
+            }
             CudaPackedKind::Mxfp4 => matvec_mxfp4_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Mxfp6 => matvec_mxfp6_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Mxfp8 => matvec_mxfp8_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
@@ -4622,6 +4646,9 @@ pub unsafe fn launch_packed_matvec_batched(
             }
             CudaPackedKind::Nvfp4Ggml => {
                 matvec_nvfp4g_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Mxfp4Ggml => {
+                matvec_mxfp4g_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
             }
             CudaPackedKind::Mxfp4 => {
                 matvec_mxfp4_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
@@ -5449,7 +5476,7 @@ pub fn q8_0_mmvq_on() -> bool {
 }
 
 /// The generic MMVQ family's format count (`RSL_GEN_NFMT`): codes `0..GEN_NFMT`.
-pub const GEN_NFMT: i32 = 16;
+pub const GEN_NFMT: i32 = 17;
 
 /// The format code (`RSL_GEN_*` in rsl_cuda.cu) of a kind whose decode matvecs run the
 /// generic MMVQ family — the formats with no MMVQ kernel of their own — else `None`.
@@ -5472,6 +5499,7 @@ pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
         CudaPackedKind::Iq1_S => Some(13),
         CudaPackedKind::Iq1_M => Some(14),
         CudaPackedKind::Nvfp4Ggml => Some(15),
+        CudaPackedKind::Mxfp4Ggml => Some(16),
         _ => None,
     }
 }
@@ -6323,15 +6351,17 @@ pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
         | CudaPackedKind::Iq2_Xs
         | CudaPackedKind::Iq2_S
         | CudaPackedKind::Iq1_S
-        | CudaPackedKind::Iq1_M => gen_mmvq_fmt(kind),
+        | CudaPackedKind::Iq1_M
+        | CudaPackedKind::Mxfp4Ggml => gen_mmvq_fmt(kind),
         _ => None,
     }
 }
 
-/// Prefill GEMM for Q8_0 / Q5_0 matrices whose K is a multiple of 128 but not of 256 (the
-/// raw-block GEMMs walk K in 256-weight steps): int8 tensor cores straight off the GGUF blocks,
-/// no repacked copy. These are the rows a K-quant GGUF cannot store as super-blocks — Gemma 3
-/// 1B's d_model 1152, Qwen2.5-0.5B's 896. W8A8, LOSSY — gated with the raw formats
+/// Prefill GEMM for Q8_0 / Q5_0 / Q4_0 / IQ4_NL / type-39 MXFP4 matrices whose K is a multiple
+/// of 128 but not of 256 (the raw-block GEMMs walk K in 256-weight steps): int8 tensor cores
+/// straight off the GGUF blocks, no repacked copy. These are the rows a K-quant GGUF cannot
+/// store as super-blocks — Gemma 3 1B's d_model 1152, Qwen2.5-0.5B's 896 — and every such row
+/// of a Q4_0 / IQ4_NL / MXFP4 GGUF (Gemma 3 1B QAT Q4_0). W8A8, LOSSY — gated with the raw formats
 /// (`gemm:raw_w8a8_tc`). `Ok(false)` = not handled (another kind or K, pre-sm_80,
 /// `RUSTLLAMA_GEMM_RAW=0`): nothing launched.
 ///
@@ -6352,6 +6382,9 @@ pub unsafe fn gemm_legacy_w8a8_dense(
     let fmt = match kind {
         CudaPackedKind::Q8_0 => 0,
         CudaPackedKind::Q5_0 => 1,
+        CudaPackedKind::Q4_0 => 2,
+        CudaPackedKind::Iq4_Nl => 3,
+        CudaPackedKind::Mxfp4Ggml => 4,
         _ => return Ok(false),
     };
     if k % 256 == 0 || k % 128 != 0 {
@@ -6378,7 +6411,8 @@ pub unsafe fn gemm_legacy_w8a8_dense(
 /// straight off the GGUF blocks, each kernel decoding them into its int8 slab as it stages (no repacked
 /// copy of the weight). The register-direct kernel up to 48 tokens, the warp-specialized
 /// one past that. W8A8, LOSSY — gated by the `gemm:raw_w8a8_tc` verdict. `Ok(false)` = not
-/// handled (another kind, pre-sm_80, K % 256 != 0 — Q3_K / IQ3_S: % 512 —, `RUSTLLAMA_GEMM_RAW=0`): nothing
+/// handled (another kind, pre-sm_80, K % 256 != 0 — Q3_K / IQ3_S: % 512; the 32-weight formats
+/// take K % 128 past the register-direct batches —, `RUSTLLAMA_GEMM_RAW=0`): nothing
 /// launched, run the batched matvec.
 ///
 /// SAFETY: `w` is a live device copy of the `[m, k]` weight, `x` `[n, k]` and `out`
@@ -6997,6 +7031,12 @@ cuda_packed_matvec!(
     matvec_nvfp4g_packed_f32_batched,
     rsl_cuda_matvec_nvfp4g_packed_f32,
     rsl_cuda_matvec_nvfp4g_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_mxfp4g_packed_f32,
+    matvec_mxfp4g_packed_f32_batched,
+    rsl_cuda_matvec_mxfp4g_packed_f32,
+    rsl_cuda_matvec_mxfp4g_packed_f32_batched
 );
 cuda_packed_matvec!(
     matvec_mxfp4_packed_f32,
@@ -8904,6 +8944,20 @@ pub fn set_attn_wide_tc(sel: Option<bool>) {
     };
     // SAFETY: a trivial C setter storing one int to a process global; no pointers.
     unsafe { rsl_cuda_set_attn_wide_tc(v) }
+}
+
+/// The GQA flash prefill (head_dim 128) with each key tile's P V accumulated in fp16
+/// (`Some(true)`) or in f32 (`Some(false)`); `None` = the `RUSTLLAMA_ATTN_PVH` env default
+/// (off: lossy, fail-closed). accel pushes the `attn:prefill_pvh` verdict before every
+/// forward; the parity harness grades and times each form with it.
+pub fn set_attn_pvh(sel: Option<bool>) {
+    let v: c_int = match sel {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    // SAFETY: a trivial C setter storing one int to a process global; no pointers.
+    unsafe { rsl_cuda_set_attn_pvh(v) }
 }
 
 /// Force the raw-block register-direct prefill GEMM's stream-K form (Q3_K / Q2_K at 9..24
@@ -13084,6 +13138,9 @@ impl CudaMatvecCache {
                 CudaPackedKind::Nvfp4Ggml => {
                     matvec_nvfp4g_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
+                CudaPackedKind::Mxfp4Ggml => {
+                    matvec_mxfp4g_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
                 CudaPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
@@ -13508,6 +13565,9 @@ impl CudaMatvecCache {
                 }
                 CudaPackedKind::Nvfp4Ggml => {
                     matvec_nvfp4g_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
+                }
+                CudaPackedKind::Mxfp4Ggml => {
+                    matvec_mxfp4g_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
                 }
                 CudaPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
@@ -14365,7 +14425,7 @@ impl CudaMatvecCache {
         // quantization) in its epilogue.
         if self.prefill_raw_w8a8
             && wg.0 == wu.0
-            && d_model % 256 == 0
+            && d_model % 128 == 0
             && raw_w8a8_fmt(wg.0).is_some()
             && wg.2.len() >= d_ff * wg.0.row_bytes(d_model)
             && wu.2.len() >= d_ff * wu.0.row_bytes(d_model)
@@ -14506,9 +14566,9 @@ impl CudaMatvecCache {
         repack_ok: bool,
     ) -> bool {
         // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K: the raw-block int8 GEMM
-        // where it applies (sm_80+, K % 256 — Q3_K / IQ3_S: % 512); `Ok(false)` launched nothing,
-        // so the per-kind arms below run.
-        if self.prefill_raw_w8a8 && k % 256 == 0 && raw_w8a8_fmt(kind).is_some() {
+        // where it applies (sm_80+, K % 256 — Q3_K / IQ3_S: % 512; the 32-weight formats' K % 128
+        // past the register-direct batches); `Ok(false)` launched nothing, so the arms below run.
+        if self.prefill_raw_w8a8 && k % 128 == 0 && raw_w8a8_fmt(kind).is_some() {
             // SAFETY: as below.
             match unsafe { gemm_raw_w8a8(&self.stream, kind, w_ptr, x_dev, out_dev, m, k, n) } {
                 Ok(true) => return consume_error_count() == 0,
@@ -14516,13 +14576,20 @@ impl CudaMatvecCache {
                 Err(_) => return false,
             }
         }
-        // Q8_0 / Q5_0 rows of 128-weight multiples that are not whole 256s (Gemma 3 1B's 1152):
-        // the same verdict, the raw blocks' int8 GEMM in its K % 128 form — before the Q8_0
-        // arms below, whose int8 path keeps a repacked copy of the weight.
+        // Q8_0 / Q5_0 / Q4_0 / IQ4_NL / MXFP4 rows of 128-weight multiples that are not whole
+        // 256s (Gemma 3 1B's 1152): the same verdict, the raw blocks' int8 GEMM in its K % 128
+        // form — before the Q8_0 arms below, whose int8 path keeps a repacked copy of the weight.
         if self.prefill_raw_w8a8
             && k % 256 != 0
             && k % 128 == 0
-            && matches!(kind, CudaPackedKind::Q8_0 | CudaPackedKind::Q5_0)
+            && matches!(
+                kind,
+                CudaPackedKind::Q8_0
+                    | CudaPackedKind::Q5_0
+                    | CudaPackedKind::Q4_0
+                    | CudaPackedKind::Iq4_Nl
+                    | CudaPackedKind::Mxfp4Ggml
+            )
         {
             // SAFETY: as below.
             match unsafe {

@@ -3717,6 +3717,11 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     let cuda = crate::accel::cuda_active();
     let relay_for_gpu = cuda || crate::accel::mlx_active();
     let relay_nvfp4 = crate::accel::mlx_active() || (cuda && crate::accel::fp4_tc_enabled());
+    // Type 39 (MXFP4: gpt-oss, the MXFP4_MOE quants) likewise: as stored on the CPU and on
+    // CUDA (the generic decode family's f32 body and the raw int8 prefill GEMM,
+    // `RSL_GEN_MXFP4G`); re-laid into `Mxfp4Raw` for Metal and the Blackwell FP4 tensor-core
+    // GEMM. Not for SYCL: its MXFP4 matvec is a work-item a row, behind the CPU's W8A8 kernel.
+    let relay_mxfp4 = relay_nvfp4;
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let w8a8_cpu = false;
 
@@ -3800,9 +3805,12 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
         // slab — no packed path ever runs. (FP8 with its per-tensor
         // metadata scale is handled by its own load path, not here.)
         GgmlType::Mxfp4 if w8a8_cpu || !fits_in_l3 => Dtype::Mxfp4Raw,
-        // Upstream ggml MXFP4 (gpt-oss, id 39): request Mxfp4Raw so the
-        // load-time path repacks it to our layout (lossless) and the
-        // packed matvec runs on it exactly like a native-MXFP4 tensor.
+        // Upstream ggml MXFP4 (gpt-oss, id 39): as stored where the CPU / CUDA kernels read
+        // it (`Mxfp4GgmlRaw`, a view of the mapping under zero-copy), else re-laid into our
+        // layout (lossless) for the packed MXFP4 matvec of the other backends.
+        GgmlType::Mxfp4Ggml if (w8a8_cpu || !fits_in_l3 || cuda) && !relay_mxfp4 => {
+            Dtype::Mxfp4GgmlRaw
+        }
         GgmlType::Mxfp4Ggml if w8a8_cpu || !fits_in_l3 => Dtype::Mxfp4Raw,
         GgmlType::Mxfp6 if !fits_in_l3 => Dtype::Mxfp6Raw,
         GgmlType::Mxfp8 if !fits_in_l3 => Dtype::Mxfp8Raw,

@@ -24,6 +24,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept> // std::runtime_error (P17 delta-net scratch alloc failure)
+#include <type_traits> // std::void_t (the SG_SHUF lane trait)
 #include <string>
 
 // Stash the most-recent USM allocation diagnostic. Set on every
@@ -118,6 +119,10 @@ struct rsl_stream {
     float* bg_xd = nullptr;
     float* bg_xs = nullptr;
     std::size_t bg_cap = 0;
+    // The int8-activation matvecs' input records (`rsl_block_mv_usm` with W8A8, 48 bytes a
+    // 32-group: `RSL_W8REC`), grown on demand.
+    uint8_t* w8rec = nullptr;
+    std::size_t w8rec_cap = 0;
 };
 
 // Intel XMX/DPAS joint_matrix bf16 GEMM, gated on RSL_SYCL_XMX (build.rs sets it
@@ -582,8 +587,11 @@ void rsl_stream_destroy(rsl_stream* s) RSL_FFI_BODY_VOID("rsl_stream_destroy", {
         }
         if (s->blk_slab != nullptr || s->blk_lslab != nullptr || s->pf_slab != nullptr
             || s->bg_xq != nullptr || s->moe_slab != nullptr || s->moe_tab != nullptr
-            || s->mp_slab != nullptr)
+            || s->mp_slab != nullptr || s->w8rec != nullptr)
             s->q.wait();
+        if (s->w8rec != nullptr) sycl::free(s->w8rec, s->q);
+        s->w8rec = nullptr;
+        s->w8rec_cap = 0;
         if (s->mp_slab != nullptr) sycl::free(s->mp_slab, s->q);
         s->mp_slab = nullptr;
         s->mp_cap = 0;
@@ -3618,19 +3626,58 @@ inline float rsl_glu_f32(float g, int glu) {
     return glu == 2 ? rsl_gelu_tanh_f32(g) : rsl_silu_f32(g);
 }
 
+// A lane format whose codes come through the sub-group (`SG_SHUF`: a codebook held one
+// entry a lane, read by `select_from_group`) must call its lanes in CONVERGED flow: a
+// shuffle in divergent flow is undefined.
+template <typename F, typename = void> struct rsl_sg_shuf : std::false_type {};
+template <typename F>
+struct rsl_sg_shuf<F, std::void_t<decltype(F::SG_SHUF)>> : std::bool_constant<F::SG_SHUF> {};
+
+// The block loop of `rsl_mmvq_rows` (and the MoE down launch): acc[i] += F::dot of the
+// sub-group's blocks of rows rp[i]. A sub-group pass covers BPS blocks, a block SLOTS
+// lanes. For an SG_SHUF format with several blocks a pass every lane runs every pass — a
+// lane past the row's end reads the last block and adds nothing; the rest stop each lane
+// at the row's end.
+template <typename F, int NA, int NW>
+inline void rsl_mmvq_blocks(const uint8_t* const* rp, const float* x, float* acc, int sgi,
+                            int lane, int bpr) {
+    constexpr int BPS = RSL_MMVQ_SG / F::SLOTS;
+    const int slot = lane % F::SLOTS;
+    if constexpr (rsl_sg_shuf<F>::value && BPS > 1) {
+        for (int b0 = sgi * BPS; b0 < bpr; b0 += NW * BPS) {
+            const int bl = b0 + lane / F::SLOTS;
+            const bool live = bl < bpr;
+            const int b = live ? bl : bpr - 1;
+            typename F::X xv;
+            F::load_x(x, b, slot, xv);
+#pragma unroll
+            for (int i = 0; i < NA; ++i) {
+                const float d = F::dot(rp[i] + static_cast<std::size_t>(b) * F::BYTES, slot, xv);
+                acc[i] += live ? d : 0.0f;
+            }
+        }
+    } else {
+        for (int b = sgi * BPS + lane / F::SLOTS; b < bpr; b += NW * BPS) {
+            typename F::X xv;
+            F::load_x(x, b, slot, xv);
+#pragma unroll
+            for (int i = 0; i < NA; ++i)
+                acc[i] += F::dot(rp[i] + static_cast<std::size_t>(b) * F::BYTES, slot, xv);
+        }
+    }
+}
+
 template <typename F, int R, int NSEG, int NW>
 inline void rsl_mmvq_rows(sycl::nd_item<1> it, float* part, const uint8_t* w0,
                           const uint8_t* w1, const float* x, float* o0, float* o1, int M,
                           int row0, int bpr, std::size_t rstride, bool accum,
                           int glu = 0) {
-    constexpr int BPS = RSL_MMVQ_SG / F::SLOTS; // blocks a sub-group pass
     constexpr int NA = NSEG * R;
     auto sg = it.get_sub_group();
     const int lid = static_cast<int>(it.get_local_id(0));
     const int sgi = lid / RSL_MMVQ_SG;
     const int lane = lid % RSL_MMVQ_SG;
     const int nrows = (M - row0 < R) ? (M - row0) : R;
-    const int slot = lane % F::SLOTS;
     const uint8_t* rp[NA];
 #pragma unroll
     for (int i = 0; i < NA; ++i) {
@@ -3641,13 +3688,7 @@ inline void rsl_mmvq_rows(sycl::nd_item<1> it, float* part, const uint8_t* w0,
     float acc[NA];
 #pragma unroll
     for (int i = 0; i < NA; ++i) acc[i] = 0.0f;
-    for (int b = sgi * BPS + lane / F::SLOTS; b < bpr; b += NW * BPS) {
-        typename F::X xv;
-        F::load_x(x, b, slot, xv);
-#pragma unroll
-        for (int i = 0; i < NA; ++i)
-            acc[i] += F::dot(rp[i] + static_cast<std::size_t>(b) * F::BYTES, slot, xv);
-    }
+    rsl_mmvq_blocks<F, NA, NW>(rp, x, acc, sgi, lane, bpr);
     if constexpr (NW == 1) {
         float red[NA];
 #pragma unroll
@@ -4154,13 +4195,20 @@ struct RslDeqIQ4NL {
     }
     static constexpr int NG = 1;
     static constexpr bool HAS_M = false;
+    // the codebook from the sub-group, as IQ4_XS's lane: indexing the constant array was a
+    // gather load a code (the matvec ran at a fifth of Q4_0's speed). Four blocks a pass,
+    // so `rsl_mmvq_blocks` keeps the loop converged (SG_SHUF).
+    static constexpr bool SG_SHUF = true;
     static inline int xi(int t, int k) { return rsl_nib_xi(t, k); }
     static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        static_assert(RSL_MMVQ_SG == 16, "one codebook entry a sub-group lane");
         const uint32_t w = rsl_ld_u32_a2(blk + 2 + 4 * t);
+        const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+        const float tv = KVALUES_IQ4XS_SYCL_F[sg.get_local_linear_id() & 15u];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            q[k] = KVALUES_IQ4XS_SYCL_F[(w >> (8 * k)) & 0xFu];
-            q[4 + k] = KVALUES_IQ4XS_SYCL_F[(w >> (8 * k + 4)) & 0xFu];
+            q[k] = sycl::select_from_group(sg, tv, (w >> (8 * k)) & 0xFu);
+            q[4 + k] = sycl::select_from_group(sg, tv, (w >> (8 * k + 4)) & 0xFu);
         }
         sc[0] = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
         mo[0] = 0.0f;
@@ -4198,6 +4246,7 @@ struct RslDeqIQ4XS {
     }
     static constexpr int NG = 1;
     static constexpr bool HAS_M = false;
+    static constexpr bool SG_SHUF = true;
     // The codebook lives in the sub-group: lane i holds entry i and each code is a
     // shuffle from that lane — a dynamically indexed constant array was a gather load per
     // code (16 a lane a super-block; the matvec ran at a quarter of Q4_K's bandwidth).
@@ -4447,6 +4496,12 @@ inline uint64_t rsl_iq_spread8(uint32_t s) {
     const uint64_t hi = (((s >> 4) & 0xFu) * 0x00204081u) & 0x01010101u;
     return (lo | (hi << 32)) * 0xFFull;
 }
+// KSIGN_MASK[s] (s 7 bits): the eighth sign is the parity of the seven, so the mask is
+// computed — a popcount and the spread — not gathered from a 1 KB table (a gather an
+// octet, each lane a different line).
+inline uint64_t rsl_ksign_mask(uint32_t s) {
+    return rsl_iq_spread8(s | ((sycl::popcount(s) & 1u) << 7));
+}
 // IQ1 codes c = g + 1 (0..2, four a word's bytes) as the int8 8g + 1 (`neg`: 8g − 1): one
 // multiply-add and an XOR of 0x80 a byte — 8c + 121 (119) is 8g ± 1 + 128, at most 137.
 inline uint32_t rsl_iq1_word(uint32_t c, bool neg) {
@@ -4467,7 +4522,7 @@ struct RslIqIQ2XXS {
     static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
         const uint32_t a1 = rsl_ld_u32_a2(blk + 6 + 8 * ib);
         return rsl_iq_sign8(rsl::IQ2XXS_GRID_SYCL[blk[2 + 8 * ib + l]],
-                            rsl::KSIGN_MASK_SYCL[(a1 >> (7 * l)) & 127u]);
+                            rsl_ksign_mask((a1 >> (7 * l)) & 127u));
     }
     static inline float dl(const uint8_t* blk, int ib, int) {
         const uint32_t a1 = rsl_ld_u32_a2(blk + 6 + 8 * ib);
@@ -4484,7 +4539,7 @@ struct RslIqIQ3XXS {
         const uint32_t q2 = *reinterpret_cast<const uint16_t*>(blk + 2 + 8 * ib + 2 * l);
         const uint64_t g = static_cast<uint64_t>(rsl::IQ3XXS_GRID_SYCL[q2 & 0xFFu]) |
                            (static_cast<uint64_t>(rsl::IQ3XXS_GRID_SYCL[q2 >> 8]) << 32);
-        return rsl_iq_sign8(g, rsl::KSIGN_MASK_SYCL[(aux >> (7 * l)) & 127u]);
+        return rsl_iq_sign8(g, rsl_ksign_mask((aux >> (7 * l)) & 127u));
     }
     static inline float dl(const uint8_t* blk, int ib, int) {
         const uint32_t aux = rsl_ld_u32_a2(blk + 66 + 4 * ib);
@@ -4498,7 +4553,7 @@ struct RslIqIQ2XS {
     static constexpr bool G16 = true;
     static inline uint64_t oct(const uint8_t* blk, int ib, int l) {
         const uint32_t q = *reinterpret_cast<const uint16_t*>(blk + 2 + 8 * ib + 2 * l);
-        return rsl_iq_sign8(rsl::IQ2XS_GRID_SYCL[q & 511u], rsl::KSIGN_MASK_SYCL[q >> 9]);
+        return rsl_iq_sign8(rsl::IQ2XS_GRID_SYCL[q & 511u], rsl_ksign_mask(q >> 9));
     }
     static inline float dl(const uint8_t* blk, int ib, int h) {
         return rsl_iq_d(blk) * 0.125f *
@@ -4595,6 +4650,7 @@ struct RslMmvqGen {
     static constexpr int LE = D::LE, NG = D::NG, GE = D::LE / D::NG;
     static constexpr int SLOTS = QK / LE;
     static_assert(SLOTS == 4 || SLOTS == 16, "a block is 4 or 16 lanes");
+    static constexpr bool SG_SHUF = rsl_sg_shuf<D>::value;
     // the lane's activations and, for a format with an offset, each scale group's sum
     // (shared by every row the work-group runs)
     struct X { float a[LE]; float s[NG]; };
@@ -4733,1783 +4789,8 @@ void rsl_gemm_tiled(sycl::queue& q, const void* w, const float* x, float* out, i
     ev.wait();
 }
 
-template <std::size_t LWS_T>
-inline void matvec_q8_0_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K,
-    // Feature 1a: see `matvec_q4_k_packed_f32_usm_impl` — `false` drops the
-    // trailing `.wait()` so the op chains on the shared in-order queue.
-    bool wait_after = true) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqQ80>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, wait_after);
-}
 
 extern "C" {
-
-void rsl_matvec_q8_0_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q8_0_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q8_0_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q8_0_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q8_0_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q8_0_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q8_0_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q8_0_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-// H4: Q8_0 gate+up FUSED matvec. Shares x_usm loads across both
-// matvecs; one kernel launch instead of two.
-}  // extern "C" — close so we can declare a template
-template <std::size_t LWS_T>
-inline void matvec_q8_0_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqQ80>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M,
-                      K, true);
-}
-extern "C" {
-
-void rsl_matvec_q8_0_gate_up_fused_usm(rsl_stream* s,
-                                       const void* gate_w_bytes_usm,
-                                       const void* up_w_bytes_usm,
-                                       const float* x_usm,
-                                       float* gate_out_usm,
-                                       float* up_out_usm,
-                                       int M, int K,
-                                       int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q8_0_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q8_0_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_q8_0_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_q8_0_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_q8_0_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_q8_0_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_q8_0_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// USM-resident Q4_K_M packed matvec — templated on local
-// work-group size (LWS). The autotuner (phase 5) sweeps the
-// candidate set {16, 32, 64, 128, 256} per (device, problem
-// shape) and caches the winner; engine call sites pass the cached
-// LWS via the `lws` parameter on the FFI entry point. Passing
-// `lws == 0` selects the hand-picked default of 64 (Intel iGPU
-// Gen12LP sweet spot, matches the typical sub-group size × 8).
-//
-// One template instantiation per candidate LWS lives in the
-// compiled SPIR-V binary. The dispatcher below switches on the
-// runtime value. Adding a candidate = add a `case` here.
-//
-// Every instantiation now runs the same sub-group kernel
-// (`RslMmvqQ4K` above — the CUDA MMVQ layout; the one-work-item-per-
-// row kernel this replaced is gone), so LWS no longer changes the
-// launch and the outputs are bit-identical across it (gated by the
-// `matvec_q4_k_packed_f32_usm_lws_parity` test).
-// Close the outer extern "C" block (opened at the top of the SYCL
-// implementation section) so we can define a C++ template here.
-// Templates can't live inside extern "C" — the language forbids
-// template declarations with C linkage. We reopen extern "C" right
-// before the dispatcher's `extern "C"` definition so its linkage
-// continues to match the header's prior declaration.
-}  // extern "C" — temporary close for the template
-
-// File-scope (not in anonymous namespace) so the extern "C"
-// dispatcher below can see this template after it's been declared.
-// `static inline` would give internal linkage but template
-// instantiations need to share linkage across the dispatcher's
-// switch arms — leaving them as a non-static `inline` template is
-// the conventional choice. The template's body still expands once
-// per LWS variant via the explicit instantiations in the dispatcher.
-template <std::size_t LWS_T>
-inline void matvec_q4_k_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K,
-    // Feature 1a (device-resident decode block): `false` enqueues the matvec
-    // on the shared in-order queue WITHOUT the trailing `.wait()`, so the whole
-    // per-layer attention chain submits as one FIFO that the orchestrator syncs
-    // ONCE at the end. Defaults to `true` so every existing single-op caller
-    // (the `rsl_matvec_q4_k_packed_f32_usm` switch arms) keeps its wait.
-    bool wait_after = true) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqQ4K>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, wait_after);
-}
-
-// Reopen extern "C" so the dispatcher's linkage matches the
-// `extern "C"` declaration in the header. The closing brace of
-// this re-opened block matches the original outer-block close at
-// the end of the SYCL implementation section.
-extern "C" {
-
-void rsl_matvec_q4_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_k_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    // lws == 0 → use the hand-picked default (RSL_LWS). The autotuner
-    // overrides this on each call with the per-(device, problem-shape)
-    // winner from the cache. Unknown values fall back to the default
-    // rather than triggering a kernel launch failure.
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:
-            matvec_q4_k_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K);
-            break;
-        case 32:
-            matvec_q4_k_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K);
-            break;
-        case 64:
-            matvec_q4_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K);
-            break;
-        case 128:
-            matvec_q4_k_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K);
-            break;
-        case 256:
-            matvec_q4_k_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K);
-            break;
-        default:
-            matvec_q4_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K);
-            break;
-    }
-})
-
-// H4: Q4_K gate+up FUSED matvec — the sub-group kernel with R rows
-// of gate and the same R rows of up a work-group: each activation a
-// lane loads serves both matrices, one launch instead of two.
-//
-// Both `gate_w_bytes_usm` and `up_w_bytes_usm` must point to Q4_K-
-// formatted USM buffers (M × blocks_per_row × 144 bytes each); gate
-// and up MUST share the same M and K. Outputs are `gate_out_usm`
-// and `up_out_usm`, both `M` f32 elements in USM.
-}  // extern "C" — close so we can declare a template
-template <std::size_t LWS_T>
-inline void matvec_q4_k_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqQ4K>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M,
-                      K, true);
-}
-extern "C" {
-
-void rsl_matvec_q4_k_gate_up_fused_usm(rsl_stream* s,
-                                       const void* gate_w_bytes_usm,
-                                       const void* up_w_bytes_usm,
-                                       const float* x_usm,
-                                       float* gate_out_usm,
-                                       float* up_out_usm,
-                                       int M, int K,
-                                       int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_k_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q4_k_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_q4_k_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_q4_k_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_q4_k_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_q4_k_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_q4_k_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// USM-resident Q5_K_M packed matvec. Same super-block-of-256
-// layout as Q4_K_M plus a 32-byte `qh` section holding the 5th bit
-// per weight. Runs the sub-group kernel (`RslMmvqGen<RslLaneQ5K>`).
-}  // extern "C" — temporary close for the Q5_K template
-
-template <std::size_t LWS_T>
-inline void matvec_q5_k_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslLaneQ5K>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_q5_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q5_k_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q5_k_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q5_k_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q5_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q5_k_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q5_k_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q5_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close for the Q5_K gate+up fused template
-
-// H4: Q5_K gate + up fused matvec — the sub-group kernel, 2·R rows a
-// work-group (R of gate, the same R of up), one launch.
-template <std::size_t LWS_T>
-inline void matvec_q5_k_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslLaneQ5K>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_q5_k_gate_up_fused_usm(rsl_stream* s,
-                                       const void* gate_w_bytes_usm,
-                                       const void* up_w_bytes_usm,
-                                       const float* x_usm,
-                                       float* gate_out_usm,
-                                       float* up_out_usm,
-                                       int M, int K,
-                                       int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q5_k_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q5_k_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_q5_k_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_q5_k_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_q5_k_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_q5_k_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_q5_k_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// USM-resident Q6_K packed matvec. Same super-block-of-256 layout
-// shape as Q4_K_M and Q5_K_M but with a different scales+bits
-// encoding: 128 bytes of low-4-bit nibbles + 64 bytes of high-2-bit
-// pairs + 16 bytes of i8 per-sub-block scales + 2 bytes of f16
-// super-block scale (210 bytes total).
-//
-// Each 6-bit weight is reconstructed as
-//   `((ql_nibble | (qh_bits << 4)) - 32)`  (signed [-32, 31]).
-// The 8 sub-block scales sit in `scales[]` indexed by `is = l/16 +
-// n*8`. Runs the sub-group kernel (`RslMmvqQ6K` above).
-}  // extern "C" — temporary close for the Q6_K template
-
-template <std::size_t LWS_T>
-inline void matvec_q6_k_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqQ6K>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_q6_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q6_k_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q6_k_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q6_k_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q6_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q6_k_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q6_k_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q6_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close for the Q6_K gate+up fused template
-
-// H4: Q6_K gate + up fused matvec — see q4_k_gate_up_fused for the
-// fusion pattern (the same sub-group kernel, 2·R rows a work-group).
-template <std::size_t LWS_T>
-inline void matvec_q6_k_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqQ6K>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M,
-                      K, true);
-}
-extern "C" {
-
-void rsl_matvec_q6_k_gate_up_fused_usm(rsl_stream* s,
-                                       const void* gate_w_bytes_usm,
-                                       const void* up_w_bytes_usm,
-                                       const float* x_usm,
-                                       float* gate_out_usm,
-                                       float* up_out_usm,
-                                       int M, int K,
-                                       int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q6_k_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q6_k_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_q6_k_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_q6_k_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_q6_k_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_q6_k_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_q6_k_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// F4: USM-resident IQ4_NL packed matvec. 18 bytes per 32-weight
-// block:
-//   { d: f16, qs: [u8; 16] }
-// Each `qs` byte's low/high nibbles index `KVALUES_IQ4XS` (16-entry
-// signed codebook biased toward zero). Per-block dequant:
-//   weight[j]      = d * KVALUES[qs[j] & 0x0F]
-//   weight[j+16]   = d * KVALUES[qs[j] >> 4]
-//
-// Runs the sub-group kernel (`RslMmvqGen<RslDeqIQ4NL>`), graded against
-// the CPU reference `kernels-cpu::matvec_iq4_nl_w_f32_a_scalar`.
-}  // extern "C" — temporary close for the IQ4_NL template
-
-template <std::size_t LWS_T>
-inline void matvec_iq4_nl_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ4NL>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq4_nl_packed_f32_usm(rsl_stream* s,
-                                      const void* w_bytes_usm,
-                                      const float* x_usm,
-                                      float* out_usm,
-                                      int M, int K,
-                                      int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq4_nl_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq4_nl_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq4_nl_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq4_nl_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq4_nl_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq4_nl_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq4_nl_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close for the IQ4_NL gate+up fused template
-
-// H4: IQ4_NL gate + up fused matvec — see q4_k_gate_up_fused for the
-// fusion pattern (the same sub-group kernel, 2·R rows a work-group).
-template <std::size_t LWS_T>
-inline void matvec_iq4_nl_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ4NL>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq4_nl_gate_up_fused_usm(rsl_stream* s,
-                                         const void* gate_w_bytes_usm,
-                                         const void* up_w_bytes_usm,
-                                         const float* x_usm,
-                                         float* gate_out_usm,
-                                         float* up_out_usm,
-                                         int M, int K,
-                                         int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq4_nl_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq4_nl_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq4_nl_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq4_nl_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq4_nl_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq4_nl_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq4_nl_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// F4: USM-resident IQ4_XS packed matvec. 136 bytes per 256-weight
-// super-block:
-//   bytes [0..2)    d:         f16 super-block scale
-//   bytes [2..4)    scales_h:  u16 — high 2 bits per sub-block scale
-//                              (8 sub-blocks; 2 bits each)
-//   bytes [4..8)    scales_l:  [u8; 4] — low 4 bits per sub-block
-//                              scale (2 nibbles per byte, 8 total)
-//   bytes [8..136)  qs:        128 bytes of 4-bit nibbles
-//
-// Per sub-block (32 weights):
-//   ls = ((lo_nibble | (hi_bits << 4)) as i8 - 32) as f32
-//   sub_d = d * ls
-//   for j in 0..16:
-//       q = qs[ib*16 + j]
-//       acc += sub_d * KVALUES[q & 0xF] * x[ib*32 + j]
-//       acc += sub_d * KVALUES[q >> 4]  * x[ib*32 + 16 + j]
-//
-// Runs the sub-group kernel (`RslMmvqGen<RslDeqIQ4XS>`).
-}  // extern "C" — temporary close for the IQ4_XS template
-
-template <std::size_t LWS_T>
-inline void matvec_iq4_xs_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ4XS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq4_xs_packed_f32_usm(rsl_stream* s,
-                                      const void* w_bytes_usm,
-                                      const float* x_usm,
-                                      float* out_usm,
-                                      int M, int K,
-                                      int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq4_xs_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq4_xs_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq4_xs_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq4_xs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq4_xs_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq4_xs_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq4_xs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close for the IQ4_XS gate+up fused template
-
-// H4: IQ4_XS gate + up fused matvec — see q4_k_gate_up_fused for the
-// fusion pattern (the same sub-group kernel, 2·R rows a work-group).
-template <std::size_t LWS_T>
-inline void matvec_iq4_xs_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ4XS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq4_xs_gate_up_fused_usm(rsl_stream* s,
-                                         const void* gate_w_bytes_usm,
-                                         const void* up_w_bytes_usm,
-                                         const float* x_usm,
-                                         float* gate_out_usm,
-                                         float* up_out_usm,
-                                         int M, int K,
-                                         int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq4_xs_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq4_xs_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq4_xs_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq4_xs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq4_xs_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq4_xs_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq4_xs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// F4 follow-up: batched IQ4_NL / IQ4_XS matvecs for the prefill path.
-// Mirrors the existing per-row kernels (same block layout + arithmetic)
-// but adds an outer N dimension so prefill multi-token batches don't
-// fall back to CPU. Two new entries: `rsl_matvec_iq4_nl_packed_f32_batched_usm`
-// and `rsl_matvec_iq4_xs_packed_f32_batched_usm`.
-//
-// Both run the tiled GEMM (`rsl_gemm_tiled<RslDeqIQ4NL / RslDeqIQ4XS>`).
-
-}  // extern "C" — temporary close for the IQ4 batched template
-
-template <std::size_t LWS_T>
-inline void matvec_iq4_nl_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ4NL>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-template <std::size_t LWS_T>
-inline void matvec_iq4_xs_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ4XS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq4_nl_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N,
-                                              int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq4_nl_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq4_nl_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq4_nl_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq4_nl_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq4_nl_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq4_nl_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq4_nl_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-void rsl_matvec_iq4_xs_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N,
-                                              int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq4_xs_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq4_xs_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq4_xs_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq4_xs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq4_xs_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq4_xs_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq4_xs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-// F4 inference: IQ1_S packed matvec. 50 bytes per 256-weight super-
-// block: f16 d (2) + qs (32 — low 8 bits of grid index per chunk) +
-// qh (16 — 8 × u16: high 3 bits of grid idx for 4 chunks + 3-bit
-// sub-block scale + delta-sign bit). Mirrors CPU
-// `matvec_iq1_s_w_f32_a_scalar`. Per-cell dequant:
-//   d_super = f16(d) → f32
-//   for each ib32 (8 sub-blocks of 32 weights):
-//     qh = u16 at qh_bytes[ib32*2..ib32*2+2]
-//     dl = d_super * (2 * ((qh >> 12) & 7) + 1)
-//     delta = (qh & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA   (grid already -1/0/+1)
-//     for each chunk l (4 per sub-block):
-//       grid_idx = qs[ib32*4 + l] | (((qh >> (3*l)) & 7) << 8)
-//       grid_bytes = IQ1S_GRID_SYCL[grid_idx]
-//       for j in 0..8: acc += dl * (i8(grid_bytes[j]) + delta) * x[…]
-//
-// Same single-row dispatch shape as the Q4_K/Q5_K/Q6_K kernels.
-
-}  // extern "C" — temporary close for the IQ1_S template
-
-// The sub-group kernel (`RslMmvqGen<RslDeqIQ1S>`).
-template <std::size_t LWS_T>
-inline void matvec_iq1_s_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1S>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq1_s_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K,
-                                     int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq1_s_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq1_s_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq1_s_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq1_s_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq1_s_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq1_s_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq1_s_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close for the IQ1_S gate+up fused template
-
-// H4: IQ1_S gate + up fused matvec — see q4_k_gate_up_fused for the
-// fusion pattern. Per-block dequant arithmetic mirrors
-// matvec_iq1_s_packed_f32_usm_impl exactly; the IQ1S_GRID lookup is
-// shared between gate and up since each weight indexes independently.
-template <std::size_t LWS_T>
-inline void matvec_iq1_s_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1S>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
-                                  up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq1_s_gate_up_fused_usm(rsl_stream* s,
-                                        const void* gate_w_bytes_usm,
-                                        const void* up_w_bytes_usm,
-                                        const float* x_usm,
-                                        float* gate_out_usm,
-                                        float* up_out_usm,
-                                        int M, int K,
-                                        int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq1_s_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq1_s_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq1_s_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq1_s_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq1_s_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq1_s_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq1_s_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ1_S batched template
-
-// Batched IQ1_S packed-USM matvec. Same per-block arithmetic as the
-// single-row kernel above; the difference is iterating over N input
-// activations (`x_usm` is `[N × K]`) and writing to `out_usm[n*M+m]`.
-// Replaces the CPU-rayon fallback in `try_matvec_tensor_batched_usm_f32`
-// for IQ1_S, closing the GPU-decode/CPU-prefill asymmetry.
-// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ1S>`).
-template <std::size_t LWS_T>
-inline void matvec_iq1_s_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ1S>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq1_s_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N,
-                                              int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq1_s_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq1_s_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq1_s_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq1_s_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq1_s_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq1_s_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq1_s_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-}  // extern "C" — temporary close for the IQ2_XXS template
-
-// =====================================================================
-// IQ2_XXS packed-USM single-row matvec.
-// =====================================================================
-//
-// Block layout (66 bytes per 256-weight super-block, per the GGML
-// IQ2_XXS spec):
-//   { d: f16, qs: [u8; 64] }
-// where `qs` is split into 8 sub-blocks of 8 bytes each. Each
-// sub-block packs two little-endian u32 words:
-//   aux0 : 4 × 8-bit grid indices into `IQ2XXS_GRID` (one byte per chunk)
-//   aux1 : 4 × 7-bit sign-table indices in the low 28 bits +
-//          a 4-bit sub-block scale shift in the top 4 bits
-// Sub-block scale: `db = d * (0.5 + (aux1 >> 28)) * 0.25`.
-// Per 8-weight chunk: `grid_bytes = IQ2XXS_GRID[idx]` (8 packed u8
-// codebook entries), `signs = KSIGNS_IQ2XS[(aux1 >> 7l) & 127]`,
-// then `acc += db * grid_bytes[j] * (signs & KMASK[j] ? -1 : 1) * x[…]`.
-//
-// One thread per output row — matches the IQ1_S kernel topology.
-
-// The sub-group kernel (`RslMmvqGen<RslDeqIQ2XXS>`).
-template <std::size_t LWS_T>
-inline void matvec_iq2_xxs_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XXS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq2_xxs_packed_f32_usm(rsl_stream* s,
-                                       const void* w_bytes_usm,
-                                       const float* x_usm,
-                                       float* out_usm,
-                                       int M, int K,
-                                       int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_xxs_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_xxs_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq2_xxs_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq2_xxs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq2_xxs_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq2_xxs_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq2_xxs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before IQ2_XXS gate+up fused template
-
-// H4: IQ2_XXS gate + up fused matvec — see q4_k_gate_up_fused for the
-// fusion pattern. Per-block dequant arithmetic mirrors
-// matvec_iq2_xxs_packed_f32_usm_impl exactly.
-template <std::size_t LWS_T>
-inline void matvec_iq2_xxs_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XXS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
-                                  up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq2_xxs_gate_up_fused_usm(rsl_stream* s,
-                                          const void* gate_w_bytes_usm,
-                                          const void* up_w_bytes_usm,
-                                          const float* x_usm,
-                                          float* gate_out_usm,
-                                          float* up_out_usm,
-                                          int M, int K,
-                                          int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_xxs_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_xxs_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq2_xxs_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq2_xxs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq2_xxs_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq2_xxs_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq2_xxs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ2_XXS batched template
-
-// Batched IQ2_XXS packed-USM matvec. See `matvec_iq2_xxs_packed_f32_usm_impl`
-// for the per-block math; this variant iterates over N input rows.
-// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ2XXS>`).
-template <std::size_t LWS_T>
-inline void matvec_iq2_xxs_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ2XXS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq2_xxs_packed_f32_batched_usm(rsl_stream* s,
-                                                const void* w_bytes_usm,
-                                                const float* x_usm,
-                                                float* out_usm,
-                                                int M, int K, int N,
-                                                int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_xxs_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_xxs_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq2_xxs_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq2_xxs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq2_xxs_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq2_xxs_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq2_xxs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-}  // extern "C" — temporary close for the IQ1_M template
-
-// =====================================================================
-// IQ1_M packed-USM single-row matvec.
-// =====================================================================
-//
-// Block layout (56 bytes per 256-weight super-block, per the GGML
-// IQ1_M spec):
-//   { qs: [u8; 32], qh: [u8; 16], scales: [u8; 8] }
-// The 8-byte `scales` is read as 4 × u16 little-endian words. The
-// f16 super-block scale `d` is reassembled from nibbles spread
-// across all four scale words:
-//   d_bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0)
-//          | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000)
-// Each super-block has 8 sub-blocks of 32 weights. Each sub-block
-// has two per-half scales (`dl1`, `dl2`) extracted as 3-bit fields
-// from `sc[ib/2]` at offsets `6*(ib%2)` and `6*(ib%2)+3`. Each of
-// the 4 lanes in a sub-block (8 weights each) uses dl1 for lanes
-// 0-1 and dl2 for lanes 2-3; the delta sign flips per lane on
-// `qh[ib*2]` / `qh[ib*2+1]` bits 0x08 and 0x80. Grid index is an
-// 11-bit value: low 8 bits from `qs[ib*4 + l]`, high 3 bits from
-// `qh` nibbles. Reuses the IQ1S 2048-entry codebook.
-//
-// One thread per output row — matches the IQ1_S kernel topology.
-
-// The sub-group kernel (`RslMmvqGen<RslDeqIQ1M>`).
-template <std::size_t LWS_T>
-inline void matvec_iq1_m_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1M>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq1_m_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K,
-                                     int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq1_m_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq1_m_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq1_m_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq1_m_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq1_m_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq1_m_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq1_m_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before IQ1_M gate+up fused template
-
-// H4: IQ1_M gate + up fused matvec — mirrors matvec_iq1_m_packed_f32_usm_impl
-// with paired gate/up accumulators sharing x loads.
-template <std::size_t LWS_T>
-inline void matvec_iq1_m_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ1M>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
-                                  up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq1_m_gate_up_fused_usm(rsl_stream* s,
-                                        const void* gate_w_bytes_usm,
-                                        const void* up_w_bytes_usm,
-                                        const float* x_usm,
-                                        float* gate_out_usm,
-                                        float* up_out_usm,
-                                        int M, int K,
-                                        int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq1_m_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq1_m_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq1_m_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq1_m_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq1_m_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq1_m_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq1_m_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ1_M batched template
-
-// Batched IQ1_M packed-USM matvec. Same per-block math as the single-row
-// kernel above; iterates over N input rows.
-// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ1M>`).
-template <std::size_t LWS_T>
-inline void matvec_iq1_m_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ1M>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq1_m_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N,
-                                              int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq1_m_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq1_m_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq1_m_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq1_m_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq1_m_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq1_m_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq1_m_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-}  // extern "C" — temporary close for the IQ2_XS template
-
-// =====================================================================
-// IQ2_XS packed-USM single-row matvec.
-// =====================================================================
-//
-// Block layout (74 bytes per 256-weight super-block, per the GGML
-// IQ2_XS spec):
-//   { d: f16, qs: [u16; 32], scales: [u8; 8] }
-// `qs` is stored as 64 bytes interpreted as 32 little-endian u16
-// words. Each sub-block (ib32 in 0..8) has 4 such u16 words; for
-// each word, the low 9 bits are the grid index into the 512-entry
-// IQ2XS codebook and the high 7 bits are the sign-table index
-// into KSIGNS_IQ2XS. Each scale byte packs two 4-bit sub-block
-// scales: `db_lo` for chunks 0-1, `db_hi` for chunks 2-3.
-//
-// One thread per output row — matches the IQ1_S/IQ2_XXS topology.
-
-// The sub-group kernel (`RslMmvqGen<RslDeqIQ2XS>`).
-template <std::size_t LWS_T>
-inline void matvec_iq2_xs_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq2_xs_packed_f32_usm(rsl_stream* s,
-                                      const void* w_bytes_usm,
-                                      const float* x_usm,
-                                      float* out_usm,
-                                      int M, int K,
-                                      int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_xs_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_xs_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq2_xs_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq2_xs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq2_xs_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq2_xs_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq2_xs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before IQ2_XS gate+up fused template
-
-// H4: IQ2_XS gate + up fused matvec — mirrors matvec_iq2_xs_packed_f32_usm_impl
-// with paired accumulators.
-template <std::size_t LWS_T>
-inline void matvec_iq2_xs_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2XS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
-                                  up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq2_xs_gate_up_fused_usm(rsl_stream* s,
-                                         const void* gate_w_bytes_usm,
-                                         const void* up_w_bytes_usm,
-                                         const float* x_usm,
-                                         float* gate_out_usm,
-                                         float* up_out_usm,
-                                         int M, int K,
-                                         int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_xs_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_xs_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq2_xs_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq2_xs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq2_xs_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq2_xs_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq2_xs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ2_XS batched template
-
-// Batched IQ2_XS packed-USM matvec. Iterates over N input rows.
-// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ2XS>`).
-template <std::size_t LWS_T>
-inline void matvec_iq2_xs_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ2XS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq2_xs_packed_f32_batched_usm(rsl_stream* s,
-                                               const void* w_bytes_usm,
-                                               const float* x_usm,
-                                               float* out_usm,
-                                               int M, int K, int N,
-                                               int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_xs_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_xs_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq2_xs_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq2_xs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq2_xs_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq2_xs_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq2_xs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-}  // extern "C" — temporary close for the IQ2_S template
-
-// =====================================================================
-// IQ2_S packed-USM single-row matvec.
-// =====================================================================
-//
-// Block layout (82 bytes per 256-weight super-block, per the GGML
-// IQ2_S spec):
-//   { d: f16, qs_lo: [u8; 32], signs: [u8; 32], qh: [u8; 8], scales: [u8; 8] }
-// Unlike IQ2_XS, the sign mask is stored *directly* (one byte per
-// 8-weight chunk) instead of going through a KSIGNS lookup. Grid
-// index is 10 bits: low 8 from `qs_lo`, high 2 packed in `qh`
-// (4 chunks per qh byte, each chunk's 2 bits live at offset
-// `8 - 2*l` to be shifted into bits 8-9). Codebook is 1024 entries.
-// Sub-block scales are 4-bit nibbles per ib32, same db_lo/db_hi
-// shape as IQ2_XS.
-//
-// One thread per output row.
-
-// The sub-group kernel (`RslMmvqGen<RslDeqIQ2S>`).
-template <std::size_t LWS_T>
-inline void matvec_iq2_s_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2S>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq2_s_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K,
-                                     int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_s_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_s_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq2_s_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq2_s_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq2_s_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq2_s_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq2_s_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before IQ2_S gate+up fused template
-
-// H4: IQ2_S gate + up fused matvec — mirrors matvec_iq2_s_packed_f32_usm_impl
-// with paired accumulators.
-template <std::size_t LWS_T>
-inline void matvec_iq2_s_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ2S>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
-                                  up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq2_s_gate_up_fused_usm(rsl_stream* s,
-                                        const void* gate_w_bytes_usm,
-                                        const void* up_w_bytes_usm,
-                                        const float* x_usm,
-                                        float* gate_out_usm,
-                                        float* up_out_usm,
-                                        int M, int K,
-                                        int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_s_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_s_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq2_s_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq2_s_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq2_s_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq2_s_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq2_s_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ2_S batched template
-
-// Batched IQ2_S packed-USM matvec. Iterates over N input rows.
-// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ2S>`).
-template <std::size_t LWS_T>
-inline void matvec_iq2_s_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ2S>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq2_s_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N,
-                                              int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq2_s_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq2_s_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq2_s_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq2_s_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq2_s_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq2_s_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq2_s_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-}  // extern "C" — temporary close for the IQ3_XXS template
-
-// =====================================================================
-// IQ3_XXS packed-USM single-row matvec.
-// =====================================================================
-//
-// Block layout (98 bytes per 256-weight super-block, per the GGML
-// IQ3_XXS spec):
-//   { d: f16, qs_grid: [u8; 64], qs_sas: [u32; 8] }
-// `qs_grid` provides 64 × u8 indices into the 256-entry IQ3XXS
-// codebook (each codebook entry is `u32` = 4 packed u8 grid
-// coordinates). `qs_sas` packs the per-sub-block scale (4-bit,
-// top nibble) + four 7-bit sign-table indices (low 28 bits).
-//
-// Sub-block scale: `db = d * (0.5 + (aux32 >> 28)) * 0.5`. Each
-// 8-weight chunk uses two grid lookups — one for the low 4
-// weights and one for the high 4 — with signs from the same
-// KSIGNS lookup split into low/high nibbles via KMASK[0..4] vs
-// KMASK[4..8].
-//
-// One thread per output row.
-
-// The sub-group kernel (`RslMmvqGen<RslDeqIQ3XXS>`).
-template <std::size_t LWS_T>
-inline void matvec_iq3_xxs_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ3XXS>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq3_xxs_packed_f32_usm(rsl_stream* s,
-                                       const void* w_bytes_usm,
-                                       const float* x_usm,
-                                       float* out_usm,
-                                       int M, int K,
-                                       int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq3_xxs_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq3_xxs_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq3_xxs_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq3_xxs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq3_xxs_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq3_xxs_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq3_xxs_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before IQ3_XXS gate+up fused template
-
-// H4: IQ3_XXS gate + up fused matvec — mirrors matvec_iq3_xxs_packed_f32_usm_impl
-// with paired accumulators.
-template <std::size_t LWS_T>
-inline void matvec_iq3_xxs_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ3XXS>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm,
-                                  up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq3_xxs_gate_up_fused_usm(rsl_stream* s,
-                                          const void* gate_w_bytes_usm,
-                                          const void* up_w_bytes_usm,
-                                          const float* x_usm,
-                                          float* gate_out_usm,
-                                          float* up_out_usm,
-                                          int M, int K,
-                                          int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq3_xxs_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq3_xxs_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq3_xxs_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq3_xxs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq3_xxs_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq3_xxs_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq3_xxs_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ3_XXS batched template
-
-// Batched IQ3_XXS packed-USM matvec. Iterates over N input rows.
-// The tiled GEMM (`rsl_gemm_tiled<RslDeqIQ3XXS>`).
-template <std::size_t LWS_T>
-inline void matvec_iq3_xxs_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ3XXS>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq3_xxs_packed_f32_batched_usm(rsl_stream* s,
-                                                const void* w_bytes_usm,
-                                                const float* x_usm,
-                                                float* out_usm,
-                                                int M, int K, int N,
-                                                int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq3_xxs_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq3_xxs_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq3_xxs_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq3_xxs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq3_xxs_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq3_xxs_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq3_xxs_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-}  // extern "C" — temporary close for the IQ3_S template
-
-// =====================================================================
-// IQ3_S packed-USM single-row matvec.
-// =====================================================================
-//
-// Block layout (110 bytes per 256-weight super-block, per the GGML
-// IQ3_S spec):
-//   { d: f16, qs: [u8; 64], qh: [u8; 8], signs: [u8; 32], scales: [u8; 4] }
-// 9-bit grid index per chunk: low 8 from `qs`, high 1 packed in
-// `qh` (one chunk per bit, alternating odd/even via the `<< (8 - 2l)`
-// / `<< (7 - 2l)` mask trick). Codebook is 512 × u32 (4 packed u8
-// grid coords each). Signs stored inline (32 bytes for 32 chunks).
-// Scales are 4 bytes total — 8 sub-block scales packed two-per-byte
-// as 4-bit nibbles. Sub-block scale: `db = d * (1 + 2 * nibble)`.
-//
-// Sub-blocks pair-up: pair p ∈ [0,4) covers ib32 = 2p (using nibble
-// low) and ib32 = 2p+1 (using nibble high). Each ib32 walks 8 qs
-// bytes (4 chunks × 2 grids) + 4 sign bytes. Each 8-weight chunk
-// does two grid lookups for low-4 and high-4 weights, with signs
-// split via KMASK[0..4] / KMASK[4..8].
-//
-// Runs the sub-group kernel (`RslMmvqGen<RslDeqIQ3S>`); the per-row kernel it replaced
-// read a row's bytes strided across the lanes.
-
-template <std::size_t LWS_T>
-inline void matvec_iq3_s_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ3S>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-extern "C" {
-
-void rsl_matvec_iq3_s_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K,
-                                     int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq3_s_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq3_s_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_iq3_s_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_iq3_s_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_iq3_s_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_iq3_s_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_iq3_s_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before IQ3_S gate+up fused template
-
-// H4: IQ3_S gate + up fused matvec — mirrors matvec_iq3_s_packed_f32_usm_impl
-// with paired accumulators.
-template <std::size_t LWS_T>
-inline void matvec_iq3_s_gate_up_fused_usm_impl(
-    sycl::queue& q,
-    const void* gate_w_bytes_usm,
-    const void* up_w_bytes_usm,
-    const float* x_usm,
-    float* gate_out_usm,
-    float* up_out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqIQ3S>>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K, true);
-}
-extern "C" {
-
-void rsl_matvec_iq3_s_gate_up_fused_usm(rsl_stream* s,
-                                        const void* gate_w_bytes_usm,
-                                        const void* up_w_bytes_usm,
-                                        const float* x_usm,
-                                        float* gate_out_usm,
-                                        float* up_out_usm,
-                                        int M, int K,
-                                        int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq3_s_gate_up_fused_usm", {
-    if (s == nullptr || gate_w_bytes_usm == nullptr || up_w_bytes_usm == nullptr
-        || x_usm == nullptr || gate_out_usm == nullptr || up_out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq3_s_gate_up_fused_usm_impl<16>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 32:  matvec_iq3_s_gate_up_fused_usm_impl<32>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 64:  matvec_iq3_s_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 128: matvec_iq3_s_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        case 256: matvec_iq3_s_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-        default:  matvec_iq3_s_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-}  // extern "C" — close before the IQ3_S batched template
-
-// Batched IQ3_S packed-USM matvec. Iterates over N input rows.
-template <std::size_t LWS_T>
-inline void matvec_iq3_s_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqIQ3S>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_iq3_s_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N,
-                                              int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_iq3_s_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_iq3_s_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_iq3_s_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_iq3_s_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_iq3_s_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_iq3_s_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_iq3_s_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
 
 // =====================================================================
 // IQ-encoder codebook-search GPU offload.
@@ -7917,97 +6198,6 @@ void rsl_iq_search_4elt_paired_signed(rsl_stream* s,
         out_signed_score, out_grid_norm_sq, n_chunks);
 })
 
-// USM-resident Q8_0 packed matvec — batched over N input rows. Same
-// per-row math as `rsl_matvec_q8_0_packed_f32_usm` but with one
-// kernel launch covering all N rows. Inputs are contiguous row-major:
-//   x_usm:    [N, K] f32      (x[n,k] = x_usm[n*K + k])
-//   out_usm:  [N, M] f32      (out[n,m] = out_usm[n*M + m])
-// Output: out[n, m] = sum_k W[m, k] * x[n, k], on the tiled GEMM
-// (`rsl_gemm_tiled`, a work-group a 64-row x TN-token tile).
-}  // extern "C" — temporary close for the Q8_0 batched template
-
-template <std::size_t LWS_T>
-inline void matvec_q8_0_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ80>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_q8_0_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N,
-                                            int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q8_0_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q8_0_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_q8_0_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_q8_0_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_q8_0_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_q8_0_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_q8_0_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-// USM-resident Q4_K_M packed matvec — batched over N input rows.
-// See `rsl_matvec_q4_k_packed_f32_usm` for the super-block layout.
-}  // extern "C" — temporary close for the Q4_K batched template
-
-template <std::size_t LWS_T>
-inline void matvec_q4_k_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ4K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_q4_k_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N,
-                                            int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_k_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q4_k_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_q4_k_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_q4_k_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_q4_k_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_q4_k_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_q4_k_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
 // PrismML PTQ1_0 (Bonsai ternary) packed matvec. Block layout
 // (28 B / 128 weights): { qs: [u8;24], qh: [u8;2], d: f16 }. qs packs
 // 5 base-3 digits per byte in ceiling fixed point, chunk-staged
@@ -8292,113 +6482,14 @@ void rsl_hadamard_forward_usm(rsl_stream* s,
 })
 
 // =========================================================================
-// CPU-parity packed matvecs: legacy Q4_0/Q5_0/Q4_1/Q5_1 (block 32), K-quant
-// Q2_K/Q3_K/Q8_K (block 256), PrismML PQ2_0 (block 128). Each mirrors the
-// CPU scalar reference in `rustllama-kernels-cpu` byte-for-byte (same block
-// layout, same per-element decode + accumulation order) so the GPU output
-// matches the CPU reference under `doctor --gpu-parity`. Q8_K / PQ2_0 run
-// one work-item per output row; Q4_0 / Q5_0 / Q4_1 / Q5_1 / Q2_K / Q3_K the
-// sub-group kernel (`RslMmvqGen`). The LWS template argument is kept for the
-// FFI's LWS switch.
+// CPU-parity packed matvecs of the formats outside the block codes: Q8_K (block
+// 256) and PrismML PQ2_0 (block 128), one work-item per output row, each mirroring the
+// CPU scalar reference byte-for-byte. (Every block-code format — Q4_0 .. IQ1_M — runs
+// through `rsl_block_mv_usm` / `rsl_block_mm_usm`.) The LWS template argument is kept
+// for the FFI's LWS switch.
 // =========================================================================
 }  // extern "C" — close so we can declare the new-format templates
 
-// ---- Q4_0 (18 bytes / 32 weights: f16 d + 16 packed-nibble bytes) ----
-// weight = d * (nibble - 8); low nibble -> x[j], high nibble -> x[j+16].
-template <std::size_t LWS_T>
-inline void matvec_q4_0_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslLaneQ40>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-// Q4_0 BATCHED (prefill): out[n*M + m] = sum_k dequant(W[m,k]) * X[n,k] on the
-// tiled GEMM (`rsl_gemm_tiled<RslDeqQ40>`; 18B/32-block dequant d*(nibble-8)).
-template <std::size_t LWS_T>
-inline void matvec_q4_0_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ40>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-// ---- Q5_0 (22 bytes / 32: f16 d + u32 qh + 16 nibble bytes) ----
-// 5-bit signed: value = (nibble | 5th_bit<<4) - 16. The 5th bit for the
-// low-nibble weight j is qh bit j; for the high-nibble weight it is bit
-// j+16 (matches the CPU `((qh>>j)<<4)&0x10` / `(qh>>(j+12))&0x10` trick).
-template <std::size_t LWS_T>
-inline void matvec_q5_0_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqQ50>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-// ---- Q4_1 (20 bytes / 32: f16 d + f16 min + 16 nibble bytes) ----
-// weight = d * nibble + min (no -8 zero-point; min carries the offset).
-template <std::size_t LWS_T>
-inline void matvec_q4_1_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqQ41>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-// ---- Q5_1 (24 bytes / 32: f16 d + f16 min + u32 qh + 16 nibble bytes) ----
-// weight = d * (nibble | 5th_bit<<4) + min. Same qh bit-selection as Q5_0.
-template <std::size_t LWS_T>
-inline void matvec_q5_1_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqQ51>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-// ---- Q2_K (84 bytes / 256: 16 scale bytes + 64 qs + f16 d + f16 dmin) ----
-// 8 sub-blocks of 32 (two 16-wide halves) traversed as 2 chunks x 4 shifts;
-// each 6-bit scale byte packs dl=(sc&0xF) and ml=(sc>>4). weight = dl*q - ml.
-template <std::size_t LWS_T>
-inline void matvec_q2_k_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqQ2K>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
-
-// ---- Q3_K (110 bytes / 256: 32 hmask + 64 qs + 12 scales + f16 d) ----
-// 6-bit scales are unpacked via the KMASK1/KMASK2 shuffle into 16 signed
-// scales (biased -32). Each weight = (low2 - (hmask_bit ? 0 : 4)); the
-// m_bit walks 1..128 across the two chunks. Mirrors the CPU scalar +
-// the on-device `rsl_dequant_q3_k_to_f32_usm` unpack.
-template <std::size_t LWS_T>
-inline void matvec_q3_k_packed_f32_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K) {
-    (void)LWS_T;
-    rsl_mmvq_run<RslMmvqGen<RslDeqQ3K>>(q, w_bytes_usm, nullptr, x_usm, out_usm, nullptr, M, K, true);
-}
 
 // ---- Q8_K (292 bytes / 256: f32 d + 256 i8 qs + 16 i16 bsums) ----
 // weight = d * i8. The f32 scale is little-endian (GGUF); bsums unused by
@@ -8783,73 +6874,11 @@ inline void matvec_mxfp8_packed_f32_usm_impl(
 
 // =========================================================================
 // Batched (prefill) twins of the CPU-parity + MX packed matvecs above. Each
-// writes `out[n*M + m]` for input rows `x_usm + n*K`. Q5_0 / Q4_1 / Q5_1 /
-// Q2_K / Q3_K run the tiled GEMM (`rsl_gemm_tiled`); the others are an
-// N-row lift of their single-row impl (`nd_range<2>`, a work-item per
-// (m, n)). These close the prefill CPU-fallback gap for Q5_0/Q4_1/
-// Q5_1/Q2_K/Q3_K/Q8_K/PQ2_0/MXFP4/MXFP6/MXFP8 (Q4_0 + Q8_0/Q4_K/Q5_K/Q6_K/
-// IQ* already had batched kernels). Validated by the `matvecb:` parity probes.
+// writes `out[n*M + m]` for input rows `x_usm + n*K`: an N-row lift of its
+// single-row impl (`nd_range<2>`, a work-item per (m, n)), for Q8_K / PQ2_0 /
+// MXFP4 / MXFP6 / MXFP8. Validated by the `matvecb:` parity probes.
 // =========================================================================
 
-// ---- Q5_0 batched (22 bytes / 32) ----
-template <std::size_t LWS_T>
-inline void matvec_q5_0_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ50>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-// ---- Q4_1 batched (20 bytes / 32) ----
-template <std::size_t LWS_T>
-inline void matvec_q4_1_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ41>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-// ---- Q5_1 batched (24 bytes / 32) ----
-template <std::size_t LWS_T>
-inline void matvec_q5_1_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ51>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-// ---- Q2_K batched (84 bytes / 256) ----
-template <std::size_t LWS_T>
-inline void matvec_q2_k_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ2K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-// ---- Q3_K batched (110 bytes / 256) ----
-template <std::size_t LWS_T>
-inline void matvec_q3_k_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ3K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
 
 // ---- Q8_K batched (292 bytes / 256; f32 d) ----
 template <std::size_t LWS_T>
@@ -9080,60 +7109,9 @@ inline void matvec_mxfp8_packed_f32_batched_usm_impl(
 
 extern "C" {
 
-void rsl_matvec_q4_0_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_0_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q4_0_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q4_0_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q4_0_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q4_0_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q4_0_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q4_0_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-void rsl_matvec_q4_0_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N,
-                                            int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_0_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q4_0_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_q4_0_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_q4_0_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_q4_0_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_q4_0_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_q4_0_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
 
 // Batched (prefill) twins of the CPU-parity + MX packed matvecs. Same wrapper
-// shape + LWS-switch as `rsl_matvec_q4_0_packed_f32_batched_usm` above; only
+// shape + LWS-switch as the PTQ1_0 batched entry above; only
 // the impl template, byte layout, and K-divisibility constraint differ.
 #define RSL_BATCHED_MATVEC_WRAPPER(FNNAME, IMPL, KMOD)                          \
     void FNNAME(rsl_stream* s, const void* w_bytes_usm, const float* x_usm,     \
@@ -9158,16 +7136,6 @@ void rsl_matvec_q4_0_packed_f32_batched_usm(rsl_stream* s,
         }                                                                       \
     })
 
-RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_q5_0_packed_f32_batched_usm,
-                           matvec_q5_0_packed_f32_batched_usm_impl, 32)
-RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_q4_1_packed_f32_batched_usm,
-                           matvec_q4_1_packed_f32_batched_usm_impl, 32)
-RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_q5_1_packed_f32_batched_usm,
-                           matvec_q5_1_packed_f32_batched_usm_impl, 32)
-RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_q2_k_packed_f32_batched_usm,
-                           matvec_q2_k_packed_f32_batched_usm_impl, 256)
-RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_q3_k_packed_f32_batched_usm,
-                           matvec_q3_k_packed_f32_batched_usm_impl, 256)
 RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_q8_k_packed_f32_batched_usm,
                            matvec_q8_k_packed_f32_batched_usm_impl, 256)
 RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_pq2_0_packed_f32_batched_usm,
@@ -9182,7 +7150,7 @@ RSL_BATCHED_MATVEC_WRAPPER(rsl_matvec_mxfp8_packed_f32_batched_usm,
 #undef RSL_BATCHED_MATVEC_WRAPPER
 
 // OCP Microscaling packed matvecs (block 32; 17/25/33 bytes per block).
-// Same wrapper shape + LWS-switch as the Q4_0 entry above; only the impl
+// Same wrapper shape + LWS-switch as the PTQ1_0 entry above; only the impl
 // template and byte layout differ. See the MX helpers/impls above.
 void rsl_matvec_mxfp4_packed_f32_usm(rsl_stream* s,
                                      const void* w_bytes_usm,
@@ -9262,135 +7230,6 @@ void rsl_matvec_mxfp8_packed_f32_usm(rsl_stream* s,
     }
 })
 
-void rsl_matvec_q5_0_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q5_0_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q5_0_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q5_0_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q5_0_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q5_0_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q5_0_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q5_0_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-void rsl_matvec_q4_1_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_1_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q4_1_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q4_1_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q4_1_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q4_1_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q4_1_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q4_1_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-void rsl_matvec_q5_1_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q5_1_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 32) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q5_1_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q5_1_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q5_1_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q5_1_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q5_1_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q5_1_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-void rsl_matvec_q2_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q2_k_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q2_k_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q2_k_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q2_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q2_k_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q2_k_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q2_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
-
-void rsl_matvec_q3_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K,
-                                    int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q3_k_packed_f32_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q3_k_packed_f32_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 32:  matvec_q3_k_packed_f32_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 64:  matvec_q3_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 128: matvec_q3_k_packed_f32_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        case 256: matvec_q3_k_packed_f32_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-        default:  matvec_q3_k_packed_f32_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K); break;
-    }
-})
 
 void rsl_matvec_q8_k_packed_f32_usm(rsl_stream* s,
                                     const void* w_bytes_usm,
@@ -9469,92 +7308,6 @@ void rsl_matvec_ptq1_0_gate_up_fused_usm(rsl_stream* s,
         case 128: matvec_ptq1_0_gate_up_fused_usm_impl<128>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
         case 256: matvec_ptq1_0_gate_up_fused_usm_impl<256>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
         default:  matvec_ptq1_0_gate_up_fused_usm_impl<64>(q, gate_w_bytes_usm, up_w_bytes_usm, x_usm, gate_out_usm, up_out_usm, M, K); break;
-    }
-})
-
-// USM-resident Q5_K_M packed matvec — batched over N input rows.
-// See `rsl_matvec_q5_k_packed_f32_usm` for the super-block layout.
-}  // extern "C" — temporary close for the Q5_K batched template
-
-template <std::size_t LWS_T>
-inline void matvec_q5_k_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ5K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_q5_k_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N,
-                                            int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q5_k_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q5_k_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_q5_k_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_q5_k_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_q5_k_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_q5_k_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_q5_k_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-    }
-})
-
-// USM-resident Q6_K packed matvec — batched over N input rows.
-// See `rsl_matvec_q6_k_packed_f32_usm` for the super-block layout.
-}  // extern "C" — temporary close for the Q6_K batched template
-
-template <std::size_t LWS_T>
-inline void matvec_q6_k_packed_f32_batched_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* x_usm,
-    float* out_usm,
-    int M, int K, int N) {
-    (void)LWS_T;
-    rsl_gemm_tiled<RslDeqQ6K>(q, w_bytes_usm, x_usm, out_usm, M, K, N);
-}
-
-extern "C" {
-
-void rsl_matvec_q6_k_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N,
-                                            int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q6_k_packed_f32_batched_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr
-        || x_usm == nullptr || out_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || N <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? static_cast<int>(RSL_LWS) : lws;
-    switch (eff_lws) {
-        case 16:  matvec_q6_k_packed_f32_batched_usm_impl<16>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 32:  matvec_q6_k_packed_f32_batched_usm_impl<32>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 64:  matvec_q6_k_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 128: matvec_q6_k_packed_f32_batched_usm_impl<128>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        case 256: matvec_q6_k_packed_f32_batched_usm_impl<256>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
-        default:  matvec_q6_k_packed_f32_batched_usm_impl<64>(q, w_bytes_usm, x_usm, out_usm, M, K, N); break;
     }
 })
 
@@ -11014,849 +8767,6 @@ void rsl_down_residual_f32_usm(rsl_stream* s,
     }).wait();
 })
 
-// =========================================================================
-// H6: Fused matvec + residual-add + rmsnorm kernels (per packed-quant dtype)
-// =========================================================================
-//
-// Replaces the (matvec_X_packed_f32_usm → add_rmsnorm_usm) two-kernel
-// sequence at post-attention norm sites in llama_arch.rs. One SYCL
-// submission does:
-//   1. matvec_dot[m] = dequant(W[m, :]) · attn[:]             (per output m)
-//   2. fused_val[m]  = matvec_dot[m] + residual[m]            (residual add)
-//   3. sum_sq = Σ_m fused_val[m]²                             (workgroup reduce)
-//   4. inv_rms = 1 / sqrt(sum_sq / M + eps)
-//   5. y_norm[m] = fused_val[m] * inv_rms * w_norm[m]         (per output m)
-//
-// Topology: 1 workgroup of `LWS` work-items per token. Each work-item
-// handles `ceil(M / LWS)` output rows. Phase-1 result is staged in
-// SLM (`local_accessor<float, 1>` sized to M). sycl::reduce_over_group
-// collapses the local sum_sq across the workgroup. Phase-3 reads the
-// staged SLM values + applies the normalize-and-scale.
-//
-// Decode hot path: M = d_model = 4096-8192. SLM cost = 16-32 KB per
-// workgroup — well within Iris Xe's 64 KB-per-workgroup budget. LWS
-// of 128 gives ~32-64 elements per work-item in Phase 1, matching the
-// matvec_X_packed_f32_usm shape closely.
-//
-// Caller contract: residual is read-only; y_norm is the only write
-// target. The matvec output is NOT exposed (callers that need it
-// should call the unfused matvec + add_rmsnorm pair instead).
-// `K` must be a multiple of the dtype's block size; same alignment
-// requirement as the unfused matvec.
-
-}  // extern "C" — close before Q4_K matvec+add+rmsnorm template
-
-// `hidden_usm` is read (running residual stream) AND written (the
-// post-attn residual sum, needed by the next FFN-residual add).
-// `y_norm_usm` receives the normalized + scaled output (the next
-// block's gate/up matvec input). Mirror of the F32-path
-// `add_rmsnorm` writeback contract.
-template <std::size_t LWS_T>
-inline void matvec_q4_k_add_rmsnorm_usm_impl(
-    sycl::queue& q,
-    const void* w_bytes_usm,
-    const float* attn_usm,
-    float* hidden_usm,
-    const float* w_norm_usm,
-    float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 144;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> slm(sycl::range<1>(static_cast<std::size_t>(M)), h);
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(LWS), sycl::range<1>(LWS)),
-            [=](sycl::nd_item<1> it) {
-                const int tid = static_cast<int>(it.get_local_id(0));
-                const int per_thread = (M + static_cast<int>(LWS) - 1) / static_cast<int>(LWS);
-                // Phase 1: per-row Q4_K matvec dot + residual add → SLM
-                // (also written back to hidden_usm for the FFN residual).
-                float my_sum_sq = 0.0f;
-                for (int p = 0; p < per_thread; ++p) {
-                    const int m = tid * per_thread + p;
-                    if (m >= M) break;
-                    const uint8_t* row = w_bytes + m * bytes_per_row;
-                    float dot = 0.0f;
-                    for (int b = 0; b < blocks_per_row; ++b) {
-                        const uint8_t* blk = row + b * 144;
-                        const float d_scale = bits_to_f32(static_cast<uint16_t>(blk[0])
-                                                          | (static_cast<uint16_t>(blk[1]) << 8));
-                        const float d_min = bits_to_f32(static_cast<uint16_t>(blk[2])
-                                                         | (static_cast<uint16_t>(blk[3]) << 8));
-                        uint8_t sc[8], mn[8];
-                        {
-                            const uint8_t* sb = blk + 4;
-                            for (int j = 0; j < 8; ++j) {
-                                if (j < 4) {
-                                    sc[j] = sb[j] & 0x3F;
-                                    mn[j] = sb[j + 4] & 0x3F;
-                                } else {
-                                    sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4);
-                                    mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4);
-                                }
-                            }
-                        }
-                        const uint8_t* qs = blk + 16;
-                        const int x_base = b * 256;
-                        for (int group = 0; group < 4; ++group) {
-                            const float d_lo = d_scale * static_cast<float>(sc[group * 2]);
-                            const float m_lo = d_min * static_cast<float>(mn[group * 2]);
-                            const float d_hi = d_scale * static_cast<float>(sc[group * 2 + 1]);
-                            const float m_hi = d_min * static_cast<float>(mn[group * 2 + 1]);
-                            const uint8_t* qc = qs + group * 32;
-                            const int x_lo_off = x_base + group * 64;
-                            const int x_hi_off = x_lo_off + 32;
-                            for (int l = 0; l < 32; ++l) {
-                                const uint8_t qb = qc[l];
-                                dot += (d_lo * static_cast<float>(qb & 0x0F) - m_lo) * attn_usm[x_lo_off + l];
-                                dot += (d_hi * static_cast<float>(qb >> 4)   - m_hi) * attn_usm[x_hi_off + l];
-                            }
-                        }
-                    }
-                    const float val = dot + hidden_usm[m];
-                    slm[m] = val;
-                    hidden_usm[m] = val;
-                    my_sum_sq += val * val;
-                }
-                // Phase 2: workgroup-wide sum_sq reduction
-                it.barrier(sycl::access::fence_space::local_space);
-                const float total_sum_sq = sycl::reduce_over_group(
-                    it.get_group(), my_sum_sq, sycl::plus<float>());
-                const float inv_rms = 1.0f / sycl::sqrt(total_sum_sq / static_cast<float>(M) + eps);
-                // Phase 3: normalize + scale → y_norm
-                for (int p = 0; p < per_thread; ++p) {
-                    const int m = tid * per_thread + p;
-                    if (m >= M) break;
-                    y_norm_usm[m] = slm[m] * inv_rms * w_norm_usm[m];
-                }
-            });
-    }).wait();
-}
-extern "C" {
-
-void rsl_matvec_q4_k_add_rmsnorm_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* attn_usm,
-                                     float* hidden_usm,
-                                     const float* w_norm_usm,
-                                     float* y_norm_usm,
-                                     int M, int K, float eps,
-                                     int lws) RSL_FFI_BODY_VOID(
-    "rsl_matvec_q4_k_add_rmsnorm_usm", {
-    if (s == nullptr || w_bytes_usm == nullptr || attn_usm == nullptr
-        || hidden_usm == nullptr || w_norm_usm == nullptr || y_norm_usm == nullptr) {
-        return;
-    }
-    if (M <= 0 || K <= 0 || (K % 256) != 0) {
-        return;
-    }
-    auto& q = s->q;
-    const int eff_lws = (lws <= 0) ? 128 : lws;
-    switch (eff_lws) {
-        case 32:  matvec_q4_k_add_rmsnorm_usm_impl<32>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break;
-        case 64:  matvec_q4_k_add_rmsnorm_usm_impl<64>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break;
-        case 128: matvec_q4_k_add_rmsnorm_usm_impl<128>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break;
-        case 256: matvec_q4_k_add_rmsnorm_usm_impl<256>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break;
-        default:  matvec_q4_k_add_rmsnorm_usm_impl<128>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break;
-    }
-})
-
-}  // extern "C" — close before the remaining H6 templates
-
-// H6 scaffold: factor out the SLM-staged workgroup-reduction rmsnorm
-// shell shared by all packed-quant dtypes. Each dtype's kernel sets
-// up `blocks_per_row` / `bytes_per_row` / `w_bytes`, then the BEGIN
-// macro opens the per-row loop (declaring `m` and `dot`), the dtype
-// body accumulates `dot`, and END does residual-add + writeback +
-// workgroup sum_sq reduce + normalize. See
-// matvec_q4_k_add_rmsnorm_usm_impl for the expanded reference form.
-#define RSL_H6_BEGIN(LWS) \
-    q.submit([&](sycl::handler& h) { \
-        sycl::local_accessor<float, 1> slm(sycl::range<1>(static_cast<std::size_t>(M)), h); \
-        h.parallel_for( \
-            sycl::nd_range<1>(sycl::range<1>(LWS), sycl::range<1>(LWS)), \
-            [=](sycl::nd_item<1> it) { \
-                const int tid = static_cast<int>(it.get_local_id(0)); \
-                const int per_thread = (M + static_cast<int>(LWS) - 1) / static_cast<int>(LWS); \
-                float my_sum_sq = 0.0f; \
-                for (int p = 0; p < per_thread; ++p) { \
-                    const int m = tid * per_thread + p; \
-                    if (m >= M) break; \
-                    float dot = 0.0f;
-
-#define RSL_H6_END \
-                    const float val = dot + hidden_usm[m]; \
-                    slm[m] = val; \
-                    hidden_usm[m] = val; \
-                    my_sum_sq += val * val; \
-                } \
-                it.barrier(sycl::access::fence_space::local_space); \
-                const float total_sum_sq = sycl::reduce_over_group( \
-                    it.get_group(), my_sum_sq, sycl::plus<float>()); \
-                const float inv_rms = 1.0f / sycl::sqrt(total_sum_sq / static_cast<float>(M) + eps); \
-                for (int p = 0; p < per_thread; ++p) { \
-                    const int m = tid * per_thread + p; \
-                    if (m >= M) break; \
-                    y_norm_usm[m] = slm[m] * inv_rms * w_norm_usm[m]; \
-                } \
-            }); \
-    }).wait();
-
-// ---- Q8_0 (block 32, 34 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_q8_0_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 34;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int blk_i = 0; blk_i < blocks_per_row; ++blk_i) {
-            const uint8_t* blk = row + blk_i * 34;
-            const float scale = bits_to_f32(static_cast<uint16_t>(blk[0])
-                                            | (static_cast<uint16_t>(blk[1]) << 8));
-            const int x_off = blk_i * 32;
-            for (int dd = 0; dd < 32; ++dd) {
-                dot += scale * static_cast<float>(static_cast<int8_t>(blk[2 + dd]))
-                             * attn_usm[x_off + dd];
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- Q5_K (block 256, 176 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_q5_k_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 176;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 176;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const float dmin = bits_to_f32(static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8));
-            const uint8_t* sb = blk + 4;
-            uint8_t sc[8], mn[8];
-            for (int j = 0; j < 8; ++j) {
-                if (j < 4) { sc[j] = sb[j] & 0x3F; mn[j] = sb[j + 4] & 0x3F; }
-                else { sc[j] = (sb[j + 4] & 0x0F) | ((sb[j - 4] >> 6) << 4); mn[j] = (sb[j + 4] >> 4) | ((sb[j] >> 6) << 4); }
-            }
-            const uint8_t* qh = blk + 16;
-            const uint8_t* qs = blk + 48;
-            const int x_base = b * 256;
-            for (int group = 0; group < 4; ++group) {
-                const uint8_t* qc = qs + group * 32;
-                const float d_lo = d * static_cast<float>(sc[group * 2]);
-                const float m_lo = dmin * static_cast<float>(mn[group * 2]);
-                const float d_hi = d * static_cast<float>(sc[group * 2 + 1]);
-                const float m_hi = dmin * static_cast<float>(mn[group * 2 + 1]);
-                const int bit_lo = group * 2, bit_hi = group * 2 + 1;
-                const int x_lo_off = x_base + group * 64, x_hi_off = x_lo_off + 32;
-                for (int l = 0; l < 32; ++l) {
-                    const uint8_t qb = qc[l], qhb = qh[l];
-                    const uint32_t lo = static_cast<uint32_t>(qb & 0x0F) | (static_cast<uint32_t>((qhb >> bit_lo) & 1) << 4);
-                    const uint32_t hi = static_cast<uint32_t>(qb >> 4) | (static_cast<uint32_t>((qhb >> bit_hi) & 1) << 4);
-                    dot += (d_lo * static_cast<float>(lo) - m_lo) * attn_usm[x_lo_off + l];
-                    dot += (d_hi * static_cast<float>(hi) - m_hi) * attn_usm[x_hi_off + l];
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- Q6_K (block 256, 210 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_q6_k_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 210;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 210;
-            const uint8_t* ql = blk;
-            const uint8_t* qh = blk + 128;
-            const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8));
-            const int x_base = b * 256;
-            for (int n = 0; n < 2; ++n) {
-                for (int l = 0; l < 32; ++l) {
-                    const int is = l / 16 + n * 8;
-                    const int qhb = qh[32 * n + l];
-                    const int q1 = (static_cast<int>(ql[64 * n + l] & 0x0F) | ((qhb >> 0) & 0x03) << 4) - 32;
-                    const int q2 = (static_cast<int>(ql[64 * n + l + 32] & 0x0F) | ((qhb >> 2) & 0x03) << 4) - 32;
-                    const int q3 = (static_cast<int>(ql[64 * n + l] >> 4) | ((qhb >> 4) & 0x03) << 4) - 32;
-                    const int q4 = (static_cast<int>(ql[64 * n + l + 32] >> 4) | ((qhb >> 6) & 0x03) << 4) - 32;
-                    const int base = n * 128 + l;
-                    dot += d * static_cast<float>(scales[is])     * static_cast<float>(q1) * attn_usm[x_base + base];
-                    dot += d * static_cast<float>(scales[is + 2]) * static_cast<float>(q2) * attn_usm[x_base + base + 32];
-                    dot += d * static_cast<float>(scales[is + 4]) * static_cast<float>(q3) * attn_usm[x_base + base + 64];
-                    dot += d * static_cast<float>(scales[is + 6]) * static_cast<float>(q4) * attn_usm[x_base + base + 96];
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ4_NL (block 32, 18 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq4_nl_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 32;
-    const int bytes_per_row = blocks_per_row * 18;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 18;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const int x_base = b * 32;
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t qb = qs[j];
-                dot += d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb & 0x0F]) * attn_usm[x_base + j];
-                dot += d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb >> 4])   * attn_usm[x_base + j + 16];
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ4_XS (block 256, 136 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq4_xs_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 136;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 136;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint16_t scales_h = static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8);
-            const uint8_t* scales_l = blk + 4;
-            const uint8_t* qs = blk + 8;
-            const int x_base = b * 256;
-            for (int ib = 0; ib < 8; ++ib) {
-                const uint8_t lo_nibble = (ib % 2 == 0) ? (scales_l[ib / 2] & 0x0F) : (scales_l[ib / 2] >> 4);
-                const uint8_t hi_bits = static_cast<uint8_t>((scales_h >> (2 * ib)) & 0x03);
-                const int8_t ls = static_cast<int8_t>(static_cast<uint8_t>(lo_nibble | (hi_bits << 4))) - 32;
-                const float sub_d = d * static_cast<float>(ls);
-                const int q_off = ib * 16, x_off = ib * 32;
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t qb = qs[q_off + j];
-                    dot += sub_d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb & 0x0F]) * attn_usm[x_base + x_off + j];
-                    dot += sub_d * static_cast<float>(KVALUES_IQ4XS_SYCL[qb >> 4])   * attn_usm[x_base + x_off + 16 + j];
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ1_S (block 256, 50 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq1_s_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 50;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 50;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const uint8_t* qh_bytes = blk + 34;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const uint16_t qh = static_cast<uint16_t>(qh_bytes[ib32 * 2]) | (static_cast<uint16_t>(qh_bytes[ib32 * 2 + 1]) << 8);
-                const float dl = d * (2.0f * static_cast<float>((qh >> 12) & 7) + 1.0f);
-                const float delta = (qh & 0x8000) ? (-IQ1S_DELTA) : (IQ1S_DELTA);
-                const int x_off = x_base + ib32 * 32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::uint32_t idx = static_cast<std::uint32_t>(qs[ib32 * 4 + l]) | ((static_cast<std::uint32_t>(qh >> (3 * l)) & 7u) << 8);
-                    const std::uint64_t grid_bits = rsl::IQ1S_GRID_SYCL[idx];
-                    for (int j = 0; j < 8; ++j) {
-                        const std::int8_t gi = static_cast<std::int8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        dot += dl * (static_cast<float>(gi) + delta) * attn_usm[x_off + l * 8 + j];
-                    }
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ1_M (block 256, 56 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq1_m_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    constexpr float IQ1S_DELTA = 0.125f;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 56;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 56;
-            const uint8_t* qs = blk;
-            const uint8_t* qh = blk + 32;
-            const uint8_t* sc_bytes = blk + 48;
-            std::uint16_t sc[4];
-            for (int ii = 0; ii < 4; ++ii)
-                sc[ii] = static_cast<std::uint16_t>(sc_bytes[ii * 2]) | (static_cast<std::uint16_t>(sc_bytes[ii * 2 + 1]) << 8);
-            const std::uint16_t d_bits = (std::uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-            const float d = bits_to_f32(d_bits);
-            const int x_base = b * 256;
-            int x_off = 0;
-            for (int ib = 0; ib < 8; ++ib) {
-                const std::uint16_t s_word = sc[ib / 2];
-                const int shift0 = 6 * (ib % 2), shift1 = 6 * (ib % 2) + 3;
-                const float dl1 = d * (2.0f * static_cast<float>((s_word >> shift0) & 0x7u) + 1.0f);
-                const float dl2 = d * (2.0f * static_cast<float>((s_word >> shift1) & 0x7u) + 1.0f);
-                const std::uint8_t qh0 = qh[ib * 2], qh1 = qh[ib * 2 + 1];
-                const float delta_l[4] = {
-                    (qh0 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                    (qh0 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                    (qh1 & 0x08u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                    (qh1 & 0x80u) ? (-IQ1S_DELTA) : (IQ1S_DELTA),
-                };
-                const std::size_t idx_l[4] = {
-                    static_cast<std::size_t>(qs[ib * 4 + 0]) | (static_cast<std::size_t>(qh0 & 0x07u) << 8),
-                    static_cast<std::size_t>(qs[ib * 4 + 1]) | (static_cast<std::size_t>((qh0 >> 4) & 0x07u) << 8),
-                    static_cast<std::size_t>(qs[ib * 4 + 2]) | (static_cast<std::size_t>(qh1 & 0x07u) << 8),
-                    static_cast<std::size_t>(qs[ib * 4 + 3]) | (static_cast<std::size_t>((qh1 >> 4) & 0x07u) << 8),
-                };
-                const float dl_l[4] = { dl1, dl1, dl2, dl2 };
-                for (int l = 0; l < 4; ++l) {
-                    const std::uint64_t grid_bits = rsl::IQ1S_GRID_SYCL[idx_l[l]];
-                    const float dl = dl_l[l];
-                    const float dl_delta = dl * delta_l[l];
-                    for (int j = 0; j < 8; ++j) {
-                        const std::int8_t gi = static_cast<std::int8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float val_w = dl * static_cast<float>(gi) + dl_delta;
-                        dot += val_w * attn_usm[x_base + x_off + 8 * l + j];
-                    }
-                }
-                x_off += 32;
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ2_XXS (block 256, 66 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq2_xxs_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 66;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 66;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint32_t aux0 = static_cast<std::uint32_t>(qs[8 * ib32]) | (static_cast<std::uint32_t>(qs[8 * ib32 + 1]) << 8) | (static_cast<std::uint32_t>(qs[8 * ib32 + 2]) << 16) | (static_cast<std::uint32_t>(qs[8 * ib32 + 3]) << 24);
-                const std::uint32_t aux1 = static_cast<std::uint32_t>(qs[8 * ib32 + 4]) | (static_cast<std::uint32_t>(qs[8 * ib32 + 5]) << 8) | (static_cast<std::uint32_t>(qs[8 * ib32 + 6]) << 16) | (static_cast<std::uint32_t>(qs[8 * ib32 + 7]) << 24);
-                const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t grid_idx = (aux0 >> (8 * l)) & 0xFFu;
-                    const std::uint64_t grid_bits = rsl::IQ2XXS_GRID_SYCL[grid_idx];
-                    const std::uint8_t signs = rsl::KSIGNS_IQ2XS_SYCL[(aux1 >> (7 * l)) & 127u];
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const std::uint8_t gi = static_cast<std::uint8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(gi) * s * attn_usm[x_off + j];
-                    }
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ2_XS (block 256, 74 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq2_xs_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 74;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 74;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const uint8_t* scales = blk + 2 + 64;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint8_t scale_byte = scales[ib32];
-                const float db_lo = d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                const float db_hi = d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                const int base = 8 * ib32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::uint16_t qd = static_cast<std::uint16_t>(qs[base + 2 * l]) | (static_cast<std::uint16_t>(qs[base + 2 * l + 1]) << 8);
-                    const std::size_t grid_idx = static_cast<std::size_t>(qd & 0x1FFu);
-                    const std::size_t sign_idx = static_cast<std::size_t>(qd >> 9);
-                    const std::uint64_t grid_bits = rsl::IQ2XS_GRID_SYCL[grid_idx];
-                    const std::uint8_t signs = rsl::KSIGNS_IQ2XS_SYCL[sign_idx];
-                    const float db = (l < 2) ? db_lo : db_hi;
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const std::uint8_t gi = static_cast<std::uint8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float s = (signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(gi) * s * attn_usm[x_off + j];
-                    }
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ2_S (block 256, 82 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq2_s_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 82;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 82;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs_lo = blk + 2;
-            const uint8_t* signs = blk + 2 + 32;
-            const uint8_t* qh = blk + 2 + 64;
-            const uint8_t* scales = blk + 2 + 64 + 8;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint8_t scale_byte = scales[ib32];
-                const float db_lo = d * (0.5f + static_cast<float>(scale_byte & 0x0Fu)) * 0.25f;
-                const float db_hi = d * (0.5f + static_cast<float>(scale_byte >> 4)) * 0.25f;
-                const int qs_off = ib32 * 4;
-                const std::uint8_t qh_byte = qh[ib32];
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t high_bits = (static_cast<std::size_t>(qh_byte) << (8 - 2 * l)) & 0x300u;
-                    const std::size_t grid_idx = static_cast<std::size_t>(qs_lo[qs_off + l]) | high_bits;
-                    const std::uint8_t sign_byte = signs[qs_off + l];
-                    const std::uint64_t grid_bits = rsl::IQ2S_GRID_SYCL[grid_idx];
-                    const float db = (l < 2) ? db_lo : db_hi;
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const std::uint8_t gi = static_cast<std::uint8_t>((grid_bits >> (j * 8)) & 0xFFu);
-                        const float s = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(gi) * s * attn_usm[x_off + j];
-                    }
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ3_XXS (block 256, 98 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq3_xxs_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 98;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 98;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs_grid = blk + 2;
-            const uint8_t* qs_sas = blk + 2 + 64;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const std::uint32_t aux32 = static_cast<std::uint32_t>(qs_sas[4 * ib32]) | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 1]) << 8) | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 2]) << 16) | (static_cast<std::uint32_t>(qs_sas[4 * ib32 + 3]) << 24);
-                const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-                const int qs_off = 8 * ib32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t g1_idx = static_cast<std::size_t>(qs_grid[qs_off + 2 * l]);
-                    const std::size_t g2_idx = static_cast<std::size_t>(qs_grid[qs_off + 2 * l + 1]);
-                    const std::uint32_t grid1 = rsl::IQ3XXS_GRID_SYCL[g1_idx];
-                    const std::uint32_t grid2 = rsl::IQ3XXS_GRID_SYCL[g2_idx];
-                    const std::uint8_t signs = rsl::KSIGNS_IQ2XS_SYCL[(aux32 >> (7 * l)) & 127u];
-                    const int x_off = x_base + ib32 * 32 + l * 8;
-                    for (int j = 0; j < 4; ++j) {
-                        const std::uint8_t g1 = static_cast<std::uint8_t>((grid1 >> (j * 8)) & 0xFFu);
-                        const std::uint8_t g2 = static_cast<std::uint8_t>((grid2 >> (j * 8)) & 0xFFu);
-                        const float s_lo = (signs & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        const float s_hi = (signs & rsl::KMASK_IQ2XS_SYCL[j + 4]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(g1) * s_lo * attn_usm[x_off + j];
-                        dot += db * static_cast<float>(g2) * s_hi * attn_usm[x_off + j + 4];
-                    }
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- IQ3_S (block 256, 110 bytes) ----
-template <std::size_t LWS_T>
-inline void matvec_iq3_s_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 256;
-    const int bytes_per_row = blocks_per_row * 110;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 110;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8));
-            const uint8_t* qs = blk + 2;
-            const uint8_t* qh = blk + 2 + 64;
-            const uint8_t* signs = blk + 2 + 64 + 8;
-            const uint8_t* scales = blk + 2 + 64 + 8 + 32;
-            const int x_base = b * 256;
-            for (int ib32 = 0; ib32 < 8; ++ib32) {
-                const int pair = ib32 >> 1;
-                const std::uint8_t scale_byte = scales[pair];
-                const float db = (ib32 & 1)
-                    ? d * (1.0f + 2.0f * static_cast<float>(scale_byte >> 4))
-                    : d * (1.0f + 2.0f * static_cast<float>(scale_byte & 0x0Fu));
-                const int qs_off = ib32 * 8, signs_off = ib32 * 4;
-                const std::uint8_t qh_byte = qh[ib32];
-                const int x_off_block = ib32 * 32;
-                for (int l = 0; l < 4; ++l) {
-                    const std::size_t g1_idx = static_cast<std::size_t>(qs[qs_off + 2 * l]) | ((static_cast<std::size_t>(qh_byte) << (8 - 2 * l)) & 0x100u);
-                    const std::size_t g2_idx = static_cast<std::size_t>(qs[qs_off + 2 * l + 1]) | ((static_cast<std::size_t>(qh_byte) << (7 - 2 * l)) & 0x100u);
-                    const std::uint32_t grid1 = rsl::IQ3S_GRID_SYCL[g1_idx];
-                    const std::uint32_t grid2 = rsl::IQ3S_GRID_SYCL[g2_idx];
-                    const std::uint8_t sign_byte = signs[signs_off + l];
-                    const int x_off = x_base + x_off_block + l * 8;
-                    for (int j = 0; j < 4; ++j) {
-                        const std::uint8_t g1 = static_cast<std::uint8_t>((grid1 >> (j * 8)) & 0xFFu);
-                        const std::uint8_t g2 = static_cast<std::uint8_t>((grid2 >> (j * 8)) & 0xFFu);
-                        const float s_lo = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j]) ? -1.0f : 1.0f;
-                        const float s_hi = (sign_byte & rsl::KMASK_IQ2XS_SYCL[j + 4]) ? -1.0f : 1.0f;
-                        dot += db * static_cast<float>(g1) * s_lo * attn_usm[x_off + j];
-                        dot += db * static_cast<float>(g2) * s_hi * attn_usm[x_off + j + 4];
-                    }
-                }
-            }
-        }
-    RSL_H6_END
-}
-
-// ---- PTQ1_0 (block 128, 28 bytes) ----
-// Trit decode identical to `matvec_ptq1_0_packed_f32_usm_impl`; the d scale
-// folds per block into `dot`, then RSL_H6_END adds the residual + rmsnorm.
-template <std::size_t LWS_T>
-inline void matvec_ptq1_0_add_rmsnorm_usm_impl(
-    sycl::queue& q, const void* w_bytes_usm, const float* attn_usm,
-    float* hidden_usm, const float* w_norm_usm, float* y_norm_usm,
-    int M, int K, float eps) {
-    constexpr std::size_t LWS = LWS_T;
-    const int blocks_per_row = K / 128;
-    const int bytes_per_row = blocks_per_row * 28;
-    const uint8_t* w_bytes = static_cast<const uint8_t*>(w_bytes_usm);
-    RSL_H6_BEGIN(LWS)
-        const uint8_t pow3[5] = {1, 3, 9, 27, 81};
-        const uint8_t* row = w_bytes + m * bytes_per_row;
-        for (int b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 28;
-            const uint8_t* qs = blk;
-            const uint8_t* qh = blk + 24;
-            const float d = bits_to_f32(static_cast<uint16_t>(blk[26])
-                                        | (static_cast<uint16_t>(blk[27]) << 8));
-            const int x_base = b * 128;
-            float sum = 0.0f;
-            for (int n = 0; n < 5; ++n) {
-                const uint8_t p3 = pow3[n];
-                const int e0 = x_base + n * 16;
-                for (int mm = 0; mm < 16; ++mm) {
-                    const int trit = ((static_cast<int>(static_cast<uint8_t>(qs[mm] * p3)) * 3) >> 8) - 1;
-                    sum += static_cast<float>(trit) * attn_usm[e0 + mm];
-                }
-            }
-            for (int n = 0; n < 5; ++n) {
-                const uint8_t p3 = pow3[n];
-                const int e0 = x_base + 80 + n * 8;
-                for (int mm = 0; mm < 8; ++mm) {
-                    const int trit = ((static_cast<int>(static_cast<uint8_t>(qs[16 + mm] * p3)) * 3) >> 8) - 1;
-                    sum += static_cast<float>(trit) * attn_usm[e0 + mm];
-                }
-            }
-            for (int n = 0; n < 4; ++n) {
-                const uint8_t p3 = pow3[n];
-                const int e0 = x_base + 120 + n * 2;
-                for (int hh = 0; hh < 2; ++hh) {
-                    const int trit = ((static_cast<int>(static_cast<uint8_t>(qh[hh] * p3)) * 3) >> 8) - 1;
-                    sum += static_cast<float>(trit) * attn_usm[e0 + hh];
-                }
-            }
-            dot += d * sum;
-        }
-    RSL_H6_END
-}
-
-extern "C" {
-
-#define RSL_H6_WRAPPER_BODY(IMPL) \
-    if (s == nullptr || w_bytes_usm == nullptr || attn_usm == nullptr \
-        || hidden_usm == nullptr || w_norm_usm == nullptr || y_norm_usm == nullptr) return; \
-    if (M <= 0 || K <= 0) return; \
-    auto& q = s->q; \
-    const int eff_lws = (lws <= 0) ? 128 : lws; \
-    switch (eff_lws) { \
-        case 32:  IMPL<32>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break; \
-        case 64:  IMPL<64>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break; \
-        case 128: IMPL<128>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break; \
-        case 256: IMPL<256>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break; \
-        default:  IMPL<128>(q, w_bytes_usm, attn_usm, hidden_usm, w_norm_usm, y_norm_usm, M, K, eps); break; \
-    }
-
-void rsl_matvec_q8_0_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_q8_0_add_rmsnorm_usm", {
-    if (K % 32 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_q8_0_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_q5_k_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_q5_k_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_q5_k_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_q6_k_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_q6_k_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_q6_k_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq4_nl_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq4_nl_add_rmsnorm_usm", {
-    if (K % 32 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq4_nl_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq4_xs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq4_xs_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq4_xs_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq1_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq1_s_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq1_s_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq1_m_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq1_m_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq1_m_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq2_xxs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq2_xxs_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq2_xxs_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq2_xs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq2_xs_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq2_xs_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq2_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq2_s_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq2_s_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq3_xxs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq3_xxs_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq3_xxs_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_iq3_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_iq3_s_add_rmsnorm_usm", {
-    if (K % 256 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_iq3_s_add_rmsnorm_usm_impl)
-})
-
-void rsl_matvec_ptq1_0_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm,
-    const float* attn_usm, float* hidden_usm, const float* w_norm_usm,
-    float* y_norm_usm, int M, int K, float eps, int lws)
-    RSL_FFI_BODY_VOID("rsl_matvec_ptq1_0_add_rmsnorm_usm", {
-    if (K % 128 != 0) return;
-    RSL_H6_WRAPPER_BODY(matvec_ptq1_0_add_rmsnorm_usm_impl)
-})
 
 // Rotary positional embedding, half-split (neox / HF-converted-GGUF
 // convention): for each head, pair (qk[j], qk[j + head_dim/2]) gets
@@ -13496,6 +10406,190 @@ static inline bool rsl_block_kind_w8(int kind, Fn&& f) {
     }
 }
 
+// ============================================================
+// Int8-activation DECODE matvecs (W8A8; the CUDA `matvec:gen_w8a8` twin). The input is
+// quantized once per 32 into RECORDS — a 32-group's codes, its scale and its two 16-half
+// code sums, 48 bytes (`rsl_quant_rec_nowait`, the prefill quantizer's codes and scale) —
+// and every block format's int8 words (`RslW8*`, the prefill GEMM's) are dotted against
+// them with dp4a in the MMVQ layout (`rsl_mmvq_rows`: a lane 16 weights of a block, NW
+// sub-groups a work-group, the stacked q / k / v launch, the SwiGLU pair, the accumulating
+// down). The f32 lanes turn every code into a float and spend a multiply-add a weight;
+// here a lane's 16 weights are four dp4a and one float fold. LOSSY (the activation's
+// rounding): a format takes it only under its `matvec:w8a8_sycl:<fmt>` verdict (graded vs
+// the fair W8A8 reference AND faster than the f32 lanes).
+// ============================================================
+
+// Bytes a record: 32 codes | f32 d | i32 Σq[0..16) | i32 Σq[16..32) | pad (16-byte aligned).
+constexpr int RSL_W8REC = 48;
+
+// x ([N][K], K % 32 == 0) -> N·K/32 records at `rec` (16-byte aligned). Four work-items a
+// group as `rsl_quant_act_q8_nowait` (the same codes and scale).
+static inline void rsl_quant_rec_nowait(sycl::queue& q, const float* x, uint8_t* rec, int N,
+                                        int K) {
+    const long nb = static_cast<long>(N) * (K / 32);
+    const std::size_t gs = static_cast<std::size_t>((nb * 4 + 63) / 64 * 64);
+    q.parallel_for(sycl::nd_range<1>(gs, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = it.get_sub_group();
+        const long gid = static_cast<long>(it.get_global_id(0));
+        const long b = gid >> 2;
+        const int part = static_cast<int>(gid & 3);
+        const bool in = b < nb;
+        float v[8];
+        if (in) {
+            const sycl::float4* src = reinterpret_cast<const sycl::float4*>(x + b * 32 + part * 8);
+            const sycl::float4 lo = src[0], hi = src[1];
+            v[0] = lo.x(); v[1] = lo.y(); v[2] = lo.z(); v[3] = lo.w();
+            v[4] = hi.x(); v[5] = hi.y(); v[6] = hi.z(); v[7] = hi.w();
+        } else {
+            for (int e = 0; e < 8; ++e) v[e] = 0.0f;
+        }
+        float amax = 0.0f;
+        for (int e = 0; e < 8; ++e) amax = sycl::fmax(amax, sycl::fabs(v[e]));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 1));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 2));
+        const float d = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        uint32_t w0 = 0, w1 = 0;
+        int sum = 0;
+        for (int e = 0; e < 4; ++e) {
+            const int q0 = static_cast<int>(sycl::round(v[e] * id));
+            const int q1 = static_cast<int>(sycl::round(v[4 + e] * id));
+            sum += q0 + q1;
+            w0 |= (static_cast<uint32_t>(q0) & 0xFFu) << (8 * e);
+            w1 |= (static_cast<uint32_t>(q1) & 0xFFu) << (8 * e);
+        }
+        // a 16-half is parts 0 + 1 / 2 + 3
+        sum += sycl::permute_group_by_xor(sg, sum, 1);
+        if (!in) return;
+        uint8_t* r = rec + b * RSL_W8REC;
+        reinterpret_cast<sycl::uint2*>(r + part * 8)[0] = sycl::uint2(w0, w1);
+        if ((part & 1) == 0) reinterpret_cast<int32_t*>(r + 36)[part >> 1] = sum;
+        if (part == 0) *reinterpret_cast<float*>(r + 32) = d;
+    });
+}
+
+// Four nibbles (bits 4e + sh of `v` for byte e) through the IQ4 codebook as int8 bytes,
+// the codebook from the sub-group (lane i holds entry i; converged flow only — the
+// GEMMs' staging loops keep `rsl_iq4_word`).
+inline uint32_t rsl_iq4_word_sg(uint32_t v, int sh) {
+    const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    const uint32_t tv = static_cast<uint8_t>(KVALUES_IQ4XS_SYCL[sg.get_local_linear_id() & 15u]);
+    uint32_t r = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) r |= sycl::select_from_group(sg, tv, (v >> (8 * e + sh)) & 0xFu) << (8 * e);
+    return r;
+}
+
+// The MMVQ form of int8 format `W`'s words: the GEMMs' (`W::word`), except where a
+// codebook comes through the sub-group (`SG_SHUF`; the IQ4s: a constant-array lookup a
+// code had run their int8 decode at half the f32 lanes' speed).
+template <typename W>
+struct RslW8Mv {
+    static constexpr bool SG_SHUF = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) { return W::word(row, k0, wd); }
+};
+template <>
+struct RslW8Mv<RslW8IQ4NL> {
+    static constexpr bool SG_SHUF = true;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        return static_cast<int32_t>(rsl_iq4_word_sg(
+            rsl_ld_u32_a2(row + (k0 >> 5) * 18 + 2 + 4 * (wd & 3)), 4 * (wd >> 2)));
+    }
+};
+template <>
+struct RslW8Mv<RslW8IQ4XS> {
+    static constexpr bool SG_SHUF = true;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 8) * 136;
+        const int ib = (k0 & 255) >> 5;
+        return static_cast<int32_t>(rsl_iq4_word_sg(
+            *reinterpret_cast<const uint32_t*>(blk + 8 + 16 * ib + 4 * (wd & 3)), 4 * (wd >> 2)));
+    }
+};
+
+// The MMVQ lane of int8 format `W` (row stride from its dequant twin `D`): lane t of a
+// block takes 32-group t/2, words 4·(t%2) .. +3 — 16 weights, one 16-byte record load.
+// `x` is the record array (`rsl_mmvq_rows` hands it through as a float pointer).
+template <typename W, typename D>
+struct RslMmvqW8 {
+    static constexpr int QK = D::QK, BYTES = D::BYTES, SLOTS = QK / 16;
+    static constexpr bool SG_SHUF = RslW8Mv<W>::SG_SHUF;
+    struct X { int32_t q[4]; float d; int32_t s; };
+    static inline void load_x(const float* x, int b, int t, X& v) {
+        const uint8_t* r = reinterpret_cast<const uint8_t*>(x)
+            + (static_cast<std::size_t>(b) * (QK / 32) + static_cast<std::size_t>(t >> 1)) * RSL_W8REC;
+        const sycl::uint4 w = *reinterpret_cast<const sycl::uint4*>(r + 16 * (t & 1));
+        v.q[0] = static_cast<int32_t>(w.x());
+        v.q[1] = static_cast<int32_t>(w.y());
+        v.q[2] = static_cast<int32_t>(w.z());
+        v.q[3] = static_cast<int32_t>(w.w());
+        v.d = *reinterpret_cast<const float*>(r + 32);
+        v.s = W::MIN ? reinterpret_cast<const int32_t*>(r + 36)[t & 1] : 0;
+    }
+    static inline float dot(const uint8_t* blk, int t, const X& v) {
+        const int k0 = (t >> 1) * 32, h = t & 1;
+        int32_t acc = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc = rsl_dp4a(RslW8Mv<W>::word(blk, k0, 4 * h + i), v.q[i], acc);
+        float a[2], b[2];
+        W::scales(blk, k0, a, b);
+        float r = a[h] * static_cast<float>(acc);
+        if constexpr (W::MIN) r += (W::MIN16 ? b[h] : b[0]) * static_cast<float>(v.s);
+        return r * v.d;
+    }
+};
+
+// One decode matvec (or the gate + up pair, `w1` / `o1`; `glu` as `rsl_mmvq_rows`) WITHOUT
+// waiting: on int8 records (`rec`, `rsl_quant_rec_nowait` of the same input) where given
+// and the format has an int8 form, else the f32 lanes over `x`. False on an unknown code.
+static inline bool rsl_block_mv_nowait(sycl::queue& q, int kind, const void* w, const float* x,
+                                       const uint8_t* rec, float* out, int M, int K,
+                                       const void* w1 = nullptr, float* o1 = nullptr,
+                                       bool acc = false, int glu = 0) {
+    if (rec != nullptr && rsl_block_kind_w8(kind, [&](auto t8, auto td) {
+            using F = RslMmvqW8<typename decltype(t8)::type, typename decltype(td)::type>;
+            rsl_mmvq_run<F>(q, w, w1, reinterpret_cast<const float*>(rec), out, o1, M, K, false,
+                            acc, glu);
+        }))
+        return true;
+    return rsl_block_matvec_nowait(q, kind, w, x, out, M, K, w1, o1, acc, glu);
+}
+
+// q / k / v of one format as one stacked launch, on the form `rsl_block_mv_nowait` would
+// take. False = it does not apply (nothing queued; run the three).
+static inline bool rsl_block_mv3_nowait(sycl::queue& q, int kind, const void* w0,
+                                        const void* w1, const void* w2, const float* x,
+                                        const uint8_t* rec, float* o0, float* o1, float* o2,
+                                        int M0, int M1, int M2, int K) {
+    bool run3 = false;
+    if (rec != nullptr && rsl_block_kind_w8(kind, [&](auto t8, auto td) {
+            using F = RslMmvqW8<typename decltype(t8)::type, typename decltype(td)::type>;
+            run3 = rsl_mmvq_run3<F>(q, w0, w1, w2, reinterpret_cast<const float*>(rec), o0, o1,
+                                    o2, M0, M1, M2, K);
+        }))
+        return run3;
+    rsl_block_kind_mmvq(kind, [&](auto t) {
+        run3 = rsl_mmvq_run3<typename decltype(t)::type>(q, w0, w1, w2, x, o0, o1, o2, M0, M1,
+                                                         M2, K);
+    });
+    return run3;
+}
+
+// The stream's record scratch for `groups` 32-groups (grown on demand: it waits first, as
+// queued kernels may still read the old one). Null on failure.
+static uint8_t* rsl_w8rec_ensure(rsl_stream* s, std::size_t groups) {
+    const std::size_t need = groups * RSL_W8REC;
+    if (need > s->w8rec_cap) {
+        if (s->w8rec != nullptr) {
+            s->q.wait();
+            sycl::free(s->w8rec, s->q);
+        }
+        s->w8rec = sycl::malloc_device<uint8_t>(need, s->q);
+        s->w8rec_cap = s->w8rec != nullptr ? need : 0;
+    }
+    return s->w8rec;
+}
+
 // out[n·M + m] (+)= Σ_k W[m, k]·x[n·K + k] from the int8 activations of
 // `rsl_quant_act_q8_nowait`. 64 rows x 16·TNJ tokens a 256-item work-group, a lane 4
 // rows x TNJ tokens (its tokens uniform across the sub-group), one 32-element group a
@@ -13765,7 +10859,6 @@ template <typename F, int R, int NW>
 sycl::event rsl_moe_down_submit(sycl::queue& q, const RslMoeTab* tab, int n, const float* act,
                                 float* out, int M, int dff) {
     constexpr int LW = NW * RSL_MMVQ_SG;
-    constexpr int BPS = RSL_MMVQ_SG / F::SLOTS; // blocks a sub-group pass
     const int bpr = dff / F::QK;
     const std::size_t rstride = static_cast<std::size_t>(bpr) * F::BYTES;
     const std::size_t n_wg = static_cast<std::size_t>((M + R - 1) / R);
@@ -13781,7 +10874,6 @@ sycl::event rsl_moe_down_submit(sycl::queue& q, const RslMoeTab* tab, int n, con
                 const int lane = lid % RSL_MMVQ_SG;
                 const int row0 = static_cast<int>(it.get_group(0)) * R;
                 const int nrows = (M - row0 < R) ? (M - row0) : R;
-                const int slot = lane % F::SLOTS;
                 float acc[R];
 #pragma unroll
                 for (int r = 0; r < R; ++r) acc[r] = 0.0f;
@@ -13796,13 +10888,7 @@ sycl::event rsl_moe_down_submit(sycl::queue& q, const RslMoeTab* tab, int n, con
                     float ae[R];
 #pragma unroll
                     for (int r = 0; r < R; ++r) ae[r] = 0.0f;
-                    for (int b = sgi * BPS + lane / F::SLOTS; b < bpr; b += NW * BPS) {
-                        typename F::X xv;
-                        F::load_x(xe, b, slot, xv);
-#pragma unroll
-                        for (int r = 0; r < R; ++r)
-                            ae[r] += F::dot(rp[r] + static_cast<std::size_t>(b) * F::BYTES, slot, xv);
-                    }
+                    rsl_mmvq_blocks<F, R, NW>(rp, xe, ae, sgi, lane, bpr);
                     const float we = t->w[e];
 #pragma unroll
                     for (int r = 0; r < R; ++r) acc[r] += we * ae[r];
@@ -13992,6 +11078,10 @@ int rsl_decode_attn_block_usm(
     const float* pan_h = gx != nullptr ? gx->post_attn_norm : nullptr;
     const float* pfn_h = gx != nullptr ? gx->post_ffn_norm : nullptr;
     const int glu = (gx != nullptr && gx->gelu != 0) ? 2 : 1;
+    // Bits 8..26: the block codes whose matvecs run on int8 activations (W8A8,
+    // `rsl_block_mv_nowait`): each input is quantized once into records in the slab.
+    const unsigned w8m = (static_cast<unsigned>(flags) >> 8) & 0x7FFFFu;
+    const auto w8 = [w8m](int k) { return k >= 0 && k < 19 && ((w8m >> k) & 1u) != 0; };
     // Everything that could decline is checked BEFORE anything is staged or
     // submitted: with the residual chained in the slab, a block that gave up halfway
     // would leave it half-updated.
@@ -14063,7 +11153,11 @@ int rsl_decode_attn_block_usm(
     const size_t off_gate   = off_part   + static_cast<size_t>(n_heads) * RSL_FD_MAX_SPLIT * (head_dim + 2);
     const size_t off_up     = off_gate   + dff;
     const size_t off_act    = off_up     + dff;
-    const size_t slab_elems = off_act    + dff;
+    // the int8 records of one matvec input (64-byte aligned), where a format runs W8A8
+    const size_t off_rec    = (off_act + dff + 15) & ~size_t(15);
+    const int kmax = (std::max)((std::max)(d_model, d_q), dff);
+    const size_t rec_elems  = w8m != 0 ? static_cast<size_t>(kmax / 32) * (RSL_W8REC / 4) : 0;
+    const size_t slab_elems = off_rec    + rec_elems;
     if (s->blk_slab_cap < slab_elems) {
         float* grown = sycl::malloc_shared<float>(slab_elems, q);
         if (grown == nullptr) return 0;
@@ -14090,6 +11184,15 @@ int rsl_decode_attn_block_usm(
     float* p_gate   = slab + off_gate;
     float* p_up     = slab + off_up;
     float* p_act    = slab + off_act;
+    uint8_t* p_rec  = reinterpret_cast<uint8_t*>(slab + off_rec);
+    // `x` (K values) as int8 records where one of its consumers runs W8A8; the records to
+    // hand those consumers (null = every consumer runs on f32). In-order queue: a record set
+    // is overwritten only after the matvecs that read it.
+    const auto recs = [&](const float* x, int K, bool any) -> const uint8_t* {
+        if (!any) return nullptr;
+        rsl_quant_rec_nowait(q, x, p_rec, 1, K);
+        return p_rec;
+    };
     // Stage host inputs into the shared slab.
     const auto stage = [](float* dst, const float* src, int n) {
         if (src != nullptr) std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
@@ -14117,18 +11220,20 @@ int rsl_decode_attn_block_usm(
     bool ok = true;
     rsl_rmsnorm_rows_f32_nowait(q, p_hidden, nullptr, p_an, p_hnorm, 1, d_model, rms_eps);
     // q / k / v of one format: one stacked launch (the same bits as three).
+    const uint8_t* r_qkv = recs(p_hnorm, d_model, w8(kq) || w8(kk) || w8(kv_kind));
     bool qkv3 = false;
     if (kq == kk && kk == kv_kind) {
-        rsl_block_kind_mmvq(kq, [&](auto t) {
-            qkv3 = rsl_mmvq_run3<typename decltype(t)::type>(q, wq_usm, wk_usm, wv_usm, p_hnorm,
-                                                             p_q, p_k, p_v, d_q, d_kv, d_kv,
-                                                             d_model);
-        });
+        qkv3 = rsl_block_mv3_nowait(q, kq, wq_usm, wk_usm, wv_usm, p_hnorm,
+                                    w8(kq) ? r_qkv : nullptr, p_q, p_k, p_v, d_q, d_kv, d_kv,
+                                    d_model);
     }
     if (!qkv3) {
-        ok = ok && rsl_block_matvec_nowait(q, kq, wq_usm, p_hnorm, p_q, d_q, d_model);
-        ok = ok && rsl_block_matvec_nowait(q, kk, wk_usm, p_hnorm, p_k, d_kv, d_model);
-        ok = ok && rsl_block_matvec_nowait(q, kv_kind, wv_usm, p_hnorm, p_v, d_kv, d_model);
+        ok = ok && rsl_block_mv_nowait(q, kq, wq_usm, p_hnorm, w8(kq) ? r_qkv : nullptr, p_q,
+                                       d_q, d_model);
+        ok = ok && rsl_block_mv_nowait(q, kk, wk_usm, p_hnorm, w8(kk) ? r_qkv : nullptr, p_k,
+                                       d_kv, d_model);
+        ok = ok && rsl_block_mv_nowait(q, kv_kind, wv_usm, p_hnorm,
+                                       w8(kv_kind) ? r_qkv : nullptr, p_v, d_kv, d_model);
     }
     if (ok && rsl_sycl_qkv_post_on()) {
         rsl_qkv_post_f32_nowait(q, p_q, p_k, p_v, b_q != nullptr ? p_bq : nullptr,
@@ -14154,7 +11259,9 @@ int rsl_decode_attn_block_usm(
         ok = rsl_flash_decode_f32q_f16kv_nowait(q, p_q, k_mirror, v_mirror, p_attn, p_part,
                                                 n_heads, n_kv_heads, head_dim, max_ctx, kv_len,
                                                 window, softcap);
-        ok = ok && rsl_block_matvec_nowait(q, ko, wo_usm, p_attn, p_o, d_model, d_q);
+        if (ok)
+            ok = rsl_block_mv_nowait(q, ko, wo_usm, p_attn, recs(p_attn, d_q, w8(ko)), p_o,
+                                     d_model, d_q);
         // Sandwich norm (Gemma 2 / 3, GLM-4): the attention output normed before its add.
         if (ok && pan_h != nullptr)
             rsl_rmsnorm_rows_f32_nowait(q, p_o, nullptr, p_pan, p_o, 1, d_model, rms_eps);
@@ -14170,18 +11277,23 @@ int rsl_decode_attn_block_usm(
     if (ok && do_ffn) {
         // One format: the pair stores silu(gate)·up into `act` itself.
         const bool fused = kg == ku && rsl_sycl_mmvq_swiglu_on();
+        const uint8_t* r_gu = recs(p_hnorm2, d_model, w8(kg) || w8(ku));
         if (kg == ku) {
-            ok = rsl_block_matvec_nowait(q, kg, wg_usm, p_hnorm2, fused ? p_act : p_gate, dff,
-                                         d_model, wu_usm, p_up, false, fused ? glu : 0);
+            ok = rsl_block_mv_nowait(q, kg, wg_usm, p_hnorm2, w8(kg) ? r_gu : nullptr,
+                                     fused ? p_act : p_gate, dff, d_model, wu_usm, p_up, false,
+                                     fused ? glu : 0);
         } else {
-            ok = rsl_block_matvec_nowait(q, kg, wg_usm, p_hnorm2, p_gate, dff, d_model);
-            ok = ok && rsl_block_matvec_nowait(q, ku, wu_usm, p_hnorm2, p_up, dff, d_model);
+            ok = rsl_block_mv_nowait(q, kg, wg_usm, p_hnorm2, w8(kg) ? r_gu : nullptr, p_gate,
+                                     dff, d_model);
+            ok = ok && rsl_block_mv_nowait(q, ku, wu_usm, p_hnorm2, w8(ku) ? r_gu : nullptr,
+                                           p_up, dff, d_model);
         }
         if (ok) {
             if (!fused) rsl_silu_mul_f32_nowait(q, p_gate, p_up, p_act, dff, glu == 2);
+            const uint8_t* r_dn = recs(p_act, dff, w8(kd));
             if (pfn_h != nullptr) {
                 // Sandwich norm: the FFN output normed, then added (o is free by now).
-                ok = rsl_block_matvec_nowait(q, kd, wd_usm, p_act, p_o, d_model, dff);
+                ok = rsl_block_mv_nowait(q, kd, wd_usm, p_act, r_dn, p_o, d_model, dff);
                 if (ok) {
                     rsl_rmsnorm_rows_f32_nowait(q, p_o, nullptr, p_pfn, p_o, 1, d_model,
                                                 rms_eps);
@@ -14189,8 +11301,8 @@ int rsl_decode_attn_block_usm(
                 }
             } else {
                 // hidden += W_down·act, added as each row is stored (no ffn_out pass).
-                ok = rsl_block_matvec_nowait(q, kd, wd_usm, p_act, p_hidden, d_model, dff,
-                                             nullptr, nullptr, true);
+                ok = rsl_block_mv_nowait(q, kd, wd_usm, p_act, r_dn, p_hidden, d_model, dff,
+                                         nullptr, nullptr, true);
             }
             if (ok) ffn_done = true;
         }
@@ -14838,44 +11950,81 @@ int rsl_block_gemm_probe_usm(rsl_stream* s, int kind, const void* w_usm, const f
     return ok;
 })
 
-// One batched GEMM of the host dispatch (the `*_batched_usm` callers: every per-layer
-// forward's prefill projections, a pipeline stage's) on the prefill block's int8 GEMM: x
-// quantized per 32 into the stream's scratch (`bg_*`), then `rsl_block_gemm_w8a8_nowait`;
-// waits. The f32 batched entries run the block's tiled GEMM already — this is the W8A8 half
-// of its ladder, which the host path never took. Returns 1, or 0 for a code / shape /
-// alignment the block would decline or a format with no int8 form (the caller runs f32).
-int rsl_batched_gemm_w8a8_usm(rsl_stream* s, int kind, const void* w_usm, const float* x_usm,
-                              float* out_usm, int M, int K, int N)
-    RSL_FFI_BODY_RET("rsl_batched_gemm_w8a8_usm", 0, {
-    if (s == nullptr || w_usm == nullptr || x_usm == nullptr || out_usm == nullptr || M <= 0
-        || N <= 0 || !rsl_block_k_ok(kind, K) || !rsl_block_w_al_ok(w_usm, kind)
-        || !rsl_block_kind_w8(kind, [](auto, auto) {})) {
+// The block formats' matvec and GEMM for the host dispatch — every caller outside the
+// device blocks (the per-op matvecs of the host forwards, a per-layer forward's or pipeline
+// stage's prefill projections, the parity probes): ONE entry each for every block code
+// (`RSL_FMT_*`), where there were four exports per format, on the kernels the blocks run.
+//
+// rsl_block_mv_usm: out = W·x over one row (with w1: the gate + up pair, one launch).
+// rsl_block_mm_usm: out[n·M + m] = Σ_k W[m, k]·x[n·K + k] over N rows (the tiled f32 GEMM,
+// or the int8 one).
+// flags: bit 0 = out += the product; bits 1..2 = the pair's glu (1 = silu(gate)·up, 2 =
+// gelu(gate)·up, stored into `out`; 0 = both outputs); bit 3 = int8 activations (W8A8: x
+// quantized once into the stream's scratch; the f32 form for a format without one); bit 4 =
+// wait before returning. Returns 1 = queued (done, with bit 4), 0 = declined (a code /
+// shape / alignment these kernels do not take: nothing queued).
+int rsl_block_mv_usm(rsl_stream* s, int kind, const void* w, const void* w1, const float* x,
+                     float* out, float* o1, int M, int K, int flags)
+    RSL_FFI_BODY_RET("rsl_block_mv_usm", 0, {
+    if (s == nullptr || w == nullptr || x == nullptr || out == nullptr || M <= 0
+        || !rsl_block_k_ok(kind, K) || !rsl_block_w_al_ok(w, kind)
+        || (w1 != nullptr && !rsl_block_w_al_ok(w1, kind))) {
         return 0;
     }
     auto& q = s->q;
-    const size_t nk = static_cast<size_t>(N) * static_cast<size_t>(K);
-    if (nk > s->bg_cap) {
-        q.wait();  // nothing queued may still read the old scratch
-        if (s->bg_xq != nullptr) sycl::free(s->bg_xq, q);
-        if (s->bg_xd != nullptr) sycl::free(s->bg_xd, q);
-        if (s->bg_xs != nullptr) sycl::free(s->bg_xs, q);
-        s->bg_xq = sycl::malloc_device<int8_t>(nk, q);
-        s->bg_xd = sycl::malloc_device<float>(nk / 32, q);
-        s->bg_xs = sycl::malloc_device<float>(nk / 32, q);
-        if (s->bg_xq == nullptr || s->bg_xd == nullptr || s->bg_xs == nullptr) {
+    const uint8_t* rec = nullptr;
+    if ((flags & 8) != 0 && rsl_block_kind_w8(kind, [](auto, auto) {})) {
+        uint8_t* r = rsl_w8rec_ensure(s, static_cast<std::size_t>(K / 32));
+        if (r == nullptr) return 0;
+        rsl_quant_rec_nowait(q, x, r, 1, K);
+        rec = r;
+    }
+    const int glu = (flags >> 1) & 3;
+    const bool pair = w1 != nullptr && (o1 != nullptr || glu != 0);
+    if (!rsl_block_mv_nowait(q, kind, w, x, rec, out, M, K, pair ? w1 : nullptr,
+                             pair ? (o1 != nullptr ? o1 : out) : nullptr, (flags & 1) != 0,
+                             pair ? glu : 0))
+        return 0;
+    if ((flags & 16) != 0) q.wait();
+    return 1;
+})
+
+int rsl_block_mm_usm(rsl_stream* s, int kind, const void* w, const float* x, float* out, int M,
+                     int K, int N, int flags)
+    RSL_FFI_BODY_RET("rsl_block_mm_usm", 0, {
+    if (s == nullptr || w == nullptr || x == nullptr || out == nullptr || M <= 0 || N <= 0
+        || !rsl_block_k_ok(kind, K) || !rsl_block_w_al_ok(w, kind)) {
+        return 0;
+    }
+    auto& q = s->q;
+    const bool acc = (flags & 1) != 0;
+    if ((flags & 8) != 0 && rsl_block_kind_w8(kind, [](auto, auto) {})) {
+        const size_t nk = static_cast<size_t>(N) * static_cast<size_t>(K);
+        if (nk > s->bg_cap) {
+            q.wait();  // nothing queued may still read the old scratch
             if (s->bg_xq != nullptr) sycl::free(s->bg_xq, q);
             if (s->bg_xd != nullptr) sycl::free(s->bg_xd, q);
             if (s->bg_xs != nullptr) sycl::free(s->bg_xs, q);
-            s->bg_xq = nullptr;
-            s->bg_xd = s->bg_xs = nullptr;
-            s->bg_cap = 0;
-            return 0;
+            s->bg_xq = sycl::malloc_device<int8_t>(nk, q);
+            s->bg_xd = sycl::malloc_device<float>(nk / 32, q);
+            s->bg_xs = sycl::malloc_device<float>(nk / 32, q);
+            if (s->bg_xq == nullptr || s->bg_xd == nullptr || s->bg_xs == nullptr) {
+                if (s->bg_xq != nullptr) sycl::free(s->bg_xq, q);
+                if (s->bg_xd != nullptr) sycl::free(s->bg_xd, q);
+                if (s->bg_xs != nullptr) sycl::free(s->bg_xs, q);
+                s->bg_xq = nullptr;
+                s->bg_xd = s->bg_xs = nullptr;
+                s->bg_cap = 0;
+                return 0;
+            }
+            s->bg_cap = nk;
         }
-        s->bg_cap = nk;
+        rsl_quant_act_q8_nowait(q, x, s->bg_xq, s->bg_xd, s->bg_xs, N, K);
+        rsl_block_gemm_w8a8_nowait(q, kind, w, s->bg_xq, s->bg_xd, s->bg_xs, out, M, K, N, acc);
+    } else if (!rsl_block_gemm_nowait(q, kind, w, x, out, M, K, N, acc)) {
+        return 0;
     }
-    rsl_quant_act_q8_nowait(q, x_usm, s->bg_xq, s->bg_xd, s->bg_xs, N, K);
-    rsl_block_gemm_w8a8_nowait(q, kind, w_usm, s->bg_xq, s->bg_xd, s->bg_xs, out_usm, M, K, N);
-    q.wait();
+    if ((flags & 16) != 0) q.wait();
     return 1;
 })
 
@@ -15150,7 +12299,8 @@ static void rsl_hyb_attn_gate_submit(sycl::queue& q, float* a, const float* qg, 
 static long long rsl_hyb_qscr_need(int K, int N) {
     const long long nk = static_cast<long long>(K) * N;
     const auto al = [](long long b) { return (b + 63) / 64 * 64; };
-    return al(nk) + 2 * al(nk / 32 * 4);
+    // ... or one row's int8 records (`rsl_quant_rec_nowait`), the decode matvecs' form
+    return (std::max)(al(nk) + 2 * al(nk / 32 * 4), al(nk / 32 * RSL_W8REC));
 }
 struct RslHybQ {
     int8_t* xq;
@@ -15180,20 +12330,25 @@ static bool rsl_hyb_mm_q(sycl::queue& q, const RslHybMat* m, int nm, const float
             m[i].kind > 31)
             return false;
     if (N == 1) {
-        bool ok = true;
-        if (nm == 3 && !accum && m[0].kind == m[1].kind && m[1].kind == m[2].kind) {
-            bool run3 = false;
-            const bool known = rsl_block_kind_mmvq(m[0].kind, [&](auto t) {
-                run3 = rsl_mmvq_run3<typename decltype(t)::type>(
-                    q, m[0].w, m[1].w, m[2].w, x, m[0].y, m[1].y, m[2].y, m[0].M, m[1].M,
-                    m[2].M, K);
-            });
-            if (!known) return false;
-            if (run3) return true;
+        // One row: `w8a8` holds the DECODE mask (int8 records, `rsl_block_mv_nowait`).
+        for (int i = 0; i < nm; ++i)
+            if (!rsl_block_kind_mmvq(m[i].kind, [](auto) {})) return false;
+        bool any8 = false;
+        for (int i = 0; i < nm; ++i) any8 = any8 || ((w8a8 >> m[i].kind) & 1u) != 0;
+        const uint8_t* rec = nullptr;
+        if (any8 && (K % 32) == 0 && qscr != nullptr && qbytes >= rsl_hyb_qscr_need(K, 1)) {
+            rsl_quant_rec_nowait(q, x, static_cast<uint8_t*>(qscr), 1, K);
+            rec = static_cast<const uint8_t*>(qscr);
         }
+        const auto r_of = [&](int k) { return ((w8a8 >> k) & 1u) != 0 ? rec : nullptr; };
+        bool ok = true;
+        if (nm == 3 && !accum && m[0].kind == m[1].kind && m[1].kind == m[2].kind
+            && rsl_block_mv3_nowait(q, m[0].kind, m[0].w, m[1].w, m[2].w, x, r_of(m[0].kind),
+                                    m[0].y, m[1].y, m[2].y, m[0].M, m[1].M, m[2].M, K))
+            return true;
         for (int i = 0; i < nm && ok; ++i)
-            ok = rsl_block_matvec_nowait(q, m[i].kind, m[i].w, x, m[i].y, m[i].M, K, nullptr,
-                                         nullptr, accum);
+            ok = rsl_block_mv_nowait(q, m[i].kind, m[i].w, x, r_of(m[i].kind), m[i].y, m[i].M,
+                                     K, nullptr, nullptr, accum);
         return ok;
     }
     bool want_q = false;
@@ -15274,17 +12429,36 @@ int rsl_hyb_swiglu_usm(rsl_stream* s, const void* wg, int kg, const void* wu, in
         return -1;
     auto& q = s->q;
     if (N == 1) {
+        // One row: `w8a8` holds the DECODE mask (int8 records, `rsl_block_mv_nowait`).
+        if (!rsl_block_kind_mmvq(kg, [](auto) {}) || !rsl_block_kind_mmvq(ku, [](auto) {})
+            || !rsl_block_kind_mmvq(kd, [](auto) {}))
+            return -1;
+        const auto w8 = [&](int k) { return ((w8a8 >> k) & 1u) != 0; };
+        auto* rec = static_cast<uint8_t*>(qscr);
+        const bool qok = (d % 32) == 0 && (dff % 32) == 0 && qscr != nullptr
+                         && qscr_bytes >= rsl_hyb_qscr_need((std::max)(d, dff), 1);
+        const uint8_t* r_gu = nullptr;
+        if (qok && (w8(kg) || w8(ku))) {
+            rsl_quant_rec_nowait(q, x, rec, 1, d);
+            r_gu = rec;
+        }
         const bool fused = kg == ku && rsl_sycl_mmvq_swiglu_on();
         bool ok;
         if (kg == ku) {
-            ok = rsl_block_matvec_nowait(q, kg, wg, x, g, dff, d, wu, u, false, fused ? 1 : 0);
+            ok = rsl_block_mv_nowait(q, kg, wg, x, w8(kg) ? r_gu : nullptr, g, dff, d, wu, u,
+                                     false, fused ? 1 : 0);
         } else {
-            ok = rsl_block_matvec_nowait(q, kg, wg, x, g, dff, d) &&
-                 rsl_block_matvec_nowait(q, ku, wu, x, u, dff, d);
+            ok = rsl_block_mv_nowait(q, kg, wg, x, w8(kg) ? r_gu : nullptr, g, dff, d) &&
+                 rsl_block_mv_nowait(q, ku, wu, x, w8(ku) ? r_gu : nullptr, u, dff, d);
         }
         if (!ok) return -1;
         if (!fused) rsl_silu_mul_f32_nowait(q, g, u, g, dff);
-        return rsl_block_matvec_nowait(q, kd, wd, g, out, d, dff) ? 0 : -1;
+        const uint8_t* r_dn = nullptr;
+        if (qok && w8(kd)) {
+            rsl_quant_rec_nowait(q, g, rec, 1, dff);
+            r_dn = rec;
+        }
+        return rsl_block_mv_nowait(q, kd, wd, g, r_dn, out, d, dff) ? 0 : -1;
     }
     const RslHybMat gu[2] = {{wg, kg, g, dff}, {wu, ku, u, dff}};
     if (!rsl_hyb_mm_q(q, gu, 2, x, d, N, false, w8a8, qscr, qscr_bytes)) return -1;

@@ -549,51 +549,7 @@ void rsl_matvec_q8_0_f32_usm(rsl_stream* s,
                              float* out_usm,
                              int M, int K);
 
-/* USM-resident Q8_0 weight × F32 activation matvec — packed GGUF
- * layout variant. Consumes the raw on-disk Q8_0 block layout
- * (34 bytes per block: 2-byte f16 scale + 32 i8 weights, repeated
- * `K/32` times per row, `M` rows). This is the byte-for-byte layout
- * the engine already holds in memory after mmap, so no per-load
- * repack is needed — the engine just copies `w_bytes` into a USM
- * allocation once and dispatches matvecs against it.
- *
- *   out[m] = sum_b f16_to_f32(scale_b) * sum_d(qs[b, d] * x[b*32+d])
- *
- * `w_bytes_usm` size = `M * (K/32) * 34` bytes. `K` must be a
- * multiple of 32. One work-item per output row. */
-void rsl_matvec_q8_0_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K, int lws);
 
-/* USM-resident Q4_K_M weight × F32 activation matvec — packed GGUF
- * layout (the v1 default quant for ~all coding-model GGUFs:
- * Qwen2.5-Coder, DeepSeek-Coder, Mistral, Llama-3.x). Consumes the
- * raw on-disk Q4_K_M super-block layout (144 bytes per 256-weight
- * super-block):
- *
- *   bytes [0..2)   d:      f16 super-block scale
- *   bytes [2..4)   dmin:   f16 super-block min
- *   bytes [4..16)  scales[12]: 8 packed 6-bit scales + 8 packed
- *                              6-bit mins encoded across 12 bytes
- *                              (see unpack_q4k_scales in CPU ref)
- *   bytes [16..144) qs[128]: 4-bit packed weights, 32 bytes per
- *                            pair of 32-weight sub-blocks (low/high
- *                            nibble), 4 such pairs per super-block
- *
- * `out[m] = sum over super-blocks of (
- *     sum_{sub in [0..8)} sc_sub * sum_{l in [0..32)} qnibble * x_l
- *     - sum_{sub in [0..8)} mn_sub * sum_{l in [0..32)} x_l )`
- *
- * `w_bytes_usm` size = `M * (K/256) * 144` bytes. `K` must be a
- * multiple of 256. One work-item per output row. */
-/* `lws` selects the local work-group size for this dispatch. Pass 0
- * for the hand-picked default (64). Tuned values come from the
- * autotuner cache: `{16, 32, 64, 128, 256}` are the compiled-in
- * candidates; other values fall back to the default. Adding a
- * candidate = add a `case` in `rsl_matvec_q4_k_packed_f32_usm` in
- * cpp/rsl_kernels.cpp AND recompile (adds one SPIR-V variant). */
 // PrismML PTQ1_0 (Bonsai ternary, 28 B / 128 weights) packed matvec.
 // K must be a multiple of 128.
 void rsl_matvec_ptq1_0_packed_f32_usm(rsl_stream* s,
@@ -620,71 +576,6 @@ void rsl_hadamard_forward_usm(rsl_stream* s,
                               float* out_usm,
                               int n_elems, int block);
 
-void rsl_matvec_q4_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K, int lws);
-
-/* USM-resident Q5_K_M weight × F32 activation matvec — packed GGUF
- * layout. Same super-block-of-256 layout as Q4_K_M plus an extra
- * 32-byte `qh` ("q high") section that supplies the 5th bit per
- * weight, giving 176 bytes per super-block:
- *
- *   bytes [0..2)   d:      f16 super-block scale
- *   bytes [2..4)   dmin:   f16 super-block min
- *   bytes [4..16)  scales[12]: 8 packed 6-bit scales + 8 packed
- *                              6-bit mins (same encoding as Q4_K_M)
- *   bytes [16..48) qh[32]: high-bit stream — bit `2*group` of
- *                          qh[l] is the 5th bit of the low-nibble
- *                          weight; bit `2*group+1` is for the
- *                          high-nibble weight
- *   bytes [48..176) qs[128]: 4-bit packed low nibbles
- *
- * Each weight is reconstructed as `qs_nibble | (qh_bit << 4)`, in
- * [0, 31]; dequant is `d * sc_sub * 5bit - dmin * mn_sub`.
- *
- * `w_bytes_usm` size = `M * (K/256) * 176` bytes. `K` must be a
- * multiple of 256. One work-item per output row. */
-void rsl_matvec_q5_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K, int lws);
-
-/* USM-resident Q6_K weight × F32 activation matvec — packed GGUF
- * super-block layout. 210 bytes per 256-weight super-block:
- *
- *   bytes [0..128)    ql[128]: 4-bit low nibbles (2 per byte)
- *   bytes [128..192)  qh[64]:  2-bit high bits packed 4 weights
- *                              per byte
- *   bytes [192..208)  scales[16]: per-sub-block i8 scales (8 sub-
- *                              blocks per super-block, 2 halves)
- *   bytes [208..210)  d:        f16 super-block scale
- *
- * Reconstructs each 6-bit weight as
- *   ((ql_nibble | (qh_bits << 4)) - 32) — signed [-32, 31].
- *
- * Mostly used as the LM head's storage in Q4_K_M variant GGUFs
- * (the body of the model is Q4_K but the LM head is Q6_K for
- * output-precision reasons). Without this kernel, those huge LM
- * head matvecs run on CPU, costing ~1/3 of decode time on a 1.5B
- * coding model. */
-void rsl_matvec_q6_k_packed_f32_usm(rsl_stream* s,
-                                    const void* w_bytes_usm,
-                                    const float* x_usm,
-                                    float* out_usm,
-                                    int M, int K, int lws);
-
-/* F4: USM-resident IQ4_NL weight × F32 activation matvec. 18 bytes
- * per 32-weight block (f16 d, 16-byte nibble qs). Each nibble
- * indexes a 16-entry signed codebook (KVALUES_IQ4XS). Mirrors the
- * CPU scalar reference at `kernels-cpu::matvec_iq4_nl_w_f32_a`. */
-void rsl_matvec_iq4_nl_packed_f32_usm(rsl_stream* s,
-                                      const void* w_bytes_usm,
-                                      const float* x_usm,
-                                      float* out_usm,
-                                      int M, int K, int lws);
 
 /* GPU offload of IQ1_S codebook search. Inputs:
  *   targets:    [n_chunks * 8] f32 USM (each 8-element chunk independently searched)
@@ -885,145 +776,7 @@ void rsl_iq_search_4elt_paired_signed(rsl_stream* s,
                                        float* out_grid_norm_sq,
                                        int n_chunks);
 
-/* F4: USM-resident IQ4_XS weight × F32 activation matvec. 136 bytes
- * per 256-weight super-block: f16 d + u16 scales_h + 4 bytes
- * scales_l + 128 bytes of 4-bit nibbles. Eight sub-blocks of 32
- * weights each carry a 6-bit signed scale (low 4 bits in scales_l,
- * high 2 in scales_h, biased -32). Same codebook as IQ4_NL. */
-void rsl_matvec_iq4_xs_packed_f32_usm(rsl_stream* s,
-                                      const void* w_bytes_usm,
-                                      const float* x_usm,
-                                      float* out_usm,
-                                      int M, int K, int lws);
 
-/* F4 inference: IQ1_S packed matvec. 50 bytes per 256-weight super-
- * block (f16 d + 32-byte qs + 16-byte qh encoding per-sub-block
- * scale + delta sign + 11-bit grid index per chunk). Mirrors
- * `kernels-cpu::matvec_iq1_s_w_f32_a_scalar`. Required for IQ1_S
- * model inference to run on GPU instead of falling back to CPU
- * (the format the user's APEX-nano-quantized model leans on for
- * the expert FFN tensors). */
-void rsl_matvec_iq1_s_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K, int lws);
-
-/* IQ2_XXS single-row packed-USM matvec: 66 bytes per 256-weight
- * super-block (f16 d + 64-byte qs, sub-block scale in aux1's top
- * nibble, 4 × 7-bit sign-table indices in aux1's low 28 bits,
- * 4 × 8-bit grid indices in aux0). Mirrors
- * `kernels-cpu::matvec_iq2_xxs_w_f32_a_scalar` byte-for-byte;
- * the parity gate in `kernels-cpu::tests::iq2_xxs_sycl_arithmetic_
- * matches_cpu_reference` pins both. Required for IQ2_XXS model
- * inference to run on GPU instead of falling back to CPU. */
-void rsl_matvec_iq2_xxs_packed_f32_usm(rsl_stream* s,
-                                       const void* w_bytes_usm,
-                                       const float* x_usm,
-                                       float* out_usm,
-                                       int M, int K, int lws);
-
-/* IQ1_M single-row packed-USM matvec: 56 bytes per 256-weight
- * super-block (32-byte qs + 16-byte qh + 8-byte scales). f16 d is
- * reassembled from nibbles across all four scale words; each
- * sub-block has dl1/dl2 3-bit scales + per-lane sign-flip via qh
- * bits 0x08/0x80; reuses the IQ1S 2048-entry codebook. Mirrors
- * `kernels-cpu::matvec_iq1_m_w_f32_a_scalar` byte-for-byte. */
-void rsl_matvec_iq1_m_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K, int lws);
-
-/* IQ2_XS single-row packed-USM matvec: 74 bytes per 256-weight
- * super-block (f16 d + 32 × u16 qs words + 8-byte scales). Each
- * qs word packs a 9-bit grid index (into the 512-entry IQ2XS
- * codebook) + 7-bit sign-table index. Each scale byte holds two
- * 4-bit sub-block scales. Mirrors
- * `kernels-cpu::matvec_iq2_xs_w_f32_a_scalar` byte-for-byte. */
-void rsl_matvec_iq2_xs_packed_f32_usm(rsl_stream* s,
-                                      const void* w_bytes_usm,
-                                      const float* x_usm,
-                                      float* out_usm,
-                                      int M, int K, int lws);
-
-/* IQ2_S single-row packed-USM matvec: 82 bytes per 256-weight
- * super-block (f16 d + 32-byte qs_lo + 32-byte signs + 8-byte qh
- * + 8-byte scales). 10-bit grid index per chunk into the 1024-
- * entry IQ2S codebook; sign mask stored directly per chunk
- * (no KSIGNS lookup). Mirrors
- * `kernels-cpu::matvec_iq2_s_w_f32_a_scalar` byte-for-byte. */
-void rsl_matvec_iq2_s_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K, int lws);
-
-/* IQ3_XXS single-row packed-USM matvec: 98 bytes per 256-weight
- * super-block (f16 d + 64-byte qs_grid + 32-byte qs_sas).
- * `qs_grid` is 64 × u8 indices into the 256-entry IQ3XXS
- * codebook (each entry is u32 = 4 packed u8 grid coords).
- * `qs_sas` packs four 7-bit sign-table indices + 4-bit sub-block
- * scale shift in each u32 word. Each 8-weight chunk uses two
- * grid lookups (low-4 and high-4 weights, signs split via
- * KMASK[0..4] vs KMASK[4..8]). Mirrors
- * `kernels-cpu::matvec_iq3_xxs_w_f32_a_scalar` byte-for-byte. */
-void rsl_matvec_iq3_xxs_packed_f32_usm(rsl_stream* s,
-                                       const void* w_bytes_usm,
-                                       const float* x_usm,
-                                       float* out_usm,
-                                       int M, int K, int lws);
-
-/* IQ3_S single-row packed-USM matvec: 110 bytes per 256-weight
- * super-block (f16 d + 64-byte qs + 8-byte qh + 32-byte signs +
- * 4-byte scales). 9-bit grid index per chunk (low 8 from qs,
- * high 1 from qh's odd/even bit-pair trick) into the 512-entry
- * IQ3S codebook. Signs stored inline per chunk. Sub-block scales
- * packed as two 4-bit nibbles per scale byte (4 bytes → 8 nibbles).
- * Mirrors `kernels-cpu::matvec_iq3_s_w_f32_a_scalar` byte-for-byte. */
-void rsl_matvec_iq3_s_packed_f32_usm(rsl_stream* s,
-                                     const void* w_bytes_usm,
-                                     const float* x_usm,
-                                     float* out_usm,
-                                     int M, int K, int lws);
-
-/* F4 follow-up: batched IQ4_NL packed matvec — N input rows in one
- * kernel launch. Same per-cell math as the single-row variant; lifts
- * IQ4_NL prefill off the CPU fallback path. See top of file for
- * batched I/O layout conventions. */
-void rsl_matvec_iq4_nl_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N, int lws);
-
-/* Batched Q4_0 packed matvec — N input rows in one launch; the prefill twin of
- * rsl_matvec_q4_0_packed_f32_usm. Lifts Q4_0 prefill off the CPU fallback. */
-void rsl_matvec_q4_0_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N, int lws);
-
-/* Batched twins of the remaining CPU-parity + MX packed matvecs — N input rows
- * in one launch; the prefill twins of rsl_matvec_<fmt>_packed_f32_usm. Lift
- * Q5_0/Q4_1/Q5_1/Q2_K/Q3_K/Q8_K/PQ2_0/MXFP4/MXFP6/MXFP8 prefill off the CPU
- * fallback. Same per-cell math as the single-row variants. */
-void rsl_matvec_q5_0_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                            const float* x_usm, float* out_usm,
-                                            int M, int K, int N, int lws);
-void rsl_matvec_q4_1_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                            const float* x_usm, float* out_usm,
-                                            int M, int K, int N, int lws);
-void rsl_matvec_q5_1_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                            const float* x_usm, float* out_usm,
-                                            int M, int K, int N, int lws);
-void rsl_matvec_q2_k_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                            const float* x_usm, float* out_usm,
-                                            int M, int K, int N, int lws);
-void rsl_matvec_q3_k_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                            const float* x_usm, float* out_usm,
-                                            int M, int K, int N, int lws);
 void rsl_matvec_q8_k_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
                                             const float* x_usm, float* out_usm,
                                             int M, int K, int N, int lws);
@@ -1040,49 +793,6 @@ void rsl_matvec_mxfp8_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_
                                              const float* x_usm, float* out_usm,
                                              int M, int K, int N, int lws);
 
-/* F4 follow-up: batched IQ4_XS packed matvec — N input rows in one
- * kernel launch. Same per-cell math as the single-row variant; lifts
- * IQ4_XS prefill off the CPU fallback path. */
-void rsl_matvec_iq4_xs_packed_f32_batched_usm(rsl_stream* s,
-                                              const void* w_bytes_usm,
-                                              const float* x_usm,
-                                              float* out_usm,
-                                              int M, int K, int N, int lws);
-
-/* Batched USM packed matvecs — one kernel launch covering N input
- * rows instead of N serial single-row launches. Inputs are contiguous
- * row-major:
- *   x_usm:   [N, K] f32      x[n, k] = x_usm[n*K + k]
- *   out_usm: [N, M] f32      out[n, m] = out_usm[n*M + m]
- *   out[n, m] = sum_k W[m, k] * x[n, k]
- *
- * Used by the engine's prefill path to amortize per-launch overhead
- * across the (typically 32-512) tokens in a prefill batch. For N=1
- * the single-row variants are still preferred since they save the
- * outer N loop's bounds-check overhead in the kernel. */
-void rsl_matvec_q8_0_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N, int lws);
-
-void rsl_matvec_q4_k_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N, int lws);
-
-void rsl_matvec_q5_k_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N, int lws);
-
-void rsl_matvec_q6_k_packed_f32_batched_usm(rsl_stream* s,
-                                            const void* w_bytes_usm,
-                                            const float* x_usm,
-                                            float* out_usm,
-                                            int M, int K, int N, int lws);
 
 /* ============================================================
  * Level Zero host-memory import
@@ -1177,27 +887,6 @@ void rsl_sample_argmax(rsl_stream* s,
  * `extern "C"` definitions in cpp/rsl_kernels.cpp exactly.
  * ============================================================ */
 
-/* CPU-parity packed matvecs (mirror the CPU scalar references in
- * rustllama-kernels-cpu). `out[m] = W[m, :] · x[:]`, one work-item per
- * output row. Legacy formats use 32-weight blocks; K-quants + PQ2_0 use
- * their native block size. Same `lws` candidate set {16,32,64,128,256}
- * as the other packed matvecs (0 = default). Byte layouts:
- *   Q4_0:  18 B / 32   (f16 d + 16 nibble bytes; weight = d*(nib-8))
- *   Q5_0:  22 B / 32   (f16 d + u32 qh + 16 nibbles; 5-bit signed -16)
- *   Q4_1:  20 B / 32   (f16 d + f16 min + 16 nibbles; d*nib + min)
- *   Q5_1:  24 B / 32   (f16 d + f16 min + u32 qh + 16 nibbles)
- *   Q2_K:  84 B / 256  (16 scale bytes + 64 qs + f16 d + f16 dmin)
- *   Q3_K: 110 B / 256  (32 hmask + 64 qs + 12 scales + f16 d)
- *   Q8_K: 292 B / 256  (f32 d + 256 i8 + 16 i16 bsums; d is F32)
- *   PQ2_0: 34 B / 128  (f16 d + 32 packed 2-bit; weight = d*(code-1))
- *   MXFP4: 17 B / 32   (16 nibble-pair bytes E2M1 + E8M0 scale)
- *   MXFP6: 25 B / 32   (24-byte LE E3M2 6-bit bitstream + E8M0 scale)
- *   MXFP8: 33 B / 32   (32 E4M3 bytes + E8M0 scale)
- * The three MX* formats are OCP Microscaling: weight = scale * decode(code)
- * where scale is a power-of-two E8M0 byte. Mirror dequant_mxfp4/6/8. */
-void rsl_matvec_q4_0_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
-                                    const float* x_usm, float* out_usm,
-                                    int M, int K, int lws);
 void rsl_matvec_mxfp4_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
                                      const float* x_usm, float* out_usm,
                                      int M, int K, int lws);
@@ -1207,21 +896,6 @@ void rsl_matvec_mxfp6_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
 void rsl_matvec_mxfp8_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
                                      const float* x_usm, float* out_usm,
                                      int M, int K, int lws);
-void rsl_matvec_q5_0_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
-                                    const float* x_usm, float* out_usm,
-                                    int M, int K, int lws);
-void rsl_matvec_q4_1_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
-                                    const float* x_usm, float* out_usm,
-                                    int M, int K, int lws);
-void rsl_matvec_q5_1_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
-                                    const float* x_usm, float* out_usm,
-                                    int M, int K, int lws);
-void rsl_matvec_q2_k_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
-                                    const float* x_usm, float* out_usm,
-                                    int M, int K, int lws);
-void rsl_matvec_q3_k_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
-                                    const float* x_usm, float* out_usm,
-                                    int M, int K, int lws);
 void rsl_matvec_q8_k_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
                                     const float* x_usm, float* out_usm,
                                     int M, int K, int lws);
@@ -1229,29 +903,6 @@ void rsl_matvec_pq2_0_packed_f32_usm(rsl_stream* s, const void* w_bytes_usm,
                                      const float* x_usm, float* out_usm,
                                      int M, int K, int lws);
 
-/* Batched IQ packed matvecs — N contiguous input rows per launch.
- * See the batched I/O layout note earlier in this header. */
-void rsl_matvec_iq1_s_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                             const float* x_usm, float* out_usm,
-                                             int M, int K, int N, int lws);
-void rsl_matvec_iq2_xxs_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                               const float* x_usm, float* out_usm,
-                                               int M, int K, int N, int lws);
-void rsl_matvec_iq1_m_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                             const float* x_usm, float* out_usm,
-                                             int M, int K, int N, int lws);
-void rsl_matvec_iq2_xs_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                              const float* x_usm, float* out_usm,
-                                              int M, int K, int N, int lws);
-void rsl_matvec_iq2_s_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                             const float* x_usm, float* out_usm,
-                                             int M, int K, int N, int lws);
-void rsl_matvec_iq3_xxs_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                               const float* x_usm, float* out_usm,
-                                               int M, int K, int N, int lws);
-void rsl_matvec_iq3_s_packed_f32_batched_usm(rsl_stream* s, const void* w_bytes_usm,
-                                             const float* x_usm, float* out_usm,
-                                             int M, int K, int N, int lws);
 
 /* Fused "add residual + RMSNorm" — F32 variant of rsl_add_rmsnorm_usm.
  *   hidden[i] = hidden[i] + branch[i]; y_norm[i] = rmsnorm(hidden)[i]*w[i] */
@@ -1308,40 +959,8 @@ void rsl_encode_q3_k_blocks_usm(rsl_stream* s, const float* src_usm, uint8_t* ds
 void rsl_encode_q4_k_blocks_usm(rsl_stream* s, const float* src_usm, uint8_t* dst_usm, int n_blocks);
 void rsl_encode_q5_k_blocks_usm(rsl_stream* s, const float* src_usm, uint8_t* dst_usm, int n_blocks);
 
-/* H4: gate+up FUSED matvec — one launch computes both gate_out[m] and
- * up_out[m] against the shared x_usm row. Per packed-quant dtype. */
-void rsl_matvec_q4_k_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_q8_0_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_q5_k_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_q6_k_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq4_nl_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq4_xs_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq1_s_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq2_xxs_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq1_m_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq2_xs_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq2_s_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq3_xxs_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
-void rsl_matvec_iq3_s_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
 void rsl_matvec_ptq1_0_gate_up_fused_usm(rsl_stream* s, const void* gate_w_bytes_usm, const void* up_w_bytes_usm, const float* x_usm, float* gate_out_usm, float* up_out_usm, int M, int K, int lws);
 
-/* H6: fused matvec + residual-add + RMSNorm (post-attn norm site). One
- * workgroup per token; hidden_usm is read+written, y_norm_usm receives
- * the normalized+scaled output. Per packed-quant dtype. */
-void rsl_matvec_q4_k_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_q8_0_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_q5_k_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_q6_k_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq4_nl_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq4_xs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq1_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq1_m_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq2_xxs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq2_xs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq2_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq3_xxs_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_iq3_s_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
-void rsl_matvec_ptq1_0_add_rmsnorm_usm(rsl_stream* s, const void* w_bytes_usm, const float* attn_usm, float* hidden_usm, const float* w_norm_usm, float* y_norm_usm, int M, int K, float eps, int lws);
 
 /* G5: K-quant → F32 dequant kernels (USM-in / USM-out). One work-item
  * per 256-element super-block. `bytes_usm` and `out_usm` are caller-
@@ -1449,6 +1068,15 @@ int rsl_prefill_block_fetch_hidden(rsl_stream* s, float* hidden, long long n_ele
 /* One prefill-block GEMM for weight code `kind` (the block's codes), for the probes:
  * out[n*M + m] = sum_k W[m, k] * x[n*K + k] on the tiled f32 GEMM (w8a8 = 0) or the
  * int8 path (w8a8 = 1), `iters` times, then a wait. 1 = done, 0 = declined. */
+/* The block formats' matvec / GEMM for the host dispatch, one entry for every block code
+ * (RSL_FMT_*). flags: bit 0 = out += the product; bits 1..2 = the gate + up pair's glu
+ * (1 silu, 2 gelu; the product into out); bit 3 = int8 activations (W8A8); bit 4 = wait.
+ * Returns 1 = queued, 0 = declined (nothing queued). */
+int rsl_block_mv_usm(rsl_stream* s, int kind, const void* w, const void* w1, const float* x,
+                     float* out, float* o1, int M, int K, int flags);
+int rsl_block_mm_usm(rsl_stream* s, int kind, const void* w, const float* x, float* out, int M,
+                     int K, int N, int flags);
+
 int rsl_block_gemm_probe_usm(rsl_stream* s, int kind, const void* w_usm, const float* x_usm,
                              float* out_usm, int M, int K, int N, int w8a8, int iters);
 

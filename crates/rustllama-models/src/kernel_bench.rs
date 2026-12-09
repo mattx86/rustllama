@@ -63,6 +63,7 @@ const FORMATS: &[(&str, G, Dtype)] = &[
     ("iq1_s", G::IQ1_S, Dtype::IQ1_SRaw),
     ("iq1_m", G::IQ1_M, Dtype::IQ1_MRaw),
     ("mxfp4", G::Mxfp4, Dtype::Mxfp4Raw),
+    ("mxfp4g", G::Mxfp4Ggml, Dtype::Mxfp4GgmlRaw),
     ("nvfp4", G::Nvfp4, Dtype::Nvfp4Raw),
     ("nvfp4g", G::Nvfp4Ggml, Dtype::Nvfp4GgmlRaw),
 ];
@@ -147,6 +148,19 @@ fn weight_tensor(name: &str, ty: G, dtype: Dtype, m: usize, k: usize) -> Tensor 
             for sc in &mut blk[..4] {
                 *sc = 0x20 + (*sc & 0x1F);
             }
+        }
+    } else if ty == G::Mxfp4Ggml {
+        // Type 39 (17 bytes a 32: an E8M0 scale, then 16 code bytes), as stored — no encoder
+        // writes it: random codes under scales of 2^-7 .. 1.
+        let mut s = seed | 1;
+        for blk in bytes.chunks_exact_mut(17) {
+            for b in blk.iter_mut() {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (s >> 56) as u8;
+            }
+            blk[0] = 120 + (blk[0] & 7);
         }
     } else {
         let src = synth_f32(m * k, seed);

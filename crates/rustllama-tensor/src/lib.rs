@@ -337,6 +337,12 @@ pub enum Dtype {
     /// ±1.5, ±2, ±3, ±4, ±6}. Shares NVFP4's E2M1 element codebook but
     /// with a power-of-two (E8M0) block scale instead of NVFP4's E4M3.
     Mxfp4Raw,
+    /// MXFP4 as GGUF type 39 stores it (gpt-oss), kept as stored: 17 bytes per 32 weights,
+    /// the E8M0 scale FIRST, then 16 bytes whose low nibbles are elements 0..15 and high
+    /// nibbles 16..31 (IQ4_NL's nibble order; [`Self::Mxfp4Raw`] interleaves them and puts the
+    /// scale last). The CPU and CUDA kernels read it in place, so a zero-copy tensor stays a
+    /// view of the mapping; it is re-laid into `Mxfp4Raw` where another backend runs it.
+    Mxfp4GgmlRaw,
     /// MXFP6 (OCP Microscaling, E3M2 variant) with raw GGUF block
     /// bytes preserved. 25 bytes per 32 weights (6.25 bpw): 24 bytes
     /// of 6-bit E3M2 float codes (1 sign / 3 exp / 2 mantissa, bit-
@@ -447,6 +453,7 @@ impl Dtype {
                 | Self::PQ2_0Raw
                 | Self::PTQ1_0Raw
                 | Self::Mxfp4Raw
+                | Self::Mxfp4GgmlRaw
                 | Self::Mxfp6Raw
                 | Self::Mxfp8Raw
                 | Self::Fp8Raw
@@ -515,7 +522,7 @@ impl Dtype {
             // OCP Microscaling: 32 elems/block + 1 E8M0 scale byte.
             // MXFP4 = 16 nibble bytes + 1 = 17; MXFP6(E3M2) = 24 + 1 =
             // 25; MXFP8(E4M3) = 32 + 1 = 33.
-            Self::Mxfp4Raw => blocks(n_elements, 32) * 17,
+            Self::Mxfp4Raw | Self::Mxfp4GgmlRaw => blocks(n_elements, 32) * 17,
             Self::Mxfp6Raw => blocks(n_elements, 32) * 25,
             Self::Mxfp8Raw => blocks(n_elements, 32) * 33,
             // FP8 (E4M3, per-tensor scale): 1 byte per element, the
@@ -1510,6 +1517,7 @@ pub fn raw_passthrough_source(target: Dtype) -> Option<GgmlType> {
         Dtype::Nvfp4GgmlRaw => GgmlType::Nvfp4Ggml,
         Dtype::Q2_0Raw => GgmlType::Q2_0,
         Dtype::Mxfp4Raw => GgmlType::Mxfp4,
+        Dtype::Mxfp4GgmlRaw => GgmlType::Mxfp4Ggml,
         Dtype::Mxfp6Raw => GgmlType::Mxfp6,
         Dtype::Mxfp8Raw => GgmlType::Mxfp8,
         Dtype::Fp8Raw => GgmlType::Fp8,
@@ -1730,8 +1738,8 @@ fn load_tensor_bytes(
         GgmlType::Mxfp4Ggml => {
             // Upstream ggml MXFP4 (gpt-oss). This dequant-to-f32 path is
             // only hit when a (tiny) id-39 tensor is force-converted to
-            // F16/F32 at load; big tensors stay quantized and take the
-            // lossless byte-repack into Mxfp4Raw in Stage 2 below.
+            // F16/F32 at load; big tensors stay quantized: as stored
+            // (Mxfp4GgmlRaw) or losslessly re-laid into Mxfp4Raw below.
             let mut out = vec![0f32; n_elements];
             dequant::dequant_mxfp4_ggml(src, &mut out);
             out
@@ -2019,6 +2027,15 @@ fn load_tensor_bytes(
                 info.dtype,
                 GgmlType::PTQ1_0,
                 "Dtype::PTQ1_0Raw requires source dtype PTQ1_0, got {:?}",
+                info.dtype
+            );
+            src.to_vec()
+        }
+        Dtype::Mxfp4GgmlRaw => {
+            assert_eq!(
+                info.dtype,
+                GgmlType::Mxfp4Ggml,
+                "Dtype::Mxfp4GgmlRaw requires source dtype Mxfp4Ggml, got {:?}",
                 info.dtype
             );
             src.to_vec()

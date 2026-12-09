@@ -52,6 +52,9 @@ pub enum PackedKind {
     Mxfp4,
     Mxfp6,
     Mxfp8,
+    // GGUF type 39 MXFP4 as stored: 17-byte blocks of 32 (the E8M0 scale, then IQ4_NL's
+    // nibble order)
+    Mxfp4Ggml,
     // 3-bit K-quant
     Q3_K,
     // PrismML Bonsai 2-bit
@@ -65,7 +68,7 @@ impl PackedKind {
         match self {
             Nvfp4 => 16,
             Nvfp4Ggml => 64,
-            Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4_Nl | Mxfp4 | Mxfp6 | Mxfp8 => 32,
+            Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4_Nl | Mxfp4 | Mxfp4Ggml | Mxfp6 | Mxfp8 => 32,
             Ptq1_0 | Pq2_0 => 128,
             Q4_K | Q6_K | Q5_K | Q2_K | Q8_K | Q3_K | Iq4_Xs | Iq2_Xxs | Iq2_Xs | Iq2_S
             | Iq3_Xxs | Iq3_S | Iq1_S | Iq1_M => 256,
@@ -98,7 +101,7 @@ impl PackedKind {
             Iq1_M => (k / 256) * 56,
             Nvfp4 => (k / 16) * 9,
             Nvfp4Ggml => (k / 64) * 36,
-            Mxfp4 => (k / 32) * 17,
+            Mxfp4 | Mxfp4Ggml => (k / 32) * 17,
             Mxfp6 => (k / 32) * 25,
             Mxfp8 => (k / 32) * 33,
             Q3_K => (k / 256) * 110,
