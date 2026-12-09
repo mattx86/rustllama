@@ -1230,6 +1230,17 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    fn rsl_mlx_bench_mm(
+        s: *mut RslMlxStreamRaw,
+        code: c_int,
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+        iters: c_int,
+    ) -> core::ffi::c_longlong;
 
     // The hybrid forward's ops (mlx/rsl_mlx_hyb.metal + the base kernels). See [`hyb`].
     fn rsl_mlx_hyb_available(s: *mut RslMlxStreamRaw) -> c_int;
@@ -2005,6 +2016,13 @@ pub const FAST_FORMATS: [(&str, MlxPackedKind); 4] = [
 /// The fast-kernel format index of `kind` (see [`FAST_FORMATS`]), `None` without one.
 pub fn fast_format(kind: MlxPackedKind) -> Option<usize> {
     FAST_FORMATS.iter().position(|&(_, k)| k == kind)
+}
+
+/// Block-format code (rustllama-kernels-common's `BlockFmt`, what the device blocks and
+/// [`MlxMatvecCache::bench_mm`] take) of fast format `i`.
+pub fn fast_block_code(i: usize) -> i32 {
+    use rustllama_kernels_common::BlockFmt as B;
+    [B::Q4K, B::Q6K, B::Q8_0, B::Q4_0][i] as i32
 }
 
 /// Mask bit of format `i`'s decode matvec.
@@ -3976,6 +3994,63 @@ impl MlxMatvecCache {
             return None;
         }
         Some(rc == 0 && consume_error_count() == 0)
+    }
+
+    /// Microseconds per call of `y[N, M] = W . x^T` for block-format `code` (rustllama-kernels-
+    /// common's `BlockFmt`), timed on the GPU: `iters` dispatches back to back in one command
+    /// buffer, encoded as the forward pass encodes them under the current fast mask, after
+    /// one warm-up buffer. The kernel alone — `matvec_packed`'s host round trip costs ~0.3 ms
+    /// a call on an M4, longer than a decode matvec. `x` holds `n * k` values; `None` where
+    /// the call was not encoded (format, shape, pipeline, budget) or the GPU failed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bench_mm(
+        &mut self,
+        code: i32,
+        weight_key: usize,
+        w_bytes: &[u8],
+        x: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        iters: usize,
+    ) -> Option<f64> {
+        if x.len() < n * k || iters == 0 {
+            return None;
+        }
+        let w = self.weight_device_ptr(weight_key, w_bytes)?;
+        let mut xb = RawDevBuf::alloc(&self.stream, n * k * 4)?;
+        let yb = RawDevBuf::alloc(&self.stream, n * m * 4)?;
+        // SAFETY: f32 -> bytes view of a live slice.
+        let xbytes = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, n * k * 4) };
+        if !xb.upload(xbytes) {
+            return None;
+        }
+        let run = |it: usize| {
+            // SAFETY: w / x / y are live device buffers on this cache's stream sized for (M,
+            // K, N); the call waits before returning.
+            unsafe {
+                rsl_mlx_bench_mm(
+                    self.stream.raw(),
+                    code as c_int,
+                    w,
+                    xb.ptr as *const f32,
+                    yb.ptr as *mut f32,
+                    m as c_int,
+                    k as c_int,
+                    n as c_int,
+                    it as c_int,
+                )
+            }
+        };
+        if run(1) <= 0 {
+            consume_error_count();
+            return None;
+        }
+        let ns = run(iters);
+        if consume_error_count() != 0 || ns <= 0 {
+            return None;
+        }
+        Some(ns as f64 / 1e3 / iters as f64)
     }
 
     pub fn resident_bytes(&self) -> usize {

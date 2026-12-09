@@ -12,6 +12,7 @@
 /// does with them, 8 values per instruction where the CPU has F16C.
 pub fn f16_bytes_to_f32(src: &[u8], out: &mut [f32]) {
     assert_eq!(src.len(), out.len() * 2);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     {

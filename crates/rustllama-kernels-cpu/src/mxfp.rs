@@ -174,6 +174,7 @@ unsafe fn matvec_mxfp4_w_f32_a_neon(
 }
 
 /// Scalar reference for the MXFP4 matvec — also the non-x86 fallback.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_mxfp4_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     let bpr = k / MXFP4_BLOCK_ELEMS;
     for i in 0..m {
@@ -328,6 +329,7 @@ pub fn matvec_mxfp6_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
 }
 
 /// Scalar reference for the MXFP6 matvec — also the non-x86 fallback.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_mxfp6_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     let bpr = k / MXFP6_BLOCK_ELEMS;
     for i in 0..m {
@@ -436,6 +438,7 @@ pub fn matvec_mxfp8_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
 }
 
 /// Scalar reference for the MXFP8 matvec — also the non-x86 fallback.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_mxfp8_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     let bpr = k / MXFP8_BLOCK_ELEMS;
     for i in 0..m {

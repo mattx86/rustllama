@@ -2461,14 +2461,40 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   block format the base matvec library has (codes 0..18, `mlx_block_weight_kind`), q/k/v
   biases and the Qwen3 q / k head norms (bias -> head norm -> RoPE, the host order); its
   probe runs a llama-style and a Qwen-style (biases + head norms, mixed Q4_K / Q4_0 / Q6_K
-  / Q8_0) layer. Validated on an Apple M4 (10 cores, 16 GB): every Metal kernel family
-  passes `doctor --metal-parity`; on the M4 the Q8_0 / Q4_0 fast matvecs measured 0.97x /
-  0.98x of the base kernel and stay off. TRIED AND REMOVED: a 64-token GEMM tile (3x slower
-  on the M4 than the 32-token one).
+  / Q8_0) layer. The speed half of each probe is GPU time (`MlxMatvecCache::bench_mm`,
+  `rsl_mlx_bench_mm`: the launches back to back in one command buffer, timed by its GPU
+  timestamps) — timed through `matvec_packed`, a call's ~0.3 ms host round trip outweighed a
+  decode matvec; the decode matvec is summed over six shapes (K 1024..4096 and a 32K-row
+  head: the base kernel's speed moves with K), the per-shape times in the detail. Validated
+  on an Apple M4 (10 cores, 16 GB): every Metal kernel family passes `doctor
+  --metal-parity`. GPU time there: Q4_K / Q6_K fast matvecs 4.6x / 5.8x the base kernel,
+  the GEMMs 7-27x (2.0-2.3 TFLOPS at 2048x4096x512); the base Q8_0 / Q4_0 matvecs already
+  stream ~105 GB/s (of ~120), their fast ones 0.97x / 0.88x and off. TRIED AND REMOVED: a
+  64-token GEMM tile — 4 simdgroups as 2 x 2 of 32 rows x 32 tokens, 16 MMAs for 8 fragment
+  loads — at ~550 GFLOPS whether its weight tile was f32, half widened to f32 fragments
+  (`thread_elements`), or half times f32 fragments (mixed-type MMA), against 2.2 TFLOPS of
+  the 32-token kernel; half x half (activations rounded too) was 13% faster but saturated
+  an FFN input (LLM outlier channels pass half's range: the prefill-block probe's cos
+  -0.62).
 - **Metal device-resident blocks** (`rsl_mlx.mm`). DECODE CHAIN: consecutive dense layers'
-  decode blocks encode into ONE command buffer a token, committed once
-  (`mlx_decode_chain_drain`, like the SYCL chain); `RUSTLLAMA_MLX_BLOCK_CHAIN=0` commits and
-  waits every layer. Within a block the stages run on a CONCURRENT encoder with buffer-scope
+  decode blocks encode without a wait, the residual in the stream's chain buffer, and
+  `mlx_decode_chain_drain` waits once a token (like the SYCL chain);
+  `RUSTLLAMA_MLX_BLOCK_CHAIN=0` commits and waits every layer. The chain's command buffer is
+  COMMITTED after its first layer and then every `RUSTLLAMA_MLX_CHAIN_COMMIT` layers (default
+  4; 0 = once, at the drain), so the GPU runs the first layers while the host encodes the
+  rest — one buffer a token left the GPU idle through all 28 layers' encoding. A block's slab
+  (its activations and the norm / RoPE / bias copies) is kept a CHAIN POSITION
+  (`mlx_block_slab`), reused next token after the drain's wait — it was a fresh shared buffer
+  every layer and token. The q / k / v biases, head norms, RoPE and mirror writes are ONE
+  launch, the prefill block's post at one row (`RUSTLLAMA_MLX_DECODE_POST=0`: up to nine
+  launches and three barriers), and a chained layer's FFN output is added into the residual
+  by the NEXT layer's first norm (add + RMSNorm, one launch; the drain adds the last;
+  `RUSTLLAMA_MLX_DEFER_ADD=0`). Qwen3-0.6B Q8_0 on the M4, decode at depth 512: ~100 ->
+  105.6 (slab pool) -> 109.5 tok/s (commits); at depth ~16: 119.7 -> 121.1 (post + deferred
+  add; llama.cpp tg64 129.6). Without any barrier (`RSL_MLX_NOBAR=1`, WRONG output, a timing
+  probe) it ran 134: the eleven barriers a layer cost ~0.8 ms a token; `RSL_MLX_PROF=1`
+  prints the chain's wall / encode / GPU time (encoding all 28 layers ~0.27 ms). Within a
+  block the stages run on a CONCURRENT encoder with buffer-scope
   memory barriers between dependent stages (`RUSTLLAMA_MLX_CONCURRENT=0` = serial encoders).
   Decode attention is split-KV (~64 positions a split, a combine pass; head widths 64 / 128 /
   256, group <= 8; `RUSTLLAMA_MLX_DECODE_SPLIT=0` the one-pass kernel). Prefill attention runs
@@ -2490,7 +2516,7 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   perf A/B; `RUSTLLAMA_MLX_PREFILL_BLOCK=0|1`. `RSL_MLX_PROF=1` prints each block's encode and
   GPU time. Qwen3-0.6B Q8_0 on the M4 (`--no-head`): pp512 456 ms (per-op) -> 354 (tiled
   attention) -> 246 (prefill block; llama.cpp ~169); the block is GPU-bound (8.5 of ~8.9 ms a
-  layer), its f32 simdgroup GEMMs at ~2.1 TFLOPS. Decode ~98-100 tok/s (llama.cpp 129.6).
+  layer), its f32 simdgroup GEMMs at ~2.1 TFLOPS.
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
   on a CUDA box automatically promotes its hottest experts (usage-ranked from the
   per-model sidecar) into the GPU's device (managed) memory at load so they run

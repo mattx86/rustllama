@@ -155,6 +155,7 @@ EXPORTS
     rsl_mlx_fast_get_mask
     rsl_mlx_fast_available
     rsl_mlx_fast_matvec
+    rsl_mlx_bench_mm
 
     ; The hybrid (qwen35) device forward (rsl_mlx_hyb.metal + the base kernels)
     rsl_mlx_hyb_available

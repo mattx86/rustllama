@@ -235,6 +235,7 @@ pub fn l2norm_f32_inplace(x: &mut [f32], eps: f32) {
 }
 
 /// Scalar fallback / parity reference for [`l2norm_f32_inplace`].
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn l2norm_f32_inplace_scalar(x: &mut [f32], eps: f32) {
     let mut sum_sq = 0.0f32;
     for &v in x.iter() {
@@ -513,6 +514,7 @@ pub fn delta_rule_step_f32_with_scratch(
 /// Scalar fallback / parity reference for
 /// [`delta_rule_step_f32_with_scratch`].
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn delta_rule_step_f32_with_scratch_scalar(
     q: &[f32],
     k: &[f32],

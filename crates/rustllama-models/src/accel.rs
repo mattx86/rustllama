@@ -9597,12 +9597,17 @@ fn avail_phys_bytes() -> u64 {
     let mut count = (std::mem::size_of::<libc::vm_statistics64>()
         / std::mem::size_of::<libc::integer_t>())
         as libc::mach_msg_type_number_t;
+    extern "C" {
+        // libSystem's; the libc crate deprecates its own binding of it (pointing at the
+        // mach2 crate), so it is declared here. `host_t` is a `c_uint` port name.
+        fn mach_host_self() -> libc::c_uint;
+    }
     // SAFETY: `mach_host_self()` yields a valid host port; `vm` is a zeroed,
     // correctly-sized out-struct and `count` its element count (matching the
     // HOST_VM_INFO64 flavor above).
     let kr = unsafe {
         libc::host_statistics64(
-            libc::mach_host_self(),
+            mach_host_self(),
             libc::HOST_VM_INFO64,
             &mut vm as *mut libc::vm_statistics64 as libc::host_info64_t,
             &mut count,

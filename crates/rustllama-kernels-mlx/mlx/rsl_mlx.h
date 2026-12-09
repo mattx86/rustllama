@@ -440,6 +440,11 @@ int rsl_mlx_fast_get_mask(void);
 int rsl_mlx_fast_available(rsl_mlx_stream *s);
 int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, const float *x,
                         float *out, int M, int K, int N);
+/* GPU nanoseconds of `iters` back-to-back y[N][M] = W x dispatches of block format `code`
+ * (device pointers), encoded as the forward pass encodes them under the current fast mask,
+ * timed by the command buffer's GPU timestamps; -1 = not encoded, -2 = GPU failure. */
+long long rsl_mlx_bench_mm(rsl_mlx_stream *s, int code, const void *w, const float *x,
+                           float *y, int M, int K, int N, int iters);
 
 /* The hybrid (qwen35) device forward (rustllama-models llama_arch/hybrid_mlx.rs; kernels in
  * mlx/rsl_mlx_hyb.metal, an optional metallib, plus the base library's). `available` = 1

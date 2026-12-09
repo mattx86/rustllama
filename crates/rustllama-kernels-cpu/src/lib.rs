@@ -1696,10 +1696,9 @@ pub(crate) fn matvec_ptq1_0_w_f32_a_batched_with_mode(
         }
         let out_t = &mut out_t[..m * n_rows];
 
+        // (Read by the x86 kernels alone.)
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
 
         let body = |i0: usize, rows_out: &mut [f32], scr: &mut PtqRowScratch| {
             let rows_here = rows_out.len() / n_rows;
@@ -3488,6 +3487,8 @@ pub fn matvec_iq3_s_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
     matvec_iq3_s_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq3_s_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::{IQ3S_GRID, KMASK_IQ2XS};
     const BLOCK_BYTES: usize = 110;
@@ -3862,6 +3863,8 @@ pub fn matvec_iq2_xxs_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usi
     matvec_iq2_xxs_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq2_xxs_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::{IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
     const BLOCK_BYTES: usize = 66;
@@ -3957,6 +3960,8 @@ pub fn matvec_iq3_xxs_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usi
     matvec_iq3_xxs_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq3_xxs_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::{IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
     const BLOCK_BYTES: usize = 98;
@@ -4463,6 +4468,8 @@ pub fn matvec_iq2_xs_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usiz
     matvec_iq2_xs_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq2_xs_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::{IQ2XS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
     const BLOCK_BYTES: usize = 74;
@@ -4756,6 +4763,8 @@ pub fn matvec_iq1_s_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
     matvec_iq1_s_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq1_s_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::IQ1S_DELTA;
     use rustllama_gguf::iq1_grid::IQ1S_GRID;
@@ -5013,6 +5022,8 @@ pub fn matvec_iq1_m_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
     matvec_iq1_m_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq1_m_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::IQ1S_DELTA;
     use rustllama_gguf::iq1_grid::IQ1S_GRID;
@@ -5403,6 +5414,8 @@ pub fn matvec_iq2_s_w_f32_a(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize
     matvec_iq2_s_w_f32_a_scalar(w_bytes, x, out, m, k);
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq2_s_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     use rustllama_gguf::dequant::{IQ2S_GRID, KMASK_IQ2XS};
     const BLOCK_BYTES: usize = 82;
@@ -5939,6 +5952,8 @@ unsafe fn matvec_q6_k_w_f32_a_avx512(
     }
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q6_k_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 210;
     const QK_K: usize = 256;
@@ -6474,6 +6489,8 @@ unsafe fn matvec_iq4_xs_w_f32_a_avx512(
     }
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq4_xs_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 136;
     const QK_K: usize = 256;
@@ -6603,6 +6620,8 @@ unsafe fn matvec_iq4_nl_w_f32_a_neon(
     }
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_iq4_nl_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 18;
     const QK: usize = 32;
@@ -6992,6 +7011,8 @@ unsafe fn matvec_q5_k_w_f32_a_avx512(
     }
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q5_k_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 176;
     const QK_K: usize = 256;
@@ -7323,6 +7344,8 @@ unsafe fn matvec_q2_k_w_f32_a_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32], m
     }
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q2_k_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 84;
     const QK_K: usize = 256;
@@ -7755,6 +7778,8 @@ unsafe fn matvec_q3_k_w_f32_a_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32], m
     }
 }
 
+// The aarch64 build reads these only from its tests (NEON serves every call).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q3_k_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 110;
     const QK_K: usize = 256;
@@ -8276,6 +8301,7 @@ fn unpack_q4k_scales(scales: &[u8]) -> ([u8; 8], [u8; 8]) {
     (sc, mn)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q4_k_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 144;
     const QK_K: usize = 256;
@@ -9878,6 +9904,7 @@ unsafe fn matvec_q4_0_w_f32_a_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32], m
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q4_0_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 18;
     const QK: usize = 32;
@@ -10245,6 +10272,7 @@ unsafe fn matvec_q5_0_w_f32_a_avx512(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q5_0_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 22;
     const QK: usize = 32;
@@ -10486,6 +10514,7 @@ unsafe fn matvec_q4_1_w_f32_a_neon(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q4_1_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m_rows: usize, k: usize) {
     const BLOCK_BYTES: usize = 20;
     const QK: usize = 32;
@@ -10743,6 +10772,7 @@ unsafe fn matvec_q5_1_w_f32_a_neon(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q5_1_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m_rows: usize, k: usize) {
     const BLOCK_BYTES: usize = 24;
     const QK: usize = 32;
@@ -11175,6 +11205,7 @@ unsafe fn matvec_q8_0_w_f32_a_avx512(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q8_0_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 34;
     const QK: usize = 32;
@@ -11397,6 +11428,7 @@ unsafe fn matvec_q8_k_w_f32_a_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32], m
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_q8_k_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     const BLOCK_BYTES: usize = 292;
     const QK_K: usize = 256;
@@ -12156,6 +12188,7 @@ unsafe fn matvec_bf16_w_f32_a_neon(w_bytes: &[u8], x: &[f32], out: &mut [f32], m
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_bf16_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     for i in 0..m {
         let row_off = i * k * 2;
@@ -12464,6 +12497,7 @@ unsafe fn matvec_f32_avx512(w: &[f32], x: &[f32], out: &mut [f32], m: usize, k: 
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_f32_scalar(w: &[f32], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     for i in 0..m {
         let w_row = &w[i * k..(i + 1) * k];
@@ -12637,6 +12671,7 @@ unsafe fn rmsnorm_f32_row_neon(x: &[f32], weight: &[f32], y: &mut [f32], eps: f3
 }
 
 /// Scalar fallback / parity reference for `rmsnorm_f32_row`.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn rmsnorm_f32_row_scalar(x: &[f32], weight: &[f32], y: &mut [f32], eps: f32) {
     let d = x.len();
     let mut sum_sq = 0.0f32;
@@ -12813,6 +12848,7 @@ unsafe fn silu_mul_f32_neon(x: &[f32], y: &[f32], out: &mut [f32]) {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn silu_mul_f32_scalar(x: &[f32], y: &[f32], out: &mut [f32]) {
     for ((o, &xv), &yv) in out.iter_mut().zip(x.iter()).zip(y.iter()) {
         let silu = xv / (1.0 + (-xv).exp());
@@ -13364,6 +13400,7 @@ pub fn rope_apply_cs(x: &mut [f32], n_heads: usize, head_dim: usize, half: usize
     rope_inplace_neox_scalar(x, n_heads, head_dim, half, cs);
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn rope_inplace_neox_scalar(
     x: &mut [f32],
     n_heads: usize,
@@ -13672,6 +13709,7 @@ unsafe fn softmax_f32_inplace_neon(x: &mut [f32]) {
 /// Scalar-only softmax — fallback path + parity reference for the
 /// SIMD variants. Kept `pub(crate)` so the parity test can drive it
 /// directly without dispatching.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn softmax_f32_inplace_scalar(x: &mut [f32]) {
     let mut max = f32::NEG_INFINITY;
     for v in x.iter() {
@@ -14082,6 +14120,7 @@ unsafe fn fused_temp_softmax_inplace_neon(x: &mut [f32], inv_temp: f32) {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn fused_temp_softmax_inplace_scalar(x: &mut [f32], inv_temp: f32) {
     let mut max = f32::NEG_INFINITY;
     for v in x.iter_mut() {
@@ -14271,6 +14310,7 @@ pub fn log_sum_exp_f32(x: &[f32]) -> f32 {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn log_sum_exp_f32_scalar(x: &[f32]) -> f32 {
     let mut max = f32::NEG_INFINITY;
     for &v in x {

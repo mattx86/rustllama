@@ -372,6 +372,7 @@ unsafe fn matvec_nvfp4_w_f32_a_neon(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn matvec_nvfp4_w_f32_a_scalar(w_bytes: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
     let blocks_per_row = k / NVFP4_BLOCK_ELEMS;
     for i in 0..m {

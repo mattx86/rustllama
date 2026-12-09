@@ -20703,54 +20703,70 @@ fn probe_metal_fast(
                 emit(&name, st, d);
                 continue;
             }
-            // Speed vs the base kernel on a model-sized shape, the same call path both ways
-            // (upload of x, dispatch, download of out).
-            let (m, k, n, iters) = if gemm {
-                (2048usize, 2048usize, 128usize, 3usize)
+            // Speed vs the base kernel by GPU time: the kernels back to back in one command
+            // buffer (`bench_mm`). Timed through `matvec_packed`, each call's ~0.3 ms host
+            // round trip outweighed a decode matvec and decided the A/B. The decode matvec is
+            // timed summed over a small model's shapes (K 1024..4096, and a 32K-row head) —
+            // the base kernel is a thread a row, whose speed moves with K.
+            let shapes: &[(usize, usize, usize, usize)] = if gemm {
+                &[(2048, 2048, 128, 10)]
             } else {
-                (4096, 4096, 1, 20)
+                &[
+                    (4096, 4096, 1, 50),
+                    (2048, 1024, 1, 100),
+                    (1024, 1024, 1, 100),
+                    (3072, 1024, 1, 100),
+                    (1024, 3072, 1, 100),
+                    (32768, 1024, 1, 20),
+                ]
             };
-            let x = gen_x(n * k, 0x7173);
-            let w = gen_quant_bytes(layout, m, k, 0x7174);
-            let wk = key();
-            let mut out = vec![0f32; n * m];
-            let mut time = |mask: u32, out: &mut Vec<f32>| -> Option<f64> {
-                mk::set_fast_mask(mask);
-                let mut run = || {
-                    if gemm {
-                        cache.matvec_packed_batched(kind, wk, &w, &x, out, m, k, n)
-                    } else {
-                        cache.matvec_packed(kind, wk, &w, &x, out, m, k)
-                    }
+            let code = mk::fast_block_code(fi);
+            let (mut base_us, mut fast_us) = (0f64, 0f64);
+            let mut per_shape: Vec<String> = Vec::new();
+            let mut timed = true;
+            for (si, &(m, k, n, iters)) in shapes.iter().enumerate() {
+                let x = gen_x(n * k, 0x7173 ^ si as u32);
+                let w = gen_quant_bytes(layout, m, k, 0x7174 ^ si as u32);
+                let wk = key();
+                let mut time = |mask: u32| -> Option<f64> {
+                    mk::set_fast_mask(mask);
+                    let r = cache.bench_mm(code, wk, &w, &x, m, k, n, iters);
+                    mk::set_fast_mask(saved);
+                    r
                 };
-                let r = if run() {
-                    let t0 = Instant::now();
-                    let mut ok = true;
-                    for _ in 0..iters {
-                        ok &= run();
-                    }
-                    ok.then(|| t0.elapsed().as_secs_f64() * 1e6 / iters as f64)
-                } else {
-                    None
+                let (Some(b), Some(f)) = (time(0), time(bit)) else {
+                    timed = false;
+                    break;
                 };
-                mk::set_fast_mask(saved);
-                r
-            };
-            let (Some(base_us), Some(fast_us)) = (time(0, &mut out), time(bit, &mut out)) else {
+                base_us += b;
+                fast_us += f;
+                per_shape.push(format!("{m}x{k} {f:.0}/{b:.0}"));
+            }
+            if !timed {
                 emit(&name, "KERNEL_ERR", "timing dispatch failed".into());
                 continue;
-            };
+            }
             let faster = fast_us < base_us;
+            let what = if gemm {
+                "2048x2048 n=128"
+            } else {
+                "sum of 6 decode shapes"
+            };
             emit(
                 &name,
                 if faster { "OK" } else { "SLOW" },
                 format!(
-                    "cos>={:.6} max_rel<={:.4}; {m}x{k} n={n}: fast {fast_us:.0} us vs base \
-                     {base_us:.0} us ({:.2}x){}",
+                    "cos>={:.6} max_rel<={:.4}; {what}: fast {fast_us:.0} us vs base \
+                     {base_us:.0} us ({:.2}x, GPU time){}{}",
                     worst.0,
                     worst.1,
                     base_us / fast_us.max(1e-9),
-                    if faster { "" } else { "  -> stays off" }
+                    if faster { "" } else { "  -> stays off" },
+                    if gemm {
+                        String::new()
+                    } else {
+                        format!(" [fast/base us: {}]", per_shape.join(", "))
+                    }
                 ),
             );
         }
