@@ -495,7 +495,10 @@ commands in the chat REPL/TUI mirror this verb set):
   go up RAW and are decoded on the device, `rsl_cuda_rows_dequant` — Q8_0 / Q4_0 / Q4_K /
   Q5_K / Q6_K / F16 / BF16, the scalar host lookup's bits; Gemma 4 E2B's 8960-wide
   per-layer table was 4.6M values dequantized on one host core and 18 MB of f32 uploaded
-  for a 512-token prompt, its Q4_0 rows are 2.6 MB), and the profiler
+  for a 512-token prompt, its Q4_0 rows are 2.6 MB — gathered straight into page-locked
+  staging the cache keeps, `CudaMatvecCache::dev_upload_with`, rewritten only once its last
+  copy is done: a fresh pageable buffer a call went through the driver's bounce, 1.4 ->
+  0.43 ms of Qwen3.5-4B's pp512), and the profiler
   (`RUSTLLAMA_PHASE_PROFILE=1`: each op timed with a drain before and after, sums by label
   to stderr). Projections go through the shared accel helpers:
   `cuda_mm` / `cuda_mm_multi` / `cuda_mm_shared` (one input, several matrices, one
@@ -587,6 +590,26 @@ commands in the chat REPL/TUI mirror this verb set):
   device vs host greedy text the same over four prompts to 454 tokens, top-1 every
   position. The chunked delta rule wins in the model (pp512 5.5-6.3 vs 7.1-7.5 s a row at
   a time) though the probe's lone 256-row call times it slower.
+  The run around the layers — the per-model plan, the device data in a per-thread context,
+  chunks of 256 rows, seeding and the state's write-back — is `llama_arch/hybrid_hv.rs`. A
+  run's final recurrent state is OWED, not copied back (`HvOwed`, shared by the cache and
+  the context, once a forward has succeeded on the model): the cache takes it back where the
+  host needs it (`DeltaNetCache::sync_from_device` before a snapshot, `take_to_host`, another
+  context's seed — it reads the device memory, host-visible from any thread), and a context
+  that is about to overwrite or free it (another sequence, model, thread exit) first copies
+  it out. 48 MiB a Qwen3.5-4B decode token had been copied back, on one core, on an iGPU
+  sharing the memory bus. The code is
+  shared by every backend whose device memory the host can address (`HvBackend`: SYCL's
+  shared USM, Metal's shared buffers); `hybrid_sycl.rs` and `hybrid_mlx.rs` hold only their
+  ops. The **Metal hybrid forward** (`hybrid_mlx.rs`, the `rsl_mlx_hyb_*` entry points over
+  `mlx/rsl_mlx_hyb.metal`, an optional metallib like the fast kernels): one command buffer a
+  chunk — conv + SiLU, the delta rule a row at a time (a threadgroup a (v head, 32 columns),
+  QK/4 state rows a simdgroup in registers), the gated norm, the attention's q / k / v post,
+  flash attention over the f16 mirrors (a simdgroup a (row, head), a lane a key) and the
+  output gate; projections through the base / fast block-format matvecs and GEMMs. Gate:
+  `hyb:dev_mlx` (`doctor --metal-parity`: the same CPU reference as `hyb:dev_sycl`, one
+  backend-generic check, `hyb_kernel_check`, which grades both backends' attention kernels
+  too); `RUSTLLAMA_HYBRID_DEVICE=0|1`. WRITE-BLIND.
   A `SeqModel` request continues the last request's live state where its tokens are a
   prefix of the prompt, or cuts it back to the common prefix where the model can drop
   positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
@@ -600,7 +623,13 @@ commands in the chat REPL/TUI mirror this verb set):
   174.6 (106.1 / 170.9; the shared tail); Gemma 1.1 2B 43.4 / 261.0 (45.7 / 264.4); Gemma 4
   E2B Q4_0 53.4 -> 48.2 -> 21.6 / 215.5 (27.9 / 208.7; the wide attention kernel took decode
   from 175.6, its tensor-core prefill and the shared tail the rest); Qwen3.5-4B Q4_K_S 5467 /
-  48.9 -> 95.0 / 146.3 (91.5 / 145.3).
+  48.9 -> 95.0 / 146.3 (91.5 / 145.3). Those pp512 figures carried the LM head: `model bench
+  --no-head` was honored by the main llama prefill alone (`accel::no_head_scope` /
+  `head_skipped` now, in every `SeqModel` forward and the hybrid's) — with it, and the
+  staged token rows, round 58 (llama-bench pp512 / tg64 in brackets): Gemma 3 1B 25.8 / 382.8
+  (28.7 / 322.1), Gemma 2 2B 45.3 / 211.8 (52.6 / 214.2), Gemma 1.1 2B 42.4 / 260.4 (45.4 /
+  264.1), Gemma 3n E2B 60.5 / 174.5 (107.4 / 171.0), Gemma 4 E2B 19.0 / 215.4 (27.9 / 208.9),
+  Qwen3.5-4B 93.2 / 146.1 (91.8 / 145.2).
 - **SYCL generic forward** (`gen_arch/sycl.rs`, the accel helpers `sycl_gen_*`): a
   `GenModel` whose layers are all plain (no per-layer inputs, AltUp, K/V sharing, shared
   tail, sinks; a q-scale other than 1/√head_dim only through a q head norm, which takes it)
@@ -1610,7 +1639,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   llama-bench's ppN does — AND that token's LM head, which llama-bench's ppN never runs (its
   prompt runs compute no logits; nsys: the 151936-row head appears once, in its warmup):
   ~0.57 ms of Qwen3-4B's prefill on an RTX 3070 Ti (Q6_K head). `model bench --no-head`
-  skips it (zero logits; `accel::set_bench_prefill_no_head`) — compare THAT with ppN.
+  skips it (zero logits; `accel::set_bench_prefill_no_head`, and in the forwards that serve
+  prefill and decode through one entry — every `SeqModel`, the hybrid's device forwards —
+  `accel::no_head_scope` / `head_skipped` for a forward of 2+ rows) — compare THAT with ppN.
 - `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` — run the large single-row CUDA matvec (the decode LM
   head, ~152K rows) as one kernel + one pageable download again (default: 4 row-chunk
   kernels, each chunk's 150 KB copied on the side stream into page-locked memory while

@@ -1224,7 +1224,9 @@ impl DeepSeekV4Model {
             let cut = st.hist.len().saturating_sub(keep);
             st.hist.drain(..cut);
         }
-        let Some(logits) = logits else { return };
+        let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
+            return;
+        };
         let x = self.head_in(&h[(n - 1) * w..], &pre_mix[(n - 1) * hc..]);
         crate::accel::set_current_layer_idx(0);
         crate::accel::set_n_gpu_layers(if self.head_on_gpu { u32::MAX } else { 0 });
@@ -1730,6 +1732,10 @@ impl SeqModel for DeepSeekV4Model {
     }
 
     fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]) {
+        let _nh = crate::accel::no_head_scope(ids.len());
+        if crate::accel::head_skipped() {
+            logits.fill(0.0);
+        }
         let st = state
             .downcast_mut::<DeepSeekV4State>()
             .expect("DeepSeekV4Model::forward: state is not a DeepSeekV4State");

@@ -533,7 +533,7 @@ impl GenModel {
                 return false;
             }
         }
-        let head = logits.is_some() && dev.head_dev;
+        let head = logits.is_some() && dev.head_dev && !accel::head_skipped();
         // A large packed head runs after the step, its logits copied down a quarter at a
         // time behind the next quarter's kernel (head_logits, which applies a final
         // soft-cap on the device too); else it is the step's last launch and the logits
@@ -550,7 +550,7 @@ impl GenModel {
         if !ok {
             return false;
         }
-        let Some(logits) = logits else {
+        let Some(logits) = logits.filter(|_| !accel::head_skipped()) else {
             return seq.cache().dev_sync();
         };
         let v = self.vocab;

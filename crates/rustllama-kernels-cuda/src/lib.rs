@@ -4952,6 +4952,24 @@ struct MoePickSlot {
 }
 // SAFETY: the event handle and the page-locked buffer are owned by this value.
 unsafe impl Send for MoePickSlot {}
+/// Page-locked staging of [`CudaMatvecCache::dev_upload_with`] and the event recorded
+/// after its last copy (null until the first copy: created right after it, while the
+/// thread's current device is the stream's — the copy sets it — so the event belongs to
+/// the stream's device on a multi-GPU box).
+struct UploadStage {
+    buf: Option<PinnedBuf>,
+    ev: *mut c_void,
+}
+// SAFETY: the event handle and the page-locked buffer are owned by this value.
+unsafe impl Send for UploadStage {}
+impl Drop for UploadStage {
+    fn drop(&mut self) {
+        // SAFETY: created by rsl_cuda_event_create (or null, which it ignores), destroyed
+        // once. The buffer drops after: cudaFreeHost waits for the device.
+        unsafe { rsl_cuda_event_destroy(self.ev) };
+    }
+}
+
 impl Drop for MoePickSlot {
     fn drop(&mut self) {
         // SAFETY: created by rsl_cuda_event_create, destroyed once.
@@ -10297,6 +10315,56 @@ impl CudaMatvecCache {
         }
     }
 
+    /// Write `bytes` bytes with `fill` and queue their copy to `dst` at byte `off`, ordered
+    /// on the stream, through page-locked staging the cache keeps: the copy engine reads it
+    /// directly — a pageable source goes through the driver's bounce buffer (~3 GB/s here)
+    /// — and no fresh host pages are faulted in a call. The staging is rewritten only once
+    /// its last copy has finished (the event recorded after it). Without page-locked
+    /// memory, a pageable buffer and [`Self::dev_upload`].
+    pub fn dev_upload_with(
+        &mut self,
+        dst: &DevBuf,
+        off: usize,
+        bytes: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> bool {
+        if off + bytes > dst.raw.cap_bytes {
+            return false;
+        }
+        if bytes == 0 {
+            return true;
+        }
+        // SAFETY: FFI; the event is ours, recorded after the staging's last copy.
+        if !self.up_stage.ev.is_null() && unsafe { rsl_cuda_event_sync(self.up_stage.ev) } != 0 {
+            return false;
+        }
+        let Some(p) = PinnedBuf::ensure(&mut self.up_stage.buf, bytes) else {
+            let mut v = vec![0u8; bytes];
+            fill(&mut v);
+            return self.dev_upload(dst, off, &v);
+        };
+        // SAFETY: `p` holds >= `bytes` page-locked bytes that no copy reads (synced above).
+        fill(unsafe { std::slice::from_raw_parts_mut(p as *mut u8, bytes) });
+        let raw = self.stream.raw();
+        // SAFETY: FFI; the range is inside the allocation. The copy sets the thread's
+        // current device to the stream's, so an event created after it is that device's.
+        unsafe {
+            if rsl_cuda_memcpy_h2d_async(raw, dst.at::<u8>(off) as *mut c_void, p, bytes as u64)
+                != 0
+            {
+                return false;
+            }
+            if self.up_stage.ev.is_null() {
+                self.up_stage.ev = rsl_cuda_event_create();
+            }
+            // No event: wait for the copy here instead (the staging is reused next call).
+            if self.up_stage.ev.is_null() || rsl_cuda_event_record(self.up_stage.ev, raw) != 0 {
+                return rsl_cuda_stream_sync(raw) == 0;
+            }
+        }
+        true
+    }
+
     /// Wait for the stream, then copy `dst.len()` bytes from `src` at byte `off`.
     pub fn dev_download(&self, src: &DevBuf, off: usize, dst: &mut [u8]) -> bool {
         if off + dst.len() > src.raw.cap_bytes {
@@ -10990,6 +11058,7 @@ pub struct CudaMatvecCache {
     out_scratch: Option<RawDevBuf>,
     /// Page-locked landing buffer of the chunked large-matvec download.
     pinned_out: Option<PinnedBuf>,
+    up_stage: UploadStage,
     // Grouped Q4_K expert-FFN scratch (decode fast path): intermediate
     // ff [n_pick*d_ff], the three expert device-ptr arrays packed back-to-back
     // [3*n_pick ptrs], and the routing weights [n_pick].
@@ -11647,6 +11716,10 @@ impl CudaMatvecCache {
             weight_arena_off: false,
             x_scratch: None,
             pinned_out: None,
+            up_stage: UploadStage {
+                buf: None,
+                ev: std::ptr::null_mut(),
+            },
             out_scratch: None,
             rmsfold_hidden: None,
             rmsfold_hnorm: None,
@@ -11984,6 +12057,7 @@ impl CudaMatvecCache {
         self.x_scratch = None;
         self.out_scratch = None;
         self.pinned_out = None;
+        self.up_stage.buf = None;
         self.ff_scratch = None;
         self.ptr_scratch = None;
         self.wt_scratch = None;

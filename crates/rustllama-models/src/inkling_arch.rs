@@ -1233,7 +1233,9 @@ impl InklingModel {
             }
         }
         st.len += n;
-        let Some(logits) = logits else { return };
+        let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
+            return;
+        };
         let last = &h[(n - 1) * d..];
         let mut x = if self.v2 {
             let ent: Vec<&[f32]> = blocks.iter().map(|b| &b[(n - 1) * d..]).collect();
@@ -1652,6 +1654,10 @@ impl SeqModel for InklingModel {
     }
 
     fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]) {
+        let _nh = crate::accel::no_head_scope(ids.len());
+        if crate::accel::head_skipped() {
+            logits.fill(0.0);
+        }
         let st = state
             .downcast_mut::<InklingState>()
             .expect("InklingModel::forward: state is not an InklingState");

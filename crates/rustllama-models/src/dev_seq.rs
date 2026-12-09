@@ -333,21 +333,23 @@ pub(crate) fn upload_rows(
         }
         return g.dev_upload(buf, dst * 4, bytes_of(&h));
     };
-    let mut staged = vec![0u8; n * rb];
+    // Gathered straight into the cache's page-locked staging (`dev_upload_with`).
     let gather = |(c, &i): (&mut [u8], &i32)| {
         let o = i as usize * rb;
         c.copy_from_slice(&raw[o..o + rb]);
     };
-    if n >= 64 {
-        use rayon::prelude::*;
-        staged
-            .par_chunks_mut(rb)
-            .zip(ids.par_iter())
-            .for_each(gather);
-    } else {
-        staged.chunks_mut(rb).zip(ids.iter()).for_each(gather);
-    }
-    if !g.dev_upload(buf, stage * 4, &staged) {
+    let fill = |staged: &mut [u8]| {
+        if n >= 64 {
+            use rayon::prelude::*;
+            staged
+                .par_chunks_mut(rb)
+                .zip(ids.par_iter())
+                .for_each(gather);
+        } else {
+            staged.chunks_mut(rb).zip(ids.iter()).for_each(gather);
+        }
+    };
+    if !g.dev_upload_with(buf, stage * 4, n * rb, fill) {
         return false;
     }
     // SAFETY: `stage` holds the `n * rb` bytes just uploaded and `dst` `n * width` floats

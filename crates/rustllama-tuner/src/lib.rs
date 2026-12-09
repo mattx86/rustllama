@@ -256,6 +256,11 @@ pub const VERDICT_HYB_DELTA_COL: &str = "hyb:delta_col";
 /// match a CPU reference of the host forward's arithmetic. Backs `sycl_hyb_enabled` (with
 /// the decode / prefill blocks' verdicts, whose matvecs, GEMMs and flash kernels it runs).
 pub const VERDICT_HYB_DEV_SYCL: &str = "hyb:dev_sycl";
+/// The Metal hybrid (qwen35) device forward's own kernels (conv + SiLU, the delta rule, the
+/// gated norm, the attention's q / k / v post, flash attention over the f16 mirrors and the
+/// output gate) match the same CPU reference (`doctor --metal-parity`). Backs
+/// `mlx_hyb_enabled`. WRITE-BLIND.
+pub const VERDICT_HYB_DEV_MLX: &str = "hyb:dev_mlx";
 /// Q4_K prefill GEMM via int8 tensor cores (W8A8, LOSSY). Backs `q4k_w8a8_tc`,
 /// wired onto the batched/prefill CUDA path ABOVE the bit-exact f32 GEMM (it is
 /// dispatched first). Graded by a FAIR W8A8 probe (int8 activations) + the perf gate.

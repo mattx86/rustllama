@@ -1168,6 +1168,12 @@ impl GenModel {
         if ids.is_empty() {
             return;
         }
+        // `model bench --no-head`: the layers run (the shared tail's last row too), the head
+        // does not.
+        let _nh = crate::accel::no_head_scope(ids.len());
+        if crate::accel::head_skipped() {
+            logits.fill(0.0);
+        }
         // The device-resident forward takes what it can (all of it, or none where it does
         // not apply); a failure part-way has moved the K/V to the host, which goes on.
         let done = self.forward_dev(ids, st, logits);
@@ -1264,7 +1270,9 @@ impl GenModel {
             }
         }
         st.len += n_all;
-        let Some(logits) = logits else { return };
+        let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
+            return;
+        };
         if let (Some(a), Some(sv)) = (self.altup.as_ref(), streams.as_ref()) {
             self.altup_collapse(a, sv, &mut h, n);
         }

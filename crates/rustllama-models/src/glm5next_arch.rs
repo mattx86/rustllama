@@ -748,7 +748,9 @@ impl Glm5NextModel {
             }
         }
         st.len += n;
-        let Some(logits) = logits else { return };
+        let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
+            return;
+        };
         let hl = &h[(n - 1) * w..];
         let mut x = vec![0f32; d];
         for s in 0..hc {
@@ -1310,6 +1312,10 @@ impl SeqModel for Glm5NextModel {
     }
 
     fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]) {
+        let _nh = crate::accel::no_head_scope(ids.len());
+        if crate::accel::head_skipped() {
+            logits.fill(0.0);
+        }
         let st = state
             .downcast_mut::<Glm5NextState>()
             .expect("Glm5NextModel::forward: state is not a Glm5NextState");

@@ -6,8 +6,8 @@
 //! ~48 tok/s that way (llama.cpp: ~91 ms, ~146 tok/s). Here the residual, every layer's
 //! projections, the conv, the delta rule, the norms, RoPE and attention stay on the GPU,
 //! and the host embeds the tokens and reads the last row's logits. The layers themselves
-//! are [`LlamaModel::hyb_layers`] (`hybrid_ops.rs`, shared with the SYCL forward,
-//! `hybrid_sycl.rs`); this file holds the CUDA ops under them ([`CudaHyb`]), the
+//! are [`LlamaModel::hyb_layers`] (`hybrid_ops.rs`, shared with the SYCL and Metal
+//! forwards, `hybrid_hv.rs`); this file holds the CUDA ops under them ([`CudaHyb`]), the
 //! sequence's device state, the decode step graph and the async K/V drain.
 //!
 //! State lives with the sequence's caches. A [`HybState`] in the [`DeltaNetCache`] holds
@@ -139,7 +139,8 @@ fn hybrid_device_on() -> bool {
 /// back first, and mark the device copy stale (it is re-seeded before the next device
 /// forward).
 pub(super) fn take_to_host(dn: &mut DeltaNetCache) {
-    dn.sycl.host_wrote();
+    super::hybrid_hv::sync_to_host(dn);
+    dn.hv.host_wrote();
     sync_to_host(dn);
     if let Some(st) = dn.dev.as_mut() {
         st.valid = false;
@@ -148,7 +149,7 @@ pub(super) fn take_to_host(dn: &mut DeltaNetCache) {
 
 /// The host's state was overwritten (reset, restore): the device copy is stale.
 pub(super) fn host_wrote(dn: &mut DeltaNetCache) {
-    dn.sycl.host_wrote();
+    dn.hv.host_wrote();
     if let Some(st) = dn.dev.as_mut() {
         st.valid = false;
         st.owns = false;
@@ -326,6 +327,12 @@ impl LlamaModel {
             st.kv_addr = kv_addr;
             st.valid = true;
         }
+        // `model bench --no-head`: a prompt's prefill computes no logits.
+        let _nh = accel::no_head_scope(n);
+        let no_head = accel::head_skipped();
+        if no_head {
+            logits.fill(0.0);
+        }
         let mut sc = dev.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let mut done = 0;
         let mut ok = true;
@@ -346,7 +353,7 @@ impl LlamaModel {
                 kv,
                 rows,
                 pos0 + done,
-                last.then_some(&mut *logits),
+                (last && !no_head).then_some(&mut *logits),
             );
             if !ok {
                 break;

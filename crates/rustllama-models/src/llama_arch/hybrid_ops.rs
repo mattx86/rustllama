@@ -3,9 +3,10 @@
 //! into one buffer, the DeltaNet geometry), the activation scratch's layout, and the
 //! forward itself — every layer's ops in the host forward's order — written once over
 //! [`HybOps`], the handful of device operations a backend provides. The CUDA forward
-//! (`hybrid_dev.rs`: step graphs, the async K/V drain) and the SYCL one (`hybrid_sycl.rs`:
-//! one in-order queue, one sync a forward) each keep their own buffers and sequence state
-//! and run [`LlamaModel::hyb_layers`] over them.
+//! (`hybrid_dev.rs`: step graphs, the async K/V drain) keeps its own buffers and sequence
+//! state; the SYCL and Metal ones (`hybrid_sycl.rs`, `hybrid_mlx.rs`: one in-order queue or
+//! command buffer, one sync a chunk) share theirs (`hybrid_hv.rs`: host-visible memory, the
+//! state written back after every chunk). Each runs [`LlamaModel::hyb_layers`].
 
 use half::f16;
 use rustllama_tensor::Tensor;

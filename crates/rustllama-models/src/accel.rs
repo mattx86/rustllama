@@ -3951,6 +3951,34 @@ pub fn set_bench_prefill_no_head(on: bool) {
     BENCH_PREFILL_NO_HEAD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    static HEAD_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the returned guard lives, [`head_skipped`] says whether this forward skips its LM
+/// head: a prompt's prefill (`n_rows > 1`) under [`bench_prefill_no_head`]. For the forwards
+/// whose entry point serves prefill and decode alike (the `SeqModel`s, the hybrid's device
+/// forwards); they set it at entry and test it where the head runs, so a chunked prefill's
+/// last chunk (one row, say) still counts as prefill.
+pub(crate) fn no_head_scope(n_rows: usize) -> NoHeadScope {
+    let prev = HEAD_SKIPPED.with(|c| c.replace(n_rows > 1 && bench_prefill_no_head()));
+    NoHeadScope(prev)
+}
+
+/// See [`no_head_scope`].
+pub(crate) struct NoHeadScope(bool);
+
+impl Drop for NoHeadScope {
+    fn drop(&mut self) {
+        HEAD_SKIPPED.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether the running forward skips its LM head ([`no_head_scope`]).
+pub(crate) fn head_skipped() -> bool {
+    HEAD_SKIPPED.with(|c| c.get())
+}
+
 /// `RUSTLLAMA_PREFILL_BATCHED_HYBRID` — hybrid chunk prefill with
 /// grouped-expert execution. Same truthiness as `prefill_batched`.
 fn prefill_batched_hybrid_cell() -> &'static std::sync::atomic::AtomicBool {
@@ -15275,6 +15303,97 @@ pub(crate) fn with_sycl_hyb<R>(
         let mut slot = ctx.hyb.take();
         let r = f(&mut SyclHybCtx { ctx: &mut *ctx }, &mut slot);
         ctx.hyb = slot;
+        r
+    })
+}
+
+/// Whether the hybrid (qwen35) forward runs device-resident on the Metal GPU
+/// (`llama_arch/hybrid_mlx.rs`): its kernels' parity verdict (`hyb:dev_mlx`, `doctor
+/// --metal-parity`) and every hybrid pipeline built on the device. `RUSTLLAMA_HYBRID_DEVICE
+/// =0|1` overrides the verdict (as for the CUDA / SYCL forwards). WRITE-BLIND.
+pub(crate) fn mlx_hyb_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cuda_active()
+        && mlx_active()
+        && *ON.get_or_init(|| {
+            env_override("RUSTLLAMA_HYBRID_DEVICE")
+                .unwrap_or_else(|| kernel_verdict(rustllama_tuner::VERDICT_HYB_DEV_MLX))
+                && mk::MlxStream::create(mlx_device_index()).is_some_and(|s| mk::hyb::available(&s))
+        })
+}
+
+/// The Metal device the matvec cache (and so every weight upload) is on.
+fn mlx_device_index() -> u32 {
+    mlx_cache()
+        .and_then(|c| c.lock().ok().map(|g| g.device()))
+        .unwrap_or(0)
+}
+
+/// Whether the Metal hybrid forward runs `w` with K = `k`: a block format the base matvec
+/// library has (the fast kernels are taken where they apply), K a whole number of blocks.
+pub(crate) fn mlx_hyb_fits(w: &Tensor, k: usize) -> bool {
+    mlx_block_weight_kind(w.dtype).is_some_and(|(_, bl)| k % bl == 0)
+}
+
+/// The Metal hybrid forward's view of its thread context: the stream it encodes on and the
+/// weights' uploads (the matvec cache's, keyed on the host bytes).
+pub(crate) struct MlxHybCtx<'a> {
+    stream: &'a mk::MlxStream,
+}
+
+impl MlxHybCtx<'_> {
+    pub(crate) fn stream(&self) -> &mk::MlxStream {
+        self.stream
+    }
+
+    /// `w`'s device bytes and block format code for K = `k`; `None` = a format or K the
+    /// kernels do not take, or the cache declined the upload.
+    pub(crate) fn weight(
+        &mut self,
+        w: &Tensor,
+        k: usize,
+    ) -> Option<(*const std::ffi::c_void, i32)> {
+        let (code, bl) = mlx_block_weight_kind(w.dtype)?;
+        if k % bl != 0 {
+            return None;
+        }
+        let wb = as_bytes(w);
+        let p = mlx_cache()?
+            .lock()
+            .ok()?
+            .weight_device_ptr(wb.as_ptr() as usize, wb)?;
+        Some((p, code))
+    }
+}
+
+/// The thread's Metal hybrid context: the forward's device data, then its stream (the data
+/// drops first).
+struct MlxHybSlot {
+    hyb: Option<Box<dyn std::any::Any>>,
+    stream: mk::MlxStream,
+}
+
+thread_local! {
+    static MLX_HYB: std::cell::RefCell<Option<MlxHybSlot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` over the thread's Metal hybrid context (built where there is none) and its
+/// hybrid slot (taken out for the call, put back after). `None` = no Metal stream.
+pub(crate) fn with_mlx_hyb<R>(
+    f: impl FnOnce(&mut MlxHybCtx<'_>, &mut Option<Box<dyn std::any::Any>>) -> Option<R>,
+) -> Option<R> {
+    MLX_HYB.with(|cell| {
+        let mut g = cell.try_borrow_mut().ok()?;
+        if g.is_none() {
+            *g = Some(MlxHybSlot {
+                hyb: None,
+                stream: mk::MlxStream::create(mlx_device_index())?,
+            });
+        }
+        let sl = g.as_mut()?;
+        let mut slot = sl.hyb.take();
+        let r = f(&mut MlxHybCtx { stream: &sl.stream }, &mut slot);
+        sl.hyb = slot;
         r
     })
 }

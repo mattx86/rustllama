@@ -926,7 +926,9 @@ impl Qwen4Model {
             }
         }
         st.len += n;
-        let Some(logits) = logits else { return };
+        let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
+            return;
+        };
         let (x, _) = hc_mix(&self.out_mix, &h[(n - 1) * w..], 1, d, hc, self.eps);
         crate::accel::set_current_layer_idx(0);
         crate::accel::set_n_gpu_layers(if self.head_on_gpu { u32::MAX } else { 0 });
@@ -1396,6 +1398,10 @@ impl SeqModel for Qwen4Model {
     }
 
     fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]) {
+        let _nh = crate::accel::no_head_scope(ids.len());
+        if crate::accel::head_skipped() {
+            logits.fill(0.0);
+        }
         let st = state
             .downcast_mut::<Qwen4State>()
             .expect("Qwen4Model::forward: state is not a Qwen4State");

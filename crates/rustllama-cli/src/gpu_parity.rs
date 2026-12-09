@@ -2132,26 +2132,87 @@ fn probe_delta_net(stream: &sk::SyclStream, name: &str, _rest: &str, started: In
     );
 }
 
-/// `hyb:dev_sycl`: the SYCL hybrid (qwen35) device forward's own kernels against a CPU
-/// reference written from the host forward's arithmetic, on random inputs: the causal conv +
-/// SiLU (output and the carried state), the gated delta rule a row at a time AND as 32-row
-/// chunks (every output row and the final state; one row, a tail chunk, several chunks; key
-/// dims 128 and 64), the gated RMSNorm, the attention's q / k / v post (head norms, the
-/// partial RoPE, the f16 mirror rows and the f32 staging) and the output gate. Then the
-/// device delta rule timed at Qwen3.5-4B's shape over 256 rows against the host's chunked
-/// rule — reported, not gated: the forward also keeps every projection's input on the
-/// device, which the per-op host path round-trips. The forward's matvecs / GEMMs and flash
-/// kernels are the decode / prefill blocks', graded by their own probes.
-fn probe_hyb_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
-    fn alloc<'s>(
-        stream: &'s sk::SyclStream,
-        v: &[f32],
-    ) -> Result<sk::SyclSharedBuffer<'s, f32>, String> {
-        let mut b = sk::SyclSharedBuffer::<f32>::alloc(stream, v.len().max(1))
-            .map_err(|e| format!("{e}"))?;
-        b.as_mut_slice()[..v.len()].copy_from_slice(v);
-        Ok(b)
-    }
+/// A backend's hybrid (qwen35) forward kernels, for [`hyb_kernel_check`]: buffers the host
+/// reads after [`sync`](HybProbeDev::sync), and the ops queued on the device.
+trait HybProbeDev {
+    type F;
+    type H;
+    fn up(&self, v: &[f32]) -> Result<Self::F, String>;
+    fn up16(&self, v: &[u16]) -> Result<Self::H, String>;
+    fn fp(b: &Self::F) -> *const f32;
+    fn fm(b: &mut Self::F) -> *mut f32;
+    fn hp(b: &Self::H) -> *const u16;
+    fn hm(b: &mut Self::H) -> *mut u16;
+    fn read(b: &Self::F) -> Vec<f32>;
+    fn read16(b: &Self::H) -> Vec<u16>;
+    /// The chunked delta rule's scratch floats for these shapes; 0 = no chunked form.
+    fn delta_floats(&self, n: usize, n_v: usize, qk: usize) -> usize;
+    /// Wait for what was queued.
+    fn sync(&self) -> Result<(), String>;
+    /// The causal conv + SiLU; `dims`: n, c, k.
+    unsafe fn conv(
+        &self,
+        x: *const f32,
+        w: *const f32,
+        st: *mut f32,
+        out: *mut f32,
+        dims: [usize; 3],
+    ) -> Result<(), String>;
+    /// The delta rule; `io`: qkv, alpha, beta, ssm_a, dt bias in; `dims`: n, n_v, n_qk, qk,
+    /// row width, vd; `chunk_min` > 0: the chunked form (scratch `scr`) from that many rows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn delta(
+        &self,
+        io: [*const f32; 5],
+        st: *mut f32,
+        o: *mut f32,
+        dims: [usize; 6],
+        scr: *mut f32,
+        scr_n: usize,
+        chunk_min: usize,
+    ) -> Result<(), String>;
+    /// `o = rmsnorm(o) w silu(z)`; `dims`: rows, width.
+    unsafe fn gated(
+        &self,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        dims: [usize; 2],
+        eps: f32,
+    ) -> Result<(), String>;
+    /// The attention post; `inp`: qg, k, v, q norm (or null), k norm (or null), inv freq;
+    /// `out`: q, K staging, V staging; `dims`: sst, shs, n, nh, nkv, hd, rd, cap, pos0.
+    unsafe fn post(
+        &self,
+        inp: [*const f32; 6],
+        out: [*mut f32; 3],
+        mirrors: [*mut u16; 2],
+        dims: [usize; 9],
+        eps: f32,
+    ) -> Result<(), String>;
+    /// `a *= sigmoid(gate)`; `dims`: n, nh, hd.
+    unsafe fn gate(&self, a: *mut f32, qg: *const f32, dims: [usize; 3]) -> Result<(), String>;
+    /// Causal attention over f16 mirrors; `dims`: nh, nkv, hd, cap, pos0, n.
+    unsafe fn attn(
+        &self,
+        q: *const f32,
+        mirrors: [*const u16; 2],
+        out: *mut f32,
+        dims: [usize; 6],
+    ) -> Result<(), String>;
+}
+
+/// The hybrid (qwen35) device forward's own kernels against a CPU reference written from the
+/// host forward's arithmetic, on random inputs: the causal conv + SiLU (output and the
+/// carried state), the gated delta rule a row at a time and, where the backend has it, as
+/// 32-row chunks (every output row and the final state; one row, a tail chunk, several
+/// chunks; key dims 128 and 64), the gated RMSNorm, the attention's q / k / v post (head
+/// norms, the partial RoPE, the f16 mirror rows and the f32 staging), the output gate and
+/// causal attention over the f16 mirrors (prefill rows and a decode row, GQA). Then the
+/// delta rule timed at Qwen3.5-4B's shape over 256 rows (per row, and chunked where the
+/// backend has it) — reported, not gated. Returns the worst cosine, the worst scale error
+/// and the timing line. Shared by `hyb:dev_sycl` and `hyb:dev_mlx`.
+fn hyb_kernel_check<D: HybProbeDev>(dev: &D) -> Result<(f64, f64, String), String> {
     fn sigmoid(x: f32) -> f32 {
         1.0 / (1.0 + (-x).exp())
     }
@@ -2167,12 +2228,10 @@ fn probe_hyb_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
             (1.0 + x.exp()).ln()
         }
     }
-    fn ok(r: sk::Result<bool>, what: &str) -> Result<(), String> {
-        match r {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!("{what} declined")),
-            Err(e) => Err(format!("{what}: {e}")),
-        }
+    fn unf16(v: &[u16]) -> Vec<f32> {
+        v.iter()
+            .map(|&x| half::f16::from_bits(x).to_f32())
+            .collect()
     }
     // The worst (cos, scale error) over every compared pair.
     let mut cos_min = 1.0f64;
@@ -2181,399 +2240,753 @@ fn probe_hyb_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
         cos_min = cos_min.min(compare(g, c).0);
         err_max = err_max.max(scale_err(g, c));
     };
-    let mut run = || -> Result<(f64, f64), String> {
-        // --- conv + SiLU (K 4 and 2; a chunk shorter than K - 1 rows) -----------------
-        for &(n, c, kk, seed) in &[
-            (77usize, 96usize, 4usize, 401u32),
-            (2, 40, 4, 411),
-            (33, 64, 2, 421),
-        ] {
-            let x = gen_x(n * c, seed);
-            let w = gen_x(c * kk, seed + 1);
-            let st0 = gen_x((kk - 1) * c, seed + 2);
-            let mut cpu_out = vec![0f32; n * c];
-            let mut cpu_st = st0.clone();
-            for ch in 0..c {
-                let mut win: Vec<f32> = (0..kk - 1).map(|k| st0[k * c + ch]).collect();
-                for t in 0..n {
-                    let xt = x[t * c + ch];
-                    let mut acc = 0f32;
-                    for k in 0..kk - 1 {
-                        acc += w[ch * kk + k] * win[k];
-                    }
-                    acc += w[ch * kk + kk - 1] * xt;
-                    cpu_out[t * c + ch] = silu(acc);
-                    win.remove(0);
-                    win.push(xt);
-                }
-                for k in 0..kk - 1 {
-                    cpu_st[k * c + ch] = win[k];
-                }
-            }
-            let (xb, wb, mut sb, mut ob) = (
-                alloc(stream, &x)?,
-                alloc(stream, &w)?,
-                alloc(stream, &st0)?,
-                alloc(stream, &vec![f32::NAN; n * c])?,
-            );
-            // SAFETY: USM buffers of the sizes the op reads / writes.
-            ok(
-                unsafe {
-                    sk::hyb_conv_silu(
-                        stream,
-                        xb.as_ptr(),
-                        wb.as_ptr(),
-                        sb.as_mut_ptr(),
-                        ob.as_mut_ptr(),
-                        n,
-                        c,
-                        kk,
-                    )
-                },
-                "conv",
-            )?;
-            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
-            note(ob.as_slice(), &cpu_out);
-            note(sb.as_slice(), &cpu_st);
-        }
-        // --- the gated delta rule: per row and chunked --------------------------------
-        // (rows, v heads, key heads, key dim, value dim, seed)
-        let cases: [(usize, usize, usize, usize, usize, u32); 4] = [
-            (1, 4, 2, 128, 64, 431),
-            (77, 4, 2, 128, 64, 441),
-            (100, 6, 3, 64, 32, 451),
-            (200, 4, 4, 128, 128, 461),
-        ];
-        for &(n, n_v, n_qk, qk, vd, seed) in &cases {
-            let qb_w = n_qk * qk;
-            let cw = 2 * qb_w + n_v * vd;
-            let qkv: Vec<f32> = gen_x(n * cw, seed).iter().map(|x| x * 2.0).collect();
-            let al = gen_x(n * n_v, seed + 1);
-            let be: Vec<f32> = gen_x(n * n_v, seed + 2).iter().map(|x| x * 4.0).collect();
-            let ssm_a: Vec<f32> = gen_x(n_v, seed + 3)
-                .iter()
-                .map(|x| -(0.05 + 2.8 * (x + 0.7)))
-                .collect();
-            let dt = gen_x(n_v, seed + 4);
-            let st0: Vec<f32> = gen_x(n_v * qk * vd, seed + 5)
-                .iter()
-                .map(|x| x * 0.3)
-                .collect();
-            // CPU: the host forward's per-row arithmetic (f64 accumulation).
-            let mut s = st0.clone();
-            let mut cpu_o = vec![0f32; n * n_v * vd];
+    // --- conv + SiLU (K 4 and 2; a chunk shorter than K - 1 rows) ---------------------
+    for &(n, c, kk, seed) in &[
+        (77usize, 96usize, 4usize, 401u32),
+        (2, 40, 4, 411),
+        (33, 64, 2, 421),
+    ] {
+        let x = gen_x(n * c, seed);
+        let w = gen_x(c * kk, seed + 1);
+        let st0 = gen_x((kk - 1) * c, seed + 2);
+        let mut cpu_out = vec![0f32; n * c];
+        let mut cpu_st = st0.clone();
+        for ch in 0..c {
+            let mut win: Vec<f32> = (0..kk - 1).map(|k| st0[k * c + ch]).collect();
             for t in 0..n {
-                let row = &qkv[t * cw..(t + 1) * cw];
-                for h in 0..n_v {
-                    let kh = h % n_qk;
-                    let qv = &row[kh * qk..(kh + 1) * qk];
-                    let kv = &row[qb_w + kh * qk..qb_w + (kh + 1) * qk];
-                    let qn = 1.0 / (qv.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
-                    let kn = 1.0 / (kv.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
-                    let qs: Vec<f32> = qv.iter().map(|x| x * qn / (qk as f32).sqrt()).collect();
-                    let ks: Vec<f32> = kv.iter().map(|x| x * kn).collect();
-                    let g = (ssm_a[h] * softplus(al[t * n_v + h] + dt[h])).exp();
-                    let b = sigmoid(be[t * n_v + h]);
-                    let sh = &mut s[h * qk * vd..(h + 1) * qk * vd];
-                    sh.iter_mut().for_each(|x| *x *= g);
-                    for j in 0..vd {
-                        let sk_j: f64 = (0..qk).map(|i| sh[i * vd + j] as f64 * ks[i] as f64).sum();
-                        let vt = (row[2 * qb_w + h * vd + j] - sk_j as f32) * b;
-                        for i in 0..qk {
-                            sh[i * vd + j] += ks[i] * vt;
-                        }
-                        let o: f64 = (0..qk).map(|i| sh[i * vd + j] as f64 * qs[i] as f64).sum();
-                        cpu_o[(t * n_v + h) * vd + j] = o as f32;
-                    }
+                let xt = x[t * c + ch];
+                let mut acc = 0f32;
+                for k in 0..kk - 1 {
+                    acc += w[ch * kk + k] * win[k];
                 }
+                acc += w[ch * kk + kk - 1] * xt;
+                cpu_out[t * c + ch] = silu(acc);
+                win.remove(0);
+                win.push(xt);
             }
-            for chunk_min in [0usize, 1] {
-                let scr_n = sk::hyb_delta_floats(n, n_v, qk).max(1);
-                if chunk_min > 0 && sk::hyb_delta_floats(n, n_v, qk) == 0 {
-                    continue;
-                }
-                let (qb, ab, bb, sab, dtb) = (
-                    alloc(stream, &qkv)?,
-                    alloc(stream, &al)?,
-                    alloc(stream, &be)?,
-                    alloc(stream, &ssm_a)?,
-                    alloc(stream, &dt)?,
-                );
-                let (mut sb, mut ob, mut scr) = (
-                    alloc(stream, &st0)?,
-                    alloc(stream, &vec![f32::NAN; n * n_v * vd])?,
-                    alloc(stream, &vec![0f32; scr_n])?,
-                );
-                // SAFETY: USM buffers of the sizes the op reads / writes.
-                ok(
-                    unsafe {
-                        sk::hyb_delta_rule(
-                            stream,
-                            qb.as_ptr(),
-                            ab.as_ptr(),
-                            bb.as_ptr(),
-                            sab.as_ptr(),
-                            dtb.as_ptr(),
-                            sb.as_mut_ptr(),
-                            ob.as_mut_ptr(),
-                            n,
-                            n_v,
-                            n_qk,
-                            qk,
-                            cw,
-                            vd,
-                            scr.as_mut_ptr(),
-                            scr_n,
-                            chunk_min,
-                        )
-                    },
-                    "delta rule",
-                )?;
-                sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
-                note(ob.as_slice(), &cpu_o);
-                note(sb.as_slice(), &s);
+            for k in 0..kk - 1 {
+                cpu_st[k * c + ch] = win[k];
             }
         }
-        // --- gated RMSNorm -------------------------------------------------------------
-        {
-            let (rows, width, eps) = (37usize, 128usize, 1e-6f32);
-            let o = gen_x(rows * width, 471);
-            let z = gen_x(rows * width, 472);
-            let w = gen_x(width, 473);
-            let mut cpu = o.clone();
-            for r in 0..rows {
-                let x = &mut cpu[r * width..(r + 1) * width];
-                let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
-                for i in 0..width {
-                    x[i] = x[i] * inv * w[i] * silu(z[r * width + i]);
-                }
-            }
-            let (mut ob, zb, wb) = (alloc(stream, &o)?, alloc(stream, &z)?, alloc(stream, &w)?);
-            // SAFETY: USM buffers of the sizes the op reads / writes.
-            ok(
-                unsafe {
-                    sk::hyb_gated_rmsnorm(
-                        stream,
-                        ob.as_mut_ptr(),
-                        zb.as_ptr(),
-                        wb.as_ptr(),
-                        rows,
-                        width,
-                        eps,
-                    )
-                },
-                "gated norm",
-            )?;
-            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
-            note(ob.as_slice(), &cpu);
-        }
-        // --- attention q / k / v post + output gate (Qwen3.5's 256-wide heads, rope 64) --
-        for &(n, pos0, norms) in &[(5usize, 3usize, true), (1, 40, true), (9, 0, false)] {
-            let (nh, nkv, hd, rd, cap, eps) = (4usize, 2usize, 256usize, 64usize, 64usize, 1e-6f32);
-            let qg = gen_x(n * nh * 2 * hd, 481);
-            let kx = gen_x(n * nkv * hd, 482);
-            let vx = gen_x(n * nkv * hd, 483);
-            let qn: Vec<f32> = gen_x(hd, 484).iter().map(|x| 1.0 + x).collect();
-            let kn: Vec<f32> = gen_x(hd, 485).iter().map(|x| 1.0 + x).collect();
-            let inv: Vec<f32> = (0..rd / 2)
-                .map(|i| 1e7f32.powf(-(2.0 * i as f32) / rd as f32))
-                .collect();
-            let post = |src: &[f32], nw: Option<&[f32]>, pos: usize| -> Vec<f32> {
-                let mut x = src.to_vec();
-                if let Some(w) = nw {
-                    let ss = x.iter().map(|v| v * v).sum::<f32>();
-                    let r = 1.0 / (ss / hd as f32 + eps).sqrt();
-                    for i in 0..hd {
-                        x[i] = x[i] * r * w[i];
-                    }
-                }
-                let h = rd / 2;
-                let y = x.clone();
-                for i in 0..h {
-                    let a = pos as f32 * inv[i];
-                    let (sn, cs) = a.sin_cos();
-                    x[i] = y[i] * cs - y[i + h] * sn;
-                    x[i + h] = y[i] * sn + y[i + h] * cs;
-                }
-                x
-            };
-            let (mut cq, mut ckm, mut cvm, mut ckst) = (
-                vec![0f32; n * nh * hd],
-                vec![0f32; nkv * cap * hd],
-                vec![0f32; nkv * cap * hd],
-                vec![0f32; 2 * n * nkv * hd],
-            );
-            for r in 0..n {
-                for j in 0..nh {
-                    let s0 = (r * nh + j) * 2 * hd;
-                    let y = post(&qg[s0..s0 + hd], norms.then_some(&qn[..]), pos0 + r);
-                    cq[(r * nh + j) * hd..(r * nh + j + 1) * hd].copy_from_slice(&y);
-                }
-                for j in 0..nkv {
-                    let s0 = (r * nkv + j) * hd;
-                    let y = post(&kx[s0..s0 + hd], norms.then_some(&kn[..]), pos0 + r);
-                    let mo = (j * cap + pos0 + r) * hd;
-                    for i in 0..hd {
-                        // the mirrors hold f16: compare at f16
-                        ckm[mo + i] = half::f16::from_f32(y[i]).to_f32();
-                        cvm[mo + i] = half::f16::from_f32(vx[s0 + i]).to_f32();
-                        // staging: K head-major [nkv][n][hd], V n nkv hd after
-                        ckst[(j * n + r) * hd + i] = y[i];
-                        ckst[n * nkv * hd + (j * n + r) * hd + i] = vx[s0 + i];
-                    }
-                }
-            }
-            let (qgb, kb, vb, qnb, knb, ib) = (
-                alloc(stream, &qg)?,
-                alloc(stream, &kx)?,
-                alloc(stream, &vx)?,
-                alloc(stream, &qn)?,
-                alloc(stream, &kn)?,
-                alloc(stream, &inv)?,
-            );
-            let mut qo = alloc(stream, &vec![f32::NAN; n * nh * hd])?;
-            let mut stg = alloc(stream, &vec![f32::NAN; 2 * n * nkv * hd])?;
-            let mut km = sk::SyclSharedBuffer::<u16>::alloc(stream, nkv * cap * hd)
-                .map_err(|e| format!("{e}"))?;
-            let mut vm = sk::SyclSharedBuffer::<u16>::alloc(stream, nkv * cap * hd)
-                .map_err(|e| format!("{e}"))?;
-            km.as_mut_slice().fill(0);
-            vm.as_mut_slice().fill(0);
-            let kst = stg.as_mut_ptr();
-            let null = std::ptr::null();
-            // SAFETY: USM buffers of the sizes the op reads / writes (the staging 2 n nkv hd).
-            ok(
-                unsafe {
-                    sk::hyb_attn_post(
-                        stream,
-                        qgb.as_ptr(),
-                        kb.as_ptr(),
-                        vb.as_ptr(),
-                        if norms { qnb.as_ptr() } else { null },
-                        if norms { knb.as_ptr() } else { null },
-                        ib.as_ptr(),
-                        qo.as_mut_ptr(),
-                        km.as_mut_ptr(),
-                        vm.as_mut_ptr(),
-                        kst,
-                        kst.add(n * nkv * hd),
-                        hd,
-                        n * hd,
-                        n,
-                        nh,
-                        nkv,
-                        hd,
-                        rd,
-                        cap,
-                        pos0,
-                        eps,
-                    )
-                },
-                "attn post",
-            )?;
-            // The output gate over the post's q rows (as attention output stand-ins).
-            let mut cgate = cq.clone();
-            for r in 0..n {
-                for j in 0..nh {
-                    for i in 0..hd {
-                        cgate[(r * nh + j) * hd + i] *= sigmoid(qg[(r * nh + j) * 2 * hd + hd + i]);
-                    }
-                }
-            }
-            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
-            note(qo.as_slice(), &cq);
-            note(stg.as_slice(), &ckst);
-            let f = |b: &sk::SyclSharedBuffer<'_, u16>| {
-                b.as_slice()
-                    .iter()
-                    .map(|&x| half::f16::from_bits(x).to_f32())
-                    .collect::<Vec<f32>>()
-            };
-            note(&f(&km), &ckm);
-            note(&f(&vm), &cvm);
-            // SAFETY: as above.
-            ok(
-                unsafe { sk::hyb_attn_gate(stream, qo.as_mut_ptr(), qgb.as_ptr(), n, nh, hd) },
-                "attn gate",
-            )?;
-            sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
-            note(qo.as_slice(), &cgate);
-        }
-        // --- timing: the delta rule at Qwen3.5-4B's shape, 256 rows ---------------------
-        let (n, n_v, n_qk, qk, vd) = (256usize, 32usize, 16usize, 128usize, 128usize);
-        let cw = 2 * n_qk * qk + n_v * vd;
-        let qkv: Vec<f32> = gen_x(n * cw, 491).iter().map(|x| x * 2.0).collect();
-        let al = gen_x(n * n_v, 492);
-        let be = gen_x(n * n_v, 493);
-        let ssm_a: Vec<f32> = gen_x(n_v, 494)
+        let (xb, wb, mut sb, mut ob) = (
+            dev.up(&x)?,
+            dev.up(&w)?,
+            dev.up(&st0)?,
+            dev.up(&vec![f32::NAN; n * c])?,
+        );
+        // SAFETY: device buffers of the sizes the op reads / writes.
+        unsafe {
+            dev.conv(
+                D::fp(&xb),
+                D::fp(&wb),
+                D::fm(&mut sb),
+                D::fm(&mut ob),
+                [n, c, kk],
+            )?
+        };
+        dev.sync()?;
+        note(&D::read(&ob), &cpu_out);
+        note(&D::read(&sb), &cpu_st);
+    }
+    // --- the gated delta rule: per row and chunked ------------------------------------
+    // (rows, v heads, key heads, key dim, value dim, seed)
+    let cases: [(usize, usize, usize, usize, usize, u32); 4] = [
+        (1, 4, 2, 128, 64, 431),
+        (77, 4, 2, 128, 64, 441),
+        (100, 6, 3, 64, 32, 451),
+        (200, 4, 4, 128, 128, 461),
+    ];
+    for &(n, n_v, n_qk, qk, vd, seed) in &cases {
+        let qb_w = n_qk * qk;
+        let cw = 2 * qb_w + n_v * vd;
+        let qkv: Vec<f32> = gen_x(n * cw, seed).iter().map(|x| x * 2.0).collect();
+        let al = gen_x(n * n_v, seed + 1);
+        let be: Vec<f32> = gen_x(n * n_v, seed + 2).iter().map(|x| x * 4.0).collect();
+        let ssm_a: Vec<f32> = gen_x(n_v, seed + 3)
             .iter()
             .map(|x| -(0.05 + 2.8 * (x + 0.7)))
             .collect();
-        let dt = gen_x(n_v, 495);
-        let scr_n = sk::hyb_delta_floats(n, n_v, qk).max(1);
-        let (qb, ab, bb, sab, dtb) = (
-            alloc(stream, &qkv)?,
-            alloc(stream, &al)?,
-            alloc(stream, &be)?,
-            alloc(stream, &ssm_a)?,
-            alloc(stream, &dt)?,
-        );
-        let (mut sb, mut ob, mut scr) = (
-            alloc(stream, &vec![0f32; n_v * qk * vd])?,
-            alloc(stream, &vec![0f32; n * n_v * vd])?,
-            alloc(stream, &vec![0f32; scr_n])?,
-        );
-        let mut best = [f64::MAX; 2];
-        for (bi, chunk_min) in [0usize, 64].into_iter().enumerate() {
-            for it in 0..4 {
-                let t0 = Instant::now();
-                // SAFETY: USM buffers of the sizes the op reads / writes.
-                ok(
-                    unsafe {
-                        sk::hyb_delta_rule(
-                            stream,
-                            qb.as_ptr(),
-                            ab.as_ptr(),
-                            bb.as_ptr(),
-                            sab.as_ptr(),
-                            dtb.as_ptr(),
-                            sb.as_mut_ptr(),
-                            ob.as_mut_ptr(),
-                            n,
-                            n_v,
-                            n_qk,
-                            qk,
-                            cw,
-                            vd,
-                            scr.as_mut_ptr(),
-                            scr_n,
-                            chunk_min,
-                        )
-                    },
-                    "delta rule (timed)",
-                )?;
-                sk::hyb_wait(stream).map_err(|e| format!("{e}"))?;
-                if it > 0 {
-                    best[bi] = best[bi].min(t0.elapsed().as_secs_f64() * 1e3);
+        let dt = gen_x(n_v, seed + 4);
+        let st0: Vec<f32> = gen_x(n_v * qk * vd, seed + 5)
+            .iter()
+            .map(|x| x * 0.3)
+            .collect();
+        // CPU: the host forward's per-row arithmetic (f64 accumulation).
+        let mut s = st0.clone();
+        let mut cpu_o = vec![0f32; n * n_v * vd];
+        for t in 0..n {
+            let row = &qkv[t * cw..(t + 1) * cw];
+            for h in 0..n_v {
+                let kh = h % n_qk;
+                let qv = &row[kh * qk..(kh + 1) * qk];
+                let kv = &row[qb_w + kh * qk..qb_w + (kh + 1) * qk];
+                let qn = 1.0 / (qv.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+                let kn = 1.0 / (kv.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+                let qs: Vec<f32> = qv.iter().map(|x| x * qn / (qk as f32).sqrt()).collect();
+                let ks: Vec<f32> = kv.iter().map(|x| x * kn).collect();
+                let g = (ssm_a[h] * softplus(al[t * n_v + h] + dt[h])).exp();
+                let b = sigmoid(be[t * n_v + h]);
+                let sh = &mut s[h * qk * vd..(h + 1) * qk * vd];
+                sh.iter_mut().for_each(|x| *x *= g);
+                for j in 0..vd {
+                    let sk_j: f64 = (0..qk).map(|i| sh[i * vd + j] as f64 * ks[i] as f64).sum();
+                    let vt = (row[2 * qb_w + h * vd + j] - sk_j as f32) * b;
+                    for i in 0..qk {
+                        sh[i * vd + j] += ks[i] * vt;
+                    }
+                    let o: f64 = (0..qk).map(|i| sh[i * vd + j] as f64 * qs[i] as f64).sum();
+                    cpu_o[(t * n_v + h) * vd + j] = o as f32;
                 }
             }
         }
-        Ok((best[0], best[1]))
-    };
-    let ms = started.elapsed().as_millis();
-    match run() {
-        Err(e) => emit(name, "KERNEL_ERR", &format!("{e} ms={ms}")),
-        Ok((per_row, chunked)) => {
-            let ms = started.elapsed().as_millis();
-            let ok = cos_min > 0.9999 && err_max < 2e-3;
-            emit(
-                name,
-                if ok { "OK" } else { "MISCOMPUTE" },
-                &format!(
-                    "cos={cos_min:.6} err={err_max:.1e} (conv, delta rule per row + chunked, gated norm, attn post / gate); delta rule 256 rows x 32 heads: per row {per_row:.2} ms, chunked {chunked:.2} ms; ms={ms}"
-                ),
+        for chunk_min in [0usize, 1] {
+            let scr_need = dev.delta_floats(n, n_v, qk);
+            if chunk_min > 0 && scr_need == 0 {
+                continue;
+            }
+            let scr_n = scr_need.max(1);
+            let (qb, ab, bb, sab, dtb) = (
+                dev.up(&qkv)?,
+                dev.up(&al)?,
+                dev.up(&be)?,
+                dev.up(&ssm_a)?,
+                dev.up(&dt)?,
             );
+            let (mut sb, mut ob, mut scr) = (
+                dev.up(&st0)?,
+                dev.up(&vec![f32::NAN; n * n_v * vd])?,
+                dev.up(&vec![0f32; scr_n])?,
+            );
+            // SAFETY: device buffers of the sizes the op reads / writes.
+            unsafe {
+                dev.delta(
+                    [D::fp(&qb), D::fp(&ab), D::fp(&bb), D::fp(&sab), D::fp(&dtb)],
+                    D::fm(&mut sb),
+                    D::fm(&mut ob),
+                    [n, n_v, n_qk, qk, cw, vd],
+                    D::fm(&mut scr),
+                    scr_n,
+                    chunk_min,
+                )?
+            };
+            dev.sync()?;
+            note(&D::read(&ob), &cpu_o);
+            note(&D::read(&sb), &s);
         }
+    }
+    // --- gated RMSNorm ---------------------------------------------------------------
+    {
+        let (rows, width, eps) = (37usize, 128usize, 1e-6f32);
+        let o = gen_x(rows * width, 471);
+        let z = gen_x(rows * width, 472);
+        let w = gen_x(width, 473);
+        let mut cpu = o.clone();
+        for r in 0..rows {
+            let x = &mut cpu[r * width..(r + 1) * width];
+            let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
+            for i in 0..width {
+                x[i] = x[i] * inv * w[i] * silu(z[r * width + i]);
+            }
+        }
+        let (mut ob, zb, wb) = (dev.up(&o)?, dev.up(&z)?, dev.up(&w)?);
+        // SAFETY: device buffers of the sizes the op reads / writes.
+        unsafe { dev.gated(D::fm(&mut ob), D::fp(&zb), D::fp(&wb), [rows, width], eps)? };
+        dev.sync()?;
+        note(&D::read(&ob), &cpu);
+    }
+    // --- attention q / k / v post + output gate (Qwen3.5's 256-wide heads, rope 64) ----
+    for &(n, pos0, norms) in &[(5usize, 3usize, true), (1, 40, true), (9, 0, false)] {
+        let (nh, nkv, hd, rd, cap, eps) = (4usize, 2usize, 256usize, 64usize, 64usize, 1e-6f32);
+        let qg = gen_x(n * nh * 2 * hd, 481);
+        let kx = gen_x(n * nkv * hd, 482);
+        let vx = gen_x(n * nkv * hd, 483);
+        let qn: Vec<f32> = gen_x(hd, 484).iter().map(|x| 1.0 + x).collect();
+        let kn: Vec<f32> = gen_x(hd, 485).iter().map(|x| 1.0 + x).collect();
+        let inv: Vec<f32> = (0..rd / 2)
+            .map(|i| 1e7f32.powf(-(2.0 * i as f32) / rd as f32))
+            .collect();
+        let post = |src: &[f32], nw: Option<&[f32]>, pos: usize| -> Vec<f32> {
+            let mut x = src.to_vec();
+            if let Some(w) = nw {
+                let ss = x.iter().map(|v| v * v).sum::<f32>();
+                let r = 1.0 / (ss / hd as f32 + eps).sqrt();
+                for i in 0..hd {
+                    x[i] = x[i] * r * w[i];
+                }
+            }
+            let h = rd / 2;
+            let y = x.clone();
+            for i in 0..h {
+                let a = pos as f32 * inv[i];
+                let (sn, cs) = a.sin_cos();
+                x[i] = y[i] * cs - y[i + h] * sn;
+                x[i + h] = y[i] * sn + y[i + h] * cs;
+            }
+            x
+        };
+        let (mut cq, mut ckm, mut cvm, mut ckst) = (
+            vec![0f32; n * nh * hd],
+            vec![0f32; nkv * cap * hd],
+            vec![0f32; nkv * cap * hd],
+            vec![0f32; 2 * n * nkv * hd],
+        );
+        for r in 0..n {
+            for j in 0..nh {
+                let s0 = (r * nh + j) * 2 * hd;
+                let y = post(&qg[s0..s0 + hd], norms.then_some(&qn[..]), pos0 + r);
+                cq[(r * nh + j) * hd..(r * nh + j + 1) * hd].copy_from_slice(&y);
+            }
+            for j in 0..nkv {
+                let s0 = (r * nkv + j) * hd;
+                let y = post(&kx[s0..s0 + hd], norms.then_some(&kn[..]), pos0 + r);
+                let mo = (j * cap + pos0 + r) * hd;
+                for i in 0..hd {
+                    // the mirrors hold f16: compare at f16
+                    ckm[mo + i] = half::f16::from_f32(y[i]).to_f32();
+                    cvm[mo + i] = half::f16::from_f32(vx[s0 + i]).to_f32();
+                    // staging: K head-major [nkv][n][hd], V n nkv hd after
+                    ckst[(j * n + r) * hd + i] = y[i];
+                    ckst[n * nkv * hd + (j * n + r) * hd + i] = vx[s0 + i];
+                }
+            }
+        }
+        let (qgb, kb, vb, qnb, knb, ib) = (
+            dev.up(&qg)?,
+            dev.up(&kx)?,
+            dev.up(&vx)?,
+            dev.up(&qn)?,
+            dev.up(&kn)?,
+            dev.up(&inv)?,
+        );
+        let mut qo = dev.up(&vec![f32::NAN; n * nh * hd])?;
+        let mut stg = dev.up(&vec![f32::NAN; 2 * n * nkv * hd])?;
+        let mut km = dev.up16(&vec![0u16; nkv * cap * hd])?;
+        let mut vm = dev.up16(&vec![0u16; nkv * cap * hd])?;
+        let kst = D::fm(&mut stg);
+        let null = std::ptr::null();
+        // SAFETY: device buffers of the sizes the op reads / writes (the staging 2 n nkv hd).
+        unsafe {
+            dev.post(
+                [
+                    D::fp(&qgb),
+                    D::fp(&kb),
+                    D::fp(&vb),
+                    if norms { D::fp(&qnb) } else { null },
+                    if norms { D::fp(&knb) } else { null },
+                    D::fp(&ib),
+                ],
+                [D::fm(&mut qo), kst, kst.add(n * nkv * hd)],
+                [D::hm(&mut km), D::hm(&mut vm)],
+                [hd, n * hd, n, nh, nkv, hd, rd, cap, pos0],
+                eps,
+            )?
+        };
+        // The output gate over the post's q rows (as attention output stand-ins).
+        let mut cgate = cq.clone();
+        for r in 0..n {
+            for j in 0..nh {
+                for i in 0..hd {
+                    cgate[(r * nh + j) * hd + i] *= sigmoid(qg[(r * nh + j) * 2 * hd + hd + i]);
+                }
+            }
+        }
+        dev.sync()?;
+        note(&D::read(&qo), &cq);
+        note(&D::read(&stg), &ckst);
+        note(&unf16(&D::read16(&km)), &ckm);
+        note(&unf16(&D::read16(&vm)), &cvm);
+        // SAFETY: as above.
+        unsafe { dev.gate(D::fm(&mut qo), D::fp(&qgb), [n, nh, hd])? };
+        dev.sync()?;
+        note(&D::read(&qo), &cgate);
+    }
+    // --- causal attention over the f16 mirrors (GQA; prefill rows and a decode row) ----
+    // (rows, start position, q heads, kv heads, head dim, seed)
+    for &(n, pos0, nh, nkv, hd, seed) in &[
+        (5usize, 20usize, 8usize, 2usize, 256usize, 501u32),
+        (1, 40, 8, 2, 256, 511),
+        (37, 0, 4, 4, 128, 521),
+    ] {
+        let cap = 64usize;
+        let q = gen_x(n * nh * hd, seed);
+        let to16 = |v: Vec<f32>| -> Vec<u16> {
+            v.iter()
+                .map(|&x| half::f16::from_f32(x).to_bits())
+                .collect()
+        };
+        let kh = to16(gen_x(nkv * cap * hd, seed + 1));
+        let vh = to16(gen_x(nkv * cap * hd, seed + 2));
+        let (kr, vr) = (unf16(&kh), unf16(&vh));
+        let scale = 1.0 / (hd as f64).sqrt();
+        let g = nh / nkv;
+        let mut cpu = vec![0f32; n * nh * hd];
+        for r in 0..n {
+            let nk = pos0 + r + 1;
+            for h in 0..nh {
+                let kvh = h / g;
+                let qr = &q[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                let sc: Vec<f64> = (0..nk)
+                    .map(|t| {
+                        let kt = &kr[(kvh * cap + t) * hd..(kvh * cap + t + 1) * hd];
+                        (0..hd).map(|i| qr[i] as f64 * kt[i] as f64).sum::<f64>() * scale
+                    })
+                    .collect();
+                let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                let ex: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f64 = ex.iter().sum();
+                for i in 0..hd {
+                    let a: f64 = (0..nk)
+                        .map(|t| ex[t] * vr[(kvh * cap + t) * hd + i] as f64)
+                        .sum();
+                    cpu[(r * nh + h) * hd + i] = (a / sum) as f32;
+                }
+            }
+        }
+        let (qb, kb, vb) = (dev.up(&q)?, dev.up16(&kh)?, dev.up16(&vh)?);
+        let mut ob = dev.up(&vec![f32::NAN; n * nh * hd])?;
+        // SAFETY: device buffers of the sizes the op reads / writes.
+        unsafe {
+            dev.attn(
+                D::fp(&qb),
+                [D::hp(&kb), D::hp(&vb)],
+                D::fm(&mut ob),
+                [nh, nkv, hd, cap, pos0, n],
+            )?
+        };
+        dev.sync()?;
+        note(&D::read(&ob), &cpu);
+    }
+    // --- timing: the delta rule at Qwen3.5-4B's shape, 256 rows -------------------------
+    let (n, n_v, n_qk, qk, vd) = (256usize, 32usize, 16usize, 128usize, 128usize);
+    let cw = 2 * n_qk * qk + n_v * vd;
+    let qkv: Vec<f32> = gen_x(n * cw, 491).iter().map(|x| x * 2.0).collect();
+    let al = gen_x(n * n_v, 492);
+    let be = gen_x(n * n_v, 493);
+    let ssm_a: Vec<f32> = gen_x(n_v, 494)
+        .iter()
+        .map(|x| -(0.05 + 2.8 * (x + 0.7)))
+        .collect();
+    let dt = gen_x(n_v, 495);
+    let scr_need = dev.delta_floats(n, n_v, qk);
+    let scr_n = scr_need.max(1);
+    let (qb, ab, bb, sab, dtb) = (
+        dev.up(&qkv)?,
+        dev.up(&al)?,
+        dev.up(&be)?,
+        dev.up(&ssm_a)?,
+        dev.up(&dt)?,
+    );
+    let (mut sb, mut ob, mut scr) = (
+        dev.up(&vec![0f32; n_v * qk * vd])?,
+        dev.up(&vec![0f32; n * n_v * vd])?,
+        dev.up(&vec![0f32; scr_n])?,
+    );
+    let forms: &[(usize, &str)] = if scr_need > 0 {
+        &[(0, "per row"), (64, "chunked")]
+    } else {
+        &[(0, "per row")]
+    };
+    let mut timing = String::from("delta rule 256 rows x 32 heads:");
+    for &(chunk_min, label) in forms {
+        let mut best = f64::MAX;
+        for it in 0..4 {
+            let t0 = Instant::now();
+            // SAFETY: device buffers of the sizes the op reads / writes.
+            unsafe {
+                dev.delta(
+                    [D::fp(&qb), D::fp(&ab), D::fp(&bb), D::fp(&sab), D::fp(&dtb)],
+                    D::fm(&mut sb),
+                    D::fm(&mut ob),
+                    [n, n_v, n_qk, qk, cw, vd],
+                    D::fm(&mut scr),
+                    scr_n,
+                    chunk_min,
+                )?
+            };
+            dev.sync()?;
+            if it > 0 {
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        timing.push_str(&format!(" {label} {best:.2} ms"));
+    }
+    Ok((cos_min, err_max, timing))
+}
+
+/// The hybrid check's verdict: every compared pair within float noise of the reference.
+fn hyb_check_ok(cos: f64, err: f64) -> bool {
+    cos > 0.9999 && err < 2e-3
+}
+
+/// SYCL shared USM under [`hyb_kernel_check`]. `keep` holds per-call scratch (the attention
+/// partials) until the next sync.
+struct SyclHybProbe<'s> {
+    stream: &'s sk::SyclStream,
+    keep: std::cell::RefCell<Vec<sk::SyclSharedBuffer<'s, f32>>>,
+}
+
+fn sycl_ok(r: sk::Result<bool>, what: &str) -> Result<(), String> {
+    match r {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("{what} declined")),
+        Err(e) => Err(format!("{what}: {e}")),
+    }
+}
+
+impl<'s> SyclHybProbe<'s> {
+    fn buf<T: Copy>(&self, v: &[T]) -> Result<sk::SyclSharedBuffer<'s, T>, String> {
+        let mut b = sk::SyclSharedBuffer::<T>::alloc(self.stream, v.len().max(1))
+            .map_err(|e| format!("{e}"))?;
+        b.as_mut_slice()[..v.len()].copy_from_slice(v);
+        Ok(b)
+    }
+}
+
+impl<'s> HybProbeDev for SyclHybProbe<'s> {
+    type F = sk::SyclSharedBuffer<'s, f32>;
+    type H = sk::SyclSharedBuffer<'s, u16>;
+    fn up(&self, v: &[f32]) -> Result<Self::F, String> {
+        self.buf(v)
+    }
+    fn up16(&self, v: &[u16]) -> Result<Self::H, String> {
+        self.buf(v)
+    }
+    fn fp(b: &Self::F) -> *const f32 {
+        b.as_ptr()
+    }
+    fn fm(b: &mut Self::F) -> *mut f32 {
+        b.as_mut_ptr()
+    }
+    fn hp(b: &Self::H) -> *const u16 {
+        b.as_ptr()
+    }
+    fn hm(b: &mut Self::H) -> *mut u16 {
+        b.as_mut_ptr()
+    }
+    fn read(b: &Self::F) -> Vec<f32> {
+        b.as_slice().to_vec()
+    }
+    fn read16(b: &Self::H) -> Vec<u16> {
+        b.as_slice().to_vec()
+    }
+    fn delta_floats(&self, n: usize, n_v: usize, qk: usize) -> usize {
+        sk::hyb_delta_floats(n, n_v, qk)
+    }
+    fn sync(&self) -> Result<(), String> {
+        let r = sk::hyb_wait(self.stream).map_err(|e| format!("{e}"));
+        self.keep.borrow_mut().clear();
+        r
+    }
+    unsafe fn conv(
+        &self,
+        x: *const f32,
+        w: *const f32,
+        st: *mut f32,
+        out: *mut f32,
+        [n, c, k]: [usize; 3],
+    ) -> Result<(), String> {
+        sycl_ok(
+            sk::hyb_conv_silu(self.stream, x, w, st, out, n, c, k),
+            "conv",
+        )
+    }
+    unsafe fn delta(
+        &self,
+        [qkv, al, be, ssm_a, dt]: [*const f32; 5],
+        st: *mut f32,
+        o: *mut f32,
+        [n, n_v, n_qk, qk, cw, vd]: [usize; 6],
+        scr: *mut f32,
+        scr_n: usize,
+        chunk_min: usize,
+    ) -> Result<(), String> {
+        sycl_ok(
+            sk::hyb_delta_rule(
+                self.stream,
+                qkv,
+                al,
+                be,
+                ssm_a,
+                dt,
+                st,
+                o,
+                n,
+                n_v,
+                n_qk,
+                qk,
+                cw,
+                vd,
+                scr,
+                scr_n,
+                chunk_min,
+            ),
+            "delta rule",
+        )
+    }
+    unsafe fn gated(
+        &self,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        [rows, width]: [usize; 2],
+        eps: f32,
+    ) -> Result<(), String> {
+        sycl_ok(
+            sk::hyb_gated_rmsnorm(self.stream, o, z, w, rows, width, eps),
+            "gated norm",
+        )
+    }
+    unsafe fn post(
+        &self,
+        [qg, k, v, qn, kn, inv]: [*const f32; 6],
+        [q, kst, vst]: [*mut f32; 3],
+        [km, vm]: [*mut u16; 2],
+        [sst, shs, n, nh, nkv, hd, rd, cap, pos0]: [usize; 9],
+        eps: f32,
+    ) -> Result<(), String> {
+        sycl_ok(
+            sk::hyb_attn_post(
+                self.stream,
+                qg,
+                k,
+                v,
+                qn,
+                kn,
+                inv,
+                q,
+                km,
+                vm,
+                kst,
+                vst,
+                sst,
+                shs,
+                n,
+                nh,
+                nkv,
+                hd,
+                rd,
+                cap,
+                pos0,
+                eps,
+            ),
+            "attn post",
+        )
+    }
+    unsafe fn gate(
+        &self,
+        a: *mut f32,
+        qg: *const f32,
+        [n, nh, hd]: [usize; 3],
+    ) -> Result<(), String> {
+        sycl_ok(
+            sk::hyb_attn_gate(self.stream, a, qg, n, nh, hd),
+            "attn gate",
+        )
+    }
+    unsafe fn attn(
+        &self,
+        q: *const f32,
+        [km, vm]: [*const u16; 2],
+        out: *mut f32,
+        [nh, nkv, hd, cap, pos0, n]: [usize; 6],
+    ) -> Result<(), String> {
+        let mut part = self.buf(&vec![0f32; sk::hyb_attn_part_floats(nh, hd)])?;
+        let pp = part.as_mut_ptr();
+        self.keep.borrow_mut().push(part);
+        sycl_ok(
+            sk::hyb_attn(self.stream, q, km, vm, out, pp, nh, nkv, hd, cap, pos0, n),
+            "attention",
+        )
+    }
+}
+
+/// `hyb:dev_sycl`: [`hyb_kernel_check`] on the SYCL device. The forward's matvecs / GEMMs
+/// are the decode / prefill blocks', graded by their own probes.
+fn probe_hyb_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
+    let dev = SyclHybProbe {
+        stream,
+        keep: Default::default(),
+    };
+    let r = hyb_kernel_check(&dev);
+    let ms = started.elapsed().as_millis();
+    match r {
+        Err(e) => emit(name, "KERNEL_ERR", &format!("{e} ms={ms}")),
+        Ok((cos, err, timing)) => emit(
+            name,
+            if hyb_check_ok(cos, err) {
+                "OK"
+            } else {
+                "MISCOMPUTE"
+            },
+            &format!(
+                "cos={cos:.6} err={err:.1e} (conv, delta rule per row + chunked, gated norm, attn post / gate / flash); {timing}; ms={ms}"
+            ),
+        ),
+    }
+}
+
+/// Metal shared buffers under [`hyb_kernel_check`]: an op opens the command buffer if none
+/// is, `sync` commits and waits.
+struct MlxHybProbe<'s> {
+    s: &'s mk::MlxStream,
+    open: std::cell::Cell<bool>,
+}
+
+/// A shared `MTLBuffer` holding `n` `T`s.
+struct MlxProbeBuf<'s, T> {
+    b: mk::MlxDeviceBuffer<'s>,
+    n: usize,
+    _t: std::marker::PhantomData<T>,
+}
+
+impl<T: Copy> MlxProbeBuf<'_, T> {
+    fn to_vec(&self) -> Vec<T> {
+        // SAFETY: a shared buffer's host-addressable contents of `n` T's, read after a sync.
+        unsafe { std::slice::from_raw_parts(self.b.as_ptr() as *const T, self.n) }.to_vec()
+    }
+}
+
+impl<'s> MlxHybProbe<'s> {
+    fn buf<T: Copy>(&self, v: &[T]) -> Result<MlxProbeBuf<'s, T>, String> {
+        let bytes = v.len().max(1) * std::mem::size_of::<T>();
+        let mut b =
+            mk::MlxDeviceBuffer::alloc(self.s, bytes).ok_or("Metal buffer allocation failed")?;
+        // SAFETY: the buffer's contents hold at least `v.len()` T's; nothing is in flight.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), b.as_mut_ptr() as *mut T, v.len());
+        }
+        Ok(MlxProbeBuf {
+            b,
+            n: v.len(),
+            _t: std::marker::PhantomData,
+        })
+    }
+
+    fn op(&self, what: &str, f: impl FnOnce() -> bool) -> Result<(), String> {
+        if !self.open.get() {
+            if !mk::hyb::begin(self.s) {
+                return Err(format!("{what}: no command buffer"));
+            }
+            self.open.set(true);
+        }
+        if f() {
+            Ok(())
+        } else {
+            Err(format!("{what} declined"))
+        }
+    }
+}
+
+impl<'s> HybProbeDev for MlxHybProbe<'s> {
+    type F = MlxProbeBuf<'s, f32>;
+    type H = MlxProbeBuf<'s, u16>;
+    fn up(&self, v: &[f32]) -> Result<Self::F, String> {
+        self.buf(v)
+    }
+    fn up16(&self, v: &[u16]) -> Result<Self::H, String> {
+        self.buf(v)
+    }
+    fn fp(b: &Self::F) -> *const f32 {
+        b.b.as_ptr() as *const f32
+    }
+    fn fm(b: &mut Self::F) -> *mut f32 {
+        b.b.as_mut_ptr() as *mut f32
+    }
+    fn hp(b: &Self::H) -> *const u16 {
+        b.b.as_ptr() as *const u16
+    }
+    fn hm(b: &mut Self::H) -> *mut u16 {
+        b.b.as_mut_ptr() as *mut u16
+    }
+    fn read(b: &Self::F) -> Vec<f32> {
+        b.to_vec()
+    }
+    fn read16(b: &Self::H) -> Vec<u16> {
+        b.to_vec()
+    }
+    fn delta_floats(&self, _n: usize, _n_v: usize, _qk: usize) -> usize {
+        0
+    }
+    fn sync(&self) -> Result<(), String> {
+        if !self.open.replace(false) || mk::hyb::end(self.s) {
+            Ok(())
+        } else {
+            Err("command buffer failed".to_string())
+        }
+    }
+    unsafe fn conv(
+        &self,
+        x: *const f32,
+        w: *const f32,
+        st: *mut f32,
+        out: *mut f32,
+        [n, c, k]: [usize; 3],
+    ) -> Result<(), String> {
+        self.op("conv", || {
+            mk::hyb::conv_silu(self.s, x, w, st, out, n, c, k)
+        })
+    }
+    unsafe fn delta(
+        &self,
+        [qkv, al, be, ssm_a, dt]: [*const f32; 5],
+        st: *mut f32,
+        o: *mut f32,
+        [n, n_v, n_qk, qk, cw, vd]: [usize; 6],
+        _scr: *mut f32,
+        _scr_n: usize,
+        _chunk_min: usize,
+    ) -> Result<(), String> {
+        self.op("delta rule", || {
+            mk::hyb::delta_rule(
+                self.s, qkv, al, be, ssm_a, dt, st, o, n, n_v, n_qk, qk, cw, vd,
+            )
+        })
+    }
+    unsafe fn gated(
+        &self,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        [rows, width]: [usize; 2],
+        eps: f32,
+    ) -> Result<(), String> {
+        self.op("gated norm", || {
+            mk::hyb::gated_rmsnorm(self.s, o, z, w, rows, width, eps)
+        })
+    }
+    unsafe fn post(
+        &self,
+        [qg, k, v, qn, kn, inv]: [*const f32; 6],
+        [q, kst, vst]: [*mut f32; 3],
+        [km, vm]: [*mut u16; 2],
+        [sst, shs, n, nh, nkv, hd, rd, cap, pos0]: [usize; 9],
+        eps: f32,
+    ) -> Result<(), String> {
+        self.op("attn post", || {
+            mk::hyb::attn_post(
+                self.s, qg, k, v, qn, kn, inv, q, km, vm, kst, vst, sst, shs, n, nh, nkv, hd, rd,
+                cap, pos0, eps,
+            )
+        })
+    }
+    unsafe fn gate(
+        &self,
+        a: *mut f32,
+        qg: *const f32,
+        [n, nh, hd]: [usize; 3],
+    ) -> Result<(), String> {
+        self.op("attn gate", || mk::hyb::attn_gate(self.s, a, qg, n, nh, hd))
+    }
+    unsafe fn attn(
+        &self,
+        q: *const f32,
+        [km, vm]: [*const u16; 2],
+        out: *mut f32,
+        [nh, nkv, hd, cap, pos0, n]: [usize; 6],
+    ) -> Result<(), String> {
+        self.op("attention", || {
+            mk::hyb::attn(self.s, q, km, vm, out, nh, nkv, hd, cap, pos0, n)
+        })
     }
 }
 
@@ -21467,6 +21880,43 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                 }
             }
         }
+    }
+
+    // `hyb:dev_mlx`: the hybrid (qwen35) forward's own kernels against the CPU reference the
+    // SYCL probe uses. Its projections are the base / fast matvecs and GEMMs graded above.
+    {
+        let name = rustllama_tuner::VERDICT_HYB_DEV_MLX;
+        let started = Instant::now();
+        let (key, detail): (&'static str, String) = match mk::MlxStream::create(0) {
+            Some(s) if mk::hyb::available(&s) => {
+                let dev = MlxHybProbe {
+                    s: &s,
+                    open: std::cell::Cell::new(false),
+                };
+                let r = hyb_kernel_check(&dev);
+                let _ = dev.sync();
+                let ms = started.elapsed().as_millis();
+                match r {
+                    Err(e) => ("KERNEL_ERR", format!("{e} ms={ms}")),
+                    Ok((cos, err, timing)) => (
+                        if hyb_check_ok(cos, err) {
+                            "OK"
+                        } else {
+                            "MISCOMPUTE"
+                        },
+                        format!(
+                            "cos={cos:.6} err={err:.1e} (conv, delta rule, gated norm, attn post / gate / flash); {timing}; ms={ms}"
+                        ),
+                    ),
+                }
+            }
+            _ => (
+                "SKIP",
+                "the hybrid kernel library did not build".to_string(),
+            ),
+        };
+        cu_emit(name, key, &detail);
+        *counts.entry(key).or_default() += 1;
     }
 
     println!();
