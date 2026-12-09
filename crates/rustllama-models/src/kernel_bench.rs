@@ -20,7 +20,8 @@ use rustllama_tensor::{Dtype, Tensor};
 pub struct KernelBenchRow {
     /// Weight format (`q4_k`, …) or `attn`.
     pub format: String,
-    /// `matvec` (one token), `gemm` (`n` tokens), `attn-decode`, `attn-prefill`.
+    /// `matvec` (one token), `matvec-cold` (one token, the weights streamed from DRAM: a
+    /// CPU row only), `gemm` (`n` tokens), `attn-decode`, `attn-prefill`.
     pub op: &'static str,
     /// Shape: rows × columns × tokens (attention: heads × head_dim × context).
     pub m: usize,
@@ -206,12 +207,9 @@ pub fn run(opts: &KernelBenchOpts, mut emit: impl FnMut(&KernelBenchRow)) {
         if !opts.formats.is_empty() && !opts.formats.iter().any(|f| f.eq_ignore_ascii_case(name)) {
             continue;
         }
-        if k % 256 != 0
-            && matches!(
-                ty,
-                G::Q2_K | G::Q3_K | G::Q4_K | G::Q5_K | G::Q6_K | G::IQ4_XS
-            )
-        {
+        // A row must be whole blocks of the format (every block size here divides 256, so
+        // whole blocks iff k's bytes times 256 are 256 k's bytes).
+        if ty.byte_size(k as u64) * 256 != ty.byte_size(256 * k as u64) {
             continue;
         }
         // device caches are keyed by the weight's host address: a freed weight's address
@@ -238,6 +236,38 @@ pub fn run(opts: &KernelBenchOpts, mut emit: impl FnMut(&KernelBenchRow)) {
             gops: 2.0 * (m * k) as f64 / us / 1e3,
             device: if dev1 { "gpu" } else { "cpu" },
         });
+        if !dev1 {
+            // COLD: the forward pass reads each weight once a token, from DRAM — the warm
+            // row above re-reads one matrix out of the last-level cache. Copies of it
+            // (separate allocations) adding up to >= 256 MiB, cycled, time the kernel
+            // streaming from memory: a format can be fast in cache and still stream slowly.
+            // On 2 MiB pages where the OS gives them, as the loader's weights are.
+            let copies = ((256usize << 20) / (wbytes as usize).max(1)).clamp(4, 512);
+            let ws: Vec<Tensor> = (0..copies)
+                .map(|_| Tensor {
+                    storage: rustllama_tensor::Storage::CpuOwned(rustllama_tensor::huge::copy(
+                        w.storage.as_bytes(),
+                    )),
+                    ..w.clone()
+                })
+                .collect();
+            let us = best_us(opts.reps, || {
+                for wc in &ws {
+                    crate::llama_arch::matvec_tensor_dispatch(wc, &x1, &mut o1, m, k);
+                }
+            }) / copies as f64;
+            emit(&KernelBenchRow {
+                format: name.to_string(),
+                op: "matvec-cold",
+                m,
+                k,
+                n: 1,
+                us,
+                gbps: wbytes / us / 1e3,
+                gops: 2.0 * (m * k) as f64 / us / 1e3,
+                device: "cpu",
+            });
+        }
         let us = best_us(opts.reps, || {
             crate::llama_arch::matvec_tensor_batched_dispatch(&w, &xn, &mut on, m, k, n)
         });

@@ -22,7 +22,7 @@ use super::hybrid_hv::{HvBackend, HvBuf, HvModel, HvPtrs};
 use super::hybrid_ops::{AttnPostArgs, DeltaArgs, HybLayout, HybOps, HybPlan};
 use super::LlamaModel;
 use crate::accel::{self, SyclHybCtx};
-use crate::dev_seq::Off;
+use crate::dev_seq::{prof, Off};
 
 /// The SYCL backend of the host-visible hybrid forward.
 pub(super) struct Sycl;
@@ -135,6 +135,27 @@ impl SyclOps<'_, '_> {
     fn w(&mut self, t: &Tensor, k: usize, n: usize) -> Option<(*const std::ffi::c_void, i32)> {
         self.cx.weight(t, k, n)
     }
+
+    /// `f`'s ops timed under `label` (`RUSTLLAMA_PHASE_PROFILE=1`: the queue drained before
+    /// and after them; otherwise just `f`).
+    fn prof_op(
+        &mut self,
+        label: impl FnOnce() -> String,
+        f: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let t = prof::begin_with(|| {
+            let _ = sk::hyb_wait(self.cx.stream());
+        });
+        let ok = f(self);
+        prof::end_with(
+            || {
+                let _ = sk::hyb_wait(self.cx.stream());
+            },
+            t,
+            label,
+        );
+        ok
+    }
 }
 
 impl HybOps for SyclOps<'_, '_> {
@@ -165,18 +186,23 @@ impl HybOps for SyclOps<'_, '_> {
     ) -> bool {
         // SAFETY (every op below): pointers into this forward's USM buffers, sized for the
         // shapes the shared forward passes.
-        Self::ok(unsafe {
-            sk::hyb_rmsnorm(
-                self.cx.stream(),
-                x as *mut f32,
-                std::ptr::null(),
-                w,
-                y,
-                n,
-                d,
-                eps,
-            )
-        })
+        self.prof_op(
+            || "rmsnorm".into(),
+            |o| {
+                Self::ok(unsafe {
+                    sk::hyb_rmsnorm(
+                        o.cx.stream(),
+                        x as *mut f32,
+                        std::ptr::null(),
+                        w,
+                        y,
+                        n,
+                        d,
+                        eps,
+                    )
+                })
+            },
+        )
     }
 
     fn add_rmsnorm(
@@ -188,11 +214,17 @@ impl HybOps for SyclOps<'_, '_> {
         d: usize,
         eps: f32,
     ) -> bool {
-        Self::ok(unsafe { sk::hyb_rmsnorm(self.cx.stream(), h, x, w, x, n, d, eps) })
+        self.prof_op(
+            || "add + rmsnorm".into(),
+            |o| Self::ok(unsafe { sk::hyb_rmsnorm(o.cx.stream(), h, x, w, x, n, d, eps) }),
+        )
     }
 
     fn add(&mut self, h: *mut f32, x: *const f32, len: usize) -> bool {
-        Self::ok(unsafe { sk::hyb_add(self.cx.stream(), h, x, len) })
+        self.prof_op(
+            || "add".into(),
+            |o| Self::ok(unsafe { sk::hyb_add(o.cx.stream(), h, x, len) }),
+        )
     }
 
     fn mm(&mut self, w: &Tensor, x: *const f32, y: *mut f32, m: usize, k: usize, n: usize) -> bool {
@@ -218,18 +250,24 @@ impl HybOps for SyclOps<'_, '_> {
                 m: m as i32,
             });
         }
-        Self::ok(unsafe {
-            sk::hyb_mm(
-                self.cx.stream(),
-                &v,
-                x,
-                k,
-                n,
-                false,
-                self.w8a8,
-                self.p.qscr as *mut std::ffi::c_void,
-                self.p.qbytes,
-            )
+        let label = || {
+            let ms: Vec<String> = mats.iter().map(|m| m.2.to_string()).collect();
+            format!("mm {}x{k}", ms.join("+"))
+        };
+        self.prof_op(label, |o| {
+            Self::ok(unsafe {
+                sk::hyb_mm(
+                    o.cx.stream(),
+                    &v,
+                    x,
+                    k,
+                    n,
+                    false,
+                    o.w8a8,
+                    o.p.qscr as *mut std::ffi::c_void,
+                    o.p.qbytes,
+                )
+            })
         })
     }
 
@@ -250,24 +288,29 @@ impl HybOps for SyclOps<'_, '_> {
         else {
             return false;
         };
-        Self::ok(unsafe {
-            sk::hyb_swiglu(
-                self.cx.stream(),
-                wg,
-                wu,
-                wd,
-                x,
-                g,
-                u,
-                x,
-                ff,
-                d,
-                n,
-                self.w8a8,
-                self.p.qscr as *mut std::ffi::c_void,
-                self.p.qbytes,
-            )
-        })
+        self.prof_op(
+            || format!("swiglu ffn {ff}x{d}"),
+            |o| {
+                Self::ok(unsafe {
+                    sk::hyb_swiglu(
+                        o.cx.stream(),
+                        wg,
+                        wu,
+                        wd,
+                        x,
+                        g,
+                        u,
+                        x,
+                        ff,
+                        d,
+                        n,
+                        o.w8a8,
+                        o.p.qscr as *mut std::ffi::c_void,
+                        o.p.qbytes,
+                    )
+                })
+            },
+        )
     }
 
     fn conv_silu(
@@ -382,6 +425,10 @@ impl HybOps for SyclOps<'_, '_> {
 
     fn attn_gate(&mut self, a: *mut f32, qg: *const f32, n: usize, nh: usize, hd: usize) -> bool {
         Self::ok(unsafe { sk::hyb_attn_gate(self.cx.stream(), a, qg, n, nh, hd) })
+    }
+
+    fn timed(&mut self, label: &'static str, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        self.prof_op(|| label.into(), f)
     }
 }
 

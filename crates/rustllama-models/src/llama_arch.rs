@@ -325,6 +325,62 @@ pub(crate) fn matvec_tensor_batched_dispatch(
     }
 }
 
+/// [`matvec_tensor_batched_dispatch`] of several weights over the same input rows `x`
+/// (q / k / v, gate / up; `outs[i]` `[n_rows][ms[i]]`). Each weight takes its device path
+/// as it would alone; the ones left to the CPU W·A8 GEMM share ONE quantization of `x` and
+/// one parallel call (`k::matvec_tensors_batched_shared`) — the same bits as a call a
+/// matrix. An encoder's 27-token q / k / v had quantized `x` three times and joined the
+/// pool three times, ~20-50 us each on the 10-core Broadwell.
+pub(crate) fn matvec_tensors_batched_dispatch(
+    ws: &[&Tensor],
+    x: &[f32],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k_dim: usize,
+    n_rows: usize,
+) {
+    assert!(ws.len() == outs.len() && ws.len() == ms.len());
+    let collecting = crate::imatrix_collect::is_collecting();
+    let mut cpu: Vec<usize> = Vec::with_capacity(ws.len());
+    for (i, &w) in ws.iter().enumerate() {
+        let shareable = n_rows > 1
+            && !collecting
+            && w.dtype != rustllama_tensor::Dtype::PTQ1_0Raw
+            && !crate::lora::lora_adapts(&w.name)
+            && !crate::lora::row_lora_adapts(&w.name)
+            && w.element_count() as usize == ms[i] * k_dim
+            && k::matvec_tensor_batched_is_gemm(w, k_dim);
+        if !shareable {
+            matvec_tensor_batched_dispatch(w, x, outs[i], ms[i], k_dim, n_rows);
+            continue;
+        }
+        let t_pg = rustllama_kernels_cuda::phase_prof::enabled().then(std::time::Instant::now);
+        if crate::accel::try_matvec_tensor_batched_usm_f32(w, x, outs[i], ms[i], k_dim, n_rows) {
+            if let Some(t) = t_pg {
+                rustllama_kernels_cuda::phase_prof::add_prefill_gemm(t.elapsed().as_nanos() as u64);
+            }
+            continue;
+        }
+        cpu.push(i);
+    }
+    if cpu.len() >= 2 {
+        let cw: Vec<&Tensor> = cpu.iter().map(|&i| ws[i]).collect();
+        let cm: Vec<usize> = cpu.iter().map(|&i| ms[i]).collect();
+        let mut co: Vec<&mut [f32]> = outs
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| cpu.contains(i))
+            .map(|(_, o)| &mut **o)
+            .collect();
+        if k::matvec_tensors_batched_shared(&cw, x, &mut co, &cm, k_dim, n_rows) {
+            return;
+        }
+    }
+    for &i in &cpu {
+        k::matvec_tensor_batched(ws[i], x, outs[i], ms[i], k_dim, n_rows);
+    }
+}
+
 /// H4: Fused gate + up matvec dispatch. Tries the fused USM kernel
 /// (currently Q4_K / Q8_0); on miss, falls back to two independent
 /// `matvec_tensor_dispatch` calls. Behavior is identical to the

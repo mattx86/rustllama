@@ -22,6 +22,9 @@
 //!
 //! A launch that fails part-way (a weight the cache cannot place, an allocation) moves the
 //! request's K/V to the host stores and the host forward continues from there.
+//!
+//! A bidirectional encoder (EmbeddingGemma) runs the same layers over its whole input in one
+//! pass (`encode_dev`), attention through the GQA prefill kernel's bidirectional form.
 
 use std::sync::Mutex;
 
@@ -93,6 +96,9 @@ pub(in crate::gen_arch) struct GenDev {
     max_nk: usize,
     max_ff: usize,
     scratch: Mutex<Option<Scratch>>,
+    /// A bidirectional encoder's K/V (`encode_dev`): no request outlives its call, so one
+    /// grow-only mirror serves them all (taken under the scratch lock).
+    enc_kv: Mutex<DevKv>,
     /// A forward failed on the device: later requests start on the host.
     failed: std::sync::atomic::AtomicBool,
 }
@@ -340,6 +346,7 @@ impl GenModel {
             max_nk,
             max_ff,
             scratch: Mutex::new(None),
+            enc_kv: Mutex::new(DevKv::new()),
             failed: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -401,6 +408,85 @@ impl GenModel {
         done
     }
 
+    /// [`GenModel::encode`] on the device (a bidirectional encoder: EmbeddingGemma): every
+    /// row of `ids` through the layers in ONE pass — a layer's attention needs every row's
+    /// K/V first — then every row's output norm, downloaded `[n][d]`. `None` where the
+    /// device forward does not apply or a launch fails (the host encoder runs instead).
+    pub(super) fn encode_dev(&self, ids: &[i32]) -> Option<Vec<f32>> {
+        let n = ids.len();
+        if n == 0
+            || !self.encoder
+            || self.tail_from.is_some()
+            || self.altup.is_some()
+            || self.ple.is_some()
+        {
+            return None;
+        }
+        if super::trace_on() || super::mm_check().is_some() || !accel::cuda_active() {
+            return None;
+        }
+        let mut seq = accel::cuda_seq()?;
+        let dev = self.dev.get_or_init(|| self.dev_build(&mut seq)).as_ref()?;
+        if dev.failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let mut sc = dev.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kv = dev.enc_kv.lock().unwrap_or_else(|e| e.into_inner());
+        let y = self.encode_rows_dev(dev, &mut seq, &mut sc, &mut kv, ids);
+        if y.is_none() {
+            // As forward_dev: a refused launch leaves its error latched for the host
+            // forward's own GPU matvecs to misread.
+            dev.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            ck::clear_last_error();
+            let _ = ck::consume_error_count();
+            tracing::warn!(arch = %self.arch, n, "gen_arch: device encoder failed; inputs run on the host from here");
+        }
+        y
+    }
+
+    fn encode_rows_dev(
+        &self,
+        dev: &GenDev,
+        seq: &mut CudaSeq,
+        sc: &mut Option<Scratch>,
+        kv: &mut DevKv,
+        ids: &[i32],
+    ) -> Option<Vec<f32>> {
+        let (n, d) = (ids.len(), self.d_model);
+        kv.reserve(seq, &dev.slot_geo, 0, n).then_some(())?;
+        let s = self.dev_scratch(dev, seq, sc, n)?;
+        let g = seq.cache();
+        let w = |o: Off| dev.small.at::<f32>(o) as *const f32;
+        let pos = [0i32.to_ne_bytes(), ((n - 1) as i32).to_ne_bytes()].concat();
+        let ok = upload_rows(
+            g,
+            &s.buf,
+            s.h,
+            s.x,
+            s.rows * d,
+            &self.token_embd,
+            ids,
+            d,
+            self.embd_scale,
+        ) && g.dev_upload(&s.buf, s.pos * 4, &pos)
+            && self.body(dev, g, s, kv, n, 0, false, true)
+            // SAFETY: the scratch's first `n` rows of `h` and `x`, on the cache's stream.
+            && unsafe {
+                ck::rmsnorm_dev_f32(
+                    g.stream(),
+                    s.p(s.h),
+                    w(dev.output_norm),
+                    s.p(s.x),
+                    n,
+                    d,
+                    self.eps,
+                )
+            }
+            .is_ok();
+        let mut y = vec![0f32; n * d];
+        (ok && g.dev_download(&s.buf, s.x * 4, bytes_of_mut(&mut y))).then_some(y)
+    }
+
     /// The scratch for `n` rows (grown to a whole prefill chunk on the first multi-row
     /// call).
     fn dev_scratch<'s>(
@@ -412,7 +498,8 @@ impl GenModel {
     ) -> Option<&'s Scratch> {
         if sc.as_ref().is_none_or(|s| s.rows < n) {
             *sc = None;
-            let rows = if n <= 1 { 1 } else { PREFILL_ROWS };
+            // An encoder's input runs whole (`encode_dev`), past a prefill chunk.
+            let rows = if n <= 1 { 1 } else { n.max(PREFILL_ROWS) };
             let d = self.d_model;
             let mut at = 0;
             let mut take = |len: usize| {
@@ -1001,7 +1088,26 @@ impl GenModel {
                 ok!(ck::scale_f32(g.stream(), q, ld.q_scale, n * nq));
             }
             let tp = prof::begin(g);
-            if hd > 256 {
+            if self.encoder && !dec {
+                // A bidirectional encoder: the window's band each side, or every key.
+                let future = self.future(l).min(i32::MAX as usize) as i32;
+                ok!(ck::flash_attn_prefill_bidir_f16(
+                    g.stream(),
+                    q,
+                    km as *const std::ffi::c_void,
+                    vm as *const std::ffi::c_void,
+                    a,
+                    nh,
+                    nkv,
+                    hd,
+                    cap,
+                    pos0,
+                    n,
+                    window,
+                    future,
+                    softcap
+                ));
+            } else if hd > 256 {
                 ok!(ck::flash_attn_rows_f16(
                     g.stream(),
                     q,
@@ -1055,7 +1161,20 @@ impl GenModel {
             // The output projection into `x` (the normed input is spent), then the
             // residual add and the FFN norm in one launch.
             mm!(&l.wo, a, x, d, nq);
-            if let Some(pn) = ld.post_attn_norm {
+            if let (Some(pn), None) = (ld.post_attn_norm, &ld.laurel_post) {
+                // The sandwich norm, the residual add and the FFN norm in one launch.
+                ok!(ck::norm_add_rmsnorm_f32(
+                    g.stream(),
+                    h,
+                    x,
+                    w(pn),
+                    w(ld.ffn_norm),
+                    x,
+                    n,
+                    d,
+                    eps
+                ));
+            } else if let Some(pn) = ld.post_attn_norm {
                 ok!(ck::rmsnorm_dev_f32(g.stream(), x, w(pn), x, n, d, eps));
             }
             if ld.laurel_post.is_some() {
@@ -1077,7 +1196,7 @@ impl GenModel {
                     d,
                     eps
                 ));
-            } else {
+            } else if ld.post_attn_norm.is_none() {
                 ok!(ck::add_rmsnorm_f32(
                     g.stream(),
                     h,
@@ -1111,7 +1230,26 @@ impl GenModel {
                 }
                 mm!(&m.down, gt, x, d, ff);
             }
-            if let Some(pn) = ld.post_ffn_norm {
+            // The post-FFN norm, the residual add and the next norm in one launch, where
+            // no per-layer input (Gemma 4 E2B / E4B) comes between the add and that norm.
+            let ple_here = l.ple.is_some() && self.ple.is_some() && self.altup.is_none();
+            let fused_end = match (ld.post_ffn_norm, next) {
+                (Some(pn), Some(nw)) if !ple_here => Some((pn, nw)),
+                _ => None,
+            };
+            if let Some((pn, nw)) = fused_end {
+                ok!(ck::norm_add_rmsnorm_f32(
+                    g.stream(),
+                    h,
+                    x,
+                    w(pn),
+                    w(nw),
+                    x,
+                    n,
+                    d,
+                    eps
+                ));
+            } else if let Some(pn) = ld.post_ffn_norm {
                 ok!(ck::rmsnorm_dev_f32(g.stream(), x, w(pn), x, n, d, eps));
             }
             // Per-layer input (Gemma 4 E2B / E4B), after the FFN's add:
@@ -1136,9 +1274,12 @@ impl GenModel {
                 mm!(&p.proj, pt, x, d, pd);
                 ok!(ck::rmsnorm_dev_f32(g.stream(), x, w(pp), x, n, d, eps));
             }
-            match next {
-                Some(nw) => ok!(ck::add_rmsnorm_f32(g.stream(), h, x, w(nw), x, n, d, eps)),
-                None => ok!(ck::add_f32(g.stream(), h, x, n * d)),
+            match (fused_end, next) {
+                (Some(_), _) => {}
+                (None, Some(nw)) => {
+                    ok!(ck::add_rmsnorm_f32(g.stream(), h, x, w(nw), x, n, d, eps))
+                }
+                (None, None) => ok!(ck::add_f32(g.stream(), h, x, n * d)),
             }
             if let Some(sc) = l.out_scale {
                 ok!(ck::scale_f32(g.stream(), h, sc, n * d));

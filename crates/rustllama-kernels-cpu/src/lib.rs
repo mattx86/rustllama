@@ -619,6 +619,62 @@ pub fn matvec_tensor_batched(
     }
 }
 
+/// [`matvec_tensor_batched`] of several weights over the same `n_rows` input rows `xs`
+/// (q / k / v, gate / up), where every one runs the W·A8 GEMM with one activation layout:
+/// the input quantized ONCE and every matrix's row blocks in one parallel call
+/// ([`q8act::gemm_multi`]). Each output is the bits of its own [`matvec_tensor_batched`].
+/// False, with nothing written, where a weight does not take that GEMM or the layouts
+/// differ — the caller then runs them one by one.
+pub fn matvec_tensors_batched_shared(
+    ws: &[&Tensor],
+    xs: &[f32],
+    outs: &mut [&mut [f32]],
+    ms: &[usize],
+    k: usize,
+    n_rows: usize,
+) -> bool {
+    assert!(ws.len() == outs.len() && ws.len() == ms.len());
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        if n_rows < 2 || ws.is_empty() {
+            return false;
+        }
+        let fmts: Option<Vec<q8act::Fmt>> = ws
+            .iter()
+            .map(|w| q8act_fmt(w.dtype).filter(|&f| q8act::gemm_enabled(f, k)))
+            .collect();
+        let Some(fmts) = fmts else {
+            return false;
+        };
+        let f0 = fmts[0];
+        if fmts
+            .iter()
+            .any(|f| f.act_block() != f0.act_block() || f.act_pair16() != f0.act_pair16())
+        {
+            return false;
+        }
+        let act = q8act::Q8Act::quantize(f0, &xs[..n_rows * k], k, n_rows);
+        let mut parts: Vec<q8act::GemmPart> = ws
+            .iter()
+            .zip(outs.iter_mut())
+            .zip(fmts.iter().zip(ms))
+            .map(|((w, o), (&fmt, &m))| q8act::GemmPart {
+                fmt,
+                w: as_bytes(w),
+                out: &mut o[..],
+                m,
+            })
+            .collect();
+        q8act::gemm_multi(&mut parts, &act);
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (xs, outs, k, n_rows);
+        false
+    }
+}
+
 /// Fully-serial tensor matvec — never enters the rayon pool. For
 /// callers that already run INSIDE a rayon task (e.g. the MoE q★
 /// split-exec CPU branch) where nested parallelism would oversubscribe
@@ -12793,6 +12849,165 @@ unsafe fn silu_mul_f32_avx2(x: &[f32], y: &[f32], out: &mut [f32]) {
     }
 }
 
+/// GELU, tanh form (BERT / BGE / E5's FFN, Gemma's GeGLU), in place:
+/// `x = 0.5·x·(1 + tanh(u))`, `u = sqrt(2/π)·(x + 0.044715·x³)`. Computed as its equal
+/// `x / (1 + exp(-2u))` (`0.5·(1 + tanh(u)) = sigmoid(2u)`) — on AVX2 / NEON through the
+/// SiLU kernels' `exp` approximation (~2e-6 relative), so 8 / 4 lanes a step where a `tanh`
+/// a value cost ~20 ns (121 tokens of bge-small: 2.2M of them a request).
+#[inline]
+pub fn gelu_tanh_inplace_f32(x: &mut [f32]) {
+    gelu_tanh_f32_impl(x, None);
+}
+
+/// [`gelu_tanh_inplace_f32`] of `g` times `u` (GeGLU): `g = gelu(g) · u`.
+#[inline]
+pub fn gelu_tanh_mul_inplace_f32(g: &mut [f32], u: &[f32]) {
+    debug_assert_eq!(g.len(), u.len());
+    gelu_tanh_f32_impl(g, Some(u));
+}
+
+fn gelu_tanh_f32_impl(x: &mut [f32], u: Option<&[f32]>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: runtime feature detection above.
+            unsafe { gelu_tanh_f32_avx2(x, u) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { gelu_tanh_f32_neon(x, u) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    gelu_tanh_f32_scalar(x, u);
+}
+
+/// The scalar GELU (tanh form) of one value, as [`gelu_tanh_inplace_f32`] computes it.
+#[inline]
+pub fn gelu_tanh_f32(x: f32) -> f32 {
+    const C2: f32 = 2.0 * 0.797_884_6; // 2·sqrt(2/π)
+    let u2 = C2 * (x + 0.044715 * x * x * x);
+    x / (1.0 + (-u2).exp())
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn gelu_tanh_f32_scalar(x: &mut [f32], u: Option<&[f32]>) {
+    match u {
+        Some(u) => x
+            .iter_mut()
+            .zip(u)
+            .for_each(|(a, b)| *a = gelu_tanh_f32(*a) * b),
+        None => x.iter_mut().for_each(|a| *a = gelu_tanh_f32(*a)),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,avx2,fma")]
+unsafe fn gelu_tanh_f32_avx2(x: &mut [f32], u: Option<&[f32]>) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let n8 = n & !7;
+    let xp = x.as_mut_ptr();
+    let one = _mm256_set1_ps(1.0);
+    let c2 = _mm256_set1_ps(-2.0 * 0.797_884_6);
+    let c3 = _mm256_set1_ps(0.044715);
+    let mut p = 0;
+    while p < n8 {
+        let xv = _mm256_loadu_ps(xp.add(p));
+        // -2u = -2C·(x + 0.044715·x³) = -2C·x·(1 + 0.044715·x²)
+        let x2 = _mm256_mul_ps(xv, xv);
+        let t = _mm256_fmadd_ps(c3, x2, one);
+        let e = expf_approx_avx2(_mm256_mul_ps(_mm256_mul_ps(c2, xv), t));
+        let mut g = _mm256_div_ps(xv, _mm256_add_ps(one, e));
+        if let Some(u) = u {
+            g = _mm256_mul_ps(g, _mm256_loadu_ps(u.as_ptr().add(p)));
+        }
+        _mm256_storeu_ps(xp.add(p), g);
+        p += 8;
+    }
+    while p < n {
+        let g = gelu_tanh_f32(*xp.add(p));
+        *xp.add(p) = match u {
+            Some(u) => g * u[p],
+            None => g,
+        };
+        p += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gelu_tanh_f32_neon(x: &mut [f32], u: Option<&[f32]>) {
+    use std::arch::aarch64::*;
+    let n = x.len();
+    let n4 = n & !3;
+    let xp = x.as_mut_ptr();
+    let one = vdupq_n_f32(1.0);
+    let c2 = vdupq_n_f32(-2.0 * 0.797_884_6);
+    let c3 = vdupq_n_f32(0.044715);
+    let mut p = 0;
+    while p < n4 {
+        let xv = vld1q_f32(xp.add(p));
+        let t = vfmaq_f32(one, c3, vmulq_f32(xv, xv));
+        let e = expf_approx_neon(vmulq_f32(vmulq_f32(c2, xv), t));
+        let mut g = vdivq_f32(xv, vaddq_f32(one, e));
+        if let Some(u) = u {
+            g = vmulq_f32(g, vld1q_f32(u.as_ptr().add(p)));
+        }
+        vst1q_f32(xp.add(p), g);
+        p += 4;
+    }
+    while p < n {
+        let g = gelu_tanh_f32(*xp.add(p));
+        *xp.add(p) = match u {
+            Some(u) => g * u[p],
+            None => g,
+        };
+        p += 1;
+    }
+}
+
+/// LayerNorm of each `d`-wide row of `x` in place, by `w` and `b` (BERT's post-LN), after
+/// adding `res` row for row where given (`x = LN(x + res)`). The sums run in 8 lanes so they
+/// vectorize (a serial `f32` sum does not reassociate: ~4 cycles an element).
+pub fn add_layernorm_rows_f32(x: &mut [f32], res: Option<&[f32]>, w: &[f32], b: &[f32], eps: f32) {
+    let d = w.len();
+    debug_assert_eq!(b.len(), d);
+    debug_assert_eq!(x.len() % d, 0);
+    fn sum8(v: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+        let mut acc = [0f32; 8];
+        let (ch, rem) = v.as_chunks::<8>();
+        for c in ch {
+            for i in 0..8 {
+                acc[i] += f(c[i]);
+            }
+        }
+        let mut s =
+            ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+        for &v in rem {
+            s += f(v);
+        }
+        s
+    }
+    for (r, row) in x.chunks_exact_mut(d).enumerate() {
+        if let Some(res) = res {
+            row.iter_mut()
+                .zip(&res[r * d..(r + 1) * d])
+                .for_each(|(a, b)| *a += b);
+        }
+        let mean = sum8(row, |v| v) / d as f32;
+        let var = sum8(row, |v| (v - mean) * (v - mean)) / d as f32;
+        let inv = 1.0 / (var + eps).sqrt();
+        row.iter_mut()
+            .zip(w)
+            .zip(b)
+            .for_each(|((a, w), b)| *a = (*a - mean) * inv * w + b);
+    }
+}
+
 /// Elementwise add: `a += b`. AVX2 fast path when available.
 #[inline]
 pub fn add_inplace_f32(a: &mut [f32], b: &[f32]) {
@@ -23232,6 +23447,66 @@ mod tests {
         }
         // Empty input returns NEG_INFINITY (matches scalar).
         assert!(log_sum_exp_f32(&[]).is_infinite());
+    }
+
+    /// The SIMD GELU against the `tanh` form it replaces, over a range past both tails
+    /// (the `exp` approximation clamps at ±88), plain and times `u`; the 8-lane LayerNorm
+    /// against a naive f64 one.
+    #[test]
+    fn gelu_tanh_and_layernorm_match_reference() {
+        let refg = |x: f32| -> f32 {
+            let x = x as f64;
+            (0.5 * x * (1.0 + (0.797_884_560_8 * (x + 0.044715 * x * x * x)).tanh())) as f32
+        };
+        for &n in &[1usize, 7, 8, 17, 1536, 4099] {
+            let x: Vec<f32> = (0..n)
+                .map(|i| -30.0 + 60.0 * i as f32 / n.max(2) as f32 + 0.013 * (i % 7) as f32)
+                .collect();
+            let u = rand_vec(n, n as u32 + 5);
+            let mut a = x.clone();
+            gelu_tanh_inplace_f32(&mut a);
+            let mut b = x.clone();
+            gelu_tanh_mul_inplace_f32(&mut b, &u);
+            for i in 0..n {
+                let want = refg(x[i]);
+                let tol = 1e-5 + 1e-5 * want.abs();
+                assert!(
+                    (a[i] - want).abs() <= tol,
+                    "gelu x={} got {} want {want}",
+                    x[i],
+                    a[i]
+                );
+                assert!(
+                    (b[i] - want * u[i]).abs() <= tol * (1.0 + u[i].abs()),
+                    "gelu*u x={} got {} want {}",
+                    x[i],
+                    b[i],
+                    want * u[i]
+                );
+            }
+        }
+        let d = 384;
+        let rows = 3;
+        let x = rand_vec(rows * d, 77);
+        let res = rand_vec(rows * d, 78);
+        let w = rand_vec(d, 79);
+        let bias = rand_vec(d, 80);
+        let mut got = x.clone();
+        add_layernorm_rows_f32(&mut got, Some(&res), &w, &bias, 1e-12);
+        for r in 0..rows {
+            let row: Vec<f64> = (0..d)
+                .map(|j| (x[r * d + j] + res[r * d + j]) as f64)
+                .collect();
+            let mean = row.iter().sum::<f64>() / d as f64;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / d as f64;
+            for j in 0..d {
+                let want = (row[j] - mean) / (var + 1e-12).sqrt() * w[j] as f64 + bias[j] as f64;
+                assert!(
+                    (got[r * d + j] as f64 - want).abs() < 1e-4,
+                    "ln r={r} j={j}"
+                );
+            }
+        }
     }
 
     #[test]

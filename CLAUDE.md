@@ -162,7 +162,15 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   are never stored) — Llama-3.2-3B's group of 3 read each K/V row 3 times on the per-head
   kernel before (decode at depth 512 201.3 -> 202.2 tok/s, llama.cpp 203.3).
   `RUSTLLAMA_DECODE_F16_TILE=0` steps back to the one-position form,
-  `RUSTLLAMA_DECODE_F16_SPLIT_POS=<n>` moves the positions a split; the Q4_K
+  `RUSTLLAMA_DECODE_F16_SPLIT_POS=<n>` moves the positions a split. A mirror shorter than
+  1024 positions still splits up to 4 ways (`rsl_f16_decode_n_splits`): the per-layer device
+  forwards' mirror starts at 256, which had been ONE split — the unsplit per-head kernel —
+  so their decode ran slower at depth 8 than at 512 (Gemma 2 2B 205 -> 223 tok/s, llama.cpp
+  213.6; Gemma 3 1B 374 -> 425; Gemma 1.1 2B 254 -> 272, 265;
+  `RUSTLLAMA_DECODE_F16_SHORT_SPLITS=0` the old count). A group of 8 at width 256 (Gemma
+  1.1's MQA) needs 64.5 KB of shared memory in the tiled kernel and takes the per-head one;
+  opting the tiled kernel into the larger carve-out LOST (one kv head: a grid of a few
+  blocks, 272 -> 263 tok/s). The Q4_K
   decode matvecs can also run **W4A8** (int8 activations, LOSSY, graph-capturable +
   fused — one quant pass per q/k/v or gate/up group), auto-enabled only where the
   `matvec:q4_k_w4a8` verdict is correct AND faster, `RUSTLLAMA_Q4K_W4A8=0|1` to
@@ -259,7 +267,9 @@ commands in the chat REPL/TUI mirror this verb set):
   `--kernel-bench` is the builtin kernel benchmark for every arch / backend: each
   weight format's decode matvec and `--tokens` prefill GEMM on synthetic 4096x4096
   weights through the forward pass's own dispatch, plus the CPU attention kernels
-  (µs, GB/s, GOPS); `--backend` / `--formats` / `--threads` select.
+  (µs, GB/s, GOPS); `--backend` / `--formats` / `--threads` select. On the CPU a
+  `matvec-cold` row times the matvec over copies of the weight (>= 256 MiB, cycled, so each
+  call reads DRAM as a model's decode does): the warm row runs from the L3.
 - `gui` — launch the native egui GUI (`--base-url`/`--ip`/`--port`/`--api-key`, as
   `chat`). `lsp` — LSP bridge over stdio. `version`.
 
@@ -523,7 +533,12 @@ commands in the chat REPL/TUI mirror this verb set):
   summed in slice order, so a row group's four warps carry the same softmax state; fp16 Q / P,
   f32 accumulation — LOSSY as the head-256 TC prefill, graded by `attn:rows_f16_wide_tc` and
   on only where also faster than the CUDA-core kernel, `RUSTLLAMA_ATTN_WIDE_TC=0|1`): 512
-  tokens 0.708 -> 0.144 ms a layer. Gemma 3n / 4's last `shared_kv_layers` layers write no
+  tokens 0.708 -> 0.144 ms a layer. A sandwich norm (Gemma 2 / 3, GLM-4) is ONE launch with
+  the residual add and the next norm (`norm_add_rmsnorm_v4_kernel`: the branch normed, added,
+  the sum normed for the FFN or the next layer, its int8 codes written where a GEMM group is
+  armed; the products rounded apart, `__fmul_rn`, so it is the two launches' bits — graded by
+  `fused:norm_add_rmsnorm`; `RUSTLLAMA_NORM_SANDWICH=0` the two launches): decode Gemma 2 2B
+  203.0 -> 205.1 tok/s, Gemma 3 1B 367.3 -> 374.2. Gemma 3n / 4's last `shared_kv_layers` layers write no
   K/V (they read an earlier layer's), so in prefill only the last row's state matters from the
   first of them on, and nothing at all in a chunk whose logits are not wanted: both forwards
   carry just that row there (`GenModel::tail_from`, host and device; the device tail runs the
@@ -552,7 +567,9 @@ commands in the chat REPL/TUI mirror this verb set):
   barrier or global load — the MW kernel spent ~1 us a row on those). A column a thread
   (all 128 rows) spilled at 255 registers and was no faster than the MW kernel; 2 lanes 222
   registers, 4 lanes 128 (`RUSTLLAMA_HYB_DELTA_COL_TPC=2|4`, default 4). 512 rows x 32 heads:
-  MW 0.517 ms, 2 lanes 0.491, 4 lanes 0.379 (llama.cpp's delta rule ~0.33); Qwen3.5-4B pp512
+  MW 0.517 ms, 2 lanes 0.491, 4 lanes 0.379 (llama.cpp's delta rule ~0.33; 8 lanes, 16-row chunks
+  and a one-pass form fusing a row's update into the next row's dots each LOST — the kernel's
+  comment); Qwen3.5-4B pp512
   98.5 -> 95.0 ms (llama.cpp 91.5-93.8), greedy text and teacher-forced logprobs the same.
   Float order only, verdict `hyb:delta_col` (vs the MW kernel, AND faster),
   `RUSTLLAMA_HYB_DELTA_COL=0|1`. A CHUNKED form (the UT / WY products over 32-row chunks:
@@ -589,7 +606,9 @@ commands in the chat REPL/TUI mirror this verb set):
   SYCL 6.3-8.3), pp16 0.55-0.76 s (2.5-2.8), decode 2.7-3.1 -> 6.3-7.2 tok/s (7.2-7.8);
   device vs host greedy text the same over four prompts to 454 tokens, top-1 every
   position. The chunked delta rule wins in the model (pp512 5.5-6.3 vs 7.1-7.5 s a row at
-  a time) though the probe's lone 256-row call times it slower.
+  a time) though the probe's lone 256-row call times it slower. `RUSTLLAMA_PHASE_PROFILE=1`
+  times its ops as the CUDA forwards' profiler does (the queue drained before and after each
+  op, the same tables: `dev_seq::prof`'s `*_with` forms take the backend's drain).
   The run around the layers — the per-model plan, the device data in a per-thread context,
   chunks of 256 rows, seeding and the state's write-back — is `llama_arch/hybrid_hv.rs`. A
   run's final recurrent state is OWED, not copied back (`HvOwed`, shared by the cache and
@@ -845,6 +864,60 @@ commands in the chat REPL/TUI mirror this verb set):
   its type-42 experts against the same
   experts' type-40 copy in UD-IQ3_XXS, each times its `.scale`: cos 0.93, norm ratio 0.97 — a
   4-level quantizer's error, so the decode is right.
+- **Embedding models** (`[embeddings]`, `/v1/embeddings`, RAG; `rustllama-models/src/embed_model.rs`,
+  `EmbedModel`): BERT-family encoders (`BertModel`) and **EmbeddingGemma** (`gemma-embedding`).
+  EmbeddingGemma is Gemma 3's layout run as a BIDIRECTIONAL encoder on `GenModel`
+  (`GenModel::encode`, `is_encoder`): every layer sees the whole input, a sliding layer the
+  keys with |i - j| < w / 2 + 1 — HF halves the window for bidirectional attention (512 ->
+  257 each side), stored as `window` with `future = window - 1` — a full layer every key.
+  The tiled CPU attention takes keys AFTER the query through `attn_tiled::Opts::future` (0 =
+  causal; prefill only). On CUDA the whole input runs through the device-resident GenModel
+  layers in ONE pass (`GenModel::encode_dev`: a layer's attention needs every row's K/V
+  first, so the scratch grows past a prefill chunk to the input; one grow-only K/V mirror
+  serves every request), attention through the GQA prefill kernel's BI form
+  (`flash_attn_prefill_bidir_f16`: each row also sees the keys up to `future` positions
+  after it; the causal instantiations compile as before; graded by
+  `attn:prefill_bidir_f16`). Then the final norm, the `pooling_type` pooling (mean / CLS /
+  last), the `dense_2..` projections (768 -> 3072 -> 768, no bias) and L2 normalization. Its
+  SentencePiece tokenizer adds BOS AND EOS (`Tokenizer::append_eos`, called by the
+  embeddings path only — a chat prompt never gets an EOS). Vs llama-server
+  (`--embedding --pooling mean`), embeddinggemma-300M Q8_0: cosine 0.9987-0.9998 over
+  4..1634 tokens on CUDA and CPU alike, the same token counts, no trend with length (so the
+  window halving agrees). Request latency at 17 / 138 / 326 tokens, RTX 3070 Ti: 5.4 / 6.3 /
+  8.8 ms vs llama-server's 13.2 / 15.9 / 19.4 (the host forward, a round trip a projection:
+  60 / 147 / 285); laptop CPU 93 / 358 / 807 ms vs 73 / 477 / 1139.
+  BERT (`bert_arch.rs`; bge, E5, MiniLM, nomic-bert): the tokenizer reads the SEP id under the
+  spec's own spelling too (`tokenizer.ggml.seperator_token_id`) and finds `[CLS]` / `[SEP]` by
+  string where no id is pinned (bge-small-en-v1.5's GGUF has neither key: no `[CLS] … [SEP]`
+  before), and a WORD-START marked vocab (`▁word` starts a word, a bare piece continues one —
+  that GGUF, no `##` anywhere) is translated id for id into HF WordPiece's `word` / `##cont`
+  (read as is, most words were `[UNK]`: 200 tokens of a text that has 393). The vector is
+  L2-normalized (`EmbedModel::forward_embed`; bge's pooled row had norm ~9). Host body: every
+  projection through the forward pass's dispatch (it called the CPU kernels directly — a GPU
+  box encoded on the CPU, bge-small at 121 tokens 409 ms vs llama-server's 8), q / k / v over
+  one activation quantization, the tiled CPU attention with every key visible (`future =
+  usize::MAX`), SIMD GELU and residual + LayerNorm over the spin pool. CUDA body
+  (`forward_layers_dev`, f32 rows `[n][d]` on the device): q / k / v by `cuda_mm_shared`, o /
+  up / down by `cuda_mm`, attention by `bert_attn_f32` (head widths 32 / 64; a block 32 query
+  rows of a head, four warps splitting the keys, merged in warp order; the biases folded in),
+  `add_layernorm_rows` (residual + bias + LayerNorm, two-pass variance) and `bias_gelu_rows`;
+  graded by `bert:dev_cuda` against an f64 reference, `RUSTLLAMA_BERT_DEVICE=0|1`; a failed
+  launch sends this and every later input to the host body. bge-small-en-v1.5 Q8_0 vs
+  llama-server (`--pooling cls`): cosine 0.99978-0.99996 over 4..393 tokens, the same token
+  counts; RTX 3070 Ti at 6 / 21 / 62 / 142 / 445 tokens 1.4 / 1.6 / 2.1 / 2.5 / 5.0 ms vs 4.2 /
+  5.9 / 6.6 / 7.3 / 9.2 (the dispatch-GEMM host body: 3.8 / 8.8 / 15.4 / 25.7 / 90.8).
+  On the CPU an encoder's inputs are short, so each projection's fixed costs decide: the int8
+  quantization of a GEMM input is split over the spin pool from 8K values and sums its
+  16-code groups with SIMD (`Q8Act::quantize`; it ran on one core, 12-41 us a call), q / k / v
+  and gate / up quantize their input once and run as ONE pool epoch over every matrix's row
+  blocks (`q8act::gemm_multi`, each matrix cut as alone — bit-identical; reached through
+  `matvec_tensors_batched_dispatch` from the GenModel and BERT forwards), and GenModel's host
+  RoPE computes each table's cos / sin once a forward (`RopeRows`), not per layer and per q /
+  k (~3 ms of EmbeddingGemma's 40 ms at 27 tokens). 10-core Broadwell vs llama-server:
+  bge-small at 6 / 21 / 62 / 142 / 445 tokens 3.5 / 7.5 / 15.1 / 40.1 / 113 ms vs 7.1 / 10.2 /
+  23.9 / 38.3 / 128; EmbeddingGemma at 8 / 25 / 91 / 169 / 578 tokens 10.5 / 27.4 / 127 / 196
+  / 550 vs 17.9 / 30.9 / 127 / 233 / 688. (On the ten physical cores alone: ~0.5 ms faster
+  below 30 tokens, 1.6x slower at 445 — the thread count stays the pool's.)
 - The server speaks the **OpenAI** API (`/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings`, `/v1/models`, and the **Responses** API — `/v1/responses` + GET /
   DELETE `/v1/responses/{id}` + `/input_items`: `rustllama-server/src/responses.rs`
@@ -1139,6 +1212,32 @@ SYCL or Metal block, by the verdicts this run banked; not an MLA model), the K/V
 batching stages are skipped with contiguous banked (`paged_cannot_win`): the paged layout and
 engine attend on the host and lost every such A/B (decode 18 vs 158 tok/s, effective 23 vs
 32) — ~85 s a model. With both: 414 -> 265 s.
+Three more per-model stages are rules where a measurement could only confirm the rule
+(`--thorough`, or an explicit kv grid, still measures): where the model attends over the f16
+K/V mirror (not MLA, not a hybrid) the K/V type stage banks f16 without the sweep — an f16
+host K/V holds the mirror's exact bits, so it equals f32 byte for byte, and the packed types
+it grades against that exactness fail it (q8_0 81%, q4_0 73% top-1 on Qwen3-4B) — 58 s; a
+dense model whose banked placement puts every layer on a GPU that decodes on the CUDA step
+graph (`cuda_step_decodes_whole_model`, no EAGLE head / draft model configured) skips the
+drafter sweep (no drafter 155 tok/s, n-gram 113, lookahead 113) and the two host matvec
+crossovers (every candidate within 0.2%: that decode runs no host matvec), left at their
+defaults — 44 s; and `tune --threads` is no longer part of `--all` (rayon's pool is sized
+once a process: it timed one count and banked nothing, every run) — 12 s. Cold `tune --all`,
+Qwen3-4B Q4_K_M on one RTX 3070 Ti: 256 -> 142 s, 120 of them the per-system stages.
+Every stage prefills its synthetic prompt as `serve` does (`set_prefill_batched` from the
+config at `tune` start: the process cells default off and only `serve` / `model bench`
+promoted them, so each decode A/B had prefilled its 512-token prompt a token at a time — a
+kv-mirror-f16 arm ~4.7 s for ~1.1 s of decode). The kv-mirror-f16 stage (1e-b) and the
+q4k-direct stage (1e-g) run each arm as its own `model bench` child (`tune_bench_child`,
+`bench_stat`; the f16 arm's engagement read off its `kv mirror : f16` line). **GOTCHA (open):**
+flipped f32 -> f16 inside ONE process, after the f32 arm had run the device prefill block
+and the whole-step graph, every CUDA dispatch of the f16 arm silently went to the CPU (12
+tok/s, GPU idle, no error, no panic; needs both of those paths, unaffected by the prefill
+graphs, lazy host K/V, the weight arena or the drain) — the stage banked the f16 mirror OFF,
+and the K/V type rule above then did not apply. `serve` picks the mirror type once a process,
+so it never sees it; root cause not found. As children: 145.1 vs 159.8 tok/s, ENABLE, 10 s.
+Cold `tune --all`, the same model and GPU: 142 -> 97 s (kernel verdicts 33, the device block
+A/Bs ~40, per-device perf 6).
 
 The sweep's `--validate-kernels` stage runs the GPU kernel parity probes and
 caches a pass/fail **verdict** per kernel (`TuningResult.kernel_verdicts`); the
@@ -1154,7 +1253,10 @@ than the f32 GEMM.
 even when a model is already tuned, the first-load path re-runs
 `--validate-kernels` if the cache's verdicts are missing or were stamped by a
 DIFFERENT build version — so a new build (incl. a kernel fix) auto-(re)validates
-without the user clearing any cache.
+without the user clearing any cache. An embedding / reranker encoder is never swept, so its
+first load runs the verdict half alone (`autotune::maybe_validate_kernels`): an
+embeddings-only server, or one whose GPU is hidden (another system fingerprint), had no
+verdicts and ran every gated kernel off — the CPU's int8-activation matvecs too.
 
 ## Testing & validation
 
@@ -1307,7 +1409,15 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   Q2_0 1.1-1.2x / 2.5-3.5x. The matvec and the prefill GEMM are graded
   apart (`cpu:w8a8:<fmt>` / `cpu:w8a8_gemm:<fmt>`): a format can win one and lose the
   other. x86 runs a four-row matvec form (one activation load serves four rows;
-  `RUSTLLAMA_CPU_ROWS4=0` = one row at a time, only float summation order differs). On x86
+  `RUSTLLAMA_CPU_ROWS4=0` = one row at a time, only float summation order differs). Four rows
+  are four DRAM streams a thread, and the L2 streamer neither crosses a 4 KiB page nor keeps
+  forty streams fed (cold Q4_K, one row a time 33.7 GB/s, four 27.6): the four-row kernels
+  prefetch each row `RUSTLLAMA_CPU_PREFETCH=<bytes>` ahead (default 512, 0 = none; past a
+  row's end, the same row of the next group). From DRAM (`doctor --kernel-bench`'s
+  `matvec-cold` row), Broadwell: Q4_0 30.8 -> 35.6 GB/s, Q4_K 28.6 -> 35.3 (256 and 1024 bytes
+  less); Qwen3-4B decode Q4_0 13.1 -> 14.4 tok/s (llama.cpp 14.2), Q4_K_M 14.1 -> 15.4; on a
+  6P + 8E Raptor Lake laptop (three interleaved rounds, it throttles) Q4_K_M 5.0 / 6.0 / 6.8 ->
+  5.9 / 7.2 / 7.2 (llama.cpp CPU 4.0 / 5.5 / 5.6). On x86
   IQ4_XS takes its activation in a PAIR16 layout (`Fmt::act_pair16`: each 64 codes'
   middle 16-byte groups swapped, so a 32-byte load lines up with the low / high nibbles of
   one 16-byte weight load — no shuffle a pair; the scales come pre-split even / odd), a
@@ -1322,7 +1432,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   F16" rule read 4-6x the bytes per decode and spent ~40 s dequantizing a 4B model — and
   the IQ2 / IQ3_XXS / IQ1 / FP4 / Q2_0 ones too.
   Broadwell 10C, Qwen3-4B decode vs llama.cpp: Q2_K 17.7 / 14.4, Q3_K_M 14.2 / 12.7,
-  IQ4_XS 13.3 / 10.8, Q4_K_M 12.1 / 12.0, Q4_0 12.5 / 13.6; 0.6B Q8_0 43.8 / 41.6.
+  IQ4_XS 13.3 / 10.8, Q4_K_M 12.1 / 12.0, Q4_0 12.5 / 13.6; 0.6B Q8_0 43.8 / 41.6 (before the
+  row prefetch above; with it, a later session: Q4_0 14.4 / 14.2, Q4_K_M 15.4).
   PACKED PREFILL GEMM (`q8act/pack.rs` x86, `q8act/pack_neon.rs` aarch64;
   `RUSTLLAMA_CPU_PACK=0` = the row kernels): from 8 tokens, the K-quant and IQ3_S GEMMs
   (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ3_S, + IQ4_XS on aarch64) decode each L2-sized row

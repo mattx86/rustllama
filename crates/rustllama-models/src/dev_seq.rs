@@ -60,6 +60,8 @@ pub(crate) fn graph_on() -> bool {
 /// stream before and after it (slow: a diagnostic, and decode steps run eagerly under
 /// it), the times summed by label and printed to stderr after every prefill forward and
 /// every 64 decode steps, with the forward's whole time and the part no label covers.
+/// The `*_with` forms take the backend's drain (the SYCL hybrid forward's queue wait); the
+/// others drain a CUDA cache's stream.
 pub(crate) mod prof {
     use std::cell::RefCell;
     use std::time::Instant;
@@ -83,18 +85,32 @@ pub(crate) mod prof {
 
     /// Start timing an op: the stream drained first. `None` when off.
     pub(crate) fn begin(g: &ck::CudaMatvecCache) -> Option<Instant> {
+        begin_with(|| g.dev_sync())
+    }
+
+    /// [`begin`] with the backend's own drain.
+    pub(crate) fn begin_with<R>(sync: impl FnOnce() -> R) -> Option<Instant> {
         on().then(|| {
-            g.dev_sync();
+            let _ = sync();
             Instant::now()
         })
     }
 
     /// End an op [`begin`] started (`t`), under `label`.
     pub(crate) fn end(g: &ck::CudaMatvecCache, t: Option<Instant>, label: impl FnOnce() -> String) {
+        end_with(|| g.dev_sync(), t, label)
+    }
+
+    /// [`end`] with the backend's own drain.
+    pub(crate) fn end_with<R>(
+        sync: impl FnOnce() -> R,
+        t: Option<Instant>,
+        label: impl FnOnce() -> String,
+    ) {
         let Some(t) = t else {
             return;
         };
-        g.dev_sync();
+        let _ = sync();
         let us = t.elapsed().as_secs_f64() * 1e6;
         let label = label();
         ACC.with(|a| {
@@ -112,6 +128,15 @@ pub(crate) mod prof {
     /// Start timing a forward of `rows` rows: a prefill first prints the decode steps
     /// accumulated since the last table, so its own table holds its ops alone.
     pub(crate) fn fwd_begin(g: &ck::CudaMatvecCache, tag: &str, rows: usize) -> Option<Instant> {
+        fwd_begin_with(|| g.dev_sync(), tag, rows)
+    }
+
+    /// [`fwd_begin`] with the backend's own drain.
+    pub(crate) fn fwd_begin_with<R>(
+        sync: impl FnOnce() -> R,
+        tag: &str,
+        rows: usize,
+    ) -> Option<Instant> {
         if on() && rows > 1 {
             ACC.with(|a| {
                 let mut a = a.borrow_mut();
@@ -120,16 +145,26 @@ pub(crate) mod prof {
                 }
             });
         }
-        begin(g)
+        begin_with(sync)
     }
 
     /// A forward of `rows` rows that [`fwd_begin`] started (`t`) is done: print the table
     /// after a prefill, and after every 64th decode step.
     pub(crate) fn finish(g: &ck::CudaMatvecCache, t: Option<Instant>, tag: &str, rows: usize) {
+        finish_with(|| g.dev_sync(), t, tag, rows)
+    }
+
+    /// [`finish`] with the backend's own drain.
+    pub(crate) fn finish_with<R>(
+        sync: impl FnOnce() -> R,
+        t: Option<Instant>,
+        tag: &str,
+        rows: usize,
+    ) {
         let Some(t) = t else {
             return;
         };
-        g.dev_sync();
+        let _ = sync();
         let us = t.elapsed().as_secs_f64() * 1e6;
         ACC.with(|a| {
             let mut a = a.borrow_mut();

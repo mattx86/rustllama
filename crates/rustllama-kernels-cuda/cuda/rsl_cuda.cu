@@ -8769,7 +8769,11 @@ template <int N> __device__ __forceinline__ void rsl_cp_async_wait() {
 // global loads (Qwen 3.5 4B, 512 rows x 32 heads: ~560 us a layer). The same arithmetic but
 // where the decay is applied (D = g (s.k), the new state g s + k u in one FMA): float order
 // only. RUSTLLAMA_HYB_DELTA_COL=0 / the hyb:delta_col verdict; RUSTLLAMA_HYB_DELTA_COL_TPC
-// = 2 | 4 the lanes a column (default 4).
+// = 2 | 4 the lanes a column (default 4). TRIED AND REMOVED (512 rows x 32 heads / Qwen 3.5
+// 4B pp512, against this kernel's 0.378 ms / 93.5 ms): 8 lanes a column (a third butterfly
+// level) 0.445 / 94.3; 16 rows a chunk (half the barriers) 0.531 / 97.1; ONE pass a row —
+// o = g P + u (k.q) with P = s.q reduced beside D, the update fused into the next row's dots
+// (the same state bits) — 0.441 vs 0.417 / 94.8 vs 93.7.
 #define RSL_DC_R 8
 __device__ __forceinline__ void rsl_cp_async_ca4(void *smem, const void *gmem) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -18807,6 +18811,222 @@ extern "C" int rsl_cuda_add_bias_rows(rsl_cuda_stream *s, float *x, const float 
     return rsl_cuda_check("rsl_cuda_add_bias_rows");
 }
 
+// ---------- BERT encoder (bge / e5 / MiniLM embeddings, BGE rerankers) ----------
+// The post-LN BERT block the host forward runs (bert_arch.rs), kept on the device between
+// its projections: bidirectional attention over the projections' f32 rows with the q / k /
+// v biases added as they are read, x = LayerNorm(x + (o + bias)) after the attention and
+// the FFN, and gelu_tanh(up + bias) between the FFN's two GEMMs. It ran every op but the
+// projections on the host, a round trip each: bge-small at 142 tokens 26 ms a request.
+
+// out[n][d] = softmax(q k^T / sqrt(HD)) v per head, every query seeing every key (no
+// mask); q / k / v [n][d] (d = heads * HD) as the projections wrote them, each + its bias
+// where given. A block is 32 query rows of one head and 4 warps; warp w takes keys w, w + 4,
+// ... of each 32-key K / V tile staged in shared memory (every lane reads the same key: a
+// broadcast), lane r one query row with its scaled q and accumulator in registers, one
+// rescale per tile; the 4 warps' online-softmax states merge through shared memory in
+// warp order (deterministic).
+template <int HD>
+__global__ void __launch_bounds__(128)
+    bert_attn_f32_kernel(const float *__restrict__ q, const float *__restrict__ k,
+                         const float *__restrict__ v, const float *__restrict__ bq,
+                         const float *__restrict__ bk, const float *__restrict__ bv,
+                         float *__restrict__ out, int n, int d, float scale) {
+    constexpr int QT = 32, S = 4, KT = 32, KW = KT / S;
+    __shared__ __align__(16) float ks[KT * HD];
+    __shared__ __align__(16) float vs[KT * HD];
+    __shared__ float red[QT][HD + 1];
+    __shared__ float sm[S][QT], sl[S][QT];
+    const int h = blockIdx.y, q0 = blockIdx.x * QT;
+    const int lane = threadIdx.x & 31, sp = threadIdx.x >> 5;
+    const int col = h * HD;
+    // A pad row past n computes on the last row and stores nothing.
+    const int row = min(q0 + lane, n - 1);
+    float qr[HD], acc[HD];
+#pragma unroll
+    for (int c = 0; c < HD; c += 4) {
+        float4 a = *reinterpret_cast<const float4 *>(q + (size_t)row * d + col + c);
+        if (bq) {
+            const float4 b = *reinterpret_cast<const float4 *>(bq + col + c);
+            a.x += b.x, a.y += b.y, a.z += b.z, a.w += b.w;
+        }
+        qr[c] = a.x * scale, qr[c + 1] = a.y * scale, qr[c + 2] = a.z * scale,
+        qr[c + 3] = a.w * scale;
+        acc[c] = acc[c + 1] = acc[c + 2] = acc[c + 3] = 0.f;
+    }
+    float m = -INFINITY, l = 0.f;
+    for (int t0 = 0; t0 < n; t0 += KT) {
+        const int kv = min(KT, n - t0);
+        __syncthreads(); // the previous tile's readers are done
+        for (int i = threadIdx.x; i < KT * HD / 4; i += 128) {
+            const int jj = (i * 4) / HD, c = (i * 4) % HD;
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = a;
+            if (jj < kv) {
+                const size_t o = (size_t)(t0 + jj) * d + col + c;
+                a = *reinterpret_cast<const float4 *>(k + o);
+                b = *reinterpret_cast<const float4 *>(v + o);
+                if (bk) {
+                    const float4 e = *reinterpret_cast<const float4 *>(bk + col + c);
+                    a.x += e.x, a.y += e.y, a.z += e.z, a.w += e.w;
+                }
+                if (bv) {
+                    const float4 e = *reinterpret_cast<const float4 *>(bv + col + c);
+                    b.x += e.x, b.y += e.y, b.z += e.z, b.w += e.w;
+                }
+            }
+            *reinterpret_cast<float4 *>(ks + jj * HD + c) = a;
+            *reinterpret_cast<float4 *>(vs + jj * HD + c) = b;
+        }
+        __syncthreads();
+        if (sp >= kv) continue; // no key of this warp in the tile (uniform per warp)
+        float s[KW];
+        float mt = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < KW; ++t) {
+            const int jj = sp + S * t;
+            float dot = 0.f;
+#pragma unroll
+            for (int c = 0; c < HD; ++c) dot = fmaf(qr[c], ks[jj * HD + c], dot);
+            s[t] = jj < kv ? dot : -INFINITY;
+            mt = fmaxf(mt, s[t]);
+        }
+        const float mn = fmaxf(m, mt);
+        const float corr = expf(m - mn); // 0 on the first tile (m = -inf)
+        l *= corr;
+#pragma unroll
+        for (int c = 0; c < HD; ++c) acc[c] *= corr;
+#pragma unroll
+        for (int t = 0; t < KW; ++t) {
+            const int jj = sp + S * t;
+            const float p = expf(s[t] - mn); // a masked key: 0
+            l += p;
+#pragma unroll
+            for (int c = 0; c < HD; ++c) acc[c] = fmaf(p, vs[jj * HD + c], acc[c]);
+        }
+        m = mn;
+    }
+    sm[sp][lane] = m;
+    sl[sp][lane] = l;
+    __syncthreads();
+    float mx = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < S; ++w) mx = fmaxf(mx, sm[w][lane]);
+    float tot = 0.f;
+#pragma unroll
+    for (int w = 0; w < S; ++w) tot += sl[w][lane] * expf(sm[w][lane] - mx); // key 0 is warp 0's
+    const float f = expf(m - mx) / tot;
+#pragma unroll
+    for (int w = 0; w < S; ++w) {
+        if (sp == w) {
+#pragma unroll
+            for (int c = 0; c < HD; ++c) red[lane][c] = (w == 0 ? 0.f : red[lane][c]) + acc[c] * f;
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < QT * HD; i += 128) {
+        const int r = i / HD, c = i % HD;
+        if (q0 + r < n) out[(size_t)(q0 + r) * d + col + c] = red[r][c];
+    }
+}
+
+extern "C" int rsl_cuda_bert_attn_f32(rsl_cuda_stream *s, const float *q, const float *k,
+                                      const float *v, const float *bq, const float *bk,
+                                      const float *bv, float *out, int n, int n_heads,
+                                      int head_dim) {
+    if (!s || !q || !k || !v || !out || n <= 0 || n_heads <= 0) return -1;
+    if (head_dim != 32 && head_dim != 64) return -2;
+    cudaSetDevice(s->device);
+    const dim3 grid((n + 31) / 32, n_heads);
+    const int d = n_heads * head_dim;
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    if (head_dim == 32)
+        bert_attn_f32_kernel<32><<<grid, 128, 0, s->stream>>>(q, k, v, bq, bk, bv, out, n, d, scale);
+    else
+        bert_attn_f32_kernel<64><<<grid, 128, 0, s->stream>>>(q, k, v, bq, bk, bv, out, n, d, scale);
+    return rsl_cuda_check("rsl_cuda_bert_attn_f32");
+}
+
+// x[r] = LayerNorm(x[r] + (res[r] + rb)) * w + b, a block a row (res / rb optional: the
+// embedding LayerNorm has neither). The residual's terms in the host forward's order — its
+// projection wrote o + bias, then x + o — and the variance from the centred values (two
+// passes over registers), as the host kernel computes it.
+__global__ void add_layernorm_rows_kernel(float *__restrict__ x, const float *__restrict__ res,
+                                          const float *__restrict__ rb,
+                                          const float *__restrict__ w,
+                                          const float *__restrict__ b, int d, float eps) {
+    constexpr int MAXV = 8;
+    __shared__ float sh0[32], sh1[32];
+    float *xr = x + (size_t)blockIdx.x * d;
+    const float *rr = res ? res + (size_t)blockIdx.x * d : nullptr;
+    float vals[MAXV];
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < MAXV; ++i) {
+        const int c = threadIdx.x + i * blockDim.x;
+        float t = 0.f;
+        if (c < d) {
+            t = xr[c];
+            if (rr) {
+                float r = rr[c];
+                if (rb) r += rb[c];
+                t += r;
+            }
+        }
+        vals[i] = t;
+        s += t;
+    }
+    const float mean = rsl_block_sum(s, sh0) / (float)d;
+    float qs = 0.f;
+#pragma unroll
+    for (int i = 0; i < MAXV; ++i) {
+        const int c = threadIdx.x + i * blockDim.x;
+        if (c < d) {
+            const float dv = vals[i] - mean;
+            qs = fmaf(dv, dv, qs);
+        }
+    }
+    const float inv = rsqrtf(rsl_block_sum(qs, sh1) / (float)d + eps);
+#pragma unroll
+    for (int i = 0; i < MAXV; ++i) {
+        const int c = threadIdx.x + i * blockDim.x;
+        if (c < d) xr[c] = (vals[i] - mean) * inv * w[c] + b[c];
+    }
+}
+
+extern "C" int rsl_cuda_add_layernorm_rows(rsl_cuda_stream *s, float *x, const float *res,
+                                           const float *rb, const float *w, const float *b,
+                                           int n, int d, float eps) {
+    if (!s || !x || !w || !b || n <= 0 || d <= 0) return -1;
+    if (rb && !res) return -1;
+    const int threads = d < 256 ? ((d + 31) & ~31) : 256;
+    if (d > threads * 8) return -2;
+    cudaSetDevice(s->device);
+    add_layernorm_rows_kernel<<<n, threads, 0, s->stream>>>(x, res, rb, w, b, d, eps);
+    return rsl_cuda_check("rsl_cuda_add_layernorm_rows");
+}
+
+// x[r, c] = gelu_tanh(x[r, c] + bias[c]) (bias optional): BERT's FFN activation, rsl_glu_act's
+// tanh form.
+__global__ void bias_gelu_rows_kernel(float *__restrict__ x, const float *__restrict__ bias,
+                                      long total, int d) {
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long)gridDim.x * blockDim.x) {
+        float t = x[i];
+        if (bias) t += bias[i % d];
+        x[i] = rsl_glu_act(t, 1);
+    }
+}
+
+extern "C" int rsl_cuda_bias_gelu_rows(rsl_cuda_stream *s, float *x, const float *bias, int n,
+                                       int d) {
+    if (!s || !x || n <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    const long total = (long)n * d;
+    const long want = (total + 255) / 256;
+    const int blocks = (int)(want < 8192 ? want : 8192);
+    bias_gelu_rows_kernel<<<blocks, 256, 0, s->stream>>>(x, bias, total, d);
+    return rsl_cuda_check("rsl_cuda_bias_gelu_rows");
+}
+
 // ---------- Priority 3: Q3_K + PQ2_0 (parity-gap close) ----------
 
 // Q3_K: 110 B / 256 wts. { hmask[32], qs[64], scales[12], d:f16 }.
@@ -19976,6 +20196,105 @@ extern "C" int rsl_cuda_rmsnorm_dev_f32(rsl_cuda_stream *s, const float *x,
         rmsnorm_kernel<<<n_rows, 256, 0, s->stream>>>(x, w, y, d, eps);
     }
     return rsl_cuda_check("rsl_cuda_rmsnorm_dev_f32");
+}
+
+// A sandwich norm's block end in ONE launch (Gemma 2 / 3, GLM-4: the attention or FFN
+// output normed before its residual add, then the next norm): `t = rmsnorm(branch) * pw`,
+// `hidden += t`, `y = rmsnorm(hidden) * nw` — rmsnorm_v4_kernel of the branch in place,
+// then add_rmsnorm_v4_kernel. Each thread owns the same float4s as in those two kernels,
+// the reductions are the same rsl_block_sum, and t's two products are __fmul_rn (never
+// contracted into the add that follows, as a stored t could not be): the same bits.
+// `branch` may be `y` (every read of a row's branch is done before its first y store).
+template <bool QZ>
+__global__ void norm_add_rmsnorm_v4_kernel(float *hidden, const float *branch,
+                                           const float *pw, const float *nw, float *y,
+                                           int d, float eps, signed char *xq = nullptr,
+                                           float *xs = nullptr, int *xsum = nullptr) {
+    const int row = blockIdx.x;
+    float4 *hr = reinterpret_cast<float4 *>(hidden + (size_t)row * d);
+    const float4 *br = reinterpret_cast<const float4 *>(branch + (size_t)row * d);
+    const float4 *pr = reinterpret_cast<const float4 *>(pw);
+    const float4 *wr = reinterpret_cast<const float4 *>(nw);
+    float4 *yr = reinterpret_cast<float4 *>(y + (size_t)row * d);
+    const int d4 = d >> 2;
+    __shared__ float sh[32];
+    float local = 0.f;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 v = br[i];
+        local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv1 = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
+    local = 0.f;
+    for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+        const float4 b = br[i];
+        const float4 g = pr[i];
+        const float4 t = make_float4(__fmul_rn(__fmul_rn(b.x, inv1), g.x),
+                                     __fmul_rn(__fmul_rn(b.y, inv1), g.y),
+                                     __fmul_rn(__fmul_rn(b.z, inv1), g.z),
+                                     __fmul_rn(__fmul_rn(b.w, inv1), g.w));
+        const float4 a = hr[i];
+        const float4 v = make_float4(a.x + t.x, a.y + t.y, a.z + t.z, a.w + t.w);
+        hr[i] = v;
+        local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    // rsl_block_sum's barriers also order every thread's branch reads before any y store.
+    const float inv = rsqrtf(rsl_block_sum(local, sh) / (float)d + eps);
+    if constexpr (!QZ) {
+        for (int i = threadIdx.x; i < d4; i += blockDim.x) {
+            const float4 v = hr[i];
+            const float4 g = wr[i];
+            yr[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+        }
+    } else { // as rmsnorm_v4_kernel<true>
+        for (int i0 = 0; i0 < d4; i0 += blockDim.x) {
+            const int i = i0 + (int)threadIdx.x;
+            const bool on = i < d4;
+            float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (on) {
+                const float4 v = hr[i];
+                const float4 g = wr[i];
+                o = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                                v.w * inv * g.w);
+                yr[i] = o;
+            }
+            rsl_quant_act4(o, on, (size_t)row * d + (size_t)i * 4, xq, xs, xsum);
+        }
+    }
+}
+
+static bool rsl_norm_sandwich_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = std::getenv("RUSTLLAMA_NORM_SANDWICH");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+
+// `branch = rmsnorm(branch) * pw; hidden += branch; y = rmsnorm(hidden) * nw` — one
+// launch where the float4 form applies (RUSTLLAMA_NORM_SANDWICH=0: the two launches, the
+// same bits; also where it does not, and then `branch` holds the normed branch after).
+extern "C" int rsl_cuda_norm_add_rmsnorm_f32(rsl_cuda_stream *s, float *hidden, float *branch,
+                                             const float *pw, const float *nw, float *y,
+                                             int n_rows, int d, float eps) {
+    if (!s || !hidden || !branch || !pw || !nw || !y || n_rows <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    if (!rsl_norm_sandwich_on() || !rsl_norm_v4_ok(hidden, branch, pw, y, d) ||
+        ((size_t)nw & 15) != 0) {
+        const int rc = rsl_cuda_rmsnorm_dev_f32(s, branch, pw, branch, n_rows, d, eps);
+        if (rc != 0) return rc;
+        return rsl_cuda_add_rmsnorm_f32(s, hidden, branch, nw, y, n_rows, d, eps);
+    }
+    if (rsl_take_act_quant(s, n_rows, d)) {
+        norm_add_rmsnorm_v4_kernel<true><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+            hidden, branch, pw, nw, y, d, eps, s->q4k_act_xq, s->q4k_act_xs, s->q4k_xsum);
+        rsl_act_quant_done(s, y, (size_t)n_rows * d);
+    } else {
+        norm_add_rmsnorm_v4_kernel<false><<<n_rows, rsl_norm_v4_threads(d), 0, s->stream>>>(
+            hidden, branch, pw, nw, y, d, eps);
+    }
+    return rsl_cuda_check("rsl_cuda_norm_add_rmsnorm_f32");
 }
 
 // Launcher for qk_head_norm_f32_kernel (defined above the mat-vec section).
@@ -22496,12 +22815,32 @@ static inline int rsl_f16_gqa_split_mult() {
 static_assert(RSL_F16_DECODE_MAX_SPLITS <= RSL_F16_GQA_MAX_SPLITS &&
                   RSL_F16_GQA_MAX_SPLITS <= 64,
               "rsl_cuda_ensure_fd_scratch sizes the f16 partials for 64 splits");
+// A SHORT mirror still splits its window up to 4 ways (a split a 64 positions): the per-layer
+// device forwards grow theirs from 256 positions (dev_seq's DevKv), and one split there sent
+// every decode step to the unsplit kernel — a block a head walking the whole window — so a
+// Gemma 2 2B decode ran slower at a 72-position window than at 576 (205 vs 216 tok/s).
+// Depth 8: Gemma 2 2B 205 -> 223, Gemma 3 1B 374 -> 425, Gemma 1.1 2B 254 -> 272; depth 512
+// and the main llama path (its mirror is the whole context) unchanged.
+// RUSTLLAMA_DECODE_F16_SHORT_SPLITS=0: the count above alone.
+static inline bool rsl_f16_short_splits_on() {
+    static int e = -1;
+    if (e < 0) {
+        const char *s = std::getenv("RUSTLLAMA_DECODE_F16_SHORT_SPLITS");
+        e = (s && s[0] == '0') ? 0 : 1;
+    }
+    return e != 0;
+}
 static inline int rsl_f16_decode_n_splits(int max_ctx) {
     int ns = (max_ctx + 255) / 256;
+    if (ns < 4 && rsl_f16_short_splits_on()) {
+        const int sh = (max_ctx + 63) / 64;
+        ns = sh < 4 ? sh : 4;
+    }
     if (ns < 1) ns = 1;
     if (ns > RSL_F16_DECODE_MAX_SPLITS) ns = RSL_F16_DECODE_MAX_SPLITS;
     return ns;
 }
+
 
 // Launch the f16 split-KV decode (kv_len >= 1, or d_pos != nullptr for the graph twin).
 // Pure launch — capture-safe. Returns false when ineligible (head_dim not 128/256,
@@ -22525,6 +22864,10 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
         if (ns_g > RSL_F16_GQA_MAX_SPLITS) ns_g = RSL_F16_GQA_MAX_SPLITS;
         const size_t need_g = (size_t)n_heads * ns_g * (head_dim + 2);
         const size_t shmem_g = rsl_gqa_shmem_bytes(ngt, head_dim);
+        // Past 48 KB (a group of 8 at width 256: Gemma 1.1's MQA, 64.5 KB) the per-head
+        // kernel below runs. TRIED: opting the tiled kernel into the larger carve-out — one
+        // kv head makes its grid a few blocks: Gemma 1.1 2B decode 272 -> 263 tok/s at depth
+        // 8, 261 -> 249 at 512 (with 4x the splits and 16-position splits, 265 / 260).
         if (shmem_g <= (size_t)48 * 1024 && s->fd_partials && s->fd_partials_cap >= need_g &&
             s->fd_counter && s->fd_counter_cap >= (size_t)n_kv_heads) {
             static int logged_g = 0;
@@ -24841,12 +25184,15 @@ __device__ __forceinline__ void rsl_mma_f16(float (&c)[4], unsigned a0, unsigned
 // a row's 32-element group sits in the four lanes of one quad (8 values each), so its
 // max-abs and code sum are two shuffles; the codes are q4k_quant_act_kernel's of the
 // stored values. `out` itself is the same either way.
-template <int D, bool QZ>
+// BI: a BIDIRECTIONAL encoder (EmbeddingGemma) — a row also sees the call's keys up to
+// `future` positions after it (INT_MAX: all of them; with a window w, w - 1: the symmetric
+// band). Only that instantiation reads `future`; the causal ones compile as before.
+template <int D, bool QZ, bool BI = false>
 __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     const float *__restrict__ q, const half *__restrict__ k, const half *__restrict__ v,
     float *__restrict__ out, int n_heads, int G, int max_ctx, int kv_len_base, int n_new,
     float scale, int window, float softcap, signed char *__restrict__ xq = nullptr,
-    float *__restrict__ xs = nullptr, int *__restrict__ xsum = nullptr) {
+    float *__restrict__ xs = nullptr, int *__restrict__ xsum = nullptr, int future = 0) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int KT = RslFa3<D>::KT, P = RslFa3<D>::P;
     constexpr int NC = D / 16, NO = D / 8, NT = KT / 8, NKS = KT / 16, PR = D / 8;
@@ -24860,9 +25206,10 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     const int q0 = (gridDim.x - 1 - blockIdx.x) * ppb;       // longest blocks first
     const int kv_h = blockIdx.y;
 
-    // This lane's two rows (gid, gid + 8 of the warp's 16).
-    int pos[2], head[2], p_self[2], t_start[2];
+    // This lane's two rows (gid, gid + 8 of the warp's 16); a row sees keys t_start..p_hi.
+    int pos[2], head[2], p_self[2], t_start[2], p_hi[2];
     bool valid[2];
+    [[maybe_unused]] const int kv_end = kv_len_base + n_new - 1; // the call's last key
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = warp * 16 + gid + 8 * r;
@@ -24871,6 +25218,8 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
         valid[r] = row < ppb * G && pos[r] < n_new;
         p_self[r] = kv_len_base + pos[r];
         t_start[r] = (window > 0 && p_self[r] - window + 1 > 0) ? p_self[r] - window + 1 : 0;
+        p_hi[r] = p_self[r];
+        if constexpr (BI) p_hi[r] = future >= kv_end - p_self[r] ? kv_end : p_self[r] + future;
     }
     // Q fragments for all D / 16 d-chunks, f32 -> f16 once.
     unsigned qa[NC][4];
@@ -24895,7 +25244,8 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
     // Key range of the block: up to its last real position; from the earliest key any of
     // its rows can see under a window.
     const int last_pos = min(q0 + ppb - 1, n_new - 1);
-    const int t_hi = kv_len_base + last_pos;
+    int t_hi = kv_len_base + last_pos;
+    if constexpr (BI) t_hi = future >= kv_end - t_hi ? kv_end : t_hi + future;
     int t_lo = 0;
     if (window > 0) {
         const int lo = kv_len_base + q0 - window + 1;
@@ -24965,7 +25315,7 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
                     const int kpos = t0 + j * 8 + 2 * t4 + e;
                     float x = sacc[j][2 * r + e] * scale;
                     if (softcap > 0.f) x = softcap * tanhf(x / softcap);
-                    const bool ok = valid[r] && kpos <= p_self[r] && kpos >= t_start[r];
+                    const bool ok = valid[r] && kpos <= p_hi[r] && kpos >= t_start[r];
                     sv[j * 2 + e] = ok ? x : -INFINITY;
                     lm = fmaxf(lm, sv[j * 2 + e]);
                 }
@@ -25073,7 +25423,7 @@ __global__ void __launch_bounds__(128, 2) flash_attn_prefill_gqa_kernel(
 #else
     (void)q; (void)k; (void)v; (void)out; (void)n_heads; (void)G; (void)max_ctx;
     (void)kv_len_base; (void)n_new; (void)scale; (void)window; (void)softcap;
-    (void)xq; (void)xs; (void)xsum;
+    (void)xq; (void)xs; (void)xsum; (void)future;
 #endif
 }
 
@@ -25651,6 +26001,45 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
 #undef RSL_REGO_K2
 #undef RSL_REGO_K4
     return rsl_cuda_check("rsl_cuda_flash_attn_prefill_f16_tc");
+}
+
+// A BIDIRECTIONAL encoder's attention (EmbeddingGemma): flash_attn_prefill_gqa_kernel's BI
+// form over an f16 K/V mirror — every row of the call sees the keys up to `future`
+// positions after it too (INT_MAX = all; a window w with w - 1 = the symmetric band).
+// head_dim 128 / 256, a group of up to 64 heads, sm_80+; -1 elsewhere (the caller runs
+// the host forward). No quantizing epilogue: an armed quantization is dropped and the o
+// projection quantizes its own input.
+extern "C" int rsl_cuda_flash_attn_prefill_bidir_f16(rsl_cuda_stream *s, const float *q,
+                                                     const void *k, const void *v, float *out,
+                                                     int n_heads, int n_kv_heads, int head_dim,
+                                                     int max_ctx, int kv_len_base, int n_new,
+                                                     int window, int future, float softcap) {
+    if (!s || !q || !k || !v || !out) return -1;
+    s->act_quant_armed = false;
+    if (n_heads <= 0 || n_kv_heads <= 0 || max_ctx <= 0 || n_new <= 0 || future < 0 ||
+        (n_heads % n_kv_heads) != 0 || (head_dim != 128 && head_dim != 256) ||
+        kv_len_base < 0 || kv_len_base + n_new > max_ctx)
+        return -1;
+    const int n_gqa = n_heads / n_kv_heads;
+    if (n_gqa > 64 || (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) != 0) return -1;
+    cudaSetDevice(s->device);
+    int cc = 0, sms = 0;
+    rsl_dev_caps(s->device, &cc, &sms);
+    if (cc < 8) return -1;
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    const int ppb = 64 / n_gqa;
+    dim3 g3((unsigned)((n_new + ppb - 1) / ppb), (unsigned)n_kv_heads);
+    if (head_dim == 128)
+        flash_attn_prefill_gqa_kernel<128, false, true>
+            <<<g3, 128, RslFa3<128>::SMEM, s->stream>>>(
+                q, (const half *)k, (const half *)v, out, n_heads, n_gqa, max_ctx, kv_len_base,
+                n_new, scale, window, softcap, nullptr, nullptr, nullptr, future);
+    else
+        flash_attn_prefill_gqa_kernel<256, false, true>
+            <<<g3, 128, RslFa3<256>::SMEM, s->stream>>>(
+                q, (const half *)k, (const half *)v, out, n_heads, n_gqa, max_ctx, kv_len_base,
+                n_new, scale, window, softcap, nullptr, nullptr, nullptr, future);
+    return rsl_cuda_check("rsl_cuda_flash_attn_prefill_bidir_f16");
 }
 
 // Greedy argmax over an F32 logits buffer (mirrors rsl_sampler_argmax_usm):

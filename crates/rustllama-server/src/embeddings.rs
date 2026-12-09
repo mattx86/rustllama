@@ -3,9 +3,10 @@
 //! Workflow tiers:
 //!   - `[embeddings]` unconfigured → 501 with "no embedding model
 //!     configured" hint pointing at the config field
-//!   - configured + text input → tokenize via the WordPiece tokenizer
-//!     loaded from the same GGUF (lazy, cached) then forward through
-//!     `BertModel::forward_embed`
+//!   - configured + text input → tokenize via the tokenizer loaded
+//!     from the same GGUF (lazy, cached) then forward through
+//!     `EmbedModel::forward_embed` (a BERT-family encoder, or
+//!     EmbeddingGemma)
 //!   - configured + pre-tokenized input (int arrays per OpenAI spec
 //!     extension) → forward directly, skipping tokenization
 //!
@@ -20,7 +21,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rustllama_models::bert_arch::{BertForwardError, BertModel};
+use rustllama_models::bert_arch::BertForwardError;
+use rustllama_models::embed_model::EmbedModel;
 use serde::{Deserialize, Serialize};
 
 use crate::{AppState, LoadedEmbeddingModel};
@@ -153,7 +155,7 @@ pub async fn embeddings(
     // anything larger is a client error (we can't fabricate extra
     // dimensions). 0 is meaningless and gets rejected too.
     let truncate_to = if let Some(d) = req.dimensions {
-        let d_model = bundle.model.cfg.d_model as u32;
+        let d_model = bundle.model.dim() as u32;
         if d == 0 || d > d_model {
             return (
                 StatusCode::BAD_REQUEST,
@@ -280,8 +282,8 @@ pub(crate) fn get_embedding_bundle(
 }
 
 /// The byte-budgeted cache of embedding vectors (see [`crate::result_cache`]).
-fn embedding_cache() -> &'static crate::result_cache::ResultCache<BertModel, Vec<f32>> {
-    static CACHE: std::sync::OnceLock<crate::result_cache::ResultCache<BertModel, Vec<f32>>> =
+fn embedding_cache() -> &'static crate::result_cache::ResultCache<EmbedModel, Vec<f32>> {
+    static CACHE: std::sync::OnceLock<crate::result_cache::ResultCache<EmbedModel, Vec<f32>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| crate::result_cache::ResultCache::new(|v| 4 * v.len() as u64))
 }
@@ -291,7 +293,7 @@ fn embedding_cache() -> &'static crate::result_cache::ResultCache<BertModel, Vec
 /// response (with `input_index` so the client can fix the offending
 /// entry without re-running the whole batch).
 pub(crate) async fn embed_batches(
-    model: Arc<BertModel>,
+    model: Arc<EmbedModel>,
     batches: Vec<Vec<i32>>,
 ) -> std::result::Result<Vec<Vec<f32>>, Response> {
     let n_inputs = batches.len();
@@ -364,15 +366,15 @@ fn load_embedding_bundle_blocking(
     let path = resolve_embedding_path(&cfg)?;
     let gguf = rustllama_gguf::Gguf::open(&path)
         .map_err(|e| format!("failed to open embedding GGUF at {}: {e}", path.display()))?;
-    let model = BertModel::load(&gguf)
-        .map_err(|e| format!("failed to parse embedding GGUF as BERT: {e}"))?;
+    crate::autotune::maybe_validate_kernels(false);
+    let model = EmbedModel::load(&gguf)?;
     let tokenizer = rustllama_tokenizer::Tokenizer::from_gguf(&gguf)
-        .map_err(|e| format!("failed to load BERT tokenizer from GGUF: {e}"))?;
+        .map_err(|e| format!("failed to load the embedding tokenizer from GGUF: {e}"))?;
     tracing::info!(
         path = %path.display(),
-        arch = %model.cfg.arch,
-        d_model = model.cfg.d_model,
-        n_layers = model.cfg.n_layers,
+        arch = %model.arch(),
+        dim = model.dim(),
+        n_layers = model.n_layers(),
         vocab = tokenizer.vocab_size(),
         "embedding model + tokenizer loaded"
     );
@@ -382,18 +384,19 @@ fn load_embedding_bundle_blocking(
     })
 }
 
-/// Tokenize one string for the BERT embedding path. Wraps the
+/// Tokenize one string for the embedding path. Wraps the
 /// `[CLS] … [SEP]` markers via `add_special_tokens=true` (the
 /// post-processor in the WordPiece tokenizer handles the
-/// wrapping). Returns the ids as i32 because that's what
-/// `BertModel::forward_embed` consumes — WordPiece ids are
-/// always within u16 range for real-world vocabs, so the cast
-/// is safe in practice; we guard explicitly anyway.
+/// wrapping); a GGUF-built tokenizer adds BOS / EOS by its
+/// `add_bos_token` / `add_eos_token` (EmbeddingGemma: both).
+/// Returns the ids as i32 because that's what
+/// `EmbedModel::forward_embed` consumes; we guard the cast
+/// explicitly.
 pub(crate) fn tokenize_one(
     tokenizer: &rustllama_tokenizer::Tokenizer,
     text: &str,
 ) -> std::result::Result<Vec<i32>, Response> {
-    let u32_ids = tokenizer.encode(text, true).map_err(|e| {
+    let mut u32_ids = tokenizer.encode(text, true).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -403,6 +406,7 @@ pub(crate) fn tokenize_one(
         )
             .into_response()
     })?;
+    tokenizer.append_eos(&mut u32_ids);
     // i32::MAX is well above any real WordPiece vocab — bail
     // loudly if a model ever exceeds it rather than truncating.
     let mut out = Vec::with_capacity(u32_ids.len());

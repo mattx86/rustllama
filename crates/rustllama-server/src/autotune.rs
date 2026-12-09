@@ -481,6 +481,24 @@ pub fn maybe_first_load_autotune(model_path: &Path, console: bool) {
     }
 }
 
+/// The kernel-verdict half of [`maybe_first_load_autotune`] alone, for a model that is
+/// never swept (an embedding or reranker encoder): where this build's verdicts are
+/// absent for this system — a fresh install, a rebuild, or a GPU hidden from the process
+/// (another fingerprint) — run `tune --validate-kernels` first. Without them every
+/// verdict-gated kernel stays off (fail-closed), the CPU's int8-activation matvecs too:
+/// EmbeddingGemma on a 10-core Broadwell served 4-6x slower than with them. Blocking,
+/// non-fatal, a no-op inside a tune or while one runs.
+pub fn maybe_validate_kernels(console: bool) {
+    if inside_tune_tree() || is_active() || !kernel_validation_stale() {
+        return;
+    }
+    tracing::info!(
+        "kernel verdicts are absent or from a different build — validating kernels before \
+         the encoder's first use"
+    );
+    run_validate_kernels_blocking(console);
+}
+
 /// Whether the on-device GPU-kernel verdicts need (re)validating for the
 /// CURRENT build: `true` when the tuner cache's `kernel_build_id` differs from
 /// this build (T4: the version PLUS the three kernel-source hashes — so a kernel

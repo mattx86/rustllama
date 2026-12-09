@@ -16577,6 +16577,446 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             }
         }
 
+        // attn:prefill_bidir_f16 — a BIDIRECTIONAL encoder's attention (EmbeddingGemma: the
+        // GQA prefill kernel's BI form): every row also sees the call's keys up to `future`
+        // positions after it — all of them on a full layer, the symmetric band beside a
+        // window. EmbeddingGemma's shape (group 3, head_dim 256), full and banded, a window
+        // wider than the call, head_dim 128 with a soft-cap, and a cached prefix; vs a naive
+        // f64 reference over the same f16-rounded K/V.
+        {
+            // (n_heads, n_kv_heads, kv_base, n_new, window, future, softcap, head_dim)
+            let cases: [(usize, usize, usize, usize, i32, i32, f32, usize); 6] = [
+                (3, 1, 0, 130, 0, i32::MAX, 0.0, 256),
+                (3, 1, 0, 200, 9, 8, 0.0, 256),
+                (3, 1, 0, 90, 257, 256, 0.0, 256),
+                (8, 4, 0, 77, 0, i32::MAX, 30.0, 128),
+                (16, 4, 5, 45, 16, 15, 0.0, 128),
+                (6, 2, 0, 61, 0, i32::MAX, 0.0, 256),
+            ];
+            let max_ctx = 320usize;
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let mut err: Option<String> = None;
+            for (ci, &(nh, nkv, base, nn, win, fut, cap, hd)) in cases.iter().enumerate() {
+                let qv: Vec<f32> = gen_x(nn * nh * hd, 211 + ci as u32)
+                    .iter()
+                    .map(|x| x * 3.0)
+                    .collect();
+                let kf: Vec<f32> = gen_x(nkv * max_ctx * hd, 213 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let vf: Vec<f32> = gen_x(nkv * max_ctx * hd, 217 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let to_f16 = |x: &[f32]| -> Vec<u8> {
+                    x.iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect()
+                };
+                // The reference: row i (position base + i), head h over keys lo..=hi of kv
+                // head h / G, scores scaled by 1/sqrt(hd), soft-capped, softmaxed.
+                let g = nh / nkv;
+                let end = base + nn - 1;
+                let mut cpu = vec![0f32; nn * nh * hd];
+                for i in 0..nn {
+                    let p = base + i;
+                    let lo = if win > 0 {
+                        (p + 1).saturating_sub(win as usize)
+                    } else {
+                        0
+                    };
+                    let hi = p.saturating_add(fut as usize).min(end);
+                    for h in 0..nh {
+                        let kh = h / g;
+                        let qr = &qv[(i * nh + h) * hd..][..hd];
+                        let sc: Vec<f64> = (lo..=hi)
+                            .map(|t| {
+                                let kr = &kf[(kh * max_ctx + t) * hd..][..hd];
+                                let d: f64 =
+                                    qr.iter().zip(kr).map(|(a, b)| *a as f64 * *b as f64).sum();
+                                let x = d / (hd as f64).sqrt();
+                                if cap > 0.0 {
+                                    cap as f64 * (x / cap as f64).tanh()
+                                } else {
+                                    x
+                                }
+                            })
+                            .collect();
+                        let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let e: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+                        let z: f64 = e.iter().sum();
+                        let o = &mut cpu[(i * nh + h) * hd..][..hd];
+                        for (j, t) in (lo..=hi).enumerate() {
+                            let vr = &vf[(kh * max_ctx + t) * hd..][..hd];
+                            for (od, vd) in o.iter_mut().zip(vr) {
+                                *od += (e[j] / z * *vd as f64) as f32;
+                            }
+                        }
+                    }
+                }
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    cu_upload_f32(&stream, &qv),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&kf)),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&vf)),
+                    ck::CudaDeviceBuffer::alloc(&stream, nn * nh * hd * 4),
+                ) else {
+                    err = Some("alloc".to_string());
+                    break;
+                };
+                // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device;
+                // base + nn <= max_ctx.
+                let res = unsafe {
+                    ck::flash_attn_prefill_bidir_f16(
+                        &stream,
+                        qb.as_ptr() as *const f32,
+                        kb.as_ptr() as *const std::ffi::c_void,
+                        vb.as_ptr() as *const std::ffi::c_void,
+                        ob.as_mut_ptr() as *mut f32,
+                        nh,
+                        nkv,
+                        hd,
+                        max_ctx,
+                        base,
+                        nn,
+                        win,
+                        fut,
+                        cap,
+                    )
+                };
+                if let Err(e) = res {
+                    err = Some(format!("case {ci}: {e}"));
+                    break;
+                }
+                let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(max_rel);
+            }
+            match err {
+                Some(e) => {
+                    cu_emit("attn:prefill_bidir_f16", "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    let key: &'static str = if worst_cos > 0.999 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        "attn:prefill_bidir_f16",
+                        key,
+                        &format!(
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 3/2/4, full + band, prefix, cap; hd 128/256)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // bert:dev_cuda — the BERT encoder's device ops (bert_arch's device forward):
+        // bidirectional attention over f32 q / k / v rows with their biases (head_dim 32 /
+        // 64: bge-small, bge-base; one row, a partial tile, no biases), the post-LN residual
+        // LayerNorm (x + (o + bias); the embedding's plain LayerNorm), and bias + gelu_tanh;
+        // each vs an f64 reference of the host forward's arithmetic.
+        {
+            let mut err: Option<String> = None;
+            let (mut worst_cos, mut worst_abs) = (1.0f64, 0.0f64);
+            let mut grade = |gpu: &[f32], cpu: &[f32]| {
+                let (cos, _) = compare(gpu, cpu);
+                worst_cos = worst_cos.min(cos);
+                for (g, c) in gpu.iter().zip(cpu) {
+                    worst_abs = worst_abs.max((g - c).abs() as f64);
+                }
+            };
+            // (n, n_heads, head_dim, biases)
+            let attn_cases: [(usize, usize, usize, bool); 5] = [
+                (142, 12, 32, true),
+                (77, 12, 64, true),
+                (1, 4, 64, true),
+                (33, 6, 32, false),
+                (300, 2, 64, true),
+            ];
+            for (ci, &(nn, nh, hd, with_b)) in attn_cases.iter().enumerate() {
+                let d = nh * hd;
+                let q = gen_x(nn * d, 301 + ci as u32);
+                let k = gen_x(nn * d, 307 + ci as u32);
+                let v = gen_x(nn * d, 311 + ci as u32);
+                let (bq, bk, bv) = (
+                    gen_x(d, 313 + ci as u32),
+                    gen_x(d, 317 + ci as u32),
+                    gen_x(d, 331 + ci as u32),
+                );
+                let mut cpu = vec![0f32; nn * d];
+                let at = |x: &[f32], b: &[f32], r: usize, c: usize| -> f64 {
+                    x[r * d + c] as f64 + if with_b { b[c] as f64 } else { 0.0 }
+                };
+                for i in 0..nn {
+                    for h in 0..nh {
+                        let sc: Vec<f64> = (0..nn)
+                            .map(|j| {
+                                (0..hd)
+                                    .map(|c| {
+                                        at(&q, &bq, i, h * hd + c) * at(&k, &bk, j, h * hd + c)
+                                    })
+                                    .sum::<f64>()
+                                    / (hd as f64).sqrt()
+                            })
+                            .collect();
+                        let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let e: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+                        let z: f64 = e.iter().sum();
+                        for c in 0..hd {
+                            let o: f64 =
+                                (0..nn).map(|j| e[j] / z * at(&v, &bv, j, h * hd + c)).sum();
+                            cpu[i * d + h * hd + c] = o as f32;
+                        }
+                    }
+                }
+                let (Some(qb), Some(kb), Some(vb), Some(bqb), Some(bkb), Some(bvb), Some(mut ob)) = (
+                    cu_upload_f32(&stream, &q),
+                    cu_upload_f32(&stream, &k),
+                    cu_upload_f32(&stream, &v),
+                    cu_upload_f32(&stream, &bq),
+                    cu_upload_f32(&stream, &bk),
+                    cu_upload_f32(&stream, &bv),
+                    ck::CudaDeviceBuffer::alloc(&stream, nn * d * 4),
+                ) else {
+                    err = Some("alloc".to_string());
+                    break;
+                };
+                let bias = if with_b {
+                    [
+                        bqb.as_ptr() as *const f32,
+                        bkb.as_ptr() as *const f32,
+                        bvb.as_ptr() as *const f32,
+                    ]
+                } else {
+                    [std::ptr::null(); 3]
+                };
+                // SAFETY: q / k / v / out [nn * d], the biases [d], device memory on `stream`.
+                let res = unsafe {
+                    ck::bert_attn_f32(
+                        &stream,
+                        qb.as_ptr() as *const f32,
+                        kb.as_ptr() as *const f32,
+                        vb.as_ptr() as *const f32,
+                        bias,
+                        ob.as_mut_ptr() as *mut f32,
+                        nn,
+                        nh,
+                        hd,
+                    )
+                };
+                if let Err(e) = res {
+                    err = Some(format!("attn case {ci}: {e}"));
+                    break;
+                }
+                grade(&cu_download_f32(&ob, nn * d), &cpu);
+            }
+            // (rows, d, residual)
+            let ln_cases: [(usize, usize, bool); 4] = [
+                (37, 384, true),
+                (5, 768, true),
+                (9, 1024, false),
+                (3, 100, true),
+            ];
+            for (ci, &(nr, d, with_res)) in ln_cases.iter().enumerate() {
+                if err.is_some() {
+                    break;
+                }
+                let eps = 1e-12f32;
+                let x: Vec<f32> = gen_x(nr * d, 341 + ci as u32)
+                    .iter()
+                    .map(|v| v * 4.0)
+                    .collect();
+                let r = gen_x(nr * d, 347 + ci as u32);
+                let rb = gen_x(d, 349 + ci as u32);
+                let w: Vec<f32> = gen_x(d, 353 + ci as u32).iter().map(|v| 1.0 + v).collect();
+                let b = gen_x(d, 359 + ci as u32);
+                let mut cpu = vec![0f32; nr * d];
+                for i in 0..nr {
+                    let t: Vec<f64> = (0..d)
+                        .map(|c| {
+                            let mut t = x[i * d + c];
+                            if with_res {
+                                t += r[i * d + c] + rb[c];
+                            }
+                            t as f64
+                        })
+                        .collect();
+                    let mean = t.iter().sum::<f64>() / d as f64;
+                    let var = t.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / d as f64;
+                    let inv = 1.0 / (var + eps as f64).sqrt();
+                    for c in 0..d {
+                        cpu[i * d + c] = ((t[c] - mean) * inv * w[c] as f64 + b[c] as f64) as f32;
+                    }
+                }
+                let (Some(mut xb), Some(rbuf), Some(rbb), Some(wb), Some(bb)) = (
+                    cu_upload_f32(&stream, &x),
+                    cu_upload_f32(&stream, &r),
+                    cu_upload_f32(&stream, &rb),
+                    cu_upload_f32(&stream, &w),
+                    cu_upload_f32(&stream, &b),
+                ) else {
+                    err = Some("alloc".to_string());
+                    break;
+                };
+                let (rp, rbp) = if with_res {
+                    (rbuf.as_ptr() as *const f32, rbb.as_ptr() as *const f32)
+                } else {
+                    (std::ptr::null(), std::ptr::null())
+                };
+                // SAFETY: x / res [nr * d], rb / w / b [d], device memory on `stream`.
+                let res = unsafe {
+                    ck::add_layernorm_rows_f32(
+                        &stream,
+                        xb.as_mut_ptr() as *mut f32,
+                        rp,
+                        rbp,
+                        wb.as_ptr() as *const f32,
+                        bb.as_ptr() as *const f32,
+                        nr,
+                        d,
+                        eps,
+                    )
+                };
+                if let Err(e) = res {
+                    err = Some(format!("layernorm case {ci}: {e}"));
+                    break;
+                }
+                grade(&cu_download_f32(&xb, nr * d), &cpu);
+            }
+            if err.is_none() {
+                let (nr, d) = (19usize, 1536usize);
+                let x: Vec<f32> = gen_x(nr * d, 367).iter().map(|v| v * 9.0).collect();
+                let b = gen_x(d, 373);
+                let cpu: Vec<f32> = x
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let t = (v + b[i % d]) as f64;
+                        let u = 0.7978845608028654 * (t + 0.044715 * t * t * t);
+                        (0.5 * t * (1.0 + u.tanh())) as f32
+                    })
+                    .collect();
+                match (cu_upload_f32(&stream, &x), cu_upload_f32(&stream, &b)) {
+                    (Some(mut xb), Some(bb)) => {
+                        // SAFETY: x [nr * d], bias [d], device memory on `stream`.
+                        let res = unsafe {
+                            ck::bias_gelu_rows_f32(
+                                &stream,
+                                xb.as_mut_ptr() as *mut f32,
+                                bb.as_ptr() as *const f32,
+                                nr,
+                                d,
+                            )
+                        };
+                        match res {
+                            Ok(()) => grade(&cu_download_f32(&xb, nr * d), &cpu),
+                            Err(e) => err = Some(format!("gelu: {e}")),
+                        }
+                    }
+                    _ => err = Some("alloc".to_string()),
+                }
+            }
+            match err {
+                Some(e) => {
+                    cu_emit("bert:dev_cuda", "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    let key: &'static str = if worst_cos > 0.99999 && worst_abs < 1e-3 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        "bert:dev_cuda",
+                        key,
+                        &format!(
+                            "cos={worst_cos:.7} max_abs={worst_abs:.2e} (attn hd 32/64 +-bias, add+LayerNorm, bias+gelu)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // fused:norm_add_rmsnorm — a sandwich norm's block end in one launch (gen_arch's
+        // device layers: Gemma 2 / 3, GLM-4) vs rmsnorm_dev_f32 + add_rmsnorm_f32, with y
+        // over the branch as the forward runs it: hidden and y bit-identical. One row and
+        // several; a thread a float4, several float4s a thread (d / 4 > 1024), a part warp.
+        {
+            let mut err: Option<String> = None;
+            let mut diffs = 0usize;
+            let cases: [(usize, usize); 6] = [
+                (1, 2304),
+                (7, 2304),
+                (3, 1152),
+                (2, 4608),
+                (5, 3584),
+                (1, 72),
+            ];
+            'cases: for (ci, &(nr, d)) in cases.iter().enumerate() {
+                let h0 = gen_x(nr * d, 401 + ci as u32);
+                let b0: Vec<f32> = gen_x(nr * d, 409 + ci as u32)
+                    .iter()
+                    .map(|v| v * 7.0)
+                    .collect();
+                let pw = gen_x(d, 419 + ci as u32);
+                let nw = gen_x(d, 421 + ci as u32);
+                let mut outs: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+                for fused in [false, true] {
+                    let (Some(mut hb), Some(mut bb), Some(pb), Some(nb)) = (
+                        cu_upload_f32(&stream, &h0),
+                        cu_upload_f32(&stream, &b0),
+                        cu_upload_f32(&stream, &pw),
+                        cu_upload_f32(&stream, &nw),
+                    ) else {
+                        err = Some("alloc".to_string());
+                        break 'cases;
+                    };
+                    let (hp, bp) = (hb.as_mut_ptr() as *mut f32, bb.as_mut_ptr() as *mut f32);
+                    let (pp, np) = (pb.as_ptr() as *const f32, nb.as_ptr() as *const f32);
+                    // SAFETY: hidden / branch [nr * d], the weights [d], device memory on
+                    // `stream`.
+                    let res = unsafe {
+                        if fused {
+                            ck::norm_add_rmsnorm_f32(&stream, hp, bp, pp, np, bp, nr, d, 1e-6)
+                        } else {
+                            ck::rmsnorm_dev_f32(&stream, bp, pp, bp, nr, d, 1e-6).and_then(|_| {
+                                ck::add_rmsnorm_f32(&stream, hp, bp, np, bp, nr, d, 1e-6)
+                            })
+                        }
+                    };
+                    if let Err(e) = res {
+                        err = Some(format!("case {ci} fused={fused}: {e}"));
+                        break 'cases;
+                    }
+                    outs.push((cu_download_f32(&hb, nr * d), cu_download_f32(&bb, nr * d)));
+                }
+                let bits = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .filter(|(x, y)| x.to_bits() != y.to_bits())
+                        .count()
+                };
+                diffs += bits(&outs[0].0, &outs[1].0) + bits(&outs[0].1, &outs[1].1);
+            }
+            let (key, detail): (&'static str, String) = match err {
+                Some(e) => ("KERNEL_ERR", e),
+                None if diffs == 0 => ("OK", "bit-identical (6 shapes, hidden + y)".to_string()),
+                None => (
+                    "MISCOMPUTE",
+                    format!("{diffs} values differ from the two launches"),
+                ),
+            };
+            *counts.entry(key).or_default() += 1;
+            cu_emit("fused:norm_add_rmsnorm", key, &detail);
+        }
+
         // The 512-wide f16-mirror attention (Gemma 4's global layers): the GQA-shared kernel
         // over prefill rows, and its split-KV decode (device position, last-block combine),
         // vs the CPU flash prefill on the same f16-rounded K/V (attn:rows_f16_wide, the

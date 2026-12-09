@@ -915,7 +915,7 @@ pub struct AppState {
 /// state-wide lock.
 #[derive(Clone)]
 pub struct LoadedEmbeddingModel {
-    pub model: Arc<rustllama_models::bert_arch::BertModel>,
+    pub model: Arc<rustllama_models::embed_model::EmbedModel>,
     pub tokenizer: Arc<rustllama_tokenizer::Tokenizer>,
 }
 
@@ -6094,7 +6094,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<CapabilitiesRespons
             let dimensions = slot
                 .get()
                 .and_then(|r| r.as_ref().ok())
-                .map(|b| b.model.cfg.d_model as u32);
+                .map(|b| b.model.dim() as u32);
             EmbeddingCapability {
                 configured: true,
                 dimensions,
@@ -6874,7 +6874,7 @@ async fn get_model(
         let dimensions = slot
             .get()
             .and_then(|r| r.as_ref().ok())
-            .map(|b| b.model.cfg.d_model as u32);
+            .map(|b| b.model.dim() as u32);
         return Json(ModelObject {
             id,
             object: "model",
@@ -7003,7 +7003,7 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelListResp> {
         let dimensions = slot
             .get()
             .and_then(|r| r.as_ref().ok())
-            .map(|b| b.model.cfg.d_model as u32);
+            .map(|b| b.model.dim() as u32);
         data.push(ModelObject {
             id: "rustllama-embeddings".to_string(),
             object: "model",

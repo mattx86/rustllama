@@ -282,6 +282,17 @@ pub fn par_for(n: usize, f: impl Fn(usize) + Sync) {
     }
 }
 
+/// Whether a [`par_for`] from this thread would run on the pool now: it exists, this is
+/// not a pool task or a rayon worker, and no other caller holds it. (A call that would fall
+/// back injects into rayon from outside its pool — ~50 us — which a few microseconds of
+/// work does not repay; such callers run serially instead.) Racy by nature: another caller
+/// may take the pool first, and the call then still runs, on rayon.
+pub fn free_here() -> bool {
+    !INSIDE.with(|c| c.get())
+        && rayon::current_thread_index().is_none()
+        && shared().is_some_and(|sh| !sh.busy.load(Relaxed))
+}
+
 /// Threads a [`par_for`] call spreads over (workers + the caller).
 pub fn threads() -> usize {
     shared().map_or_else(rayon::current_num_threads, |sh| sh.workers + 1)

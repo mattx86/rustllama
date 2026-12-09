@@ -468,6 +468,40 @@ extern "C" {
         n: c_int,
         d: c_int,
     ) -> c_int;
+    // BERT's bidirectional attention over f32 q / k / v rows (+ biases), head_dim 32 / 64.
+    fn rsl_cuda_bert_attn_f32(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        bq: *const f32,
+        bk: *const f32,
+        bv: *const f32,
+        out: *mut f32,
+        n: c_int,
+        n_heads: c_int,
+        head_dim: c_int,
+    ) -> c_int;
+    // x[r] = LayerNorm(x[r] + (res[r] + rb)) * w + b (res / rb optional).
+    fn rsl_cuda_add_layernorm_rows(
+        s: *mut RslCudaStreamRaw,
+        x: *mut f32,
+        res: *const f32,
+        rb: *const f32,
+        w: *const f32,
+        b: *const f32,
+        n: c_int,
+        d: c_int,
+        eps: f32,
+    ) -> c_int;
+    // x[r, c] = gelu_tanh(x[r, c] + bias[c]) (bias optional).
+    fn rsl_cuda_bias_gelu_rows(
+        s: *mut RslCudaStreamRaw,
+        x: *mut f32,
+        bias: *const f32,
+        n: c_int,
+        d: c_int,
+    ) -> c_int;
     // Q4_K prefill GEMM (Phase 2): int8 tensor-core W8A8 (lossy). Same shape;
     // selected via the `gemm:q4_k_w8a8_tc` verdict.
     fn rsl_cuda_gemm_q4_k_w8a8_tc(
@@ -1249,6 +1283,17 @@ extern "C" {
     ) -> c_int;
 
     // Forward-pass primitives (device-resident, f32).
+    fn rsl_cuda_norm_add_rmsnorm_f32(
+        s: *mut RslCudaStreamRaw,
+        hidden: *mut f32,
+        branch: *mut f32,
+        pw: *const f32,
+        nw: *const f32,
+        y: *mut f32,
+        n_rows: c_int,
+        d: c_int,
+        eps: f32,
+    ) -> c_int;
     fn rsl_cuda_add_rmsnorm_f32(
         s: *mut RslCudaStreamRaw,
         hidden: *mut f32,
@@ -2073,6 +2118,25 @@ extern "C" {
         // on load); 0 ⇒ the legacy f32 mirror (__float2half on load). Passthrough
         // at 0 ⇒ byte-identical to before.
         kv_f16: c_int,
+    ) -> c_int;
+
+    // A bidirectional encoder's attention over an f16 K/V mirror: the GQA prefill
+    // kernel's BI form (keys up to `future` positions after each row too).
+    fn rsl_cuda_flash_attn_prefill_bidir_f16(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        kv_len_base: c_int,
+        n_new: c_int,
+        window: c_int,
+        future: c_int,
+        softcap: f32,
     ) -> c_int;
 
     // f16-KV decode flash (whole-mirror f16 KV): q/out stay f32, k/v point into the
@@ -7003,6 +7067,44 @@ pub unsafe fn add_rmsnorm_f32(
     }
 }
 
+/// A sandwich norm's block end (Gemma 2 / 3, GLM-4): `branch = rmsnorm(branch) * pw`,
+/// `hidden += branch`, `y = rmsnorm(hidden) * nw` — one launch where it was
+/// `rmsnorm_dev_f32` + `add_rmsnorm_f32`, the same bits (`RUSTLLAMA_NORM_SANDWICH=0`: the
+/// two launches). In the fused form `branch` is only read; `y` may be `branch`.
+///
+/// SAFETY: device pointers on `stream`'s device; `hidden` / `branch` / `y` `n_rows*d`,
+/// `pw` / `nw` `d`.
+#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn norm_add_rmsnorm_f32(
+    stream: &CudaStream,
+    hidden: *mut f32,
+    branch: *mut f32,
+    pw: *const f32,
+    nw: *const f32,
+    y: *mut f32,
+    n_rows: usize,
+    d: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_norm_add_rmsnorm_f32(
+        stream.raw(),
+        hidden,
+        branch,
+        pw,
+        nw,
+        y,
+        n_rows as c_int,
+        d as c_int,
+        eps,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 /// RoPE in place over `qk` = [n_heads, head_dim] with precomputed
 /// `inv_freq` = [head_dim/2], at absolute position `pos`.
 ///
@@ -7272,6 +7374,83 @@ pub unsafe fn add_bias_rows_f32(
     d: usize,
 ) -> Result<(), CudaError> {
     match rsl_cuda_add_bias_rows(stream.raw(), x, bias, n as c_int, d as c_int) {
+        0 => Ok(()),
+        rc => Err(CudaError::Kernel(rc)),
+    }
+}
+
+/// BERT's bidirectional attention: `out[n][heads * head_dim]` = softmax(q k^T / sqrt(head_dim))
+/// v per head over every key, q / k / v as the projections wrote them, each plus its bias
+/// where one is given (null = none). head_dim 32 or 64 (else `Err`, nothing launched).
+///
+/// # Safety
+/// q / k / v / out hold `n * heads * head_dim` f32 and the biases `heads * head_dim`, all
+/// device memory on `stream`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn bert_attn_f32(
+    stream: &CudaStream,
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    bias: [*const f32; 3],
+    out: *mut f32,
+    n: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Result<(), CudaError> {
+    match rsl_cuda_bert_attn_f32(
+        stream.raw(),
+        q,
+        k,
+        v,
+        bias[0],
+        bias[1],
+        bias[2],
+        out,
+        n as c_int,
+        n_heads as c_int,
+        head_dim as c_int,
+    ) {
+        0 => Ok(()),
+        rc => Err(CudaError::Kernel(rc)),
+    }
+}
+
+/// `x[r] = LayerNorm(x[r] + (res[r] + rb)) * w + b` over `n` rows of `d` (<= 2048): `res`
+/// null for a plain LayerNorm, `rb` (the residual's projection bias) null for none.
+///
+/// # Safety
+/// x / res hold `n * d` f32, rb / w / b `d`, all device memory on `stream`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn add_layernorm_rows_f32(
+    stream: &CudaStream,
+    x: *mut f32,
+    res: *const f32,
+    rb: *const f32,
+    w: *const f32,
+    b: *const f32,
+    n: usize,
+    d: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    match rsl_cuda_add_layernorm_rows(stream.raw(), x, res, rb, w, b, n as c_int, d as c_int, eps) {
+        0 => Ok(()),
+        rc => Err(CudaError::Kernel(rc)),
+    }
+}
+
+/// `x[r, c] = gelu_tanh(x[r, c] + bias[c])` over `n` rows of `d` (`bias` null: none).
+///
+/// # Safety
+/// x holds `n * d` f32 and bias `d`, device memory on `stream`.
+pub unsafe fn bias_gelu_rows_f32(
+    stream: &CudaStream,
+    x: *mut f32,
+    bias: *const f32,
+    n: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    match rsl_cuda_bias_gelu_rows(stream.raw(), x, bias, n as c_int, d as c_int) {
         0 => Ok(()),
         rc => Err(CudaError::Kernel(rc)),
     }
@@ -9276,6 +9455,51 @@ pub unsafe fn flash_attn_prefill_f32(
 /// unsupported shape (non-16-aligned head_dim) so the caller can fall back to the
 /// scalar kernel. Correctness graded vs the CPU reference with an fp16 tolerance
 /// (`doctor --cuda-parity attn:prefill_tc`).
+/// A BIDIRECTIONAL encoder's attention (EmbeddingGemma) over an f16 K/V mirror
+/// (`k` / `v` head-major `[n_kv][max_ctx][head_dim]` halves): every query row of the call
+/// sees the keys from `window` back (0 = no window) to `future` positions after it
+/// (`i32::MAX` = every key of the call). head_dim 128 / 256, sm_80+; `Err` elsewhere, so
+/// the caller can run its host forward. Lossy as the causal TC prefill (f16 Q / P).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_prefill_bidir_f16(
+    stream: &CudaStream,
+    q: *const f32,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len_base: usize,
+    n_new: usize,
+    window: i32,
+    future: i32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_flash_attn_prefill_bidir_f16(
+        stream.raw(),
+        q,
+        k,
+        v,
+        out,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        kv_len_base as c_int,
+        n_new as c_int,
+        window as c_int,
+        future as c_int,
+        softcap,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn flash_attn_prefill_f16_tc(
     stream: &CudaStream,

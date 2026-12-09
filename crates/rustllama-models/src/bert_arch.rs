@@ -24,7 +24,11 @@
 
 use rustllama_gguf::{Gguf, MetadataValue};
 use rustllama_kernels_cpu as k;
+use rustllama_kernels_cuda as ck;
 use rustllama_tensor::{as_slice_f32, Device, Dtype, Tensor};
+
+use crate::accel::{self, CudaSeq};
+use crate::dev_seq::{align, bytes_of, bytes_of_mut, Off, Packer};
 
 /// BERT-family hyperparameters extracted from GGUF metadata. Field
 /// shapes mirror [`crate::llama_config::LlamaConfig`] where the
@@ -255,6 +259,42 @@ pub struct BertModel {
     /// `classifier.weight` / `classifier.bias` for converters
     /// that preserve the HF naming.
     pub classifier_head: Option<ClassifierHead>,
+    /// The CUDA device-resident body's state ([`BertModel::forward_layers_dev`]), built at
+    /// the first input that takes it.
+    dev: BertDevCell,
+}
+
+/// [`BertDev`], decided once: `None` where the device body does not apply.
+#[derive(Default)]
+struct BertDevCell(std::sync::OnceLock<Option<BertDev>>);
+
+impl std::fmt::Debug for BertDevCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match self.0.get() {
+            None => "unbuilt",
+            Some(None) => "declined",
+            Some(Some(_)) => "built",
+        };
+        write!(f, "BertDevCell({state})")
+    }
+}
+
+/// The device-resident body's per-model state: the small tensors (LayerNorm weights and
+/// biases) packed into one buffer, and a grow-only scratch of `rows` rows.
+struct BertDev {
+    small: ck::DevBuf,
+    emb_norm: [Off; 2],
+    layers: Vec<BertDevLayer>,
+    scratch: std::sync::Mutex<Option<(ck::DevBuf, usize)>>,
+    /// A launch failed: later inputs run on the host.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+struct BertDevLayer {
+    /// q, k, v, o, up, down.
+    bias: [Option<Off>; 6],
+    /// attention output norm weight, bias; layer output norm weight, bias.
+    norm: [Off; 4],
 }
 
 impl BertModel {
@@ -264,6 +304,9 @@ impl BertModel {
     /// pass — when implemented — will handle dtype routing the same
     /// way the Llama path does via `matvec_tensor_dispatch`).
     pub fn load(gguf: &Gguf) -> Result<Self, BertLoadError> {
+        // The CPU int8-activation kernels follow this host's verdicts; an encoder load
+        // does not pass through the engine's model reset, which applies them.
+        crate::accel::apply_cpu_kernel_verdicts();
         let cfg = BertConfig::from_gguf(gguf).map_err(BertLoadError::Config)?;
         let required = |name: &str| -> Result<Tensor, BertLoadError> {
             let info = gguf
@@ -338,6 +381,7 @@ impl BertModel {
             token_embd_norm_bias,
             layers,
             classifier_head,
+            dev: BertDevCell::default(),
         })
     }
 
@@ -446,30 +490,18 @@ impl BertModel {
         let eps = self.cfg.layer_norm_eps;
 
         // ---- 1. Embedding layer ---------------------------------
-        // x[i, :] = token_embd[tokens[i]] + token_types[0] + position_embd[i]
-        // Token-type 0 for all tokens since this is single-sentence
-        // embedding (no sentence-A/B distinction in RAG flows).
-        let mut x = vec![0f32; n * d];
-        for i in 0..n {
-            k::embed_lookup_tensor(
-                &self.token_embd,
-                &tokens[i..i + 1],
-                &mut x[i * d..(i + 1) * d],
-                d,
-            );
-            if let Some(tt) = &self.token_types {
-                add_embedding_row(tt, 0, &mut x[i * d..(i + 1) * d]);
-            }
-            add_embedding_row(&self.position_embd, i as i32, &mut x[i * d..(i + 1) * d]);
+        let mut x = self.embed_rows(tokens);
+        if let Some(y) = self.forward_layers_dev(&x, n) {
+            return Ok(y);
         }
 
         // ---- 2. Pre-block LayerNorm (BERT applies LN to the
         //         summed embeddings before any transformer block).
         let pre_w = as_slice_f32(&self.token_embd_norm);
         let pre_b = as_slice_f32(&self.token_embd_norm_bias);
-        for i in 0..n {
-            layer_norm_with_bias(&mut x[i * d..(i + 1) * d], pre_w, pre_b, eps);
-        }
+        rows_par(&mut x, d, |_, xr| {
+            k::add_layernorm_rows_f32(xr, None, pre_w, pre_b, eps)
+        });
 
         // Reusable per-block scratch.
         let mut q = vec![0f32; n * d];
@@ -479,105 +511,386 @@ impl BertModel {
         let mut o_proj = vec![0f32; n * d];
         let mut ff = vec![0f32; n * d_ff];
         let mut ff_down = vec![0f32; n * d];
-        let mut tmp_row = vec![0f32; d];
-        let _ = &mut tmp_row;
+
+        // Every projection takes all `n` rows in one call through the forward pass's
+        // dispatch: the CUDA / SYCL / Metal GEMM where the weight runs on a GPU (this
+        // called the CPU kernels directly, so a GPU box encoded on the CPU — bge-small at
+        // 121 tokens: 409 ms vs llama-server's 8), else the CPU int8-activation GEMM where
+        // its verdict is on — each weight block decoded once per tile of tokens.
+        // A bias over the rows, on the spin pool (a serial pass cost ~25 us a projection at
+        // 142 tokens on the 10-core Broadwell).
+        let add_bias = |dst: &mut [f32], bias: Option<&Tensor>, m: usize| {
+            if let Some(b) = bias {
+                let b = as_slice_f32(b);
+                rows_par(dst, m, |_, rows| {
+                    for row in rows.chunks_mut(m) {
+                        row.iter_mut().zip(b).for_each(|(a, c)| *a += c);
+                    }
+                });
+            }
+        };
+        let proj = |w: &Tensor, bias: Option<&Tensor>, src: &[f32], dst: &mut [f32], m: usize| {
+            let kd = src.len() / n;
+            crate::llama_arch::matvec_tensor_batched_dispatch(w, src, dst, m, kd, n);
+            add_bias(dst, bias, m);
+        };
 
         // ---- 3. N transformer blocks ----------------------------
         for layer in &self.layers {
-            // Q/K/V projections, per token (loop matvec — correct +
-            // dtype-agnostic via `matvec_tensor`'s built-in dispatch).
-            for i in 0..n {
-                let xi = &x[i * d..(i + 1) * d];
-                k::matvec_tensor(&layer.attn_q, xi, &mut q[i * d..(i + 1) * d], d, d);
-                if let Some(b) = &layer.attn_q_bias {
-                    add_bias_f32(&mut q[i * d..(i + 1) * d], b);
-                }
-                k::matvec_tensor(&layer.attn_k, xi, &mut k_buf[i * d..(i + 1) * d], d, d);
-                if let Some(b) = &layer.attn_k_bias {
-                    add_bias_f32(&mut k_buf[i * d..(i + 1) * d], b);
-                }
-                k::matvec_tensor(&layer.attn_v, xi, &mut v[i * d..(i + 1) * d], d, d);
-                if let Some(b) = &layer.attn_v_bias {
-                    add_bias_f32(&mut v[i * d..(i + 1) * d], b);
-                }
-            }
+            // q / k / v over one quantization of x (the CPU GEMM's share)
+            crate::llama_arch::matvec_tensors_batched_dispatch(
+                &[&layer.attn_q, &layer.attn_k, &layer.attn_v],
+                &x,
+                &mut [&mut q, &mut k_buf, &mut v],
+                &[d, d, d],
+                d,
+                n,
+            );
+            add_bias(&mut q, layer.attn_q_bias.as_ref(), d);
+            add_bias(&mut k_buf, layer.attn_k_bias.as_ref(), d);
+            add_bias(&mut v, layer.attn_v_bias.as_ref(), d);
 
-            // Bidirectional attention (no causal mask — the whole
-            // point of BERT). Per-head, per-query-position softmax
-            // over all key positions; accumulates V to attn_out.
-            bidirectional_attention(&q, &k_buf, &v, &mut attn_out, n, n_heads, head_dim);
+            // Bidirectional attention (no causal mask — the whole point of BERT): every
+            // query sees every key. The tiled CPU kernels read q / k / v as the projections
+            // wrote them (`[n][n_heads * head_dim]`, position-major), keys after the query
+            // admitted by `future`; the scalar form where they do not run.
+            if !tiled_attention(&q, &k_buf, &v, &mut attn_out, n, n_heads, head_dim) {
+                bidirectional_attention(&q, &k_buf, &v, &mut attn_out, n, n_heads, head_dim);
+            }
 
             // Output projection + bias.
-            for i in 0..n {
-                let ai = &attn_out[i * d..(i + 1) * d];
-                k::matvec_tensor(
-                    &layer.attn_output,
-                    ai,
-                    &mut o_proj[i * d..(i + 1) * d],
-                    d,
-                    d,
-                );
-                if let Some(b) = &layer.attn_output_bias {
-                    add_bias_f32(&mut o_proj[i * d..(i + 1) * d], b);
-                }
-            }
+            proj(
+                &layer.attn_output,
+                layer.attn_output_bias.as_ref(),
+                &attn_out,
+                &mut o_proj,
+                d,
+            );
 
             // Residual + post-attn LayerNorm. BERT uses POST-LN
             // (norm AFTER the residual), distinct from the pre-LN
             // convention some later transformers adopt.
             let pa_w = as_slice_f32(&layer.attn_output_norm);
             let pa_b = as_slice_f32(&layer.attn_output_norm_bias);
-            for i in 0..n {
-                for j in 0..d {
-                    x[i * d + j] += o_proj[i * d + j];
-                }
-                layer_norm_with_bias(&mut x[i * d..(i + 1) * d], pa_w, pa_b, eps);
-            }
+            rows_par(&mut x, d, |r0, xr| {
+                let res = &o_proj[r0 * d..r0 * d + xr.len()];
+                k::add_layernorm_rows_f32(xr, Some(res), pa_w, pa_b, eps)
+            });
 
-            // FFN: up → GELU → down, per token.
-            for i in 0..n {
-                let xi = &x[i * d..(i + 1) * d];
-                k::matvec_tensor(
-                    &layer.ffn_up,
-                    xi,
-                    &mut ff[i * d_ff..(i + 1) * d_ff],
-                    d_ff,
-                    d,
-                );
-                if let Some(b) = &layer.ffn_up_bias {
-                    add_bias_f32(&mut ff[i * d_ff..(i + 1) * d_ff], b);
+            // FFN: up → GELU → down (the up bias added in the GELU pass).
+            proj(&layer.ffn_up, None, &x, &mut ff, d_ff);
+            let up_b = layer.ffn_up_bias.as_ref().map(as_slice_f32);
+            rows_par(&mut ff, d_ff, |_, fr| {
+                if let Some(b) = up_b {
+                    for row in fr.chunks_mut(d_ff) {
+                        row.iter_mut().zip(b).for_each(|(a, c)| *a += c);
+                    }
                 }
-                for v in &mut ff[i * d_ff..(i + 1) * d_ff] {
-                    *v = gelu_tanh_approx(*v);
-                }
-                k::matvec_tensor(
-                    &layer.ffn_down,
-                    &ff[i * d_ff..(i + 1) * d_ff],
-                    &mut ff_down[i * d..(i + 1) * d],
-                    d,
-                    d_ff,
-                );
-                if let Some(b) = &layer.ffn_down_bias {
-                    add_bias_f32(&mut ff_down[i * d..(i + 1) * d], b);
-                }
-            }
+                k::gelu_tanh_inplace_f32(fr)
+            });
+            proj(
+                &layer.ffn_down,
+                layer.ffn_down_bias.as_ref(),
+                &ff,
+                &mut ff_down,
+                d,
+            );
 
             // Residual + post-FFN LayerNorm.
             let lo_w = as_slice_f32(&layer.layer_output_norm);
             let lo_b = as_slice_f32(&layer.layer_output_norm_bias);
-            for i in 0..n {
-                for j in 0..d {
-                    x[i * d + j] += ff_down[i * d + j];
-                }
-                layer_norm_with_bias(&mut x[i * d..(i + 1) * d], lo_w, lo_b, eps);
-            }
+            rows_par(&mut x, d, |r0, xr| {
+                let res = &ff_down[r0 * d..r0 * d + xr.len()];
+                k::add_layernorm_rows_f32(xr, Some(res), lo_w, lo_b, eps)
+            });
         }
 
         Ok(x)
     }
+
+    /// x[i, :] = token_embd[tokens[i]] + token_types[0] + position_embd[i]. Token-type 0
+    /// for every token: single-sentence embedding (no sentence-A/B distinction in RAG
+    /// flows).
+    fn embed_rows(&self, tokens: &[i32]) -> Vec<f32> {
+        let d = self.cfg.d_model;
+        let mut x = vec![0f32; tokens.len() * d];
+        for (i, xr) in x.chunks_mut(d).enumerate() {
+            k::embed_lookup_tensor(&self.token_embd, &tokens[i..i + 1], xr, d);
+            if let Some(tt) = &self.token_types {
+                add_embedding_row(tt, 0, xr);
+            }
+            add_embedding_row(&self.position_embd, i as i32, xr);
+        }
+        x
+    }
+
+    /// The body on the CUDA device: the summed embeddings `x0` (`n` rows) go up, the
+    /// embedding LayerNorm and every layer run there — the projections through the forward
+    /// pass's GEMMs (q / k / v under one activation quantization), the attention, the
+    /// residual LayerNorms and the GELU through the encoder kernels, ten launches a layer —
+    /// and the final rows come back. It ran every op but the projections on the host, a
+    /// round trip each: bge-small at 142 tokens 26 ms a request, llama-server 8. `None`
+    /// where it does not apply (no CUDA device, the `bert:dev_cuda` verdict off —
+    /// `RUSTLLAMA_BERT_DEVICE=0|1` overrides it — a head width or projection the kernels do
+    /// not take) or a launch failed (the host body runs; after a failure every later input
+    /// too).
+    fn forward_layers_dev(&self, x0: &[f32], n: usize) -> Option<Vec<f32>> {
+        if !accel::cuda_active() || !accel::verdict_gate("RUSTLLAMA_BERT_DEVICE", "bert:dev_cuda") {
+            return None;
+        }
+        let mut seq = accel::cuda_seq()?;
+        let dev = self
+            .dev
+            .0
+            .get_or_init(|| self.dev_build(&mut seq))
+            .as_ref()?;
+        if dev.failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let mut sc = dev.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let g = seq.cache();
+        let (d, dff) = (self.cfg.d_model, self.cfg.d_ff);
+        if sc.as_ref().is_none_or(|s| s.1 < n) {
+            *sc = None;
+            let rows = n.max(128).next_multiple_of(64);
+            // x, q, k, v, the attention output (o reuses q, the FFN down output k), the FFN.
+            *sc = Some((
+                g.dev_alloc((5 * align(rows * d) + align(rows * dff)) * 4)?,
+                rows,
+            ));
+        }
+        let (buf, rows) = sc.as_ref()?;
+        let y = self.run_dev(dev, g, buf, *rows, x0, n);
+        if y.is_none() {
+            dev.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            ck::clear_last_error();
+            let _ = ck::consume_error_count();
+            tracing::warn!(
+                n,
+                "bert: device forward failed; inputs run on the host from here"
+            );
+        }
+        y
+    }
+
+    fn dev_build(&self, seq: &mut CudaSeq) -> Option<BertDev> {
+        let c = &self.cfg;
+        let (d, dff) = (c.d_model, c.d_ff);
+        let fits = self.layers.iter().all(|l| {
+            [&l.attn_q, &l.attn_k, &l.attn_v, &l.attn_output, &l.ffn_up]
+                .iter()
+                .all(|w| accel::cuda_dev_fits(w, d))
+                && accel::cuda_dev_fits(&l.ffn_down, dff)
+        });
+        let why = if !matches!(c.head_dim, 32 | 64) || c.n_heads * c.head_dim != d {
+            Some("a head width other than 32 / 64")
+        } else if d > 2048 {
+            Some("d_model past 2048")
+        } else if !fits {
+            Some("a projection the device GEMMs do not take")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::info!("bert: CUDA device-resident forward declined: {why}");
+            return None;
+        }
+        let mut pk = Packer(Vec::new());
+        let emb_norm = [
+            pk.push(as_slice_f32(&self.token_embd_norm)),
+            pk.push(as_slice_f32(&self.token_embd_norm_bias)),
+        ];
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let mut opt = |t: &Option<Tensor>| pk.opt(t.as_ref().map(as_slice_f32));
+            let bias = [
+                opt(&l.attn_q_bias),
+                opt(&l.attn_k_bias),
+                opt(&l.attn_v_bias),
+                opt(&l.attn_output_bias),
+                opt(&l.ffn_up_bias),
+                opt(&l.ffn_down_bias),
+            ];
+            let norm = [
+                pk.push(as_slice_f32(&l.attn_output_norm)),
+                pk.push(as_slice_f32(&l.attn_output_norm_bias)),
+                pk.push(as_slice_f32(&l.layer_output_norm)),
+                pk.push(as_slice_f32(&l.layer_output_norm_bias)),
+            ];
+            layers.push(BertDevLayer { bias, norm });
+        }
+        let g = seq.cache();
+        let small = g.dev_alloc(pk.0.len() * 4)?;
+        g.dev_upload(&small, 0, bytes_of(&pk.0)).then_some(())?;
+        tracing::info!(layers = layers.len(), "bert: CUDA device-resident forward");
+        Some(BertDev {
+            small,
+            emb_norm,
+            layers,
+            scratch: std::sync::Mutex::new(None),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn run_dev(
+        &self,
+        dev: &BertDev,
+        g: &mut ck::CudaMatvecCache,
+        buf: &ck::DevBuf,
+        rows: usize,
+        x0: &[f32],
+        n: usize,
+    ) -> Option<Vec<f32>> {
+        let c = &self.cfg;
+        let (d, dff, eps) = (c.d_model, c.d_ff, c.layer_norm_eps);
+        let stride = align(rows * d);
+        let at = |i: usize| buf.at::<f32>(i * stride);
+        let (x, q, kr, v, attn, ff) = (at(0), at(1), at(2), at(3), at(4), at(5));
+        let w = |o: Off| dev.small.at::<f32>(o) as *const f32;
+        let wo = |o: Option<Off>| o.map_or(std::ptr::null(), w);
+        let null = std::ptr::null::<f32>();
+        macro_rules! ok {
+            ($e:expr) => {
+                // SAFETY: every pointer is a live row range of `buf` (`rows >= n` rows) or of
+                // the packed small tensors, on the cache's stream.
+                if unsafe { $e }.is_err() {
+                    return None;
+                }
+            };
+        }
+        g.dev_upload(buf, 0, bytes_of(x0)).then_some(())?;
+        let [ew, eb] = dev.emb_norm;
+        ok!(ck::add_layernorm_rows_f32(
+            g.stream(),
+            x,
+            null,
+            null,
+            w(ew),
+            w(eb),
+            n,
+            d,
+            eps
+        ));
+        for (l, ld) in self.layers.iter().zip(&dev.layers) {
+            let b = ld.bias;
+            let qkv = [(&l.attn_q, q, d), (&l.attn_k, kr, d), (&l.attn_v, v, d)];
+            accel::cuda_mm_shared(g, &qkv, x, d, n).then_some(())?;
+            ok!(ck::bert_attn_f32(
+                g.stream(),
+                q,
+                kr,
+                v,
+                [wo(b[0]), wo(b[1]), wo(b[2])],
+                attn,
+                n,
+                c.n_heads,
+                c.head_dim,
+            ));
+            // o into q's rows, dead after the attention.
+            accel::cuda_mm(g, &l.attn_output, attn, q, d, d, n).then_some(())?;
+            let [aw, ab, ow, ob] = ld.norm;
+            ok!(ck::add_layernorm_rows_f32(
+                g.stream(),
+                x,
+                q,
+                wo(b[3]),
+                w(aw),
+                w(ab),
+                n,
+                d,
+                eps
+            ));
+            accel::cuda_mm(g, &l.ffn_up, x, ff, dff, d, n).then_some(())?;
+            ok!(ck::bias_gelu_rows_f32(g.stream(), ff, wo(b[4]), n, dff));
+            // The down projection into k's rows.
+            accel::cuda_mm(g, &l.ffn_down, ff, kr, d, dff, n).then_some(())?;
+            ok!(ck::add_layernorm_rows_f32(
+                g.stream(),
+                x,
+                kr,
+                wo(b[5]),
+                w(ow),
+                w(ob),
+                n,
+                d,
+                eps
+            ));
+        }
+        let mut y = vec![0f32; n * d];
+        g.dev_download(buf, 0, bytes_of_mut(&mut y)).then_some(y)
+    }
 }
 
 // ----- Forward-pass helpers ----------------------------------------
+
+/// A raw pointer the spin pool's tasks write disjoint row pieces through.
+#[derive(Clone, Copy)]
+struct RowsPtr(*mut f32);
+// SAFETY: each task writes only its own rows.
+unsafe impl Send for RowsPtr {}
+unsafe impl Sync for RowsPtr {}
+impl RowsPtr {
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// `f(first_row, rows)` over `x`'s `d`-wide rows in pieces of about 16K values, on the spin
+/// pool (its workers still spinning from the GEMM before) where there is more than one
+/// piece. The per-row stages (residual + LayerNorm, GELU) ran on one thread.
+fn rows_par(x: &mut [f32], d: usize, f: impl Fn(usize, &mut [f32]) + Sync + Send) {
+    const PIECE: usize = 1 << 14;
+    let n = x.len() / d;
+    let per = (PIECE / d).max(1);
+    let pieces = n.div_ceil(per);
+    if pieces <= 1 {
+        f(0, x);
+        return;
+    }
+    let xp = RowsPtr(x.as_mut_ptr());
+    k::spin_pool::par_for(pieces, |i| {
+        let r0 = i * per;
+        let r1 = (r0 + per).min(n);
+        // SAFETY: piece `i` is rows `r0..r1` of `x`, disjoint from every other task's.
+        let xr = unsafe { std::slice::from_raw_parts_mut(xp.get().add(r0 * d), (r1 - r0) * d) };
+        f(r0, xr);
+    });
+}
+
+/// Bidirectional attention through the tiled CPU kernels (`attn_tiled`, AVX2 / NEON):
+/// q / k / v / out `[n][n_heads * head_dim]`. False where they do not run (the ISA, or a
+/// head width that is not a multiple of 32) — the caller takes the scalar form.
+fn tiled_attention(
+    q: &[f32],
+    k_rows: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    n: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        use k::attn_tiled as at;
+        if !at::usable(head_dim) {
+            return false;
+        }
+        let opts = at::Opts {
+            future: usize::MAX,
+            ..at::Opts::plain(head_dim)
+        };
+        let layout = at::Layout::position_major(n_heads, head_dim, 0);
+        at::prefill_ex(
+            q, k_rows, v, out, n_heads, n_heads, head_dim, layout, 0, n, opts,
+        );
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (q, k_rows, v, out, n, n_heads, head_dim);
+        false
+    }
+}
 
 /// Add one row of an embedding table to `dst` (no overwrite — `dst`
 /// already holds prior summed terms). Uses [`k::embed_lookup_tensor`]

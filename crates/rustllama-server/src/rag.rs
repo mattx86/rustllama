@@ -129,7 +129,7 @@ pub async fn index(State(state): State<AppState>, Json(req): Json<RagIndexReques
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let embedding_dim = bundle.model.cfg.d_model;
+    let embedding_dim = bundle.model.dim();
 
     // Walk + chunk on a blocking worker — filesystem IO + UTF-8
     // decode shouldn't block the tokio executor.
@@ -738,7 +738,7 @@ pub async fn load(State(state): State<AppState>, Json(req): Json<RagLoadRequest>
     // we accept the index anyway (the user can configure later).
     if let Some(slot) = state.embedding_model.as_ref() {
         if let Some(Ok(bundle)) = slot.get() {
-            if bundle.model.cfg.d_model != new_index.embedding_dim() {
+            if bundle.model.dim() != new_index.embedding_dim() {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
@@ -746,7 +746,7 @@ pub async fn load(State(state): State<AppState>, Json(req): Json<RagLoadRequest>
                         "detail": format!(
                             "loaded index has embedding_dim={} but configured embedding model has d_model={}",
                             new_index.embedding_dim(),
-                            bundle.model.cfg.d_model,
+                            bundle.model.dim(),
                         ),
                     })),
                 )

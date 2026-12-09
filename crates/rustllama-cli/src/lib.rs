@@ -116,6 +116,14 @@ pub enum Command {
         /// Tokens in `--kernel-bench`'s prefill GEMM.
         #[arg(long, default_value_t = 512)]
         tokens: usize,
+        /// Weight rows (output width) of `--kernel-bench`'s synthetic matrix — a model's
+        /// own projection shape, e.g. an embedding model's 768 x 768.
+        #[arg(long, default_value_t = 4096)]
+        rows: usize,
+        /// Weight columns (input width) of `--kernel-bench`'s matrix (a multiple of 32; a
+        /// format whose blocks do not tile it is skipped).
+        #[arg(long, default_value_t = 4096)]
+        cols: usize,
         /// CPU worker threads for `--kernel-bench` (default: `[inference].threads`).
         #[arg(long)]
         threads: Option<usize>,
@@ -1282,10 +1290,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             backend,
             formats,
             tokens,
+            rows,
+            cols,
             threads,
         } => {
             if kernel_bench {
-                run_kernel_bench(&config_path, backend, formats, tokens, threads)
+                run_kernel_bench(
+                    &config_path,
+                    backend,
+                    formats,
+                    (rows, cols, tokens),
+                    threads,
+                )
             } else if let Some(probe) = sycl_parity_probe {
                 crate::gpu_parity::run_probe(&probe)
             } else if sycl_parity {
@@ -1671,6 +1687,19 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 let cfg = rustllama_config::load(&config_path).unwrap_or_default();
                 if let Ok(p) = effective_model_path(model.clone(), &cfg, &config_path) {
                     rustllama_tuner::set_tune_model(&rustllama_tuner::model_key(&p));
+                }
+                // Every stage prefills its synthetic prompt the way `serve` does. The
+                // process cells default OFF and only `serve` / `model bench` promote the
+                // config into them, so each decode A/B prefilled its 512-token prompt one
+                // token at a time: a kv-mirror-f16 arm took ~4.7 s for ~1.1 s of decode
+                // (Qwen3-4B, RTX 3070 Ti). The env vars still win, as in `LoadOptions`.
+                if std::env::var_os("RUSTLLAMA_PREFILL_BATCHED").is_none() {
+                    rustllama_models::accel::set_prefill_batched(cfg.inference.prefill_batched);
+                }
+                if std::env::var_os("RUSTLLAMA_PREFILL_BATCHED_HYBRID").is_none() {
+                    rustllama_models::accel::set_prefill_batched_hybrid(
+                        cfg.inference.prefill_batched_hybrid,
+                    );
                 }
             }
             // The batch-size sweep measures prefill throughput, so it uses a long
@@ -3525,6 +3554,53 @@ fn device_decode_attention_on(cache_dir: Option<&std::path::Path>, cache_key: &s
         || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_CUDA_GRAPH)
         || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_SYCL)
         || v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_MLX)
+}
+
+/// The GGUF's `{arch}.block_count`.
+fn gguf_block_count(model_path: &std::path::Path) -> Option<usize> {
+    let g = rustllama_gguf::Gguf::open(model_path).ok()?;
+    let arch = g.architecture()?;
+    g.metadata_get(&format!("{arch}.block_count"))
+        .and_then(rustllama_gguf::MetadataValue::as_u32)
+        .map(|v| v as usize)
+}
+
+/// Whether this model decodes WHOLE on the CUDA whole-step graph: the step graph's
+/// verdicts are on, the placement this tune banked for it puts every layer on the GPU
+/// (`n_gpu_layers` >= the GGUF's `block_count`) and the config pins no fewer. A decode
+/// token is then one graph launch, and the host-side knobs `tune --all` would sweep next
+/// either lose to it or are not read: a drafter's verify forwards (Qwen3-4B Q4_K_M, RTX
+/// 3070 Ti: no drafter 155 tok/s, n-gram 113, lookahead 113) and the host matvec
+/// crossovers (every candidate within 0.2%: the decode never runs a host matvec).
+fn cuda_step_decodes_whole_model(
+    cache_dir: Option<&std::path::Path>,
+    cache_key: &str,
+    model_path: Option<&std::path::Path>,
+    model_key: Option<&str>,
+    pinned_gpu_layers: Option<u32>,
+) -> bool {
+    let (Some(path), Some(key)) = (model_path, model_key) else {
+        return false;
+    };
+    let Some(t) = cache_dir.and_then(|d| rustllama_tuner::load_cache(d, cache_key).ok().flatten())
+    else {
+        return false;
+    };
+    let v = |k: &str| t.kernel_verdicts.get(k).copied().unwrap_or(false);
+    if !(v(rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH)
+        && v(rustllama_tuner::VERDICT_STEP_DEV_RESIDENT_CUDA_GRAPH_FASTER))
+    {
+        return false;
+    }
+    let Some(blocks) = gguf_block_count(path) else {
+        return false;
+    };
+    let banked = t.placement.get(key).map(|p| p.n_gpu_layers as usize);
+    let n_gpu = match pinned_gpu_layers {
+        Some(n) => Some(n as usize),
+        None => banked,
+    };
+    n_gpu.is_some_and(|n| n >= blocks)
 }
 
 fn gguf_supports_mtp(model_path: &std::path::Path) -> bool {
@@ -7962,34 +8038,11 @@ fn cmd_tune_q4k_direct(
     // prefill path (device-resident GPU GEMM), which is what makes the repack's real cost
     // visible AND avoids the fresh-engine repack+device-resident hang. The env wins over the
     // banked verdict in `accel::q4k_direct_enabled`, so each arm runs the kernel we ask for.
-    let exe = std::env::current_exe()?;
-    let reps = repeats.max(3).to_string();
     let model_str = model_path.to_string_lossy().to_string();
-    // Each arm is BOUNDED: the stage runner's budget kill reaches only the stage process,
-    // so an arm that outlived it would be orphaned with the model still resident in VRAM
-    // under every later stage. A third of the stage budget per arm keeps both arms inside
-    // it (same env override; 0 = no limit).
-    let arm_budget_secs = std::env::var("RUSTLLAMA_TUNE_STAGE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(1800)
-        / 3;
-    fn drain_pipe<R: std::io::Read + Send + 'static>(
-        pipe: Option<R>,
-    ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-        pipe.map(|mut r| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = r.read_to_end(&mut buf);
-                buf
-            })
-        })
-    }
+    let reps = repeats.max(3).to_string();
     let bench_prefill_ms = |direct: bool| -> Option<f64> {
-        let mut child = std::process::Command::new(&exe)
-            .args([
-                "model",
-                "bench",
+        let text = tune_bench_child(
+            &[
                 "--model",
                 &model_str,
                 "--ctx-size",
@@ -8000,65 +8053,10 @@ fn cmd_tune_q4k_direct(
                 "16",
                 "--repeats",
                 &reps,
-            ])
-            .env("RUSTLLAMA_GEMM_Q4K_DIRECT", if direct { "1" } else { "0" })
-            // `model bench` mirrors serve's first-load auto-tune; this model is mid-sweep
-            // (no placement entry yet), so without the marker the arm would start a nested
-            // `tune --all` — also when this stage is run by hand, outside `tune --all`.
-            .env(rustllama_server::TUNE_CHILD_ENV, "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .ok()?;
-        // Drain both pipes on helper threads so a chatty child cannot block on a full
-        // pipe while we poll for exit.
-        let out = drain_pipe(child.stdout.take());
-        let err = drain_pipe(child.stderr.take());
-        let deadline = (arm_budget_secs > 0)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(arm_budget_secs));
-        let finished = loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break true,
-                Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() > d) => break false,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(250)),
-                Err(_) => break false,
-            }
-        };
-        if !finished {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
-            h.and_then(|h| h.join().ok()).unwrap_or_default()
-        };
-        let (out, err) = (join(out), join(err));
-        if !finished {
-            return None;
-        }
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out),
-            String::from_utf8_lossy(&err)
-        );
-        // Parse "  prefill       : min   239.50 ms  median ...".
-        for line in text.lines() {
-            if line.contains("prefill") {
-                if let Some(j) = line.find("min") {
-                    let num: String = line[j + 3..]
-                        .trim_start()
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit() || *c == '.')
-                        .collect();
-                    if let Ok(v) = num.parse::<f64>() {
-                        if v > 0.0 {
-                            return Some(v);
-                        }
-                    }
-                }
-            }
-        }
-        None
+            ],
+            &[("RUSTLLAMA_GEMM_Q4K_DIRECT", if direct { "1" } else { "0" })],
+        )?;
+        bench_stat(&text, "prefill", "min")
     };
 
     let direct_ms = bench_prefill_ms(true);
@@ -8094,6 +8092,91 @@ fn cmd_tune_q4k_direct(
         }
     }
     Ok(())
+}
+
+/// Run `rustllama model bench <args>` as a CHILD process with `envs` set, for a tune stage
+/// whose arms must not share a process (a process-wide decision the arm flips, or state a
+/// first arm leaves behind), and return its stdout + stderr — `None` if it could not start
+/// or outlived its budget (a third of `RUSTLLAMA_TUNE_STAGE_TIMEOUT_SECS`, default 1800 s:
+/// the stage runner's kill reaches only the stage process, so an arm that outlived it would
+/// be orphaned with the model still in VRAM under every later stage; 0 = no limit).
+fn tune_bench_child(args: &[&str], envs: &[(&str, &str)]) -> Option<String> {
+    fn drain_pipe<R: std::io::Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+        pipe.map(|mut r| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = r.read_to_end(&mut buf);
+                buf
+            })
+        })
+    }
+    let arm_budget_secs = std::env::var("RUSTLLAMA_TUNE_STAGE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1800)
+        / 3;
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["model", "bench"]).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        // `model bench` mirrors serve's first-load auto-tune; this model is mid-sweep (no
+        // placement entry yet), so without the marker the arm would start a nested `tune
+        // --all` — also when the stage is run by hand, outside `tune --all`.
+        .env(rustllama_server::TUNE_CHILD_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    // Drain both pipes on helper threads so a chatty child cannot block on a full pipe
+    // while we poll for exit.
+    let out = drain_pipe(child.stdout.take());
+    let err = drain_pipe(child.stderr.take());
+    let deadline = (arm_budget_secs > 0)
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(arm_budget_secs));
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() > d) => break false,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Err(_) => break false,
+        }
+    };
+    if !finished {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let (out, err) = (join(out), join(err));
+    finished.then(|| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        )
+    })
+}
+
+/// One figure of `model bench`'s summary — `label` (`prefill`, `decode`) and `which`
+/// (`min`, `median`, `max`) of a line like `  decode        : min   145.49 tok/s  median ...`.
+fn bench_stat(text: &str, label: &str, which: &str) -> Option<f64> {
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with(label) && l.contains(':') && l.contains(which))?;
+    let j = line.find(which)? + which.len();
+    let num: String = line[j..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f64>().ok().filter(|v| *v > 0.0)
 }
 
 /// `tune --decode-flash-pipe4` (Stage 1e-f): A/B the FLOAT4 + depth-2-prefetch decode
@@ -8173,40 +8256,71 @@ fn cmd_tune_decode_flash_pipe4(
 /// device+model (i.e. where the attention is grid-starved, so halving the KV
 /// byte-stream speeds decode). f16 KV is lossy; its CORRECTNESS is validated
 /// separately (`doctor --cuda-parity attn:kv_mirror_f16` + coherence runs), so this
-/// gates on SPEED. CUDA-only; on any other host `measure_kv_mirror_f16` returns
-/// BEFORE loading, so it prints "skipped" and persists nothing — the mirror stays
-/// f32 (fail-closed). Before this stage the perf verdict had NO writer, so the f16
-/// mirror (built at 5cc4402) stayed inert unless `RUSTLLAMA_KV_MIRROR_F16=1` by hand.
+/// gates on SPEED. CUDA-only; on any other host it persists nothing — the mirror stays
+/// f32 (fail-closed).
 fn cmd_tune_kv_mirror_f16(
     config_path: &std::path::Path,
     model_override: Option<String>,
     repeats: u32,
 ) -> anyhow::Result<()> {
-    use rustllama_engine::measurement::{measure_kv_mirror_f16, MeasurementConfig};
-
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
     let model_path = effective_model_path(model_override, &cfg, config_path)?;
 
     println!("rustllama tune --kv-mirror-f16");
     println!("  model = {}", model_path.display());
 
-    // f32 KV STORAGE (the f16 MIRROR is orthogonal and its serve gate is f32-KV-only);
-    // pass the config's layout / flash / placement so the A/B runs the decode path
-    // serve would. CUDA-only + the engagement check happen inside the measurement
-    // (it returns BEFORE loading off CUDA).
-    let m_cfg = MeasurementConfig {
-        kv_dtype: rustllama_engine::KvDtype::F32,
-        kv_cache_layout: cfg.inference.kv_cache_layout.clone(),
-        flash_attention: cfg.inference.flash_attention,
-        n_gpu_layers: cfg.inference.n_gpu_layers,
-        optimize_for: rustllama_tuner::OptimizeFor::Throughput,
+    // The f16 mirror is part of the CUDA device-resident attention path: nothing to
+    // measure off CUDA.
+    if !rustllama_models::accel::cuda_active() {
+        println!("  → not measured (no active NVIDIA GPU); verdict left unset — mirror stays f32");
+        return Ok(());
+    }
+    // Each arm is its own `model bench` PROCESS, f32 host K/V (the mirror's element type
+    // is orthogonal to it), `RUSTLLAMA_KV_MIRROR_F16` picking the mirror — as serve,
+    // where the decision is made once a process. Both arms in one process (the force
+    // flipped between them) put the f16 arm's whole decode on the CPU once the batched
+    // device prefill block and the whole-step graph had run the f32 arm: 12 vs 145 tok/s
+    // (Qwen3-4B, RTX 3070 Ti), and the verdict banked off.
+    // A representative decode: a 512-token prompt (so the flash decode reads a real K/V
+    // range, where halving its bytes matters) and 128 decode tokens.
+    let model_str = model_path.to_string_lossy().to_string();
+    let reps = repeats.max(3).to_string();
+    let arm = |f16: bool| -> (Option<f64>, bool) {
+        let text = tune_bench_child(
+            &[
+                "--model",
+                &model_str,
+                "--kv-dtype",
+                "f32",
+                "--ctx-size",
+                "1024",
+                "--prompt-tokens",
+                "512",
+                "--decode-tokens",
+                "128",
+                "--repeats",
+                &reps,
+            ],
+            &[("RUSTLLAMA_KV_MIRROR_F16", if f16 { "1" } else { "0" })],
+        );
+        let engaged = text.as_deref().is_some_and(|t| {
+            t.lines()
+                .any(|l| l.trim_start().starts_with("kv mirror") && l.contains("f16"))
+        });
+        (
+            text.as_deref()
+                .and_then(|t| bench_stat(t, "decode", "median")),
+            engaged,
+        )
     };
-
-    let report = measure_kv_mirror_f16(&model_path, &m_cfg, repeats.max(3) as usize)
-        .map_err(|e| anyhow::anyhow!(e))?;
-
-    match (report.capable, report.off_tps, report.on_tps, report.faster) {
-        (true, Some(off), Some(on), Some(win)) => {
+    let (off, _) = arm(false);
+    let (on, engaged) = arm(true);
+    // The decode win is +6-8% on a grid-starved slice; ON must beat OFF by >3% to clear
+    // run-to-run noise. Fail-closed otherwise.
+    const WIN_MARGIN: f64 = 1.03;
+    match (off, on) {
+        (Some(off), Some(on)) if engaged => {
+            let win = on > off * WIN_MARGIN;
             println!("  f32 mirror (OFF) = {off:.1} tok/s");
             println!(
                 "  f16 mirror (ON)  = {on:.1} tok/s  ({:+.1}%)",
@@ -8224,14 +8338,15 @@ fn cmd_tune_kv_mirror_f16(
             persist_kernel_verdicts(&[(name.to_string(), win)])?;
             println!("  → persisted verdict {name} = {win}");
         }
-        _ => {
-            println!(
-                "  → not measured ({}); verdict left unset — mirror stays f32",
-                report
-                    .error
-                    .unwrap_or_else(|| "f16 KV mirror did not engage".into())
-            );
-        }
+        (Some(_), Some(_)) => println!(
+            "  → not measured (the f16 K/V mirror never engaged: head_dim not 16-aligned, or \
+             the TC-prefill gate the shared mirror rides on is off); verdict left unset — \
+             mirror stays f32"
+        ),
+        _ => println!(
+            "  → not measured (a `model bench` arm produced no decode timing); verdict left \
+             unset — mirror stays f32"
+        ),
     }
     Ok(())
 }
@@ -10501,7 +10616,6 @@ fn cmd_tune_all(
         _ => false,
     };
     let has_batch_size = own.is_some_and(|w| w.batch_size.is_some());
-    let has_threads = own.is_some_and(|w| w.threads.is_some());
     let has_decision_calibration = cached
         .as_ref()
         .map(|t| !t.decision_calibration.is_empty())
@@ -10992,10 +11106,29 @@ fn cmd_tune_all(
     println!();
     println!("Stage 2/10: kv_dtype  (coherence-first: smallest KV dtype whose decode matches F32)");
     println!("--------");
+    // Where this model's device attention runs over the f16 K/V mirror, an f16 host K/V
+    // cache holds exactly the mirror's bits (`HostKv`): its output is f32's, byte for
+    // byte, and its rows are what the lazy host K/V leaves owed instead of draining. The
+    // packed types are graded against that exactness and lose it (Qwen3-4B: q8_0 81%,
+    // q4_0 73% top-1 agreement), so the 58 s sweep can only pick f16 — banked here, as
+    // llama.cpp defaults to f16 K/V. Not for MLA (its latent cache) or a hybrid (its
+    // coherence guardrail); `--thorough` or an explicit grid still sweeps.
+    let kv_f16_by_rule = f16_mirror
+        && !thorough
+        && kv_dtype_candidates == KV_DTYPE_FULL_GRID
+        && !cap_ssm
+        && !tune_model_path.as_deref().is_some_and(gguf_is_mla);
     if cap_seq {
         println!("{SEQ_SKIP}");
     } else if skip(has_kv_dtype) {
         println!("(skipped: kv_dtype winner already cached)");
+    } else if kv_f16_by_rule {
+        println!(
+            "(skipped: this model attends over the f16 K/V mirror — an f16 host K/V is its exact bits; kv_dtype = f16 banked, --thorough sweeps)"
+        );
+        if let Err(e) = persist_kv_dtype_winner("f16") {
+            tracing::warn!(error = %e, "failed to persist kv_dtype winner (f16)");
+        }
     } else {
         // B3: a quick first-load sweep only needs the realistic winners, so trim
         // the full default grid to KV_DTYPE_QUICK_GRID (13 → 4 reloads). Honor
@@ -11286,21 +11419,8 @@ fn cmd_tune_all(
     // Stages 7-10 also run as ISOLATED SUBPROCESSES (they reload the model
     // too). They forward no candidate/sizing flags — their subcommands use
     // the same quick-by-default sizing, escalated together by --thorough.
-    println!();
-    println!("Stage 7/10: threads");
-    println!("--------");
-    if skip(has_threads) {
-        println!("(skipped: threads winner already cached)");
-    } else if let Err(e) = run_tune_stage_subprocess(
-        config_path,
-        &model_clone_for_stages,
-        "--threads",
-        thorough,
-        "7 (threads)",
-        &[],
-    ) {
-        tracing::warn!(error = %e, "stage 7 (threads) failed; continuing");
-    }
+    // (Stage 7, `tune --threads`, is not part of `--all`: rayon's pool is sized once a
+    // process, so it timed one thread count and banked nothing — 12 s every run.)
 
     println!();
     println!("Stage 8/10: decision calibration (temperature scaling)");
@@ -11341,6 +11461,24 @@ fn cmd_tune_all(
         tracing::warn!(error = %e, "stage 9 (tree-width) failed; continuing");
     }
 
+    // A dense model that decodes whole on the CUDA step graph (by the placement Stage 5
+    // banked): the drafters and the host matvec crossovers below have nothing to win
+    // there (`cuda_step_decodes_whole_model`), so they are left at their defaults.
+    let whole_step = !thorough && !cap_moe && {
+        let cfg = rustllama_config::load(config_path).unwrap_or_default();
+        cfg.model.eagle_head.is_none()
+            && cfg.inference.speculative_draft_path.is_none()
+            && cuda_step_decodes_whole_model(
+                cache_dir.as_deref(),
+                &cache_key,
+                tune_model_path.as_deref(),
+                tune_model_key.as_deref(),
+                cfg.inference.n_gpu_layers_override(),
+            )
+    };
+    const WHOLE_STEP_SKIP: &str =
+        "(skipped: the model decodes whole on the CUDA step graph — left at its default; --thorough measures)";
+
     println!();
     println!("Stage 9b/10: best drafter (per-strategy decode tok/s)");
     println!("--------");
@@ -11353,6 +11491,8 @@ fn cmd_tune_all(
         println!("{SEQ_SKIP}");
     } else if skip(has_spec_strategy) {
         println!("(skipped: spec_strategy winner already cached for this model)");
+    } else if whole_step && !cap_mtp {
+        println!("{WHOLE_STEP_SKIP}");
     } else if let Err(e) = run_tune_stage_subprocess(
         config_path,
         &model_clone_for_stages,
@@ -11393,6 +11533,8 @@ fn cmd_tune_all(
     println!("--------");
     if skip(has_parallel_matvec_crossover) {
         println!("(skipped: parallel_matvec_crossover winner already cached)");
+    } else if whole_step {
+        println!("{WHOLE_STEP_SKIP}");
     } else if let Err(e) = run_tune_stage_subprocess(
         config_path,
         &model_clone_for_stages,
@@ -11409,6 +11551,8 @@ fn cmd_tune_all(
     println!("--------");
     if skip(has_matvec_min_flops) {
         println!("(skipped: matvec_min_flops winner already cached)");
+    } else if whole_step {
+        println!("{WHOLE_STEP_SKIP}");
     } else if let Err(e) = run_tune_stage_subprocess(
         config_path,
         &model_clone_for_stages,
@@ -13126,9 +13270,14 @@ fn run_kernel_bench(
     config_path: &std::path::Path,
     backend: BenchBackend,
     formats: Vec<String>,
-    tokens: usize,
+    (rows, cols, tokens): (usize, usize, usize),
     threads: Option<usize>,
 ) -> anyhow::Result<()> {
+    if rows == 0 || cols == 0 || cols % 32 != 0 {
+        anyhow::bail!(
+            "--rows must be > 0 and --cols a positive multiple of 32 (got {rows} x {cols}; a              format whose blocks do not tile --cols is skipped)"
+        );
+    }
     use rustllama_models::kernel_bench as kb;
     let mut cfg = rustllama_config::load_with_profile(config_path, None).unwrap_or_default();
     rustllama_kernels_cpu::install_thread_pool(threads.unwrap_or(cfg.inference.threads as usize));
@@ -13145,6 +13294,8 @@ fn run_kernel_bench(
     let gpu = !matches!(backend, BenchBackend::Cpu | BenchBackend::Npu);
     let opts = kb::KernelBenchOpts {
         formats,
+        m: rows,
+        k: cols,
         n: tokens.max(2),
         // the CPU attention kernels are what a CPU run uses; on a GPU backend attention
         // runs inside the device-resident blocks (`model bench`)
@@ -13719,6 +13870,11 @@ fn bench(
     stats("prefill", prefill_ms, "ms");
     stats("decode", decode_tps, "tok/s");
     stats("wall", wall_ms, "ms");
+    // Which element type the CUDA attention K/V mirror ran at (`tune --kv-mirror-f16`
+    // reads it from its arms' output).
+    if rustllama_models::accel::kv_mirror_f16_hits() > 0 {
+        println!("  kv mirror     : f16");
+    }
     // Phase profiler (RUSTLLAMA_PHASE_PROFILE=1): per-call matvec H2D/kernel/D2H
     // split, batched=prefill GEMM vs single=decode matvec — localizes the
     // host-in/host-out transfer overhead vs actual compute.

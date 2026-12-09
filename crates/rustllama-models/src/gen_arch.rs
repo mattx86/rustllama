@@ -309,10 +309,66 @@ pub struct GenModel {
     /// What the SYCL device-block path needs ([`sycl`]), decided at its first use: `None`
     /// where a layer is outside its scope.
     sycl: std::sync::OnceLock<Option<sycl::SyclPlan>>,
+    /// A BIDIRECTIONAL encoder (EmbeddingGemma, `gemma-embedding`): run only through
+    /// [`Self::encode`], every query attending to the keys on both sides — a sliding
+    /// layer's within its window, a full layer's all of them.
+    encoder: bool,
 }
 
 /// One virtual layer's K/V: f16 rows of `n_kv * head_dim`, addressed by position — or,
 /// on a windowed layer, by position modulo a ring of `window + PREFILL_ROWS` slots.
+/// Each RoPE table's `(cos, sin)` rows for the positions of one forward call — `[n][2 ·
+/// half]`, the interleaved slab [`k::rope_apply_cs`] rotates by — built on a table's first
+/// use and shared by q and k and every layer on that table. The per-call kernel
+/// (`rope_inplace_neox_invfreq`) recomputed a row's `half` sines and cosines for q and
+/// again for k in every layer, one row at a time below [`PAR_MIN_ROWS`]: EmbeddingGemma
+/// (head width 256) spent ~3 ms of a 27-token CPU encode there. The same expressions, so
+/// the same bits.
+struct RopeRows<'a> {
+    tables: &'a [Vec<f32>],
+    pos0: usize,
+    n: usize,
+    cs: Vec<std::sync::OnceLock<Vec<f32>>>,
+}
+
+impl<'a> RopeRows<'a> {
+    fn new(tables: &'a [Vec<f32>], pos0: usize, n: usize) -> Self {
+        RopeRows {
+            tables,
+            pos0,
+            n,
+            cs: (0..tables.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// Table `t`'s rows.
+    fn rows(&self, t: usize) -> &[f32] {
+        self.cs[t].get_or_init(|| {
+            let inv = &self.tables[t];
+            let half = inv.len();
+            let mut v = vec![0f32; self.n * 2 * half];
+            let fill = |(r, row): (usize, &mut [f32])| {
+                let pos = (self.pos0 + r) as u32;
+                for (i, &f) in inv.iter().enumerate() {
+                    let p = pos as f32 * f;
+                    row[2 * i] = p.cos();
+                    row[2 * i + 1] = p.sin();
+                }
+            };
+            if half > 0 {
+                if self.n < PAR_MIN_ROWS {
+                    v.chunks_exact_mut(2 * half).enumerate().for_each(fill);
+                } else {
+                    v.par_chunks_exact_mut(2 * half).enumerate().for_each(fill);
+                }
+            }
+            v
+        })
+    }
+}
+
 struct KvStore {
     k: Vec<f16>,
     v: Vec<f16>,
@@ -336,14 +392,14 @@ impl KvStore {
         }
     }
 
+    /// The slice conversion picks F16C at run time (the same round-to-nearest-even bits);
+    /// `f16::from_f32` a value is the software conversion unless the build targets F16C —
+    /// ~2 ms of a 23-token EmbeddingGemma encode on the 10-core Broadwell.
     fn write(&mut self, pos: usize, k_row: &[f32], v_row: &[f32]) {
+        use half::slice::HalfFloatSliceExt;
         let o = self.slot(pos) * self.row;
-        for (d, s) in self.k[o..o + self.row].iter_mut().zip(k_row) {
-            *d = f16::from_f32(*s);
-        }
-        for (d, s) in self.v[o..o + self.row].iter_mut().zip(v_row) {
-            *d = f16::from_f32(*s);
-        }
+        self.k[o..o + self.row].convert_from_f32_slice(k_row);
+        self.v[o..o + self.row].convert_from_f32_slice(v_row);
     }
 }
 
@@ -621,6 +677,10 @@ impl GenModel {
             ))));
         }
         let scaling = crate::llama_config::parse_rope_scaling(gguf, &arch);
+        // EmbeddingGemma is Gemma 3's layout run as an encoder: Gemma 3 wherever the family
+        // decides something below (the metadata keys keep their own prefix).
+        let encoder = arch == "gemma-embedding";
+        let fam: &str = if encoder { "gemma3" } else { arch.as_str() };
         let gemma = arch.starts_with("gemma");
         let gemma4 = arch == "gemma4";
         let gemma3n = arch == "gemma3n";
@@ -629,7 +689,7 @@ impl GenModel {
         // linear 8) or, on Gemma 4, the `rope_freqs` divisors (full layers only).
         let hd_swa = md_u32(gguf, &key("attention.key_length_swa")).map_or(hd, |v| v as usize);
         let theta_swa = md_f32(gguf, &key("rope.freq_base_swa")).unwrap_or(10_000.0);
-        let two_tables = matches!(arch.as_str(), "gemma3" | "gemma3n" | "gemma4");
+        let two_tables = matches!(fam, "gemma3" | "gemma3n" | "gemma4");
         let global_scaling = if partial {
             // Pair p < rope_dim/2 turns at the partial rotation's (scaled) frequency p,
             // the rest at 0 — the main path's fold.
@@ -652,9 +712,18 @@ impl GenModel {
         let local_table = rope_tables.len() - 1;
 
         // Per-layer attention shape.
+        // An encoder's sliding layers see |query - key| < w / 2 + 1 (HF's Gemma 3 with
+        // bidirectional attention halves the configured window, an exclusive bound on
+        // either side): stored here as that `w`, the keys after the query as `w - 1`.
         let window = md_u32(gguf, &key("attention.sliding_window"))
             .filter(|&w| w > 0)
-            .map(|w| w as usize);
+            .map(|w| {
+                if encoder {
+                    w as usize / 2 + 1
+                } else {
+                    w as usize
+                }
+            });
         let swa_mask: Option<Vec<bool>> =
             md_bool_array(gguf, &key("attention.sliding_window_pattern")).or_else(|| {
                 // A period p: every p-th layer global, the rest sliding (Gemma 2/3).
@@ -668,7 +737,7 @@ impl GenModel {
             });
         // Gemma 2: even layers slide; Gemma 3: every 6th layer is global (neither file
         // carries the pattern).
-        let swa_mask = swa_mask.or_else(|| match arch.as_str() {
+        let swa_mask = swa_mask.or_else(|| match fam {
             "gemma2" => Some((0..n_layers).map(|i| i % 2 == 0).collect()),
             "gemma3" => Some((0..n_layers).map(|i| (i + 1) % 6 != 0).collect()),
             _ => None,
@@ -965,7 +1034,9 @@ impl GenModel {
             let mut own = vec![usize::MAX; n_layers];
             for (layer, l) in layers.iter().enumerate() {
                 let kv = if l.writes_kv {
-                    slots.push((l.n_kv * l.hd, l.window.map(|w| w + PREFILL_ROWS)));
+                    // An encoder's queries read keys after them: no ring.
+                    let ring = l.window.filter(|_| !encoder).map(|w| w + PREFILL_ROWS);
+                    slots.push((l.n_kv * l.hd, ring));
                     own[layer] = slots.len() - 1;
                     slots.len() - 1
                 } else {
@@ -1018,15 +1089,14 @@ impl GenModel {
 
         // Gemma 1-3: `query_pre_attn_scalar^-1/2` — 256, or d / n_head on the 128-wide
         // heads of the 27B models; Gemma 3n / 4 apply no scale (their q / k are normed).
-        let attn_scale =
-            md_f32(gguf, &key("attention.scale")).unwrap_or_else(|| match arch.as_str() {
-                "gemma3n" | "gemma4" => 1.0,
-                "gemma" | "gemma2" | "gemma3" => {
-                    let qpas = if hd == 128 { d / heads[0].max(1) } else { 256 };
-                    1.0 / (qpas as f32).sqrt()
-                }
-                _ => 1.0 / (hd as f32).sqrt(),
-            });
+        let attn_scale = md_f32(gguf, &key("attention.scale")).unwrap_or_else(|| match fam {
+            "gemma3n" | "gemma4" => 1.0,
+            "gemma" | "gemma2" | "gemma3" => {
+                let qpas = if hd == 128 { d / heads[0].max(1) } else { 256 };
+                1.0 / (qpas as f32).sqrt()
+            }
+            _ => 1.0 / (hd as f32).sqrt(),
+        });
         let mut m = GenModel {
             arch: arch.clone(),
             d_model: d,
@@ -1061,6 +1131,7 @@ impl GenModel {
             head_on_gpu: false,
             dev: std::sync::OnceLock::new(),
             sycl: std::sync::OnceLock::new(),
+            encoder,
         };
         m.plan_gpu();
         tracing::info!(
@@ -1088,7 +1159,7 @@ impl GenModel {
     fn plan_gpu(&mut self) {
         if !crate::accel::cuda_active() {
             self.gpu_layers = u32::MAX;
-            self.head_on_gpu = true;
+            self.head_on_gpu = !self.encoder;
             return;
         }
         let bytes = |t: &Tensor| t.dtype.byte_size(t.element_count());
@@ -1096,7 +1167,8 @@ impl GenModel {
         let free = rustllama_kernels_cuda::device_free_bytes(0).unwrap_or(0);
         let mut budget = free.saturating_sub(3 << 29);
         let head = bytes(&self.output);
-        self.head_on_gpu = head <= budget;
+        // An encoder has no LM head (its `output` is the embedding table's alias).
+        self.head_on_gpu = !self.encoder && head <= budget;
         if self.head_on_gpu {
             budget -= head;
         }
@@ -1163,6 +1235,59 @@ impl GenModel {
         }
     }
 
+    /// A bidirectional encoder (EmbeddingGemma): run it through [`Self::encode`].
+    pub fn is_encoder(&self) -> bool {
+        self.encoder
+    }
+
+    /// Keys after the query a layer's attention admits (`attn_tiled::Opts::future`):
+    /// none in a causal model; in an encoder those within the window, else every one.
+    fn future(&self, l: &GenLayer) -> usize {
+        match (self.encoder, l.window) {
+            (false, _) => 0,
+            (true, Some(w)) => w - 1,
+            (true, None) => usize::MAX,
+        }
+    }
+
+    /// An encoder's hidden states (see [`Self::is_encoder`]): every row of `ids` through
+    /// every layer at once (no K/V outlives the call), then the output norm — `[n][d]`.
+    /// On the CUDA device where its forward applies (`encode_dev`), else on the host.
+    pub fn encode(&self, ids: &[i32]) -> Vec<f32> {
+        debug_assert!(self.encoder, "GenModel::encode on a causal model");
+        if let Some(y) = self.encode_dev(ids) {
+            return y;
+        }
+        let n = ids.len();
+        let d = self.d_model;
+        let mut h = vec![0f32; n * d];
+        if n == 0 {
+            return h;
+        }
+        let prof = hprof::begin();
+        let mut st = self.new_state();
+        k::embed_lookup_tensor(&self.token_embd, ids, &mut h, d);
+        if let Some(s) = self.embd_scale {
+            h.iter_mut().for_each(|x| *x *= s);
+        }
+        let prev = crate::accel::n_gpu_layers();
+        crate::accel::set_n_gpu_layers(self.gpu_layers);
+        let rope = RopeRows::new(&self.rope_tables, 0, n);
+        for s in &self.steps {
+            match *s {
+                Step::Norm => rows_rmsnorm_inplace(&mut h, &self.output_norm, d, self.eps),
+                Step::Layer { layer, kv } => {
+                    self.layer(layer, &mut st.kv[kv], &mut h, n, &rope, None)
+                }
+            }
+        }
+        crate::accel::set_n_gpu_layers(prev);
+        let mut y = vec![0f32; n * d];
+        rows_rmsnorm(&h, &self.output_norm, &mut y, d, self.eps);
+        hprof::print(&format!("host encode, {n} rows"), prof);
+        y
+    }
+
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) {
         if ids.is_empty() {
@@ -1219,6 +1344,7 @@ impl GenModel {
         } else {
             0
         };
+        let mut rope = RopeRows::new(&self.rope_tables, pos0, n);
         for (i, s) in self.steps.iter().enumerate().skip(start) {
             if Some(i) == self.tail_from {
                 // The K/V-sharing tail (see `tail_from`): nothing past here unless logits
@@ -1241,6 +1367,7 @@ impl GenModel {
                     }
                     pos0 += n - 1;
                     n = 1;
+                    rope = RopeRows::new(&self.rope_tables, pos0, n);
                 }
             }
             match *s {
@@ -1255,11 +1382,11 @@ impl GenModel {
                     let pin = ple_in.as_deref();
                     let last = match streams.as_mut() {
                         Some(sv) => {
-                            self.layer_altup(layer, kv_s, sv, n, pos0, pin);
+                            self.layer_altup(layer, kv_s, sv, n, &rope, pin);
                             &sv[(n - 1) * d..n * d]
                         }
                         None => {
-                            self.layer(layer, kv_s, &mut h, n, pos0, pin);
+                            self.layer(layer, kv_s, &mut h, n, &rope, pin);
                             &h[(n - 1) * d..]
                         }
                     };
@@ -1328,7 +1455,7 @@ impl GenModel {
         kv: &mut KvStore,
         h: &mut [f32],
         n: usize,
-        pos0: usize,
+        rope: &RopeRows,
         ple_in: Option<&[f32]>,
     ) {
         let l = &self.layers[li];
@@ -1339,7 +1466,7 @@ impl GenModel {
         // Attention.
         let mut x = vec![0f32; n * d];
         rows_rmsnorm(h, &l.attn_norm, &mut x, d, eps);
-        let mut o = self.attend(li, kv, &x, n, pos0);
+        let mut o = self.attend(li, kv, &x, n, rope);
         if let Some(w) = &l.post_attn_norm {
             rows_rmsnorm_inplace(&mut o, w, d, eps);
         }
@@ -1370,7 +1497,7 @@ impl GenModel {
         kv: &mut KvStore,
         s: &mut [f32],
         n: usize,
-        pos0: usize,
+        rope: &RopeRows,
         ple_in: Option<&[f32]>,
     ) {
         let l = &self.layers[li];
@@ -1421,7 +1548,7 @@ impl GenModel {
             u.iter_mut().zip(&x).for_each(|(a, b)| *a += b);
             u
         });
-        let mut o = self.attend(li, kv, &x, n, pos0);
+        let mut o = self.attend(li, kv, &x, n, rope);
         if let Some(w) = &l.post_attn_norm {
             rows_rmsnorm_inplace(&mut o, w, d, eps);
         }
@@ -1568,10 +1695,7 @@ impl GenModel {
         mm(&p.inp_gate, src, &mut g, pd, d, n);
         for r in 0..n {
             let x = &pin[r * w + li * pd..r * w + (li + 1) * pd];
-            g[r * pd..(r + 1) * pd]
-                .iter_mut()
-                .zip(x)
-                .for_each(|(a, b)| *a = gelu_tanh(*a) * b);
+            k::gelu_tanh_mul_inplace_f32(&mut g[r * pd..(r + 1) * pd], x);
         }
         let mut e = vec![0f32; n * d];
         mm(&p.proj, &g, &mut e, d, pd, n);
@@ -1582,7 +1706,16 @@ impl GenModel {
     /// Attention of layer `li` over its normed input `x`: q / k / v (k / v only where
     /// the layer writes its own K/V), the K/V write, scores over the visible keys, and
     /// the output projection — before any post-attention norm.
-    fn attend(&self, li: usize, kv: &mut KvStore, x: &[f32], n: usize, pos0: usize) -> Vec<f32> {
+    fn attend(
+        &self,
+        li: usize,
+        kv: &mut KvStore,
+        x: &[f32],
+        n: usize,
+        rope: &RopeRows,
+    ) -> Vec<f32> {
+        let pos0 = rope.pos0;
+        debug_assert_eq!(rope.n, n);
         let l = &self.layers[li];
         let d = self.d_model;
         let hd = l.hd;
@@ -1590,21 +1723,44 @@ impl GenModel {
         let (nq, nk) = (nh * hd, nkv * hd);
         let eps = self.eps;
         let mut q = vec![0f32; n * nq];
-        mm(&l.wq, x, &mut q, nq, d, n);
+        // q / k / v over one quantization of x (k / v only where the layer writes its own
+        // K/V); V is Gemma 4's full layers' RAW K projection where it has no wv
+        let kv_rows = match l.wk.as_ref().filter(|_| l.writes_kv) {
+            Some(wk) => {
+                let mut kk = vec![0f32; n * nk];
+                match &l.wv {
+                    Some(wv) => {
+                        let mut v = vec![0f32; n * nk];
+                        mm_multi(&[&l.wq, wk, wv], x, &mut [&mut q, &mut kk, &mut v], d, n);
+                        Some((kk, v))
+                    }
+                    None => {
+                        mm_multi(&[&l.wq, wk], x, &mut [&mut q, &mut kk], d, n);
+                        let v = kk.clone();
+                        Some((kk, v))
+                    }
+                }
+            }
+            None => {
+                mm(&l.wq, x, &mut q, nq, d, n);
+                None
+            }
+        };
         let tr = trace_on() && li == 0;
         if tr {
             trace("  l0 attn_norm(x)", &x[(n - 1) * d..]);
             trace("  l0 q", &q[(n - 1) * nq..]);
         }
-        let inv = l.rope.map(|r| self.rope_tables[r].as_slice());
-        q.par_chunks_mut(nq).enumerate().for_each(|(r, qr)| {
+        // this layer's table's (cos, sin) rows, shared by q and k and every layer on it
+        let cs = l.rope.map(|t| (rope.rows(t), self.rope_tables[t].len()));
+        let q_post = |(r, qr): (usize, &mut [f32])| {
             let pos = (pos0 + r) as u32;
             add_bias(qr, l.bq.as_deref());
             if let Some(w) = &l.q_norm {
                 heads_rmsnorm(qr, Some(w), hd, eps);
             }
-            if let Some(inv) = inv {
-                k::rope_inplace_neox_invfreq(qr, nh, hd, pos, inv);
+            if let Some((cs, half)) = cs {
+                k::rope_apply_cs(qr, nh, hd, half, &cs[r * 2 * half..(r + 1) * 2 * half]);
             }
             if l.qk_l2 {
                 heads_rmsnorm(qr, None, hd, eps);
@@ -1613,43 +1769,45 @@ impl GenModel {
                 let t = 1.0 + a * (1.0 + ((pos as f32 + 1.0) / f).floor()).ln();
                 qr.iter_mut().for_each(|z| *z *= t);
             }
-        });
-        if let Some(wk) = l.wk.as_ref().filter(|_| l.writes_kv) {
-            let mut kk = vec![0f32; n * nk];
-            mm(wk, x, &mut kk, nk, d, n);
-            // V: its own projection, or (Gemma 4 full layers) the RAW K projection.
-            let mut v = match &l.wv {
-                Some(wv) => {
-                    let mut v = vec![0f32; n * nk];
-                    mm(wv, x, &mut v, nk, d, n);
-                    v
-                }
-                None => kk.clone(),
-            };
+        };
+        if n < PAR_MIN_ROWS {
+            q.chunks_mut(nq).enumerate().for_each(q_post);
+        } else {
+            q.par_chunks_mut(nq).enumerate().for_each(q_post);
+        }
+        if let Some((mut kk, mut v)) = kv_rows {
             if tr {
                 trace("  l0 k", &kk[(n - 1) * nk..]);
                 trace("  l0 v", &v[(n - 1) * nk..]);
             }
-            kk.par_chunks_mut(nk)
-                .zip(v.par_chunks_mut(nk))
-                .enumerate()
-                .for_each(|(r, (kr, vr))| {
-                    let pos = (pos0 + r) as u32;
-                    add_bias(kr, l.bk.as_deref());
-                    add_bias(vr, l.bv.as_deref());
-                    if let Some(w) = &l.k_norm {
-                        heads_rmsnorm(kr, Some(w), hd, eps);
-                    }
-                    if let Some(inv) = inv {
-                        k::rope_inplace_neox_invfreq(kr, nkv, hd, pos, inv);
-                    }
-                    if l.qk_l2 {
-                        heads_rmsnorm(kr, None, hd, eps);
-                    }
-                    if l.v_norm {
-                        heads_rmsnorm(vr, None, hd, eps);
-                    }
-                });
+            let kv_post = |(r, (kr, vr)): (usize, (&mut [f32], &mut [f32]))| {
+                add_bias(kr, l.bk.as_deref());
+                add_bias(vr, l.bv.as_deref());
+                if let Some(w) = &l.k_norm {
+                    heads_rmsnorm(kr, Some(w), hd, eps);
+                }
+                if let Some((cs, half)) = cs {
+                    k::rope_apply_cs(kr, nkv, hd, half, &cs[r * 2 * half..(r + 1) * 2 * half]);
+                }
+                if l.qk_l2 {
+                    heads_rmsnorm(kr, None, hd, eps);
+                }
+                if l.v_norm {
+                    heads_rmsnorm(vr, None, hd, eps);
+                }
+            };
+            if n < PAR_MIN_ROWS {
+                kk.chunks_mut(nk)
+                    .zip(v.chunks_mut(nk))
+                    .enumerate()
+                    .for_each(kv_post);
+            } else {
+                kk.par_chunks_mut(nk)
+                    .zip(v.par_chunks_mut(nk))
+                    .enumerate()
+                    .for_each(kv_post);
+            }
+            let t = hprof::begin();
             kv.reserve(pos0 + n);
             for r in 0..n {
                 kv.write(
@@ -1658,11 +1816,14 @@ impl GenModel {
                     &v[r * nk..(r + 1) * nk],
                 );
             }
+            hprof::end(t, || "kv write".into());
         }
         let mut a = vec![0f32; n * nq];
+        let t = hprof::begin();
         if !self.attend_tiled(li, kv, &q, &mut a, n, pos0) {
             self.attend_scalar(li, kv, &q, &mut a, n, pos0);
         }
+        hprof::end(t, || "attn".into());
         let mut o = vec![0f32; n * d];
         mm(&l.wo, &a, &mut o, d, nq, n);
         if tr {
@@ -1702,6 +1863,7 @@ impl GenModel {
                 window: l.window.unwrap_or(0),
                 chunk: l.chunk.unwrap_or(0),
                 sinks: l.sinks.as_deref(),
+                future: self.future(l),
             };
             let (kb, vb): (&[u16], &[u16]) = (kv.k.reinterpret_cast(), kv.v.reinterpret_cast());
             if n == 1 {
@@ -1741,11 +1903,12 @@ impl GenModel {
             let p = pos0 + r;
             let lo = l.window.map_or(0, |w| (p + 1).saturating_sub(w));
             let lo = l.chunk.map_or(lo, |c| lo.max(p / c * c));
+            let hi = p.saturating_add(self.future(l)).min(pos0 + n - 1);
             let qv = &q[r * nq + head * hd..r * nq + (head + 1) * hd];
             let goff = (head / group).min(nkv - 1) * hd;
-            let mut scores = Vec::with_capacity(p + 1 - lo);
+            let mut scores = Vec::with_capacity(hi + 1 - lo);
             let mut mx = f32::NEG_INFINITY;
-            for j in lo..=p {
+            for j in lo..=hi {
                 let o = kv_ro.slot(j) * kv_ro.row + goff;
                 let kr = &kv_ro.k[o..o + hd];
                 let mut dot = 0f32;
@@ -1830,9 +1993,8 @@ impl GenModel {
             false,
             &|e| (&m.gate_up[e], None, &m.down[e]),
             &|_, gr, ur, a| {
-                a.iter_mut()
-                    .zip(gr.iter().zip(ur))
-                    .for_each(|(a, (gv, uv))| *a = gelu_tanh(*gv) * uv)
+                a.copy_from_slice(gr);
+                k::gelu_tanh_mul_inplace_f32(a, ur);
             },
             &|_| 1.0,
             &mut f2,
@@ -1852,8 +2014,7 @@ impl GenModel {
         let d = self.d_model;
         let mut g = vec![0f32; n * m.d_ff];
         let mut u = vec![0f32; n * m.d_ff];
-        mm(&m.gate, x, &mut g, m.d_ff, d, n);
-        mm(&m.up, x, &mut u, m.d_ff, d, n);
+        mm_multi(&[&m.gate, &m.up], x, &mut [&mut g, &mut u], d, n);
         if let Some(z) = sparsity {
             g.par_chunks_mut(m.d_ff).for_each(|r| {
                 let k = r.len() as f32;
@@ -1871,20 +2032,33 @@ impl GenModel {
     fn act_mul(&self, g: &mut [f32], u: &[f32]) {
         // Over the pool in pieces: a prefill's `n * d_ff` products (3.5M a layer for a
         // 512-token Gemma 3 1B prefill) ran on one core between GEMMs that use them all.
+        // A short input's few thousand go over the spin pool, still spinning from the GEMM
+        // before. GeGLU runs the SIMD GELU (a `tanh` a product had cost ~20 ns).
         const PIECE: usize = 1 << 14;
+        const SMALL_PIECE: usize = 1 << 11;
+        let t = hprof::begin();
         let act = self.act;
-        g.par_chunks_mut(PIECE)
-            .zip(u.par_chunks(PIECE))
-            .for_each(|(g, u)| match act {
-                Act::Silu => g
-                    .iter_mut()
-                    .zip(u)
-                    .for_each(|(a, b)| *a = *a / (1.0 + (-*a).exp()) * b),
-                Act::GeluTanh => g
-                    .iter_mut()
-                    .zip(u)
-                    .for_each(|(a, b)| *a = gelu_tanh(*a) * b),
+        let f = move |(g, u): (&mut [f32], &[f32])| match act {
+            Act::Silu => g
+                .iter_mut()
+                .zip(u)
+                .for_each(|(a, b)| *a = *a / (1.0 + (-*a).exp()) * b),
+            Act::GeluTanh => k::gelu_tanh_mul_inplace_f32(g, u),
+        };
+        let len = g.len();
+        if len < 16 * PIECE {
+            let gp = SyncPtr(g.as_mut_ptr());
+            k::spin_pool::par_for(len.div_ceil(SMALL_PIECE), |i| {
+                let lo = i * SMALL_PIECE;
+                let hi = (lo + SMALL_PIECE).min(len);
+                // SAFETY: piece `i` is `lo..hi` of `g`, disjoint from every other task's.
+                let gs = unsafe { std::slice::from_raw_parts_mut(gp.get().add(lo), hi - lo) };
+                f((gs, &u[lo..hi]));
             });
+        } else {
+            g.par_chunks_mut(PIECE).zip(u.par_chunks(PIECE)).for_each(f);
+        }
+        hprof::end(t, || "act".into());
     }
 
     fn moe(&self, m: &GenMoe, x: &[f32], n: usize, out: &mut [f32]) {
@@ -2205,13 +2379,37 @@ fn mm_rows(
 
 #[inline]
 pub(crate) fn mm(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, kd: usize, n: usize) {
+    let t = hprof::begin();
     if n == 1 {
         matvec_tensor_dispatch(w, x, out, m, kd);
     } else {
         matvec_tensor_batched_dispatch(w, x, out, m, kd, n);
     }
+    hprof::end(t, || format!("mm {m}x{kd}"));
     if let Some(thr) = mm_check() {
         mm_check_one(w, x, out, m, kd, n, thr);
+    }
+}
+
+/// [`mm`] of several matrices over the same input rows `x` (`outs[i]` `[n][rows_i]`): one
+/// row as one multi-matrix call, a batch through `matvec_tensors_batched_dispatch` — either
+/// way the input quantized once for the CPU share, the same bits as a call a matrix.
+pub(crate) fn mm_multi(ws: &[&Tensor], x: &[f32], outs: &mut [&mut [f32]], kd: usize, n: usize) {
+    let ms: Vec<usize> = outs.iter().map(|o| o.len() / n).collect();
+    let t = hprof::begin();
+    if n == 1 {
+        crate::llama_arch::matvec_tensor_dispatch_multi(ws, x, outs, &ms, kd);
+    } else {
+        crate::llama_arch::matvec_tensors_batched_dispatch(ws, x, outs, &ms, kd, n);
+    }
+    hprof::end(t, || {
+        let rows: Vec<String> = ms.iter().map(|m| m.to_string()).collect();
+        format!("mm {}x{kd}", rows.join("+"))
+    });
+    if let Some(thr) = mm_check() {
+        for ((w, o), &m) in ws.iter().zip(outs.iter()).zip(&ms) {
+            mm_check_one(w, x, o, m, kd, n, thr);
+        }
     }
 }
 
@@ -2365,13 +2563,6 @@ fn add_bias(x: &mut [f32], b: Option<&[f32]>) {
     }
 }
 
-/// GELU, tanh approximation (Gemma's `gelu_pytorch_tanh`).
-#[inline]
-fn gelu_tanh(x: f32) -> f32 {
-    const C: f32 = 0.797_884_6; // sqrt(2/pi)
-    0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh())
-}
-
 /// The K/V-sharing tail's last-row prefill ([`GenModel`]'s `tail_from`): on unless
 /// `RUSTLLAMA_GEN_SHARED_TAIL=0`.
 fn shared_tail_on() -> bool {
@@ -2421,25 +2612,127 @@ fn rescale_rows(x: &mut [f32], tgt: &[f32], d: usize) {
     });
 }
 
+/// `RUSTLLAMA_PHASE_PROFILE=1` on the host forwards: projections (by shape), attention and
+/// the row stages timed on the calling thread and summed by label; an encoder prints its
+/// table to stderr after every input (the device forwards have their own, `dev_seq::prof`).
+mod hprof {
+    use std::cell::RefCell;
+    use std::time::Instant;
+
+    thread_local! {
+        static ACC: RefCell<Vec<(String, f64, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn begin() -> Option<Instant> {
+        rustllama_kernels_cuda::phase_prof::enabled().then(Instant::now)
+    }
+
+    pub(super) fn end(t: Option<Instant>, label: impl FnOnce() -> String) {
+        let Some(t) = t else {
+            return;
+        };
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        let label = label();
+        ACC.with(|a| {
+            let mut a = a.borrow_mut();
+            match a.iter_mut().find(|o| o.0 == label) {
+                Some(o) => {
+                    o.1 += us;
+                    o.2 += 1;
+                }
+                None => a.push((label, us, 1)),
+            }
+        });
+    }
+
+    /// Print (and clear) the table for a forward [`begin`] started at `t`.
+    pub(super) fn print(tag: &str, t: Option<Instant>) {
+        let Some(t) = t else {
+            return;
+        };
+        let total = t.elapsed().as_secs_f64() * 1e6;
+        let mut ops = ACC.with(|a| std::mem::take(&mut *a.borrow_mut()));
+        ops.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let covered: f64 = ops.iter().map(|o| o.1).sum();
+        eprintln!("[host-prof] {tag}: {total:.0} us");
+        for (l, us, c) in &ops {
+            eprintln!("[host-prof]   {l:<24} {us:>9.0} us  {c:>5}x");
+        }
+        eprintln!(
+            "[host-prof]   {:<24} {:>9.0} us",
+            "(other)",
+            total - covered
+        );
+    }
+}
+
+/// A raw pointer the spin pool's tasks write disjoint pieces through.
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+// SAFETY: each task writes only its own piece.
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+impl SyncPtr {
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// Rows from which a per-row stage of these forwards fans out over the rayon pool; fewer
+/// run on the calling thread. Each fan-out from outside the pool is an injection, worker
+/// wake-ups and a blocking join, and a layer has about eight such stages around its GEMMs:
+/// a short input spent more there than in the rows (EmbeddingGemma-300M, 8 tokens on the
+/// 10-core Broadwell, ~17 ms a request of fixed cost with 20 threads, ~3 with one).
+const PAR_MIN_ROWS: usize = 32;
+
 fn rows_rmsnorm(x: &[f32], w: &[f32], y: &mut [f32], d: usize, eps: f32) {
-    y.par_chunks_mut(d)
-        .zip(x.par_chunks(d))
-        .for_each(|(yr, xr)| k::rmsnorm_f32(xr, w, yr, eps));
+    let t = hprof::begin();
+    let f = |(yr, xr): (&mut [f32], &[f32])| k::rmsnorm_f32(xr, w, yr, eps);
+    if x.len() < PAR_MIN_ROWS * d {
+        y.chunks_mut(d).zip(x.chunks(d)).for_each(f);
+    } else {
+        y.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(f);
+    }
+    hprof::end(t, || "norm".into());
+}
+
+/// Σ v² in 8 lanes, so it vectorizes: a serial `f32` sum does not reassociate (~4 cycles an
+/// element; a 768-wide row's norm was ~2 µs).
+fn sum_sq8(v: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ch, rem) = v.as_chunks::<8>();
+    for c in ch {
+        for i in 0..8 {
+            acc[i] += c[i] * c[i];
+        }
+    }
+    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for &v in rem {
+        s += v * v;
+    }
+    s
 }
 
 fn rows_rmsnorm_inplace(x: &mut [f32], w: &[f32], d: usize, eps: f32) {
-    x.par_chunks_mut(d).for_each(|r| {
-        let ss: f32 = r.iter().map(|v| v * v).sum::<f32>() / d as f32;
+    let t = hprof::begin();
+    let f = |r: &mut [f32]| {
+        let ss: f32 = sum_sq8(r) / d as f32;
         let s = 1.0 / (ss + eps).sqrt();
         r.iter_mut().zip(w).for_each(|(a, b)| *a = *a * s * b);
-    });
+    };
+    if x.len() < PAR_MIN_ROWS * d {
+        x.chunks_mut(d).for_each(f);
+    } else {
+        x.par_chunks_mut(d).for_each(f);
+    }
+    hprof::end(t, || "norm".into());
 }
 
 /// RMSNorm each `hd`-wide head of `x` in place, by `w` (shared by every head) or
 /// weightless.
 fn heads_rmsnorm(x: &mut [f32], w: Option<&Vec<f32>>, hd: usize, eps: f32) {
     for head in x.chunks_mut(hd) {
-        let ss: f32 = head.iter().map(|v| v * v).sum::<f32>() / hd as f32;
+        let ss: f32 = sum_sq8(head) / hd as f32;
         let s = 1.0 / (ss + eps).sqrt();
         match w {
             Some(w) => head.iter_mut().zip(w).for_each(|(a, b)| *a = *a * s * b),

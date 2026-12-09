@@ -36,7 +36,7 @@ use super::{
     LlamaModel,
 };
 use crate::accel;
-use crate::dev_seq::Off;
+use crate::dev_seq::{prof, Off};
 
 /// Rows a forward runs at a time (the CUDA forward's 512 would be ~170 MB of scratch for
 /// Qwen3.5-4B in an iGPU's shared memory; at 256 the prefill GEMMs still read each weight
@@ -546,9 +546,17 @@ impl LlamaModel {
             buf.as_mut_slice()[lay.h..lay.h + m * d]
                 .copy_from_slice(&rows_in[done * d..(done + m) * d]);
             let head = last && !accel::head_skipped() && B::fits(head_w, d);
+            let tf = prof::fwd_begin_with(
+                || {
+                    B::finish(cx);
+                },
+                B::NAME,
+                m,
+            );
             let queued = B::layers(cx, self, plan, &p, &lay, m, at, head);
             // Whatever was queued runs to the end before anything here is read or reused.
             let synced = B::finish(cx);
+            prof::finish_with(|| {}, tf, B::NAME, m);
             if !(queued && synced) {
                 dev.seq = None;
                 return Some(Err(done));

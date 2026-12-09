@@ -306,6 +306,7 @@ fn load_reranker_bundle_blocking(
     let path = resolve_reranker_path(&cfg)?;
     let gguf = rustllama_gguf::Gguf::open(&path)
         .map_err(|e| format!("failed to open reranker GGUF at {}: {e}", path.display()))?;
+    crate::autotune::maybe_validate_kernels(false);
     let model = BertModel::load(&gguf)
         .map_err(|e| format!("failed to parse reranker GGUF as BERT: {e}"))?;
     if model.classifier_head.is_none() {

@@ -169,9 +169,14 @@ impl Tokenizer {
                 // (`tokenizer.ggml.cls_token_id`, etc.) or — for some
                 // older sentence-transformers conversions — reuses the
                 // `bos_token_id` slot for CLS and `eos_token_id` for
-                // SEP. We accept both.
+                // SEP. We accept both. The spec's SEP key is spelled
+                // `seperator_token_id` (bge-small-en-v1.5's GGUF has it and no CLS
+                // key at all — `[CLS]` is then found by its string): read as
+                // `sep_token_id` alone, such a model got no `[CLS] … [SEP]`.
                 let cls = read_u32_opt(gguf, "tokenizer.ggml.cls_token_id").or(bos);
-                let sep = read_u32_opt(gguf, "tokenizer.ggml.sep_token_id").or(eos);
+                let sep = read_u32_opt(gguf, "tokenizer.ggml.sep_token_id")
+                    .or_else(|| read_u32_opt(gguf, "tokenizer.ggml.seperator_token_id"))
+                    .or(eos);
                 let mask = read_u32_opt(gguf, "tokenizer.ggml.mask_token_id");
                 build_wordpiece_bert(&tokens, &token_types, cls, sep, pad, unk, mask)?
             }
@@ -217,6 +222,21 @@ impl Tokenizer {
 
     pub fn add_eos_token(&self) -> bool {
         self.add_eos
+    }
+
+    /// EOS last where the GGUF sets `tokenizer.ggml.add_eos_token`. For a sequence that is
+    /// complete as encoded — an embedding encoder's input (EmbeddingGemma sets it) — never a
+    /// prompt a model goes on from, so [`Self::encode`] does not do it. A tokenizer with a
+    /// post-processor (BERT's `[CLS] … [SEP]`) already ends its sequences.
+    pub fn append_eos(&self, ids: &mut Vec<u32>) {
+        if !self.add_eos || self.inner.get_post_processor().is_some() {
+            return;
+        }
+        if let Some(e) = self.eos_token_id {
+            if ids.last() != Some(&e) {
+                ids.push(e);
+            }
+        }
     }
 
     /// String form of the BOS token (e.g. `"<s>"` for Llama family) for
@@ -1012,8 +1032,15 @@ fn build_wordpiece_bert(
     let pad_str = resolve(pad, "[PAD]");
     let mask_str = resolve(mask, "[MASK]");
 
-    let cls_id = cls.and_then(|i| tokens.get(i as usize).map(|_| i));
-    let sep_id = sep.and_then(|i| tokens.get(i as usize).map(|_| i));
+    // The ids: the pinned one where it is in range, else the default string's place.
+    let id_of = |id: Option<u32>, s: &Option<String>| -> Option<u32> {
+        id.filter(|&i| (i as usize) < tokens.len()).or_else(|| {
+            let s = s.as_ref()?;
+            tokens.iter().position(|t| t == s).map(|p| p as u32)
+        })
+    };
+    let cls_id = id_of(cls, &cls_str);
+    let sep_id = id_of(sep, &sep_str);
 
     // Detect cased vs uncased by scanning the vocab. Production
     // embedding models that are *cased* always include uppercase
@@ -1029,10 +1056,34 @@ fn build_wordpiece_bert(
         !is_control && t.chars().any(|c| c.is_ascii_uppercase())
     });
 
-    // WordPiece vocab map (token → id).
+    // WordPiece vocab map (token → id). GGUF BERT vocabs come in two spellings: HF's
+    // (`word` starts a word, `##ing` continues one) and a word-START marked one
+    // (`▁word` starts a word, a bare `ing` continues one — bge-small-en-v1.5's GGUF:
+    // 23695 `▁` pieces, no `##`). The WordPiece model needs the first, so the second
+    // is translated back, id for id: `▁x` -> `x`, a bare `x` -> `##x`; control /
+    // user-defined tokens and `[...]` ones (`[unused0]`) stay as they are. Read with
+    // `##` lookups, the marked vocab matched almost nothing — most words came out
+    // `[UNK]` (a 1456-character text: 200 tokens where it has 393).
+    let word_start_marked = !tokens.iter().any(|t| t.starts_with("##"))
+        && tokens.iter().any(|t| t.starts_with('\u{2581}'));
+    let is_control = |i: usize| -> bool {
+        token_types
+            .as_ref()
+            .and_then(|tt| tt.get(i).copied())
+            .is_some_and(|ty| matches!(ty, 3 | 4))
+    };
     let mut vocab_map = serde_json::Map::with_capacity(tokens.len());
     for (id, tok) in tokens.iter().enumerate() {
-        vocab_map.insert(tok.clone(), json!(id));
+        let piece =
+            if !word_start_marked || is_control(id) || (tok.starts_with('[') && tok.ends_with(']'))
+            {
+                tok.clone()
+            } else if let Some(rest) = tok.strip_prefix('\u{2581}').filter(|r| !r.is_empty()) {
+                rest.to_string()
+            } else {
+                format!("##{tok}")
+            };
+        vocab_map.insert(piece, json!(id));
     }
 
     // Register control / user-defined tokens + the special-token set
@@ -1860,6 +1911,32 @@ mod tests {
             "trim_offsets": true,
             "use_regex": true
         })
+    }
+
+    /// A word-start marked BERT vocab (`▁word` / bare continuation — bge-small-en-v1.5's
+    /// GGUF) encodes as the HF `word` / `##cont` one, and `[CLS]` is found by its string
+    /// where no id is pinned.
+    #[test]
+    fn wordpiece_word_start_marked_vocab_is_translated() {
+        let tokens: Vec<String> = [
+            "[PAD]",
+            "[UNK]",
+            "[CLS]",
+            "[SEP]",
+            "\u{2581}hello",
+            "\u{2581}play",
+            "ing",
+            "\u{2581}.",
+            ".",
+            "[unused0]",
+        ]
+        .map(String::from)
+        .to_vec();
+        let types = Some(vec![3, 3, 3, 3, 1, 1, 1, 1, 1, 1]);
+        let hf = build_wordpiece_bert(&tokens, &types, None, Some(3), Some(0), Some(1), None)
+            .expect("build");
+        let enc = hf.encode("Hello playing.", true).expect("encode");
+        assert_eq!(enc.get_ids(), &[2, 4, 5, 6, 7, 3]);
     }
 
     #[test]

@@ -655,6 +655,10 @@ pub struct Opts<'a> {
     /// One logit per query head that joins the softmax's denominator with no value
     /// (attention sinks).
     pub sinks: Option<&'a [f32]>,
+    /// Keys up to this many positions AFTER the query are admitted too, among those of the
+    /// call (a bidirectional encoder: `usize::MAX` = every key, a symmetric window `w` =
+    /// `w - 1` beside `window: w`); 0 = causal. Prefill only: a decode query is the last key.
+    pub future: usize,
 }
 
 impl Opts<'_> {
@@ -666,6 +670,7 @@ impl Opts<'_> {
             window: 0,
             chunk: 0,
             sinks: None,
+            future: 0,
         }
     }
 
@@ -958,8 +963,16 @@ fn prefill_src(
     let g = n_heads / n_kv_heads;
     let hd = head_dim;
     let geo = layout.geo();
+    // One past the last key a query at `p` admits: itself, or up to `future` later keys of
+    // the call.
+    let kv_end = kv_len_base + n_new;
+    let lim_of = |p: usize| (p + 1).saturating_add(opts.future).min(kv_end);
     let threads = rayon::current_num_threads().max(1);
-    let work = n_heads * n_new * (kv_len_base + n_new.div_ceil(2)) * hd;
+    // Keys a query sees on average: the earlier ones (half the call's, causal) and up to
+    // `future` later ones — a bidirectional encoder's query sees every key of the call, and
+    // counted as causal its 23-row calls (EmbeddingGemma) ran on one thread.
+    let avg_keys = kv_len_base + n_new.min(n_new.div_ceil(2).saturating_add(opts.future));
+    let work = n_heads * n_new * avg_keys * hd;
     let par = threads > 1 && work >= PAR_MIN;
     let mut qb = (ROWS_TARGET / g).clamp(1, n_new);
     if par {
@@ -993,7 +1006,7 @@ fn prefill_src(
                     std::ptr::write_bytes(o, 0, hd);
                     or.push(o);
                 }
-                lim.push(p + 1);
+                lim.push(lim_of(p));
                 lo.push(opts.lo(p));
             }
         }
@@ -1016,7 +1029,7 @@ fn prefill_src(
                 geo,
                 hd,
                 t_begin,
-                kv_len_base + qe,
+                lim_of(kv_len_base + qe - 1),
                 opts.scale,
                 opts.softcap,
             );
@@ -1439,7 +1452,8 @@ mod tests {
             for h in 0..nh {
                 let kvh = h / g;
                 let qv = &q[(qi * nh + h) * hd..][..hd];
-                let keys: Vec<usize> = (o.lo(p)..=p).collect();
+                let hi = p.saturating_add(o.future).min(base + nn - 1);
+                let keys: Vec<usize> = (o.lo(p)..=hi).collect();
                 let sc: Vec<f64> = keys
                     .iter()
                     .map(|&t| {
@@ -1481,7 +1495,7 @@ mod tests {
             return;
         }
         let sinks: Vec<f32> = fill(16, 21).iter().map(|x| 2.0 * x).collect();
-        let cases: [(usize, usize, usize, usize, usize, Opts<'_>); 5] = [
+        let cases: [(usize, usize, usize, usize, usize, Opts<'_>); 7] = [
             // (n_heads, n_kv, hd, base, n_new, opts)
             (
                 8,
@@ -1495,6 +1509,7 @@ mod tests {
                     window: 24,
                     chunk: 0,
                     sinks: None,
+                    future: 0,
                 },
             ),
             (
@@ -1509,6 +1524,7 @@ mod tests {
                     window: 0,
                     chunk: 0,
                     sinks: None,
+                    future: 0,
                 },
             ),
             (
@@ -1523,6 +1539,7 @@ mod tests {
                     window: 0,
                     chunk: 16,
                     sinks: None,
+                    future: 0,
                 },
             ),
             (
@@ -1537,6 +1554,7 @@ mod tests {
                     window: 9,
                     chunk: 0,
                     sinks: Some(&sinks),
+                    future: 0,
                 },
             ),
             (
@@ -1551,6 +1569,39 @@ mod tests {
                     window: 300,
                     chunk: 0,
                     sinks: Some(&sinks),
+                    future: 0,
+                },
+            ),
+            // Bidirectional (an encoder's full layer): every query sees every key.
+            (
+                8,
+                2,
+                64,
+                0,
+                70,
+                Opts {
+                    scale: 0.11,
+                    softcap: 0.0,
+                    window: 0,
+                    chunk: 0,
+                    sinks: None,
+                    future: usize::MAX,
+                },
+            ),
+            // An encoder's sliding layer: |query - key| < 9.
+            (
+                4,
+                1,
+                96,
+                0,
+                40,
+                Opts {
+                    scale: 0.1,
+                    softcap: 2.0,
+                    window: 9,
+                    chunk: 0,
+                    sinks: None,
+                    future: 8,
                 },
             ),
         ];
@@ -1648,6 +1699,7 @@ mod tests {
             window: 2500,
             chunk: 0,
             sinks: Some(&sinks),
+            future: 0,
         };
         let q: Vec<f32> = fill(nh * hd, 61).iter().map(|x| 3.0 * x).collect();
         let kr: Vec<f32> = fill(end * nkv * hd, 62).iter().map(|x| 3.0 * x).collect();

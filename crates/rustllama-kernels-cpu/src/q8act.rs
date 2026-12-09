@@ -44,9 +44,9 @@ mod pack;
 mod pack;
 
 #[cfg(target_arch = "aarch64")]
-use neon::{quantize_span_simd, row_tile, rows4_ok, rows4_tile, simd_ok};
+use neon::{quantize_span_simd, row_tile, rows4_ok, rows4_tile, simd_ok, sums16_simd};
 #[cfg(target_arch = "x86_64")]
-use x86::{quantize_span_simd, row_tile, rows4_ok, rows4_tile, simd_ok};
+use x86::{quantize_span_simd, row_tile, rows4_ok, rows4_tile, simd_ok, sums16_simd};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
@@ -367,11 +367,23 @@ impl Q8Act {
             s32: self.s32.as_mut_ptr(),
             ds: self.ds.as_mut_ptr(),
         };
-        // a prompt chunk's quantization is ~1 ms serial (512 tokens × 2560): split it
+        // a prompt chunk's quantization is ~1 ms serial (512 tokens × 2560): split it. A
+        // short input's too, on the spin pool (its workers still spinning from the GEMM
+        // before): an embedding model's 27-token projections quantized 20-46K values a call,
+        // 12-41 us on one laptop P-core, a third of the GEMM after it.
         if k * n >= 1 << 17 && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             let step = (1usize << 15) / blk;
             (0..total.div_ceil(step)).into_par_iter().for_each(|c| {
+                let pp = p;
+                // SAFETY: each task writes only its own blocks' slots.
+                unsafe {
+                    quantize_blocks(xs, pp, blk, pair16, c * step, (c * step + step).min(total))
+                };
+            });
+        } else if n > 1 && k * n >= 1 << 13 && crate::spin_pool::free_here() {
+            let step = ((1usize << 12) / blk).max(1);
+            crate::spin_pool::par_for(total.div_ceil(step), |c| {
                 let pp = p;
                 // SAFETY: each task writes only its own blocks' slots.
                 unsafe {
@@ -467,12 +479,18 @@ unsafe fn quantize_blocks(
                     a.swap_with_slice(b);
                 }
             }
-            let mut sum = 0i32;
-            for (g, c) in q.as_chunks::<16>().0.iter().enumerate() {
-                let s: i32 = c.iter().map(|&v| v as i32).sum();
-                *p.s16.add(b * blk / 16 + g) = s as i16;
-                sum += s;
-            }
+            let sum = if simd {
+                // q holds blk (a multiple of 32) codes, s16 blk / 16 slots from here
+                sums16_simd(q.as_ptr(), blk, p.s16.add(b * blk / 16))
+            } else {
+                let mut sum = 0i32;
+                for (g, c) in q.as_chunks::<16>().0.iter().enumerate() {
+                    let s: i32 = c.iter().map(|&v| v as i32).sum();
+                    *p.s16.add(b * blk / 16 + g) = s as i16;
+                    sum += s;
+                }
+                sum
+            };
             *p.d.add(b) = d;
             *p.s32.add(b) = sum;
             *p.ds.add(b) = d * sum as f32;
@@ -653,6 +671,22 @@ mod x86 {
             && is_x86_feature_detected!("f16c")
     }
 
+    /// Prefetch the 64-byte lines of a four-row group (rows `row + j·rb`) from offset `*pf`
+    /// through `upto`, advancing `*pf`; an offset past a row's end prefetches the same row
+    /// of the next group (`row + (4 + j)·rb`). See [`super::prefetch_dist`]. A prefetch never
+    /// faults: the addresses past the matrix are wrapping arithmetic, never dereferenced.
+    #[inline(always)]
+    unsafe fn pf4(row: *const u8, rb: usize, pf: &mut usize, upto: usize) {
+        while *pf <= upto {
+            let o = if *pf < rb { *pf } else { *pf + 3 * rb };
+            for j in 0..4 {
+                // SAFETY: prefetch takes any address.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(j * rb + o) as *const i8) };
+            }
+            *pf += 64;
+        }
+    }
+
     /// Quantize `len` (a multiple of 32) values with one scale (the same bits as
     /// `quantize_block_scalar`).
     #[target_feature(enable = "avx2,fma")]
@@ -690,6 +724,33 @@ mod x86 {
                 i += 32;
             }
             d
+        }
+    }
+
+    /// Each 16 codes' sum of `len` (a multiple of 32) codes at `q` into `s16`; their total.
+    /// The scalar loop's values (|sum| <= 16 · 127).
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sums16_simd(q: *const i8, len: usize, s16: *mut i16) -> i32 {
+        unsafe {
+            let ones8 = _mm256_set1_epi8(1);
+            let ones16 = _mm256_set1_epi16(1);
+            let mut tot = 0i32;
+            let mut i = 0;
+            while i < len {
+                let v = _mm256_loadu_si256(q.add(i) as *const __m256i);
+                // ones (unsigned) × codes (signed), pairs summed: |pair| <= 254, no saturation;
+                // then fours as i32, two hadds leave each 128-bit lane's 16-code sum
+                let f = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, v), ones16);
+                let h = _mm256_hadd_epi32(f, f);
+                let h = _mm256_hadd_epi32(h, h);
+                let lo = _mm256_cvtsi256_si32(h);
+                let hi = _mm256_extract_epi32::<4>(h);
+                *s16.add(i / 16) = lo as i16;
+                *s16.add(i / 16 + 1) = hi as i16;
+                tot += lo + hi;
+                i += 32;
+            }
+            tot
         }
     }
 
@@ -1311,7 +1372,12 @@ mod x86 {
                 ]
             };
             let mut acc = [_mm256_setzero_ps(); NT];
+            let pd = super::prefetch_dist();
+            let mut pf = pd & !63;
             for sb in 0..nsb {
+                if pd != 0 {
+                    pf4(row, rb, &mut pf, sb * bb + pd);
+                }
                 let b0 = row.add(sb * bb);
                 let (b1, b2, b3) = (b0.add(rb), b0.add(2 * rb), b0.add(3 * rb));
                 // d / dmin of rows 0, 2, 1, 3 -> [x0 x0 x2 x2 | x1 x1 x3 x3]
@@ -2114,7 +2180,12 @@ mod x86 {
             ));
             let lay = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
             let mut acc = [_mm256_setzero_ps(); NT];
+            let pd = super::prefetch_dist();
+            let mut pf = pd & !63;
             for b in 0..nb {
+                if pd != 0 {
+                    pf4(row, rb, &mut pf, b * bb + pd);
+                }
                 let b0 = row.add(b * bb);
                 let (b1, b2, b3) = (b0.add(rb), b0.add(2 * rb), b0.add(3 * rb));
                 // f16 fields of rows 0, 2, 1, 3 -> [x0 x0 x2 x2 | x1 x1 x3 x3]
@@ -2414,6 +2485,22 @@ mod neon {
             );
         }
         r
+    }
+
+    /// Each 16 codes' sum of `len` (a multiple of 16) codes at `q` into `s16`; their total.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn sums16_simd(q: *const i8, len: usize, s16: *mut i16) -> i32 {
+        unsafe {
+            let mut tot = 0i32;
+            let mut i = 0;
+            while i < len {
+                let s = vaddlvq_s8(vld1q_s8(q.add(i)));
+                *s16.add(i / 16) = s;
+                tot += s as i32;
+                i += 16;
+            }
+            tot
+        }
     }
 
     /// Quantize `len` (a multiple of 32) values with one scale (the same bits as
@@ -3424,11 +3511,24 @@ unsafe fn rows_tokens(
     debug_assert!(w.len() >= (r0 + nr) * rb);
     // whole groups of four rows through the interleaved kernel, the rest one at a time
     let nr4 = if rows4_ok(fmt) { nr / 4 * 4 } else { 0 };
-    let mut t = t_begin;
-    unsafe {
-        while t + NT_MAX <= t_end {
+    // One pass of `NT` tokens over the block's rows (each pass reads every weight once).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile<const NT: usize>(
+        fmt: Fmt,
+        w: &[u8],
+        rb: usize,
+        r0: usize,
+        nr: usize,
+        nr4: usize,
+        a: &Q8Act,
+        t: usize,
+        t_begin: usize,
+        out: *mut f32,
+        ldo: usize,
+    ) {
+        unsafe {
             for r in (0..nr4).step_by(4) {
-                let v = rows4_tile::<NT_MAX>(fmt, w.as_ptr().add((r0 + r) * rb), rb, a, t);
+                let v = rows4_tile::<NT>(fmt, w.as_ptr().add((r0 + r) * rb), rb, a, t);
                 for (i, vi) in v.iter().enumerate() {
                     let o = out.add((t + i - t_begin) * ldo + r);
                     for (j, &x) in vi.iter().enumerate() {
@@ -3437,28 +3537,50 @@ unsafe fn rows_tokens(
                 }
             }
             for r in nr4..nr {
-                let v = row_tile::<NT_MAX>(fmt, w.as_ptr().add((r0 + r) * rb), a, t);
-                for i in 0..NT_MAX {
-                    *out.add((t + i - t_begin) * ldo + r) = v[i];
+                let v = row_tile::<NT>(fmt, w.as_ptr().add((r0 + r) * rb), a, t);
+                for (i, &x) in v.iter().enumerate() {
+                    *out.add((t + i - t_begin) * ldo + r) = x;
                 }
             }
-            t += NT_MAX;
-        }
-        while t < t_end {
-            for r in (0..nr4).step_by(4) {
-                let v = rows4_tile::<1>(fmt, w.as_ptr().add((r0 + r) * rb), rb, a, t);
-                let o = out.add((t - t_begin) * ldo + r);
-                for (j, &x) in v[0].iter().enumerate() {
-                    *o.add(j) = x;
-                }
-            }
-            for r in nr4..nr {
-                let v = row_tile::<1>(fmt, w.as_ptr().add((r0 + r) * rb), a, t);
-                *out.add((t - t_begin) * ldo + r) = v[0];
-            }
-            t += 1;
         }
     }
+    let mut t = t_begin;
+    unsafe {
+        while t + NT_MAX <= t_end {
+            tile::<NT_MAX>(fmt, w, rb, r0, nr, nr4, a, t, t_begin, out, ldo);
+            t += NT_MAX;
+        }
+        // The last 1..NT_MAX - 1 tokens as ONE pass (a token's sums do not depend on the
+        // tile width: the same bits). They ran a pass a token — 27 tokens were six 4-token
+        // passes and three single-token ones, each reading every weight again.
+        match t_end - t {
+            0 => {}
+            1 => tile::<1>(fmt, w, rb, r0, nr, nr4, a, t, t_begin, out, ldo),
+            2 => tile::<2>(fmt, w, rb, r0, nr, nr4, a, t, t_begin, out, ldo),
+            3 => tile::<3>(fmt, w, rb, r0, nr, nr4, a, t, t_begin, out, ldo),
+            _ => unreachable!("NT_MAX is 4"),
+        }
+    }
+}
+
+/// Bytes ahead of each row's read position that the x86 four-row kernels prefetch
+/// (`RUSTLLAMA_CPU_PREFETCH=<bytes>`, 0 = none; default 512). A four-row group reads four
+/// rows at once, each its own stream, and the L2 streamer neither crosses a 4 KiB boundary
+/// nor keeps up with forty streams over ten cores: from DRAM (copies of a 4096x4096 matrix
+/// cycled past the L3 — `doctor --kernel-bench`'s `matvec-cold` row — 10-core Broadwell) Q4_K
+/// ran 33.7 GB/s a row at a time and 27.6 four rows at a time. A prefetch past a row's end
+/// goes to the same row of the next group. Cold, by distance 0 / 256 / 512 / 1024: Q4_0
+/// 30.8 / 30.8 / 35.6 / 30.9 GB/s, Q4_K 28.6 / 30.3 / 35.3 / 30.8 (Q8_0 34.2 at every one).
+/// Qwen3-4B CPU decode, 0 -> 512: Q4_0 13.1 -> 14.4 tok/s (llama.cpp 14.2), Q4_K_M 14.1 -> 15.4.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn prefetch_dist() -> usize {
+    static D: OnceLock<usize> = OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("RUSTLLAMA_CPU_PREFETCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(512)
+    })
 }
 
 /// `RUSTLLAMA_CPU_ROWS4=0` runs every row through the one-row kernels (A/B switch; the
@@ -3484,44 +3606,113 @@ pub fn matvec_rows(fmt: Fmt, w: &[u8], a: &Q8Act, token: usize, out: &mut [f32],
 /// Weight bytes a prefill work unit covers (its rows stay in L2 across the token tiles).
 const ROW_BLOCK_BYTES: usize = 96 * 1024;
 
+/// Multiply-adds below which a GEMM's blocks go over the spin pool ([`crate::spin_pool`]),
+/// whose workers are still spinning from the call before, instead of a rayon injection
+/// from outside the pool (wake-ups and a blocking join, ~50 us on the 10-core Broadwell):
+/// a short input's GEMMs are a few hundred microseconds of work. The same tasks either way.
+const SPIN_GEMM_MACS: usize = 1 << 26;
+
+/// `f(i)` for every block `i < n` of a GEMM of `macs` multiply-adds.
+fn gemm_blocks(n: usize, macs: usize, f: impl Fn(usize) + Sync + Send) {
+    use rayon::prelude::*;
+    if macs < SPIN_GEMM_MACS {
+        crate::spin_pool::par_for(n, f);
+    } else {
+        (0..n).into_par_iter().for_each(f);
+    }
+}
+
 /// W·A8 GEMM over all `a.n()` tokens: `out[t·m + r] = W[r] · x̂_t`, row blocks across the
 /// rayon pool (each block's weights read from DRAM once, then from cache per token tile).
 ///
 /// # Panics
 /// If [`cpu_ok`] is false or the shapes do not match.
 pub fn gemm(fmt: Fmt, w: &[u8], a: &Q8Act, out: &mut [f32], m: usize) {
-    use rayon::prelude::*;
+    gemm_multi(&mut [GemmPart { fmt, w, out, m }], a);
+}
+
+/// One matrix of a [`gemm_multi`]: `m` rows of `fmt` weights `w`, written to `out`
+/// (`[n][m]`).
+pub struct GemmPart<'a> {
+    pub fmt: Fmt,
+    pub w: &'a [u8],
+    pub out: &'a mut [f32],
+    pub m: usize,
+}
+
+/// [`gemm`] of several matrices over the SAME activations (q / k / v, gate / up): every
+/// matrix's row blocks in ONE parallel call — one pool join where there were one a matrix,
+/// and the small matrices' blocks balance against the large ones'. Each matrix is cut into
+/// the blocks [`gemm`] would cut, so every output is the bits of its own call.
+///
+/// # Panics
+/// If [`cpu_ok`] is false or a part's shapes do not match.
+pub fn gemm_multi(parts: &mut [GemmPart<'_>], a: &Q8Act) {
     let n = a.n;
-    assert!(cpu_ok() && out.len() >= n * m && a.fits(fmt));
-    let rb = fmt.row_bytes(a.k);
-    assert!(w.len() >= m * rb);
+    assert!(cpu_ok());
     let threads = rayon::current_num_threads().max(1);
-    let outp = SendPtr(out.as_mut_ptr());
-    if packed_gemm(fmt, n) {
-        let rows = pack::block_rows(m, a.k, threads);
-        (0..m.div_ceil(rows)).into_par_iter().for_each(|bi| {
-            let r0 = bi * rows;
-            let o = outp;
-            // SAFETY: cpu_ok, packs(fmt); rows r0..r0+nr exist; each block writes only its own
-            // columns of every token row (disjoint across blocks).
-            unsafe { pack::rows_tokens(fmt, w, r0, rows.min(m - r0), a, o.0.add(r0), m) };
-        });
-        return;
+    struct Plan<'w> {
+        fmt: Fmt,
+        w: &'w [u8],
+        out: SendPtr,
+        m: usize,
+        rows: usize,
+        packed: bool,
     }
-    // rows a block: what fits the cache budget, but at least 4 blocks a thread to balance
-    let by_cache = (ROW_BLOCK_BYTES / rb.max(1)).max(1);
-    let by_balance = m.div_ceil(4 * threads).max(1);
-    // a multiple of 4: the four-row kernels group rows from each block's start, and the
-    // matvec splits at multiples of 4 too, so a (row, token) is computed identically by both
-    let rows = by_cache.min(by_balance).max(1).next_multiple_of(4);
-    let nblocks = m.div_ceil(rows);
-    (0..nblocks).into_par_iter().for_each(|bi| {
-        let r0 = bi * rows;
-        let nr = rows.min(m - r0);
-        let o = outp;
-        // SAFETY: cpu_ok; rows r0..r0+nr exist; each block writes only its own columns
-        // r0..r0+nr of every token row (disjoint across blocks).
-        unsafe { rows_tokens(fmt, w, r0, nr, a, 0, n, o.0.add(r0), m) };
+    let mut plans = Vec::with_capacity(parts.len());
+    // the first block of each part, and the total last
+    let mut starts = Vec::with_capacity(parts.len() + 1);
+    let (mut nblocks, mut macs) = (0usize, 0usize);
+    for p in parts.iter_mut() {
+        let (fmt, m) = (p.fmt, p.m);
+        assert!(p.out.len() >= n * m && a.fits(fmt));
+        let rb = fmt.row_bytes(a.k);
+        assert!(p.w.len() >= m * rb);
+        let packed = packed_gemm(fmt, n);
+        let rows = if m == 0 {
+            1
+        } else if packed {
+            pack::block_rows(m, a.k, threads)
+        } else {
+            // rows a block: what fits the cache budget, but at least 4 blocks a thread to
+            // balance; a multiple of 4: the four-row kernels group rows from each block's
+            // start, and the matvec splits at multiples of 4 too, so a (row, token) is
+            // computed identically by both
+            let by_cache = (ROW_BLOCK_BYTES / rb.max(1)).max(1);
+            let by_balance = m.div_ceil(4 * threads).max(1);
+            by_cache.min(by_balance).max(1).next_multiple_of(4)
+        };
+        starts.push(nblocks);
+        nblocks += m.div_ceil(rows);
+        macs += n * m * a.k;
+        let out = SendPtr(p.out.as_mut_ptr());
+        plans.push(Plan {
+            fmt,
+            w: p.w,
+            out,
+            m,
+            rows,
+            packed,
+        });
+    }
+    starts.push(nblocks);
+    gemm_blocks(nblocks, macs, |gi| {
+        // the last part starting at or before block gi (an empty part shares its start)
+        let pi = starts.partition_point(|&s| s <= gi) - 1;
+        let p = &plans[pi];
+        let r0 = (gi - starts[pi]) * p.rows;
+        let nr = p.rows.min(p.m - r0);
+        let o = p.out;
+        // SAFETY: cpu_ok (and packs(fmt) where packed); rows r0..r0+nr of this part exist;
+        // each block writes only its own columns r0..r0+nr of its part's token rows
+        // (disjoint across blocks and parts).
+        unsafe {
+            if p.packed {
+                pack::rows_tokens(p.fmt, p.w, r0, nr, a, o.0.add(r0), p.m)
+            } else {
+                rows_tokens(p.fmt, p.w, r0, nr, a, 0, n, o.0.add(r0), p.m)
+            }
+        };
     });
 }
 
@@ -3803,6 +3994,83 @@ mod tests {
                 0.0
             );
             assert!(q.iter().all(|&v| v == 0));
+        }
+    }
+
+    /// A batch's quantization (split over the pool from 8K values, the per-16 sums in SIMD)
+    /// is each row's own, and its sums are the codes' sums.
+    #[test]
+    fn batch_quantize_matches_rows() {
+        if !cpu_ok() {
+            return;
+        }
+        let mut r = Rng(11);
+        for fmt in [Fmt::Q8_0, Fmt::Q4K, Fmt::IQ4XS] {
+            let (k, n) = (1024usize, 27usize);
+            let xs: Vec<f32> = (0..k * n).map(|_| r.f() * 4.0).collect();
+            let a = Q8Act::quantize(fmt, &xs, k, n);
+            let blk = fmt.act_block();
+            for t in 0..n {
+                let one = Q8Act::quantize(fmt, &xs[t * k..(t + 1) * k], k, 1);
+                assert_eq!(&a.qs[t * k..(t + 1) * k], &one.qs[..], "{fmt:?} t{t}");
+                let nb = k / blk;
+                let ds: Vec<u32> = a.d[t * nb..(t + 1) * nb]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                let ds1: Vec<u32> = one.d.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(ds, ds1, "{fmt:?} t{t}");
+            }
+            for (g, c) in a.qs.chunks(16).enumerate() {
+                assert_eq!(a.s16[g] as i32, c.iter().map(|&v| v as i32).sum::<i32>());
+            }
+            for (b, c) in a.qs.chunks(blk).enumerate() {
+                let s: i32 = c.iter().map(|&v| v as i32).sum();
+                assert_eq!(a.s32[b], s);
+                assert_eq!(a.ds[b].to_bits(), (a.d[b] * s as f32).to_bits());
+            }
+        }
+    }
+
+    /// Several matrices in one [`gemm_multi`] write the bits of a [`gemm`] each.
+    #[test]
+    fn gemm_multi_matches_separate() {
+        if !cpu_ok() {
+            return;
+        }
+        let mut r = Rng(5);
+        for fmt in [Fmt::Q8_0, Fmt::Q4K, Fmt::Q6K] {
+            let (k, n) = (512usize, 13usize);
+            let ms = [40usize, 0, 12, 100];
+            let ws: Vec<Vec<u8>> = ms
+                .iter()
+                .enumerate()
+                .map(|(i, &m)| synth_weights(fmt, m, k, 90 + i as u64))
+                .collect();
+            let xs: Vec<f32> = (0..k * n).map(|_| r.f()).collect();
+            let a = Q8Act::quantize(fmt, &xs, k, n);
+            let mut sep: Vec<Vec<f32>> = ms.iter().map(|&m| vec![0f32; n * m]).collect();
+            for ((w, o), &m) in ws.iter().zip(sep.iter_mut()).zip(&ms) {
+                gemm(fmt, w, &a, o, m);
+            }
+            let mut fused: Vec<Vec<f32>> = ms.iter().map(|&m| vec![1f32; n * m]).collect();
+            let mut parts: Vec<GemmPart> = ws
+                .iter()
+                .zip(fused.iter_mut())
+                .zip(&ms)
+                .map(|((w, o), &m)| GemmPart {
+                    fmt,
+                    w,
+                    out: &mut o[..],
+                    m,
+                })
+                .collect();
+            gemm_multi(&mut parts, &a);
+            for (s, f) in sep.iter().zip(&fused) {
+                let sb: Vec<u32> = s.iter().map(|v| v.to_bits()).collect();
+                let fb: Vec<u32> = f.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(sb, fb, "{fmt:?}");
+            }
         }
     }
 

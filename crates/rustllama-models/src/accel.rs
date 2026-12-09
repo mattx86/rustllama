@@ -6724,6 +6724,15 @@ pub fn set_fusions_disabled(disabled: bool) {
     apply_cpu_w8a8_verdicts();
 }
 
+/// [`apply_cpu_w8a8_verdicts`] for a load that does not go through
+/// [`reset_device_caches_for_new_model`] — the embedding and reranker encoders. Without it
+/// an embeddings-only server ran every CPU projection on f32 activations whatever the
+/// verdicts said (EmbeddingGemma-300M, 326 tokens on the 10-core Broadwell: 1815 ms, with
+/// the int8 GEMMs 393).
+pub fn apply_cpu_kernel_verdicts() {
+    apply_cpu_w8a8_verdicts();
+}
+
 /// Turn the CPU int8-activation (W·A8) matvec on for exactly the weight formats whose
 /// `cpu:w8a8:<fmt>` verdict passed on this host, and the W·A8 prefill GEMM for those whose
 /// `cpu:w8a8_gemm:<fmt>` did (each: correct vs the fair W8A8 reference AND faster than the
