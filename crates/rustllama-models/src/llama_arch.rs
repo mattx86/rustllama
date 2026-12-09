@@ -3710,8 +3710,9 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     // through the F16 matvec).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let w8a8_cpu = rustllama_kernels_cpu::q8act::cpu_ok();
-    // Types 40 / 42 have host kernels for their own layouts and GPU kernels for re-laid
-    // ones: re-lay only where a CUDA / Metal device may run them. CUDA reads type 40 as
+    // Types 40 / 42 have host and SYCL kernels for their own layouts (SYCL: the generic
+    // block formats `BlockFmt::Nvfp4G` / `Q2_0`) and CUDA / Metal kernels for re-laid ones:
+    // re-lay only where a CUDA / Metal device may run them. CUDA reads type 40 as
     // stored (the generic decode family's int8 body, `RSL_GEN_NVFP4G`) — except where the
     // Blackwell FP4 tensor-core GEMM is on, which takes the re-laid NVFP4 blocks.
     let cuda = crate::accel::cuda_active();
@@ -3720,7 +3721,7 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
     // Type 39 (MXFP4: gpt-oss, the MXFP4_MOE quants) likewise: as stored on the CPU and on
     // CUDA (the generic decode family's f32 body and the raw int8 prefill GEMM,
     // `RSL_GEN_MXFP4G`); re-laid into `Mxfp4Raw` for Metal and the Blackwell FP4 tensor-core
-    // GEMM. Not for SYCL: its MXFP4 matvec is a work-item a row, behind the CPU's W8A8 kernel.
+    // GEMM. SYCL reads it as stored too (`BlockFmt::Mxfp4G`).
     let relay_mxfp4 = relay_nvfp4;
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let w8a8_cpu = false;
@@ -3751,8 +3752,8 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
         // CPU without them, their f32-activation kernels' per-block bit extraction loses
         // to the F16 matvec below the L3 threshold.
         GgmlType::Q4_0 => Dtype::Q4_0Raw,
-        // Type 42 (2-bit, group 64): where the CPU runs it, as stored (`Q2_0Raw`, read in
-        // place — a view of the mapping, 2.25 bpw); where a CUDA / Metal device may take it,
+        // Type 42 (2-bit, group 64): where the CPU or SYCL runs it, as stored (`Q2_0Raw`, read
+        // in place — a view of the mapping, 2.25 bpw); where a CUDA / Metal device may take it,
         // re-laid as Q4_0 (the same values exactly, its kernels' layout, twice the bytes).
         GgmlType::Q2_0 if !relay_for_gpu => Dtype::Q2_0Raw,
         GgmlType::Q2_0 => Dtype::Q4_0Raw,
@@ -14328,6 +14329,9 @@ impl LlamaModel {
         // were only submitted (no host sync), their K/V rows reach the host caches
         // with the residual when `sycl_decode_chain_drain` completes them.
         let mut hidden_on_sycl = false;
+        // ...or the Metal decode block's chain (one open command buffer the layers were
+        // encoded into; `mlx_decode_chain_drain` commits it).
+        let mut hidden_on_mlx = false;
 
         // T2 (B1) — whole-decode-step CUDA graph: with all preconditions met and the
         // step verdict (or `RUSTLLAMA_DEV_STEP_GRAPH`) on, capture EVERY layer's
@@ -14914,43 +14918,58 @@ impl LlamaModel {
                             // Attention-only (mlx_ffn=false, host FFN runs) for
                             // MoE/hybrid layers or non-dispatchable FFN weights.
                             // Fed the same scaled rope table as the CUDA/SYCL blocks.
-                            let (mlx_ran, mlx_ffn) = crate::accel::try_decode_attn_block_mlx_f32(
-                                block.w_q(),
-                                block.w_k(),
-                                block.w_v(),
-                                block.w_o(),
-                                block.attn_norm(),
-                                block.ffn_norm(),
-                                block.q_norm(),
-                                block.k_norm(),
-                                [
-                                    block.b_q().map(|b| b.as_slice()),
-                                    block.b_k().map(|b| b.as_slice()),
-                                    block.b_v().map(|b| b.as_slice()),
-                                ],
-                                &self.rope_inv_freq,
-                                self.cfg.rope_interleaved,
-                                &mut hidden,
-                                &mut h_norm,
-                                &mut k_buf,
-                                &mut v_buf,
-                                host_kv.reborrow(),
-                                dense_ffn_arg,
-                                n_heads,
-                                n_kv_heads,
-                                head_dim,
-                                d,
-                                cur_pos,
-                                kv_max_ctx,
-                                cfg.n_layers,
-                                layer_idx,
-                                cfg.rms_eps,
-                                dev_window,
-                                dev_softcap,
-                            );
+                            // CHAINED across dense layers like the SYCL block: a layer
+                            // whose FFN ran here too is only encoded into the open
+                            // command buffer (`hidden_on_mlx`), committed once a token.
+                            let (mlx_ran, mlx_ffn, mlx_chained) =
+                                crate::accel::try_decode_attn_block_mlx_f32(
+                                    block.w_q(),
+                                    block.w_k(),
+                                    block.w_v(),
+                                    block.w_o(),
+                                    block.attn_norm(),
+                                    block.ffn_norm(),
+                                    block.q_norm(),
+                                    block.k_norm(),
+                                    [
+                                        block.b_q().map(|b| b.as_slice()),
+                                        block.b_k().map(|b| b.as_slice()),
+                                        block.b_v().map(|b| b.as_slice()),
+                                    ],
+                                    &self.rope_inv_freq,
+                                    self.cfg.rope_interleaved,
+                                    &mut hidden,
+                                    &mut h_norm,
+                                    &mut k_buf,
+                                    &mut v_buf,
+                                    host_kv.reborrow(),
+                                    dense_ffn_arg,
+                                    n_heads,
+                                    n_kv_heads,
+                                    head_dim,
+                                    d,
+                                    cur_pos,
+                                    kv_max_ctx,
+                                    cfg.n_layers,
+                                    layer_idx,
+                                    cfg.rms_eps,
+                                    dev_window,
+                                    dev_softcap,
+                                    hidden_on_mlx,
+                                    cross_layer
+                                        && !is_stage_last
+                                        && crate::accel::mlx_block_chain_enabled(),
+                                );
                             device_attn_is_mlx = mlx_ran;
                             if mlx_ran {
                                 device_dense_ffn = mlx_ffn;
+                                hidden_on_mlx = mlx_chained;
+                            } else if hidden_on_mlx {
+                                // The chain holds the residual: back to the host before
+                                // any other path reads `hidden`.
+                                crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
+                                hidden_on_mlx = false;
+                                hidden_dev_resident = false;
                             }
                             mlx_ran
                         }
@@ -14963,15 +14982,16 @@ impl LlamaModel {
             };
             if device_attn {
                 // Cross-layer: hidden stays on device (host stale); per-layer:
-                // it was downloaded, so host is authoritative. The MLX block is
-                // always per-layer, so it never keeps hidden resident; the SYCL
-                // block keeps it when it chained the layer.
+                // it was downloaded, so host is authoritative. The SYCL and Metal
+                // blocks keep it when they chained the layer.
                 // PP-2b: a stage's LAST layer downloaded `hidden` to host for the
                 // next stage, so it is no longer resident.
                 hidden_dev_resident = if device_attn_is_sycl {
                     hidden_on_sycl
+                } else if device_attn_is_mlx {
+                    hidden_on_mlx
                 } else {
-                    cross_layer && !device_attn_is_mlx && !is_stage_last
+                    cross_layer && !is_stage_last
                 };
             } else if hidden_dev_resident {
                 // The device path declined this layer but the slab holds the
@@ -14981,6 +15001,9 @@ impl LlamaModel {
                 if hidden_on_sycl {
                     crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
                     hidden_on_sycl = false;
+                } else if hidden_on_mlx {
+                    crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
+                    hidden_on_mlx = false;
                 } else {
                     crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, stage_device);
                 }
@@ -16261,6 +16284,9 @@ impl LlamaModel {
             if hidden_on_sycl {
                 // The SYCL chain: ONE host sync for the token's chained layers.
                 crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
+            } else if hidden_on_mlx {
+                // The Metal chain: ONE commit + wait for the token's chained layers.
+                crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
             } else {
                 crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, 0);
             }
@@ -19405,6 +19431,8 @@ impl LlamaModel {
         let mut hidden_dev_resident = false;
         // The same for the SYCL prefill block: its residual left in the block's slab.
         let mut hidden_on_sycl = false;
+        // And the Metal prefill block's, left in its stream's residual buffer.
+        let mut hidden_on_mlx = false;
 
         // T-prefill-graph — WHOLE-PREFILL-STEP CUDA graph: for a PURE-DENSE model on
         // the FIRST chunk (kv_len_base==0) with all preconditions met and the
@@ -19880,6 +19908,81 @@ impl LlamaModel {
                 crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
                 hidden_on_sycl = false;
             }
+            // The Metal device-resident prefill block (Apple Silicon): the same DENSE
+            // layer in one command buffer, the residual kept on the device across
+            // consecutive layers (`hidden_on_mlx`) and read back before a host layer and
+            // after the loop. f32 or f16 host K/V; no tree / MoE / hybrid / MLA.
+            let mlx_ran = 'mlx: {
+                if tree.is_some()
+                    || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
+                    || moe_cfg.is_some()
+                    || self.weights.moe_blocks.is_some()
+                    || self.weights.is_hybrid()
+                    || self.weights.is_mla()
+                    || skip_attn_enabled()
+                    || skip_ffn_enabled()
+                    || crate::accel::multi_gpu_mode_is_context()
+                    || !crate::accel::mlx_prefill_block_enabled()
+                    || crate::accel::cuda_active()
+                {
+                    break 'mlx false;
+                }
+                let Some(dense_block) = self.weights.blocks.get(layer_idx) else {
+                    break 'mlx false;
+                };
+                let host_kv = match &mut kv.layers.host()[layer_idx] {
+                    KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
+                    KvLayer::Half { bf16: false, k, v } => half_host_kv_rows(k, v),
+                    _ => break 'mlx false,
+                };
+                crate::accel::try_prefill_block_mlx_f32(
+                    block.w_q(),
+                    block.w_k(),
+                    block.w_v(),
+                    block.w_o(),
+                    block.attn_norm(),
+                    block.ffn_norm(),
+                    block.q_norm(),
+                    block.k_norm(),
+                    (
+                        block.b_q().map(|b| b.as_slice()),
+                        block.b_k().map(|b| b.as_slice()),
+                        block.b_v().map(|b| b.as_slice()),
+                    ),
+                    &self.rope_inv_freq,
+                    self.cfg.rope_interleaved,
+                    &mut hidden,
+                    host_kv,
+                    Some((
+                        &dense_block.w_gate,
+                        &dense_block.w_up,
+                        &dense_block.w_down,
+                        d_ff,
+                    )),
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    d,
+                    kv_len_base,
+                    n_new,
+                    max_ctx,
+                    cfg.n_layers,
+                    layer_idx,
+                    cfg.rms_eps,
+                    cfg.swa_window(layer_idx) as u32,
+                    cfg.attn_logit_softcapping.unwrap_or(0.0),
+                    hidden_on_mlx,
+                    true,
+                )
+            };
+            if mlx_ran {
+                hidden_on_mlx = true;
+                continue;
+            }
+            if hidden_on_mlx {
+                crate::accel::fetch_resident_prefill_hidden_mlx_f32(&mut hidden);
+                hidden_on_mlx = false;
+            }
             // This layer runs on the host path. If a prior layer left `hidden`
             // resident on device, drain it first so the host body sees it.
             if hidden_dev_resident {
@@ -20068,6 +20171,9 @@ impl LlamaModel {
         }
         if hidden_on_sycl {
             crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
+        }
+        if hidden_on_mlx {
+            crate::accel::fetch_resident_prefill_hidden_mlx_f32(&mut hidden);
         }
         rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 4);
         kv.seq_len = kv.seq_len.max(kv_len_base + n_new);

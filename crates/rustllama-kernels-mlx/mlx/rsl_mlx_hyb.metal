@@ -30,8 +30,9 @@ kernel void rsl_mlxh_conv_silu(
     constant int &C           [[buffer(5)]],
     constant int &K           [[buffer(6)]],
     uint2 tg                  [[threadgroup_position_in_grid]],
-    uint tid                  [[thread_position_in_threadgroup]])
+    uint2 tid_v                  [[thread_position_in_threadgroup]])
 {
+    const uint tid = tid_v.x;
     const int c = (int)tg.x * 128 + (int)tid;
     if (c >= C) return;
     const int t0 = (int)tg.y * 32;
@@ -167,8 +168,9 @@ kernel void rsl_mlxh_delta_rule_##QK(                                           
     device       float *o       [[buffer(6)]],                                              \
     constant RslHybDeltaP &p    [[buffer(7)]],                                              \
     uint2 tg                    [[threadgroup_position_in_grid]],                           \
-    uint tid                    [[thread_position_in_threadgroup]])                         \
+    uint2 tid_v                 [[thread_position_in_threadgroup]])                         \
 {                                                                                           \
+    const uint tid = tid_v.x;                                                               \
     threadgroup float QS[QK];                                                               \
     threadgroup float KS[QK];                                                               \
     threadgroup float PA[128];                                                              \
@@ -231,8 +233,9 @@ kernel void rsl_mlxh_attn_post(
     device       float *vst [[buffer(10)]],
     constant RslHybPostP &p [[buffer(11)]],
     uint2 tg                [[threadgroup_position_in_grid]],
-    uint tid                [[thread_position_in_threadgroup]])
+    uint2 tid_v                [[thread_position_in_threadgroup]])
 {
+    const uint tid = tid_v.x;
     threadgroup float sh[512];
     threadgroup float red[16];
     const int slot = (int)tg.x, r = (int)tg.y, t = (int)tid;

@@ -805,7 +805,7 @@ pub enum Command {
     /// Re-quantize a GGUF model file to a smaller target dtype.
     /// Reads any of the 26 supported quant formats; writes any of
     /// the encoder-supported targets (Q4_0/1, Q5_0/1, Q8_0/1, Q2/3/4/5/6/8_K,
-    /// TQ1_0, TQ2_0, IQ4_NL, IQ4_XS, F32, F16, BF16).
+    /// TQ1_0, TQ2_0, IQ4_NL, IQ4_XS, IQ1/IQ2/IQ3, MXFP4/6/8, FP8, Q2_0, F32, F16, BF16).
     ///
     /// Single-pass streaming: each tensor dequants → re-encodes →
     /// writes one at a time. Peak memory is one tensor's
@@ -846,8 +846,10 @@ pub enum Command {
         /// that no recipe or APEX rule matches. Accepts canonical
         /// ggml names (case-insensitive): q4_0, q4_1, q5_0, q5_1,
         /// q8_0, q8_1, q2_k, q3_k, q4_k, q5_k, q6_k, q8_k, tq1_0,
-        /// tq2_0, iq4_nl, iq4_xs, f32, f16, bf16. Required for the
-        /// GGUF→GGUF path; ignored (and optional) with `--to-mlx`.
+        /// tq2_0, iq4_nl, iq4_xs, iq1_s, iq1_m, iq2_xxs, iq2_xs, iq2_s,
+        /// iq3_xxs, iq3_s, mxfp4 (ours), mxfp4g (GGUF type 39, gpt-oss's),
+        /// mxfp6, mxfp8, fp8, q2_0 (GGUF type 42), f32, f16, bf16. Required
+        /// for the GGUF→GGUF path; ignored (and optional) with `--to-mlx`.
         #[arg(long)]
         target: Option<String>,
         /// Disable the 1D-tensor passthrough heuristic. Without
@@ -3636,47 +3638,16 @@ fn gguf_supports_mtp(model_path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Parse the user's `--target <name>` string into a [`GgmlType`].
-/// Case-insensitive; accepts the canonical ggml names. Returns a
-/// clean error listing supported targets if the name doesn't match.
+/// Parse the user's `--target <name>` string into a [`GgmlType`]: the one name table
+/// recipes and the GUI read (`recipe::parse_dtype_name`, case-insensitive) — this kept a
+/// copy of its own, which never learned the MX / FP8 / type-39 / Q2_0 names.
 #[cfg(feature = "encoder")]
 fn parse_target_dtype(name: &str) -> anyhow::Result<rustllama_gguf::GgmlType> {
-    use rustllama_gguf::GgmlType;
-    let lower = name.to_ascii_lowercase();
-    let dtype = match lower.as_str() {
-        "f32" => GgmlType::F32,
-        "f16" => GgmlType::F16,
-        "bf16" => GgmlType::Bf16,
-        "q4_0" => GgmlType::Q4_0,
-        "q4_1" => GgmlType::Q4_1,
-        "q5_0" => GgmlType::Q5_0,
-        "q5_1" => GgmlType::Q5_1,
-        "q8_0" => GgmlType::Q8_0,
-        "q8_1" => GgmlType::Q8_1,
-        "q2_k" => GgmlType::Q2_K,
-        "q3_k" => GgmlType::Q3_K,
-        "q4_k" => GgmlType::Q4_K,
-        "q5_k" => GgmlType::Q5_K,
-        "q6_k" => GgmlType::Q6_K,
-        "q8_k" => GgmlType::Q8_K,
-        "tq1_0" => GgmlType::TQ1_0,
-        "tq2_0" => GgmlType::TQ2_0,
-        "iq4_nl" => GgmlType::IQ4_NL,
-        "iq4_xs" => GgmlType::IQ4_XS,
-        "iq2_xxs" => GgmlType::IQ2_XXS,
-        "iq2_xs" => GgmlType::IQ2_XS,
-        "iq2_s" => GgmlType::IQ2_S,
-        "iq3_xxs" => GgmlType::IQ3_XXS,
-        "iq3_s" => GgmlType::IQ3_S,
-        "iq1_s" => GgmlType::IQ1_S,
-        "iq1_m" => GgmlType::IQ1_M,
-        other => anyhow::bail!(
-            "unknown target dtype {other:?}. Supported: f32, f16, bf16, q4_0, q4_1, \
-             q5_0, q5_1, q8_0, q8_1, q2_k, q3_k, q4_k, q5_k, q6_k, q8_k, tq1_0, \
-             tq2_0, iq2_xxs, iq4_nl, iq4_xs. (IQ1_S/M, IQ2_XS, IQ2_S, IQ3_* land in a later release.)"
-        ),
-    };
-    Ok(dtype)
+    rustllama_gguf::recipe::parse_dtype_name(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown target dtype {name:?}. Supported: f32, f16, bf16, q4_0, q4_1, q5_0,              q5_1, q8_0, q8_1, q2_k, q3_k, q4_k, q5_k, q6_k, q8_k, tq1_0, tq2_0, iq1_s,              iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, mxfp4, mxfp4g,              mxfp6, mxfp8, fp8, q2_0"
+        )
+    })
 }
 
 fn run_lsp(

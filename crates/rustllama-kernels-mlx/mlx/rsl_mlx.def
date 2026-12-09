@@ -144,6 +144,11 @@ EXPORTS
 
     ; Feature 1c: device-resident DECODE attention block (one command buffer)
     rsl_mlx_decode_attn_block_f32
+    rsl_mlx_decode_block_drain
+
+    ; Device-resident PREFILL block (one command buffer a layer)
+    rsl_mlx_prefill_block_f32
+    rsl_mlx_prefill_block_fetch
 
     ; Fast matvec / GEMM kernels (rsl_mlx_fast.metal) + their enable mask
     rsl_mlx_fast_set_mask

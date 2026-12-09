@@ -648,7 +648,8 @@ commands in the chat REPL/TUI mirror this verb set):
   output gate; projections through the base / fast block-format matvecs and GEMMs. Gate:
   `hyb:dev_mlx` (`doctor --metal-parity`: the same CPU reference as `hyb:dev_sycl`, one
   backend-generic check, `hyb_kernel_check`, which grades both backends' attention kernels
-  too); `RUSTLLAMA_HYBRID_DEVICE=0|1`. WRITE-BLIND.
+  too); `RUSTLLAMA_HYBRID_DEVICE=0|1`. Its kernels pass `hyb:dev_mlx` on an Apple M4 (the
+  delta rule 256 rows x 32 heads ~1.4 ms); not yet run on a real hybrid model.
   A `SeqModel` request continues the last request's live state where its tokens are a
   prefix of the prompt, or cuts it back to the common prefix where the model can drop
   positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
@@ -860,8 +861,9 @@ commands in the chat REPL/TUI mirror this verb set):
   of the same experts). Where no CUDA / Metal device is active both stay AS STORED
   (`Dtype::Nvfp4GgmlRaw` / `Dtype::Q2_0Raw`: borrowed from the mapping under zero-copy, CPU
   matvecs reading them in place — `nvfp4::matvec_nvfp4_ggml_w_f32_a`, `matvec_q2_0_w_f32_a`,
-  AVX2 + scalar); re-laid, Inkling-2-Mini UD-IQ3_XXS's 3.6 GiB of type-40 experts were an
-  owned copy. Where one is, they are re-laid losslessly for its kernels: 40 into `Nvfp4Raw`
+  AVX2 + scalar; on SYCL the generic block formats `BlockFmt::Nvfp4G` / `Q2_0`, below);
+  re-laid, Inkling-2-Mini UD-IQ3_XXS's 3.6 GiB of type-40 experts were an owned copy. Where
+  one is, they are re-laid losslessly for its kernels: 40 into `Nvfp4Raw`
   (Metal, and CUDA where the Blackwell FP4 tensor-core GEMM is on; other CUDA devices read
   type 40 as stored, `RSL_GEN_NVFP4G` below),
   42 into `Q4_0Raw` (nibble = code + 7 — every backend's Q4_0 kernels, at twice its bytes).
@@ -1566,7 +1568,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   sub-group passes, else 2 — the fixed 4 spent short rows on the barrier + combine) — the
   SYCL MMVQ decode matvecs (Q4_K / Q8_0 / Q6_K). The sixteen other block formats (Q4_0 /
   Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q5_K / Q3_K / Q2_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS
-  / IQ2_S / IQ1_S / IQ1_M, block codes 3..18) run one
+  / IQ2_S / IQ1_S / IQ1_M, block codes 3..18) and the GGUF layouts run as stored (type-39
+  MXFP4 19, type-40 NVFP4 20, type-42 Q2_0 21: E2M1 codes through the doubled codebook from
+  the sub-group, the E8M0 / E4M3 scale halved — the CUDA forms' arithmetic) run one
   generic sub-group matvec (`RslMmvqGen<lane>`): each format's lane decodes its 8 codes a
   step with WORD-WIDE masks (a u32 of nibbles, `rsl_u8x4_f`, not a byte loop) into floats
   plus 1, 2 or 4 scale groups' (scale, offset) pairs, and the dot is Σ_g sc_g·Σ q·a +
@@ -1605,12 +1609,15 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   on up to nine launches (default: one, a work-group per head row).
   `RUSTLLAMA_SYCL_MMVQ_SWIGLU=0` — the decode gate / up pair, then a silu·up launch again
   (default: the pair stores `silu(gate) * up` straight from its sums).
-  Every block format (codes 0..18) goes through ONE pair of entry points — `rsl_block_mv_usm`
+  Every block format (codes 0..21) goes through ONE pair of entry points — `rsl_block_mv_usm`
   / `rsl_block_mm_usm` (a format code; flags accumulate / GLU / W8A8 / wait; returns 0 where
   declined), `sk::block_mv_usm_raw` / `block_mm_usm_raw` — where each format had three or four
   FFIs of its own (~3.5K lines of C++, the .def, the Rust wrappers). The codes are
   `rustllama_kernels_common::BlockFmt` (re-exported as `sk::BlockFmt`), the CUDA and Metal
-  ones' source too. `tune`'s LWS sweep keeps only PTQ1_0's packed kernel: the block formats
+  ones' source too. The per-op paths (single-row, fused gate/up, batched — what a forward
+  outside the blocks runs) read ONE dtype table (`packed_matvec_kind`) and take codes 19..21
+  only where their `matvec:` / `matvecb:` verdict passed (no USM copy otherwise; the CPU
+  reads them in place). `tune`'s LWS sweep keeps only PTQ1_0's packed kernel: the block formats
   run fixed-geometry MMVQ launches that never read a local size.
 - `RUSTLLAMA_SYCL_W8A8_DECODE=0|1` — the SYCL decode matvecs on f32 activations again / force
   int8 for every format (default, PER FORMAT: the `matvec:w8a8_sycl:<fmt>` verdict — LOSSY,
@@ -1996,7 +2003,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   NVFP4 blocks for the f32 row-dot kernel: 4096x4096 kernel-bench, matvec 285.0 -> 49.6 us,
   512 tokens 64.6 -> 10.3 ms, and the tensor stays borrowed from the mapping.
   GGUF type-39 MXFP4 (gpt-oss) is gen code 16 (`RSL_GEN_MXFP4G`, `Dtype::Mxfp4GgmlRaw`), read
-  AS STORED by the CUDA and CPU kernels: its 17-byte blocks (the E8M0 scale FIRST, then
+  AS STORED by the CUDA, SYCL (block code 19) and CPU kernels, and a `quantize` target
+  (`mxfp4g`; `mxfp4` is our id 1025 — the same values, our layout; `q2_0` writes type 42): its 17-byte blocks (the E8M0 scale FIRST, then
   IQ4_NL's nibble order — low nibbles elements 0..15, high 16..31) go through IQ4_NL's PRMT
   codebook lookup with the doubled E2M1 codebook and the scale halved — the f32 MMVQ body, the
   raw int8 GEMM (register-direct / warp-specialized, the grouped SwiGLU form; graded with
@@ -2453,10 +2461,36 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   block format the base matvec library has (codes 0..18, `mlx_block_weight_kind`), q/k/v
   biases and the Qwen3 q / k head norms (bias -> head norm -> RoPE, the host order); its
   probe runs a llama-style and a Qwen-style (biases + head norms, mixed Q4_K / Q4_0 / Q6_K
-  / Q8_0) layer. WRITE-BLIND: never compiled with
-  `xcrun metal` or run (static checks only: syntax under stub headers, Rust FFI vs the .mm
-  definitions, encoder bindings vs `[[buffer(n)]]`) — first light is `doctor
-  --metal-parity` on a Mac.
+  / Q8_0) layer. Validated on an Apple M4 (10 cores, 16 GB): every Metal kernel family
+  passes `doctor --metal-parity`; on the M4 the Q8_0 / Q4_0 fast matvecs measured 0.97x /
+  0.98x of the base kernel and stay off. TRIED AND REMOVED: a 64-token GEMM tile (3x slower
+  on the M4 than the 32-token one).
+- **Metal device-resident blocks** (`rsl_mlx.mm`). DECODE CHAIN: consecutive dense layers'
+  decode blocks encode into ONE command buffer a token, committed once
+  (`mlx_decode_chain_drain`, like the SYCL chain); `RUSTLLAMA_MLX_BLOCK_CHAIN=0` commits and
+  waits every layer. Within a block the stages run on a CONCURRENT encoder with buffer-scope
+  memory barriers between dependent stages (`RUSTLLAMA_MLX_CONCURRENT=0` = serial encoders).
+  Decode attention is split-KV (~64 positions a split, a combine pass; head widths 64 / 128 /
+  256, group <= 8; `RUSTLLAMA_MLX_DECODE_SPLIT=0` the one-pass kernel). Prefill attention runs
+  TILED at head widths 64 / 128 (`rsl_mlx_flash_prefill_tiled_f32_d*`: a 128-thread
+  threadgroup over one kv head's GQA group shares each K/V tile; graded by
+  `attn:prefill_tiled`; `RUSTLLAMA_MLX_PREFILL_TILED=0` the per-(row, head) kernel). The
+  PREFILL BLOCK (`rsl_mlx_prefill_block_f32`, `accel::try_prefill_block_mlx_f32`) runs one
+  dense layer over the chunk as ONE command buffer: RMSNorm, q / k / v GEMMs, a fused post
+  (bias, head norm, RoPE — interleaved or half-split — q in place, K / V into the f32
+  mirrors), the tiled flash prefill, o, add + RMSNorm, gate / up, SiLU·up, down, the residual
+  add, one commit + wait. The residual stays in the stream's buffer between layers
+  (`keep_hidden` / `hidden_resident`, fetched by `fetch_resident_prefill_hidden_mlx_f32`); the
+  chunk's K/V rows are copied from the host-visible mirrors into the host slabs after it.
+  Every block format the decode block takes, f32 or f16 host K/V. Gate: the
+  `attn:dev_prefill_block_mlx` verdict (`doctor --metal-parity`: a llama-style interleaved
+  Q4_K layer and a Qwen-style mixed-format one with biases + head norms, 40 rows after 5, with
+  window / soft-cap cases, base and fast kernels; residual graded by worst |err| / max |ref|,
+  the mirror rows by cosine, a kept residual bit-identical to an unkept one) — a rule, not a
+  perf A/B; `RUSTLLAMA_MLX_PREFILL_BLOCK=0|1`. `RSL_MLX_PROF=1` prints each block's encode and
+  GPU time. Qwen3-0.6B Q8_0 on the M4 (`--no-head`): pp512 456 ms (per-op) -> 354 (tiled
+  attention) -> 246 (prefill block; llama.cpp ~169); the block is GPU-bound (8.5 of ~8.9 ms a
+  layer), its f32 simdgroup GEMMs at ~2.1 TFLOPS. Decode ~98-100 tok/s (llama.cpp 129.6).
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
   on a CUDA box automatically promotes its hottest experts (usage-ranked from the
   per-model sidecar) into the GPU's device (managed) memory at load so they run

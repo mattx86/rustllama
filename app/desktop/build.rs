@@ -19,6 +19,12 @@ fn main() {
         // the MSVC LIB path (build-env.bat sources vcvarsall).
         println!("cargo:rustc-link-arg=delayimp.lib");
         println!("cargo:rustc-link-arg=/DELAYLOAD:rsl_kernels.dll");
+    } else if target_os == "macos" {
+        // The SYCL stub (librsl_kernels.dylib) and the Metal shim
+        // (librsl_mlx.dylib) are copied beside the binary with @rpath install
+        // names; dyld spells "the binary's own directory" `@loader_path`
+        // (`$ORIGIN` is ELF-only: dyld takes it literally and fails to start).
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
     } else {
         // On Linux the SYCL kernels live in librsl_kernels.so, which the
         // kernels-sycl build script copies next to the produced binary.

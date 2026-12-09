@@ -1380,8 +1380,10 @@ fn encoder_supported(dtype: GgmlType) -> bool {
             | GgmlType::IQ1_S
             | GgmlType::IQ1_M
             | GgmlType::Mxfp4
+            | GgmlType::Mxfp4Ggml
             | GgmlType::Mxfp6
             | GgmlType::Mxfp8
+            | GgmlType::Q2_0
             // FP8 (E4M3, per-tensor scale) — encoded via the dedicated
             // non-chunked branch (`encode_fp8_tensor`), NOT the per-chunk
             // `encode_from_f32`; the scale is written to metadata first.
@@ -1558,6 +1560,8 @@ fn encode_from_f32(target_dtype: GgmlType, src: &[f32], dst: &mut [u8]) {
         // OCP Microscaling encoders (self-contained per-32 block +
         // E8M0 scale in the byte stream — so the per-chunk path works).
         GgmlType::Mxfp4 => encode_mx::encode_mxfp4(src, dst),
+        GgmlType::Mxfp4Ggml => encode_mx::encode_mxfp4_ggml(src, dst),
+        GgmlType::Q2_0 => encode::encode_q2_0(src, dst),
         GgmlType::Mxfp6 => encode_mx::encode_mxfp6(src, dst),
         GgmlType::Mxfp8 => encode_mx::encode_mxfp8(src, dst),
         // FP8 (E4M3, per-TENSOR scale) is `encoder_supported`, but its
@@ -1575,14 +1579,13 @@ fn encode_from_f32(target_dtype: GgmlType, src: &[f32], dst: &mut [u8]) {
         // PQ2_0/PTQ1_0 are deliberately decode-only (we consume
         // PrismML's files; producing them means replicating their
         // Hadamard-rotated quantization pipeline, out of scope).
-        // Mxfp4Ggml (upstream id 39) is an INPUT-only dtype: we repack it
-        // to our Mxfp4 on load and only ever PRODUCE id 1025, never 39.
+        // NVFP4 (ours and type 40) has no encoder: its E4M3 block scales need a
+        // per-tensor scale to stay out of the subnormals on ordinary weights, and type 40
+        // carries none in the file (Inkling's `.scale` companion is its model's own).
         GgmlType::Nvfp4
         | GgmlType::Nvfp4Ggml
-        | GgmlType::Mxfp4Ggml
         | GgmlType::Mxfp8Lead
         | GgmlType::PQ2_0
-        | GgmlType::Q2_0
         | GgmlType::PTQ1_0
         | GgmlType::I8
         | GgmlType::I16

@@ -4647,6 +4647,173 @@ using RslDeqIQ2S = RslDeqIQ<RslIqIQ2S>;
 using RslDeqIQ1S = RslDeqIQ<RslIqIQ1S>;
 using RslDeqIQ1M = RslDeqIQ<RslIqIQ1M>;
 
+// ============================================================
+// The GGUF formats read AS STORED (CUDA's `RSL_GEN_MXFP4G` / `RSL_GEN_NVFP4G` twins):
+// MXFP4 (type 39, gpt-oss: 17-byte blocks of 32 — the E8M0 scale first, then IQ4_NL's
+// nibble order), NVFP4 (type 40, Inkling's experts: 36-byte blocks of 64 — four E4M3
+// scales, one a 16, then four 8-byte runs whose byte j holds weight j low and j + 8 high)
+// and Q2_0 (type 42: 18-byte blocks of 64 — an f16 d, then 2-bit codes four a byte, weight
+// d·(code − 1)). They ran on the CPU on a SYCL host (type 39 / 40 re-laid nowhere, 42
+// re-laid as Q4_0 only for CUDA / Metal). An E2M1 code goes through the DOUBLED codebook
+// (0, 1, 2, 3, 4, 6, 8, 12 and their negatives: exact integers, int8 for the dp4a forms)
+// and the block scale is halved, which is exact.
+// ============================================================
+
+static constexpr int8_t RSL_E2M1X2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+static constexpr float RSL_E2M1X2_F[16] = {0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+                                           -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+
+// An E8M0 scale byte halved: 2^(e − 128), bit-built (a denormal below e = 2; e = 255:
+// NaN, as the CPU reads it).
+inline float rsl_e8m0_half(uint32_t e) {
+    if (e == 255u) return sycl::nan(0u);
+    return sycl::bit_cast<float>(e >= 2u ? (e - 1u) << 23 : 0x00200000u << e);
+}
+
+// An E4M3 scale byte halved: (1 + m/8)·2^(e − 8), subnormal m·2^−10 (0x7F / 0xFF: NaN).
+inline float rsl_e4m3_half(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    float v = e != 0u ? sycl::bit_cast<float>(((e + 119u) << 23) | (m << 20))
+                      : static_cast<float>(m) * (1.0f / 1024.0f);
+    if ((b & 0x7Fu) == 0x7Fu) v = sycl::nan(0u);
+    return (b & 0x80u) != 0u ? -v : v;
+}
+
+// 4 bytes from any address (MXFP4's 17-byte blocks): the aligned word holding the first
+// byte, funnel-shifted with the next one where the bytes cross into it — never a word past
+// the one holding the last byte.
+inline uint32_t rsl_ld_u32_a1(const uint8_t* p) {
+    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p);
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(a & ~static_cast<std::uintptr_t>(3));
+    const uint32_t sh = static_cast<uint32_t>(a & 3u) * 8u;
+    const uint32_t lo = w[0];
+    return sh != 0u ? (lo >> sh) | (w[1] << (32u - sh)) : lo;
+}
+
+// Four nibbles (bits 4e + sh of `v`, byte e) through the doubled E2M1 codebook as int8
+// bytes: a constant-table lookup (the GEMMs' staging), or the codebook from the sub-group
+// (lane i holds entry i; converged flow only — the MMVQ forms).
+inline uint32_t rsl_e2m1_word(uint32_t v, int sh) {
+    uint32_t r = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+        r |= static_cast<uint32_t>(static_cast<uint8_t>(RSL_E2M1X2[(v >> (8 * e + sh)) & 0xFu]))
+             << (8 * e);
+    return r;
+}
+inline uint32_t rsl_e2m1_word_sg(uint32_t v, int sh) {
+    const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    const uint32_t tv = static_cast<uint8_t>(RSL_E2M1X2[sg.get_local_linear_id() & 15u]);
+    uint32_t r = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) r |= sycl::select_from_group(sg, tv, (v >> (8 * e + sh)) & 0xFu) << (8 * e);
+    return r;
+}
+
+// MXFP4 (type 39): IQ4_NL's lanes and words with the E2M1 codebook and the E8M0 scale.
+struct RslDeqMXFP4G {
+    static constexpr int QK = 32, BYTES = 17, LE = 8;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 5) * 17;
+        const float d = rsl_e8m0_half(blk[0]);
+        const int l = k0 & 31;
+        const int sh = (l >= 16) ? 4 : 0;
+        const uint8_t* qs = blk + 1 + (l & 15);
+        const uint32_t lo = rsl_ld_u32_a1(qs);
+        const uint32_t hi = rsl_ld_u32_a1(qs + 4);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = d * RSL_E2M1X2_F[(lo >> (8 * e + sh)) & 0xFu];
+            w[4 + e] = d * RSL_E2M1X2_F[(hi >> (8 * e + sh)) & 0xFu];
+        }
+    }
+    static constexpr int NG = 1;
+    static constexpr bool HAS_M = false;
+    static constexpr bool SG_SHUF = true;
+    static inline int xi(int t, int k) { return rsl_nib_xi(t, k); }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        static_assert(RSL_MMVQ_SG == 16, "one codebook entry a sub-group lane");
+        const uint32_t w = rsl_ld_u32_a1(blk + 1 + 4 * t);
+        const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+        const float tv = RSL_E2M1X2_F[sg.get_local_linear_id() & 15u];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            q[k] = sycl::select_from_group(sg, tv, (w >> (8 * k)) & 0xFu);
+            q[4 + k] = sycl::select_from_group(sg, tv, (w >> (8 * k + 4)) & 0xFu);
+        }
+        sc[0] = rsl_e8m0_half(blk[0]);
+        mo[0] = 0.0f;
+    }
+};
+
+// NVFP4 (type 40): a lane one 16-weight run (q[0..8) the low nibbles of its 8 bytes,
+// q[8..16) the high ones — the run's order), its own E4M3 scale.
+struct RslDeqNVFP4G {
+    static constexpr int QK = 64, BYTES = 36, LE = 16;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 6) * 36;
+        const int l = k0 & 63, s = l >> 4;
+        const float d = rsl_e4m3_half(blk[s]);
+        const uint32_t* run = reinterpret_cast<const uint32_t*>(blk + 4 + 8 * s);
+        const uint32_t lo = run[0], hi = run[1];
+        const int sh = (l & 8) ? 4 : 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = d * RSL_E2M1X2_F[(lo >> (8 * e + sh)) & 0xFu];
+            w[4 + e] = d * RSL_E2M1X2_F[(hi >> (8 * e + sh)) & 0xFu];
+        }
+    }
+    static constexpr int NG = 1;
+    static constexpr bool HAS_M = false;
+    static constexpr bool SG_SHUF = true;
+    static inline int xi(int t, int k) { return 16 * t + k; }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        static_assert(RSL_MMVQ_SG == 16, "one codebook entry a sub-group lane");
+        const uint32_t* run = reinterpret_cast<const uint32_t*>(blk + 4 + 8 * t);
+        const uint32_t a = run[0], b = run[1];
+        const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+        const float tv = RSL_E2M1X2_F[sg.get_local_linear_id() & 15u];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            q[k] = sycl::select_from_group(sg, tv, (a >> (8 * k)) & 0xFu);
+            q[4 + k] = sycl::select_from_group(sg, tv, (b >> (8 * k)) & 0xFu);
+            q[8 + k] = sycl::select_from_group(sg, tv, (a >> (8 * k + 4)) & 0xFu);
+            q[12 + k] = sycl::select_from_group(sg, tv, (b >> (8 * k + 4)) & 0xFu);
+        }
+        sc[0] = rsl_e4m3_half(blk[t]);
+        mo[0] = 0.0f;
+    }
+};
+
+// Four 2-bit codes (bits 2e of byte b) one a byte.
+inline uint32_t rsl_q2_spread(uint32_t b) {
+    return (b & 3u) | ((b & 0xCu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18);
+}
+
+// Q2_0 (type 42): a lane 16 codes (one word), value d·code − d (the offset through the
+// lane's activation sum).
+struct RslDeqQ20 {
+    static constexpr int QK = 64, BYTES = 18, LE = 16;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 6) * 18;
+        const float d = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+        const uint32_t v = *reinterpret_cast<const uint16_t*>(blk + 2 + ((k0 & 63) >> 2));
+#pragma unroll
+        for (int e = 0; e < 8; ++e) w[e] = d * (static_cast<float>((v >> (2 * e)) & 3u) - 1.0f);
+    }
+    static constexpr int NG = 1;
+    static constexpr bool HAS_M = true;
+    static inline int xi(int t, int k) { return 16 * t + k; }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        const uint32_t w = rsl_ld_u32_a2(blk + 2 + 4 * t);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) q[k] = static_cast<float>((w >> (2 * k)) & 3u);
+        const float d = bits_to_f32(*reinterpret_cast<const uint16_t*>(blk));
+        sc[0] = d;
+        mo[0] = -d;
+    }
+};
+
 template <typename D>
 struct RslMmvqGen {
     static constexpr int QK = D::QK, BYTES = D::BYTES;
@@ -9959,10 +10126,12 @@ static inline sycl::event rsl_add_f32_nowait(
 
 // The decode / prefill blocks' weight formats, by the code the Rust side passes
 // (`sycl_block_weight_kind`): the `RSL_FMT_*` codes of rsl_formats.h (generated from
-// rustllama-kernels-common's BlockFmt — one numbering for every backend), Q4_K .. IQ1_M
+// rustllama-kernels-common's BlockFmt — one numbering for every backend), Q4_K .. Q2_0
 // here. `f(RslTag<T>{})` with the format's
 // sub-group matvec (`_mmvq`) or GEMM dequant (`_deq`); false for an unknown code.
 template <typename T> struct RslTag { using type = T; };
+// Every code's bit: the code masks the FFIs carry (BlockFmt::MASK on the Rust side).
+constexpr unsigned RSL_FMT_MASK = (1u << RSL_FMT_COUNT) - 1u;
 template <typename Fn>
 static inline bool rsl_block_kind_mmvq(int kind, Fn&& f) {
     switch (kind) {
@@ -9985,6 +10154,9 @@ static inline bool rsl_block_kind_mmvq(int kind, Fn&& f) {
         case RSL_FMT_IQ2_S: f(RslTag<RslMmvqGen<RslDeqIQ2S>>{}); return true;
         case RSL_FMT_IQ1_S: f(RslTag<RslMmvqGen<RslDeqIQ1S>>{}); return true;
         case RSL_FMT_IQ1_M: f(RslTag<RslMmvqGen<RslDeqIQ1M>>{}); return true;
+        case RSL_FMT_MXFP4G: f(RslTag<RslMmvqGen<RslDeqMXFP4G>>{}); return true;
+        case RSL_FMT_NVFP4G: f(RslTag<RslMmvqGen<RslDeqNVFP4G>>{}); return true;
+        case RSL_FMT_Q2_0: f(RslTag<RslMmvqGen<RslDeqQ20>>{}); return true;
         default: return false;
     }
 }
@@ -10010,6 +10182,9 @@ static inline bool rsl_block_kind_deq(int kind, Fn&& f) {
         case RSL_FMT_IQ2_S: f(RslTag<RslDeqIQ2S>{}); return true;
         case RSL_FMT_IQ1_S: f(RslTag<RslDeqIQ1S>{}); return true;
         case RSL_FMT_IQ1_M: f(RslTag<RslDeqIQ1M>{}); return true;
+        case RSL_FMT_MXFP4G: f(RslTag<RslDeqMXFP4G>{}); return true;
+        case RSL_FMT_NVFP4G: f(RslTag<RslDeqNVFP4G>{}); return true;
+        case RSL_FMT_Q2_0: f(RslTag<RslDeqQ20>{}); return true;
         default: return false;
     }
 }
@@ -10025,7 +10200,9 @@ static inline bool rsl_block_k_ok(int kind, int K) {
 static inline bool rsl_block_w_al_ok(const void* p, int kind) {
     std::uintptr_t amask = 0;
     const bool known = rsl_block_kind_deq(kind, [&](auto t) {
-        amask = (decltype(t)::type::BYTES % 4 == 0) ? 3 : 1;
+        // MXFP4's odd 17-byte blocks: read byte-aligned (`rsl_ld_u32_a1`)
+        constexpr int B = decltype(t)::type::BYTES;
+        amask = (B % 4 == 0) ? 3 : (B % 2 == 0) ? 1 : 0;
     });
     return known && (reinterpret_cast<std::uintptr_t>(p) & amask) == 0;
 }
@@ -10365,6 +10542,49 @@ struct RslW8IQ4XS {
         b[0] = 0.0f;
     }
 };
+// MXFP4 (type 39): the doubled E2M1 codes, a = the E8M0 scale halved.
+struct RslW8MXFP4G {
+    static constexpr bool G16 = false, MIN = false, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        return static_cast<int32_t>(rsl_e2m1_word(
+            rsl_ld_u32_a1(row + (k0 >> 5) * 17 + 1 + 4 * (wd & 3)), 4 * (wd >> 2)));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        a[0] = a[1] = rsl_e8m0_half(row[(k0 >> 5) * 17]);
+        b[0] = 0.0f;
+    }
+};
+// NVFP4 (type 40): a 32-group is two runs; word wd is run (wd >> 2)'s weights 4·(wd & 3)..,
+// i.e. its code word (wd & 1)'s low (wd & 2 == 0) or high nibbles; a = each run's E4M3
+// scale halved (per 16).
+struct RslW8NVFP4G {
+    static constexpr bool G16 = true, MIN = false, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 36;
+        const int s = ((k0 & 63) >> 4) + (wd >> 2);
+        const uint32_t v = *reinterpret_cast<const uint32_t*>(blk + 4 + 8 * s + 4 * (wd & 1));
+        return static_cast<int32_t>(rsl_e2m1_word(v, 2 * (wd & 2)));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        const uint8_t* blk = row + (k0 >> 6) * 36;
+        const int s = (k0 & 63) >> 4;
+        a[0] = rsl_e4m3_half(blk[s]);
+        a[1] = rsl_e4m3_half(blk[s + 1]);
+        b[0] = 0.0f;
+    }
+};
+// Q2_0 (type 42): codes − 1 (one byte of four codes a word), a = d.
+struct RslW8Q20 {
+    static constexpr bool G16 = false, MIN = false, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 18;
+        return rsl_w8_sub(rsl_q2_spread(blk[2 + ((k0 & 63) >> 2) + wd]), 0x01010101u);
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        a[0] = a[1] = bits_to_f32(*reinterpret_cast<const uint16_t*>(row + (k0 >> 6) * 18));
+        b[0] = 0.0f;
+    }
+};
 // Q5_K: codes 0..31 (Q4_K's nibbles + bit j of qh), a = d·sc, b = −dmin·m.
 struct RslW8Q5K {
     static constexpr bool G16 = false, MIN = true, MIN16 = false;
@@ -10535,6 +10755,9 @@ static inline bool rsl_block_kind_w8(int kind, Fn&& f) {
         case RSL_FMT_IQ2_S: f(RslTag<RslW8IQ<RslIqIQ2S>>{}, RslTag<RslDeqIQ2S>{}); return true;
         case RSL_FMT_IQ1_S: f(RslTag<RslW8IQ<RslIqIQ1S>>{}, RslTag<RslDeqIQ1S>{}); return true;
         case RSL_FMT_IQ1_M: f(RslTag<RslW8IQ<RslIqIQ1M>>{}, RslTag<RslDeqIQ1M>{}); return true;
+        case RSL_FMT_MXFP4G: f(RslTag<RslW8MXFP4G>{}, RslTag<RslDeqMXFP4G>{}); return true;
+        case RSL_FMT_NVFP4G: f(RslTag<RslW8NVFP4G>{}, RslTag<RslDeqNVFP4G>{}); return true;
+        case RSL_FMT_Q2_0: f(RslTag<RslW8Q20>{}, RslTag<RslDeqQ20>{}); return true;
         default: return false;
     }
 }
@@ -10637,6 +10860,25 @@ struct RslW8Mv<RslW8IQ4XS> {
         const int ib = (k0 & 255) >> 5;
         return static_cast<int32_t>(rsl_iq4_word_sg(
             *reinterpret_cast<const uint32_t*>(blk + 8 + 16 * ib + 4 * (wd & 3)), 4 * (wd >> 2)));
+    }
+};
+
+template <>
+struct RslW8Mv<RslW8MXFP4G> {
+    static constexpr bool SG_SHUF = true;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        return static_cast<int32_t>(rsl_e2m1_word_sg(
+            rsl_ld_u32_a1(row + (k0 >> 5) * 17 + 1 + 4 * (wd & 3)), 4 * (wd >> 2)));
+    }
+};
+template <>
+struct RslW8Mv<RslW8NVFP4G> {
+    static constexpr bool SG_SHUF = true;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 36;
+        const int s = ((k0 & 63) >> 4) + (wd >> 2);
+        const uint32_t v = *reinterpret_cast<const uint32_t*>(blk + 4 + 8 * s + 4 * (wd & 1));
+        return static_cast<int32_t>(rsl_e2m1_word_sg(v, 2 * (wd & 2)));
     }
 };
 
@@ -11213,8 +11455,8 @@ int rsl_decode_attn_block_usm(
     const int glu = (gx != nullptr && gx->gelu != 0) ? 2 : 1;
     // Bits 8..26: the block codes whose matvecs run on int8 activations (W8A8,
     // `rsl_block_mv_nowait`): each input is quantized once into records in the slab.
-    const unsigned w8m = (static_cast<unsigned>(flags) >> 8) & 0x7FFFFu;
-    const auto w8 = [w8m](int k) { return k >= 0 && k < 19 && ((w8m >> k) & 1u) != 0; };
+    const unsigned w8m = (static_cast<unsigned>(flags) >> 8) & RSL_FMT_MASK;
+    const auto w8 = [w8m](int k) { return k >= 0 && k < RSL_FMT_COUNT && ((w8m >> k) & 1u) != 0; };
     // Everything that could decline is checked BEFORE anything is staged or
     // submitted: with the residual chained in the slab, a block that gave up halfway
     // would leave it half-updated.
@@ -11702,7 +11944,7 @@ int rsl_prefill_block_usm(
     const size_t off_bv = off_bk + d_kv;
     // W8A8 (flags bits 8..26, one a weight code): one GEMM input quantized at a time —
     // int8 codes (N·K_max bytes, in float slots), per-32 scales and scaled sums.
-    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & 0x7FFFFu;
+    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & RSL_FMT_MASK;
     const bool w8a8 = w8_codes != 0;
     const int k_max_i = d_ff > d_q ? (d_ff > d_model ? d_ff : d_model) : (d_q > d_model ? d_q : d_model);
     const size_t k_max = static_cast<size_t>(k_max_i);
@@ -11946,7 +12188,7 @@ int rsl_moe_prefill_usm(rsl_stream* s, int n_tok, int d_model, int top_k,
         q.wait();
         s->mp_inflight = false;
     }
-    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & 0x7FFFFu;
+    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & RSL_FMT_MASK;
     const auto w8_on = [&](int kind) {
         return ((w8_codes >> kind) & 1u) != 0 && rsl_block_kind_w8(kind, [](auto, auto) {});
     };

@@ -130,8 +130,12 @@ fn build_mlx_real(out_path: &std::path::Path) {
     // In Phase 0 the `.mm` shim does not yet #include the MLX headers or
     // call libmlx, so these are only used when present (Phase 1 makes them
     // required once the real kernels land).
-    let mlx_include = std::env::var("MLX_INCLUDE_DIR").ok();
-    let mlx_lib = std::env::var("MLX_LIB_DIR").ok();
+    // An EMPTY value is unset: scripts/build-macos.sh re-exports both as given, and an
+    // empty `-L` fails the link.
+    let mlx_include = std::env::var("MLX_INCLUDE_DIR")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let mlx_lib = std::env::var("MLX_LIB_DIR").ok().filter(|v| !v.is_empty());
 
     let dylib = out_path.join("librsl_mlx.dylib");
     let mut cmd = Command::new(&cxx);
@@ -188,17 +192,9 @@ fn build_mlx_real(out_path: &std::path::Path) {
     if let Some(libdir) = &mlx_lib {
         println!("cargo:rustc-link-search=native={libdir}");
         println!("cargo:rustc-link-lib=dylib=mlx");
-    } else {
-        // Phase 1a is PURE Metal (device + buffers + f32 matvec via the Metal
-        // frameworks only), so libmlx is not needed and this is not a warning
-        // worth failing over. mlx-c lands with the Phase-1b/1c kernels that opt
-        // to call mlx ops directly; set MLX_LIB_DIR / MLX_INCLUDE_DIR then.
-        println!(
-            "cargo:warning=rustllama-kernels-mlx: MLX_LIB_DIR unset — building \
-             the Phase-1a pure-Metal backend WITHOUT libmlx (expected; mlx-c is \
-             only needed for later kernel phases that call mlx ops directly)."
-        );
     }
+    // Unset is the normal case: the backend is pure Metal (device, buffers, our own
+    // kernels) and calls no mlx op, so libmlx is not linked.
     // Resolve `librsl_mlx.dylib` beside the executable at runtime (Apple's
     // analogue of Linux `$ORIGIN`).
     println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");

@@ -416,6 +416,15 @@ pub const VERDICT_ATTN_DEV_RESIDENT_BLOCK_SYCL: &str = "attn:dev_resident_block_
 /// reference; resident-across-layers bit-identical to host round trips).
 pub const VERDICT_ATTN_DEV_PREFILL_BLOCK_SYCL: &str = "attn:dev_prefill_block_sycl";
 
+/// The Metal device-resident PREFILL layer block (`rsl_mlx_prefill_block_f32`: a dense
+/// layer's GEMMs, fused q / k / v post, tiled flash prefill over the f32 mirror and SwiGLU
+/// FFN in one command buffer) — CORRECTNESS, banked by `tune --validate-kernels` from the
+/// `doctor --metal-parity` probe of the same name (the residual delta of a layer over a
+/// chunk with a seeded history vs the CPU reference; the mirror rows; two layers with the
+/// residual kept on the device bit-identical to host round trips). A rule: on wherever it
+/// passed (`accel::mlx_prefill_block_enabled`).
+pub const VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX: &str = "attn:dev_prefill_block_mlx";
+
 /// The SYCL MoE decode FFN (`rsl_moe_ffn_usm`: a token's picked experts' gate / up in
 /// one launch and their weighted downs summed into the decode block's on-device residual
 /// in another, the shared expert after them) — CORRECTNESS, banked by `tune

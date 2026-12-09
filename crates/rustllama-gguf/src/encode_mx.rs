@@ -128,6 +128,36 @@ pub fn encode_mxfp4(src: &[f32], dst: &mut [u8]) {
     }
 }
 
+/// Encode f32 → MXFP4 in the GGUF type-39 layout (gpt-oss: `{ e, qs[16] }`, the E8M0 scale
+/// FIRST, element `j` in the low nibble of `qs[j % 16]` for `j < 16`, else its high nibble —
+/// [`crate::dequant::dequant_mxfp4_ggml`]'s layout). The same scale and codes as
+/// [`encode_mxfp4`], only laid out as the other runtimes and gpt-oss's files store them.
+/// `dst.len()` must equal `src.len()/32*17`.
+pub fn encode_mxfp4_ggml(src: &[f32], dst: &mut [u8]) {
+    const ELEMS: usize = 32;
+    const BLOCK_BYTES: usize = 17;
+    let n_blocks = src.len() / ELEMS;
+    debug_assert_eq!(src.len(), n_blocks * ELEMS);
+    debug_assert_eq!(dst.len(), n_blocks * BLOCK_BYTES);
+    for (s, o) in src
+        .as_chunks::<ELEMS>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<BLOCK_BYTES>().0.iter_mut())
+    {
+        let absmax = s.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let scale_byte = block_scale_byte(absmax, E2M1_MAX_EXP);
+        let scale = e8m0_to_f32(scale_byte);
+        let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
+        o[0] = scale_byte;
+        for j in 0..16 {
+            let lo = quant_e2m1_nibble(s[j] * inv);
+            let hi = quant_e2m1_nibble(s[j + 16] * inv);
+            o[1 + j] = (lo & 0x0F) | (hi << 4);
+        }
+    }
+}
+
 /// Encode f32 → MXFP6 (E3M2). `dst.len()` must equal `src.len()/32*25`.
 pub fn encode_mxfp6(src: &[f32], dst: &mut [u8]) {
     const ELEMS: usize = 32;
@@ -232,6 +262,24 @@ mod tests {
         a.iter()
             .zip(b)
             .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn mxfp4_ggml_is_mxfp4_relaid() {
+        // Two blocks: the sample and a scaled copy (a different E8M0 scale).
+        let mut src = sample_block();
+        src.extend(sample_block().iter().map(|x| x * 0.013));
+        let mut ours = vec![0u8; 34];
+        let mut theirs = vec![0u8; 34];
+        encode_mxfp4(&src, &mut ours);
+        encode_mxfp4_ggml(&src, &mut theirs);
+        // The type-39 bytes re-laid are our bytes exactly, and decode to the same values.
+        assert_eq!(crate::dequant::repack_mxfp4_ggml_to_ours(&theirs), ours);
+        let mut a = vec![0.0f32; 64];
+        let mut b = vec![0.0f32; 64];
+        dequant_mxfp4(&ours, &mut a);
+        crate::dequant::dequant_mxfp4_ggml(&theirs, &mut b);
+        assert_eq!(a, b);
     }
 
     #[test]

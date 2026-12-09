@@ -210,6 +210,11 @@ pub fn parse_dtype_name(name: &str) -> Option<GgmlType> {
         // gained its encoder here. All four are `encoder_supported` in
         // the quantize pipeline.
         "mxfp4" => Some(GgmlType::Mxfp4),
+        // GGUF type 39, the layout gpt-oss's files (and other runtimes) use; `mxfp4` is
+        // ours (id 1025, the same values).
+        "mxfp4g" | "mxfp4_ggml" => Some(GgmlType::Mxfp4Ggml),
+        // GGUF type 42: 2-bit, a scale per 64 (levels -d, 0, d, 2d).
+        "q2_0" => Some(GgmlType::Q2_0),
         "mxfp6" => Some(GgmlType::Mxfp6),
         "mxfp8" => Some(GgmlType::Mxfp8),
         "fp8" => Some(GgmlType::Fp8),

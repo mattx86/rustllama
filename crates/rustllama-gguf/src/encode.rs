@@ -338,6 +338,99 @@ pub fn encode_q5_1(src: &[f32], dst: &mut [u8]) {
 }
 
 // ----------------------------------------------------------------------
+// Q2_0 (GGUF type 42) — `{ d: f16, qs: [u8; 16] }` = 18 bytes per 64 weights, 2.25 bpw
+// ----------------------------------------------------------------------
+
+const QK_Q2_0: usize = 64;
+const BLOCK_Q2_0_BYTES: usize = 18;
+
+/// Encode an f32 row as Q2_0 blocks: weight `j` is `d * (c_j - 1)` with the 2-bit code
+/// `c_j` at bits `2 (j % 4)` of `qs[j / 4]` ([`crate::dequant::dequant_q2_0`]'s layout). The
+/// four levels `{-d, 0, d, 2d}` are lopsided, so `d` may take either sign: a block whose
+/// tail is negative is better served by `d < 0`. Per block, each sign's candidate scales
+/// (the extremes over 1 and 2, and a sweep between) are tried, the codes rounded for each,
+/// and the best by squared error is refined once by least squares (the `d` that minimizes
+/// the error for its codes) before the codes are rounded again.
+pub fn encode_q2_0(src: &[f32], dst: &mut [u8]) {
+    assert_eq!(
+        src.len() % QK_Q2_0,
+        0,
+        "encode_q2_0: src.len() must be a multiple of 64"
+    );
+    let n_blocks = src.len() / QK_Q2_0;
+    assert_eq!(
+        dst.len(),
+        n_blocks * BLOCK_Q2_0_BYTES,
+        "encode_q2_0: dst.len() must be n_blocks * 18"
+    );
+    let codes_for = |xs: &[f32], d: f32, out: &mut [u8; QK_Q2_0]| -> f32 {
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut err = 0.0f32;
+        for (c, &x) in out.iter_mut().zip(xs) {
+            let q = (x * id + 1.0).round().clamp(0.0, 3.0);
+            *c = q as u8;
+            let e = x - d * (q - 1.0);
+            err += e * e;
+        }
+        err
+    };
+    for (b, xs) in src.as_chunks::<QK_Q2_0>().0.iter().enumerate() {
+        let (mut lo, mut hi) = (0.0f32, 0.0f32);
+        for &x in xs {
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+        let mut codes = [0u8; QK_Q2_0];
+        let mut best = (f32::INFINITY, 0.0f32);
+        if hi > lo {
+            // Positive d: the levels reach 2d above and -d below; negative d mirrors them.
+            for sign in [1.0f32, -1.0] {
+                let (top, bot) = if sign > 0.0 { (hi, -lo) } else { (-lo, hi) };
+                let d_max = (top / 2.0).max(bot);
+                for step in 0..=16 {
+                    let d = sign * d_max * (0.5 + step as f32 / 32.0);
+                    if d == 0.0 {
+                        continue;
+                    }
+                    let err = codes_for(xs, d, &mut codes);
+                    if err < best.0 {
+                        best = (err, d);
+                    }
+                }
+            }
+        }
+        let mut d = best.1;
+        if d != 0.0 {
+            codes_for(xs, d, &mut codes);
+            let (mut num, mut den) = (0.0f32, 0.0f32);
+            for (&c, &x) in codes.iter().zip(xs) {
+                let l = c as f32 - 1.0;
+                num += x * l;
+                den += l * l;
+            }
+            if den > 0.0 && num != 0.0 {
+                let d_ls = num / den;
+                let mut refined = [0u8; QK_Q2_0];
+                if codes_for(xs, d_ls, &mut refined) < codes_for(xs, d, &mut codes) {
+                    d = d_ls;
+                }
+            }
+        }
+        let d16 = f16::from_f32(d);
+        // Round with the scale as stored, so the codes match the decoder's d exactly.
+        codes_for(xs, d16.to_f32(), &mut codes);
+        let off = b * BLOCK_Q2_0_BYTES;
+        dst[off..off + 2].copy_from_slice(&d16.to_le_bytes());
+        for (j, q) in dst[off + 2..off + 18].iter_mut().enumerate() {
+            *q = codes[4 * j]
+                | (codes[4 * j + 1] << 2)
+                | (codes[4 * j + 2] << 4)
+                | (codes[4 * j + 3] << 6);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
 // Parity tests — encode → dequant → assert max abs error
 // ----------------------------------------------------------------------
 
@@ -345,6 +438,53 @@ pub fn encode_q5_1(src: &[f32], dst: &mut [u8]) {
 mod tests {
     use super::*;
     use crate::dequant;
+
+    #[test]
+    fn q2_0_round_trips_through_the_type_42_decoder() {
+        for (amp, seed) in [(1.0f32, 3u32), (0.02, 7), (40.0, 11)] {
+            let src = make_row(64 * 8, amp, seed);
+            let mut enc = vec![0u8; 8 * 18];
+            encode_q2_0(&src, &mut enc);
+            let mut dec = vec![0.0f32; src.len()];
+            dequant::dequant_q2_0(&enc, &mut dec);
+            // Four levels over a uniform block: the error stays under a level step (about
+            // the range / 3), and well under the range.
+            for (blk, (s, d)) in src.chunks(64).zip(dec.chunks(64)).enumerate() {
+                let range = s.iter().cloned().fold(f32::MIN, f32::max)
+                    - s.iter().cloned().fold(f32::MAX, f32::min);
+                let err = s
+                    .iter()
+                    .zip(d)
+                    .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    err <= range / 3.0,
+                    "block {blk} amp {amp}: err {err} vs range {range}"
+                );
+            }
+        }
+        // A block the four levels hold exactly: {-1, 0, 1, 2} x 0.25 and its mirror.
+        let exact: Vec<f32> = (0..128)
+            .map(|i| {
+                let v = ((i % 4) as f32 - 1.0) * 0.25;
+                if i < 64 {
+                    v
+                } else {
+                    -v
+                }
+            })
+            .collect();
+        let mut enc = vec![0u8; 2 * 18];
+        encode_q2_0(&exact, &mut enc);
+        let mut dec = vec![0.0f32; 128];
+        dequant::dequant_q2_0(&enc, &mut dec);
+        assert_eq!(dec, exact);
+        // All zero: d = 0, every weight 0.
+        let mut enc = vec![0xAAu8; 18];
+        encode_q2_0(&[0.0; 64], &mut enc);
+        let mut dec = vec![1.0f32; 64];
+        dequant::dequant_q2_0(&enc, &mut dec);
+        assert!(dec.iter().all(|&v| v == 0.0));
+    }
 
     /// Deterministic LCG row builder. Range `[-amp, +amp]`; covers
     /// both small and large input magnitudes so the per-block scale

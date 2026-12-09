@@ -26,6 +26,8 @@
 # rfd — which builds natively on macOS against Cocoa/Metal/QuartzCore system
 # frameworks. No JS frontend, nothing to prebuild. --headless drops it.
 set -euo pipefail
+# macOS ships bash 3.2, where `set -u` calls an EMPTY array unbound: every array
+# below expands as ${a[@]+"${a[@]}"} (nothing when empty).
 cd "$(dirname "$0")/.."
 
 # Phase-1 MLX link passthrough: if the caller exports MLX_LIB_DIR /
@@ -90,7 +92,7 @@ fi
 case "$cmd" in
   build)
     echo ">> rustllama build ($profile${triple:+, $triple})${featflag[*]:+ — ${featflag[*]}}"
-    cargo build "${pflag[@]}" "${tflag[@]}" "${APP[@]}" "${featflag[@]}" "${extra[@]}"
+    cargo build ${pflag[@]+"${pflag[@]}"} ${tflag[@]+"${tflag[@]}"} ${APP[@]+"${APP[@]}"} ${featflag[@]+"${featflag[@]}"} ${extra[@]+"${extra[@]}"}
     echo ">> built: $outdir/rustllama"
     file "$outdir/rustllama" 2>/dev/null || echo "WARN: binary not found"
     echo ">> shared-library dependencies (otool -L):"
@@ -98,17 +100,17 @@ case "$cmd" in
     ;;
   check)
     echo ">> rustllama check ($profile${triple:+, $triple})${featflag[*]:+ — ${featflag[*]}}"
-    cargo check "${pflag[@]}" "${tflag[@]}" "${APP[@]}" "${featflag[@]}" "${extra[@]}"
+    cargo check ${pflag[@]+"${pflag[@]}"} ${tflag[@]+"${tflag[@]}"} ${APP[@]+"${APP[@]}"} ${featflag[@]+"${featflag[@]}"} ${extra[@]+"${extra[@]}"}
     ;;
   test)
     echo ">> rustllama test ($profile, macOS CPU suites)"
-    cargo test "${pflag[@]}" "${tflag[@]}" \
+    cargo test ${pflag[@]+"${pflag[@]}"} ${tflag[@]+"${tflag[@]}"} \
       -p rustllama-kernels-cpu -p rustllama-config -p rustllama-tensor \
       -p rustllama-tokenizer -p rustllama-safetensors \
       -p rustllama-models -p rustllama-engine -p rustllama-server \
-      "${extra[@]}"
+      ${extra[@]+"${extra[@]}"}
     ;;
   clean)
-    cargo clean "${extra[@]}"
+    cargo clean ${extra[@]+"${extra[@]}"}
     ;;
 esac

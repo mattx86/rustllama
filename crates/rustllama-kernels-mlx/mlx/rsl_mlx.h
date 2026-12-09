@@ -391,7 +391,38 @@ int rsl_mlx_decode_attn_block_f32(rsl_mlx_stream *s,
                                   int n_heads, int n_kv_heads, int head_dim,
                                   int d_model, int pos, int max_ctx, int kv_len,
                                   float rms_eps, int window, float softcap,
-                                  int rope_il);
+                                  int rope_il, int chain_in, int chain_out,
+                                  int *chained);
+
+/* Complete the decode block's chain: commit + wait for the chained layers' command
+ * buffer, then copy the residual they left into `hidden` (nullable; d_model floats).
+ * 1 = done (also with nothing chained), 0 = a GPU error (the residual is lost). */
+int rsl_mlx_decode_block_drain(rsl_mlx_stream *s, float *hidden, int d_model);
+
+/* The device-resident PREFILL block: one dense layer (attention + SwiGLU FFN) over an
+ * n_new-row chunk in one command buffer. Weights are device pointers + block format codes
+ * (as the decode block's); norms / inv_freq / head norms / biases HOST f32 (null = absent).
+ * `hidden` [n_new][d_model] HOST f32: read unless hidden_resident (the previous call kept
+ * the residual with keep_hidden), written unless keep_hidden. The chunk's K / V rows are
+ * written into the f32 mirrors at kv_len_base.. . 1 = ran, 0 = declined (nothing ran),
+ * -1 = a GPU error (the residual is lost). */
+int rsl_mlx_prefill_block_f32(rsl_mlx_stream *s,
+                              const void *wq_dev, int kq, const void *wk_dev, int kk,
+                              const void *wv_dev, int kv_kind, const void *wo_dev, int ko,
+                              const void *wg_dev, int kg, const void *wu_dev, int ku,
+                              const void *wd_dev, int kd, int d_ff,
+                              const float *attn_norm, const float *ffn_norm,
+                              const float *inv_freq, const float *q_norm,
+                              const float *k_norm, const float *bq, const float *bk,
+                              const float *bv, float *hidden, void *k_mirror,
+                              void *v_mirror, int n_heads, int n_kv_heads, int head_dim,
+                              int d_model, int kv_len_base, int n_new, int max_ctx,
+                              float rms_eps, int window, float softcap, int rope_il,
+                              int hidden_resident, int keep_hidden);
+
+/* Copy the residual the prefill block kept (keep_hidden) into `hidden` (n_elems floats).
+ * 1 = copied, 0 = no kept residual of that size. */
+int rsl_mlx_prefill_block_fetch(rsl_mlx_stream *s, float *hidden, long n_elems);
 
 /* Consume + reset this thread's kernel error latch (mirrors the CUDA/SYCL
  * crates' per-thread error tracking so the Rust wrapper can fall back to

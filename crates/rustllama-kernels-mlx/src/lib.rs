@@ -1150,6 +1150,68 @@ extern "C" {
         softcap: f32,
         // Non-zero: q / k are stored with INTERLEAVED rotation pairs (2j, 2j + 1).
         rope_il: c_int,
+        // Chain: continue the stream's open command buffer (residual in its chain
+        // buffer) / leave this layer's open; `chained` receives 1 when it was left open.
+        chain_in: c_int,
+        chain_out: c_int,
+        chained: *mut c_int,
+    ) -> c_int;
+
+    fn rsl_mlx_decode_block_drain(
+        s: *mut RslMlxStreamRaw,
+        hidden: *mut f32,
+        d_model: c_int,
+    ) -> c_int;
+
+    // The device-resident PREFILL block (see `prefill_block_f32`).
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_prefill_block_f32(
+        s: *mut RslMlxStreamRaw,
+        wq_dev: *const c_void,
+        kq: c_int,
+        wk_dev: *const c_void,
+        kk: c_int,
+        wv_dev: *const c_void,
+        kv_kind: c_int,
+        wo_dev: *const c_void,
+        ko: c_int,
+        wg_dev: *const c_void,
+        kg: c_int,
+        wu_dev: *const c_void,
+        ku: c_int,
+        wd_dev: *const c_void,
+        kd: c_int,
+        d_ff: c_int,
+        attn_norm: *const f32,
+        ffn_norm: *const f32,
+        inv_freq: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        bq: *const f32,
+        bk: *const f32,
+        bv: *const f32,
+        hidden: *mut f32,
+        k_mirror: *mut c_void,
+        v_mirror: *mut c_void,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        d_model: c_int,
+        kv_len_base: c_int,
+        n_new: c_int,
+        max_ctx: c_int,
+        rms_eps: f32,
+        window: c_int,
+        softcap: f32,
+        rope_il: c_int,
+        hidden_resident: c_int,
+        keep_hidden: c_int,
+    ) -> c_int;
+
+    fn rsl_mlx_prefill_block_fetch(
+        s: *mut RslMlxStreamRaw,
+        hidden: *mut f32,
+        n_elems: core::ffi::c_long,
     ) -> c_int;
 
     fn rsl_mlx_consume_error_count() -> c_int;
@@ -3438,7 +3500,17 @@ pub unsafe fn decode_attn_block_f32(
     // q / k are stored with INTERLEAVED rotation pairs (2j, 2j + 1; the llama family's
     // GGUF layout): the block's RoPE turns those pairs.
     rope_interleaved: bool,
-) -> Result<(bool, bool), MlxError> {
+    // CHAIN. `chain_in`: the previous layer's block returned `chained`, so the residual
+    // is in the stream's chain buffer (`hidden` is not read) and its command buffer is
+    // still open — this layer encodes into it. `chain_out`: where this layer's FFN runs
+    // here, leave the command buffer open and the residual in the chain buffer — nothing
+    // is committed and `hidden` / `h_norm2` / `k_row` / `v_row` are NOT written (this
+    // layer's K / V rows are in the mirrors at `pos`); [`decode_block_drain`] completes
+    // it. A decline (`Ok((false, ..))`) with `chain_in` leaves the open chain for the
+    // caller to drain.
+    chain_in: bool,
+    chain_out: bool,
+) -> Result<(bool, bool, bool), MlxError> {
     // Unpack the optional dense-FFN tuple into the raw C args (null pointers +
     // d_ff=0 when absent ⇒ attention-only, fail-closed on the Metal side).
     let null = core::ptr::null::<c_void>();
@@ -3447,6 +3519,7 @@ pub unsafe fn decode_attn_block_f32(
         None => (null, 0, null, 0, null, 0, 0),
     };
     let mut ffn_ran: c_int = 0;
+    let mut chained: c_int = 0;
     let ran = rsl_mlx_decode_attn_block_f32(
         stream.raw(),
         wq_dev,
@@ -3490,13 +3563,190 @@ pub unsafe fn decode_attn_block_f32(
         window as c_int,
         softcap,
         rope_interleaved as c_int,
+        chain_in as c_int,
+        chain_out as c_int,
+        &mut chained as *mut c_int,
     );
+    let chained = ran == 1 && chained == 1;
     // A non-zero kernel-error latch means an encode/launch failure even if the
-    // return code didn't capture it — treat it as a decline (fall back to CPU).
-    if consume_error_count() != 0 {
-        return Ok((false, false));
+    // return code didn't capture it — treat it as a decline (fall back to CPU). Not for
+    // a block in a chain: a layer left open has its encoding complete (every pipeline
+    // was built before the first dispatch) and one that continued a chain has committed
+    // it — declined, either would leave the caller's fallback running the layer again
+    // over its result. A GPU error there surfaces at the drain.
+    if consume_error_count() != 0 && !chained && !chain_in {
+        return Ok((false, false, false));
     }
-    Ok((ran == 1, ran == 1 && ffn_ran == 1))
+    Ok((ran == 1, ran == 1 && ffn_ran == 1, chained))
+}
+
+/// Complete a decode-block chain ([`decode_attn_block_f32`]'s `chain_out`): commit the
+/// stream's open command buffer, wait, and copy the residual it left in the chain buffer
+/// into `hidden` (when given, `d_model` floats). A no-op returning `Ok(())` when nothing
+/// is open. `Err` = the GPU reported an error: the chained layers' results are lost.
+///
+/// # Safety
+///
+/// No other thread may use `stream` during the call; `hidden` is the model's width.
+pub unsafe fn decode_block_drain(
+    stream: &MlxStream,
+    hidden: Option<&mut [f32]>,
+) -> Result<(), MlxError> {
+    let (p, n) = match hidden {
+        Some(h) => (h.as_mut_ptr(), h.len() as c_int),
+        None => (core::ptr::null_mut(), 0),
+    };
+    if rsl_mlx_decode_block_drain(stream.raw(), p, n) == 1 {
+        Ok(())
+    } else {
+        Err(MlxError::Kernel(0))
+    }
+}
+
+/// A prefill block's weight: a device pointer to the packed bytes + its block format
+/// code (`rsl_formats.h`, as [`decode_attn_block_f32`]'s).
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillWeight {
+    pub ptr: *const c_void,
+    pub code: i32,
+}
+
+/// The seven weights of a dense layer for [`prefill_block_f32`].
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillWeights {
+    pub q: PrefillWeight,
+    pub k: PrefillWeight,
+    pub v: PrefillWeight,
+    pub o: PrefillWeight,
+    pub gate: PrefillWeight,
+    pub up: PrefillWeight,
+    pub down: PrefillWeight,
+    pub d_ff: u32,
+}
+
+/// A prefill block's geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillShape {
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub d_model: u32,
+    pub kv_len_base: u32,
+    pub n_new: u32,
+    pub max_ctx: u32,
+    pub rms_eps: f32,
+    /// SWA window (0 = full causal).
+    pub window: u32,
+    /// Attention-logit soft-cap (0 = off).
+    pub softcap: f32,
+    /// q / k stored with INTERLEAVED rotation pairs (2j, 2j + 1).
+    pub rope_interleaved: bool,
+}
+
+/// The layer's small tensors for [`prefill_block_f32`], HOST f32: the two RMSNorm weights
+/// (`d_model`), RoPE's inverse frequencies (`head_dim / 2`), and the optional Qwen3 q / k
+/// head norms (`head_dim`) and q / k / v biases (`d_q`, `d_kv`, `d_kv`; null = absent).
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillNorms {
+    pub attn_norm: *const f32,
+    pub ffn_norm: *const f32,
+    pub inv_freq: *const f32,
+    pub q_norm: *const f32,
+    pub k_norm: *const f32,
+    pub bias: [*const f32; 3],
+}
+
+/// The device-resident PREFILL block (`rsl_mlx_prefill_block_f32`): one DENSE layer over
+/// an `n_new`-row chunk in ONE command buffer — row RMSNorm, the q / k / v GEMMs, one fused
+/// post (biases, head norms, RoPE, the chunk's K / V rows into the f32 mirrors at
+/// `kv_len_base..`), the tiled flash prefill over the mirrors, o, residual + RMSNorm, the
+/// SwiGLU FFN and its residual add — one commit and wait. `hidden` (`n_new · d_model`) is
+/// read unless `hidden_resident` (the previous call kept the residual on the device with
+/// `keep_hidden`) and written unless `keep_hidden` ([`prefill_block_fetch`] reads it
+/// later). `Ok(true)` = ran; `Ok(false)` = declined, nothing ran (a kept residual is
+/// intact); `Err` = the GPU failed (the residual is lost).
+///
+/// # Safety
+///
+/// The weight pointers are registered device buffers' packed bytes of the shape's
+/// matrices; the norm pointers are host slices of the documented lengths (or null where
+/// optional); `hidden` holds `n_new · d_model` floats; the mirrors are registered device
+/// buffers of `n_kv_heads · max_ctx · head_dim` f32. No other thread uses `stream`.
+pub unsafe fn prefill_block_f32(
+    stream: &MlxStream,
+    w: &PrefillWeights,
+    norms: &PrefillNorms,
+    hidden: *mut f32,
+    k_mirror: *mut c_void,
+    v_mirror: *mut c_void,
+    shape: PrefillShape,
+    hidden_resident: bool,
+    keep_hidden: bool,
+) -> Result<bool, MlxError> {
+    let r = rsl_mlx_prefill_block_f32(
+        stream.raw(),
+        w.q.ptr,
+        w.q.code,
+        w.k.ptr,
+        w.k.code,
+        w.v.ptr,
+        w.v.code,
+        w.o.ptr,
+        w.o.code,
+        w.gate.ptr,
+        w.gate.code,
+        w.up.ptr,
+        w.up.code,
+        w.down.ptr,
+        w.down.code,
+        w.d_ff as c_int,
+        norms.attn_norm,
+        norms.ffn_norm,
+        norms.inv_freq,
+        norms.q_norm,
+        norms.k_norm,
+        norms.bias[0],
+        norms.bias[1],
+        norms.bias[2],
+        hidden,
+        k_mirror,
+        v_mirror,
+        shape.n_heads as c_int,
+        shape.n_kv_heads as c_int,
+        shape.head_dim as c_int,
+        shape.d_model as c_int,
+        shape.kv_len_base as c_int,
+        shape.n_new as c_int,
+        shape.max_ctx as c_int,
+        shape.rms_eps,
+        shape.window as c_int,
+        shape.softcap,
+        shape.rope_interleaved as c_int,
+        hidden_resident as c_int,
+        keep_hidden as c_int,
+    );
+    // The latch is drained either way; a decline (0) ran nothing, whatever it latched (a
+    // pipeline that did not build).
+    let errs = consume_error_count();
+    match r {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(MlxError::Kernel(errs)),
+    }
+}
+
+/// Copy the residual [`prefill_block_f32`] kept on the device into `hidden` (the kept
+/// chunk's `n_new · d_model` floats). `false` = no kept residual of that size.
+///
+/// # Safety
+///
+/// No other thread uses `stream`.
+pub unsafe fn prefill_block_fetch(stream: &MlxStream, hidden: &mut [f32]) -> bool {
+    rsl_mlx_prefill_block_fetch(
+        stream.raw(),
+        hidden.as_mut_ptr(),
+        hidden.len() as core::ffi::c_long,
+    ) == 1
 }
 
 // ============================================================
@@ -4336,9 +4586,11 @@ impl MlxMatvecCache {
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
-                // Types 40 / 39 are re-laid into Nvfp4 / Mxfp4 wherever Metal may run them
-                // (llama_arch's load rule): no kernel for the stored layouts here.
-                MlxPackedKind::Nvfp4Ggml | MlxPackedKind::Mxfp4Ggml => Err(MlxError::Kernel(-1)),
+                // Types 40 / 39 / 42 are re-laid into Nvfp4 / Mxfp4 / Q4_0 wherever Metal may
+                // run them (llama_arch's load rule): no kernel for the stored layouts here.
+                MlxPackedKind::Nvfp4Ggml | MlxPackedKind::Mxfp4Ggml | MlxPackedKind::Q2_0 => {
+                    Err(MlxError::Kernel(-1))
+                }
                 MlxPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
@@ -4683,7 +4935,9 @@ impl MlxMatvecCache {
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }
-                MlxPackedKind::Nvfp4Ggml | MlxPackedKind::Mxfp4Ggml => Err(MlxError::Kernel(-1)),
+                MlxPackedKind::Nvfp4Ggml | MlxPackedKind::Mxfp4Ggml | MlxPackedKind::Q2_0 => {
+                    Err(MlxError::Kernel(-1))
+                }
                 MlxPackedKind::Mxfp4 => {
                     matvec_mxfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }

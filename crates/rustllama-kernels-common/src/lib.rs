@@ -59,6 +59,9 @@ pub enum PackedKind {
     Q3_K,
     // PrismML Bonsai 2-bit
     Pq2_0,
+    // GGUF type 42: 18-byte blocks of 64 (an f16 d, then 2-bit codes four a byte;
+    // weight d·(code − 1))
+    Q2_0,
 }
 
 impl PackedKind {
@@ -67,7 +70,7 @@ impl PackedKind {
         use PackedKind::*;
         match self {
             Nvfp4 => 16,
-            Nvfp4Ggml => 64,
+            Nvfp4Ggml | Q2_0 => 64,
             Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4_Nl | Mxfp4 | Mxfp4Ggml | Mxfp6 | Mxfp8 => 32,
             Ptq1_0 | Pq2_0 => 128,
             Q4_K | Q6_K | Q5_K | Q2_K | Q8_K | Q3_K | Iq4_Xs | Iq2_Xxs | Iq2_Xs | Iq2_S
@@ -106,13 +109,15 @@ impl PackedKind {
             Mxfp8 => (k / 32) * 33,
             Q3_K => (k / 256) * 110,
             Pq2_0 => (k / 128) * 34,
+            Q2_0 => (k / 64) * 18,
         }
     }
 }
 
 /// A weight format of the device-resident decode / prefill blocks, by the code passed to
-/// them across the FFI (`RSL_FMT_*` in `rsl_formats.h`). SYCL's blocks take codes
-/// `0..=12` (each where its verdict passed), Metal's every code.
+/// them across the FFI (`RSL_FMT_*` in `rsl_formats.h`). SYCL's blocks take every code
+/// (each where its verdict passed), Metal's `0..=18` (the GGUF formats its base matvec
+/// library has; types 39 / 40 / 42 are re-laid at load where Metal runs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum BlockFmt {
@@ -135,11 +140,17 @@ pub enum BlockFmt {
     Iq2S = 16,
     Iq1S = 17,
     Iq1M = 18,
+    /// GGUF type 39 MXFP4 as stored (gpt-oss).
+    Mxfp4G = 19,
+    /// GGUF type 40 NVFP4 as stored (Inkling's experts).
+    Nvfp4G = 20,
+    /// GGUF type 42 Q2_0.
+    Q2_0 = 21,
 }
 
 impl BlockFmt {
     /// Every format, in code order (`ALL[c].code() == c`).
-    pub const ALL: [BlockFmt; 19] = [
+    pub const ALL: [BlockFmt; 22] = [
         BlockFmt::Q4K,
         BlockFmt::Q8_0,
         BlockFmt::Q6K,
@@ -159,7 +170,14 @@ impl BlockFmt {
         BlockFmt::Iq2S,
         BlockFmt::Iq1S,
         BlockFmt::Iq1M,
+        BlockFmt::Mxfp4G,
+        BlockFmt::Nvfp4G,
+        BlockFmt::Q2_0,
     ];
+
+    /// Every code's bit (`1 << code`): the code masks the FFIs carry (the blocks' int8
+    /// codes in flag bits 8.., `RSL_FMT_MASK` in C++).
+    pub const MASK: u32 = (1u32 << Self::ALL.len()) - 1;
 
     /// The code the blocks take.
     pub fn code(self) -> i32 {
@@ -195,6 +213,9 @@ impl BlockFmt {
             BlockFmt::Iq2S => PackedKind::Iq2_S,
             BlockFmt::Iq1S => PackedKind::Iq1_S,
             BlockFmt::Iq1M => PackedKind::Iq1_M,
+            BlockFmt::Mxfp4G => PackedKind::Mxfp4Ggml,
+            BlockFmt::Nvfp4G => PackedKind::Nvfp4Ggml,
+            BlockFmt::Q2_0 => PackedKind::Q2_0,
         }
     }
 
@@ -231,6 +252,9 @@ impl BlockFmt {
             BlockFmt::Iq2S => "iq2_s",
             BlockFmt::Iq1S => "iq1_s",
             BlockFmt::Iq1M => "iq1_m",
+            BlockFmt::Mxfp4G => "mxfp4g",
+            BlockFmt::Nvfp4G => "nvfp4g",
+            BlockFmt::Q2_0 => "q2_0",
         }
     }
 }
@@ -277,7 +301,10 @@ mod tests {
         assert!(h.contains("#define RSL_FMT_Q4_K 0\n"));
         assert!(h.contains("#define RSL_FMT_IQ3_S 12\n"));
         assert!(h.contains("#define RSL_FMT_IQ1_M 18\n"));
-        assert!(h.contains("#define RSL_FMT_COUNT 19\n"));
+        assert!(h.contains("#define RSL_FMT_NVFP4G 20\n"));
+        assert!(h.contains("#define RSL_FMT_Q2_0 21\n"));
+        assert!(h.contains("#define RSL_FMT_COUNT 22\n"));
+        assert_eq!(BlockFmt::MASK, 0x3F_FFFF);
     }
 
     #[test]
@@ -285,5 +312,8 @@ mod tests {
         assert_eq!(PackedKind::Q4_K.row_bytes(2560), 10 * 144);
         assert_eq!(BlockFmt::Q8_0.block_len(), 32);
         assert_eq!(BlockFmt::Iq3S.block_len(), 256);
+        assert_eq!(PackedKind::Q2_0.row_bytes(128), 36);
+        assert_eq!(BlockFmt::Q2_0.block_len(), 64);
+        assert_eq!(BlockFmt::Mxfp4G.packed_kind().row_bytes(64), 34);
     }
 }

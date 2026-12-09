@@ -432,6 +432,7 @@ fn dtype_to_packed_kind(dtype: Dtype) -> Option<PackedKind> {
         Dtype::PQ2_0Raw => Some(PackedKind::Pq2_0),
         Dtype::Mxfp4Raw => Some(PackedKind::Mxfp4),
         Dtype::Mxfp4GgmlRaw => Some(PackedKind::Mxfp4Ggml),
+        Dtype::Q2_0Raw => Some(PackedKind::Q2_0),
         Dtype::Mxfp6Raw => Some(PackedKind::Mxfp6),
         Dtype::Mxfp8Raw => Some(PackedKind::Mxfp8),
         _ => None,
@@ -8549,7 +8550,7 @@ struct UsmAttnContext {
     /// slot and has to reach the host cache — [`sycl_decode_chain_drain`] (the end of
     /// the layer loop, a layer the chain cannot take, or [`DecodeKvDrainGuard`])
     /// waits for the queue and writes them.
-    blk_pending: Vec<SyclBlkPending>,
+    blk_pending: Vec<BlkChainPending>,
     /// Per-call activation scratch for Q8_0 packed matvec. Sized to
     /// the largest K seen so far; reused across calls. Same
     /// lazy-grow semantics as `rmsnorm_x`.
@@ -10251,33 +10252,8 @@ pub fn preload_packed_tensor_to_usm(w: &Tensor) -> bool {
     if !usm_attn_enabled() {
         return false;
     }
-    let kind = match w.dtype {
-        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
-        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
-        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
-        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
-        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
-        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
-        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
-        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
-        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
-        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
-        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
-        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
-        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
-        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
-        Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
-        Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
-        Dtype::Q5_1Raw => PackedMatvecKind::Q5_1,
-        Dtype::Q2_KRaw => PackedMatvecKind::Q2_K,
-        Dtype::Q3_KRaw => PackedMatvecKind::Q3_K,
-        Dtype::Q8_KRaw => PackedMatvecKind::Q8_K,
-        Dtype::PQ2_0Raw => PackedMatvecKind::PQ2_0,
-        Dtype::Mxfp4Raw => PackedMatvecKind::Mxfp4,
-        Dtype::Mxfp6Raw => PackedMatvecKind::Mxfp6,
-        Dtype::Mxfp8Raw => PackedMatvecKind::Mxfp8,
-        _ => return false,
+    let Some(kind) = packed_matvec_kind(w.dtype, None) else {
+        return false;
     };
     // A3: size the upload by the weight's logical (out, in) via the
     // DimOrder-aware accessors — NOT raw shape[0]/shape[1]. A dense GGUF
@@ -13372,9 +13348,10 @@ pub struct DecodeKvDrainGuard;
 impl Drop for DecodeKvDrainGuard {
     fn drop(&mut self) {
         cuda_join_decode_drains();
-        // A forward that left the layer loop early with SYCL layers still chained:
-        // their K / V rows reach the host cache here (the residual is dropped).
+        // A forward that left the layer loop early with SYCL / Metal layers still
+        // chained: their K / V rows reach the host cache here (the residual is dropped).
         sycl_decode_chain_drain(None);
+        mlx_decode_chain_drain(None);
     }
 }
 
@@ -13632,7 +13609,7 @@ fn block_fmt(dtype: Dtype) -> Option<BlockFmt> {
     dtype_to_packed_kind(dtype).and_then(BlockFmt::of_packed_kind)
 }
 
-/// The SYCL blocks' formats past Q4_K / Q8_0 / Q6_K (codes 3..=18): these run the generic
+/// The SYCL blocks' formats past Q4_K / Q8_0 / Q6_K (codes 3..): these run the generic
 /// sub-group matvec (`RslMmvqGen`) and tiled GEMM (`rsl_gemm_tiled<RslDeq*>`), graded per
 /// format by the `matvec:<fmt>` / `matvecb:<fmt>` probes (the same kernels the single-row /
 /// batched FFIs run).
@@ -13815,6 +13792,49 @@ impl HostKvRows<'_> {
                         *d = half::f16::from_f32(x).to_bits();
                     }
                 }
+            }
+        }
+    }
+}
+
+impl HostKvRows<'_> {
+    /// Write rows `base .. base + n` of every kv head from f32 mirrors of the same layout
+    /// (`[n_kv_heads][max_ctx][head_dim]`): one contiguous run a head. `Dev16` slabs are
+    /// the SYCL blocks' own mirror and are not written here.
+    ///
+    /// # Safety
+    ///
+    /// `km` / `vm` hold `n_kv_heads · max_ctx · head_dim` floats nothing writes during the
+    /// call; `base + n <= max_ctx` and the slabs hold `n_kv_heads · max_ctx · head_dim`.
+    unsafe fn write_rows_from_mirror(
+        &mut self,
+        km: *const f32,
+        vm: *const f32,
+        base: usize,
+        n: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx: usize,
+    ) {
+        let len = n * head_dim;
+        for h in 0..n_kv_heads {
+            let at = (h * max_ctx + base) * head_dim;
+            let ks = std::slice::from_raw_parts(km.add(at), len);
+            let vs = std::slice::from_raw_parts(vm.add(at), len);
+            match self {
+                HostKvRows::F32 { k, v } => {
+                    k[at..at + len].copy_from_slice(ks);
+                    v[at..at + len].copy_from_slice(vs);
+                }
+                HostKvRows::F16 { k, v } => {
+                    for (d, &x) in k[at..at + len].iter_mut().zip(ks) {
+                        *d = half::f16::from_f32(x).to_bits();
+                    }
+                    for (d, &x) in v[at..at + len].iter_mut().zip(vs) {
+                        *d = half::f16::from_f32(x).to_bits();
+                    }
+                }
+                HostKvRows::Dev16 { .. } => {}
             }
         }
     }
@@ -14143,7 +14163,7 @@ pub fn try_decode_attn_block_sycl_f32(
                 note_sycl_success();
                 if defer {
                     // This layer's K / V row stays in its block slot until the drain.
-                    ctx.blk_pending.push(SyclBlkPending {
+                    ctx.blk_pending.push(BlkChainPending {
                         layer: layer_idx,
                         host: host_kv.raw(),
                         pos,
@@ -14419,9 +14439,10 @@ pub fn try_moe_ffn_sycl(
     outcome
 }
 
-/// A layer the SYCL decode block chained: where its K / V row (in the block's slot
-/// `layer`) goes in the host caches once the queue has run it.
-struct SyclBlkPending {
+/// A layer a decode block chained (SYCL, Metal): where its K / V row (in the SYCL
+/// block's slot `layer`, or at `pos` in the Metal layer's mirrors) goes in the host
+/// caches once the device has run it.
+struct BlkChainPending {
     layer: usize,
     host: HostKvRaw,
     pos: usize,
@@ -14555,7 +14576,7 @@ pub fn sycl_prefill_w8a8_codes() -> u32 {
     static CODES: OnceLock<u32> = OnceLock::new();
     *CODES.get_or_init(
         || match std::env::var("RUSTLLAMA_SYCL_W8A8").ok().as_deref() {
-            Some("1") => 0x7FFFF,
+            Some("1") => BlockFmt::MASK,
             Some("0") => 0,
             _ => {
                 let base =
@@ -14587,7 +14608,7 @@ pub fn sycl_decode_w8a8_codes() -> u32 {
     static CODES: OnceLock<u32> = OnceLock::new();
     *CODES.get_or_init(
         || match std::env::var("RUSTLLAMA_SYCL_W8A8_DECODE").ok().as_deref() {
-            Some("1") => 0x7FFFF,
+            Some("1") => BlockFmt::MASK,
             Some("0") => 0,
             _ => BlockFmt::ALL.iter().fold(0, |m, f| {
                 if kernel_verdict(&format!("matvec:w8a8_sycl:{}", f.name())) {
@@ -15831,7 +15852,10 @@ fn dev_attn_mlx_enabled() -> bool {
 /// per-op MLX/CPU ladder runs). `mlx_block_matvec_kernel` in rsl_mlx.mm maps each code to
 /// its base packed matvec; every base packed matvec shares the block's bindings.
 fn mlx_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
-    block_fmt(dtype).map(|f| (f.code(), f.block_len()))
+    // codes past IQ1_M are GGUF layouts Metal re-lays at load (types 39 / 40 / 42)
+    block_fmt(dtype)
+        .filter(|f| f.code() <= BlockFmt::Iq1M.code())
+        .map(|f| (f.code(), f.block_len()))
 }
 
 /// Resolve a weight tensor to a live MLX device pointer for the device-resident
@@ -15909,10 +15933,18 @@ pub fn try_decode_attn_block_mlx_f32(
     // at 0, so a non-SWA / non-Gemma2 layer is byte-identical.
     window: u32,
     softcap: f32,
-) -> (bool, bool) {
+    // CHAINING (the SYCL block's, [`try_decode_attn_block_sycl_f32`]). `hidden_resident`:
+    // the previous layer's block returned `chained`, so the residual is in the Metal
+    // stream's chain buffer and `hidden` is stale and not read — on a decline the caller
+    // must [`mlx_decode_chain_drain`] it back first. `chain`: let this layer chain too
+    // when its FFN runs on the device — encoded into the open command buffer, nothing
+    // committed; `hidden` and the host K/V row are written only by the drain.
+    hidden_resident: bool,
+    chain: bool,
+) -> (bool, bool, bool) {
     // Gates: perf verdict/force, MLX active for this layer.
     if !dev_attn_mlx_enabled() || !mlx_active() || !gpu_active_for_current_layer() {
-        return (false, false);
+        return (false, false, false);
     }
     let d_q = n_heads * head_dim;
     let d_kv = n_kv_heads * head_dim;
@@ -15924,7 +15956,7 @@ pub fn try_decode_attn_block_mlx_f32(
             .zip([d_q, d_kv, d_kv])
             .any(|(b, n)| b.is_some_and(|b| b.len() != n))
     {
-        return (false, false);
+        return (false, false, false);
     }
     if hidden.len() != d_model
         || h_norm2.len() != d_model
@@ -15940,7 +15972,7 @@ pub fn try_decode_attn_block_mlx_f32(
         || pos >= max_ctx
         || !host_kv.holds(d_kv * max_ctx)
     {
-        return (false, false);
+        return (false, false, false);
     }
     // Weight-format gate: all four must be a supported code AND K-aligned. q/k/v
     // consume K = d_model; o consumes K = d_q.
@@ -15950,10 +15982,10 @@ pub fn try_decode_attn_block_mlx_f32(
         mlx_block_weight_kind(w_v.dtype),
         mlx_block_weight_kind(w_o.dtype),
     ) else {
-        return (false, false);
+        return (false, false, false);
     };
     if d_model % aq != 0 || d_model % ak != 0 || d_model % av != 0 || d_q % ao != 0 {
-        return (false, false);
+        return (false, false, false);
     }
     // Dense-FFN format gate (mirrors the CUDA/SYCL paths): build the device-FFN
     // arg only when the caller asked AND all three FFN weights are supported +
@@ -16001,16 +16033,20 @@ pub fn try_decode_attn_block_mlx_f32(
     // Returns `(ran, ffn_ran)` like the SYCL path: `ran` = the device block
     // handled this layer's attention; `ffn_ran` = the fused dense FFN also ran on
     // device (host FFN skipped). `(false, _)` ⇒ decline to the per-op/CPU ladder.
-    let (ran, ffn_ran) = MLX_ATTN.with(|cell| {
+    let (ran, ffn_ran, chained) = MLX_ATTN.with(|cell| {
         let mut slot = cell.borrow_mut();
         let needs_rebuild = match slot.as_ref() {
             Some(ctx) => ctx.cfg != cfg,
             None => true,
         };
         if needs_rebuild {
+            if hidden_resident {
+                // The open chain lives on this context's stream: the caller drains it.
+                return (false, false, false);
+            }
             *slot = MlxAttnContext::try_new(cfg);
             if slot.is_none() {
-                return (false, false);
+                return (false, false, false);
             }
         }
         let ctx = slot.as_mut().expect("mlx ctx just built");
@@ -16027,29 +16063,29 @@ pub fn try_decode_attn_block_mlx_f32(
         }
         let valid = ctx.kv_valid_len_f32[layer_idx];
         if pos as u32 > valid {
-            return (false, false);
+            return (false, false, false);
         }
         // Ensure the layer's persistent F32 K/V mirrors exist (the seed normally
         // allocated them already; this covers pos==0 with no history to seed).
         if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
             || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
         {
-            return (false, false);
+            return (false, false, false);
         }
         // Resolve the four weights to device pointers (cached per-block upload).
         // Sequential (not a tuple) because each borrows `ctx` mutably to upload;
         // the returned `*const c_void` points at the STABLE device allocation.
         let Some(wq_ptr) = resolve_block_weight_mlx(ctx, w_q) else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(wk_ptr) = resolve_block_weight_mlx(ctx, w_k) else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(wv_ptr) = resolve_block_weight_mlx(ctx, w_v) else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(wo_ptr) = resolve_block_weight_mlx(ctx, w_o) else {
-            return (false, false);
+            return (false, false, false);
         };
         // Resolve the dense-FFN weights the same way (only when the format gate
         // accepted them). SEQUENTIAL `let`s so each reborrows `ctx` in turn (the
@@ -16071,6 +16107,8 @@ pub fn try_decode_attn_block_mlx_f32(
         } else {
             None
         };
+        // Chain only a layer whose FFN runs here too (nobody then reads `h_norm2`).
+        let defer = chain && dense_ffn_raw.is_some();
         // Extract the remaining raw pointers (raw ptrs don't hold the borrow).
         let stream_raw: *const mk::MlxStream = &ctx.stream;
         let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
@@ -16116,21 +16154,41 @@ pub fn try_decode_attn_block_mlx_f32(
                 window as i32,
                 softcap,
                 rope_interleaved,
+                hidden_resident,
+                defer,
             )
         };
         match res {
-            Ok((true, ffn)) => {
+            Ok((true, ffn, chained)) => {
                 // The device KV-write scattered mirror row [pos]; advance the
                 // valid range the same way the per-op decode path does.
                 if pos as u32 == valid {
                     ctx.kv_valid_len_f32[layer_idx] = pos as u32 + 1;
                 }
-                (true, ffn)
+                if chained {
+                    // This layer's K / V row stays in its mirrors until the drain.
+                    MLX_CHAIN_PENDING.with(|p| {
+                        p.borrow_mut().push(BlkChainPending {
+                            layer: layer_idx,
+                            host: host_kv.raw(),
+                            pos,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                        })
+                    });
+                } else if hidden_resident {
+                    // This block committed the open chain with its own layer, so the
+                    // layers chained before it are complete: their rows go to the host
+                    // caches now.
+                    mlx_chain_scatter_pending(ctx);
+                }
+                (true, ffn, chained)
             }
-            _ => (false, false),
+            _ => (false, false, false),
         }
     });
-    if ran {
+    if ran && !chained {
         // Append this token's post-RoPE K / plain V (just written into k_buf/v_buf
         // by the block) into the host KV cache at `pos` (head-major), so the host
         // cache stays coherent for a later CPU fallback / the next mirror seed.
@@ -16153,8 +16211,404 @@ pub fn try_decode_attn_block_mlx_f32(
             }
         }
     }
-    // (attention ran on device, dense FFN ran on device)
-    (ran, ffn_ran)
+    // (attention ran on device, dense FFN ran on device, the layer is chained)
+    (ran, ffn_ran, chained)
+}
+
+thread_local! {
+    /// The layers this thread's Metal decode-block chain holds (see
+    /// [`mlx_decode_chain_drain`]).
+    static MLX_CHAIN_PENDING: std::cell::RefCell<Vec<BlkChainPending>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether consecutive dense layers may CHAIN on the Metal decode block (encoded into one
+/// command buffer, committed once a token; see [`try_decode_attn_block_mlx_f32`]'s
+/// `chain`). Default on; `RUSTLLAMA_MLX_BLOCK_CHAIN=0` commits and waits every layer
+/// again. The same kernels either way — `doctor --metal-parity` checks two chained layers
+/// bit-identical to two unchained ones.
+pub fn mlx_block_chain_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_MLX_BLOCK_CHAIN").map_or(true, |v| v != "0"))
+}
+
+/// Complete the layers the Metal decode block chained this token: commit the open
+/// command buffer, wait, copy the residual it left in the chain buffer into `hidden`
+/// (when given) and write each chained layer's K / V row from its mirror into its host
+/// cache. A no-op (returning `true`) with nothing chained. `false` = the GPU reported an
+/// error — the host `hidden` is then stale.
+pub fn mlx_decode_chain_drain(hidden: Option<&mut [f32]>) -> bool {
+    let want_hidden = hidden.is_some();
+    if MLX_CHAIN_PENDING.with(|p| p.borrow().is_empty()) {
+        // Nothing chained: no command buffer is open (only a chained layer leaves one).
+        return true;
+    }
+    MLX_ATTN.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return !want_hidden;
+        };
+        let Some(ctx) = slot.as_mut() else {
+            return !want_hidden;
+        };
+        // SAFETY: the stream is this thread's context's; `hidden` is the model's width
+        // (the forward's own residual buffer).
+        if unsafe { mk::decode_block_drain(&ctx.stream, hidden) }.is_err() {
+            let n = MLX_CHAIN_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()).len());
+            tracing::warn!(
+                "Metal decode chain drain failed: {n} layers' K/V rows did not reach the \
+                 host cache"
+            );
+            return !want_hidden;
+        }
+        mlx_chain_scatter_pending(ctx);
+        true
+    })
+}
+
+/// Write the chained layers' K / V rows (complete: the chain's command buffer has run)
+/// from their Metal mirrors into their host caches.
+fn mlx_chain_scatter_pending(ctx: &mut MlxAttnContext) {
+    let pending = MLX_CHAIN_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for p in &pending {
+        let d_kv = p.n_kv_heads * p.head_dim;
+        let (Some(Some(km)), Some(Some(vm))) =
+            (ctx.dev_k_mirror.get(p.layer), ctx.dev_v_mirror.get(p.layer))
+        else {
+            continue;
+        };
+        // The mirrors are [n_kv_heads][max_ctx][head_dim] f32 in shared memory (the
+        // buffer's host-visible contents); gather row `pos` head-major.
+        let (kb, vb) = (km.as_ptr() as *const f32, vm.as_ptr() as *const f32);
+        let mut k_row = vec![0f32; d_kv];
+        let mut v_row = vec![0f32; d_kv];
+        for h in 0..p.n_kv_heads {
+            let src = (h * p.max_ctx + p.pos) * p.head_dim;
+            // SAFETY: the mirror holds n_kv_heads x max_ctx x head_dim floats (the
+            // layer's chained call checked the shape) and the GPU work writing it is done.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    kb.add(src),
+                    k_row[h * p.head_dim..].as_mut_ptr(),
+                    p.head_dim,
+                );
+                std::ptr::copy_nonoverlapping(
+                    vb.add(src),
+                    v_row[h * p.head_dim..].as_mut_ptr(),
+                    p.head_dim,
+                );
+            }
+        }
+        let n = d_kv * p.max_ctx;
+        // SAFETY: `host` is that layer's host K/V slabs (sized `d_kv · max_ctx`, checked
+        // when the layer was chained); the forward that chained it is still running (it
+        // drains before returning).
+        unsafe {
+            let mut rows = match p.host {
+                HostKvRaw::F32(k, v) => HostKvRows::F32 {
+                    k: std::slice::from_raw_parts_mut(k, n),
+                    v: std::slice::from_raw_parts_mut(v, n),
+                },
+                HostKvRaw::F16(k, v) => HostKvRows::F16 {
+                    k: std::slice::from_raw_parts_mut(k, n),
+                    v: std::slice::from_raw_parts_mut(v, n),
+                },
+                HostKvRaw::Dev16 => continue,
+            };
+            rows.write_token(&k_row, &v_row, p.pos, p.n_kv_heads, p.head_dim, p.max_ctx);
+        }
+    }
+}
+
+/// Whether the Metal device-resident PREFILL block ([`try_prefill_block_mlx_f32`]) runs:
+/// its parity verdict [`VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX`] (`doctor --metal-parity` /
+/// `tune --validate-kernels`) — a RULE, not a perf A/B: the block runs the per-op path's
+/// own kernels (the same GEMMs, a fused form of its norms / RoPE / K/V writes, the same
+/// tiled flash prefill) without that path's seven commit + waits a layer and its host
+/// copies of q, the mirrors' rows and the attention output. The tuner's A/B force
+/// (`set_dev_prefill_force`) wins; `RUSTLLAMA_MLX_PREFILL_BLOCK=0|1` overrides the
+/// verdict. Fail-closed.
+///
+/// [`VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX`]: rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX
+pub fn mlx_prefill_block_enabled() -> bool {
+    if pipeline_active() {
+        return false;
+    }
+    match DEV_PREFILL_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        verdict_gate_all(
+            "RUSTLLAMA_MLX_PREFILL_BLOCK",
+            &[rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX],
+        )
+    })
+}
+
+/// Run one DENSE layer (attention + SwiGLU FFN) over an `n_new`-token prefill chunk on
+/// the Metal GPU as ONE command buffer — the Metal twin of [`try_prefill_block_sycl_f32`]
+/// (C side `rsl_mlx_prefill_block_f32`). On success `hidden` is the layer's output residual
+/// (or, with `keep_hidden`, it stays in the stream's buffer for the next layer — read it
+/// back with [`fetch_resident_prefill_hidden_mlx_f32`]), the chunk's post-RoPE K / V rows
+/// are in the host caches at `kv_len_base..` (copied from the f32 mirrors the block wrote
+/// them into), and the mirrors are valid through `kv_len_base + n_new`. `false` = declined
+/// (with `hidden_resident` the caller must fetch the residual back before the host path).
+/// F32 or f16 host K/V, no tree, no MoE (`dense_ffn` is required).
+#[allow(clippy::too_many_arguments)]
+pub fn try_prefill_block_mlx_f32(
+    w_q: &Tensor,
+    w_k: &Tensor,
+    w_v: &Tensor,
+    w_o: &Tensor,
+    attn_norm: &[f32],
+    post_norm: &[f32],
+    q_norm: Option<&[f32]>,
+    k_norm: Option<&[f32]>,
+    qkv_bias: (Option<&[f32]>, Option<&[f32]>, Option<&[f32]>),
+    inv_freq: &[f32],
+    rope_interleaved: bool,
+    hidden: &mut [f32],
+    mut host_kv: HostKvRows<'_>,
+    dense_ffn: Option<(&Tensor, &Tensor, &Tensor, usize)>,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_model: usize,
+    kv_len_base: usize,
+    n_new: usize,
+    max_ctx: usize,
+    n_layers: usize,
+    layer_idx: usize,
+    rms_eps: f32,
+    window: u32,
+    softcap: f32,
+    hidden_resident: bool,
+    keep_hidden: bool,
+) -> bool {
+    if !mlx_prefill_block_enabled()
+        || !mlx_active()
+        || !gpu_active_for_current_layer()
+        || head_dim % 2 != 0
+        || head_dim > 256
+        || d_model % 4 != 0
+        || n_new == 0
+    {
+        return false;
+    }
+    let Some((wg, wu, wd, d_ff)) = dense_ffn else {
+        return false;
+    };
+    let d_q = n_heads * head_dim;
+    let d_kv = n_kv_heads * head_dim;
+    let (b_q, b_k, b_v) = qkv_bias;
+    if d_ff == 0
+        || q_norm.is_some_and(|w| w.len() != head_dim)
+        || k_norm.is_some_and(|w| w.len() != head_dim)
+        || b_q.is_some_and(|b| b.len() != d_q)
+        || b_k.is_some_and(|b| b.len() != d_kv)
+        || b_v.is_some_and(|b| b.len() != d_kv)
+        || hidden.len() != n_new * d_model
+        || attn_norm.len() != d_model
+        || post_norm.len() != d_model
+        || inv_freq.len() != head_dim / 2
+        || n_kv_heads == 0
+        || n_heads % n_kv_heads != 0
+        || layer_idx >= n_layers
+        || kv_len_base + n_new > max_ctx
+        || !host_kv.holds(d_kv * max_ctx)
+        || host_kv.dev_mirror().is_some()
+    {
+        return false;
+    }
+    // Weight formats: q/k/v/gate/up consume K = d_model, o K = d_q, down K = d_ff.
+    let kind = |t: &Tensor, k: usize| mlx_block_weight_kind(t.dtype).filter(|&(_, a)| k % a == 0);
+    let (Some((kq, _)), Some((kk, _)), Some((kv_c, _)), Some((ko, _))) = (
+        kind(w_q, d_model),
+        kind(w_k, d_model),
+        kind(w_v, d_model),
+        kind(w_o, d_q),
+    ) else {
+        return false;
+    };
+    let (Some((kg, _)), Some((ku, _)), Some((kd, _))) =
+        (kind(wg, d_model), kind(wu, d_model), kind(wd, d_ff))
+    else {
+        return false;
+    };
+    let cfg = MlxAttnConfig {
+        n_layers: n_layers as u32,
+        n_heads: n_heads as u32,
+        n_kv_heads: n_kv_heads as u32,
+        head_dim: head_dim as u32,
+        max_ctx: max_ctx as u32,
+    };
+    // Mirror rows [valid, kv_len_base) from the host cache (a no-op once resident) —
+    // before borrowing the context: the seed borrows it itself.
+    let (k_src, v_src) = host_kv.src();
+    dev_attn::decode_seed_kv_rows::<dev_attn::MlxAttn>(
+        k_src,
+        v_src,
+        layer_idx,
+        kv_len_base as u32,
+        n_heads as u32,
+        n_kv_heads as u32,
+        head_dim as u32,
+        max_ctx as u32,
+        n_layers as u32,
+    );
+    let mirror_bytes = n_kv_heads * max_ctx * head_dim * 4;
+    let ran = MLX_ATTN.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if !slot.as_ref().is_some_and(|c| c.cfg == cfg) {
+            if hidden_resident {
+                // The kept residual lives on the old context's stream.
+                return false;
+            }
+            *slot = MlxAttnContext::try_new(cfg);
+        }
+        let Some(ctx) = slot.as_mut() else {
+            return false;
+        };
+        let epoch = USM_KV_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        if ctx.kv_epoch_f32 != epoch {
+            for v in ctx.kv_valid_len_f32.iter_mut() {
+                *v = 0;
+            }
+            ctx.kv_epoch_f32 = epoch;
+        }
+        // The attention reads mirror rows [0, kv_len_base + n_new): the history must be
+        // there (the seed fills it; a gap means it could not).
+        let valid = ctx.kv_valid_len_f32[layer_idx] as usize;
+        if kv_len_base > valid {
+            return false;
+        }
+        if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
+            || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
+        {
+            return false;
+        }
+        let mut res = |t: &Tensor, code: i32| {
+            resolve_block_weight_mlx(ctx, t).map(|ptr| mk::PrefillWeight { ptr, code })
+        };
+        let (Some(q), Some(k), Some(v), Some(o)) =
+            (res(w_q, kq), res(w_k, kk), res(w_v, kv_c), res(w_o, ko))
+        else {
+            return false;
+        };
+        let (Some(gate), Some(up), Some(down)) = (res(wg, kg), res(wu, ku), res(wd, kd)) else {
+            return false;
+        };
+        let weights = mk::PrefillWeights {
+            q,
+            k,
+            v,
+            o,
+            gate,
+            up,
+            down,
+            d_ff: d_ff as u32,
+        };
+        let ptr = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+        let norms = mk::PrefillNorms {
+            attn_norm: attn_norm.as_ptr(),
+            ffn_norm: post_norm.as_ptr(),
+            inv_freq: inv_freq.as_ptr(),
+            q_norm: ptr(q_norm),
+            k_norm: ptr(k_norm),
+            bias: [ptr(b_q), ptr(b_k), ptr(b_v)],
+        };
+        let shape = mk::PrefillShape {
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            d_model: d_model as u32,
+            kv_len_base: kv_len_base as u32,
+            n_new: n_new as u32,
+            max_ctx: max_ctx as u32,
+            rms_eps,
+            window,
+            softcap,
+            rope_interleaved,
+        };
+        let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
+        let vmir = ctx.dev_v_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
+        // SAFETY: the weight pointers are the matvec cache's uploads of the validated
+        // shapes; the norms / inv_freq / head norms / biases and `hidden` are host slices
+        // sized above; the mirrors are this context's layer `layer_idx` f32 buffers
+        // (n_kv_heads x max_ctx x head_dim), seeded through `kv_len_base`. The call waits
+        // before returning.
+        let r = unsafe {
+            mk::prefill_block_f32(
+                &ctx.stream,
+                &weights,
+                &norms,
+                hidden.as_mut_ptr(),
+                kmir,
+                vmir,
+                shape,
+                hidden_resident,
+                keep_hidden,
+            )
+        };
+        match r {
+            Ok(true) => {
+                let end = (kv_len_base + n_new) as u32;
+                if end > ctx.kv_valid_len_f32[layer_idx] {
+                    ctx.kv_valid_len_f32[layer_idx] = end;
+                }
+                // SAFETY: the mirrors are shared memory the finished command buffer wrote
+                // (host-visible), n_kv_heads x max_ctx x head_dim f32; the host slabs hold
+                // `d_kv · max_ctx` (checked above).
+                unsafe {
+                    host_kv.write_rows_from_mirror(
+                        kmir as *const f32,
+                        vmir as *const f32,
+                        kv_len_base,
+                        n_new,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                    );
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                tracing::warn!(
+                    "Metal prefill block failed on layer {layer_idx} ({e}); the host path \
+                     takes the layer"
+                );
+                false
+            }
+        }
+    });
+    if ran && DEV_PREFILL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "Metal device-resident PREFILL block ENGAGED — each dense layer's prefill chunk \
+             runs in one command buffer (GEMMs, fused q/k/v post, tiled flash prefill over \
+             the f32 mirror, SwiGLU FFN), the residual kept on the device between layers \
+             (verdict attn:dev_prefill_block_mlx) (logged once)"
+        );
+    }
+    ran
+}
+
+/// Read back the residual [`try_prefill_block_mlx_f32`] kept on the device
+/// (`keep_hidden`) into `hidden` (`n_new · d_model`). `false` = no kept residual of that
+/// size — the host `hidden` is then stale.
+pub fn fetch_resident_prefill_hidden_mlx_f32(hidden: &mut [f32]) -> bool {
+    MLX_ATTN.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_ref() else {
+            return false;
+        };
+        // SAFETY: this thread's context's stream; `hidden` is a host slice.
+        unsafe { mk::prefill_block_fetch(&ctx.stream, hidden) }
+    })
 }
 
 /// Drain the cross-layer-resident `hidden` (#2 Phase 2) from the CUDA activation
@@ -18861,13 +19315,20 @@ enum PackedMatvecKind {
     /// MXFP8Raw (OCP Microscaling, E4M3): 33 bytes per 32-weight
     /// block, K%32==0. One E4M3 byte per element + one E8M0 scale.
     Mxfp8,
+    /// GGUF type 39 MXFP4 as stored (17-byte blocks of 32): the generic block path
+    /// (`BlockFmt::Mxfp4G`).
+    Mxfp4G,
+    /// GGUF type 40 NVFP4 as stored (36-byte blocks of 64; `BlockFmt::Nvfp4G`).
+    Nvfp4G,
+    /// GGUF type 42 Q2_0 (18-byte blocks of 64; `BlockFmt::Q2_0`).
+    Q2_0,
 }
 
 /// Number of [`PackedMatvecKind`] variants (sizes the failure-latch
 /// array below; `kind as usize` indexes it). New variants MUST be
 /// appended at the end of the enum so existing discriminants (= array
-/// indices) stay stable.
-const PACKED_KIND_COUNT: usize = 25;
+/// indices) stay stable, and the count below names the LAST variant.
+const PACKED_KIND_COUNT: usize = PackedMatvecKind::Q2_0 as usize + 1;
 
 /// Consecutive failures before a packed kind stops dispatching.
 const PACKED_KIND_DISABLE_AFTER: u32 = 3;
@@ -18948,6 +19409,56 @@ fn note_packed_kind_result(kind: PackedMatvecKind, ok: bool) {
     }
 }
 
+/// The per-op SYCL paths' kind of a packed weight dtype (`None` = no SYCL kernel; the
+/// caller runs the CPU kernel). One table for the single-row, batched and preload paths.
+/// The GGUF layouts SYCL runs as stored (types 39 / 40 / 42: block codes past IQ1_M) map
+/// only where their kernel passed its probe — `matvec:<fmt>` for the decode-shaped calls
+/// (`batched == Some(false)`), `matvecb:<fmt>` for the batched one, either for the weight
+/// preload (`None`). Fail-closed: else the CPU kernel, which reads them in place, and no
+/// USM copy of the weight.
+fn packed_matvec_kind(dtype: Dtype, batched: Option<bool>) -> Option<PackedMatvecKind> {
+    if let Some(f) = block_fmt(dtype).filter(|f| f.code() > BlockFmt::Iq1M.code()) {
+        let ok = match batched {
+            Some(b) => sycl_block_codes_ok(b),
+            None => sycl_block_codes_ok(false) | sycl_block_codes_ok(true),
+        };
+        if ok & (1 << f.code()) == 0 {
+            return None;
+        }
+    }
+    Some(match dtype {
+        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
+        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
+        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
+        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
+        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
+        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
+        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
+        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
+        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
+        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
+        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
+        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
+        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
+        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
+        Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
+        Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
+        Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
+        Dtype::Q5_1Raw => PackedMatvecKind::Q5_1,
+        Dtype::Q2_KRaw => PackedMatvecKind::Q2_K,
+        Dtype::Q3_KRaw => PackedMatvecKind::Q3_K,
+        Dtype::Q8_KRaw => PackedMatvecKind::Q8_K,
+        Dtype::PQ2_0Raw => PackedMatvecKind::PQ2_0,
+        Dtype::Mxfp4Raw => PackedMatvecKind::Mxfp4,
+        Dtype::Mxfp6Raw => PackedMatvecKind::Mxfp6,
+        Dtype::Mxfp8Raw => PackedMatvecKind::Mxfp8,
+        Dtype::Mxfp4GgmlRaw => PackedMatvecKind::Mxfp4G,
+        Dtype::Nvfp4GgmlRaw => PackedMatvecKind::Nvfp4G,
+        Dtype::Q2_0Raw => PackedMatvecKind::Q2_0,
+        _ => return None,
+    })
+}
+
 impl PackedMatvecKind {
     /// Kernel-family name for logs.
     fn name(self) -> &'static str {
@@ -18977,6 +19488,9 @@ impl PackedMatvecKind {
             PackedMatvecKind::Mxfp4 => "mxfp4",
             PackedMatvecKind::Mxfp6 => "mxfp6",
             PackedMatvecKind::Mxfp8 => "mxfp8",
+            PackedMatvecKind::Mxfp4G => "mxfp4g",
+            PackedMatvecKind::Nvfp4G => "nvfp4g",
+            PackedMatvecKind::Q2_0 => "q2_0",
         }
     }
 
@@ -19010,6 +19524,9 @@ impl PackedMatvecKind {
             PackedMatvecKind::Mxfp4 => (k / 32) * 17,
             PackedMatvecKind::Mxfp6 => (k / 32) * 25,
             PackedMatvecKind::Mxfp8 => (k / 32) * 33,
+            PackedMatvecKind::Mxfp4G => (k / 32) * 17,
+            PackedMatvecKind::Nvfp4G => (k / 64) * 36,
+            PackedMatvecKind::Q2_0 => (k / 64) * 18,
         }
     }
 
@@ -19024,7 +19541,9 @@ impl PackedMatvecKind {
             | PackedMatvecKind::Q5_1
             | PackedMatvecKind::Mxfp4
             | PackedMatvecKind::Mxfp6
-            | PackedMatvecKind::Mxfp8 => 32,
+            | PackedMatvecKind::Mxfp8
+            | PackedMatvecKind::Mxfp4G => 32,
+            PackedMatvecKind::Nvfp4G | PackedMatvecKind::Q2_0 => 64,
             PackedMatvecKind::Q4_K
             | PackedMatvecKind::Q5_K
             | PackedMatvecKind::Q6_K
@@ -19319,39 +19838,9 @@ pub fn try_matvec_tensor_usm_f32(
     if !matvec_above_min_flops(2u64 * m as u64 * k as u64) {
         return false;
     }
-    let kind = match w.dtype {
-        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
-        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
-        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
-        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
-        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
-        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
-        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
-        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
-        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
-        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
-        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
-        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
-        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
-        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
-        Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
-        Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
-        Dtype::Q5_1Raw => PackedMatvecKind::Q5_1,
-        Dtype::Q2_KRaw => PackedMatvecKind::Q2_K,
-        Dtype::Q3_KRaw => PackedMatvecKind::Q3_K,
-        Dtype::Q8_KRaw => PackedMatvecKind::Q8_K,
-        Dtype::PQ2_0Raw => PackedMatvecKind::PQ2_0,
-        Dtype::Mxfp4Raw => PackedMatvecKind::Mxfp4,
-        Dtype::Mxfp6Raw => PackedMatvecKind::Mxfp6,
-        Dtype::Mxfp8Raw => PackedMatvecKind::Mxfp8,
-        _ => {
-            // Log every unique dtype we see fall through to CPU
-            // so we get a complete dtype-distribution map of the
-            // model's weights, not just the first one encountered.
-            log_unmatched_dtype(w.dtype);
-            return false;
-        }
+    let Some(kind) = packed_matvec_kind(w.dtype, Some(false)) else {
+        log_unmatched_dtype(w.dtype);
+        return false;
     };
     if packed_kind_disabled(kind) {
         // Failure latch tripped for this kind (see PACKED_KIND_FAILS)
@@ -19727,32 +20216,8 @@ pub fn try_matvec_tensor_gate_up_fused_usm_f32(
     // Only dtypes with a fused kernel land here: every GGUF block format
     // (one generic launch for both matrices) and PTQ1_0. The rest return
     // false (caller dispatches via two `try_matvec_tensor_usm_f32`).
-    let kind = match w_gate.dtype {
-        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
-        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
-        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
-        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
-        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
-        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
-        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
-        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
-        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
-        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
-        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
-        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
-        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
-        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        // Q8_K / PQ2_0 have no fused kernel: they land on the launch's
-        // `_ => return false` arm and the caller runs two matvecs.
-        Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
-        Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
-        Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
-        Dtype::Q5_1Raw => PackedMatvecKind::Q5_1,
-        Dtype::Q2_KRaw => PackedMatvecKind::Q2_K,
-        Dtype::Q3_KRaw => PackedMatvecKind::Q3_K,
-        Dtype::Q8_KRaw => PackedMatvecKind::Q8_K,
-        Dtype::PQ2_0Raw => PackedMatvecKind::PQ2_0,
-        _ => return false,
+    let Some(kind) = packed_matvec_kind(w_gate.dtype, Some(false)) else {
+        return false;
     };
     if packed_kind_disabled(kind) {
         return false;
@@ -19957,32 +20422,8 @@ pub fn try_matvec_out_proj_add_rmsnorm_usm_f32(
     if m > 16384 {
         return false;
     }
-    let kind = match w.dtype {
-        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
-        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
-        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
-        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
-        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
-        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
-        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
-        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
-        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
-        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
-        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
-        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
-        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
-        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        // Q8_K / PQ2_0 have no stage-1 arm: they fall to `_ => return
-        // false` and the caller takes the unfused matvec + add_rmsnorm pair.
-        Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
-        Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
-        Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
-        Dtype::Q5_1Raw => PackedMatvecKind::Q5_1,
-        Dtype::Q2_KRaw => PackedMatvecKind::Q2_K,
-        Dtype::Q3_KRaw => PackedMatvecKind::Q3_K,
-        Dtype::Q8_KRaw => PackedMatvecKind::Q8_K,
-        Dtype::PQ2_0Raw => PackedMatvecKind::PQ2_0,
-        _ => return false,
+    let Some(kind) = packed_matvec_kind(w.dtype, Some(false)) else {
+        return false;
     };
     if packed_kind_disabled(kind) {
         return false;
@@ -21402,48 +21843,9 @@ pub fn try_matvec_tensor_batched_usm_f32(
     if !matvec_above_min_flops(2u64 * n as u64 * m as u64 * k as u64) {
         return false;
     }
-    let kind = match w.dtype {
-        Dtype::Q8_0Raw => PackedMatvecKind::Q8_0,
-        Dtype::Q4_KRaw => PackedMatvecKind::Q4_K,
-        Dtype::Q5_KRaw => PackedMatvecKind::Q5_K,
-        Dtype::Q6_KRaw => PackedMatvecKind::Q6_K,
-        Dtype::IQ4_NLRaw => PackedMatvecKind::IQ4_NL,
-        Dtype::IQ4_XSRaw => PackedMatvecKind::IQ4_XS,
-        // The IQ / PTQ1_0 batched USM kernels below were live but
-        // UNREACHABLE: this gate mapped only the 6 formats above, so
-        // batched PREFILL of these 8 formats fell through to the CPU
-        // batched matvec while the single-row DECODE gate
-        // (`try_matvec_tensor_usm_f32`) already routed them to the GPU.
-        // Map them here too (the CPU-parity + MX formats follow below) so
-        // every packed dtype reaches the GPU on prefill, matching the
-        // single-row gate exactly.
-        Dtype::IQ1_SRaw => PackedMatvecKind::IQ1_S,
-        Dtype::IQ2_XXSRaw => PackedMatvecKind::IQ2_XXS,
-        Dtype::IQ1_MRaw => PackedMatvecKind::IQ1_M,
-        Dtype::IQ2_XSRaw => PackedMatvecKind::IQ2_XS,
-        Dtype::IQ2_SRaw => PackedMatvecKind::IQ2_S,
-        Dtype::IQ3_XXSRaw => PackedMatvecKind::IQ3_XXS,
-        Dtype::IQ3_SRaw => PackedMatvecKind::IQ3_S,
-        Dtype::PTQ1_0Raw => PackedMatvecKind::PTQ1_0,
-        // Q4_0 + the remaining CPU-parity / MX formats now have batched SYCL
-        // kernels too (matvec_<fmt>_packed_f32_batched_usm) — map them so their
-        // prefill reaches the GPU like decode. This closes the GPU-decode /
-        // CPU-prefill asymmetry for ALL packed formats.
-        Dtype::Q4_0Raw => PackedMatvecKind::Q4_0,
-        Dtype::Q5_0Raw => PackedMatvecKind::Q5_0,
-        Dtype::Q4_1Raw => PackedMatvecKind::Q4_1,
-        Dtype::Q5_1Raw => PackedMatvecKind::Q5_1,
-        Dtype::Q2_KRaw => PackedMatvecKind::Q2_K,
-        Dtype::Q3_KRaw => PackedMatvecKind::Q3_K,
-        Dtype::Q8_KRaw => PackedMatvecKind::Q8_K,
-        Dtype::PQ2_0Raw => PackedMatvecKind::PQ2_0,
-        Dtype::Mxfp4Raw => PackedMatvecKind::Mxfp4,
-        Dtype::Mxfp6Raw => PackedMatvecKind::Mxfp6,
-        Dtype::Mxfp8Raw => PackedMatvecKind::Mxfp8,
-        _ => {
-            log_unmatched_dtype(w.dtype);
-            return false;
-        }
+    let Some(kind) = packed_matvec_kind(w.dtype, Some(true)) else {
+        log_unmatched_dtype(w.dtype);
+        return false;
     };
     if packed_kind_disabled(kind) {
         return false;

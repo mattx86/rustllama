@@ -76,13 +76,37 @@ const MXFP4G_LAYOUT: QuantLayout = QuantLayout {
     f16_scales: &[],
 };
 
-/// [`LAYOUTS`]' entry `name`, or one of the CUDA-only layouts above.
-fn layout_of(name: &str) -> &'static QuantLayout {
+/// GGUF type-42 Q2_0 (18-byte blocks of 64: an f16 d, then 2-bit codes four a byte) —
+/// the SYCL block formats' alone (CUDA / Metal re-lay it into Q4_0 at load).
+const Q2_0_LAYOUT: QuantLayout = QuantLayout {
+    name: "q2_0",
+    block_elems: 64,
+    block_bytes: 18,
+    f16_scales: &[0],
+};
+
+/// The GGUF layouts SYCL runs AS STORED past [`LAYOUTS`] (its generic block formats 19..21):
+/// its block-format probes run these too.
+const SYCL_GGUF_LAYOUTS: [&QuantLayout; 3] = [&MXFP4G_LAYOUT, &NVFP4G_LAYOUT, &Q2_0_LAYOUT];
+
+/// Every layout the SYCL block-format probes run.
+fn sycl_layouts() -> impl Iterator<Item = &'static QuantLayout> {
+    LAYOUTS.iter().chain(SYCL_GGUF_LAYOUTS)
+}
+
+/// [`LAYOUTS`]' entry `name`, or one of the layouts above.
+fn layout_find(name: &str) -> Option<&'static QuantLayout> {
     match name {
-        "nvfp4g" => &NVFP4G_LAYOUT,
-        "mxfp4g" => &MXFP4G_LAYOUT,
-        _ => LAYOUTS.iter().find(|l| l.name == name).expect("layout"),
+        "nvfp4g" => Some(&NVFP4G_LAYOUT),
+        "mxfp4g" => Some(&MXFP4G_LAYOUT),
+        "q2_0" => Some(&Q2_0_LAYOUT),
+        _ => LAYOUTS.iter().find(|l| l.name == name),
     }
+}
+
+/// [`layout_find`], for a name that must have a layout.
+fn layout_of(name: &str) -> &'static QuantLayout {
+    layout_find(name).expect("layout")
 }
 
 const LAYOUTS: &[QuantLayout] = &[
@@ -314,6 +338,7 @@ fn cpu_matvec_for(name: &str) -> CpuMatvec {
         "pq2_0" => k::matvec_pq2_0_w_f32_a,
         "nvfp4g" => k::nvfp4::matvec_nvfp4_ggml_w_f32_a,
         "mxfp4g" => k::mxfp::matvec_mxfp4_ggml_w_f32_a,
+        "q2_0" => k::matvec_q2_0_w_f32_a,
         _ => unreachable!("unknown dtype {name}"),
     }
 }
@@ -354,6 +379,9 @@ fn gpu_matvec_for(name: &str) -> GpuMatvecRaw {
         "q3_k" => block_shim!(block_matvec_raw, Q3K),
         "q8_k" => sk::matvec_q8_k_packed_f32_usm_raw,
         "pq2_0" => sk::matvec_pq2_0_packed_f32_usm_raw,
+        "mxfp4g" => block_shim!(block_matvec_raw, Mxfp4G),
+        "nvfp4g" => block_shim!(block_matvec_raw, Nvfp4G),
+        "q2_0" => block_shim!(block_matvec_raw, Q2_0),
         _ => unreachable!("unknown dtype {name}"),
     }
 }
@@ -389,6 +417,9 @@ fn gpu_matvec_batched_for(name: &str) -> Option<GpuMatvecBatchedRaw> {
         "mxfp4" => sk::matvec_mxfp4_packed_f32_batched_usm_raw,
         "mxfp6" => sk::matvec_mxfp6_packed_f32_batched_usm_raw,
         "mxfp8" => sk::matvec_mxfp8_packed_f32_batched_usm_raw,
+        "mxfp4g" => block_shim!(block_batched_raw, Mxfp4G),
+        "nvfp4g" => block_shim!(block_batched_raw, Nvfp4G),
+        "q2_0" => block_shim!(block_batched_raw, Q2_0),
         _ => return None,
     })
 }
@@ -414,6 +445,9 @@ fn gpu_fused_for(name: &str) -> Option<GpuFusedRaw> {
         "q5_1" => block_shim!(block_fused_raw, Q5_1),
         "q2_k" => block_shim!(block_fused_raw, Q2K),
         "q3_k" => block_shim!(block_fused_raw, Q3K),
+        "mxfp4g" => block_shim!(block_fused_raw, Mxfp4G),
+        "nvfp4g" => block_shim!(block_fused_raw, Nvfp4G),
+        "q2_0" => block_shim!(block_fused_raw, Q2_0),
         _ => return None,
     })
 }
@@ -474,7 +508,7 @@ fn probe_names() -> Vec<String> {
     // IQ1_M): graded per format, so a format takes int8 in the block only where its own
     // GEMM matched the fair W8A8 reference AND beat the f32 tiled GEMM. Backs
     // `accel::sycl_prefill_w8a8_codes`.
-    for l in LAYOUTS {
+    for l in sycl_layouts() {
         if sycl_block_w8_code(l.name).is_some() {
             v.push(format!("gemm:w8a8_sycl:{}", l.name));
         }
@@ -484,7 +518,7 @@ fn probe_names() -> Vec<String> {
     // faster than the f32 lanes at two decode shapes. Backs
     // `accel::sycl_decode_w8a8_codes` (the decode block, the hybrid forward's single rows,
     // the per-op single-row dispatch).
-    for l in LAYOUTS {
+    for l in sycl_layouts() {
         if sycl_block_code(l.name).is_some() {
             v.push(format!("matvec:w8a8_sycl:{}", l.name));
         }
@@ -523,19 +557,19 @@ fn probe_names() -> Vec<String> {
     // The SYCL hybrid (qwen35) device forward's own kernels vs a CPU reference of the host
     // forward's arithmetic. Banks `hyb:dev_sycl`.
     v.push(rustllama_tuner::VERDICT_HYB_DEV_SYCL.to_string());
-    for l in LAYOUTS {
+    for l in sycl_layouts() {
         v.push(format!("matvec:{}", l.name));
     }
     // Batched (prefill) packed matvecs: the N>1 twin of the matvec probes
     // above. The single-row probes never touch these kernels, so this is
     // their only parity coverage. Only formats with a batched kernel
     // (`gpu_matvec_batched_for`) are listed; the rest fall to CPU on prefill.
-    for l in LAYOUTS {
+    for l in sycl_layouts() {
         if gpu_matvec_batched_for(l.name).is_some() {
             v.push(format!("matvecb:{}", l.name));
         }
     }
-    for l in LAYOUTS {
+    for l in sycl_layouts() {
         // Only the formats with a fused gate/up kernel (`gpu_fused_for`); the
         // rest (PTQ1_0, Q4_0, the legacy/K-quant/PQ/MXFP formats) have no fused
         // kernel — their FFN dispatch uses two separate single-row matvecs.
@@ -548,7 +582,7 @@ fn probe_names() -> Vec<String> {
     // separate ≡ CPU. `accel::moe_gate_up_fused_enabled` ANDs this with the bare
     // `fused:` parity above, so the generic-GEMM pass alone can't re-enable the
     // 2026-09-06 incident path. Adjacent to `fused:` so both bank together.
-    for l in LAYOUTS {
+    for l in sycl_layouts() {
         if gpu_fused_for(l.name).is_some() {
             v.push(format!("moe:gate_up_coherent:{}", l.name));
         }
@@ -1535,7 +1569,7 @@ fn probe_xmx(stream: &sk::SyclStream, name: &str, started: Instant) {
 }
 
 fn probe_matvec(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
-    let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+    let layout = layout_of(dtype);
     let x = gen_x(MV_K, 42);
     let Some((w, cpu_out)) = finite_ref(layout, cpu_matvec_for(dtype), &x) else {
         emit(name, "SKIP", "no-finite-reference");
@@ -1598,25 +1632,9 @@ const MV_N: usize = 16;
 /// format whose int8 prefill GEMM is graded per format — every block format past Q4_K /
 /// Q8_0 / Q6_K.
 fn sycl_block_w8_code(dtype: &str) -> Option<i32> {
-    Some(match dtype {
-        "q4_0" => 3,
-        "q4_1" => 4,
-        "q5_0" => 5,
-        "q5_1" => 6,
-        "iq4_nl" => 7,
-        "iq4_xs" => 8,
-        "q5_k" => 9,
-        "q3_k" => 10,
-        "q2_k" => 11,
-        "iq3_s" => 12,
-        "iq3_xxs" => 13,
-        "iq2_xxs" => 14,
-        "iq2_xs" => 15,
-        "iq2_s" => 16,
-        "iq1_s" => 17,
-        "iq1_m" => 18,
-        _ => return None,
-    })
+    sycl_block_code(dtype)
+        .map(|f| f.code())
+        .filter(|&c| c >= sk::BlockFmt::Q4_0.code())
 }
 
 /// Every GGUF block format's code (`sk::BlockFmt`), for the generic block FFIs.
@@ -1636,10 +1654,7 @@ fn sycl_block_code(dtype: &str) -> Option<sk::BlockFmt> {
 /// SLOW (verdict off) unless the int8 form is at least 3% faster summed AND no shape is
 /// more than 2% slower.
 fn probe_block_mv_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
-    let (Some(fmt), Some(layout)) = (
-        sycl_block_code(dtype),
-        LAYOUTS.iter().find(|l| l.name == dtype),
-    ) else {
+    let (Some(fmt), Some(layout)) = (sycl_block_code(dtype), layout_find(dtype)) else {
         emit(name, "SKIP", "not-a-block-format");
         return;
     };
@@ -1832,10 +1847,7 @@ fn probe_block_mv_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, started
 /// SLOW (verdict off) unless it is faster.
 fn probe_block_gemm_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
     const N: usize = 128;
-    let (Some(code), Some(layout)) = (
-        sycl_block_w8_code(dtype),
-        LAYOUTS.iter().find(|l| l.name == dtype),
-    ) else {
+    let (Some(code), Some(layout)) = (sycl_block_w8_code(dtype), layout_find(dtype)) else {
         emit(name, "SKIP", "no-int8-form");
         return;
     };
@@ -1948,7 +1960,7 @@ fn probe_block_gemm_w8a8(stream: &sk::SyclStream, name: &str, dtype: &str, start
 /// The single-row `probe_matvec` never touches the batched kernels, so this is
 /// their only parity check.
 fn probe_matvec_batched(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
-    let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+    let layout = layout_of(dtype);
     let Some(gpu) = gpu_matvec_batched_for(dtype) else {
         emit(name, "SKIP", "no-batched-kernel");
         return;
@@ -3668,7 +3680,7 @@ fn probe_fused(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instan
         "smfold" => return probe_smfold(stream, name, started),
         _ => {}
     }
-    let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+    let layout = layout_of(dtype);
     let x = gen_x(MV_K, 43);
     let cpu = cpu_matvec_for(dtype);
     let Some((wg, cpu_gate)) = finite_ref(layout, cpu, &x) else {
@@ -3753,7 +3765,7 @@ fn probe_fused(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instan
 /// which is the correct fail-closed verdict for a device/shape where fusing
 /// diverges, the 2026-09-06 failure mode the bare `fused:` GEMM probe misses.
 fn probe_moe_gate_up_coherent(stream: &sk::SyclStream, name: &str, dtype: &str, started: Instant) {
-    let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+    let layout = layout_of(dtype);
     let cpu = cpu_matvec_for(dtype);
     let Some(gpu_fused) = gpu_fused_for(dtype) else {
         emit(name, "SKIP", "no-fused-kernel");
@@ -9846,7 +9858,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         "q5_1", "q2_k", "q3_k", "q8_k", "pq2_0",
     ] {
         let name = format!("matvec:{dtype}");
-        let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+        let layout = layout_of(dtype);
         let x = gen_x(MV_K, 42);
         let Some((w, cpu_out)) = finite_ref(layout, cpu_matvec_for(dtype), &x) else {
             cu_emit(&name, "SKIP", "no-finite-reference");
@@ -10892,7 +10904,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         "q5_1", "q2_k", "q3_k", "q8_k", "pq2_0",
     ] {
         let name = format!("matvecb:{dtype}");
-        let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+        let layout = layout_of(dtype);
         let cpu = cpu_matvec_for(dtype);
         let x = gen_x(MV_N * MV_K, 42);
         // Pick a weight whose row-0 CPU output is finite, then run the CPU
@@ -10999,7 +11011,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         "iq2_s", "iq3_xxs", "iq3_s", "ptq1_0",
     ] {
         let name = format!("fused:{dtype}");
-        let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+        let layout = layout_of(dtype);
         let x = gen_x(MV_K, 44);
         let cpu = cpu_matvec_for(dtype);
         let Some((wg, cpu_g)) = finite_ref(layout, cpu, &x) else {
@@ -11091,7 +11103,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         "iq2_s", "iq3_xxs", "iq3_s", "ptq1_0",
     ] {
         let name = format!("moe:gate_up_coherent:{dtype}");
-        let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+        let layout = layout_of(dtype);
         let cpu = cpu_matvec_for(dtype);
         let mut worst_cos_cpu = 1.0f64;
         let mut worst_rel_cpu = 0.0f64;
@@ -18786,7 +18798,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     ] {
         const D: usize = 512; // d_model == d_ff; divisible by both 256 and 32
         const NP: usize = 4; // routed experts
-        let layout = LAYOUTS.iter().find(|l| l.name == dtype).expect("layout");
+        let layout = layout_of(dtype);
         let cpu_mv = cpu_matvec_for(dtype);
         let x = gen_x(D, 0x00A1_1CE5);
         let weights: [f32; NP] = [0.9, 0.05, 0.03, 0.02];
@@ -21706,6 +21718,98 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             }
         }
 
+        // attn:prefill_tiled — the tiled flash prefill (head widths 64 / 128) at shapes the
+        // small probe above never reaches: several 32-key tiles and 32-row blocks, a GQA
+        // group of 3 (pad rows), MHA, and a group of 16 (one head a block), each with no
+        // window, a window that cuts through tiles, and a soft-cap.
+        {
+            let shapes: [(usize, usize, usize); 3] = [(6, 2, 128), (4, 4, 64), (16, 1, 128)];
+            let (max_ctx, kv_base, n_new) = (192usize, 37usize, 75usize);
+            let cases: [(u32, f32); 3] = [(0, 0.0), (20, 0.0), (0, 30.0)];
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let mut err: Option<String> = None;
+            'shapes: for (si, &(n_heads, n_kv_heads, head_dim)) in shapes.iter().enumerate() {
+                let seed = 101 + si as u32 * 10;
+                let qp = gen_x(n_new * n_heads * head_dim, seed);
+                let kc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 1);
+                let vc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 2);
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    mk_upload_f32(&fs, &qp),
+                    mk_upload_f32(&fs, &kc),
+                    mk_upload_f32(&fs, &vc),
+                    mk::MlxDeviceBuffer::alloc(&fs, n_new * n_heads * head_dim * 4),
+                ) else {
+                    err = Some("alloc".into());
+                    break;
+                };
+                for (window, softcap) in cases {
+                    let mut cpu_p = vec![0f32; n_new * n_heads * head_dim];
+                    k::gqa_attention_flash_prefill_capped_windowed(
+                        &qp,
+                        &kc,
+                        &vc,
+                        &mut cpu_p,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_base,
+                        n_new,
+                        window as usize,
+                        softcap,
+                    );
+                    // SAFETY: q/out [n_new*n_heads*head_dim], k/v caches device f32.
+                    let res = unsafe {
+                        mk::flash_attn_prefill_f32(
+                            &fs,
+                            qb.as_ptr() as *const f32,
+                            kb.as_ptr() as *const f32,
+                            vb.as_ptr() as *const f32,
+                            ob.as_mut_ptr() as *mut f32,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            kv_base,
+                            n_new,
+                            window as i32,
+                            softcap,
+                        )
+                    };
+                    if let Err(e) = res {
+                        err = Some(format!("{e:?}"));
+                        break 'shapes;
+                    }
+                    let (cos, max_rel) =
+                        compare(&mk_download_f32(&ob, n_new * n_heads * head_dim), &cpu_p);
+                    worst_cos = worst_cos.min(cos);
+                    worst_rel = worst_rel.max(max_rel);
+                }
+            }
+            match err {
+                Some(e) => {
+                    cu_emit("attn:prefill_tiled", "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    let key: &'static str = if worst_cos > 0.999 && worst_rel < 0.02 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        "attn:prefill_tiled",
+                        key,
+                        &format!(
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa3/mha/gqa16 x \
+                             pass+swa20+cap30)"
+                        ),
+                    );
+                }
+            }
+        }
+
         // ---- Quantized-KV FlashAttention decode + prefill ----
         // Metal twins of the CUDA quant-KV flash probes, with the IDENTICAL
         // SAME-QUANT reference: quantize K/V to each format's block layout,
@@ -22709,6 +22813,8 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 window as i32,
                                 softcap,
                                 il,
+                                false,
+                                false,
                             )
                         };
                         mk::set_fast_mask(saved_mask);
@@ -22716,7 +22822,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                             // `ffn_ran` must be true — dispatchable Q4_K FFN weights are
                             // supplied. Grade the residual DELTA so the shared input
                             // residual can't mask a miscompute.
-                            Ok((true, ffn_ran)) => {
+                            Ok((true, ffn_ran, _)) => {
                                 if !ffn_ran {
                                     early = Some(("MISCOMPUTE", "ffn-leg-did-not-run".to_string()));
                                     break;
@@ -22735,7 +22841,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 worst_cos = worst_cos.min(cos);
                                 worst_rel = worst_rel.max(max_rel);
                             }
-                            Ok((false, _)) => {
+                            Ok((false, _, _)) => {
                                 early = Some(("SKIP", "block-declined".to_string()));
                                 break;
                             }
@@ -22743,6 +22849,128 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 early = Some(("KERNEL_ERR", format!("{e:?}")));
                                 break;
                             }
+                        }
+                    }
+                    // CHAIN: two layers encoded into one open command buffer and drained
+                    // once must be the bits of the same two layers committed one by one —
+                    // the residual carried in the chain buffer, each layer's K / V row
+                    // left in the mirror (read back from it) instead of copied out.
+                    if early.is_none() {
+                        let (kp, vp) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
+                        let mut hn2 = vec![0f32; D_MODEL];
+                        let mut blk = |h: &mut [f32],
+                                       kr: &mut [f32],
+                                       vr: &mut [f32],
+                                       cin: bool,
+                                       cout: bool| {
+                            // SAFETY: as the graded runs above; `h` / `kr` / `vr` / `hn2`
+                            // are sized to the dims, `kp` / `vp` the live mirrors.
+                            unsafe {
+                                mk::decode_attn_block_f32(
+                                    &fs,
+                                    bwq.as_ptr(),
+                                    fmts[0].1,
+                                    bwk.as_ptr(),
+                                    fmts[1].1,
+                                    bwv.as_ptr(),
+                                    fmts[2].1,
+                                    bwo.as_ptr(),
+                                    fmts[3].1,
+                                    Some((
+                                        bwg.as_ptr(),
+                                        fmts[4].1,
+                                        bwu.as_ptr(),
+                                        fmts[5].1,
+                                        bwd.as_ptr(),
+                                        fmts[6].1,
+                                        D_FF as u32,
+                                    )),
+                                    attn_norm.as_ptr(),
+                                    ffn_norm.as_ptr(),
+                                    inv_freq.as_ptr(),
+                                    if qwen {
+                                        q_hn.as_ptr()
+                                    } else {
+                                        std::ptr::null()
+                                    },
+                                    if qwen {
+                                        k_hn.as_ptr()
+                                    } else {
+                                        std::ptr::null()
+                                    },
+                                    if qwen {
+                                        [b_q.as_ptr(), b_k.as_ptr(), b_v.as_ptr()]
+                                    } else {
+                                        [std::ptr::null(); 3]
+                                    },
+                                    h.as_mut_ptr(),
+                                    hn2.as_mut_ptr(),
+                                    kr.as_mut_ptr(),
+                                    vr.as_mut_ptr(),
+                                    kp,
+                                    vp,
+                                    N_HEADS as u32,
+                                    N_KV as u32,
+                                    HEAD_DIM as u32,
+                                    D_MODEL as u32,
+                                    POS as u32,
+                                    MAX_CTX as u32,
+                                    kv_len as u32,
+                                    EPS,
+                                    0,
+                                    0.0,
+                                    il,
+                                    cin,
+                                    cout,
+                                )
+                            }
+                        };
+                        let (mut h_a, mut ka, mut va) =
+                            (hidden0.clone(), vec![0f32; d_kv], vec![0f32; d_kv]);
+                        let r1 = blk(&mut h_a, &mut ka, &mut va, false, false);
+                        let r2 = blk(&mut h_a, &mut ka, &mut va, false, false);
+                        let (mut h_b, mut kb, mut vb) =
+                            (hidden0.clone(), vec![0f32; d_kv], vec![0f32; d_kv]);
+                        let r3 = blk(&mut h_b, &mut kb, &mut vb, false, true);
+                        let r4 = blk(&mut h_b, &mut kb, &mut vb, true, true);
+                        // SAFETY: nothing else uses `fs`; `h_b` is D_MODEL floats.
+                        let dr = unsafe { mk::decode_block_drain(&fs, Some(&mut h_b)) };
+                        // The second layer's K / V row, out of the (host-visible) mirrors.
+                        let row = |p: *mut std::ffi::c_void| -> Vec<f32> {
+                            let p = p as *const f32;
+                            (0..N_KV)
+                                .flat_map(|h| {
+                                    // SAFETY: the mirrors hold N_KV x MAX_CTX x HEAD_DIM
+                                    // floats in shared memory; the drain waited for them.
+                                    unsafe {
+                                        std::slice::from_raw_parts(
+                                            p.add((h * MAX_CTX + POS) * HEAD_DIM),
+                                            HEAD_DIM,
+                                        )
+                                    }
+                                    .to_vec()
+                                })
+                                .collect()
+                        };
+                        let bits = |a: &[f32], b: &[f32]| {
+                            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+                        };
+                        let took = matches!(r1, Ok((true, true, false)))
+                            && matches!(r2, Ok((true, true, false)))
+                            && matches!(r3, Ok((true, true, true)))
+                            && matches!(r4, Ok((true, true, true)))
+                            && dr.is_ok();
+                        if !took {
+                            early = Some((
+                                "MISCOMPUTE",
+                                format!("chain-not-taken {r1:?} {r2:?} {r3:?} {r4:?} {dr:?}"),
+                            ));
+                        } else if !bits(&h_a, &h_b) || !bits(&ka, &row(kp)) || !bits(&va, &row(vp))
+                        {
+                            early = Some((
+                                "MISCOMPUTE",
+                                "chain-not-bit-identical (hidden or mirror K/V)".to_string(),
+                            ));
                         }
                     }
                 } else {
@@ -22768,11 +22996,399 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         &format!(
                             "cos={worst_cos:.6} max_rel={worst_rel:.4} \
                                  (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen variants, base + \
-                                 fast matvecs)"
+                                 fast matvecs; chain_exact)"
                         ),
                     );
                 }
             }
+        }
+
+        // `attn:dev_prefill_block_mlx`: the prefill block over a 40-row chunk after 5 seeded
+        // history rows — the residual delta of the whole dense layer vs the CPU reference
+        // (the same op sequence a row at a time, f32), the chunk's K / V rows in the mirrors,
+        // and two layers with the residual kept on the device (`keep_hidden` /
+        // `hidden_resident`) bit-identical to two with host round trips. Llama-style
+        // (interleaved RoPE, Q4_K) and Qwen-style (head norms, biases, mixed formats), no
+        // window / a window cutting the chunk / a soft-cap, on the base kernels and with the
+        // fast GEMMs allowed.
+        {
+            const HD: usize = 128;
+            const NH: usize = 8;
+            const NKV: usize = 2;
+            const DM: usize = 1024;
+            const DFF: usize = 2048;
+            const MAX_CTX: usize = 96;
+            const BASE: usize = 5;
+            const N: usize = 40;
+            const WIN: u32 = 16;
+            const EPS: f32 = 1e-5;
+            const THETA: f32 = 10000.0;
+            let name = rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX;
+            let d_q = NH * HD;
+            let d_kv = NKV * HD;
+            let half = HD / 2;
+            // The residual is graded by `scale_err` (worst |error| over the largest reference
+            // magnitude): over 40960 elements `compare`'s per-element max_rel is decided by
+            // whichever reference lands near zero (0.41 at |c| < 1e-3 on an M4, cos 1.000000).
+            let (mut worst_cos, mut worst_rel, mut worst_kv) = (1.0f64, 0.0f64, 1.0f64);
+            let mut early: Option<(&'static str, String)> = None;
+            let saved_mask = mk::fast_mask();
+            let fast_gemm = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_gemm_bit(i));
+            'variants: for variant in 0..2u32 {
+                let qwen = variant == 1;
+                let fmts: [(&str, i32); 7] = if qwen {
+                    [
+                        ("q4_k", 0),
+                        ("q4_0", 3),
+                        ("q6_k", 2),
+                        ("q4_k", 0),
+                        ("q4_k", 0),
+                        ("q8_0", 1),
+                        ("q6_k", 2),
+                    ]
+                } else {
+                    [("q4_k", 0); 7]
+                };
+                let lay = |i: usize| {
+                    LAYOUTS
+                        .iter()
+                        .find(|l| l.name == fmts[i].0)
+                        .expect("prefill block probe layout")
+                };
+                let mv = |i: usize| cpu_matvec_for(fmts[i].0);
+                let sd = 0x5000_0000u32 ^ (variant << 16);
+                let wq = gen_quant_bytes(lay(0), d_q, DM, 0x1111 ^ sd);
+                let wk = gen_quant_bytes(lay(1), d_kv, DM, 0x2222 ^ sd);
+                let wv = gen_quant_bytes(lay(2), d_kv, DM, 0x3333 ^ sd);
+                let wo = gen_quant_bytes(lay(3), DM, d_q, 0x4444 ^ sd);
+                let wgate = gen_quant_bytes(lay(4), DFF, DM, 0x5555 ^ sd);
+                let wup = gen_quant_bytes(lay(5), DFF, DM, 0x6666 ^ sd);
+                let wdown = gen_quant_bytes(lay(6), DM, DFF, 0x7777 ^ sd);
+                let mut rng = XorShift(0x0BAD_5EED ^ variant);
+                let hidden0: Vec<f32> = (0..N * DM).map(|_| rng.f32_pm(0.6)).collect();
+                let attn_norm: Vec<f32> = (0..DM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+                let ffn_norm: Vec<f32> = (0..DM).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+                let inv_freq: Vec<f32> = (0..half)
+                    .map(|j| 1.0f32 / THETA.powf(2.0 * j as f32 / HD as f32))
+                    .collect();
+                let q_hn: Vec<f32> = (0..HD).map(|_| 0.8 + rng.f32_pm(0.3)).collect();
+                let k_hn: Vec<f32> = (0..HD).map(|_| 0.8 + rng.f32_pm(0.3)).collect();
+                let b_q: Vec<f32> = (0..d_q).map(|_| rng.f32_pm(0.3)).collect();
+                let b_k: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+                let b_v: Vec<f32> = (0..d_kv).map(|_| rng.f32_pm(0.3)).collect();
+                let mirror_elems = NKV * MAX_CTX * HD;
+                let mut k_hist = vec![0f32; mirror_elems];
+                let mut v_hist = vec![0f32; mirror_elems];
+                for h in 0..NKV {
+                    for t in 0..BASE {
+                        for e in 0..HD {
+                            let idx = (h * MAX_CTX + t) * HD + e;
+                            k_hist[idx] = rng.f32_pm(0.6);
+                            v_hist[idx] = rng.f32_pm(0.6);
+                        }
+                    }
+                }
+                // ---- CPU reference up to the attention (case-independent) ----
+                let mut q_all = vec![0f32; N * d_q];
+                let mut kcache = k_hist.clone();
+                let mut vcache = v_hist.clone();
+                let mut k_rows = vec![0f32; N * d_kv];
+                let mut v_rows = vec![0f32; N * d_kv];
+                for r in 0..N {
+                    let pos = BASE + r;
+                    let mut hn = vec![0f32; DM];
+                    k::rmsnorm_f32_row(&hidden0[r * DM..(r + 1) * DM], &attn_norm, &mut hn, EPS);
+                    let mut q = vec![0f32; d_q];
+                    let mut kr = vec![0f32; d_kv];
+                    let mut vr = vec![0f32; d_kv];
+                    mv(0)(&wq, &hn, &mut q, d_q, DM);
+                    mv(1)(&wk, &hn, &mut kr, d_kv, DM);
+                    mv(2)(&wv, &hn, &mut vr, d_kv, DM);
+                    if qwen {
+                        for (row, b) in [(&mut q, &b_q), (&mut kr, &b_k), (&mut vr, &b_v)] {
+                            for (x, y) in row.iter_mut().zip(b.iter()) {
+                                *x += y;
+                            }
+                        }
+                        let mut tmp = vec![0f32; HD];
+                        for (row, w, nh) in [(&mut q, &q_hn, NH), (&mut kr, &k_hn, NKV)] {
+                            for h in 0..nh {
+                                let sl = &mut row[h * HD..(h + 1) * HD];
+                                k::rmsnorm_f32_row(sl, w, &mut tmp, EPS);
+                                sl.copy_from_slice(&tmp);
+                            }
+                        }
+                    }
+                    for (row, nh) in [(&mut q, NH), (&mut kr, NKV)] {
+                        for h in 0..nh {
+                            let b0 = h * HD;
+                            for j in 0..half {
+                                let (sn, cs) = (pos as f32 * inv_freq[j]).sin_cos();
+                                let x0 = row[b0 + j];
+                                let x1 = row[b0 + j + half];
+                                row[b0 + j] = x0 * cs - x1 * sn;
+                                row[b0 + j + half] = x0 * sn + x1 * cs;
+                            }
+                        }
+                    }
+                    q_all[r * d_q..(r + 1) * d_q].copy_from_slice(&q);
+                    k_rows[r * d_kv..(r + 1) * d_kv].copy_from_slice(&kr);
+                    v_rows[r * d_kv..(r + 1) * d_kv].copy_from_slice(&vr);
+                    for h in 0..NKV {
+                        let at = (h * MAX_CTX + pos) * HD;
+                        kcache[at..at + HD].copy_from_slice(&kr[h * HD..(h + 1) * HD]);
+                        vcache[at..at + HD].copy_from_slice(&vr[h * HD..(h + 1) * HD]);
+                    }
+                }
+                // The llama-style layer in its stored layout: q / k rows and the K history
+                // interleaved, rotated as such; the reference stays half-split (the residual
+                // is the same to float order; the K rows the same values, permuted).
+                let il = !qwen;
+                let il_rows = |w: &[u8], i: usize| {
+                    if il {
+                        let row = DM / lay(i).block_elems * lay(i).block_bytes;
+                        rope_il_perm(w, row, HD)
+                    } else {
+                        w.to_vec()
+                    }
+                };
+                let (
+                    Some(bwq),
+                    Some(bwk),
+                    Some(bwv),
+                    Some(bwo),
+                    Some(bwg),
+                    Some(bwu),
+                    Some(bwd),
+                    Some(mut kmir),
+                    Some(mut vmir),
+                ) = (
+                    mk::MlxDeviceBuffer::from_host(&fs, &il_rows(&wq, 0)),
+                    mk::MlxDeviceBuffer::from_host(&fs, &il_rows(&wk, 1)),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wv),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wo),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wgate),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wup),
+                    mk::MlxDeviceBuffer::from_host(&fs, &wdown),
+                    mk_upload_f32(
+                        &fs,
+                        &if il {
+                            rope_il_perm(&k_hist, 1, HD)
+                        } else {
+                            k_hist.clone()
+                        },
+                    ),
+                    mk_upload_f32(&fs, &v_hist),
+                )
+                else {
+                    early = Some(("SKIP", "device-alloc-failed".to_string()));
+                    break;
+                };
+                let pw = |b: &mk::MlxDeviceBuffer<'_>, i: usize| mk::PrefillWeight {
+                    ptr: b.as_ptr(),
+                    code: fmts[i].1,
+                };
+                let weights = mk::PrefillWeights {
+                    q: pw(&bwq, 0),
+                    k: pw(&bwk, 1),
+                    v: pw(&bwv, 2),
+                    o: pw(&bwo, 3),
+                    gate: pw(&bwg, 4),
+                    up: pw(&bwu, 5),
+                    down: pw(&bwd, 6),
+                    d_ff: DFF as u32,
+                };
+                let opt = |v: &Vec<f32>| if qwen { v.as_ptr() } else { std::ptr::null() };
+                let norms = mk::PrefillNorms {
+                    attn_norm: attn_norm.as_ptr(),
+                    ffn_norm: ffn_norm.as_ptr(),
+                    inv_freq: inv_freq.as_ptr(),
+                    q_norm: opt(&q_hn),
+                    k_norm: opt(&k_hn),
+                    bias: [opt(&b_q), opt(&b_k), opt(&b_v)],
+                };
+                let shape = |window: u32, softcap: f32| mk::PrefillShape {
+                    n_heads: NH as u32,
+                    n_kv_heads: NKV as u32,
+                    head_dim: HD as u32,
+                    d_model: DM as u32,
+                    kv_len_base: BASE as u32,
+                    n_new: N as u32,
+                    max_ctx: MAX_CTX as u32,
+                    rms_eps: EPS,
+                    window,
+                    softcap,
+                    rope_interleaved: il,
+                };
+                for mask in [0u32, fast_gemm] {
+                    for (window, softcap) in [(0u32, 0.0f32), (WIN, 0.0), (0, 50.0)] {
+                        // CPU reference: attention, then the rest of the layer a row at a time.
+                        let mut attn = vec![0f32; N * d_q];
+                        k::gqa_attention_flash_prefill_capped_windowed(
+                            &q_all,
+                            &kcache,
+                            &vcache,
+                            &mut attn,
+                            NH,
+                            NKV,
+                            HD,
+                            MAX_CTX,
+                            BASE,
+                            N,
+                            window as usize,
+                            softcap,
+                        );
+                        let mut hidden_ref = hidden0.clone();
+                        for r in 0..N {
+                            let h = &mut hidden_ref[r * DM..(r + 1) * DM];
+                            let mut o = vec![0f32; DM];
+                            mv(3)(&wo, &attn[r * d_q..(r + 1) * d_q], &mut o, DM, d_q);
+                            for (x, y) in h.iter_mut().zip(&o) {
+                                *x += y;
+                            }
+                            let mut hn2 = vec![0f32; DM];
+                            k::rmsnorm_f32_row(h, &ffn_norm, &mut hn2, EPS);
+                            let mut g = vec![0f32; DFF];
+                            let mut u = vec![0f32; DFF];
+                            mv(4)(&wgate, &hn2, &mut g, DFF, DM);
+                            mv(5)(&wup, &hn2, &mut u, DFF, DM);
+                            let mut act = vec![0f32; DFF];
+                            k::silu_mul_f32(&g, &u, &mut act);
+                            let mut dn = vec![0f32; DM];
+                            mv(6)(&wdown, &act, &mut dn, DM, DFF);
+                            for (x, y) in h.iter_mut().zip(&dn) {
+                                *x += y;
+                            }
+                        }
+                        let mut hidden_dev = hidden0.clone();
+                        mk::set_fast_mask(mask);
+                        // SAFETY: the weights / mirrors are live device buffers on `fs` of
+                        // the shapes above; the norms and `hidden_dev` are host vectors of
+                        // the documented lengths; the call waits before returning.
+                        let r = unsafe {
+                            mk::prefill_block_f32(
+                                &fs,
+                                &weights,
+                                &norms,
+                                hidden_dev.as_mut_ptr(),
+                                kmir.as_mut_ptr(),
+                                vmir.as_mut_ptr(),
+                                shape(window, softcap),
+                                false,
+                                false,
+                            )
+                        };
+                        mk::set_fast_mask(saved_mask);
+                        match r {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                early = Some(("SKIP", "block-declined".to_string()));
+                                break 'variants;
+                            }
+                            Err(e) => {
+                                early = Some(("KERNEL_ERR", format!("{e:?}")));
+                                break 'variants;
+                            }
+                        }
+                        let delta = |h: &[f32]| -> Vec<f32> {
+                            h.iter().zip(&hidden0).map(|(a, b)| a - b).collect()
+                        };
+                        let (gd, cd) = (delta(&hidden_dev), delta(&hidden_ref));
+                        worst_cos = worst_cos.min(compare(&gd, &cd).0);
+                        worst_rel = worst_rel.max(scale_err(&gd, &cd));
+                        // The chunk's K / V rows, out of the mirrors, row-major like the
+                        // reference's (K back to half-split order where interleaved).
+                        let km = mk_download_f32(&kmir, mirror_elems);
+                        let vm = mk_download_f32(&vmir, mirror_elems);
+                        let gather = |m: &[f32]| -> Vec<f32> {
+                            (0..N)
+                                .flat_map(|r| {
+                                    (0..NKV).flat_map(move |h| {
+                                        let at = (h * MAX_CTX + BASE + r) * HD;
+                                        m[at..at + HD].to_vec()
+                                    })
+                                })
+                                .collect()
+                        };
+                        let k_ref = if il {
+                            rope_il_perm(&k_rows, 1, HD)
+                        } else {
+                            k_rows.clone()
+                        };
+                        worst_kv = worst_kv
+                            .min(compare(&gather(&km), &k_ref).0)
+                            .min(compare(&gather(&vm), &v_rows).0);
+                    }
+                }
+                // Kept residual: two layers with `keep_hidden` / `hidden_resident` must be the
+                // bits of the same two with the residual copied out and back in.
+                let run = |h: &mut Vec<f32>,
+                           resident: bool,
+                           keep: bool,
+                           km: *mut std::ffi::c_void,
+                           vm: *mut std::ffi::c_void| {
+                    // SAFETY: as the graded runs above.
+                    unsafe {
+                        mk::prefill_block_f32(
+                            &fs,
+                            &weights,
+                            &norms,
+                            h.as_mut_ptr(),
+                            km,
+                            vm,
+                            shape(0, 0.0),
+                            resident,
+                            keep,
+                        )
+                    }
+                };
+                let (kp, vp) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
+                let mut h_a = hidden0.clone();
+                let r1 = run(&mut h_a, false, false, kp, vp);
+                let r2 = run(&mut h_a, false, false, kp, vp);
+                let mut h_b = hidden0.clone();
+                let r3 = run(&mut h_b, false, true, kp, vp);
+                let r4 = run(&mut h_b, true, true, kp, vp);
+                // SAFETY: `fs` is this probe's own stream.
+                let fetched = unsafe { mk::prefill_block_fetch(&fs, &mut h_b) };
+                let took = [&r1, &r2, &r3, &r4].iter().all(|r| matches!(r, Ok(true))) && fetched;
+                if !took {
+                    early = Some((
+                        "MISCOMPUTE",
+                        format!("kept-residual-not-taken {r1:?} {r2:?} {r3:?} {r4:?} {fetched}"),
+                    ));
+                    break;
+                }
+                if !h_a
+                    .iter()
+                    .zip(&h_b)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+                {
+                    early = Some((
+                        "MISCOMPUTE",
+                        "kept residual not bit-identical to host round trips".to_string(),
+                    ));
+                    break;
+                }
+            }
+            mk::set_fast_mask(saved_mask);
+            let (key, detail): (&'static str, String) = match early {
+                Some(e) => e,
+                None => (
+                    if worst_cos > 0.9999 && worst_rel < 2e-3 && worst_kv > 0.9999 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    },
+                    format!(
+                        "cos={worst_cos:.6} scale_err={worst_rel:.1e} kv_cos={worst_kv:.6} \
+                         ({N} rows after {BASE}; pass+swa{WIN}+cap50 x llama (interleaved) / \
+                         qwen variants, base + fast GEMMs; kept residual bit-identical)"
+                    ),
+                ),
+            };
+            cu_emit(name, key, &detail);
+            *counts.entry(key).or_default() += 1;
         }
     }
 

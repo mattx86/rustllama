@@ -60,6 +60,8 @@
 #include <cmath>
 #include <new>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 
 // Flip on in Phase 1 (build.rs `-DRSL_MLX_HAVE_METAL=1`) once the Metal
 // shader library (`rsl_mlx.metal` → `.metallib`) + mlx-c link are wired.
@@ -98,6 +100,23 @@ struct rsl_mlx_stream {
     // outside one): its ops encode into them, one commit and wait a forward.
     id<MTLCommandBuffer> hyb_cb;           // strong
     id<MTLComputeCommandEncoder> hyb_enc;  // strong
+    // The decode block's CHAIN (rsl_mlx_decode_attn_block_f32 chain_out .. the next
+    // rsl_mlx_decode_block_drain; nil outside one): consecutive dense layers encode into
+    // one open command buffer, the residual living in `chain_hid` between them.
+    id<MTLCommandBuffer> chain_cb;           // strong
+    id<MTLComputeCommandEncoder> chain_enc;  // strong
+    id<MTLBuffer> chain_hid;                 // strong; d_model floats, grown as needed
+    // A block that continued the chain committed it and the GPU reported an error: the
+    // next drain reports the chained layers lost (the residual in `chain_hid` is not
+    // this token's).
+    int chain_failed;
+    // The prefill block (rsl_mlx_prefill_block_f32): its activation slab and the chunk's
+    // residual [n_new][d_model], both grown as needed and kept between calls — the residual
+    // stays here between layers (`keep_hidden` / `hidden_resident`); `pf_hid_elems` is
+    // the element count it holds (0 = none).
+    id<MTLBuffer> pf_slab;  // strong
+    id<MTLBuffer> pf_hid;   // strong
+    size_t pf_hid_elems;
 };
 #endif
 
@@ -1457,6 +1476,73 @@ extern "C" int rsl_mlx_flash_attn_decode_paged_f32(rsl_mlx_stream *s, const floa
     (void)s;(void)q;(void)kv_pool;(void)block_table;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)layer_idx;(void)n_layers;(void)page_size;(void)kv_len;(void)window;(void)softcap; RSL_MLX_STUB_KERNEL
 #endif
 }
+#if RSL_MLX_HAVE_METAL
+// The causal f32 flash prefill's pipeline: the tiled kernel (rsl_mlx_flash_prefill_tiled_f32:
+// head widths 64 / 128, 16-byte-aligned operands; RUSTLLAMA_MLX_PREFILL_TILED=0 off) where it
+// builds and takes 128 threads (`*tiled`), else the simdgroup-a-(head, query) kernel.
+static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int head_dim,
+                                                         bool aligned, bool *tiled) {
+    static const bool tiled_off = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_TILED");
+        return e != nullptr && e[0] == '0';
+    }();
+    *tiled = false;
+    if (!tiled_off && aligned && (head_dim == 64 || head_dim == 128)) {
+        id<MTLComputePipelineState> p = mlx_pipeline(
+            dev, head_dim == 64 ? @"rsl_mlx_flash_prefill_tiled_f32_d64"
+                                : @"rsl_mlx_flash_prefill_tiled_f32_d128");
+        if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) {
+            *tiled = true;
+            return p;
+        }
+    }
+    return mlx_pipeline(dev, @"rsl_mlx_flash_attn_prefill_f32_kernel");
+}
+
+// Encode the causal flash prefill of `pso` (from mlx_flash_prefill_pso): q / out [n_new]
+// [n_heads][head_dim], K / V the f32 caches [n_kv][max_ctx][head_dim]. A tiled threadgroup is
+// 32 rows = hb heads of one kv group x 32 / hb positions (hb = the group size up to 8, else 1).
+static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
+    id<MTLComputePipelineState> pso, bool tiled, id<MTLBuffer> bq, size_t oq, id<MTLBuffer> bk,
+    size_t ok, id<MTLBuffer> bv, size_t ov, id<MTLBuffer> bo, size_t oo, int n_heads,
+    int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new, int window,
+    float softcap) {
+    const int nh = n_heads, nkv = n_kv_heads, hd = head_dim, mc = max_ctx, kb = kv_len_base;
+    const int nn = n_new, win = window;
+    const float sc = softcap;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:bq offset:oq atIndex:0];
+    [enc setBuffer:bk offset:ok atIndex:1];
+    [enc setBuffer:bv offset:ov atIndex:2];
+    [enc setBuffer:bo offset:oo atIndex:3];
+    [enc setBytes:&nh length:sizeof(int) atIndex:4];
+    [enc setBytes:&nkv length:sizeof(int) atIndex:5];
+    if (tiled) {
+        const int gqa = n_heads / n_kv_heads;
+        const int hbv = gqa <= 8 ? gqa : 1;
+        const int per = 32 / hbv;
+        [enc setBytes:&mc length:sizeof(int) atIndex:6];
+        [enc setBytes:&kb length:sizeof(int) atIndex:7];
+        [enc setBytes:&nn length:sizeof(int) atIndex:8];
+        [enc setBytes:&win length:sizeof(int) atIndex:9];
+        [enc setBytes:&sc length:sizeof(float) atIndex:10];
+        [enc setBytes:&hbv length:sizeof(int) atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n_kv_heads * (gqa / hbv)),
+                                              (NSUInteger)((n_new + per - 1) / per), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    [enc setBytes:&hd length:sizeof(int) atIndex:6];
+    [enc setBytes:&mc length:sizeof(int) atIndex:7];
+    [enc setBytes:&kb length:sizeof(int) atIndex:8];
+    [enc setBytes:&nn length:sizeof(int) atIndex:9];
+    [enc setBytes:&win length:sizeof(int) atIndex:10];
+    [enc setBytes:&sc length:sizeof(float) atIndex:11];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, (NSUInteger)n_new, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+#endif
+
 // `window` / `softcap` as above; see the CPU `gqa_attention_flash_prefill_capped_windowed`.
 extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
     const float *k, const float *v, float *out, int n_heads, int n_kv_heads,
@@ -1472,24 +1558,22 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
     id<MTLBuffer> bv = mlx_resolve(v, &ov);
     id<MTLBuffer> bo = mlx_resolve(out, &oo);
     if (bq == nil || bk == nil || bv == nil || bo == nil) { g_rsl_mlx_errors++; return -1; }
-    int nh = n_heads, nkv = n_kv_heads, hd = head_dim, mc = max_ctx, kb = kv_len_base, nn = n_new, win = window;
-    float sc = softcap;
-    MTLSize grid = MTLSizeMake((NSUInteger)n_heads, (NSUInteger)n_new, 1);
-    MTLSize tpg = MTLSizeMake(32, 1, 1);
-    return mlx_run(s, @"rsl_mlx_flash_attn_prefill_f32_kernel", grid, tpg, ^(id<MTLComputeCommandEncoder> enc) {
-        [enc setBuffer:bq offset:oq atIndex:0];
-        [enc setBuffer:bk offset:ok atIndex:1];
-        [enc setBuffer:bv offset:ov atIndex:2];
-        [enc setBuffer:bo offset:oo atIndex:3];
-        [enc setBytes:&nh length:sizeof(int) atIndex:4];
-        [enc setBytes:&nkv length:sizeof(int) atIndex:5];
-        [enc setBytes:&hd length:sizeof(int) atIndex:6];
-        [enc setBytes:&mc length:sizeof(int) atIndex:7];
-        [enc setBytes:&kb length:sizeof(int) atIndex:8];
-        [enc setBytes:&nn length:sizeof(int) atIndex:9];
-        [enc setBytes:&win length:sizeof(int) atIndex:10];
-        [enc setBytes:&sc length:sizeof(float) atIndex:11];
-    });
+    @autoreleasepool {
+        bool tiled = false;
+        id<MTLComputePipelineState> pso =
+            mlx_flash_prefill_pso(s->device, head_dim, ((oq | ok | ov | oo) & 15) == 0, &tiled);
+        if (pso == nil) return -1;  // error already latched
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        mlx_encode_flash_prefill_f32(enc, pso, tiled, bq, oq, bk, ok, bv, ov, bo, oo, n_heads,
+                                     n_kv_heads, head_dim, max_ctx, kv_len_base, n_new, window,
+                                     softcap);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return -1; }
+        return 0;
+    }
 #else
     (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new;(void)window;(void)softcap; RSL_MLX_STUB_KERNEL
 #endif
@@ -1900,10 +1984,18 @@ static NSString *mlxf_name(int fmt, bool gemm) {
         default: return nil;
     }
 }
+// The prefill GEMM's pipeline (64 rows x 32 tokens a threadgroup of 128 threads); nil where
+// it did not build or takes fewer threads.
+static id<MTLComputePipelineState> mlxf_gemm_pso(id<MTLDevice> dev, int fmt) {
+    id<MTLComputePipelineState> p = mlxf_pipeline(dev, mlxf_name(fmt, true));
+    return (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) ? p : nil;
+}
 // K multiple (super-block / block width) and weight-offset alignment the kernels load
 // with (Q4_K 4-byte words; the 210- / 34- / 18-byte blocks are 2-byte aligned only).
 static int mlxf_k_align(int fmt) { return fmt <= 1 ? 256 : 32; }
 static size_t mlxf_w_align(int fmt) { return fmt == 0 ? 4 : 2; }
+// Rows a fast decode-matvec threadgroup covers (rsl_mlx_fast.metal's MV_NSG * MV_R).
+static constexpr int kMlxfMvRows = 8;
 #endif
 
 static std::atomic<int> g_mlxf_mask{0};
@@ -1948,12 +2040,13 @@ extern "C" int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, co
     if (bw == nil || bx == nil || bo == nil) return 1;
     if ((ow % mlxf_w_align(fmt)) != 0 || (ox % 16) != 0 || (oo % 4) != 0) return 1;
     @autoreleasepool {
-        id<MTLComputePipelineState> pso = mlxf_pipeline(s->device, mlxf_name(fmt, gemm));
         const NSUInteger tpg = gemm ? 128 : 64;
+        id<MTLComputePipelineState> pso = gemm ? mlxf_gemm_pso(s->device, fmt)
+                                               : mlxf_pipeline(s->device, mlxf_name(fmt, false));
         if (pso == nil || pso.maxTotalThreadsPerThreadgroup < tpg) return 1;
         const int kk = K, mm = M, nn = N;
         const MTLSize grid = gemm ? MTLSizeMake((NSUInteger)((M + 63) / 64), (NSUInteger)((N + 31) / 32), 1)
-                                  : MTLSizeMake((NSUInteger)((M + 3) / 4), 1, 1);
+                                  : MTLSizeMake((NSUInteger)((M + kMlxfMvRows - 1) / kMlxfMvRows), 1, 1);
         id<MTLCommandBuffer> cb = [s->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
@@ -1990,6 +2083,176 @@ static id<MTLComputePipelineState> mlx_block_fast_pso(id<MTLDevice> dev, int cod
     return (pso != nil && pso.maxTotalThreadsPerThreadgroup >= 64) ? pso : nil;
 }
 
+// Encode y[N][M] = W x into `enc` — W a block-format weight (rsl_formats.h `code`) at (bw,
+// ow), x [N][K] at (bx, ox), y at (by, oy): one row the decode matvec (the fast kernel where
+// its mask bit is on and the offsets suit it), more the fast simdgroup GEMM where its bit is
+// on, else the base packed kernel over (M, N) threadgroups. false (nothing encoded) for a
+// format or K it does not take or a pipeline that did not build. The hybrid forward's mm and
+// the prefill block share it.
+static bool mlx_enc_mm(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev, int code,
+                       id<MTLBuffer> bw, size_t ow, id<MTLBuffer> bx, size_t ox,
+                       id<MTLBuffer> by, size_t oy, int M, int K, int N) {
+    if (enc == nil || M <= 0 || K <= 0 || N <= 0) return false;
+    int align = 0;
+    NSString *base = mlx_block_matvec_kernel(code, &align);
+    if (base == nil || align <= 0 || (K % align) != 0) return false;
+    const int fmt = code == RSL_FMT_Q4_K ? 0 : code == RSL_FMT_Q6_K ? 1
+                  : code == RSL_FMT_Q8_0 ? 2 : code == RSL_FMT_Q4_0 ? 3 : -1;
+    id<MTLComputePipelineState> pso = nil;
+    MTLSize grid = MTLSizeMake((NSUInteger)M, (NSUInteger)N, 1);
+    NSUInteger tpg = 32;
+    bool bind_n = true;
+    if (N == 1) {
+        id<MTLComputePipelineState> fast = mlx_block_fast_pso(dev, code, ow);
+        if (fast != nil && (ox % 16) == 0 && (oy % 4) == 0) {
+            pso = fast;
+            grid = MTLSizeMake((NSUInteger)((M + kMlxfMvRows - 1) / kMlxfMvRows), 1, 1);
+            tpg = 64;
+            bind_n = false;
+        }
+    } else if (fmt >= 0 && ((g_mlxf_mask.load() >> (8 + fmt)) & 1) != 0
+               && (K % mlxf_k_align(fmt)) == 0 && (ow % mlxf_w_align(fmt)) == 0
+               && (ox % 16) == 0 && (oy % 4) == 0) {
+        pso = mlxf_gemm_pso(dev, fmt);
+        if (pso != nil) {
+            grid = MTLSizeMake((NSUInteger)((M + 63) / 64), (NSUInteger)((N + 31) / 32), 1);
+            tpg = 128;
+        }
+    }
+    if (pso == nil) {
+        pso = mlx_pipeline(dev, base);
+        if (pso == nil || pso.maxTotalThreadsPerThreadgroup < 32) return false;
+    }
+    const int kk = K, mm = M, nn = N;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:bw offset:ow atIndex:0];
+    [enc setBuffer:bx offset:ox atIndex:1];
+    [enc setBuffer:by offset:oy atIndex:2];
+    [enc setBytes:&kk length:sizeof(int) atIndex:3];
+    [enc setBytes:&mm length:sizeof(int) atIndex:4];
+    if (bind_n) [enc setBytes:&nn length:sizeof(int) atIndex:5];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+    return true;
+}
+
+// RSL_MLX_PROF=1: the decode block's host wall and GPU time (cb.GPUStart/EndTime), summed
+// and printed to stderr every 256 calls. Diagnostic only.
+static bool mlx_prof_on() {
+    static const bool on = [] { const char *e = std::getenv("RSL_MLX_PROF"); return e && *e == '1'; }();
+    return on;
+}
+struct MlxProf { double host_s = 0, gpu_s = 0, enc_s = 0; long n = 0; };
+static void mlx_prof_add(MlxProf &p, const char *what, double host_s, double enc_s, double gpu_s) {
+    p.host_s += host_s; p.enc_s += enc_s; p.gpu_s += gpu_s;
+    if (++p.n % 256 == 0) {
+        std::fprintf(stderr, "[mlx-prof] %s: %ld calls, per call: wall %.1f us, encode %.1f us, gpu %.1f us\n",
+                     what, p.n, 1e6 * p.host_s / p.n, 1e6 * p.enc_s / p.n, 1e6 * p.gpu_s / p.n);
+    }
+}
+static double mlx_now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Split-KV flash decode (rsl_mlx_flash_decode_split_f32_d{64,128,256} + the combine):
+// most splits a call, and the floats of its partials scratch.
+static constexpr int kMlxFdMaxSplits = 32;
+static size_t mlx_fd_part_elems(int n_heads, int head_dim) {
+    return (size_t)n_heads * kMlxFdMaxSplits * (size_t)(head_dim + 2);
+}
+
+// Encode the decode attention over an F32 mirror [n_kv_heads, max_ctx, head_dim] into
+// `enc`: the split-KV GQA-shared kernel where the width has an instantiation (64 / 128 /
+// 256) and a group fits a threadgroup (<= 8 q heads a kv head), else the one-simdgroup-a-
+// head kernel. ~64 visible keys a split, at most kMlxFdMaxSplits; `part` holds
+// mlx_fd_part_elems floats. Returns false where a pipeline is missing (error latched).
+static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev,
+                                        id<MTLBuffer> bq, size_t oq, id<MTLBuffer> bk,
+                                        size_t ok, id<MTLBuffer> bv, size_t ov,
+                                        id<MTLBuffer> bo, size_t oo, id<MTLBuffer> bp,
+                                        size_t op, int n_heads, int n_kv_heads, int head_dim,
+                                        int max_ctx, int kv_len, int window, float softcap,
+                                        bool concurrent) {
+    const int n_gqa = n_heads / n_kv_heads;
+    NSString *name = head_dim == 64    ? @"rsl_mlx_flash_decode_split_f32_d64"
+                     : head_dim == 128 ? @"rsl_mlx_flash_decode_split_f32_d128"
+                     : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
+                                       : nil;
+    static const bool split_off = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT");
+        return e && *e == '0';
+    }();
+    if (name != nil && n_gqa <= 8 && bp != nil && !split_off) {
+        id<MTLComputePipelineState> pso = mlx_pipeline(dev, name);
+        id<MTLComputePipelineState> comb =
+            mlx_pipeline(dev, @"rsl_mlx_flash_decode_combine_f32_kernel");
+        if (pso == nil || comb == nil) return false;
+        const int t_lo = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
+        const int len = kv_len - t_lo;
+        int n_splits = (len + 63) / 64;
+        n_splits = n_splits < 1 ? 1 : n_splits > kMlxFdMaxSplits ? kMlxFdMaxSplits : n_splits;
+        int chunk = (len + n_splits - 1) / n_splits;
+        chunk = (chunk + 31) / 32 * 32;
+        n_splits = (len + chunk - 1) / chunk;  // no split left empty by the rounding
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bq offset:oq atIndex:0];
+        [enc setBuffer:bk offset:ok atIndex:1];
+        [enc setBuffer:bv offset:ov atIndex:2];
+        [enc setBuffer:bo offset:oo atIndex:3];
+        [enc setBuffer:bp offset:op atIndex:4];
+        [enc setBytes:&n_heads length:sizeof(int) atIndex:5];
+        [enc setBytes:&n_kv_heads length:sizeof(int) atIndex:6];
+        [enc setBytes:&max_ctx length:sizeof(int) atIndex:7];
+        [enc setBytes:&kv_len length:sizeof(int) atIndex:8];
+        [enc setBytes:&window length:sizeof(int) atIndex:9];
+        [enc setBytes:&softcap length:sizeof(float) atIndex:10];
+        [enc setBytes:&chunk length:sizeof(int) atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_kv_heads, (NSUInteger)n_splits, 1)
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * n_gqa), 1, 1)];
+        if (n_splits > 1) {
+            // A concurrent encoder orders nothing by itself: the combine reads the partials.
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:comb];
+            [enc setBuffer:bp offset:op atIndex:0];
+            [enc setBuffer:bo offset:oo atIndex:1];
+            [enc setBytes:&head_dim length:sizeof(int) atIndex:2];
+            [enc setBytes:&n_splits length:sizeof(int) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        return true;
+    }
+    id<MTLComputePipelineState> pso = mlx_pipeline(dev, @"rsl_mlx_flash_attn_decode_f32_kernel");
+    if (pso == nil) return false;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:bq offset:oq atIndex:0];
+    [enc setBuffer:bk offset:ok atIndex:1];
+    [enc setBuffer:bv offset:ov atIndex:2];
+    [enc setBuffer:bo offset:oo atIndex:3];
+    [enc setBytes:&n_heads length:sizeof(int) atIndex:4];
+    [enc setBytes:&n_kv_heads length:sizeof(int) atIndex:5];
+    [enc setBytes:&head_dim length:sizeof(int) atIndex:6];
+    [enc setBytes:&max_ctx length:sizeof(int) atIndex:7];
+    [enc setBytes:&kv_len length:sizeof(int) atIndex:8];
+    [enc setBytes:&window length:sizeof(int) atIndex:9];
+    [enc setBytes:&softcap length:sizeof(float) atIndex:10];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    return true;
+}
+
+// Build every pipeline mlx_encode_flash_decode_f32 may pick for this width, so a caller can
+// decline before encoding anything (pipelines are cached; the error is latched on a miss).
+static bool mlx_fd_prepare(id<MTLDevice> dev, int head_dim) {
+    if (mlx_pipeline(dev, @"rsl_mlx_flash_attn_decode_f32_kernel") == nil) return false;
+    NSString *name = head_dim == 64    ? @"rsl_mlx_flash_decode_split_f32_d64"
+                     : head_dim == 128 ? @"rsl_mlx_flash_decode_split_f32_d128"
+                     : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
+                                       : nil;
+    if (name == nil) return true;
+    return mlx_pipeline(dev, name) != nil
+           && mlx_pipeline(dev, @"rsl_mlx_flash_decode_combine_f32_kernel") != nil;
+}
+
 static void mlx_block_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> base,
                          id<MTLComputePipelineState> fast, id<MTLBuffer> bw, size_t ow,
                          id<MTLBuffer> slab, size_t x_off, size_t out_off, int K, int M) {
@@ -2002,7 +2265,7 @@ static void mlx_block_mv(id<MTLComputeCommandEncoder> enc, id<MTLComputePipeline
     [enc setBytes:&K length:sizeof(int) atIndex:3];
     [enc setBytes:&M length:sizeof(int) atIndex:4];
     if (f) {
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((M + 3) / 4), 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((M + kMlxfMvRows - 1) / kMlxfMvRows), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     } else {
         [enc setBytes:&one length:sizeof(int) atIndex:5];
@@ -2058,9 +2321,22 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     int window, float softcap,
     // Non-zero: q / k (and their biases / head norms) are stored with INTERLEAVED
     // rotation pairs (2j, 2j+1), the llama family's GGUF layout; RoPE turns those.
-    int rope_il) {
+    int rope_il,
+    // CHAIN: `chain_in` — the residual is in the stream's chain buffer, left there by the
+    // previous layer's block (`hidden` is not read), whose command buffer is still open;
+    // `chain_out` — encode into that open command buffer (or open one) and return
+    // without committing: the residual stays in the chain buffer and `hidden`, `h_norm2`,
+    // `k_row`, `v_row` are NOT written (this layer's K / V rows are in the mirrors at
+    // `pos`). Only a layer whose FFN runs here chains (`*chained` = 1);
+    // rsl_mlx_decode_block_drain completes the chain.
+    int chain_in, int chain_out, int *chained) {
 #if RSL_MLX_HAVE_METAL
     if (ffn_ran) *ffn_ran = 0;
+    if (chained) *chained = 0;
+    if (chain_in && (s == nullptr || s->chain_cb == nil || s->chain_hid == nil
+                     || s->chain_hid.length < (NSUInteger)d_model * sizeof(float))) {
+        return 0;  // no open chain to continue (the caller drains and runs it unchained)
+    }
     if (!s || !wq_dev || !wk_dev || !wv_dev || !wo_dev || !attn_norm || !ffn_norm
         || !inv_freq || !hidden || !h_norm2 || !k_row || !v_row || !k_mirror
         || !v_mirror) {
@@ -2102,6 +2378,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         }
     }
     const int dff = do_ffn ? d_ff : 0;
+    const double t_start = mlx_prof_on() ? mlx_now_s() : 0.0;
     @autoreleasepool {
         id<MTLDevice> dev = s->device;
         // Resolve weights + KV mirrors to (buffer, offset). All were allocated
@@ -2128,6 +2405,9 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         // Build every pipeline up front so a missing/failed kernel declines
         // BEFORE we encode anything (error latched by mlx_pipeline).
         id<MTLComputePipelineState> pso_rms = mlx_pipeline(dev, @"rsl_mlx_rmsnorm_f32_kernel");
+        // The one-row norms' float4 forms (used where the rows are 16-byte aligned).
+        id<MTLComputePipelineState> pso_rms4 = mlx_pipeline(dev, @"rsl_mlx_rmsnorm_v4_f32_kernel");
+        id<MTLComputePipelineState> pso_add4 = mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel");
         id<MTLComputePipelineState> pso_mvq = mlx_pipeline(dev, mvq_name);
         id<MTLComputePipelineState> pso_mvk = mlx_pipeline(dev, mvk_name);
         id<MTLComputePipelineState> pso_mvv = mlx_pipeline(dev, mvv_name);
@@ -2148,7 +2428,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         id<MTLComputePipelineState> fst_v = mlx_block_fast_pso(dev, kv_kind, owv);
         id<MTLComputePipelineState> fst_o = mlx_block_fast_pso(dev, ko, owo);
         if (pso_rms==nil||pso_mvq==nil||pso_mvk==nil||pso_mvv==nil||pso_rope==nil
-            ||pso_kvw==nil||pso_flash==nil||pso_mvo==nil||pso_add==nil) {
+            ||pso_kvw==nil||pso_flash==nil||pso_mvo==nil||pso_add==nil||pso_rms4==nil
+            ||pso_add4==nil) {
             return 0;  // error already latched
         }
         // FFN pipelines (gate/up/down matvecs + silu_mul + add). Built only when
@@ -2201,13 +2482,35 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         const size_t off_bq     = off_kn     + (k_norm ? (size_t)head_dim : 0);
         const size_t off_bk     = off_bq     + (bq ? (size_t)d_q : 0);
         const size_t off_bv     = off_bk     + (bk ? (size_t)d_kv : 0);
-        const size_t slab_elems = off_bv     + (bv ? (size_t)d_kv : 0);
+        // Split-KV flash decode partials.
+        const size_t off_part   = off_bv     + (bv ? (size_t)d_kv : 0);
+        const size_t slab_elems = off_part   + mlx_fd_part_elems(n_heads, head_dim);
         id<MTLBuffer> slab = [dev newBufferWithLength:slab_elems * sizeof(float)
                                               options:MTLResourceStorageModeShared];
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
         float *sb = (float *)[slab contents];
-        // Stage host inputs into the slab.
-        std::memcpy(sb + off_hidden, hidden,    (size_t)d_model * sizeof(float));
+        // The residual: the slab's `hidden` region, or — in a chain — the stream's chain
+        // buffer, which outlives this call's slab (the next chained layer reads it).
+        // Only a layer whose FFN runs here chains (its residual is complete on return).
+        // Timing splits (RSL_MLX_PROF=12) never chain.
+        const bool prof_split_env = mlx_prof_on() && std::getenv("RSL_MLX_PROF")[1] == '2';
+        const bool chain_o = chain_out != 0 && do_ffn && !prof_split_env;
+        const bool use_chain_hid = chain_in != 0 || chain_o;
+        if (use_chain_hid && !chain_in
+            && (s->chain_hid == nil || s->chain_hid.length < (NSUInteger)d_model * sizeof(float))) {
+            s->chain_hid = [dev newBufferWithLength:(NSUInteger)d_model * sizeof(float)
+                                            options:MTLResourceStorageModeShared];
+            if (s->chain_hid == nil) { g_rsl_mlx_errors++; return 0; }
+        }
+        id<MTLBuffer> hb = use_chain_hid ? s->chain_hid : slab;
+        const size_t hoff = use_chain_hid ? 0 : off_hidden * sizeof(float);
+        float *hp = (float *)((char *)[hb contents] + hoff);
+        // Every pipeline the flash decode will use, before anything is encoded (a chained
+        // layer must not leave a half-encoded layer in the open command buffer).
+        if (!mlx_fd_prepare(dev, head_dim)) return 0;
+        // Stage host inputs into the slab (the residual only outside a chain: inside one,
+        // the previous layer's queued kernels write it).
+        if (!chain_in) std::memcpy(hp, hidden, (size_t)d_model * sizeof(float));
         std::memcpy(sb + off_an,     attn_norm, (size_t)d_model * sizeof(float));
         std::memcpy(sb + off_fn,     ffn_norm,  (size_t)d_model * sizeof(float));
         std::memcpy(sb + off_if,     inv_freq,  (size_t)half    * sizeof(float));
@@ -2229,17 +2532,66 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         const float sc = softcap;
         const float eps = rms_eps;
 
-        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        // A chained layer continues the open command buffer; else a fresh one (which a
+        // chain_out layer then leaves open).
+        id<MTLCommandBuffer> cb = chain_in ? s->chain_cb : [s->queue commandBuffer];
+        // A CONCURRENT encoder: the GPU may overlap dispatches up to the next memory barrier,
+        // so the independent ones (q / k / v, gate / up, the two K / V writes) run side by
+        // side, and a barrier is encoded only where a stage reads what an earlier one wrote
+        // (a serial encoder drains the GPU between every pair of dispatches touching the
+        // slab, ~14 a layer). The same kernels and inputs: the same bits.
+        static const bool serial_enc = [] {
+            const char *e = std::getenv("RUSTLLAMA_MLX_CONCURRENT");
+            return e && *e == '0';
+        }();
+        auto new_enc = [&](id<MTLCommandBuffer> c) -> id<MTLComputeCommandEncoder> {
+            return serial_enc ? [c computeCommandEncoder]
+                              : [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        };
+        id<MTLComputeCommandEncoder> enc = chain_in ? s->chain_enc : new_enc(cb);
+        if (cb == nil || enc == nil) { g_rsl_mlx_errors++; return 0; }
+        auto bar = [&]() {
+            if (!serial_enc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        // A continued chain: the previous layer's last dispatch wrote the residual.
+        if (chain_in) bar();
+        // RSL_MLX_PROF=2: commit + wait at each stage boundary and sum each stage's GPU
+        // time (timing only: the serial encoder already orders the stages).
+        static double stage_gpu[8] = {0};
+        static long stage_n = 0;
+        const bool split_prof = mlx_prof_on() && std::getenv("RSL_MLX_PROF")[0] == '1'
+                                && std::getenv("RSL_MLX_PROF")[1] == '2';
+        auto split = [&](int st) {
+            if (!split_prof) return;
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            stage_gpu[st] += cb.GPUEndTime - cb.GPUStartTime;
+            cb = [s->queue commandBuffer];
+            enc = new_enc(cb);
+        };
 
-        // --- 1. h_norm = rmsnorm(hidden) * attn_norm (one 32-lane group) ---
-        [enc setComputePipelineState:pso_rms];
-        [enc setBuffer:slab offset:off_hidden * sizeof(float) atIndex:0];
+        // The one-row norms (steps 1 and 7) as float4 threadgroups where every row they
+        // touch is 16-byte aligned; else one 32-lane group.
+        const bool norm_v4 = (d_model % 4) == 0 && (hoff % 16) == 0 && (off_an % 4) == 0
+                             && (off_hnorm % 4) == 0 && (off_fn % 4) == 0
+                             && (off_hnorm2 % 4) == 0 && (off_o % 4) == 0;
+        auto norm_tpg = [&](id<MTLComputePipelineState> p) -> NSUInteger {
+            NSUInteger t = ((NSUInteger)(d_model / 4) + 31) / 32 * 32;
+            NSUInteger cap = p.maxTotalThreadsPerThreadgroup / 32 * 32;
+            if (cap > 1024) cap = 1024;
+            return t < 32 ? 32 : t > cap ? cap : t;
+        };
+        // --- 1. h_norm = rmsnorm(hidden) * attn_norm ---
+        [enc setComputePipelineState:(norm_v4 ? pso_rms4 : pso_rms)];
+        [enc setBuffer:hb offset:hoff atIndex:0];
         [enc setBuffer:slab offset:off_an     * sizeof(float) atIndex:1];
         [enc setBuffer:slab offset:off_hnorm  * sizeof(float) atIndex:2];
         [enc setBytes:&dm length:sizeof(int) atIndex:3];
         [enc setBytes:&eps length:sizeof(float) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(norm_v4 ? norm_tpg(pso_rms4) : 32, 1, 1)];
+        bar();
 
         // --- 2. q = Wq @ h_norm ; k = Wk @ h_norm ; v = Wv @ h_norm ---
         // Each: one 32-lane group per output row; W at index 0, x (h_norm) at 1,
@@ -2250,7 +2602,9 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
                      off_k * sizeof(float), d_model, d_kv);
         mlx_block_mv(enc, pso_mvv, fst_v, bwv, owv, slab, off_hnorm * sizeof(float),
                      off_v * sizeof(float), d_model, d_kv);
+        bar();
 
+        split(0);
         // --- 2b. q/k/v biases, then the per-head q / k RMSNorm (the host order) ---
         { struct { const float *b; size_t off_b, off_x; int n; } B[3] = {
               {bq, off_bq, off_q, d_q}, {bk, off_bk, off_k, d_kv}, {bv, off_bv, off_v, d_kv}};
@@ -2264,7 +2618,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
               [enc setBytes:&n length:sizeof(int) atIndex:2];
               [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n + 255) / 256, 1, 1)
                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          } }
+          }
+          if (any_bias) bar(); }
         { struct { const float *w; size_t off_w, off_x; int rows; } H[2] = {
               {q_norm, off_qn, off_q, n_heads}, {k_norm, off_kn, off_k, n_kv_heads}};
           for (int i = 0; i < 2; ++i) {
@@ -2280,7 +2635,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
               [enc setBytes:&eps length:sizeof(float) atIndex:4];
               [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-          } }
+          }
+          if (q_norm != nullptr || k_norm != nullptr) bar(); }
 
         // --- 3. RoPE q (n_heads) + RoPE k (n_kv_heads), in place ---
         { const NSUInteger total = (NSUInteger)n_heads * (NSUInteger)half;
@@ -2304,6 +2660,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
           [enc setBytes:&ril length:sizeof(int) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
 
+        bar();
         // --- 4. Scatter post-RoPE k / plain v into the F32 mirror at `pos` ---
         { const NSUInteger total = (NSUInteger)n_kv_heads * (NSUInteger)head_dim;
           const NSUInteger tg = 256;
@@ -2324,37 +2681,42 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
           [enc setBytes:&mc length:sizeof(int) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
 
+        bar();
+        split(1);
         // --- 5. FlashAttention decode over the mirror [0, kv_len) → attn.
         //     `win`/`sc` apply this layer's SWA window + Gemma2 soft-cap (0/0 ⇒
         //     byte-identical to the pre-feature block). ---
-        [enc setComputePipelineState:pso_flash];
-        [enc setBuffer:slab offset:off_q * sizeof(float) atIndex:0];
-        [enc setBuffer:bkm offset:okm atIndex:1];
-        [enc setBuffer:bvm offset:ovm atIndex:2];
-        [enc setBuffer:slab offset:off_attn * sizeof(float) atIndex:3];
-        [enc setBytes:&nh length:sizeof(int) atIndex:4];
-        [enc setBytes:&nkv length:sizeof(int) atIndex:5];
-        [enc setBytes:&hd length:sizeof(int) atIndex:6];
-        [enc setBytes:&mc length:sizeof(int) atIndex:7];
-        [enc setBytes:&kl length:sizeof(int) atIndex:8];
-        [enc setBytes:&win length:sizeof(int) atIndex:9];
-        [enc setBytes:&sc length:sizeof(float) atIndex:10];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (!mlx_encode_flash_decode_f32(enc, dev, slab, off_q * sizeof(float), bkm, okm, bvm,
+                                         ovm, slab, off_attn * sizeof(float), slab,
+                                         off_part * sizeof(float), nh, nkv, hd, mc, kl, win,
+                                         sc, !serial_enc)) {
+            // (mlx_fd_prepare built every pipeline, so this is not reached.) A continued
+            // chain's encoder belongs to the drain, which reports the chain lost.
+            if (chain_in) s->chain_failed = 1;
+            else [enc endEncoding];
+            return 0;  // error already latched
+        }
+        bar();
 
+        split(2);
         // --- 6. o = Wo @ attn (K = d_q, M = d_model) ---
         mlx_block_mv(enc, pso_mvo, fst_o, bwo, owo, slab, off_attn * sizeof(float),
                      off_o * sizeof(float), d_q, d_model);
+        bar();
 
         // --- 7. hidden += o ; h_norm2 = rmsnorm(hidden) * ffn_norm ---
-        [enc setComputePipelineState:pso_add];
-        [enc setBuffer:slab offset:off_hidden * sizeof(float) atIndex:0];
+        [enc setComputePipelineState:(norm_v4 ? pso_add4 : pso_add)];
+        [enc setBuffer:hb offset:hoff atIndex:0];
         [enc setBuffer:slab offset:off_o      * sizeof(float) atIndex:1];
         [enc setBuffer:slab offset:off_fn     * sizeof(float) atIndex:2];
         [enc setBuffer:slab offset:off_hnorm2 * sizeof(float) atIndex:3];
         [enc setBytes:&dm length:sizeof(int) atIndex:4];
         [enc setBytes:&eps length:sizeof(float) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(norm_v4 ? norm_tpg(pso_add4) : 32, 1, 1)];
+        bar();
 
+        split(3);
         // --- 8. optional fused dense SwiGLU FFN, encoded into the SAME encoder
         //     (no extra commit/wait): gate = Wg@h_norm2 ; up = Wu@h_norm2 ;
         //     act = silu(gate)⊙up ; o = Wd@act (REUSES `o`, free after step 7) ;
@@ -2369,6 +2731,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
             // up = Wu @ h_norm2 (K = d_model, M = d_ff, N = 1).
             mlx_block_mv(enc, pso_mvu, fst_u, bwu, owu, slab, off_hnorm2 * sizeof(float),
                          off_up * sizeof(float), d_model, d_ff);
+            bar();
+            split(4);
             // act = silu(gate) ⊙ up (flat grid over d_ff elements).
             { const NSUInteger total = (NSUInteger)d_ff;
               const NSUInteger tg = 256;
@@ -2378,30 +2742,64 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
               [enc setBuffer:slab offset:off_act  * sizeof(float) atIndex:2];
               [enc setBytes:&dff length:sizeof(int) atIndex:3];
               [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
+            bar();
             // o = Wd @ act (K = d_ff, M = d_model, N = 1) — reuses the `o` slot.
             mlx_block_mv(enc, pso_mvd, fst_d, bwd, owd, slab, off_act * sizeof(float),
                          off_o * sizeof(float), d_ff, d_model);
+            bar();
             // hidden += o (flat grid over d_model elements).
             { const NSUInteger total = (NSUInteger)d_model;
               const NSUInteger tg = 256;
               [enc setComputePipelineState:pso_addf];
-              [enc setBuffer:slab offset:off_hidden * sizeof(float) atIndex:0];
+              [enc setBuffer:hb offset:hoff atIndex:0];
               [enc setBuffer:slab offset:off_o      * sizeof(float) atIndex:1];
               [enc setBytes:&dm length:sizeof(int) atIndex:2];
               [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
         }
 
-        // ONE commit + ONE wait for the whole layer's chain.
+        if (chain_o) {
+            // Leave the command buffer open for the next layer; the residual stays in the
+            // chain buffer, this layer's K / V rows in the mirrors (the slab lives as long
+            // as the command buffer, which retains what it binds).
+            s->chain_cb = cb;
+            s->chain_enc = enc;
+            if (ffn_ran) *ffn_ran = 1;
+            if (chained) *chained = 1;
+            return 1;
+        }
+        s->chain_cb = nil;
+        s->chain_enc = nil;
+        // ONE commit + ONE wait for the whole layer's chain (with chain_in: the chained
+        // layers' too).
         [enc endEncoding];
+        const double t_enc = mlx_prof_on() ? mlx_now_s() : 0.0;
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return 0; }
+        if (cb.status == MTLCommandBufferStatusError) {
+            g_rsl_mlx_errors++;
+            if (chain_in) s->chain_failed = 1;
+            return 0;
+        }
+        if (split_prof) {
+            stage_gpu[5] += cb.GPUEndTime - cb.GPUStartTime;
+            if (++stage_n % 256 == 0) {
+                std::fprintf(stderr, "[mlx-prof] stages us/call: rms+qkv %.1f | bias/norm/rope/kvw %.1f | flash %.1f | o+add_norm %.1f | gate+up %.1f | silu+down+add %.1f\n",
+                             1e6 * stage_gpu[0] / stage_n, 1e6 * stage_gpu[1] / stage_n, 1e6 * stage_gpu[2] / stage_n,
+                             1e6 * stage_gpu[3] / stage_n, 1e6 * stage_gpu[4] / stage_n, 1e6 * stage_gpu[5] / stage_n);
+            }
+        }
+        if (mlx_prof_on()) {
+            static MlxProf prof;
+            const double now = mlx_now_s();
+            mlx_prof_add(prof, "decode block", now - t_start, t_enc - t_start,
+                         cb.GPUEndTime - cb.GPUStartTime);
+        }
 
         // Slab is host-addressable; read the results back. When the device FFN
         // ran, `hidden` already carries the FFN residual and `h_norm2` is an
         // unread intermediate (the caller skips the host FFN) — so skip its copy,
         // mirroring the CUDA/SYCL blocks, and report it via `ffn_ran`.
-        std::memcpy(hidden,  sb + off_hidden, (size_t)d_model * sizeof(float));
+        std::memcpy(hidden,  hp,              (size_t)d_model * sizeof(float));
         if (!do_ffn)
             std::memcpy(h_norm2, sb + off_hnorm2, (size_t)d_model * sizeof(float));
         std::memcpy(k_row,   sb + off_k,      (size_t)d_kv    * sizeof(float));
@@ -2418,8 +2816,379 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     (void)k_mirror; (void)v_mirror; (void)n_heads; (void)n_kv_heads;
     (void)head_dim; (void)d_model; (void)pos; (void)max_ctx; (void)kv_len;
     (void)rms_eps; (void)window; (void)softcap; (void)rope_il;
+    (void)q_norm; (void)k_norm; (void)bq; (void)bk; (void)bv;
+    (void)chain_in; (void)chain_out;
     if (ffn_ran) *ffn_ran = 0;
+    if (chained) *chained = 0;
     return 0;  // inert off Apple Silicon — the caller runs the per-op/CPU ladder
+#endif
+}
+
+// Complete a decode-block chain: commit the open command buffer (if any), wait, and copy
+// the residual into `hidden` (nullable: a caller abandoning the chain's result passes
+// null). Returns 1 on success or when no chain was open, 0 when the GPU reported an error.
+extern "C" int rsl_mlx_decode_block_drain(rsl_mlx_stream *s, float *hidden, int d_model) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr) return 1;
+    int ok = 1;
+    if (s->chain_failed) {
+        s->chain_failed = 0;
+        ok = 0;
+    }
+    if (s->chain_cb != nil) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = s->chain_cb;
+            [s->chain_enc endEncoding];
+            s->chain_enc = nil;
+            s->chain_cb = nil;
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                g_rsl_mlx_errors++;
+                ok = 0;
+            }
+        }
+        if (ok && hidden != nullptr && d_model > 0 && s->chain_hid != nil
+            && s->chain_hid.length >= (NSUInteger)d_model * sizeof(float)) {
+            std::memcpy(hidden, [s->chain_hid contents], (size_t)d_model * sizeof(float));
+        }
+    }
+    return ok;
+#else
+    (void)s; (void)hidden; (void)d_model;
+    return 1;
+#endif
+}
+
+#if RSL_MLX_HAVE_METAL
+// RUSTLLAMA_MLX_CONCURRENT=0: the blocks' encoders serial (the GPU drains between every pair
+// of dispatches) instead of concurrent with explicit barriers. Diagnostic.
+static bool mlx_serial_enc() {
+    static const bool on = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_CONCURRENT");
+        return e && *e == '0';
+    }();
+    return on;
+}
+
+// `*buf` (shared storage) holding at least `bytes`, reallocated where it is smaller; false
+// where the allocation failed (the old buffer is then gone).
+static bool mlx_grow_shared(id<MTLDevice> dev, id<MTLBuffer> __strong *buf, size_t bytes) {
+    if (*buf != nil && (*buf).length >= bytes) return true;
+    *buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    return *buf != nil;
+}
+
+// The fused prefill q / k / v post's operands (rsl_mlx.metal's RslPfPost).
+struct RslPfPost {
+    int nh, nkv, hd, max_ctx, base, il;
+    int has_bq, has_bk, has_bv, has_qn, has_kn;
+    float eps;
+};
+#endif
+
+// The device-resident PREFILL block: one DENSE layer (attention + SwiGLU FFN) over an
+// n_new-row chunk, ONE command buffer a layer — the prefill twin of the decode block above
+// (and of the CUDA / SYCL prefill blocks). Row RMSNorm -> q / k / v GEMMs -> one fused post
+// (biases, q / k head norms, RoPE, the chunk's K / V rows into the f32 mirrors at
+// kv_len_base..) -> the tiled flash prefill over the mirrors -> o GEMM -> residual add +
+// RMSNorm -> gate / up GEMMs -> SiLU product -> down GEMM -> residual add. The GEMMs are
+// mlx_enc_mm's (the fast simdgroup GEMM where its mask bit is on, else the base batched
+// kernel), the norms / adds / SiLU the decode block's kernels a row a threadgroup. The host
+// forward this replaces ran every op as its own commit + wait (seven a layer) with the norms,
+// RoPE and the K / V copies on the CPU, and copied q, the mirrors' valid rows and the
+// attention output through host memory every layer.
+//
+// The residual lives in the stream's `pf_hid` [n_new][d_model]: copied in from `hidden`
+// unless `hidden_resident` (the previous layer's call left it there with `keep_hidden`),
+// copied back out unless `keep_hidden` (rsl_mlx_prefill_block_fetch reads it later). The
+// chunk's K / V rows are left in the mirrors (rows kv_len_base .. + n_new) — the caller
+// copies them to its host cache. 1 = ran; 0 = declined, nothing run (a resident residual is
+// intact); -1 = the GPU failed (latched; the residual is lost).
+extern "C" int rsl_mlx_prefill_block_f32(
+    rsl_mlx_stream *s, const void *wq_dev, int kq, const void *wk_dev, int kk,
+    const void *wv_dev, int kv_kind, const void *wo_dev, int ko, const void *wg_dev, int kg,
+    const void *wu_dev, int ku, const void *wd_dev, int kd, int d_ff, const float *attn_norm,
+    const float *ffn_norm, const float *inv_freq, const float *q_norm, const float *k_norm,
+    const float *bq, const float *bk, const float *bv, float *hidden, void *k_mirror,
+    void *v_mirror, int n_heads, int n_kv_heads, int head_dim, int d_model, int kv_len_base,
+    int n_new, int max_ctx, float rms_eps, int window, float softcap, int rope_il,
+    int hidden_resident, int keep_hidden) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || !wq_dev || !wk_dev || !wv_dev || !wo_dev || !wg_dev || !wu_dev
+        || !wd_dev || !attn_norm || !ffn_norm || !inv_freq || !hidden || !k_mirror
+        || !v_mirror) {
+        return 0;
+    }
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || d_model <= 0 || n_new <= 0
+        || d_ff <= 0 || (head_dim % 2) != 0 || head_dim > 256 || (n_heads % n_kv_heads) != 0
+        || (d_model % 4) != 0 || kv_len_base < 0 || max_ctx <= 0
+        || kv_len_base + n_new > max_ctx || (long)n_new * (long)d_ff > 0x7fffffffL
+        || (long)n_new * (long)d_model > 0x7fffffffL) {
+        return 0;
+    }
+    // A decode chain open on this stream belongs to its own forward.
+    if (s->chain_cb != nil) return 0;
+    const size_t hid_elems = (size_t)n_new * (size_t)d_model;
+    if (hidden_resident && (s->pf_hid == nil || s->pf_hid_elems != hid_elems)) return 0;
+    const size_t n = (size_t)n_new;
+    const size_t d = (size_t)d_model;
+    const size_t d_q = (size_t)n_heads * (size_t)head_dim;
+    const size_t d_kv = (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t dff = (size_t)d_ff;
+    const size_t half = (size_t)head_dim / 2;
+    auto r4 = [](size_t x) { return (x + 3) & ~(size_t)3; };
+    // Slab (floats; every region 16-byte aligned): region A holds hnorm | q | k | v | attn
+    // through the attention, then gate | up (dead by then: the o GEMM has read attn); then
+    // o (the o projection, later the down projection), hnorm2, and the layer's small
+    // tensors.
+    const size_t off_hnorm = 0;
+    const size_t off_q = off_hnorm + r4(n * d);
+    const size_t off_k = off_q + r4(n * d_q);
+    const size_t off_v = off_k + r4(n * d_kv);
+    const size_t off_attn = off_v + r4(n * d_kv);
+    const size_t end_attn = off_attn + r4(n * d_q);
+    const size_t off_gate = 0;
+    const size_t off_up = r4(n * dff);
+    const size_t end_ffn = off_up + r4(n * dff);
+    const size_t off_o = end_attn > end_ffn ? end_attn : end_ffn;
+    const size_t off_hn2 = off_o + r4(n * d);
+    const size_t off_an = off_hn2 + r4(n * d);
+    const size_t off_fn = off_an + r4(d);
+    const size_t off_if = off_fn + r4(d);
+    const size_t off_qn = off_if + r4(half);
+    const size_t off_kn = off_qn + (q_norm ? r4((size_t)head_dim) : 0);
+    const size_t off_bq = off_kn + (k_norm ? r4((size_t)head_dim) : 0);
+    const size_t off_bk = off_bq + (bq ? r4(d_q) : 0);
+    const size_t off_bv = off_bk + (bk ? r4(d_kv) : 0);
+    const size_t slab_elems = off_bv + (bv ? r4(d_kv) : 0);
+    const double t_start = mlx_prof_on() ? mlx_now_s() : 0.0;
+    @autoreleasepool {
+        id<MTLDevice> dev = s->device;
+        size_t owq = 0, owk = 0, owv = 0, owo = 0, owg = 0, owu = 0, owd = 0, okm = 0, ovm = 0;
+        id<MTLBuffer> bwq = mlx_resolve(wq_dev, &owq);
+        id<MTLBuffer> bwk = mlx_resolve(wk_dev, &owk);
+        id<MTLBuffer> bwv = mlx_resolve(wv_dev, &owv);
+        id<MTLBuffer> bwo = mlx_resolve(wo_dev, &owo);
+        id<MTLBuffer> bwg = mlx_resolve(wg_dev, &owg);
+        id<MTLBuffer> bwu = mlx_resolve(wu_dev, &owu);
+        id<MTLBuffer> bwd = mlx_resolve(wd_dev, &owd);
+        id<MTLBuffer> bkm = mlx_resolve(k_mirror, &okm);
+        id<MTLBuffer> bvm = mlx_resolve(v_mirror, &ovm);
+        if (bwq == nil || bwk == nil || bwv == nil || bwo == nil || bwg == nil || bwu == nil
+            || bwd == nil || bkm == nil || bvm == nil) {
+            return 0;
+        }
+        id<MTLComputePipelineState> pso_rms4 = mlx_pipeline(dev, @"rsl_mlx_rmsnorm_v4_f32_kernel");
+        id<MTLComputePipelineState> pso_add4 = mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel");
+        id<MTLComputePipelineState> pso_post = mlx_pipeline(dev, @"rsl_mlx_prefill_qkv_post_f32");
+        id<MTLComputePipelineState> pso_silu = mlx_pipeline(dev, @"rsl_mlx_silu_mul_f32_kernel");
+        id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel");
+        bool tiled = false;
+        id<MTLComputePipelineState> pso_flash = mlx_flash_prefill_pso(
+            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled);
+        if (pso_rms4 == nil || pso_add4 == nil || pso_post == nil || pso_silu == nil
+            || pso_add == nil || pso_flash == nil) {
+            return 0;  // error already latched
+        }
+        if (!mlx_grow_shared(dev, &s->pf_slab, slab_elems * sizeof(float))) {
+            g_rsl_mlx_errors++;
+            return 0;
+        }
+        if (!hidden_resident) {
+            s->pf_hid_elems = 0;
+            if (!mlx_grow_shared(dev, &s->pf_hid, hid_elems * sizeof(float))) {
+                g_rsl_mlx_errors++;
+                return 0;
+            }
+            std::memcpy([s->pf_hid contents], hidden, hid_elems * sizeof(float));
+        }
+        id<MTLBuffer> slab = s->pf_slab;
+        id<MTLBuffer> hb = s->pf_hid;
+        float *sb = (float *)[slab contents];
+        std::memcpy(sb + off_an, attn_norm, d * sizeof(float));
+        std::memcpy(sb + off_fn, ffn_norm, d * sizeof(float));
+        std::memcpy(sb + off_if, inv_freq, half * sizeof(float));
+        if (q_norm) std::memcpy(sb + off_qn, q_norm, (size_t)head_dim * sizeof(float));
+        if (k_norm) std::memcpy(sb + off_kn, k_norm, (size_t)head_dim * sizeof(float));
+        if (bq) std::memcpy(sb + off_bq, bq, d_q * sizeof(float));
+        if (bk) std::memcpy(sb + off_bk, bk, d_kv * sizeof(float));
+        if (bv) std::memcpy(sb + off_bv, bv, d_kv * sizeof(float));
+
+        const bool serial = mlx_serial_enc();
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc =
+            serial ? [cb computeCommandEncoder]
+                   : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (cb == nil || enc == nil) { g_rsl_mlx_errors++; return 0; }
+        auto bar = [&]() {
+            if (!serial) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        // Nothing is committed until the end: a stage that cannot be encoded ends the
+        // encoder and drops the command buffer, so the layer never ran.
+        auto decline = [&]() -> int {
+            [enc endEncoding];
+            return 0;
+        };
+        auto B = [](size_t off) { return off * sizeof(float); };
+        const int dm = d_model;
+        const float eps = rms_eps;
+        auto norm_tpg = [&](id<MTLComputePipelineState> p) -> NSUInteger {
+            NSUInteger t = ((NSUInteger)(d_model / 4) + 31) / 32 * 32;
+            NSUInteger cap = p.maxTotalThreadsPerThreadgroup / 32 * 32;
+            if (cap > 1024) cap = 1024;
+            return t < 32 ? 32 : t > cap ? cap : t;
+        };
+        auto flat = [&](id<MTLComputePipelineState> p, size_t total) {
+            const NSUInteger tg = 256;
+            (void)p;
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)total + tg - 1) / tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        };
+
+        // 1. hnorm = rmsnorm(hidden) * attn_norm, a threadgroup a row.
+        [enc setComputePipelineState:pso_rms4];
+        [enc setBuffer:hb offset:0 atIndex:0];
+        [enc setBuffer:slab offset:B(off_an) atIndex:1];
+        [enc setBuffer:slab offset:B(off_hnorm) atIndex:2];
+        [enc setBytes:&dm length:sizeof(int) atIndex:3];
+        [enc setBytes:&eps length:sizeof(float) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_rms4), 1, 1)];
+        bar();
+        // 2. q / k / v = W hnorm.
+        if (!mlx_enc_mm(enc, dev, kq, bwq, owq, slab, B(off_hnorm), slab, B(off_q),
+                        (int)d_q, d_model, n_new)
+            || !mlx_enc_mm(enc, dev, kk, bwk, owk, slab, B(off_hnorm), slab, B(off_k),
+                           (int)d_kv, d_model, n_new)
+            || !mlx_enc_mm(enc, dev, kv_kind, bwv, owv, slab, B(off_hnorm), slab, B(off_v),
+                           (int)d_kv, d_model, n_new)) {
+            return decline();
+        }
+        bar();
+        // 3. Biases, head norms, RoPE; q in place, the K / V rows into the mirrors.
+        {
+            const RslPfPost pp = {n_heads, n_kv_heads, head_dim, max_ctx, kv_len_base,
+                                  rope_il != 0, bq != nullptr, bk != nullptr, bv != nullptr,
+                                  q_norm != nullptr, k_norm != nullptr, rms_eps};
+            [enc setComputePipelineState:pso_post];
+            [enc setBuffer:slab offset:B(off_q) atIndex:0];
+            [enc setBuffer:slab offset:B(off_k) atIndex:1];
+            [enc setBuffer:slab offset:B(off_v) atIndex:2];
+            [enc setBuffer:bkm offset:okm atIndex:3];
+            [enc setBuffer:bvm offset:ovm atIndex:4];
+            // An absent tensor binds the slab (never read: its has_* flag is 0).
+            [enc setBuffer:slab offset:B(bq ? off_bq : 0) atIndex:5];
+            [enc setBuffer:slab offset:B(bk ? off_bk : 0) atIndex:6];
+            [enc setBuffer:slab offset:B(bv ? off_bv : 0) atIndex:7];
+            [enc setBuffer:slab offset:B(q_norm ? off_qn : 0) atIndex:8];
+            [enc setBuffer:slab offset:B(k_norm ? off_kn : 0) atIndex:9];
+            [enc setBuffer:slab offset:B(off_if) atIndex:10];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n_heads + 2 * n_kv_heads), n, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        bar();
+        // 4. Causal flash attention over mirror rows [0, kv_len_base + n_new).
+        mlx_encode_flash_prefill_f32(enc, pso_flash, tiled, slab, B(off_q), bkm, okm, bvm, ovm,
+                                     slab, B(off_attn), n_heads, n_kv_heads, head_dim, max_ctx,
+                                     kv_len_base, n_new, window, softcap);
+        bar();
+        // 5. o = Wo attn.
+        if (!mlx_enc_mm(enc, dev, ko, bwo, owo, slab, B(off_attn), slab, B(off_o), d_model,
+                        (int)d_q, n_new)) {
+            return decline();
+        }
+        bar();
+        // 6. hidden += o; hnorm2 = rmsnorm(hidden) * ffn_norm.
+        [enc setComputePipelineState:pso_add4];
+        [enc setBuffer:hb offset:0 atIndex:0];
+        [enc setBuffer:slab offset:B(off_o) atIndex:1];
+        [enc setBuffer:slab offset:B(off_fn) atIndex:2];
+        [enc setBuffer:slab offset:B(off_hn2) atIndex:3];
+        [enc setBytes:&dm length:sizeof(int) atIndex:4];
+        [enc setBytes:&eps length:sizeof(float) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_add4), 1, 1)];
+        bar();
+        // 7. gate / up = W hnorm2 (over the attention's dead region).
+        if (!mlx_enc_mm(enc, dev, kg, bwg, owg, slab, B(off_hn2), slab, B(off_gate), d_ff,
+                        d_model, n_new)
+            || !mlx_enc_mm(enc, dev, ku, bwu, owu, slab, B(off_hn2), slab, B(off_up), d_ff,
+                           d_model, n_new)) {
+            return decline();
+        }
+        bar();
+        // 8. gate = silu(gate) * up, in place.
+        {
+            const int cnt = (int)(n * dff);
+            [enc setComputePipelineState:pso_silu];
+            [enc setBuffer:slab offset:B(off_gate) atIndex:0];
+            [enc setBuffer:slab offset:B(off_up) atIndex:1];
+            [enc setBuffer:slab offset:B(off_gate) atIndex:2];
+            [enc setBytes:&cnt length:sizeof(int) atIndex:3];
+            flat(pso_silu, (size_t)cnt);
+        }
+        bar();
+        // 9. o = Wd act.
+        if (!mlx_enc_mm(enc, dev, kd, bwd, owd, slab, B(off_gate), slab, B(off_o), d_model,
+                        d_ff, n_new)) {
+            return decline();
+        }
+        bar();
+        // 10. hidden += o.
+        {
+            const int cnt = (int)(n * d);
+            [enc setComputePipelineState:pso_add];
+            [enc setBuffer:hb offset:0 atIndex:0];
+            [enc setBuffer:slab offset:B(off_o) atIndex:1];
+            [enc setBytes:&cnt length:sizeof(int) atIndex:2];
+            flat(pso_add, (size_t)cnt);
+        }
+        [enc endEncoding];
+        const double t_enc = mlx_prof_on() ? mlx_now_s() : 0.0;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            g_rsl_mlx_errors++;
+            s->pf_hid_elems = 0;
+            return -1;
+        }
+        if (mlx_prof_on()) {
+            static MlxProf prof;
+            mlx_prof_add(prof, "prefill block", mlx_now_s() - t_start, t_enc - t_start,
+                         cb.GPUEndTime - cb.GPUStartTime);
+        }
+        s->pf_hid_elems = hid_elems;
+        if (!keep_hidden) std::memcpy(hidden, [hb contents], hid_elems * sizeof(float));
+        return 1;
+    }
+#else
+    (void)s; (void)wq_dev; (void)kq; (void)wk_dev; (void)kk; (void)wv_dev; (void)kv_kind;
+    (void)wo_dev; (void)ko; (void)wg_dev; (void)kg; (void)wu_dev; (void)ku; (void)wd_dev;
+    (void)kd; (void)d_ff; (void)attn_norm; (void)ffn_norm; (void)inv_freq; (void)q_norm;
+    (void)k_norm; (void)bq; (void)bk; (void)bv; (void)hidden; (void)k_mirror; (void)v_mirror;
+    (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)d_model; (void)kv_len_base;
+    (void)n_new; (void)max_ctx; (void)rms_eps; (void)window; (void)softcap; (void)rope_il;
+    (void)hidden_resident; (void)keep_hidden;
+    return 0;
+#endif
+}
+
+// Copy the residual the prefill block kept on the device (`keep_hidden`) into `hidden`
+// (`n_elems` floats: the kept chunk's n_new x d_model). 1 = copied; 0 = no kept residual
+// of that size.
+extern "C" int rsl_mlx_prefill_block_fetch(rsl_mlx_stream *s, float *hidden, long n_elems) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || hidden == nullptr || n_elems <= 0 || s->pf_hid == nil
+        || s->pf_hid_elems != (size_t)n_elems) {
+        return 0;
+    }
+    std::memcpy(hidden, [s->pf_hid contents], (size_t)n_elems * sizeof(float));
+    return 1;
+#else
+    (void)s; (void)hidden; (void)n_elems;
+    return 0;
 #endif
 }
 
@@ -2641,59 +3410,14 @@ extern "C" int rsl_mlx_hyb_silu_mul(rsl_mlx_stream *s, const float *g, const flo
 extern "C" int rsl_mlx_hyb_mm(rsl_mlx_stream *s, const void *w, int code, const float *x,
                               float *y, int M, int K, int N) {
 #if RSL_MLX_HAVE_METAL
-    if (s == nullptr || w == nullptr || x == nullptr || y == nullptr || M <= 0 || K <= 0 ||
-        N <= 0)
+    if (s == nullptr || s->hyb_enc == nil || w == nullptr || x == nullptr || y == nullptr)
         return -1;
     @autoreleasepool {
         MLXH_RES(bw, w)
         MLXH_RES(bx, x)
         MLXH_RES(by, y)
-        int align = 0;
-        NSString *base = mlx_block_matvec_kernel(code, &align);
-        if (base == nil || align <= 0 || (K % align) != 0) return -1;
-        const int kk = K, mm = M, nn = N;
-        const int fmt = code == RSL_FMT_Q4_K ? 0 : code == RSL_FMT_Q6_K ? 1
-                      : code == RSL_FMT_Q8_0 ? 2 : code == RSL_FMT_Q4_0 ? 3 : -1;
-        if (N == 1) {
-            id<MTLComputePipelineState> fast = mlx_block_fast_pso(s->device, code, bw_o);
-            if (fast != nil && (bx_o % 16) == 0 && (by_o % 4) == 0) {
-                return mlxh_dispatch(s, fast, MTLSizeMake((NSUInteger)((M + 3) / 4), 1, 1),
-                                     MTLSizeMake(64, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setBuffer:bw offset:bw_o atIndex:0];
-                    [enc setBuffer:bx offset:bx_o atIndex:1];
-                    [enc setBuffer:by offset:by_o atIndex:2];
-                    [enc setBytes:&kk length:sizeof(int) atIndex:3];
-                    [enc setBytes:&mm length:sizeof(int) atIndex:4];
-                }) ? 0 : -1;
-            }
-        } else if (fmt >= 0 && ((g_mlxf_mask.load() >> (8 + fmt)) & 1) != 0 &&
-                   (K % mlxf_k_align(fmt)) == 0 && (bw_o % mlxf_w_align(fmt)) == 0 &&
-                   (bx_o % 16) == 0 && (by_o % 4) == 0) {
-            id<MTLComputePipelineState> gemm = mlxf_pipeline(s->device, mlxf_name(fmt, true));
-            if (gemm != nil && gemm.maxTotalThreadsPerThreadgroup >= 128) {
-                return mlxh_dispatch(s, gemm,
-                                     MTLSizeMake((NSUInteger)((M + 63) / 64),
-                                                 (NSUInteger)((N + 31) / 32), 1),
-                                     MTLSizeMake(128, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setBuffer:bw offset:bw_o atIndex:0];
-                    [enc setBuffer:bx offset:bx_o atIndex:1];
-                    [enc setBuffer:by offset:by_o atIndex:2];
-                    [enc setBytes:&kk length:sizeof(int) atIndex:3];
-                    [enc setBytes:&mm length:sizeof(int) atIndex:4];
-                    [enc setBytes:&nn length:sizeof(int) atIndex:5];
-                }) ? 0 : -1;
-            }
-        }
-        id<MTLComputePipelineState> pso = mlx_pipeline(s->device, base);
-        return mlxh_dispatch(s, pso, MTLSizeMake((NSUInteger)M, (NSUInteger)N, 1),
-                             MTLSizeMake(32, 1, 1), ^(id<MTLComputeCommandEncoder> enc) {
-            [enc setBuffer:bw offset:bw_o atIndex:0];
-            [enc setBuffer:bx offset:bx_o atIndex:1];
-            [enc setBuffer:by offset:by_o atIndex:2];
-            [enc setBytes:&kk length:sizeof(int) atIndex:3];
-            [enc setBytes:&mm length:sizeof(int) atIndex:4];
-            [enc setBytes:&nn length:sizeof(int) atIndex:5];
-        }) ? 0 : -1;
+        return mlx_enc_mm(s->hyb_enc, s->device, code, bw, bw_o, bx, bx_o, by, by_o, M, K, N)
+                   ? 0 : -1;
     }
 #else
     (void)s; (void)w; (void)code; (void)x; (void)y; (void)M; (void)K; (void)N;

@@ -148,6 +148,74 @@ kernel void rsl_mlx_add_rmsnorm_f32_kernel(
     }
 }
 
+// The decode block's ONE-row norms, float4 a thread: a threadgroup of up to 1024 threads
+// (the .mm sizes it to d / 4) reads the row once, every load issued before any is used,
+// each simdgroup's sum through simd_sum and the simdgroups' through threadgroup memory. The
+// 32-lane kernels above walk a 1024-wide row in 32 dependent load-then-add steps a pass —
+// ~25 us of a decode layer's ~300. d % 4 == 0, 16-byte-aligned rows (the .mm checks).
+static inline float rsl_tg_sum(float v, threadgroup float *part, uint sg, uint lane,
+                               uint tpg) {
+    v = simd_sum(v);
+    if (lane == 0) part[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nsg = (tpg + 31u) / 32u;
+    return simd_sum(lane < nsg ? part[lane] : 0.0f);
+}
+
+// A threadgroup a ROW (the prefill block's grid is its rows; the decode block's one).
+kernel void rsl_mlx_rmsnorm_v4_f32_kernel(
+    device const float4 *x [[buffer(0)]],
+    device const float4 *w [[buffer(1)]],
+    device       float4 *y [[buffer(2)]],
+    constant int   &d      [[buffer(3)]],
+    constant float &eps    [[buffer(4)]],
+    uint row               [[threadgroup_position_in_grid]],
+    uint tid               [[thread_position_in_threadgroup]],
+    uint tpg               [[threads_per_threadgroup]],
+    uint sg                [[simdgroup_index_in_threadgroup]],
+    uint lane              [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[32];
+    const int n4 = d / 4;
+    x += (ulong)row * (ulong)n4;
+    y += (ulong)row * (ulong)n4;
+    float ss = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 v = x[i];
+        ss += dot(v, v);
+    }
+    const float scale = rsqrt(rsl_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
+    for (int i = (int)tid; i < n4; i += (int)tpg) y[i] = x[i] * scale * w[i];
+}
+
+kernel void rsl_mlx_add_rmsnorm_v4_f32_kernel(
+    device       float4 *hidden [[buffer(0)]],
+    device const float4 *branch [[buffer(1)]],
+    device const float4 *w      [[buffer(2)]],
+    device       float4 *y_norm [[buffer(3)]],
+    constant int   &d           [[buffer(4)]],
+    constant float &eps         [[buffer(5)]],
+    uint row                    [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_position_in_threadgroup]],
+    uint tpg                    [[threads_per_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[32];
+    const int n4 = d / 4;
+    hidden += (ulong)row * (ulong)n4;
+    branch += (ulong)row * (ulong)n4;
+    y_norm += (ulong)row * (ulong)n4;
+    float ss = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 s = hidden[i] + branch[i];
+        hidden[i] = s;  // read back below by this same thread only
+        ss += dot(s, s);
+    }
+    const float scale = rsqrt(rsl_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
+    for (int i = (int)tid; i < n4; i += (int)tpg) y_norm[i] = hidden[i] * scale * w[i];
+}
+
 // NEOX split-half RoPE: rotate the (j, j+head_dim/2) pair of each head by
 // angle = pos * inv_freq[j]. Flat grid over n_heads*(head_dim/2). Ports
 // rsl_rope_usm. `il` != 0: the pairs are INTERLEAVED, (2j, 2j+1) — the llama
@@ -161,18 +229,18 @@ kernel void rsl_mlx_rope_f32_kernel(
     constant int &il             [[buffer(5)]],
     uint gid                     [[thread_position_in_grid]])
 {
-    const int half = head_dim / 2;
-    const int total = n_heads * half;
+    const int hd2 = head_dim / 2;
+    const int total = n_heads * hd2;
     const int flat = (int)gid;
     if (flat >= total) return;
-    const int head = flat / half;
-    const int j = flat % half;
+    const int head = flat / hd2;
+    const int j = flat % hd2;
     const float angle = (float)pos * inv_freq[j];
     const float c = cos(angle);
     const float si = sin(angle);
     const int b = head * head_dim;
     const int i0 = il != 0 ? 2 * j : j;
-    const int i1 = il != 0 ? 2 * j + 1 : j + half;
+    const int i1 = il != 0 ? 2 * j + 1 : j + hd2;
     const float x0 = qk[b + i0];
     const float x1 = qk[b + i1];
     qk[b + i0] = x0 * c - x1 * si;
@@ -206,6 +274,91 @@ kernel void rsl_mlx_kv_write_f32_kernel(
     const int h = flat / head_dim;
     const int d = flat % head_dim;
     mirror[(h * max_ctx + pos) * head_dim + d] = src[flat];
+}
+
+// The PREFILL block's step between the q / k / v GEMMs and attention, a simdgroup a (row,
+// head slot): slots [0, nh) the q heads (in place), [nh, nh + nkv) the k heads and [nh +
+// nkv, nh + 2 nkv) the v heads, k / v written into the f32 mirrors at row kv_len_base + r.
+// The decode block's order and arithmetic: the bias, then the head RMSNorm (x * rsqrt(mean
+// x^2 + eps) * w), then RoPE at the row's position (pairs (j, j + hd/2), or (2j, 2j + 1)
+// with `il`); v takes its bias alone. A lane holds pairs j = lane + 32 i, i < 4 (hd <= 256).
+struct RslPfPost {
+    int nh, nkv, hd, max_ctx, base, il;
+    int has_bq, has_bk, has_bv, has_qn, has_kn;
+    float eps;
+};
+kernel void rsl_mlx_prefill_qkv_post_f32(
+    device       float *q    [[buffer(0)]],   // [n][nh][hd], rotated in place
+    device const float *k    [[buffer(1)]],   // [n][nkv][hd]
+    device const float *v    [[buffer(2)]],
+    device       float *kmir [[buffer(3)]],   // [nkv][max_ctx][hd]
+    device       float *vmir [[buffer(4)]],
+    device const float *bq   [[buffer(5)]],
+    device const float *bk   [[buffer(6)]],
+    device const float *bv   [[buffer(7)]],
+    device const float *qn   [[buffer(8)]],
+    device const float *kn   [[buffer(9)]],
+    device const float *inv_freq [[buffer(10)]],
+    constant RslPfPost &p    [[buffer(11)]],
+    uint2 tg                 [[threadgroup_position_in_grid]],
+    uint2 lane_v             [[thread_position_in_threadgroup]])
+{
+    const int lane = (int)lane_v.x;
+    const int slot = (int)tg.x;
+    const int r = (int)tg.y;
+    const int hd = p.hd;
+    const int hd2 = hd / 2;
+    const int pos = p.base + r;
+    int kind;  // 0 q, 1 k, 2 v
+    int h;
+    if (slot < p.nh) { kind = 0; h = slot; }
+    else if (slot < p.nh + p.nkv) { kind = 1; h = slot - p.nh; }
+    else { kind = 2; h = slot - p.nh - p.nkv; }
+    device const float *src = kind == 0 ? q + ((long)r * p.nh + h) * hd
+                            : kind == 1 ? k + ((long)r * p.nkv + h) * hd
+                                        : v + ((long)r * p.nkv + h) * hd;
+    device const float *b = kind == 0 ? (p.has_bq ? bq + h * hd : nullptr)
+                          : kind == 1 ? (p.has_bk ? bk + h * hd : nullptr)
+                                      : (p.has_bv ? bv + h * hd : nullptr);
+    device float *dst = kind == 0 ? q + ((long)r * p.nh + h) * hd
+                                  : (kind == 1 ? kmir : vmir) + ((long)h * p.max_ctx + pos) * hd;
+    if (kind == 2) {
+        for (int i = lane; i < hd; i += 32) dst[i] = src[i] + (b != nullptr ? b[i] : 0.0f);
+        return;
+    }
+    float x0[4], x1[4];
+    float ss = 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        const int j = lane + 32 * t;
+        x0[t] = 0.0f;
+        x1[t] = 0.0f;
+        if (j < hd2) {
+            const int i0 = p.il != 0 ? 2 * j : j;
+            const int i1 = p.il != 0 ? 2 * j + 1 : j + hd2;
+            x0[t] = src[i0] + (b != nullptr ? b[i0] : 0.0f);
+            x1[t] = src[i1] + (b != nullptr ? b[i1] : 0.0f);
+            ss += x0[t] * x0[t] + x1[t] * x1[t];
+        }
+    }
+    device const float *w = kind == 0 ? (p.has_qn ? qn : nullptr) : (p.has_kn ? kn : nullptr);
+    const float scale = w != nullptr ? rsqrt(simd_sum(ss) / (float)hd + p.eps) : 1.0f;
+    for (int t = 0; t < 4; ++t) {
+        const int j = lane + 32 * t;
+        if (j >= hd2) continue;
+        const int i0 = p.il != 0 ? 2 * j : j;
+        const int i1 = p.il != 0 ? 2 * j + 1 : j + hd2;
+        float a0 = x0[t];
+        float a1 = x1[t];
+        if (w != nullptr) {
+            a0 = a0 * scale * w[i0];
+            a1 = a1 * scale * w[i1];
+        }
+        const float angle = (float)pos * inv_freq[j];
+        const float c = cos(angle);
+        const float si = sin(angle);
+        dst[i0] = a0 * c - a1 * si;
+        dst[i1] = a0 * si + a1 * c;
+    }
 }
 
 // out[i] = silu(x[i]) * y[i], silu(v) = v / (1 + exp(-v)). Ports rsl_silu_mul_usm.
@@ -373,6 +526,147 @@ kernel void rsl_mlx_flash_attn_decode_f32_kernel(
         out[q_base + i] = tg_acc[i] * inv_l;
 }
 
+// SPLIT-KV, GQA-SHARED flash decode over the F32 mirror [n_kv_heads, max_ctx, head_dim]
+// (the decode block's attention; rsl_mlx_flash_attn_decode_f32_kernel above is the
+// fallback for other widths). The kernel above ran one 32-lane simdgroup per q head
+// walking every key in turn — a simd_sum, two exps and a threadgroup read-modify-write
+// in each key's dependency chain, 16 simdgroups on the whole GPU: ~1 ms a layer at 540
+// positions on an M4, 80% of a Qwen3-0.6B decode layer.
+//
+// Grid (n_kv_heads, n_splits); a threadgroup is n_gqa simdgroups, simdgroup g the q head
+// kv_h * n_gqa + g, so the group's heads read each K / V row of the split from the same
+// cache lines. A split covers `chunk` keys (a multiple of 32) of the visible window
+// [t_lo, kv_len). Scores: a lane a KEY (its full q·k against q staged in threadgroup
+// memory — no cross-lane reduction a key), then one simd_max / simd_sum a 32-key tile;
+// P·V: a lane DPL = head_dim / 32 dims, the tile's weights broadcast by simd_shuffle, so
+// a key's V row is one coalesced read. One split writes `out` normalized; several leave
+// (m, l, acc[head_dim]) a (head, split) in `part` for the combine kernel below. Float
+// summation order differs from the CPU reference (graded with tolerance by attn:decode).
+template <int DPL>
+kernel void rsl_mlx_flash_decode_split_f32(
+    device const float *q    [[buffer(0)]],
+    device const float *k    [[buffer(1)]],
+    device const float *v    [[buffer(2)]],
+    device       float *out  [[buffer(3)]],
+    device       float *part [[buffer(4)]],
+    constant int &n_heads    [[buffer(5)]],
+    constant int &n_kv_heads [[buffer(6)]],
+    constant int &max_ctx    [[buffer(7)]],
+    constant int &kv_len     [[buffer(8)]],
+    constant int &window     [[buffer(9)]],
+    constant float &softcap  [[buffer(10)]],
+    constant int &chunk      [[buffer(11)]],
+    uint2 tg                 [[threadgroup_position_in_grid]],
+    uint2 ntg                [[threadgroups_per_grid]],
+    uint sg                  [[simdgroup_index_in_threadgroup]],
+    uint lane                [[thread_index_in_simdgroup]])
+{
+    constexpr int D = DPL * 32;
+    threadgroup float4 qs[8 * D / 4];
+    const int n_gqa = n_heads / n_kv_heads;
+    const int kv_h = (int)tg.x;
+    const int split = (int)tg.y;
+    const int n_splits = (int)ntg.y;
+    const int head = kv_h * n_gqa + (int)sg;
+    const float scale = 1.0f / sqrt((float)D);
+    // Visible keys: [t_lo, kv_len) (SWA window; 0 = full causal).
+    const int t_lo = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
+    const int lo = t_lo + split * chunk;
+    const int hi = min(kv_len, lo + chunk);
+    threadgroup float *qh = (threadgroup float *)(qs + (int)sg * (D / 4));
+    for (int i = (int)lane; i < D; i += 32) qh[i] = q[head * D + i];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float4 *q4 = qs + (int)sg * (D / 4);
+    device const float *kb = k + (long)kv_h * max_ctx * D;
+    device const float *vb = v + (long)kv_h * max_ctx * D;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc[DPL];
+    for (int j = 0; j < DPL; ++j) acc[j] = 0.0f;
+    for (int t0 = lo; t0 < hi; t0 += 32) {
+        const int t = t0 + (int)lane;
+        const bool live = t < hi;
+        float s = -INFINITY;
+        if (live) {
+            device const float4 *kr = (device const float4 *)(kb + (long)t * D);
+            float d = 0.0f;
+            for (int i = 0; i < D / 4; ++i) d += dot(q4[i], kr[i]);
+            s = d * scale;
+            // Gemma2 attention-logit soft-cap (no-op at softcap == 0).
+            if (softcap > 0.0f) s = softcap * tanh(s / softcap);
+        }
+        // Lane 0's key is always live (t0 < hi), so the tile max is finite.
+        const float m_new = fmax(m, simd_max(s));
+        const float resc = isfinite(m) ? exp(m - m_new) : 0.0f;
+        const float p = live ? exp(s - m_new) : 0.0f;
+        l = l * resc + simd_sum(p);
+        for (int j = 0; j < DPL; ++j) acc[j] *= resc;
+        const int nk = min(32, hi - t0);
+        device const float *vr = vb + (long)t0 * D + (int)lane;
+        for (int jj = 0; jj < nk; ++jj) {
+            const float pj = simd_shuffle(p, (ushort)jj);
+            for (int j = 0; j < DPL; ++j) acc[j] += pj * vr[jj * D + j * 32];
+        }
+        m = m_new;
+    }
+    if (n_splits == 1) {
+        const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
+        for (int j = 0; j < DPL; ++j) out[head * D + (int)lane + j * 32] = acc[j] * inv_l;
+    } else {
+        device float *pp = part + ((long)head * n_splits + split) * (D + 2);
+        if (lane == 0) {
+            pp[0] = m;
+            pp[1] = l;
+        }
+        for (int j = 0; j < DPL; ++j) pp[2 + (int)lane + j * 32] = acc[j];
+    }
+}
+template [[host_name("rsl_mlx_flash_decode_split_f32_d64")]] kernel void
+rsl_mlx_flash_decode_split_f32<2>(device const float *, device const float *,
+    device const float *, device float *, device float *, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_decode_split_f32_d128")]] kernel void
+rsl_mlx_flash_decode_split_f32<4>(device const float *, device const float *,
+    device const float *, device float *, device float *, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_decode_split_f32_d256")]] kernel void
+rsl_mlx_flash_decode_split_f32<8>(device const float *, device const float *,
+    device const float *, device float *, device float *, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint);
+
+// Merge the splits' (m, l, acc) of each head: out = sum_s acc_s e^(m_s - M) / sum_s l_s
+// e^(m_s - M), M the largest m_s (an empty split has m = -inf: weight 0). Splits in order.
+kernel void rsl_mlx_flash_decode_combine_f32_kernel(
+    device const float *part [[buffer(0)]],
+    device       float *out  [[buffer(1)]],
+    constant int &head_dim   [[buffer(2)]],
+    constant int &n_splits   [[buffer(3)]],
+    uint head                [[threadgroup_position_in_grid]],
+    uint lane                [[thread_position_in_threadgroup]])
+{
+    const int D = head_dim;
+    device const float *pp = part + (long)head * n_splits * (D + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) M = fmax(M, pp[s * (D + 2)]);
+    float L = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float ms = pp[s * (D + 2)];
+        if (isfinite(ms)) L += pp[s * (D + 2) + 1] * exp(ms - M);
+    }
+    const float inv_l = (L > 0.0f) ? 1.0f / L : 0.0f;
+    for (int d = (int)lane; d < D; d += 32) {
+        float o = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const float ms = pp[s * (D + 2)];
+            if (isfinite(ms)) o += pp[s * (D + 2) + 2 + d] * exp(ms - M);
+        }
+        out[(long)head * D + d] = o * inv_l;
+    }
+}
+
 // GPU paged attention (Phase F — MLX twin): block-table flash-decode. A COPY of
 // rsl_mlx_flash_attn_decode_f32_kernel with ONE semantic change — K/V are read
 // from the paged-pool device mirror (one whole-pool slab, byte-identical
@@ -462,9 +756,11 @@ kernel void rsl_mlx_flash_attn_prefill_f32_kernel(
     constant int &window     [[buffer(10)]],
     constant float &softcap  [[buffer(11)]],
     uint2 tgpos              [[threadgroup_position_in_grid]],
-    uint lane                [[thread_position_in_threadgroup]],
-    uint lane_count          [[threads_per_threadgroup]])
+    uint2 lane_v                [[thread_position_in_threadgroup]],
+    uint2 lane_count_v          [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     threadgroup float tg_acc[256];
     const int hh = (int)tgpos.x;
     const int q_pos = (int)tgpos.y;
@@ -502,6 +798,213 @@ kernel void rsl_mlx_flash_attn_prefill_f32_kernel(
     for (int i = (int)lane; i < head_dim; i += (int)lane_count)
         out[q_off + i] = tg_acc[i] * inv_l;
 }
+
+// Tiled flash prefill over the f32 K/V cache, head_dim D = 64 / 128 (the kernel above
+// walked the keys one at a time per (head, query), a dependent dot + simd_sum + exp a key:
+// ~8 ms a layer of a 512-token prefill on an M4, half the prefill).
+//
+// A threadgroup is 32 query ROWS of one kv head: `hb` of its group's q heads x 32 / hb
+// positions (row r = position r / hb, head r % hb; the host picks hb = the group size up
+// to 8, else 1), so a GQA group's heads share every staged K / V tile. Four simdgroups of
+// 8 rows. Per 32-key tile: K staged in threadgroup memory (rows past the block's visible
+// keys zeroed — the cache there may hold anything, and 0 x NaN is NaN in an MMA), S = Q·Kᵀ
+// on simdgroup_float8x8, the online softmax a lane a (row, 8 keys), O rescaled by a
+// diagonal MMA only where some row's max moved (a rescale of exactly 1 is the identity),
+// then V staged into the same buffer and O += P·V. All f32: the CPU reference's values
+// to summation order (Q is scaled before the dot). Blocks run longest (latest) first.
+template <int D>
+kernel void rsl_mlx_flash_prefill_tiled_f32(
+    device const float *q     [[buffer(0)]],
+    device const float *k     [[buffer(1)]],
+    device const float *v     [[buffer(2)]],
+    device       float *out   [[buffer(3)]],
+    constant int &n_heads     [[buffer(4)]],
+    constant int &n_kv_heads  [[buffer(5)]],
+    constant int &max_ctx     [[buffer(6)]],
+    constant int &kv_len_base [[buffer(7)]],
+    constant int &n_new       [[buffer(8)]],
+    constant int &window      [[buffer(9)]],
+    constant float &softcap   [[buffer(10)]],
+    constant int &hb          [[buffer(11)]],
+    uint2 tg                  [[threadgroup_position_in_grid]],
+    uint2 ntg                 [[threadgroups_per_grid]],
+    uint2 tid_v               [[thread_position_in_threadgroup]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]])
+{
+    constexpr int BK = 32;          // keys a tile, rows a threadgroup
+    constexpr int ND = D / 8;       // 8-wide dim blocks
+    constexpr int DS = D + 4;       // padded tile row (bank spread for the transposed loads)
+    constexpr int D4 = D / 4;
+    threadgroup float tile[BK * DS];  // Q, then each K / V tile, then O
+    threadgroup float ss[4][8 * BK];  // a simdgroup's S, then its P
+    threadgroup float dg[4][64];      // a simdgroup's diagonal (rescale, then 1 / l)
+    threadgroup float4 *tile4 = (threadgroup float4 *)tile;
+    const int tid = (int)tid_v.x;
+    const int n_gqa = n_heads / n_kv_heads;
+    const int n_hg = n_gqa / hb;
+    const int kv_h = (int)tg.x / n_hg;
+    const int h0 = kv_h * n_gqa + ((int)tg.x % n_hg) * hb;
+    const int P = BK / hb;
+    const int q0 = (int)(ntg.y - 1 - tg.y) * P;
+    const int pv = min(P, n_new - q0);
+    const int rows = pv * hb;
+    const float scale = 1.0f / sqrt((float)D);
+    const int p_lo = kv_len_base + q0;
+    const int t_lo = (window > 0 && p_lo - window + 1 > 0) ? (p_lo - window + 1) : 0;
+    const int t_end = kv_len_base + q0 + pv;
+    device const float *kb = k + (long)kv_h * max_ctx * D;
+    device const float *vb = v + (long)kv_h * max_ctx * D;
+
+    for (int i = tid; i < BK * D4; i += 128) {
+        const int r = i / D4;
+        const int c4 = i % D4;
+        float4 val = float4(0.0f);
+        if (r < rows) {
+            const long row = (long)(q0 + r / hb) * n_heads + h0 + r % hb;
+            val = ((device const float4 *)(q + row * D))[c4] * scale;
+        }
+        tile4[r * (DS / 4) + c4] = val;
+    }
+    for (int i = (int)lane; i < 64; i += 32) dg[sg][i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 qf[ND];
+    simdgroup_float8x8 of[ND];
+    for (int d = 0; d < ND; ++d) {
+        simdgroup_load(qf[d], tile + (int)sg * 8 * DS + d * 8, DS);
+        of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    // This lane's softmax row (8 of its keys a tile) and the row's visible keys.
+    const int my_row = (int)(lane >> 2);
+    const int my_r = (int)sg * 8 + my_row;
+    const int my_c = ((int)lane & 3) * 8;
+    const bool my_live = my_r < rows;
+    const int my_p = kv_len_base + q0 + my_r / hb;
+    const int my_ts = (window > 0 && my_p - window + 1 > 0) ? (my_p - window + 1) : 0;
+    // The simdgroup's rows span positions [sg_pmin, sg_pmax] (rows are position-major).
+    const int sg_r0 = (int)sg * 8;
+    const bool sg_live = sg_r0 < rows;
+    const int sg_pmin = kv_len_base + q0 + sg_r0 / hb;
+    const int sg_pmax = kv_len_base + q0 + min(sg_r0 + 7, rows - 1) / hb;
+    const int sg_tmin = (window > 0 && sg_pmin - window + 1 > 0) ? (sg_pmin - window + 1) : 0;
+    threadgroup float *srow = ss[sg] + my_row * BK + my_c;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int t0 = t_lo; t0 < t_end; t0 += BK) {
+        const int nk = min(BK, t_end - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous tile's V is read
+        for (int i = tid; i < BK * D4; i += 128) {
+            const int r = i / D4;
+            const int c4 = i % D4;
+            tile4[r * (DS / 4) + c4] =
+                r < nk ? ((device const float4 *)(kb + (long)(t0 + r) * D))[c4] : float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Does any row of this simdgroup see a key of the tile?
+        const bool sg_on = sg_live && t0 <= sg_pmax && t0 + nk - 1 >= sg_tmin;
+        if (sg_on) {
+            for (int j = 0; j < BK / 8; ++j) {
+                simdgroup_float8x8 sf = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                for (int d = 0; d < ND; ++d) {
+                    simdgroup_float8x8 kt;
+                    simdgroup_load(kt, tile + j * 8 * DS + d * 8, DS, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(sf, qf[d], kt, sf);
+                }
+                simdgroup_store(sf, ss[sg] + j * 8, BK);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float sv[8];
+            float mx = -INFINITY;
+            for (int c = 0; c < 8; ++c) {
+                const int t = t0 + my_c + c;
+                float s = srow[c];
+                if (softcap > 0.0f) s = softcap * tanh(s / softcap);
+                const bool vis = my_live && t < t0 + nk && t <= my_p && t >= my_ts;
+                sv[c] = vis ? s : -INFINITY;
+                mx = fmax(mx, sv[c]);
+            }
+            mx = fmax(mx, simd_shuffle_xor(mx, (ushort)1));
+            mx = fmax(mx, simd_shuffle_xor(mx, (ushort)2));
+            const float m_new = fmax(m, mx);
+            float resc = 1.0f;
+            float ps = 0.0f;
+            if (m_new != -INFINITY) {
+                resc = exp(m - m_new);  // m = -inf: 0 (O and l are still 0)
+                for (int c = 0; c < 8; ++c) {
+                    sv[c] = exp(sv[c] - m_new);  // masked: exp(-inf) = 0
+                    ps += sv[c];
+                }
+            } else {
+                for (int c = 0; c < 8; ++c) sv[c] = 0.0f;
+            }
+            ps += simd_shuffle_xor(ps, (ushort)1);
+            ps += simd_shuffle_xor(ps, (ushort)2);
+            l = l * resc + ps;
+            m = m_new;
+            for (int c = 0; c < 8; ++c) srow[c] = sv[c];
+            if (((int)lane & 3) == 0) dg[sg][my_row * 9] = resc;
+            const bool any_resc = simd_any(resc != 1.0f);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (any_resc) {
+                simdgroup_float8x8 df;
+                simdgroup_load(df, dg[sg], 8);
+                for (int d = 0; d < ND; ++d) {
+                    simdgroup_float8x8 t;
+                    simdgroup_multiply(t, df, of[d]);
+                    of[d] = t;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup is done with K
+        for (int i = tid; i < BK * D4; i += 128) {
+            const int r = i / D4;
+            const int c4 = i % D4;
+            tile4[r * (DS / 4) + c4] =
+                r < nk ? ((device const float4 *)(vb + (long)(t0 + r) * D))[c4] : float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_on) {
+            for (int j = 0; j < BK / 8; ++j) {
+                simdgroup_float8x8 pf;
+                simdgroup_load(pf, ss[sg] + j * 8, BK);
+                for (int d = 0; d < ND; ++d) {
+                    simdgroup_float8x8 vf;
+                    simdgroup_load(vf, tile + j * 8 * DS + d * 8, DS);
+                    simdgroup_multiply_accumulate(of[d], pf, vf, of[d]);
+                }
+            }
+        }
+    }
+    // O / l through the tile buffer; the valid rows out.
+    if (((int)lane & 3) == 0) dg[sg][my_row * 9] = l > 0.0f ? 1.0f / l : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 df;
+    simdgroup_load(df, dg[sg], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // the last V tile is read
+    for (int d = 0; d < ND; ++d) {
+        simdgroup_float8x8 t;
+        simdgroup_multiply(t, df, of[d]);
+        simdgroup_store(t, tile + (int)sg * 8 * DS + d * 8, DS);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < BK * D4; i += 128) {
+        const int r = i / D4;
+        if (r >= rows) continue;
+        const int c4 = i % D4;
+        const long row = (long)(q0 + r / hb) * n_heads + h0 + r % hb;
+        ((device float4 *)(out + row * D))[c4] = tile4[r * (DS / 4) + c4];
+    }
+}
+template [[host_name("rsl_mlx_flash_prefill_tiled_f32_d64")]] kernel void
+rsl_mlx_flash_prefill_tiled_f32<64>(device const float *, device const float *,
+    device const float *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_prefill_tiled_f32_d128")]] kernel void
+rsl_mlx_flash_prefill_tiled_f32<128>(device const float *, device const float *,
+    device const float *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint2, uint, uint);
 
 // Greedy argmax over `vocab` f32 logits, lowest index on ties. One
 // threadgroup: strided scan into private best, then a threadgroup tree
@@ -554,9 +1057,11 @@ kernel void rsl_mlx_matvec_q8_0_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -589,9 +1094,11 @@ kernel void rsl_mlx_matvec_q4_0_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -631,9 +1138,11 @@ kernel void rsl_mlx_matvec_q4_k_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -694,9 +1203,11 @@ kernel void rsl_mlx_matvec_q6_k_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -748,9 +1259,11 @@ kernel void rsl_mlx_matvec_q5_k_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -813,9 +1326,11 @@ kernel void rsl_mlx_matvec_q2_k_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -873,9 +1388,11 @@ kernel void rsl_mlx_matvec_q3_k_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -950,9 +1467,11 @@ kernel void rsl_mlx_matvec_q8_k_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -986,9 +1505,11 @@ kernel void rsl_mlx_matvec_q5_0_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1026,9 +1547,11 @@ kernel void rsl_mlx_matvec_q4_1_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1064,9 +1587,11 @@ kernel void rsl_mlx_matvec_q5_1_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1111,9 +1636,11 @@ kernel void rsl_mlx_matvec_iq4_nl_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1149,9 +1676,11 @@ kernel void rsl_mlx_matvec_iq4_xs_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1243,9 +1772,11 @@ kernel void rsl_mlx_matvec_mxfp4_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1278,9 +1809,11 @@ kernel void rsl_mlx_matvec_mxfp6_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1318,9 +1851,11 @@ kernel void rsl_mlx_matvec_mxfp8_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1351,9 +1886,11 @@ kernel void rsl_mlx_matvec_nvfp4_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1386,9 +1923,11 @@ kernel void rsl_mlx_matvec_pq2_0_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1425,9 +1964,11 @@ kernel void rsl_mlx_matvec_ptq1_0_packed_f32_kernel(
     constant int &M         [[buffer(4)]],
     constant int &N         [[buffer(5)]],
     uint2 tgpos             [[threadgroup_position_in_grid]],
-    uint lane               [[thread_position_in_threadgroup]],
-    uint lane_count         [[threads_per_threadgroup]])
+    uint2 lane_v               [[thread_position_in_threadgroup]],
+    uint2 lane_count_v         [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x;
     const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
@@ -1500,12 +2041,12 @@ kernel void rsl_mlx_hadamard_forward_kernel(
         slm[e] = x[base + e] * signs[base + e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int half = 1; half < block; half <<= 1) {
+    for (int hs = 1; hs < block; hs <<= 1) {
         for (int i = 0; i < per_thread; ++i) {
             const int e = (int)tid * per_thread + i;
             if (e < block / 2) {
-                const int lo = (e / half) * (half << 1) + (e % half);
-                const int hi = lo + half;
+                const int lo = (e / hs) * (hs << 1) + (e % hs);
+                const int hi = lo + hs;
                 const float a = slm[lo];
                 const float bqv = slm[hi];
                 slm[lo] = a + bqv;
@@ -1535,8 +2076,10 @@ kernel void rsl_mlx_matvec_iq2_xxs_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const int blocks_per_row = K / 256;
@@ -1575,8 +2118,10 @@ kernel void rsl_mlx_matvec_iq2_xs_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const int blocks_per_row = K / 256;
@@ -1619,8 +2164,10 @@ kernel void rsl_mlx_matvec_iq2_s_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const int blocks_per_row = K / 256;
@@ -1666,8 +2213,10 @@ kernel void rsl_mlx_matvec_iq3_xxs_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const int blocks_per_row = K / 256;
@@ -1711,8 +2260,10 @@ kernel void rsl_mlx_matvec_iq3_s_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const int blocks_per_row = K / 256;
@@ -1765,8 +2316,10 @@ kernel void rsl_mlx_matvec_iq1_s_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const float IQ1S_DELTA = 0.125f;
@@ -1806,8 +2359,10 @@ kernel void rsl_mlx_matvec_iq1_m_packed_f32_kernel(
     device       float *out [[buffer(2)]],
     constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]], uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     const int m = (int)tgpos.x; const int col = (int)tgpos.y;
     if (m >= M || col >= N) return;
     const float IQ1S_DELTA = 0.125f;
@@ -3175,9 +3730,11 @@ kernel void rsl_mlx_flash_attn_prefill_##SUFFIX##_kernel(                       
     constant int &kv_len_base [[buffer(8)]], constant int &n_new [[buffer(9)]],   \
     constant int &window [[buffer(10)]], constant float &softcap [[buffer(11)]],  \
     uint2 tgpos [[threadgroup_position_in_grid]],                                 \
-    uint lane [[thread_position_in_threadgroup]],                                 \
-    uint lane_count [[threads_per_threadgroup]])                                  \
+    uint2 lane_v [[thread_position_in_threadgroup]],                              \
+    uint2 lane_count_v [[threads_per_threadgroup]])                               \
 {                                                                                 \
+    const uint lane = lane_v.x;                                                   \
+    const uint lane_count = lane_count_v.x;                                       \
     threadgroup float tg_acc[256];                                                \
     const int hh = (int)tgpos.x;                                                  \
     const int q_pos = (int)tgpos.y;                                               \
@@ -3286,9 +3843,11 @@ kernel void rsl_mlx_flash_attn_prefill_q8_0_kernel(
     constant int &kv_len_base [[buffer(10)]], constant int &n_new [[buffer(11)]],
     constant int &window [[buffer(12)]], constant float &softcap [[buffer(13)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]],
-    uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]],
+    uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     threadgroup float tg_acc[256];
     const int hh = (int)tgpos.x;
     const int q_pos = (int)tgpos.y;
@@ -3436,9 +3995,11 @@ kernel void rsl_mlx_flash_attn_prefill_tq_kernel(
     constant int &kv_len_base [[buffer(11)]], constant int &n_new [[buffer(12)]],
     constant int &window [[buffer(13)]], constant float &softcap [[buffer(14)]],
     uint2 tgpos [[threadgroup_position_in_grid]],
-    uint lane [[thread_position_in_threadgroup]],
-    uint lane_count [[threads_per_threadgroup]])
+    uint2 lane_v [[thread_position_in_threadgroup]],
+    uint2 lane_count_v [[threads_per_threadgroup]])
 {
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
     threadgroup float tg_acc[256];
     threadgroup float tg_row[256];
     const int hh = (int)tgpos.x;

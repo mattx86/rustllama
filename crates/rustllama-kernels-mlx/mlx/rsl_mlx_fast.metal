@@ -21,7 +21,9 @@
 //   * prefill (N >= 2): a GEMM on simdgroup_float8x8 — a 64-row x 32-token output tile a
 //     threadgroup, the weights dequantized ONCE per tile into threadgroup memory (f32,
 //     so the f32 reference's precision is kept), the activations staged beside them,
-//     4 simdgroups each 16 rows x 32 tokens (2 x 4 accumulators).
+//     4 simdgroups each 16 rows x 32 tokens (2 x 4 accumulators). A 64-token tile (32 x
+//     32 a simdgroup, 4 x 4 accumulators) ran 3x SLOWER on an M4 (2048 x 2048 x 128:
+//     2294 vs 751 us), the accumulators past what a thread keeps in registers.
 // Layouts are the GGUF blocks the base kernels read (see rsl_mlx.metal).
 
 #include <metal_stdlib>
@@ -34,7 +36,8 @@ using namespace metal;
 #define RSL_MLXF_Q4_0 3
 
 #define MV_NSG 2   // simdgroups a decode threadgroup
-#define MV_R 2     // rows a simdgroup
+#define MV_R 4     // rows a simdgroup: each lane's activation loads serve all of them
+                   // (the .mm's kMlxfMvRows = MV_NSG * MV_R)
 
 #define GM_BM 64   // GEMM tile rows (weight rows / outputs)
 #define GM_BN 32   // GEMM tile tokens
@@ -44,6 +47,10 @@ using namespace metal;
 
 static inline float rsl_f16_at(device const uchar *p) {
     return (float)as_type<half>((ushort)((ushort)p[0] | ((ushort)p[1] << 8)));
+}
+// The same off a 2-byte-aligned address (every block's scale here): one 16-bit load.
+static inline float rsl_f16_a2(device const uchar *p) {
+    return (float)as_type<half>(*(device const ushort *)p);
 }
 
 // Q4_K 6-bit scale + minimum of sub-block j (0..7) from the 12 packed bytes.
@@ -100,8 +107,8 @@ kernel void rsl_mlxf_mv_q4_k(
             const int m = row0 + r;
             if (m >= M) break;
             device const uchar *blk = w + ((ulong)m * (ulong)nb + (ulong)b) * 144ul;
-            const float d = rsl_f16_at(blk);
-            const float dmin = rsl_f16_at(blk + 2);
+            const float d = rsl_f16_a2(blk);
+            const float dmin = rsl_f16_a2(blk + 2);
             float sc0, mn0, sc1, mn1;
             rsl_q4k_sm(blk + 4, 2 * g, sc0, mn0);
             rsl_q4k_sm(blk + 4, 2 * g + 1, sc1, mn1);
@@ -167,7 +174,7 @@ kernel void rsl_mlxf_mv_q6_k(
             device const ushort *qb = (device const ushort *)(blk + 64 * n + 32 + l0);
             device const ushort *qh = (device const ushort *)(blk + 128 + 32 * n + l0);
             device const char *sc6 = (device const char *)(blk + 192);
-            const float d = rsl_f16_at(blk + 208);
+            const float d = rsl_f16_a2(blk + 208);
             const int is = 8 * n + (l0 >> 4);
             float dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (int i = 0; i < 4; ++i) {
@@ -231,7 +238,7 @@ kernel void rsl_mlxf_mv_q8_0(
                                     (float)(char)(q1 & 0xFF), (float)(char)(q1 >> 8));
             const float4 c = float4((float)(char)(q2 & 0xFF), (float)(char)(q2 >> 8),
                                     (float)(char)(q3 & 0xFF), (float)(char)(q3 >> 8));
-            acc[r] += rsl_f16_at(blk) * (dot(a, x0) + dot(c, x1));
+            acc[r] += rsl_f16_a2(blk) * (dot(a, x0) + dot(c, x1));
         }
     }
     for (int r = 0; r < MV_R; ++r) {
@@ -273,7 +280,7 @@ kernel void rsl_mlxf_mv_q4_0(
                                      (float)((u >> 16) & 15u), (float)((u >> 24) & 15u));
             const float4 hi = float4((float)((u >> 4) & 15u), (float)((u >> 12) & 15u),
                                      (float)((u >> 20) & 15u), (float)(u >> 28));
-            acc[r] += rsl_f16_at(blk) * (dot(lo, xl) + dot(hi, xh) - 8.0f * xs);
+            acc[r] += rsl_f16_a2(blk) * (dot(lo, xl) + dot(hi, xh) - 8.0f * xs);
         }
     }
     for (int r = 0; r < MV_R; ++r) {
