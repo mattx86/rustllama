@@ -9,6 +9,7 @@ pub mod accel;
 pub mod apc;
 pub mod bert_arch;
 pub mod cacheblend;
+mod dev_seq;
 pub mod dsv4_arch;
 pub mod gen_arch;
 pub mod glm5next_arch;

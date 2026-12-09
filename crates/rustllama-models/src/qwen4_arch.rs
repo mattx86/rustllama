@@ -49,7 +49,8 @@ use rustllama_kernels_cpu as k;
 use rustllama_tensor::{Dtype, Tensor};
 
 use crate::gen_arch::{
-    md_bool, md_bool_array, md_f32, md_u32, missing, mm, trace, trace_on, SeqModel, PREFILL_ROWS,
+    md_bool, md_bool_array, md_f32, md_u32, missing, mm, trace, trace_on, CatProj, SeqModel,
+    PREFILL_ROWS,
 };
 use crate::llama_arch::{load_norm, load_weight, LlamaLoadError};
 use crate::llama_config::ConfigError;
@@ -152,8 +153,8 @@ pub struct HcMix {
     /// Per-stream RMSNorm weight `[hc * d]` (the `1 +` folded in).
     norm: Vec<f32>,
     /// `[rank (+ hc), hc * d]`: the mix's down-projection, then (where it injects) the
-    /// injection weights' rows.
-    down: Tensor,
+    /// injection weights' rows (`{p}_down_inject`, or `{p}_down` + `{p}_inject`).
+    down: CatProj,
     /// `[hc * d, rank]`.
     up: Tensor,
     rank: usize,
@@ -173,8 +174,16 @@ impl HcMix {
         } else {
             format!("{p}_down.weight")
         };
-        let down = load_weight(gguf, &down_name)?;
-        let rows = down.element_count() as usize / (hc * d);
+        let down = if inject {
+            CatProj::load(
+                gguf,
+                &down_name,
+                &[&format!("{p}_down.weight"), &format!("{p}_inject.weight")],
+            )?
+        } else {
+            CatProj::load(gguf, &down_name, &[])?
+        };
+        let rows = down.rows(hc * d);
         let rank = rows
             .checked_sub(if inject { hc } else { 0 })
             .filter(|&r| r > 0)
@@ -189,7 +198,7 @@ impl HcMix {
     }
 
     fn bytes(&self) -> u64 {
-        tensor_bytes(&self.down) + tensor_bytes(&self.up)
+        self.down.tensors().iter().map(tensor_bytes).sum::<u64>() + tensor_bytes(&self.up)
     }
 }
 
@@ -201,7 +210,7 @@ fn hc_mix(m: &HcMix, h: &[f32], n: usize, d: usize, hc: usize, eps: f32) -> (Vec
     groups_rmsnorm(h, &m.norm, &mut hn, d, eps);
     let rows = m.rank + if m.inject { hc } else { 0 };
     let mut dn = vec![0f32; n * rows];
-    mm(&m.down, &hn, &mut dn, rows, w, n);
+    m.down.mm(&hn, &mut dn, w, n);
     let inv_hc = 1.0 / hc as f32;
     let mut lo = vec![0f32; n * m.rank];
     for r in 0..n {
@@ -257,10 +266,12 @@ pub(crate) fn tensor_bytes(t: &Tensor) -> u64 {
 
 /// A Gated DeltaNet layer's weights.
 pub struct DnLayer {
-    /// `[2 qk + vd + vd, d]`: q | k | v (the convolved channels), then z.
-    qkv_z: Tensor,
-    /// `[2 n_v, d]`: beta's rows, then alpha's.
-    beta_alpha: Tensor,
+    /// `[2 qk + vd + vd, d]`: q | k | v (the convolved channels), then z
+    /// (`attn_qkv_gate`, or `attn_qkv` + `attn_gate`).
+    qkv_z: CatProj,
+    /// `[2 n_v, d]`: beta's rows, then alpha's (`ssm_beta_alpha`, or `ssm_beta` +
+    /// `ssm_alpha`).
+    beta_alpha: CatProj,
     /// Depthwise conv taps, `[channels][kernel]`.
     conv: Vec<f32>,
     /// `-exp(A_log)` per value head.
@@ -531,8 +542,16 @@ impl Qwen4Model {
                     )));
                 }
                 Mixer::Dn(DnLayer {
-                    qkv_z: w("attn_qkv_gate.weight")?,
-                    beta_alpha: w("ssm_beta_alpha.weight")?,
+                    qkv_z: CatProj::load(
+                        gguf,
+                        &t("attn_qkv_gate.weight"),
+                        &[&t("attn_qkv.weight"), &t("attn_gate.weight")],
+                    )?,
+                    beta_alpha: CatProj::load(
+                        gguf,
+                        &t("ssm_beta_alpha.weight"),
+                        &[&t("ssm_beta.weight"), &t("ssm_alpha.weight")],
+                    )?,
                     conv,
                     a: n("ssm_a")?,
                     dt_bias: n("ssm_dt.bias")?,
@@ -747,7 +766,13 @@ impl Qwen4Model {
                 + tensor_bytes(&m.sh_down)
                 + match &l.mixer {
                     Mixer::Dn(x) => {
-                        tensor_bytes(&x.qkv_z) + tensor_bytes(&x.beta_alpha) + tensor_bytes(&x.out)
+                        x.qkv_z
+                            .tensors()
+                            .iter()
+                            .chain(x.beta_alpha.tensors())
+                            .map(tensor_bytes)
+                            .sum::<u64>()
+                            + tensor_bytes(&x.out)
                     }
                     Mixer::Attn(x) => {
                         tensor_bytes(&x.wq)
@@ -997,9 +1022,9 @@ impl Qwen4Model {
         let ch = 2 * qk + vd;
         let rows = ch + vd;
         let mut p = vec![0f32; n * rows];
-        mm(&l.qkv_z, x, &mut p, rows, d, n);
+        l.qkv_z.mm(x, &mut p, d, n);
         let mut ba = vec![0f32; n * 2 * n_v];
-        mm(&l.beta_alpha, x, &mut ba, 2 * n_v, d, n);
+        l.beta_alpha.mm(x, &mut ba, d, n);
         // The causal conv over the q|k|v channels, token by token, then SiLU.
         let mut c = vec![0f32; n * ch];
         for r in 0..n {
@@ -1474,9 +1499,12 @@ mod tests {
     fn hc_mix_matches_the_gated_residual_formula() {
         let (d, hc, rank, n) = (8usize, 4usize, 5usize, 3usize);
         let w = hc * d;
+        let down = f32_tensor("down", rank + hc, w, 1);
+        let dw = rustllama_tensor::as_slice_f32(&down).to_vec();
+        let norm: Vec<f32> = (0..w).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
         let m = HcMix {
-            norm: (0..w).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect(),
-            down: f32_tensor("down", rank + hc, w, 1),
+            norm: norm.clone(),
+            down: CatProj::new(vec![down]),
             up: f32_tensor("up", w, rank, 2),
             rank,
             inject: true,
@@ -1485,8 +1513,34 @@ mod tests {
             .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.13)
             .collect();
         let (mix, inj) = hc_mix(&m, &h, n, d, hc, 1e-6);
-        let dw = rustllama_tensor::as_slice_f32(&m.down);
         let uw = rustllama_tensor::as_slice_f32(&m.up);
+        // The same mix with the down and injection rows as two tensors (unsloth's
+        // Qwen3.8-Flash-Next): batched, and one row at a time (the multi-matrix call).
+        let part = |name: &str, r0: usize, r1: usize| {
+            Tensor::from_vec_f32(
+                name,
+                vec![(r1 - r0) as u64, w as u64],
+                dw[r0 * w..r1 * w].to_vec(),
+            )
+        };
+        let split = HcMix {
+            norm,
+            down: CatProj::new(vec![part("down", 0, rank), part("inject", rank, rank + hc)]),
+            up: f32_tensor("up", w, rank, 2),
+            rank,
+            inject: true,
+        };
+        let (mix2, inj2) = hc_mix(&split, &h, n, d, hc, 1e-6);
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(close(&mix, &mix2) && close(&inj, &inj2), "split, batched");
+        for r in 0..n {
+            let (m1, i1) = hc_mix(&split, &h[r * w..(r + 1) * w], 1, d, hc, 1e-6);
+            assert!(close(&m1, &mix[r * d..(r + 1) * d]), "split, row {r}");
+            assert!(
+                close(&i1, &inj[r * hc..(r + 1) * hc]),
+                "split inject, row {r}"
+            );
+        }
         for r in 0..n {
             let hr = &h[r * w..(r + 1) * w];
             let mut hn = vec![0f32; w];

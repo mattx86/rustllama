@@ -1305,6 +1305,7 @@ fn deltanet_cache_sizes_ssm_layers_only() {
         ssm_inner_size: 16, // 2 V heads × 8
         shared_expert_feed_forward_length: None,
         nextn_predict_layers: 0,
+        v_grouped: false,
     });
     let n_v_heads = 2_usize;
     // Build stub HybridLayer entries. SSM layers need `ssm_a` of

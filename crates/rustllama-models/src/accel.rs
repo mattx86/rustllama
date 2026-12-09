@@ -20297,6 +20297,264 @@ fn sync_cuda_prefill_flags(g: &mut ck::CudaMatvecCache) {
     g.set_prefill_moe_dev_sort(moe_dev_sort_enabled());
 }
 
+/// A per-layer forward's hold on the default CUDA device for one forward pass
+/// (`gen_arch`'s device-resident path): the cache's lock, its prefill-GEMM verdicts
+/// pushed, and the per-launch device sync off on this thread — the forward syncs once,
+/// when it reads its logits. Weights are the cache's own uploads, keyed by host address
+/// as the host dispatch keys them, so the two share one device copy.
+pub(crate) struct CudaSeq {
+    g: Option<(
+        std::sync::MutexGuard<'static, ck::CudaMatvecCache>,
+        ck::NoSyncScope,
+    )>,
+}
+
+/// The default CUDA device's [`CudaSeq`], or `None` without one.
+pub(crate) fn cuda_seq() -> Option<CudaSeq> {
+    let mut s = CudaSeq { g: None };
+    s.relock().then_some(s)
+}
+
+impl CudaSeq {
+    fn relock(&mut self) -> bool {
+        let Some(cache) = cuda_cache() else {
+            return false;
+        };
+        let Ok(mut g) = cache.lock() else {
+            return false;
+        };
+        sync_cuda_prefill_flags(&mut g);
+        let ns = g.no_sync_scope();
+        self.g = Some((g, ns));
+        true
+    }
+
+    /// The locked cache (its stream orders every launch of the forward).
+    pub(crate) fn cache(&mut self) -> &mut ck::CudaMatvecCache {
+        &mut self.g.as_mut().expect("CudaSeq used while unlocked").0
+    }
+
+    /// Run `f` with the device released — a host step that dispatches through the cache
+    /// itself (it would deadlock on the held lock) — after the stream drained, and the
+    /// lock taken again after it. False if the device could not be taken back.
+    pub(crate) fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> (R, bool) {
+        if let Some((g, _)) = &self.g {
+            g.dev_sync();
+        }
+        self.g = None;
+        let r = f();
+        let ok = self.relock();
+        (r, ok)
+    }
+}
+
+/// How a weight runs in the per-layer CUDA device forwards: a packed quant the cache has
+/// kernels for, or a dense f32 / f16 / bf16 matrix (the unquantized tensors a quantized
+/// GGUF keeps — Gemma 3n's AltUp / LAuReL projections, Gemma 4's per-layer projection).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CudaW {
+    Packed(PackedKind),
+    Dense(ck::DenseKind),
+}
+
+/// `y[n][m] = W x[n][k]` on the device (`x` / `y` device rows of `g`'s stream): the
+/// single-row matvec at `n == 1`, else the cache's batched ladder (the prefill GEMMs); a
+/// dense weight through the cache's dense kernels. False where `w` is not a host tensor
+/// the cache takes, or the launch missed.
+pub(crate) fn cuda_mm(
+    g: &mut ck::CudaMatvecCache,
+    w: &Tensor,
+    x: *const f32,
+    y: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> bool {
+    let Some(kind) = cuda_dev_w(w) else {
+        return false;
+    };
+    let b = w.storage.as_bytes();
+    let key = b.as_ptr() as usize;
+    let t = crate::dev_seq::prof::begin(g);
+    // SAFETY: x / y are live device rows of the cache's stream (the caller's), sized
+    // n * k / n * m; the weight bytes are the tensor's own host storage.
+    let ok = unsafe {
+        match kind {
+            CudaW::Dense(d) => g.matvec_dense_dev_io(d, key, b, x, y, m, k, n),
+            CudaW::Packed(p) if n == 1 => g.matvec_packed_dev_io(p, key, b, x, y, m, k),
+            CudaW::Packed(p) => g.matvec_packed_batched_dev_io(p, key, b, x, y, m, k, n),
+        }
+    };
+    crate::dev_seq::prof::end(g, t, || format!("mm {kind:?} {m}x{k}"));
+    ok
+}
+
+/// One decode row through up to three matrices that read the same input `x` (q / k / v,
+/// gate / up): ONE fused MMVQ launch where their formats have one, else a launch each.
+pub(crate) fn cuda_mm_multi(
+    g: &mut ck::CudaMatvecCache,
+    mats: &[(&Tensor, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+) -> bool {
+    let mut v: Vec<(PackedKind, usize, &[u8], *mut f32, usize)> = Vec::with_capacity(mats.len());
+    for &(w, y, m) in mats {
+        match cuda_dev_w(w) {
+            Some(CudaW::Packed(kind)) => {
+                let b = w.storage.as_bytes();
+                v.push((kind, b.as_ptr() as usize, b, y, m));
+            }
+            // A dense matrix among them: a launch each.
+            Some(CudaW::Dense(_)) => {
+                return mats.iter().all(|&(w, y, m)| cuda_mm(g, w, x, y, m, k, 1))
+            }
+            None => return false,
+        }
+    }
+    let t = crate::dev_seq::prof::begin(g);
+    // SAFETY: as `cuda_mm`, for each matrix.
+    let ok = unsafe { g.matvec_packed_dev_io_multi(&v, x, k) };
+    crate::dev_seq::prof::end(g, t, || {
+        let ms: Vec<String> = v.iter().map(|m| format!("{:?} {}", m.0, m.4)).collect();
+        format!("mm-multi [{}]x{k}", ms.join(", "))
+    });
+    ok
+}
+
+/// `n` rows of device `x` through several matrices that read it (q / k / v, DeltaNet's
+/// qkv / z / alpha / beta, gate / up), each `(weight, out, rows)`: one decode row through
+/// [`cuda_mm_multi`]; a batch, every matrix packed, through the cache's shared-input group
+/// (`shared_input_dev_io`: one activation quantization, a grouped launch where the formats
+/// have one — the prefill block's q / k / v routing); else a launch each.
+pub(crate) fn cuda_mm_shared(
+    g: &mut ck::CudaMatvecCache,
+    mats: &[(&Tensor, *mut f32, usize)],
+    x: *const f32,
+    k: usize,
+    n: usize,
+) -> bool {
+    if n == 1 {
+        return cuda_mm_multi(g, mats, x, k);
+    }
+    let mut v: Vec<((PackedKind, usize, &[u8]), *mut f32, usize)> = Vec::with_capacity(mats.len());
+    for &(w, y, m) in mats {
+        match cuda_dev_w(w) {
+            Some(CudaW::Packed(kind)) => {
+                let b = w.storage.as_bytes();
+                v.push(((kind, b.as_ptr() as usize, b), y, m));
+            }
+            Some(CudaW::Dense(_)) => {
+                return mats.iter().all(|&(w, y, m)| cuda_mm(g, w, x, y, m, k, n))
+            }
+            None => return false,
+        }
+    }
+    let t = crate::dev_seq::prof::begin(g);
+    // SAFETY: as `cuda_mm`, for each matrix.
+    let ok = unsafe { g.shared_input_dev_io(&v, x, k, n) };
+    crate::dev_seq::prof::end(g, t, || {
+        let ms: Vec<String> = v.iter().map(|m| format!("{:?} {}", m.0 .0, m.2)).collect();
+        format!("mm-shared [{}]x{k}", ms.join(", "))
+    });
+    ok
+}
+
+/// A gated FFN on the device: `out = W_down (act(W_gate x) * (W_up x))` over `n` rows of
+/// `x` (`[n, d]`), `act` SiLU or, with `gelu`, gelu_tanh (GeGLU: Gemma); `up` (`[n, ff]`)
+/// left holding the product and `gt` (`[n, ff]`) scratch. A batch of packed matrices runs
+/// as the prefill block's FFN (`swiglu_ffn_dev_io`: gate / up as one launch storing the
+/// product where the formats have one, the down projection under the same activation
+/// quantization); a decode row as the fused gate / up matvec, the product, and the down
+/// matvec.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cuda_swiglu_ffn(
+    g: &mut ck::CudaMatvecCache,
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+    x: *const f32,
+    gt: *mut f32,
+    act: *mut f32,
+    out: *mut f32,
+    ff: usize,
+    d: usize,
+    n: usize,
+    gelu: bool,
+) -> bool {
+    fn packed(w: &Tensor) -> Option<(PackedKind, usize, &[u8])> {
+        match cuda_dev_w(w) {
+            Some(CudaW::Packed(kind)) => {
+                let b = w.storage.as_bytes();
+                Some((kind, b.as_ptr() as usize, b))
+            }
+            _ => None,
+        }
+    }
+    if n > 1 {
+        if let (Some(wg), Some(wu), Some(wd)) = (packed(gate), packed(up), packed(down)) {
+            let t = crate::dev_seq::prof::begin(g);
+            // SAFETY: x / gt / act / out are live device rows of the cache's stream, sized
+            // as documented; the weight bytes are the tensors' own host storage.
+            let ok = unsafe { g.swiglu_ffn_dev_io(wg, wu, wd, x, gt, act, out, ff, d, n, gelu) };
+            crate::dev_seq::prof::end(g, t, || {
+                let a = if gelu { "geglu" } else { "swiglu" };
+                format!("{a} ffn [{:?} {:?} {:?}] {ff}x{d}", wg.0, wu.0, wd.0)
+            });
+            return ok;
+        }
+    }
+    cuda_mm_shared(g, &[(gate, gt, ff), (up, act, ff)], x, d, n)
+        // SAFETY: gt / act are this call's device rows, n * ff each.
+        && if gelu {
+            unsafe { ck::gelu_mul_f32(g.stream(), gt, act, act, n * ff) }.is_ok()
+        } else {
+            unsafe { ck::silu_mul_f32(g.stream(), gt, act, act, n * ff) }.is_ok()
+        }
+        && cuda_mm(g, down, act, out, d, ff, n)
+}
+
+/// Whether `w` can run through [`cuda_mm`], and how: a packed quant the CUDA cache has a
+/// kernel for, or a dense f32 / f16 / bf16 matrix, in host-addressable storage (the cache
+/// uploads it once).
+pub(crate) fn cuda_dev_w(w: &Tensor) -> Option<CudaW> {
+    use rustllama_tensor::Storage;
+    match &w.storage {
+        Storage::CpuOwned(_) | Storage::CpuOwnedSlice { .. } | Storage::MmapBorrowed { .. } => {
+            match w.dtype {
+                Dtype::F32 => Some(CudaW::Dense(ck::DenseKind::F32)),
+                Dtype::F16 => Some(CudaW::Dense(ck::DenseKind::F16)),
+                // Bf16Raw: BF16's bytes kept as stored (Gemma 4's per-layer projection).
+                Dtype::Bf16 | Dtype::Bf16Raw => Some(CudaW::Dense(ck::DenseKind::Bf16)),
+                d => dtype_to_packed_kind(d).map(CudaW::Packed),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `w`, `k` columns wide, runs through [`cuda_mm`]: a packed quant whose blocks
+/// tile `k`, or a dense matrix with `k` a multiple of 8.
+pub(crate) fn cuda_dev_fits(w: &Tensor, k: usize) -> bool {
+    match cuda_dev_w(w) {
+        Some(CudaW::Packed(p)) => k % p.k_alignment() == 0,
+        Some(CudaW::Dense(_)) => k % 8 == 0,
+        None => false,
+    }
+}
+
+/// The attention kernels a device-resident per-layer forward needs on CUDA passed their
+/// verdicts: the f16 tensor-core prefill and the f16 K/V decode.
+pub(crate) fn cuda_seq_attn_verdicts() -> bool {
+    prefill_flash_tc_enabled() && kernel_verdict(rustllama_tuner::VERDICT_ATTN_KV_MIRROR_F16)
+}
+
+/// [`cuda_seq_attn_verdicts`] for the generic per-layer forward
+/// (`RUSTLLAMA_GEN_DEVICE=0|1` overrides).
+pub(crate) fn cuda_seq_attn_ok() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_override("RUSTLLAMA_GEN_DEVICE").unwrap_or_else(cuda_seq_attn_verdicts))
+}
+
 /// The CUDA batched (prefill) path on `device`: the cache's one batched routing
 /// (`CudaMatvecCache::matvec_packed_batched` — the verdict-gated prefill GEMMs for the
 /// weight's kind, then the re-streaming batched matvec) with this model's prefill-GEMM

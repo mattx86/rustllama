@@ -3073,9 +3073,11 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
             .auto_apply_placement
             .then(|| tuner_cached_placement(&model_key))
             .flatten();
-        if cpu.moe_pipeline() {
+        if cpu.moe_pipeline() || cpu.has_own_forward() {
             // The MoE expert placement split the model over every usable GPU at load:
-            // install that split (as the CLI serve path does).
+            // install that split (as the CLI serve path does). A per-layer forward places
+            // its own weights: the planner installs nothing for it (and clears a stale
+            // plan another model left).
             let decision = cpu.auto_place_heat(&Default::default());
             tracing::info!(
                 model = %model_key,

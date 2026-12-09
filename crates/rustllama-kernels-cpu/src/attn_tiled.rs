@@ -471,62 +471,101 @@ struct Sp<T>(T);
 unsafe impl<T> Send for Sp<T> {}
 unsafe impl<T> Sync for Sp<T> {}
 
+/// Where key `t` of a kv head sits: `row(t)` elements past the head's row 0 — row `t` of a
+/// contiguous cache (`rs` the row stride), or row `t % ring` of a ring of `ring` rows.
+#[derive(Clone, Copy)]
+struct Geo {
+    rs: usize,
+    ring: usize,
+}
+
+impl Geo {
+    #[inline(always)]
+    fn row(self, t: usize) -> usize {
+        (if self.ring > 0 { t % self.ring } else { t }) * self.rs
+    }
+}
+
 /// Rows `q[r]` (outputs `o[r]`, unnormalized, state `m[r]` / `l[r]`) against keys
-/// `[t_begin, t_end)` of one kv head (`src` at its row 0); row r admits keys below
-/// `lim[r]`. Key tile outer, row pairs inner, so a tile is read from cache by every row (a
-/// half-precision tile is converted once, before the rows).
+/// `[t_begin, t_end)` of one kv head (`src` at its row 0, its rows placed by `geo`); row r
+/// admits keys in `[lo[r], lim[r])`. Scores are `scale · q·k`, soft-capped `c·tanh(s / c)`
+/// where `softcap` > 0. Key tile outer, row pairs inner, so a tile is read from cache by
+/// every row (a half-precision, int8, strided or ring tile is gathered into f32 once, before
+/// the rows).
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx,avx2,fma"))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn core(
     q: &[*const f32],
     o: &[*mut f32],
     lim: &[usize],
+    lo: &[usize],
     m: &mut [f32],
     l: &mut [f32],
     src: Src,
+    geo: Geo,
     hd: usize,
     t_begin: usize,
     t_end: usize,
     scale: f32,
+    softcap: f32,
 ) {
     use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
     let nr = q.len();
     let mut s = [[0f32; SP]; 2];
     let mut p = [[0f32; SP]; 2];
     let mut dummy = [0f32; 512];
+    // Rows `t * hd` apart from row 0, no ring: a tile is one contiguous run.
+    let flat = geo.rs == hd && geo.ring == 0;
     let (mut kt, mut vt) = match src {
-        Src::F32 { .. } => (Vec::new(), Vec::new()),
-        Src::Half { .. } | Src::Q8 { .. } => (vec![0f32; KT * hd], vec![0f32; KT * hd]),
+        Src::F32 { .. } if flat => (Vec::new(), Vec::new()),
+        _ => (vec![0f32; KT * hd], vec![0f32; KT * hd]),
     };
     let mut t0 = t_begin;
     while t0 < t_end {
         let t1 = (t0 + KT).min(t_end);
         let (kb, vb) = match src {
-            Src::F32 { k, v } => (k.add(t0 * hd), v.add(t0 * hd)),
+            Src::F32 { k, v } if flat => (k.add(t0 * hd), v.add(t0 * hd)),
+            Src::F32 { k, v } => {
+                for t in t0..t1 {
+                    let (a, r) = ((t - t0) * hd, geo.row(t));
+                    std::ptr::copy_nonoverlapping(k.add(r), kt.as_mut_ptr().add(a), hd);
+                    std::ptr::copy_nonoverlapping(v.add(r), vt.as_mut_ptr().add(a), hd);
+                }
+                (kt.as_ptr(), vt.as_ptr())
+            }
             Src::Half { k, v, bf16 } => {
-                let n = (t1 - t0) * hd;
-                let ks = std::slice::from_raw_parts(k.add(t0 * hd), n);
-                let vs = std::slice::from_raw_parts(v.add(t0 * hd), n);
-                if bf16 {
-                    ks.reinterpret_cast::<half::bf16>()
-                        .convert_to_f32_slice(&mut kt[..n]);
-                    vs.reinterpret_cast::<half::bf16>()
-                        .convert_to_f32_slice(&mut vt[..n]);
+                // One conversion over the whole tile where it is contiguous, else a row at
+                // a time.
+                let runs: &mut dyn Iterator<Item = (usize, usize, usize)> = if flat {
+                    &mut std::iter::once((t0 * hd, 0, (t1 - t0) * hd))
                 } else {
-                    ks.reinterpret_cast::<half::f16>()
-                        .convert_to_f32_slice(&mut kt[..n]);
-                    vs.reinterpret_cast::<half::f16>()
-                        .convert_to_f32_slice(&mut vt[..n]);
+                    &mut (t0..t1).map(|t| (geo.row(t), (t - t0) * hd, hd))
+                };
+                for (r, a, n) in runs {
+                    let ks = std::slice::from_raw_parts(k.add(r), n);
+                    let vs = std::slice::from_raw_parts(v.add(r), n);
+                    if bf16 {
+                        ks.reinterpret_cast::<half::bf16>()
+                            .convert_to_f32_slice(&mut kt[a..a + n]);
+                        vs.reinterpret_cast::<half::bf16>()
+                            .convert_to_f32_slice(&mut vt[a..a + n]);
+                    } else {
+                        ks.reinterpret_cast::<half::f16>()
+                            .convert_to_f32_slice(&mut kt[a..a + n]);
+                        vs.reinterpret_cast::<half::f16>()
+                            .convert_to_f32_slice(&mut vt[a..a + n]);
+                    }
                 }
                 (kt.as_ptr(), vt.as_ptr())
             }
             Src::Q8 { k, ks, v, vs } => {
                 for t in t0..t1 {
                     let (a, b) = ((t - t0) * hd, (t - t0 + 1) * hd);
-                    let kr = std::slice::from_raw_parts(k.add(t * hd), hd);
-                    let vr = std::slice::from_raw_parts(v.add(t * hd), hd);
-                    deq_i8_row(kr, *ks.add(t), &mut kt[a..b]);
-                    deq_i8_row(vr, *vs.add(t), &mut vt[a..b]);
+                    let r = geo.row(t);
+                    let kr = std::slice::from_raw_parts(k.add(r), hd);
+                    let vr = std::slice::from_raw_parts(v.add(r), hd);
+                    deq_i8_row(kr, *ks.add(r / hd), &mut kt[a..b]);
+                    deq_i8_row(vr, *vs.add(r / hd), &mut vt[a..b]);
                 }
                 (kt.as_ptr(), vt.as_ptr())
             }
@@ -535,31 +574,51 @@ unsafe fn core(
         while r < nr {
             let pair = r + 1 < nr;
             let r1 = if pair { r + 1 } else { r };
-            let n0 = lim[r].min(t1).saturating_sub(t0);
-            let n1 = if pair {
-                lim[r1].min(t1).saturating_sub(t0)
-            } else {
-                0
+            // Each row's admitted keys in this tile: `[a, b)` from the tile's start.
+            let span = |r: usize| {
+                let b = lim[r].min(t1).saturating_sub(t0);
+                (lo[r].saturating_sub(t0).min(b), b)
             };
-            let nmax = n0.max(n1);
+            let (a0, b0) = span(r);
+            let (a1, b1) = if pair { span(r1) } else { (0, 0) };
+            let nmax = b0.max(b1);
             if nmax > 0 {
                 simd::dots2(q[r], q[r1], kb, hd, nmax, scale, &mut s);
                 let [s0, s1] = &mut s;
                 let [p0, p1] = &mut p;
-                let a0 = simd::softmax_row(s0, p0, n0, nmax, &mut m[r], &mut l[r]);
-                let (a1, o1) = if pair {
-                    let a1 = simd::softmax_row(s1, p1, n1, nmax, &mut m[r1], &mut l[r1]);
-                    (a1, o[r1])
+                let n0 = mask_scores(s0, a0, b0, softcap);
+                let n1 = mask_scores(s1, a1, b1, softcap);
+                let w0 = simd::softmax_row(s0, p0, n0, nmax, &mut m[r], &mut l[r]);
+                let (w1, o1) = if pair {
+                    let w1 = simd::softmax_row(s1, p1, n1, nmax, &mut m[r1], &mut l[r1]);
+                    (w1, o[r1])
                 } else {
                     p1[..(nmax + 7) & !7].fill(0.0);
                     (1.0, dummy.as_mut_ptr())
                 };
-                simd::pv2(o[r], o1, a0, a1, p0, p1, vb, hd, nmax);
+                simd::pv2(o[r], o1, w0, w1, p0, p1, vb, hd, nmax);
             }
             r += 2;
         }
         t0 = t1;
     }
+}
+
+/// A row's tile scores before its softmax: keys below `a` masked out (`-inf`, which the
+/// softmax turns into an exact 0), keys `[a, b)` soft-capped where `softcap` > 0. Returns the
+/// key count the softmax takes: `b`, or 0 where no key is admitted (all masked).
+#[inline(always)]
+fn mask_scores(s: &mut [f32; SP], a: usize, b: usize, softcap: f32) -> usize {
+    if a >= b {
+        return 0;
+    }
+    s[..a].fill(f32::NEG_INFINITY);
+    if softcap > 0.0 {
+        for x in &mut s[a..b] {
+            *x = softcap * (*x / softcap).tanh();
+        }
+    }
+    b
 }
 
 #[inline]
@@ -576,6 +635,120 @@ fn run(ntask: usize, par: bool, f: impl Fn(usize) + Sync + Send) {
         crate::spin_pool::par_for(ntask, f);
     } else {
         (0..ntask).for_each(f);
+    }
+}
+
+/// Attention beyond the plain causal form: the score scale, a soft-cap, a sliding window, a
+/// chunk mask and per-head sink logits.
+#[derive(Clone, Copy, Debug)]
+pub struct Opts<'a> {
+    /// Score scale (`1/sqrt(head_dim)` in the plain form).
+    pub scale: f32,
+    /// `c` of the score soft-cap `c·tanh(s / c)` (Gemma 2); 0 = none.
+    pub softcap: f32,
+    /// A query at position p admits keys `> p - window` (sliding-window layers); 0 = every
+    /// earlier key.
+    pub window: usize,
+    /// A query at p admits keys `>= p / chunk * chunk` (Llama 4's chunked attention); 0 =
+    /// none.
+    pub chunk: usize,
+    /// One logit per query head that joins the softmax's denominator with no value
+    /// (attention sinks).
+    pub sinks: Option<&'a [f32]>,
+}
+
+impl Opts<'_> {
+    /// Plain causal attention: scale `1/sqrt(head_dim)`, nothing else.
+    pub fn plain(head_dim: usize) -> Self {
+        Self {
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            softcap: 0.0,
+            window: 0,
+            chunk: 0,
+            sinks: None,
+        }
+    }
+
+    /// The first key a query at position `p` admits.
+    #[inline]
+    fn lo(&self, p: usize) -> usize {
+        let a = if self.window > 0 {
+            (p + 1).saturating_sub(self.window)
+        } else {
+            0
+        };
+        // Chunked attention: not before the query's own chunk (chunk 0 = none).
+        match p.checked_div(self.chunk) {
+            Some(c) => a.max(c * self.chunk),
+            None => a,
+        }
+    }
+
+    /// `1 / (l + exp(sink - m))`: the normalizer of query head `h`'s output, its sink logit
+    /// in the denominator where there is one.
+    #[inline]
+    fn norm(&self, h: usize, m: f32, l: f32) -> f32 {
+        let den = match self.sinks {
+            // m = -inf (no key) makes the sink term +inf: the output is 0, as it should be.
+            Some(sk) => l + (sk[h] - m).exp(),
+            None => l,
+        };
+        if den > 0.0 {
+            1.0 / den
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Where a K / V cache keeps its rows, in elements: kv head h's row 0 at `h * head_stride`,
+/// the rows of consecutive positions `row_stride` apart — position t's at row `t % ring` on a
+/// ring of `ring` rows (0: row t).
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub head_stride: usize,
+    pub row_stride: usize,
+    pub ring: usize,
+}
+
+impl Layout {
+    /// `[n_kv_heads, max_ctx, head_dim]`: the layout the entry points without one take.
+    pub fn head_major(max_ctx: usize, head_dim: usize) -> Self {
+        Self {
+            head_stride: max_ctx * head_dim,
+            row_stride: head_dim,
+            ring: 0,
+        }
+    }
+
+    /// `[position][n_kv_heads * head_dim]` (each position's rows of every kv head side by
+    /// side), a ring of `ring` positions where `ring` > 0.
+    pub fn position_major(n_kv_heads: usize, head_dim: usize, ring: usize) -> Self {
+        Self {
+            head_stride: head_dim,
+            row_stride: n_kv_heads * head_dim,
+            ring,
+        }
+    }
+
+    fn geo(&self) -> Geo {
+        Geo {
+            rs: self.row_stride,
+            ring: self.ring,
+        }
+    }
+
+    /// Elements a K (or V) slice must hold for the keys below `kv_end`.
+    fn need(&self, n_kv_heads: usize, head_dim: usize, kv_end: usize) -> usize {
+        let rows = if self.ring > 0 {
+            self.ring.min(kv_end)
+        } else {
+            kv_end
+        };
+        if rows == 0 || n_kv_heads == 0 {
+            return 0;
+        }
+        (n_kv_heads - 1) * self.head_stride + (rows - 1) * self.row_stride + head_dim
     }
 }
 
@@ -596,8 +769,39 @@ pub fn prefill(
     kv_len_base: usize,
     n_new: usize,
 ) {
-    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
-    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(kv_len_base + n_new <= max_ctx);
+    prefill_ex(
+        q,
+        k,
+        v,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        Layout::head_major(max_ctx, head_dim),
+        kv_len_base,
+        n_new,
+        Opts::plain(head_dim),
+    );
+}
+
+/// [`prefill`] over a cache in any [`Layout`], with [`Opts`].
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_ex(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layout: Layout,
+    kv_len_base: usize,
+    n_new: usize,
+    opts: Opts<'_>,
+) {
+    let need = layout.need(n_kv_heads, head_dim, kv_len_base + n_new);
+    assert!(k.len() >= need && v.len() >= need);
     let src = Src::F32 {
         k: k.as_ptr(),
         v: v.as_ptr(),
@@ -609,9 +813,10 @@ pub fn prefill(
         n_heads,
         n_kv_heads,
         head_dim,
-        max_ctx,
+        layout,
         kv_len_base,
         n_new,
+        opts,
     );
 }
 
@@ -631,8 +836,41 @@ pub fn prefill_half(
     kv_len_base: usize,
     n_new: usize,
 ) {
-    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
-    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(kv_len_base + n_new <= max_ctx);
+    prefill_half_ex(
+        q,
+        k,
+        v,
+        bf16,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        Layout::head_major(max_ctx, head_dim),
+        kv_len_base,
+        n_new,
+        Opts::plain(head_dim),
+    );
+}
+
+/// [`prefill_half`] over a cache in any [`Layout`], with [`Opts`].
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_half_ex(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    bf16: bool,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layout: Layout,
+    kv_len_base: usize,
+    n_new: usize,
+    opts: Opts<'_>,
+) {
+    let need = layout.need(n_kv_heads, head_dim, kv_len_base + n_new);
+    assert!(k.len() >= need && v.len() >= need);
     let src = Src::Half {
         k: k.as_ptr(),
         v: v.as_ptr(),
@@ -645,9 +883,10 @@ pub fn prefill_half(
         n_heads,
         n_kv_heads,
         head_dim,
-        max_ctx,
+        layout,
         kv_len_base,
         n_new,
+        opts,
     );
 }
 
@@ -671,6 +910,7 @@ pub fn prefill_q8(
     assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
     assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
     assert!(k_scales.len() >= n_kv_heads * max_ctx && v_scales.len() >= n_kv_heads * max_ctx);
+    assert!(kv_len_base + n_new <= max_ctx);
     let src = Src::Q8 {
         k: k.as_ptr(),
         ks: k_scales.as_ptr(),
@@ -684,9 +924,10 @@ pub fn prefill_q8(
         n_heads,
         n_kv_heads,
         head_dim,
-        max_ctx,
+        Layout::head_major(max_ctx, head_dim),
         kv_len_base,
         n_new,
+        Opts::plain(head_dim),
     );
 }
 
@@ -698,19 +939,25 @@ fn prefill_src(
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    max_ctx: usize,
+    layout: Layout,
     kv_len_base: usize,
     n_new: usize,
+    opts: Opts<'_>,
 ) {
     assert!(usable(head_dim));
-    assert!(n_heads % n_kv_heads == 0 && kv_len_base + n_new <= max_ctx);
+    assert!(n_heads % n_kv_heads == 0);
     assert!(q.len() >= n_new * n_heads * head_dim && out.len() >= n_new * n_heads * head_dim);
+    assert!(opts.sinks.is_none_or(|sk| sk.len() >= n_heads));
     if n_new == 0 {
         return;
     }
+    if layout.ring > 0 {
+        // Every query of the call must find its keys still in the ring.
+        assert!(kv_len_base + n_new - opts.lo(kv_len_base) <= layout.ring);
+    }
     let g = n_heads / n_kv_heads;
     let hd = head_dim;
-    let scale = 1.0 / (hd as f32).sqrt();
+    let geo = layout.geo();
     let threads = rayon::current_num_threads().max(1);
     let work = n_heads * n_new * (kv_len_base + n_new.div_ceil(2)) * hd;
     let par = threads > 1 && work >= PAR_MIN;
@@ -734,7 +981,9 @@ fn prefill_src(
         let mut qr = Vec::with_capacity(rows);
         let mut or = Vec::with_capacity(rows);
         let mut lim = Vec::with_capacity(rows);
+        let mut lo = Vec::with_capacity(rows);
         for qi in qa..qe {
+            let p = kv_len_base + qi;
             for gi in 0..g {
                 let off = (qi * n_heads + kvh * g + gi) * hd;
                 // SAFETY: in bounds by the asserts; this task's rows are its own.
@@ -744,28 +993,36 @@ fn prefill_src(
                     std::ptr::write_bytes(o, 0, hd);
                     or.push(o);
                 }
-                lim.push(kv_len_base + qi + 1);
+                lim.push(p + 1);
+                lo.push(opts.lo(p));
             }
         }
         let mut m = vec![f32::NEG_INFINITY; rows];
         let mut l = vec![0f32; rows];
-        let base = kvh * max_ctx * hd;
-        // SAFETY: usable() checked the CPU features; K / V rows below kv_len_base + qe exist.
+        // `lo` never decreases with the position: the block's first query admits the
+        // earliest key any of its rows does.
+        let t_begin = opts.lo(kv_len_base + qa);
+        // SAFETY: usable() checked the CPU features; the callers checked the cache holds
+        // every key below kv_len_base + qe in `layout`.
         unsafe {
             core(
                 &qr,
                 &or,
                 &lim,
+                &lo,
                 &mut m,
                 &mut l,
-                src.at(base, hd),
+                src.at(kvh * layout.head_stride, hd),
+                geo,
                 hd,
-                0,
+                t_begin,
                 kv_len_base + qe,
-                scale,
+                opts.scale,
+                opts.softcap,
             );
             for r in 0..rows {
-                scale_row(or[r], hd, if l[r] > 0.0 { 1.0 / l[r] } else { 0.0 });
+                let h = kvh * g + r % g;
+                scale_row(or[r], hd, opts.norm(h, m[r], l[r]));
             }
         }
     });
@@ -786,13 +1043,45 @@ pub fn decode(
     max_ctx: usize,
     kv_len: usize,
 ) {
-    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
-    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(kv_len <= max_ctx);
+    decode_ex(
+        q,
+        k,
+        v,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        Layout::head_major(max_ctx, head_dim),
+        kv_len,
+        Opts::plain(head_dim),
+    );
+}
+
+/// [`decode`] over a cache in any [`Layout`], with [`Opts`] (the query at position
+/// `kv_len - 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_ex(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layout: Layout,
+    kv_len: usize,
+    opts: Opts<'_>,
+) {
+    let need = layout.need(n_kv_heads, head_dim, kv_len);
+    assert!(k.len() >= need && v.len() >= need);
     let src = Src::F32 {
         k: k.as_ptr(),
         v: v.as_ptr(),
     };
-    decode_src(q, src, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len);
+    decode_src(
+        q, src, out, n_heads, n_kv_heads, head_dim, layout, kv_len, opts,
+    );
 }
 
 /// [`decode`] over an f16 (`bf16 = false`) or bf16 cache given as its bit patterns, same
@@ -810,14 +1099,47 @@ pub fn decode_half(
     max_ctx: usize,
     kv_len: usize,
 ) {
-    assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
-    assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
+    assert!(kv_len <= max_ctx);
+    decode_half_ex(
+        q,
+        k,
+        v,
+        bf16,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        Layout::head_major(max_ctx, head_dim),
+        kv_len,
+        Opts::plain(head_dim),
+    );
+}
+
+/// [`decode_half`] over a cache in any [`Layout`], with [`Opts`].
+#[allow(clippy::too_many_arguments)]
+pub fn decode_half_ex(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    bf16: bool,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layout: Layout,
+    kv_len: usize,
+    opts: Opts<'_>,
+) {
+    let need = layout.need(n_kv_heads, head_dim, kv_len);
+    assert!(k.len() >= need && v.len() >= need);
     let src = Src::Half {
         k: k.as_ptr(),
         v: v.as_ptr(),
         bf16,
     };
-    decode_src(q, src, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len);
+    decode_src(
+        q, src, out, n_heads, n_kv_heads, head_dim, layout, kv_len, opts,
+    );
 }
 
 /// [`decode`] over a Q8_0 K/V cache, layouts as [`prefill_q8`].
@@ -838,13 +1160,24 @@ pub fn decode_q8(
     assert!(k.len() >= n_kv_heads * max_ctx * head_dim);
     assert!(v.len() >= n_kv_heads * max_ctx * head_dim);
     assert!(k_scales.len() >= n_kv_heads * max_ctx && v_scales.len() >= n_kv_heads * max_ctx);
+    assert!(kv_len <= max_ctx);
     let src = Src::Q8 {
         k: k.as_ptr(),
         ks: k_scales.as_ptr(),
         v: v.as_ptr(),
         vs: v_scales.as_ptr(),
     };
-    decode_src(q, src, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len);
+    decode_src(
+        q,
+        src,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        Layout::head_major(max_ctx, head_dim),
+        kv_len,
+        Opts::plain(head_dim),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -855,28 +1188,36 @@ fn decode_src(
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    max_ctx: usize,
+    layout: Layout,
     kv_len: usize,
+    opts: Opts<'_>,
 ) {
     assert!(usable(head_dim));
-    assert!(n_heads % n_kv_heads == 0 && kv_len <= max_ctx);
+    assert!(n_heads % n_kv_heads == 0);
     assert!(q.len() >= n_heads * head_dim && out.len() >= n_heads * head_dim);
+    assert!(opts.sinks.is_none_or(|sk| sk.len() >= n_heads));
     let hd = head_dim;
     if kv_len == 0 {
         out[..n_heads * hd].fill(0.0);
         return;
     }
+    // The keys the query (at kv_len - 1) admits; every head admits the same ones.
+    let kv_lo = opts.lo(kv_len - 1);
+    if layout.ring > 0 {
+        assert!(kv_len - kv_lo <= layout.ring);
+    }
+    let span = kv_len - kv_lo;
     let g = n_heads / n_kv_heads;
-    let scale = 1.0 / (hd as f32).sqrt();
+    let geo = layout.geo();
     let threads = rayon::current_num_threads().max(1);
-    let par = threads > 1 && n_heads * kv_len * hd >= PAR_MIN;
+    let par = threads > 1 && n_heads * span * hd >= PAR_MIN;
     let splits = if par {
-        threads.div_ceil(n_kv_heads).min(kv_len.div_ceil(KT)).max(1)
+        threads.div_ceil(n_kv_heads).min(span.div_ceil(KT)).max(1)
     } else {
         1
     };
-    let chunk = kv_len.div_ceil(splits);
-    let splits = kv_len.div_ceil(chunk);
+    let chunk = span.div_ceil(splits);
+    let splits = span.div_ceil(chunk);
     let qp = Sp(q.as_ptr());
     if splits == 1 {
         let op = Sp(out.as_mut_ptr());
@@ -895,25 +1236,28 @@ fn decode_src(
                 }
             }
             let lim = vec![kv_len; g];
+            let lo = vec![kv_lo; g];
             let mut m = vec![f32::NEG_INFINITY; g];
             let mut l = vec![0f32; g];
-            let base = kvh * max_ctx * hd;
-            // SAFETY: features checked by usable(); keys below kv_len exist.
+            // SAFETY: features checked by usable(); the callers checked the keys exist.
             unsafe {
                 core(
                     &qr,
                     &or,
                     &lim,
+                    &lo,
                     &mut m,
                     &mut l,
-                    src.at(base, hd),
+                    src.at(kvh * layout.head_stride, hd),
+                    geo,
                     hd,
-                    0,
+                    kv_lo,
                     kv_len,
-                    scale,
+                    opts.scale,
+                    opts.softcap,
                 );
                 for gi in 0..g {
-                    scale_row(or[gi], hd, if l[gi] > 0.0 { 1.0 / l[gi] } else { 0.0 });
+                    scale_row(or[gi], hd, opts.norm(kvh * g + gi, m[gi], l[gi]));
                 }
             }
         });
@@ -933,7 +1277,7 @@ fn decode_src(
             let (qp, ap, mp, lp) = (qp, ap, mp, lp);
             let kvh = i / splits;
             let sidx = i % splits;
-            let t0 = sidx * chunk;
+            let t0 = kv_lo + sidx * chunk;
             let t1 = (t0 + chunk).min(kv_len);
             let mut qr = Vec::with_capacity(g);
             let mut or = Vec::with_capacity(g);
@@ -946,22 +1290,25 @@ fn decode_src(
                 }
             }
             let lim = vec![t1; g];
+            let lo = vec![t0; g];
             let mut m = vec![f32::NEG_INFINITY; g];
             let mut l = vec![0f32; g];
-            let base = kvh * max_ctx * hd;
             // SAFETY: as above.
             unsafe {
                 core(
                     &qr,
                     &or,
                     &lim,
+                    &lo,
                     &mut m,
                     &mut l,
-                    src.at(base, hd),
+                    src.at(kvh * layout.head_stride, hd),
+                    geo,
                     hd,
                     t0,
                     t1,
-                    scale,
+                    opts.scale,
+                    opts.softcap,
                 );
                 for gi in 0..g {
                     let j = (kvh * g + gi) * splits + sidx;
@@ -991,7 +1338,7 @@ fn decode_src(
                 o[d] += w * a[d];
             }
         }
-        let inv = if lt > 0.0 { 1.0 / lt } else { 0.0 };
+        let inv = opts.norm(h, mx, lt);
         for x in o.iter_mut() {
             *x *= inv;
         }
@@ -1069,6 +1416,257 @@ mod tests {
             decode(&q, &k, &v, &mut got, nh, nkv, hd, mc, kvl);
             check(&got, &want, &format!("decode {nh}/{nkv}/{hd} kv {kvl}"));
         }
+    }
+
+    /// The direct form of [`Opts`] over per-position K / V rows `kr` / `vr`
+    /// (`[pos][n_kv * hd]`): query row `qi` at position `base + qi`.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_ex(
+        q: &[f32],
+        kr: &[f32],
+        vr: &[f32],
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        base: usize,
+        nn: usize,
+        o: &Opts<'_>,
+    ) -> Vec<f32> {
+        let g = nh / nkv;
+        let mut out = vec![0f32; nn * nh * hd];
+        for qi in 0..nn {
+            let p = base + qi;
+            for h in 0..nh {
+                let kvh = h / g;
+                let qv = &q[(qi * nh + h) * hd..][..hd];
+                let keys: Vec<usize> = (o.lo(p)..=p).collect();
+                let sc: Vec<f64> = keys
+                    .iter()
+                    .map(|&t| {
+                        let kv = &kr[(t * nkv + kvh) * hd..][..hd];
+                        let d: f64 = qv.iter().zip(kv).map(|(a, b)| *a as f64 * *b as f64).sum();
+                        let s = d * o.scale as f64;
+                        if o.softcap > 0.0 {
+                            o.softcap as f64 * (s / o.softcap as f64).tanh()
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+                let sink = o.sinks.map(|sk| sk[h] as f64);
+                let mx = sc
+                    .iter()
+                    .copied()
+                    .chain(sink)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let w: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let den: f64 = w.iter().sum::<f64>() + sink.map_or(0.0, |s| (s - mx).exp());
+                let or = &mut out[(qi * nh + h) * hd..][..hd];
+                for (j, &t) in keys.iter().enumerate() {
+                    let vv = &vr[(t * nkv + kvh) * hd..][..hd];
+                    for d in 0..hd {
+                        or[d] += (w[j] / den * vv[d] as f64) as f32;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Window, chunk, soft-cap, sinks and a non-default scale over a position-major ring
+    /// cache (f32 and f16) and a head-major one, prefill and decode (split and unsplit).
+    #[test]
+    fn opts_and_layouts_match_reference() {
+        if !usable(64) {
+            return;
+        }
+        let sinks: Vec<f32> = fill(16, 21).iter().map(|x| 2.0 * x).collect();
+        let cases: [(usize, usize, usize, usize, usize, Opts<'_>); 5] = [
+            // (n_heads, n_kv, hd, base, n_new, opts)
+            (
+                8,
+                2,
+                64,
+                30,
+                40,
+                Opts {
+                    scale: 0.11,
+                    softcap: 0.0,
+                    window: 24,
+                    chunk: 0,
+                    sinks: None,
+                },
+            ),
+            (
+                8,
+                1,
+                128,
+                0,
+                70,
+                Opts {
+                    scale: 0.09,
+                    softcap: 5.0,
+                    window: 0,
+                    chunk: 0,
+                    sinks: None,
+                },
+            ),
+            (
+                16,
+                4,
+                64,
+                50,
+                33,
+                Opts {
+                    scale: 0.125,
+                    softcap: 0.0,
+                    window: 0,
+                    chunk: 16,
+                    sinks: None,
+                },
+            ),
+            (
+                16,
+                8,
+                64,
+                10,
+                20,
+                Opts {
+                    scale: 0.125,
+                    softcap: 0.0,
+                    window: 9,
+                    chunk: 0,
+                    sinks: Some(&sinks),
+                },
+            ),
+            (
+                4,
+                4,
+                96,
+                700,
+                1,
+                Opts {
+                    scale: 0.1,
+                    softcap: 3.0,
+                    window: 300,
+                    chunk: 0,
+                    sinks: Some(&sinks),
+                },
+            ),
+        ];
+        for (ci, &(nh, nkv, hd, base, nn, o)) in cases.iter().enumerate() {
+            let end = base + nn;
+            let q: Vec<f32> = fill(nn * nh * hd, 30 + ci as u32)
+                .iter()
+                .map(|x| 3.0 * x)
+                .collect();
+            let kr: Vec<f32> = fill(end * nkv * hd, 40 + ci as u32)
+                .iter()
+                .map(|x| 3.0 * x)
+                .collect();
+            let vr = fill(end * nkv * hd, 50 + ci as u32);
+            // f16-rounded copies, so the f16 cache and its reference hold the same values.
+            let r16 = |x: &[f32]| -> Vec<f32> {
+                x.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect()
+            };
+            let (k16r, v16r) = (r16(&kr), r16(&vr));
+            let want = reference_ex(&q, &kr, &vr, nh, nkv, hd, base, nn, &o);
+            let want16 = reference_ex(&q, &k16r, &v16r, nh, nkv, hd, base, nn, &o);
+            // Head-major f32 cache.
+            let mc = end + 3;
+            let mut kh = vec![0f32; nkv * mc * hd];
+            let mut vh = vec![0f32; nkv * mc * hd];
+            for t in 0..end {
+                for h in 0..nkv {
+                    let src = (t * nkv + h) * hd;
+                    let dst = (h * mc + t) * hd;
+                    kh[dst..dst + hd].copy_from_slice(&kr[src..src + hd]);
+                    vh[dst..dst + hd].copy_from_slice(&vr[src..src + hd]);
+                }
+            }
+            let mut got = vec![f32::NAN; nn * nh * hd];
+            let hm = Layout::head_major(mc, hd);
+            if nn == 1 {
+                decode_ex(&q, &kh, &vh, &mut got, nh, nkv, hd, hm, end, o);
+            } else {
+                prefill_ex(&q, &kh, &vh, &mut got, nh, nkv, hd, hm, base, nn, o);
+            }
+            check(&got, &want, &format!("case {ci} head-major f32"));
+            // Position-major f16 ring: as small as the queries allow, written in order.
+            let ring = if o.window > 0 { o.window + nn } else { 0 };
+            let slots = if ring > 0 { ring } else { end };
+            let row = nkv * hd;
+            let mut kp = vec![0u16; slots * row];
+            let mut vp = vec![0u16; slots * row];
+            for t in 0..end {
+                let sl = if ring > 0 { t % ring } else { t };
+                for d in 0..row {
+                    kp[sl * row + d] = half::f16::from_f32(kr[t * row + d]).to_bits();
+                    vp[sl * row + d] = half::f16::from_f32(vr[t * row + d]).to_bits();
+                }
+            }
+            let pm = Layout::position_major(nkv, hd, ring);
+            let mut got = vec![f32::NAN; nn * nh * hd];
+            if nn == 1 {
+                decode_half_ex(&q, &kp, &vp, false, &mut got, nh, nkv, hd, pm, end, o);
+            } else {
+                prefill_half_ex(&q, &kp, &vp, false, &mut got, nh, nkv, hd, pm, base, nn, o);
+            }
+            check(
+                &got,
+                &want16,
+                &format!("case {ci} position-major f16 ring {ring}"),
+            );
+            // Every query of a prefill as its own decode step: the split decode path.
+            if nn > 1 {
+                let mut got = vec![f32::NAN; nh * hd];
+                let qi = nn - 1;
+                decode_ex(
+                    &q[qi * nh * hd..],
+                    &kh,
+                    &vh,
+                    &mut got,
+                    nh,
+                    nkv,
+                    hd,
+                    hm,
+                    end,
+                    o,
+                );
+                check(
+                    &got,
+                    &want[qi * nh * hd..],
+                    &format!("case {ci} decode of the last row"),
+                );
+            }
+        }
+        // A decode long enough to split across the pool, with a window, sinks and a cap.
+        let (nh, nkv, hd, end) = (16usize, 2usize, 128usize, 3000usize);
+        let o = Opts {
+            scale: 0.1,
+            softcap: 4.0,
+            window: 2500,
+            chunk: 0,
+            sinks: Some(&sinks),
+        };
+        let q: Vec<f32> = fill(nh * hd, 61).iter().map(|x| 3.0 * x).collect();
+        let kr: Vec<f32> = fill(end * nkv * hd, 62).iter().map(|x| 3.0 * x).collect();
+        let vr = fill(end * nkv * hd, 63);
+        let want = reference_ex(&q, &kr, &vr, nh, nkv, hd, end - 1, 1, &o);
+        let mut got = vec![f32::NAN; nh * hd];
+        decode_ex(
+            &q,
+            &kr,
+            &vr,
+            &mut got,
+            nh,
+            nkv,
+            hd,
+            Layout::position_major(nkv, hd, 0),
+            end,
+            o,
+        );
+        check(&got, &want, "split decode position-major");
     }
 
     /// The f16 / bf16 cache path against the scalar reference over the same rounded values.

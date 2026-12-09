@@ -284,6 +284,10 @@ pub struct HybridConfig {
     /// *hybrid-arch* MTP key; pure DeepSeek-V3 uses
     /// `{arch}.mtp.head_count`. The loader checks both.
     pub nextn_predict_layers: u32,
+    /// Value head `h` reads key head `h / (n_v / n_k)` (HF's GROUPED order, kept by
+    /// Qwen3-Next's GGUFs: fused `ssm_in` / `ssm_ba`) instead of `h % n_k` (the TILED
+    /// order Qwen3.5 / 3.6 / 3.8 conversions reorder to). Set by the loader.
+    pub v_grouped: bool,
 }
 
 /// PrismML Hadamard rotation metadata (`prism.hadamard.*`) — present
@@ -619,8 +623,11 @@ impl LlamaConfig {
         // `{arch}.ssm.state_size`. We require both so a pure-transformer
         // model that happens to declare `full_attention_interval` for
         // some other reason can't accidentally route to the SSM path.
+        // Qwen3-Next (`qwen3next`) has no `full_attention_interval` key: every fourth
+        // layer is attention (the loader also trusts `attn_q` presence per layer).
+        let next_interval = matches!(arch.as_str(), "qwen3next" | "qwen3_next").then_some(4);
         let hybrid = match (
-            u32_optional(gguf, &key("full_attention_interval")),
+            u32_optional(gguf, &key("full_attention_interval")).or(next_interval),
             u32_optional(gguf, &key("ssm.state_size")),
         ) {
             (Some(interval), Some(state_size)) if interval > 0 => Some(HybridConfig {
@@ -637,6 +644,11 @@ impl LlamaConfig {
                     &key("expert_shared_feed_forward_length"),
                 ),
                 nextn_predict_layers: u32_optional(gguf, &key("nextn_predict_layers")).unwrap_or(0),
+                // Qwen3-Next's fused `ssm_in` keeps HF's grouped value heads (read off
+                // the official GGUF against `Qwen/Qwen3-Next-80B-A3B-Instruct`: every row
+                // of ssm_in / ssm_ba, the conv channels, ssm_a and dt_bias in HF order).
+                v_grouped: (0..n_layers)
+                    .any(|i| gguf.tensor(&format!("blk.{i}.ssm_in.weight")).is_some()),
             }),
             _ => None,
         };

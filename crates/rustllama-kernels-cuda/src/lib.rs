@@ -502,6 +502,18 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // Q8_0 (fmt 0) / Q5_0 (fmt 1) with K % 128 == 0 but not % 256: int8 tensor cores off
+    // the raw blocks. 1 = not handled here.
+    fn rsl_cuda_gemm_legacy_w8a8_dense(
+        s: *mut RslCudaStreamRaw,
+        fmt: c_int,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     // The raw-block FFN gate + up + SwiGLU in one launch (`act` = silu(x Wg^T) * (x Wu^T)).
     // 1 = not handled here (run gate and up one by one).
     fn rsl_cuda_gemm_raw_swiglu(
@@ -1391,6 +1403,176 @@ extern "C" {
         branch: *const f32,
         n: c_int,
     ) -> c_int;
+    fn rsl_cuda_scale_f32(s: *mut RslCudaStreamRaw, x: *mut f32, f: f32, n: c_int) -> c_int;
+    fn rsl_cuda_gelu_mul_f32(
+        s: *mut RslCudaStreamRaw,
+        g: *const f32,
+        u: *const f32,
+        out: *mut f32,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_hyb_conv_silu(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        w: *const f32,
+        state: *mut f32,
+        out: *mut f32,
+        n: c_int,
+        c: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_hyb_delta_rule(
+        s: *mut RslCudaStreamRaw,
+        qkv: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        state: *mut f32,
+        o: *mut f32,
+        n: c_int,
+        n_v: c_int,
+        n_qk: c_int,
+        qk: c_int,
+        c: c_int,
+        vd: c_int,
+    ) -> c_int;
+    fn rsl_cuda_hyb_gated_rmsnorm(
+        s: *mut RslCudaStreamRaw,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        rows: c_int,
+        width: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_cuda_hyb_attn_post(
+        s: *mut RslCudaStreamRaw,
+        qg: *const f32,
+        k: *const f32,
+        v: *const f32,
+        qn: *const f32,
+        kn: *const f32,
+        inv: *const f32,
+        q: *mut f32,
+        km: *mut c_void,
+        vm: *mut c_void,
+        kst: *mut f32,
+        vst: *mut f32,
+        sst: std::os::raw::c_long,
+        shs: std::os::raw::c_long,
+        n: c_int,
+        nh: c_int,
+        nkv: c_int,
+        hd: c_int,
+        rd: c_int,
+        cap: c_int,
+        dpos: *const c_int,
+        pos0: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_cuda_hyb_attn_gate(
+        s: *mut RslCudaStreamRaw,
+        a: *mut f32,
+        qg: *const f32,
+        n: c_int,
+        nh: c_int,
+        hd: c_int,
+    ) -> c_int;
+    fn rsl_cuda_softcap_f32(
+        s: *mut RslCudaStreamRaw,
+        x: *mut f32,
+        n: std::os::raw::c_long,
+        c: f32,
+    ) -> c_int;
+    fn rsl_cuda_dense_mm(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        kind: c_int,
+        x: *const f32,
+        y: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_altup_router(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        rw: *const f32,
+        out: *mut f32,
+        n: c_int,
+        d: c_int,
+        ni: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_cuda_altup_predict(
+        s: *mut RslCudaStreamRaw,
+        st: *const f32,
+        pred: *mut f32,
+        modal: *const f32,
+        p: *const f32,
+        n: c_int,
+        d: c_int,
+        ni: c_int,
+    ) -> c_int;
+    fn rsl_cuda_altup_correct(
+        s: *mut RslCudaStreamRaw,
+        st: *mut f32,
+        pred: *const f32,
+        h: *const f32,
+        modal: *const f32,
+        c: *const f32,
+        n: c_int,
+        d: c_int,
+        ni: c_int,
+    ) -> c_int;
+    fn rsl_cuda_mul_cols_f32(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        n: c_int,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_rescale_rows_f32(
+        s: *mut RslCudaStreamRaw,
+        x: *mut f32,
+        r: *const f32,
+        n: c_int,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_gauss_topk_rows_f32(
+        s: *mut RslCudaStreamRaw,
+        g: *mut f32,
+        n: c_int,
+        f: c_int,
+        z: f32,
+    ) -> c_int;
+    fn rsl_cuda_gelu_mul_strided_f32(
+        s: *mut RslCudaStreamRaw,
+        g: *const f32,
+        u: *const f32,
+        out: *mut f32,
+        rows: c_int,
+        width: c_int,
+        u_stride: c_int,
+    ) -> c_int;
+    fn rsl_cuda_flash_attn_rows_f16(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        k: *const std::ffi::c_void,
+        v: *const std::ffi::c_void,
+        out: *mut f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        d_pos: *const c_int,
+        kv_base: c_int,
+        n_rows: c_int,
+        window: c_int,
+        softcap: f32,
+    ) -> c_int;
     fn rsl_cuda_moe_route_topk(
         s: *mut RslCudaStreamRaw,
         x: *const f32,
@@ -1514,6 +1696,17 @@ extern "C" {
     ) -> c_int;
     fn rsl_cuda_moe_stage_mark_ready(s: *mut RslCudaStreamRaw) -> c_int;
     fn rsl_cuda_event_sync(e: *mut c_void) -> c_int;
+    fn rsl_cuda_rows_dequant(
+        s: *mut RslCudaStreamRaw,
+        raw: *const c_void,
+        dense: c_int,
+        fmt: c_int,
+        n: c_int,
+        width: c_int,
+        row_bytes: usize,
+        scale: f32,
+        out: *mut f32,
+    ) -> c_int;
     fn rsl_cuda_embedding_lookup_f32(
         s: *mut RslCudaStreamRaw,
         table: *const f32,
@@ -1739,6 +1932,8 @@ extern "C" {
     ) -> c_int;
     fn rsl_cuda_gemm_arm_silu_gate(s: *mut RslCudaStreamRaw, gate: *const f32);
     fn rsl_cuda_gemm_take_silu_done(s: *mut RslCudaStreamRaw) -> c_int;
+    // The gated FFN's activation the fused gate / up epilogues apply: 0 SiLU, 1 gelu_tanh.
+    fn rsl_cuda_set_glu_act(s: *mut RslCudaStreamRaw, act: c_int);
     // K-split reduce hand-off (see rsl_cuda_gemm_arm_defer_reduce in the .cu): the next
     // one-matrix short-batch GEMM may leave its partials for the residual add to sum.
     fn rsl_cuda_gemm_arm_defer_reduce(s: *mut RslCudaStreamRaw);
@@ -4732,6 +4927,13 @@ impl Drop for MoePickSlot {
 
 /// Rows from which a single-row matvec takes the chunked, overlapped download.
 const MATVEC_CHUNKED_MIN_ROWS: usize = 32768;
+
+/// Whether an `m`-row LM head goes through [`CudaMatvecCache::head_matvec_d2h`]'s
+/// overlapped download (large enough, the switch on) — what a device-resident forward
+/// asks before it leaves the head out of its decode step.
+pub fn head_matvec_d2h_applies(m: usize) -> bool {
+    m >= MATVEC_CHUNKED_MIN_ROWS && matvec_chunked_d2h_enabled()
+}
 /// `RUSTLLAMA_MATVEC_CHUNKED_D2H=0` keeps the large single-row matvec (the LM head) as
 /// one kernel + one pageable download.
 fn matvec_chunked_d2h_enabled() -> bool {
@@ -6003,6 +6205,51 @@ pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
         | CudaPackedKind::Iq1_S
         | CudaPackedKind::Iq1_M => gen_mmvq_fmt(kind),
         _ => None,
+    }
+}
+
+/// Prefill GEMM for Q8_0 / Q5_0 matrices whose K is a multiple of 128 but not of 256 (the
+/// raw-block GEMMs walk K in 256-weight steps): int8 tensor cores straight off the GGUF blocks,
+/// no repacked copy. These are the rows a K-quant GGUF cannot store as super-blocks — Gemma 3
+/// 1B's d_model 1152, Qwen2.5-0.5B's 896. W8A8, LOSSY — gated with the raw formats
+/// (`gemm:raw_w8a8_tc`). `Ok(false)` = not handled (another kind or K, pre-sm_80,
+/// `RUSTLLAMA_GEMM_RAW=0`): nothing launched.
+///
+/// # Safety
+/// `w` / `x` / `out` are device pointers of `m * k` weights, `n * k` and `n * m` floats on
+/// this stream's device.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_legacy_w8a8_dense(
+    stream: &CudaStream,
+    kind: CudaPackedKind,
+    w: *const c_void,
+    x: *const f32,
+    out: *mut f32,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<bool, CudaError> {
+    let fmt = match kind {
+        CudaPackedKind::Q8_0 => 0,
+        CudaPackedKind::Q5_0 => 1,
+        _ => return Ok(false),
+    };
+    if k % 256 == 0 || k % 128 != 0 {
+        return Ok(false);
+    }
+    match rsl_cuda_gemm_legacy_w8a8_dense(
+        stream.raw(),
+        fmt,
+        w,
+        x,
+        out,
+        m as c_int,
+        k as c_int,
+        n as c_int,
+    ) {
+        0 => Ok(true),
+        1 => Ok(false),
+        rc => Err(CudaError::Kernel(rc)),
     }
 }
 
@@ -7377,6 +7624,496 @@ pub unsafe fn add_f32(
     }
 }
 
+/// `x[i] *= f` over `n` device floats, in place.
+///
+/// # Safety
+/// `x` is a live device pointer of at least `n` floats on `stream`.
+pub unsafe fn scale_f32(
+    stream: &CudaStream,
+    x: *mut f32,
+    f: f32,
+    n: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_scale_f32(stream.raw(), x, f, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// GeGLU's product `out[i] = gelu_tanh(g[i]) * u[i]` over `n` device floats (`out` may be
+/// `g`).
+///
+/// # Safety
+/// All three are live device pointers of at least `n` floats on `stream`.
+/// The activation the fused gate / up epilogues on `stream` apply from here on: SiLU, or
+/// with `gelu` gelu_tanh ([`gelu_mul_f32`]'s expression). The FFN paths set and reset it
+/// themselves ([`CudaMatvecCache::swiglu_ffn_dev_io`]); this is for probes.
+pub fn set_glu_act(stream: &CudaStream, gelu: bool) {
+    // SAFETY: the stream is live; the call only records the flag.
+    unsafe { rsl_cuda_set_glu_act(stream.raw(), gelu as c_int) }
+}
+
+pub unsafe fn gelu_mul_f32(
+    stream: &CudaStream,
+    g: *const f32,
+    u: *const f32,
+    out: *mut f32,
+    n: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_gelu_mul_f32(stream.raw(), g, u, out, n as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+fn rc(rc: c_int) -> Result<(), CudaError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// The hybrid DeltaNet layer's causal depthwise conv + SiLU over `n` rows of `c` channels
+/// (`x` / `out` `[n][c]`, `w` `[c][k]`), carrying the `k - 1` input rows before the chunk
+/// in `state` (`[k-1][c]`, oldest first; left holding the chunk's last `k - 1`). `k` in
+/// 2..=5.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above; `out` does not overlap `x`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_conv_silu(
+    stream: &CudaStream,
+    x: *const f32,
+    w: *const f32,
+    state: *mut f32,
+    out: *mut f32,
+    n: usize,
+    c: usize,
+    k: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_hyb_conv_silu(
+        stream.raw(),
+        x,
+        w,
+        state,
+        out,
+        n as c_int,
+        c as c_int,
+        k as c_int,
+    ))
+}
+
+/// The gated delta rule over `n` rows: `qkv` rows `c` wide (q heads, k heads — `n_qk` of
+/// `qk` each — then `n_v` v heads of `vd`), `alpha` / `beta` `[n][n_v]` (raw projections),
+/// `ssm_a` / `dt_bias` `[n_v]`, the state `[n_v][qk][vd]` updated in place, `o` `[n][n_v
+/// vd]`. `qk` 64 or 128, `vd` a multiple of 32.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_delta_rule(
+    stream: &CudaStream,
+    qkv: *const f32,
+    alpha: *const f32,
+    beta: *const f32,
+    ssm_a: *const f32,
+    dt_bias: *const f32,
+    state: *mut f32,
+    o: *mut f32,
+    n: usize,
+    n_v: usize,
+    n_qk: usize,
+    qk: usize,
+    c: usize,
+    vd: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_hyb_delta_rule(
+        stream.raw(),
+        qkv,
+        alpha,
+        beta,
+        ssm_a,
+        dt_bias,
+        state,
+        o,
+        n as c_int,
+        n_v as c_int,
+        n_qk as c_int,
+        qk as c_int,
+        c as c_int,
+        vd as c_int,
+    ))
+}
+
+/// `o[r] = rmsnorm(o[r]) * w * silu(z[r])` over `rows` rows of `width` (`w` `[width]`).
+///
+/// # Safety
+/// Live device pointers on `stream`: `o` / `z` `rows * width`, `w` `width` floats.
+pub unsafe fn hyb_gated_rmsnorm(
+    stream: &CudaStream,
+    o: *mut f32,
+    z: *const f32,
+    w: *const f32,
+    rows: usize,
+    width: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_hyb_gated_rmsnorm(
+        stream.raw(),
+        o,
+        z,
+        w,
+        rows as c_int,
+        width as c_int,
+        eps,
+    ))
+}
+
+/// The hybrid's gated attention after its projections, `n` rows: q (the first half of each
+/// head of `qg`, `[n][nh][2 hd]`) and k head-RMSNormed (`qn` / `kn`) and partially rotated
+/// (pairs `(i, i + rd/2)` at `pos * inv[i]`, `inv` `rd/2`), q into `q` (`[n][nh][hd]`), k
+/// and v into the f16 mirrors `km` / `vm` (`[nkv][cap][hd]`) at `*dpos` (else `pos0 +
+/// row`) and as f32 into `kst` / `vst`: row `r` of head `j` at `r * sst + j * shs` (row-major
+/// `[n][nkv][hd]`: `sst = nkv hd`, `shs = hd`; head-major `[nkv][n][hd]`: `sst = hd`, `shs =
+/// n hd`). `hd` a multiple of 32, <= 1024.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above; `dpos` null or one device int.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn hyb_attn_post(
+    stream: &CudaStream,
+    qg: *const f32,
+    k: *const f32,
+    v: *const f32,
+    qn: Option<*const f32>,
+    kn: Option<*const f32>,
+    inv: *const f32,
+    q: *mut f32,
+    km: *mut c_void,
+    vm: *mut c_void,
+    kst: *mut f32,
+    vst: *mut f32,
+    sst: usize,
+    shs: usize,
+    n: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    rd: usize,
+    cap: usize,
+    dpos: *const c_int,
+    pos0: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_hyb_attn_post(
+        stream.raw(),
+        qg,
+        k,
+        v,
+        qn.unwrap_or(std::ptr::null()),
+        kn.unwrap_or(std::ptr::null()),
+        inv,
+        q,
+        km,
+        vm,
+        kst,
+        vst,
+        sst as std::os::raw::c_long,
+        shs as std::os::raw::c_long,
+        n as c_int,
+        nh as c_int,
+        nkv as c_int,
+        hd as c_int,
+        rd as c_int,
+        cap as c_int,
+        dpos,
+        pos0 as c_int,
+        eps,
+    ))
+}
+
+/// `a[r][h][i] *= sigmoid(qg[r][h][hd + i])` over `n` rows of `nh` heads: the hybrid's
+/// gated attention output gate (`qg` `[n][nh][2 hd]`).
+///
+/// # Safety
+/// Live device pointers on `stream`: `a` `n * nh * hd`, `qg` `2 n nh hd` floats.
+pub unsafe fn hyb_attn_gate(
+    stream: &CudaStream,
+    a: *mut f32,
+    qg: *const f32,
+    n: usize,
+    nh: usize,
+    hd: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_hyb_attn_gate(
+        stream.raw(),
+        a,
+        qg,
+        n as c_int,
+        nh as c_int,
+        hd as c_int,
+    ))
+}
+
+/// `x[i] = c tanh(x[i] / c)` over `n` floats (a final logit soft-cap).
+///
+/// # Safety
+/// `x` is a live device pointer on `stream` of `n` floats.
+pub unsafe fn softcap_f32(
+    stream: &CudaStream,
+    x: *mut f32,
+    n: usize,
+    c: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_softcap_f32(
+        stream.raw(),
+        x,
+        n as std::os::raw::c_long,
+        c,
+    ))
+}
+
+/// Gemma 3n's AltUp router over `n` rows of `x` (`[n][d]`): `out[r][e] = tanh(x[r] · rw[e]
+/// / sqrt(mean(x[r]^2) + eps) / d)`, `rw` the `ni` (<= 8) router rows times its norm.
+///
+/// # Safety
+/// Live device pointers on `stream`: `x` `n * d`, `rw` `ni * d`, `out` `n * ni` floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn altup_router(
+    stream: &CudaStream,
+    x: *const f32,
+    rw: *const f32,
+    out: *mut f32,
+    n: usize,
+    d: usize,
+    ni: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_altup_router(
+        stream.raw(),
+        x,
+        rw,
+        out,
+        n as c_int,
+        d as c_int,
+        ni as c_int,
+        eps,
+    ))
+}
+
+/// AltUp predict over the streams `st` (`[ni][n][d]`) into `pred` (same shape):
+/// `pred_j = s_j + sum_i (sum_t p[(j ni + i) ni + t] modal[r][t]) s_i`.
+///
+/// # Safety
+/// Live device pointers on `stream`: `st` / `pred` `ni * n * d`, `modal` `n * ni`, `p`
+/// `ni^3` floats; `ni <= 8`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn altup_predict(
+    stream: &CudaStream,
+    st: *const f32,
+    pred: *mut f32,
+    modal: *const f32,
+    p: *const f32,
+    n: usize,
+    d: usize,
+    ni: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_altup_predict(
+        stream.raw(),
+        st,
+        pred,
+        modal,
+        p,
+        n as c_int,
+        d as c_int,
+        ni as c_int,
+    ))
+}
+
+/// AltUp correct: `st_i = pred_i + (h - pred_0) * (1 + sum_t c[i ni + t] modal[r][t])`.
+///
+/// # Safety
+/// As [`altup_predict`]; `h` `n * d`, `c` `ni^2` floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn altup_correct(
+    stream: &CudaStream,
+    st: *mut f32,
+    pred: *const f32,
+    h: *const f32,
+    modal: *const f32,
+    c: *const f32,
+    n: usize,
+    d: usize,
+    ni: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_altup_correct(
+        stream.raw(),
+        st,
+        pred,
+        h,
+        modal,
+        c,
+        n as c_int,
+        d as c_int,
+        ni as c_int,
+    ))
+}
+
+/// `out[r][c] = x[r][c] * w[c]` (`out` may be `x`).
+///
+/// # Safety
+/// Live device pointers on `stream`: `x` / `out` `n * d`, `w` `d` floats.
+pub unsafe fn mul_cols_f32(
+    stream: &CudaStream,
+    x: *const f32,
+    w: *const f32,
+    out: *mut f32,
+    n: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_mul_cols_f32(
+        stream.raw(),
+        x,
+        w,
+        out,
+        n as c_int,
+        d as c_int,
+    ))
+}
+
+/// Scale each of `x`'s `n` rows to the RMS of `r`'s same row (`x`'s own mean square
+/// floored at 1e-5).
+///
+/// # Safety
+/// Live device pointers on `stream`, `n * d` floats each.
+pub unsafe fn rescale_rows_f32(
+    stream: &CudaStream,
+    x: *mut f32,
+    r: *const f32,
+    n: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_rescale_rows_f32(
+        stream.raw(),
+        x,
+        r,
+        n as c_int,
+        d as c_int,
+    ))
+}
+
+/// Gemma 3n's Gaussian top-k of each row of `g` (`[n][f]`): `relu(g - (mean + z * std))`.
+///
+/// # Safety
+/// `g` is a live device pointer of `n * f` floats on `stream`.
+pub unsafe fn gauss_topk_rows_f32(
+    stream: &CudaStream,
+    g: *mut f32,
+    n: usize,
+    f: usize,
+    z: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_gauss_topk_rows_f32(
+        stream.raw(),
+        g,
+        n as c_int,
+        f as c_int,
+        z,
+    ))
+}
+
+/// [`gelu_mul_f32`] over `rows` rows of `width` whose `u` operand is strided: row `r`'s
+/// `u` starts at `u + r * u_stride` (a per-layer slice of Gemma 4's per-layer inputs).
+///
+/// # Safety
+/// `g` / `out` are live device pointers of `rows * width` floats, `u` of
+/// `(rows - 1) * u_stride + width`, on `stream`; `u_stride >= width`.
+pub unsafe fn gelu_mul_strided_f32(
+    stream: &CudaStream,
+    g: *const f32,
+    u: *const f32,
+    out: *mut f32,
+    rows: usize,
+    width: usize,
+    u_stride: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_gelu_mul_strided_f32(
+        stream.raw(),
+        g,
+        u,
+        out,
+        rows as c_int,
+        width as c_int,
+        u_stride as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Size `stream`'s split-KV decode partials for `n_heads` x `head_dim` (what
+/// [`CudaMatvecCache::ensure_decode_attn_scratch`] does for its own stream). Never
+/// allocates during a capture. False if the allocation failed.
+pub fn ensure_decode_attn_scratch(stream: &CudaStream, n_heads: usize, head_dim: usize) -> bool {
+    // SAFETY: FFI on the live stream; allocates (or keeps) the stream's scratch.
+    unsafe { rsl_cuda_ensure_fd_scratch(stream.raw(), n_heads as c_int, head_dim as c_int) == 0 }
+}
+
+/// Flash attention of `n_rows` query rows over a head-major f16 K/V mirror for head
+/// widths up to 512 (the other f16 kernels stop at 256): decode with `d_pos` (one row at
+/// the device position, capture-stable), prefill with `d_pos` null from `kv_base`.
+/// `q` / `out` are `[n_rows][n_heads][head_dim]` f32.
+///
+/// # Safety
+/// Live device pointers on `stream`: `k` / `v` `[n_kv_heads][max_ctx][head_dim]` halves,
+/// `q` / `out` as above, `d_pos` one int; `n_heads % n_kv_heads == 0`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_rows_f16(
+    stream: &CudaStream,
+    q: *const f32,
+    k: *const std::ffi::c_void,
+    v: *const std::ffi::c_void,
+    out: *mut f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    d_pos: *const c_int,
+    kv_base: usize,
+    n_rows: usize,
+    window: i32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_flash_attn_rows_f16(
+        stream.raw(),
+        q,
+        k,
+        v,
+        out,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        d_pos,
+        kv_base as c_int,
+        n_rows as c_int,
+        window as c_int,
+        softcap,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 /// Kind code of the MoE decode-step expert kernels (`rsl_moe_kind<>` in the .cu), or
 /// `None` for a kind they do not take.
 pub fn moe_step_kind_code(kind: CudaPackedKind) -> Option<c_int> {
@@ -7634,6 +8371,52 @@ pub unsafe fn embedding_lookup_f32(
 ) -> Result<(), CudaError> {
     let rc =
         rsl_cuda_embedding_lookup_f32(stream.raw(), table, ids, out, n_ids as c_int, d as c_int);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// A table's raw value layout as [`rows_dequant`] decodes it: `(dense, fmt)` — `dense`
+/// 0 / 1 / 2 for F32 / F16 / BF16 values (`fmt` unused), else `-1` and `fmt` one of the
+/// block formats' shared codes (`BlockFmt`: Q8_0, Q4_0, Q4_K, Q5_K, Q6_K).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowsLayout {
+    pub dense: i32,
+    pub fmt: i32,
+}
+
+/// Rows of a table gathered raw on the host (`n` rows of `width` values, `row_bytes`
+/// each, back to back at `raw`) decoded on the device into `out` `[n][width]`, every
+/// value times `scale` — the host lookups' arithmetic, each product rounded alone (the
+/// scalar host lookup's bits).
+///
+/// # Safety
+/// `raw` holds `n * row_bytes` bytes and `out` `n * width` floats, device memory on this
+/// stream's device; `row_bytes` is `width` values' bytes in `layout`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn rows_dequant(
+    stream: &CudaStream,
+    raw: *const c_void,
+    layout: RowsLayout,
+    n: usize,
+    width: usize,
+    row_bytes: usize,
+    scale: f32,
+    out: *mut f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_rows_dequant(
+        stream.raw(),
+        raw,
+        layout.dense as c_int,
+        layout.fmt as c_int,
+        n as c_int,
+        width as c_int,
+        row_bytes,
+        scale,
+        out,
+    );
     if rc == 0 {
         Ok(())
     } else {
@@ -9114,6 +9897,25 @@ pub unsafe fn argmax_f32(
 /// `cuda/rsl_cuda.cu`).
 pub use rustllama_kernels_common::PackedKind as CudaPackedKind;
 
+/// Element type of a dense (unquantized) weight matrix run by
+/// [`CudaMatvecCache::matvec_dense_dev_io`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseKind {
+    F32,
+    F16,
+    Bf16,
+}
+
+impl DenseKind {
+    /// Bytes an element.
+    pub fn elem_bytes(self) -> usize {
+        match self {
+            DenseKind::F32 => 4,
+            DenseKind::F16 | DenseKind::Bf16 => 2,
+        }
+    }
+}
+
 /// An owned device allocation (raw pointer + capacity), freed on drop
 /// via its owning stream. Not tied to the stream by lifetime so it can
 /// be cached alongside the stream inside [`CudaMatvecCache`]; the cache
@@ -9327,6 +10129,190 @@ impl Drop for RawDevBuf {
             // SAFETY: ptr came from this stream's allocator; freed once.
             unsafe { rsl_cuda_free(self.raw_stream, self.ptr) };
         }
+    }
+}
+
+/// A device allocation a caller outside this crate owns — a per-layer forward's
+/// activations, K/V mirrors and norm weights ([`CudaMatvecCache::dev_alloc`]). Freed on
+/// drop. Every use goes through the [`CudaMatvecCache`] whose stream allocated it, under
+/// that cache's lock.
+pub struct DevBuf {
+    raw: RawDevBuf,
+}
+
+// SAFETY: a plain device address; it is only read or written by work queued on the
+// owning cache's stream, behind that cache's mutex (as `CudaMatvecCache` itself).
+unsafe impl Send for DevBuf {}
+unsafe impl Sync for DevBuf {}
+
+impl DevBuf {
+    /// The allocation's device address.
+    pub fn ptr(&self) -> *mut c_void {
+        self.raw.ptr
+    }
+    /// The device address as floats.
+    pub fn f32(&self) -> *mut f32 {
+        self.raw.ptr as *mut f32
+    }
+    /// Element `i` (of `T`) of the allocation, as a device address.
+    pub fn at<T>(&self, i: usize) -> *mut T {
+        // SAFETY: address arithmetic only; callers keep `i` inside the allocation.
+        unsafe { (self.raw.ptr as *mut T).add(i) }
+    }
+    pub fn len_bytes(&self) -> usize {
+        self.raw.cap_bytes
+    }
+}
+
+impl CudaMatvecCache {
+    /// The stream every launch of this cache is queued on — pass it to the free kernel
+    /// wrappers ([`rmsnorm_dev_f32`], [`add_f32`], ...) to order them with this cache's
+    /// matvecs and GEMMs.
+    pub fn stream(&self) -> &CudaStream {
+        &self.stream
+    }
+
+    /// `n_bytes` of uninitialized device memory on this cache's device.
+    #[track_caller]
+    pub fn dev_alloc(&self, n_bytes: usize) -> Option<DevBuf> {
+        RawDevBuf::alloc(&self.stream, n_bytes).map(|raw| DevBuf { raw })
+    }
+
+    /// Copy `src` to `dst` at byte `off`, ordered on the stream (pageable `src`: the call
+    /// returns once the bytes are staged, so `src` may be reused).
+    pub fn dev_upload(&self, dst: &DevBuf, off: usize, src: &[u8]) -> bool {
+        if off + src.len() > dst.raw.cap_bytes {
+            return false;
+        }
+        if src.is_empty() {
+            return true;
+        }
+        // SAFETY: FFI; the range is inside the allocation.
+        unsafe {
+            rsl_cuda_memcpy_h2d_async(
+                self.stream.raw(),
+                dst.at::<u8>(off) as *mut c_void,
+                src.as_ptr() as *const c_void,
+                src.len() as u64,
+            ) == 0
+        }
+    }
+
+    /// Wait for the stream, then copy `dst.len()` bytes from `src` at byte `off`.
+    pub fn dev_download(&self, src: &DevBuf, off: usize, dst: &mut [u8]) -> bool {
+        if off + dst.len() > src.raw.cap_bytes {
+            return false;
+        }
+        // SAFETY: FFI; the range is inside the allocation; the stream is drained first so
+        // the copy reads finished results.
+        unsafe {
+            if rsl_cuda_stream_sync(self.stream.raw()) != 0 {
+                return false;
+            }
+            rsl_cuda_memcpy_d2h(
+                self.stream.raw(),
+                dst.as_mut_ptr() as *mut c_void,
+                src.at::<u8>(off) as *const c_void,
+                dst.len() as u64,
+            ) == 0
+        }
+    }
+
+    /// `n_bytes` from `src` (byte `src_off`) to `dst` (byte `dst_off`), on the stream.
+    pub fn dev_copy(
+        &self,
+        dst: &DevBuf,
+        dst_off: usize,
+        src: &DevBuf,
+        src_off: usize,
+        n_bytes: usize,
+    ) -> bool {
+        if dst_off + n_bytes > dst.raw.cap_bytes || src_off + n_bytes > src.raw.cap_bytes {
+            return false;
+        }
+        // SAFETY: FFI; both ranges are inside their allocations.
+        unsafe {
+            rsl_cuda_memcpy_d2d_async(
+                self.stream.raw(),
+                dst.at::<u8>(dst_off) as *mut c_void,
+                src.at::<u8>(src_off) as *const c_void,
+                n_bytes as u64,
+            ) == 0
+        }
+    }
+
+    /// Size the split-KV decode attention's partials for `n_heads` x `head_dim`
+    /// ([`flash_attn_decode_f16_dpos`] takes its split-KV kernels only where they are).
+    pub fn ensure_decode_attn_scratch(&self, n_heads: usize, head_dim: usize) -> bool {
+        // SAFETY: FFI on the live stream; allocates (or keeps) the stream's scratch.
+        unsafe {
+            rsl_cuda_ensure_fd_scratch(self.stream.raw(), n_heads as c_int, head_dim as c_int) == 0
+        }
+    }
+
+    /// Wait for everything queued on the stream; false if a launch failed.
+    pub fn dev_sync(&self) -> bool {
+        // SAFETY: FFI on the live stream.
+        unsafe { rsl_cuda_stream_sync(self.stream.raw()) == 0 }
+    }
+
+    /// While the returned scope lives, launches on THIS thread skip the per-launch device
+    /// sync (`rsl_cuda_check`); the owner syncs ([`Self::dev_sync`] /
+    /// [`Self::dev_download`]) before reading results.
+    pub fn no_sync_scope(&self) -> NoSyncScope {
+        NoSyncScope(NoSyncGuard::new())
+    }
+}
+
+/// [`CudaMatvecCache::no_sync_scope`]'s guard.
+pub struct NoSyncScope(#[allow(dead_code)] NoSyncGuard);
+
+/// A launch sequence a caller outside this crate captured on a cache's stream
+/// ([`CudaMatvecCache::capture_seq`]) — a per-layer forward's decode step — replayed by
+/// [`CudaMatvecCache::launch_seq`]. Everything the launches baked (buffers, weights,
+/// shapes) must still hold when it is replayed: key it on them and on
+/// [`CudaMatvecCache::graph_epoch`].
+pub struct SeqGraph {
+    exec: CudaGraphExecHandle,
+}
+
+impl CudaMatvecCache {
+    /// Capture what `f` queues on this cache's stream into a graph instead of running
+    /// it. `None` — nothing ran, the stream is back to normal — if `f` returned false or
+    /// queued something a capture cannot hold (an allocation, a free, a sync, a weight
+    /// not yet uploaded: run the sequence eagerly once first).
+    pub fn capture_seq(&mut self, f: impl FnOnce(&mut Self) -> bool) -> Option<SeqGraph> {
+        if !graph_begin_capture(&self.stream) {
+            return None;
+        }
+        let ok = f(self);
+        let graph = graph_end_capture(&self.stream)?;
+        // SAFETY: `graph` came from the capture just ended; destroyed once, after the
+        // instantiated executable (independent of it) is made.
+        unsafe {
+            let exec = if ok { graph_instantiate(graph) } else { None };
+            graph_destroy(graph);
+            exec.map(|exec| SeqGraph { exec })
+        }
+    }
+
+    /// Replay `g` on this cache's stream (async). False if the launch failed.
+    pub fn launch_seq(&self, g: &SeqGraph) -> bool {
+        // SAFETY: `g.exec` is a live executable instantiated on this cache's device.
+        unsafe { graph_launch(&g.exec, &self.stream) }
+    }
+
+    /// Changes whenever something a captured sequence may have baked moved: a weight's
+    /// device copy (evicted, re-uploaded, the cache cleared), a dispatch setting
+    /// (`rsl_cuda_cfg_epoch`), a device free through the counted allocator.
+    pub fn graph_epoch(&self) -> u64 {
+        // SAFETY: FFI reads of two counters.
+        let (f, c) = unsafe { (rsl_cuda_free_gen(), rsl_cuda_cfg_epoch()) };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [self.weights_epoch, f, c] {
+            h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
     }
 }
 
@@ -11048,6 +12034,7 @@ impl CudaMatvecCache {
         out: &mut [f32],
         m: usize,
         k: usize,
+        softcap: f32,
     ) -> Option<bool> {
         const NCH: usize = 4;
         let raw = self.stream.raw();
@@ -11077,6 +12064,13 @@ impl CudaMatvecCache {
                         k,
                     )
                     .is_ok()
+                        && (softcap <= 0.0
+                            || rsl_cuda_softcap_f32(
+                                raw,
+                                out_dev.add(r0),
+                                (r1 - r0) as std::os::raw::c_long,
+                                softcap,
+                            ) == 0)
                         && rsl_cuda_side_after_main(raw) == 0
                         && rsl_cuda_side_d2h_slot(
                             raw,
@@ -11108,6 +12102,52 @@ impl CudaMatvecCache {
         // Surface any execution fault of the chunk kernels.
         let synced = stream_sync(&self.stream);
         Some(ok && synced && consume_error_count() == 0)
+    }
+
+    /// The LM head of a device-resident forward: `out = W x` for a device row `x_dev`, the
+    /// rows computed into `out_dev` (device scratch, `m` floats) and brought down as
+    /// [`Self::matvec_chunked_d2h`] does — each quarter's copy behind the next quarter's
+    /// kernel, so only the last one's is exposed (a 256K-row head's 1 MB pageable download
+    /// after the whole step was ~0.2-0.3 ms of a ~4 ms Gemma token). Queued after whatever
+    /// the stream holds. A `softcap` > 0 caps each quarter's logits on the device before
+    /// its copy (`c * tanh(z / c)`, Gemma 2's final cap). `None` = not this path (a head
+    /// under [`MATVEC_CHUNKED_MIN_ROWS`] rows, a shape the packed kernels do not take, the
+    /// weight not placeable, the switch off, no side stream / pinned memory): the caller
+    /// runs the head itself.
+    ///
+    /// # Safety
+    /// `x_dev` (`k` floats) and `out_dev` (`m` floats) are live device memory on this
+    /// cache's stream.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn head_matvec_d2h(
+        &mut self,
+        kind: CudaPackedKind,
+        weight_key: usize,
+        w_bytes: &[u8],
+        x_dev: *const f32,
+        out_dev: *mut f32,
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        softcap: f32,
+    ) -> Option<bool> {
+        if m < MATVEC_CHUNKED_MIN_ROWS
+            || !matvec_chunked_d2h_enabled()
+            || out.len() < m
+            || k == 0
+            || k % kind.k_alignment() != 0
+            || w_bytes.len() < m * kind.row_bytes(k)
+            || x_dev.is_null()
+            || out_dev.is_null()
+            || !self.ensure_weight(weight_key, w_bytes)
+        {
+            return None;
+        }
+        let w_ptr = self.weights[&weight_key].ptr as *const c_void;
+        // SAFETY: the weight is this cache's device copy; x_dev / out_dev per the contract.
+        unsafe {
+            self.matvec_chunked_d2h(kind, w_ptr, x_dev, out_dev, &mut out[..m], m, k, softcap)
+        }
     }
 
     /// Single-row packed matvec `out[M] = W(M,K) @ x[K]` on the device.
@@ -11153,7 +12193,7 @@ impl CudaMatvecCache {
         if m >= MATVEC_CHUNKED_MIN_ROWS && matvec_chunked_d2h_enabled() {
             // SAFETY: device pointers as for the single launch below.
             if let Some(ok) =
-                unsafe { self.matvec_chunked_d2h(kind, w_ptr, x_ptr, out_ptr, out, m, k) }
+                unsafe { self.matvec_chunked_d2h(kind, w_ptr, x_ptr, out_ptr, out, m, k, 0.0) }
             {
                 if prof {
                     phase_prof::add_single(
@@ -12086,6 +13126,56 @@ impl CudaMatvecCache {
         res.is_ok() && consume_error_count() == 0
     }
 
+    /// `out[n][m] = W x[n][k]` for a DENSE weight (`kind`, f32 math over the stored
+    /// elements), device in and out: a warp a row at `n == 1`, else a 64 x 64 tiled f32
+    /// GEMM. The weight's host bytes upload once, keyed by `weight_key` as the packed
+    /// weights are. `k` must be a multiple of 8. For the unquantized tensors a quantized
+    /// GGUF keeps (Gemma 3n / 4's small projections).
+    ///
+    /// # Safety
+    /// `x_dev` (>= `n*k` floats, 16-byte aligned) / `out_dev` (>= `n*m`) are live device
+    /// pointers on this cache's stream.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matvec_dense_dev_io(
+        &mut self,
+        kind: DenseKind,
+        weight_key: usize,
+        w_bytes: &[u8],
+        x_dev: *const f32,
+        out_dev: *mut f32,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> bool {
+        if m == 0 || k == 0 || n == 0 || k % 8 != 0 || x_dev.is_null() || out_dev.is_null() {
+            return false;
+        }
+        if w_bytes.len() < m * k * kind.elem_bytes() || !self.ensure_weight(weight_key, w_bytes) {
+            return false;
+        }
+        let w_ptr = self.weights[&weight_key].ptr as *const c_void;
+        let kc = match kind {
+            DenseKind::F32 => 0,
+            DenseKind::F16 => 1,
+            DenseKind::Bf16 => 2,
+        };
+        // SAFETY: w is cached device memory of `m * k` elements; x_dev / out_dev are
+        // caller-guaranteed live device pointers on this stream.
+        let rc = unsafe {
+            rsl_cuda_dense_mm(
+                self.stream.raw(),
+                w_ptr,
+                kc,
+                x_dev,
+                out_dev,
+                m as c_int,
+                k as c_int,
+                n as c_int,
+            )
+        };
+        rc == 0 && consume_error_count() == 0
+    }
+
     /// Set the device-resident PREFILL block's GEMM selection from the caller's
     /// per-model verdicts (prefill-GEMM paths), so the batched device-I/O GEMM
     /// picks the SAME fast kernel the host-in/host-out prefill path would. All
@@ -12231,6 +13321,100 @@ impl CudaMatvecCache {
             j.finish();
         }
         self.join_prefill_drain();
+    }
+
+    /// Drain `n` rows of one layer's K/V from a device staging — K then V, each head-major
+    /// `[n_kv_heads][n][head_dim]` f32, written by kernels already queued on this stream —
+    /// into the host slabs `k_host` / `v_host` (`[n_kv_heads][max_ctx][head_dim]`) at rows
+    /// `pos0..pos0 + n`, on the prefill block's drain helper: the side stream waits for those
+    /// kernels (an event, not a host sync), the copies go through the pinned bounce and the
+    /// copy crew, and the call returns at once — the job runs while the caller queues its
+    /// later layers. One job at a time: the previous one is joined first. The staging and
+    /// the slabs must stay alive and untouched until [`Self::join_kv_rows_drain`]. `false`
+    /// (nothing queued) where the async drain does not apply (a chunk under the drain's
+    /// floor, `RUSTLLAMA_PREFILL_KV_DRAIN_ASYNC=0`, no side stream): copy in line instead.
+    /// The per-layer device forwards (the hybrid's attention layers) drain through this.
+    ///
+    /// # Safety
+    /// `stage` is a device pointer of `2 * n_kv_heads * n * head_dim` floats on this
+    /// stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn drain_kv_rows_async(
+        &mut self,
+        stage: *const f32,
+        k_host: &mut [f32],
+        v_host: &mut [f32],
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_ctx: usize,
+        pos0: usize,
+        n: usize,
+    ) -> bool {
+        let row = n * head_dim * 4;
+        let need = n_kv_heads * max_ctx * head_dim;
+        if stage.is_null()
+            || n == 0
+            || pos0 + n > max_ctx
+            || k_host.len() < need
+            || v_host.len() < need
+            || 2 * n_kv_heads * row < prefill_kv_drain_min_bytes()
+            || !prefill_kv_drain_async()
+            || unsafe { rsl_cuda_side_stream_ensure(self.stream.raw()) } != 0
+        {
+            return false;
+        }
+        // The helper takes one job at a time (and see the prefill block's start_drain: the
+        // previous job ends BEFORE the side stream is told to wait for this staging).
+        if let Some(mut j) = self.decode_drain.take() {
+            j.finish();
+        }
+        if !self.join_prefill_drain() {
+            return false;
+        }
+        let evented = !phase_prof::enabled()
+            && prefill_kv_drain_event()
+            && unsafe { rsl_cuda_side_after_main(self.stream.raw()) } == 0;
+        if !evented && !stream_sync(&self.stream) {
+            return false;
+        }
+        if self.prefill_drain_worker.is_none() {
+            self.prefill_drain_worker = KvDrainWorker::spawn();
+        }
+        let job = KvDrainJob {
+            raw: self.stream.raw() as usize,
+            sk: stage as usize,
+            sv: stage as usize + n_kv_heads * row,
+            kp: k_host.as_mut_ptr() as usize + pos0 * head_dim * 4,
+            vp: v_host.as_mut_ptr() as usize + pos0 * head_dim * 4,
+            pitch: (max_ctx * head_dim * 4) as u64,
+            row: row as u64,
+            heads: n_kv_heads as u64,
+            codec: None,
+            at0: 0,
+            at_pitch: 0,
+            scatter: None,
+        };
+        match self
+            .prefill_drain_worker
+            .as_ref()
+            .and_then(|w| w.submit(job))
+        {
+            Some(j) => {
+                self.prefill_drain = Some((j, 0, k_host.as_ptr() as usize));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wait for every K/V drain [`Self::drain_kv_rows_async`] (or a prefill block / decode
+    /// step) left running; `false` if a copy failed (the host rows it was writing are
+    /// stale: copy them again in line).
+    pub fn join_kv_rows_drain(&mut self) -> bool {
+        if let Some(mut j) = self.decode_drain.take() {
+            j.finish();
+        }
+        self.join_prefill_drain()
     }
 
     /// Wait for the last prefill block's K/V drain; `false` if its copies failed.
@@ -12667,8 +13851,32 @@ impl CudaMatvecCache {
         d_model: usize,
         n: usize,
     ) -> bool {
+        self.shared_input_dev_io(
+            &[(wq, pq, d_q), (wk, pk, d_kv), (wv, pv, d_kv)],
+            x,
+            d_model,
+            n,
+        )
+    }
+
+    /// `n` rows of one device input `x` (`[n, k]`) through several packed matrices, each
+    /// `(weight, out, rows)` — the prefill block's q / k / v ([`Self::qkv_proj`]) and the
+    /// per-layer device forwards' input groups (q / k / v, DeltaNet's qkv / z / alpha /
+    /// beta, a GeGLU's gate / up): under one activation quantization ([`QuantHold`]), the
+    /// Q4_K ones (or, where Q5_K is the majority, the Q5_K ones) as ONE grouped launch
+    /// where that applies, the rest one by one. The same values as a launch each.
+    ///
+    /// # Safety
+    /// `x` (>= `n*k`) and every `out` (>= `n*rows`) are live device pointers on this
+    /// cache's stream; weights as for [`Self::matvec_packed_batched_dev_io`].
+    pub unsafe fn shared_input_dev_io(
+        &mut self,
+        all: &[((CudaPackedKind, usize, &[u8]), *mut f32, usize)],
+        x: *const f32,
+        d_model: usize,
+        n: usize,
+    ) -> bool {
         let _hold = QuantHold::arm(&self.stream);
-        let all = [(wq, pq, d_q), (wk, pk, d_kv), (wv, pv, d_kv)];
         let q5n = all
             .iter()
             .filter(|(w, _, _)| w.0 == CudaPackedKind::Q5_K)
@@ -12678,10 +13886,17 @@ impl CudaMatvecCache {
         } else {
             CudaPackedKind::Q4_K
         };
-        let grp: Vec<(CudaPackedKind, usize, &[u8], *mut f32, usize)> = all
+        // A group launch takes up to three matrices: the first three of the kind.
+        let idx: Vec<usize> = (0..all.len())
+            .filter(|&i| all[i].0 .0 == gk)
+            .take(3)
+            .collect();
+        let grp: Vec<(CudaPackedKind, usize, &[u8], *mut f32, usize)> = idx
             .iter()
-            .filter(|(w, _, _)| w.0 == gk)
-            .map(|&(w, o, m)| (w.0, w.1, w.2, o, m))
+            .map(|&i| {
+                let (w, o, m) = all[i];
+                (w.0, w.1, w.2, o, m)
+            })
             .collect();
         let grouped = grp.len() >= 2 && {
             match self.q4k_group_try(&grp, x, d_model, n, false) {
@@ -12694,8 +13909,8 @@ impl CudaMatvecCache {
                 None => false,
             }
         };
-        for &(w, o, m) in &all {
-            if grouped && w.0 == gk {
+        for (i, &(w, o, m)) in all.iter().enumerate() {
+            if grouped && idx.contains(&i) {
                 continue;
             }
             if !self.matvec_packed_batched_dev_io(w.0, w.1, w.2, x, o, m, d_model, n) {
@@ -12782,6 +13997,45 @@ impl CudaMatvecCache {
         fused || silu_mul_quant_f32(&self.stream, gate_out, act, act, n * d_ff).is_ok()
     }
 
+    /// A SwiGLU FFN over `n` rows of device `x` (`[n, d_model]`) into `out` (`[n,
+    /// d_model]`), as the prefill block runs it: gate / up through
+    /// [`Self::ffn_gate_up_act`] (one grouped launch storing `silu(gate) * up` where the
+    /// formats have one) and the down projection, under ONE activation quantization hold —
+    /// the down projection finds `act` quantized where the SwiGLU epilogue did it.
+    /// `gate_out` is scratch (`[n, d_ff]`). The per-layer device forwards' FFN. `gelu`: a
+    /// GeGLU FFN (Gemma) — every epilogue and the fallback product apply gelu_tanh instead
+    /// of SiLU (`gelu_mul_f32`'s expression), so the same fusions serve it.
+    ///
+    /// # Safety
+    /// Device pointers sized as above, on this cache's stream; weights as for
+    /// [`Self::matvec_packed_batched_dev_io`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn swiglu_ffn_dev_io(
+        &mut self,
+        wg: (CudaPackedKind, usize, &[u8]),
+        wu: (CudaPackedKind, usize, &[u8]),
+        wd: (CudaPackedKind, usize, &[u8]),
+        x: *const f32,
+        gate_out: *mut f32,
+        act: *mut f32,
+        out: *mut f32,
+        d_ff: usize,
+        d_model: usize,
+        n: usize,
+        gelu: bool,
+    ) -> bool {
+        let raw = self.stream.raw();
+        // SAFETY: raw is this cache's live stream; the activation is reset whatever happens.
+        unsafe { rsl_cuda_set_glu_act(raw, gelu as c_int) };
+        let ok = {
+            let _hold = QuantHold::arm(&self.stream);
+            self.ffn_gate_up_act(wg, wu, x, gate_out, act, d_ff, d_model, n)
+                && self.matvec_packed_batched_dev_io(wd.0, wd.1, wd.2, act, out, d_model, d_ff, n)
+        };
+        unsafe { rsl_cuda_set_glu_act(raw, 0) };
+        ok
+    }
+
     /// Batched device-I/O GEMM — the N-row analogue of
     /// [`Self::matvec_packed_dev_io`] for the device-resident PREFILL block.
     /// `x_dev` = `[n, k]`, `out_dev` = `[n, m]` are activation-slab device
@@ -12854,6 +14108,23 @@ impl CudaMatvecCache {
         if self.prefill_raw_w8a8 && k % 256 == 0 && raw_w8a8_fmt(kind).is_some() {
             // SAFETY: as below.
             match unsafe { gemm_raw_w8a8(&self.stream, kind, w_ptr, x_dev, out_dev, m, k, n) } {
+                Ok(true) => return consume_error_count() == 0,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
+        // Q8_0 / Q5_0 rows of 128-weight multiples that are not whole 256s (Gemma 3 1B's 1152):
+        // the same verdict, the raw blocks' int8 GEMM in its K % 128 form — before the Q8_0
+        // arms below, whose int8 path keeps a repacked copy of the weight.
+        if self.prefill_raw_w8a8
+            && k % 256 != 0
+            && k % 128 == 0
+            && matches!(kind, CudaPackedKind::Q8_0 | CudaPackedKind::Q5_0)
+        {
+            // SAFETY: as below.
+            match unsafe {
+                gemm_legacy_w8a8_dense(&self.stream, kind, w_ptr, x_dev, out_dev, m, k, n)
+            } {
                 Ok(true) => return consume_error_count() == 0,
                 Ok(false) => {}
                 Err(_) => return false,

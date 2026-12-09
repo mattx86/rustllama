@@ -36,7 +36,9 @@
 //! Metal) take the weights wherever they are enabled, under a layer cutoff sized to free
 //! VRAM at load; norms, RoPE and attention run on the host over an f16 K/V cache. One
 //! code path serves prefill (a chunk of rows) and decode (one row). The engine drives it
-//! through [`SeqModel`], like the canonical Mamba forward.
+//! through [`SeqModel`], like the canonical Mamba forward. On CUDA, a model whose layers
+//! are all plain dense ones that fit the GPU runs DEVICE-RESIDENT instead (`dev`: the
+//! residual, K/V and attention on the GPU, a decode step one captured graph).
 //!
 //! `RUSTLLAMA_GEN_FORWARD=1` routes any plain dense GQA model (Qwen3, Llama, ...)
 //! through this forward too — the check that it computes what the main path does.
@@ -55,6 +57,9 @@ use crate::llama_arch::{
 };
 use crate::llama_config::ConfigError;
 
+/// The CUDA device-resident form of [`GenModel`]'s forward.
+mod dev;
+
 /// A sequence model that brings its own forward + per-request state, driven by the
 /// engine's generation loop in place of the transformer backend (its `LlamaModel` slot
 /// holds a shell). Implemented by the canonical Mamba scan and by [`GenModel`].
@@ -66,6 +71,14 @@ pub trait SeqModel: Send + Sync {
     /// Run `ids` at the positions following everything `state` has seen, appending to
     /// it, and write the LAST token's next-token logits into `logits`.
     fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]);
+    /// Drop every position of `state` from `len` on, so the next [`Self::forward`] runs
+    /// at position `len` — how a request reuses the prefix it shares with the previous
+    /// one. False (`state` unchanged) where the state cannot go back: a recurrent state
+    /// (it holds only its last position's summary), a ring cache that no longer has the
+    /// window `len` needs.
+    fn truncate(&self, _state: &mut (dyn Any + Send), _len: usize) -> bool {
+        false
+    }
 }
 
 /// Prefill rows per pass. A windowed layer's K/V ring holds `window + PREFILL_ROWS`
@@ -283,6 +296,9 @@ pub struct GenModel {
     /// Layers below this index run their matvecs on the GPU (see [`Self::plan_gpu`]).
     gpu_layers: u32,
     head_on_gpu: bool,
+    /// The CUDA device-resident forward's weights and scratch ([`dev`]), decided at the
+    /// first forward: `None` where it does not apply.
+    dev: std::sync::OnceLock<Option<dev::GenDev>>,
 }
 
 /// One virtual layer's K/V: f16 rows of `n_kv * head_dim`, addressed by position — or,
@@ -326,6 +342,28 @@ impl KvStore {
 pub struct GenState {
     kv: Vec<KvStore>,
     len: usize,
+    /// The K/V on the CUDA device where the device-resident forward runs this request
+    /// (`kv` stays empty then); `None` on the host path.
+    dev: Option<crate::dev_seq::DevKv>,
+}
+
+impl GenState {
+    /// Keep positions `< len` (see [`SeqModel::truncate`]). The device K/V holds every
+    /// position; a host ring holds the last `window + PREFILL_ROWS`, so the window before
+    /// `len` survives only where at most `PREFILL_ROWS` positions are dropped.
+    fn truncate(&mut self, len: usize) -> bool {
+        if len > self.len {
+            return false;
+        }
+        if self.dev.is_none()
+            && self.kv.iter().any(|s| s.ring.is_some())
+            && self.len - len > PREFILL_ROWS
+        {
+            return false;
+        }
+        self.len = len;
+        true
+    }
 }
 
 // ---- metadata helpers ------------------------------------------------------------
@@ -995,6 +1033,7 @@ impl GenModel {
             slots,
             gpu_layers: 0,
             head_on_gpu: false,
+            dev: std::sync::OnceLock::new(),
         };
         m.plan_gpu();
         tracing::info!(
@@ -1087,7 +1126,11 @@ impl GenModel {
                 ring,
             })
             .collect();
-        GenState { kv, len: 0 }
+        GenState {
+            kv,
+            len: 0,
+            dev: None,
+        }
     }
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
@@ -1095,6 +1138,16 @@ impl GenModel {
         if ids.is_empty() {
             return;
         }
+        // The device-resident forward takes what it can (all of it, or none where it does
+        // not apply); a failure part-way has moved the K/V to the host, which goes on.
+        let done = self.forward_dev(ids, st, logits);
+        if done < ids.len() {
+            self.forward_host(&ids[done..], st, logits);
+        }
+    }
+
+    /// [`Self::forward_tokens`] on the host path.
+    fn forward_host(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) {
         let prev = crate::accel::n_gpu_layers();
         crate::accel::set_n_gpu_layers(self.gpu_layers);
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
@@ -1538,8 +1591,82 @@ impl GenModel {
             }
         }
         let mut a = vec![0f32; n * nq];
+        if !self.attend_tiled(li, kv, &q, &mut a, n, pos0) {
+            self.attend_scalar(li, kv, &q, &mut a, n, pos0);
+        }
+        let mut o = vec![0f32; n * d];
+        mm(&l.wo, &a, &mut o, d, nq, n);
+        if tr {
+            trace("  l0 attn", &a[(n - 1) * nq..]);
+            trace("  l0 o", &o[(n - 1) * d..]);
+        }
+        o
+    }
+
+    /// Attention of the `n` query rows `q` (positions `pos0..`) over layer `li`'s K/V into
+    /// `a` on the shared tiled CPU kernels (`attn_tiled`: key tiles converted from f16 once,
+    /// rows paired, spread over the pool), which take this forward's scale, soft-cap,
+    /// window, chunk, sinks and ring cache. False where they do not run (no AVX2 / NEON, a
+    /// head width they do not take, a query-head count no multiple of the kv heads').
+    fn attend_tiled(
+        &self,
+        li: usize,
+        kv: &KvStore,
+        q: &[f32],
+        a: &mut [f32],
+        n: usize,
+        pos0: usize,
+    ) -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            use half::slice::HalfFloatSliceExt;
+            use k::attn_tiled as at;
+            let l = &self.layers[li];
+            let (nh, nkv, hd) = (l.n_heads, l.n_kv, l.hd);
+            if !at::usable(hd) || nkv == 0 || nh % nkv != 0 {
+                return false;
+            }
+            let layout = at::Layout::position_major(nkv, hd, kv.ring.unwrap_or(0));
+            let opts = at::Opts {
+                scale: self.attn_scale,
+                softcap: self.attn_softcap.unwrap_or(0.0),
+                window: l.window.unwrap_or(0),
+                chunk: l.chunk.unwrap_or(0),
+                sinks: l.sinks.as_deref(),
+            };
+            let (kb, vb): (&[u16], &[u16]) = (kv.k.reinterpret_cast(), kv.v.reinterpret_cast());
+            if n == 1 {
+                at::decode_half_ex(q, kb, vb, false, a, nh, nkv, hd, layout, pos0 + 1, opts);
+            } else {
+                at::prefill_half_ex(q, kb, vb, false, a, nh, nkv, hd, layout, pos0, n, opts);
+            }
+            true
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (li, kv, q, a, n, pos0);
+            false
+        }
+    }
+
+    /// [`Self::attend_tiled`]'s scalar form: one (row, head) a task, the keys one at a
+    /// time.
+    fn attend_scalar(
+        &self,
+        li: usize,
+        kv: &KvStore,
+        q: &[f32],
+        a: &mut [f32],
+        n: usize,
+        pos0: usize,
+    ) {
+        let l = &self.layers[li];
+        let hd = l.hd;
+        let (nh, nkv) = (l.n_heads, l.n_kv);
+        let nq = nh * hd;
+        debug_assert_eq!(a.len(), n * nq);
         let group = (nh / nkv).max(1);
-        let kv_ro = &*kv;
+        let kv_ro = kv;
         a.par_chunks_mut(hd).enumerate().for_each(|(idx, out)| {
             let (r, head) = (idx / nh, idx % nh);
             let p = pos0 + r;
@@ -1586,13 +1713,6 @@ impl GenModel {
             let inv_d = 1.0 / denom;
             out.iter_mut().for_each(|z| *z *= inv_d);
         });
-        let mut o = vec![0f32; n * d];
-        mm(&l.wo, &a, &mut o, d, nq, n);
-        if tr {
-            trace("  l0 attn", &a[(n - 1) * nq..]);
-            trace("  l0 o", &o[(n - 1) * d..]);
-        }
-        o
     }
 
     /// Gemma 4 26B-A4B: the dense branch (on `x = ffn_norm(r)`) normed, plus the routed
@@ -1680,16 +1800,22 @@ impl GenModel {
 
     /// `g = act(g) * u`.
     fn act_mul(&self, g: &mut [f32], u: &[f32]) {
-        match self.act {
-            Act::Silu => g
-                .iter_mut()
-                .zip(u)
-                .for_each(|(a, b)| *a = *a / (1.0 + (-*a).exp()) * b),
-            Act::GeluTanh => g
-                .iter_mut()
-                .zip(u)
-                .for_each(|(a, b)| *a = gelu_tanh(*a) * b),
-        }
+        // Over the pool in pieces: a prefill's `n * d_ff` products (3.5M a layer for a
+        // 512-token Gemma 3 1B prefill) ran on one core between GEMMs that use them all.
+        const PIECE: usize = 1 << 14;
+        let act = self.act;
+        g.par_chunks_mut(PIECE)
+            .zip(u.par_chunks(PIECE))
+            .for_each(|(g, u)| match act {
+                Act::Silu => g
+                    .iter_mut()
+                    .zip(u)
+                    .for_each(|(a, b)| *a = *a / (1.0 + (-*a).exp()) * b),
+                Act::GeluTanh => g
+                    .iter_mut()
+                    .zip(u)
+                    .for_each(|(a, b)| *a = gelu_tanh(*a) * b),
+            });
     }
 
     fn moe(&self, m: &GenMoe, x: &[f32], n: usize, out: &mut [f32]) {
@@ -2020,6 +2146,88 @@ pub(crate) fn mm(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, kd: usize, n:
     }
 }
 
+/// A projection a GGUF stores whole or split into parts whose outputs are its rows, in
+/// order. One export fuses DeltaNet's q|k|v and z as `attn_qkv_gate`, beta and alpha as
+/// `ssm_beta_alpha` and a hyper-connection's mix and injection rows as `hc_*_down_inject`;
+/// unsloth's Qwen3.8-Flash-Next keeps each pair apart (`attn_qkv` + `attn_gate`, ...), with
+/// the same rows.
+pub(crate) struct CatProj(Vec<Tensor>);
+
+impl CatProj {
+    /// `fused` where the file has it, else each of `parts`.
+    pub(crate) fn load(gguf: &Gguf, fused: &str, parts: &[&str]) -> Result<Self, LlamaLoadError> {
+        if gguf.tensor(fused).is_some() || parts.iter().any(|p| gguf.tensor(p).is_none()) {
+            return Ok(CatProj(vec![load_weight(gguf, fused)?]));
+        }
+        parts
+            .iter()
+            .map(|p| load_weight(gguf, p))
+            .collect::<Result<_, _>>()
+            .map(CatProj)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(parts: Vec<Tensor>) -> Self {
+        assert!(!parts.is_empty());
+        CatProj(parts)
+    }
+
+    pub(crate) fn tensors(&self) -> &[Tensor] {
+        &self.0
+    }
+
+    /// Output rows over an input of `kd`.
+    pub(crate) fn rows(&self, kd: usize) -> usize {
+        self.0.iter().map(|w| w.element_count() as usize / kd).sum()
+    }
+
+    /// `out [n][rows]` = this projection of `x [n][kd]`. One row runs the parts as one
+    /// multi-matrix call (the input quantized once); a batch, part by part.
+    pub(crate) fn mm(&self, x: &[f32], out: &mut [f32], kd: usize, n: usize) {
+        let rows = out.len() / n;
+        if let [w] = &self.0[..] {
+            mm(w, x, out, rows, kd, n);
+            return;
+        }
+        let ms: Vec<usize> = self
+            .0
+            .iter()
+            .map(|w| w.element_count() as usize / kd)
+            .collect();
+        assert_eq!(
+            ms.iter().sum::<usize>(),
+            rows,
+            "CatProj: {rows} output rows"
+        );
+        if n == 1 {
+            let ws: Vec<&Tensor> = self.0.iter().collect();
+            let mut outs: Vec<&mut [f32]> = Vec::with_capacity(ms.len());
+            let mut rest = &mut out[..];
+            for &m in &ms {
+                let (a, b) = rest.split_at_mut(m);
+                outs.push(a);
+                rest = b;
+            }
+            crate::llama_arch::matvec_tensor_dispatch_multi(&ws, x, &mut outs, &ms, kd);
+            if let Some(thr) = mm_check() {
+                for ((w, o), &m) in ws.iter().zip(&outs).zip(&ms) {
+                    mm_check_one(w, x, o, m, kd, 1, thr);
+                }
+            }
+            return;
+        }
+        let mut off = 0;
+        for (w, &m) in self.0.iter().zip(&ms) {
+            let mut t = vec![0f32; n * m];
+            mm(w, x, &mut t, m, kd, n);
+            out.par_chunks_mut(rows)
+                .zip(t.par_chunks(m))
+                .for_each(|(o, t)| o[off..off + m].copy_from_slice(t));
+            off += m;
+        }
+    }
+}
+
 /// `RUSTLLAMA_MM_CHECK=<rel>`: recompute every projection of the per-layer forwards
 /// (`GenModel`, Qwen4, GLM-5.3) in f64 from the dequantized weight and print (stderr) each
 /// whose output is more than `rel` off in relative L2 — with the input's max |x| / rms, the
@@ -2172,6 +2380,12 @@ impl SeqModel for GenModel {
 
     fn new_state(&self) -> Box<dyn Any + Send> {
         Box::new(GenModel::new_state(self))
+    }
+
+    fn truncate(&self, state: &mut (dyn Any + Send), len: usize) -> bool {
+        state
+            .downcast_mut::<GenState>()
+            .is_some_and(|st| st.truncate(len))
     }
 
     fn forward(&self, ids: &[i32], state: &mut (dyn Any + Send), logits: &mut [f32]) {

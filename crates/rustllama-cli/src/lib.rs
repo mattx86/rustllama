@@ -5338,96 +5338,100 @@ async fn load_serve_model(
         // when the model doesn't satisfy them, instead of silently
         // spilling weights to the CPU / host RAM.
         let force_gpu_fit = !cfg.inference.cpu_enabled || cfg.inference.vram_only;
-        let applied_n_gpu_layers =
-            if rustllama_models::accel::multi_gpu_mode_is_pipeline() || cpu.moe_pipeline() {
-                // Phase B: pipeline parallelism explicitly requested (or the MoE expert
-                // placement split the model over every usable GPU at load). Run the heat
-                // planner, whose pp branch splits the layers (and their per-stage KV
-                // mirror) into contiguous per-GPU stages and installs the MultiGpuPlan.
-                // This takes PRECEDENCE over a cached per-tensor n_gpu_layers winner
-                // (which bypasses auto_place_heat and left the stage plan uninstalled —
-                // the bug that kept GPU1 idle): pp makes every layer GPU-resident across
-                // stages. On <2 GPUs the pp branch finds no stage plan and falls through
-                // inside auto_place_heat to the single-device planner, so this is a safe
-                // no-op on one GPU.
-                let decision = cpu.auto_place_heat(&placement_opts);
-                if let Some(err) = &decision.placement_error {
-                    anyhow::bail!("pipeline placement failed for {}: {err}", path.display());
-                }
-                tracing::info!(
-                    model = %model_key,
-                    n_gpu_layers = decision.n_gpu_layers,
-                    total_layers = decision.total_layers,
-                    pipeline = rustllama_models::accel::multi_gpu_plan_active(),
-                    reason = %decision.reason,
-                    "multi-GPU pipeline placement",
-                );
-                decision.n_gpu_layers
-            } else if force_gpu_fit {
-                let decision = cpu.auto_place_heat(&placement_opts);
-                if decision.vram_only_noop {
-                    tracing::warn!(
-                        "vram_only requested but this host has no separate dedicated VRAM \
+        let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline()
+            || cpu.moe_pipeline()
+            || cpu.has_own_forward()
+        {
+            // (A per-layer forward places its own weights: auto_place_heat installs
+            // nothing for it and clears a stale plan.)
+            // Phase B: pipeline parallelism explicitly requested (or the MoE expert
+            // placement split the model over every usable GPU at load). Run the heat
+            // planner, whose pp branch splits the layers (and their per-stage KV
+            // mirror) into contiguous per-GPU stages and installs the MultiGpuPlan.
+            // This takes PRECEDENCE over a cached per-tensor n_gpu_layers winner
+            // (which bypasses auto_place_heat and left the stage plan uninstalled —
+            // the bug that kept GPU1 idle): pp makes every layer GPU-resident across
+            // stages. On <2 GPUs the pp branch finds no stage plan and falls through
+            // inside auto_place_heat to the single-device planner, so this is a safe
+            // no-op on one GPU.
+            let decision = cpu.auto_place_heat(&placement_opts);
+            if let Some(err) = &decision.placement_error {
+                anyhow::bail!("pipeline placement failed for {}: {err}", path.display());
+            }
+            tracing::info!(
+                model = %model_key,
+                n_gpu_layers = decision.n_gpu_layers,
+                total_layers = decision.total_layers,
+                pipeline = rustllama_models::accel::multi_gpu_plan_active(),
+                reason = %decision.reason,
+                "multi-GPU pipeline placement",
+            );
+            decision.n_gpu_layers
+        } else if force_gpu_fit {
+            let decision = cpu.auto_place_heat(&placement_opts);
+            if decision.vram_only_noop {
+                tracing::warn!(
+                    "vram_only requested but this host has no separate dedicated VRAM \
                      (unified-memory GPU / CPU-only) — vram_only is a no-op; weights use \
                      the normal RAM/USM residency path"
-                    );
-                }
-                if let Some(err) = &decision.placement_error {
-                    anyhow::bail!("model placement failed for {}: {err}", path.display());
-                }
-                tracing::info!(
-                    n_gpu_layers = decision.n_gpu_layers,
-                    total_layers = decision.total_layers,
-                    cpu_enabled = cfg.inference.cpu_enabled,
-                    vram_only = cfg.inference.vram_only,
-                    reason = %decision.reason,
-                    "device-tier placement (cpu_enabled/vram_only guardrail)",
                 );
-                decision.n_gpu_layers
-            } else if let Some(n) = override_n {
-                tracing::info!(
-                    model = %model_key,
-                    applied = n,
-                    "explicit [inference].n_gpu_layers override (bypassing auto placement)"
-                );
-                n
-            } else if let Some(n_host) = cpu.moe_expert_placement() {
-                // The engine placed this MoE model's experts on the GPU (the layers that fit)
-                // and the host (the rest): every layer and the LM head run on the GPU.
-                let n = cpu.n_layers() as u32 + 1;
-                tracing::info!(
-                    model = %model_key,
-                    applied = n,
-                    host_expert_layers = n_host,
-                    "moe expert placement: every layer on the GPU"
-                );
-                n
-            } else if let Some(n) = cached_placement {
-                tracing::info!(
-                    model = %model_key,
-                    applied = n,
-                    "tuner cache: applied n_gpu_layers winner"
-                );
-                n
-            } else {
-                // AUTO (the zero-config default): measured-perf heat placement.
-                // Installs a per-tensor device plan when the tune has measured
-                // this device; otherwise falls back to the VRAM-fit planner
-                // (fit the model + KV cache into GPU VRAM, spill the coldest
-                // layers to CPU/RAM). GPU VRAM is real added capacity
-                // (integrated GPUs included).
-                let decision = cpu.auto_place_heat(&placement_opts);
-                tracing::info!(
-                    n_gpu_layers = decision.n_gpu_layers,
-                    total_layers = decision.total_layers,
-                    device_global_mem_bytes = decision.device_global_mem_bytes,
-                    effective_budget_bytes = decision.effective_budget_bytes,
-                    gpu_resident_bytes = decision.gpu_resident_bytes,
-                    reason = %decision.reason,
-                    "auto placement: measured-perf heat plan (VRAM-fit fallback pre-tune)",
-                );
-                decision.n_gpu_layers
-            };
+            }
+            if let Some(err) = &decision.placement_error {
+                anyhow::bail!("model placement failed for {}: {err}", path.display());
+            }
+            tracing::info!(
+                n_gpu_layers = decision.n_gpu_layers,
+                total_layers = decision.total_layers,
+                cpu_enabled = cfg.inference.cpu_enabled,
+                vram_only = cfg.inference.vram_only,
+                reason = %decision.reason,
+                "device-tier placement (cpu_enabled/vram_only guardrail)",
+            );
+            decision.n_gpu_layers
+        } else if let Some(n) = override_n {
+            tracing::info!(
+                model = %model_key,
+                applied = n,
+                "explicit [inference].n_gpu_layers override (bypassing auto placement)"
+            );
+            n
+        } else if let Some(n_host) = cpu.moe_expert_placement() {
+            // The engine placed this MoE model's experts on the GPU (the layers that fit)
+            // and the host (the rest): every layer and the LM head run on the GPU.
+            let n = cpu.n_layers() as u32 + 1;
+            tracing::info!(
+                model = %model_key,
+                applied = n,
+                host_expert_layers = n_host,
+                "moe expert placement: every layer on the GPU"
+            );
+            n
+        } else if let Some(n) = cached_placement {
+            tracing::info!(
+                model = %model_key,
+                applied = n,
+                "tuner cache: applied n_gpu_layers winner"
+            );
+            n
+        } else {
+            // AUTO (the zero-config default): measured-perf heat placement.
+            // Installs a per-tensor device plan when the tune has measured
+            // this device; otherwise falls back to the VRAM-fit planner
+            // (fit the model + KV cache into GPU VRAM, spill the coldest
+            // layers to CPU/RAM). GPU VRAM is real added capacity
+            // (integrated GPUs included).
+            let decision = cpu.auto_place_heat(&placement_opts);
+            tracing::info!(
+                n_gpu_layers = decision.n_gpu_layers,
+                total_layers = decision.total_layers,
+                device_global_mem_bytes = decision.device_global_mem_bytes,
+                effective_budget_bytes = decision.effective_budget_bytes,
+                gpu_resident_bytes = decision.gpu_resident_bytes,
+                reason = %decision.reason,
+                "auto placement: measured-perf heat plan (VRAM-fit fallback pre-tune)",
+            );
+            decision.n_gpu_layers
+        };
         cpu.set_n_gpu_layers(applied_n_gpu_layers);
         let id = cpu.model_id().to_string();
         let cpu = Arc::new(cpu);
@@ -13463,35 +13467,37 @@ fn bench(
     // Pipeline parallelism takes precedence over an explicit / cached layer count, as
     // on the serve path: the heat planner's pp branch splits the layers into per-GPU
     // stages and installs the plan (without it the bench ran everything on GPU 0).
-    let applied_n_gpu_layers =
-        if rustllama_models::accel::multi_gpu_mode_is_pipeline() || cpu.moe_pipeline() {
-            let decision = cpu.auto_place_heat(&placement_opts);
-            if let Some(err) = &decision.placement_error {
-                anyhow::bail!(
-                    "pipeline placement failed for {}: {err}",
-                    model_path.display()
-                );
-            }
-            tracing::info!(
-                n_gpu_layers = decision.n_gpu_layers,
-                pipeline = rustllama_models::accel::multi_gpu_plan_spans_devices(),
-                reason = %decision.reason,
-                "bench placement: multi-GPU pipeline"
+    let applied_n_gpu_layers = if rustllama_models::accel::multi_gpu_mode_is_pipeline()
+        || cpu.moe_pipeline()
+        || cpu.has_own_forward()
+    {
+        let decision = cpu.auto_place_heat(&placement_opts);
+        if let Some(err) = &decision.placement_error {
+            anyhow::bail!(
+                "pipeline placement failed for {}: {err}",
+                model_path.display()
             );
-            decision.n_gpu_layers
-        } else if force_gpu_fit {
-            cpu.auto_place_heat(&placement_opts).n_gpu_layers
-        } else if let Some(n) = override_n {
-            n
-        } else if cpu.moe_expert_placement().is_some() {
-            // As on the serve path: the engine split this MoE model's experts between the
-            // GPU and the host; every layer and the LM head run on the GPU.
-            cpu.n_layers() as u32 + 1
-        } else if let Some(n) = cached_placement {
-            n
-        } else {
-            cpu.auto_place_heat(&placement_opts).n_gpu_layers
-        };
+        }
+        tracing::info!(
+            n_gpu_layers = decision.n_gpu_layers,
+            pipeline = rustllama_models::accel::multi_gpu_plan_spans_devices(),
+            reason = %decision.reason,
+            "bench placement: multi-GPU pipeline"
+        );
+        decision.n_gpu_layers
+    } else if force_gpu_fit {
+        cpu.auto_place_heat(&placement_opts).n_gpu_layers
+    } else if let Some(n) = override_n {
+        n
+    } else if cpu.moe_expert_placement().is_some() {
+        // As on the serve path: the engine split this MoE model's experts between the
+        // GPU and the host; every layer and the LM head run on the GPU.
+        cpu.n_layers() as u32 + 1
+    } else if let Some(n) = cached_placement {
+        n
+    } else {
+        cpu.auto_place_heat(&placement_opts).n_gpu_layers
+    };
     if applied_n_gpu_layers != cfg.inference.n_gpu_layers {
         tracing::info!(
             configured = cfg.inference.n_gpu_layers,
@@ -13597,10 +13603,15 @@ fn bench(
     println!("  load          = {load_ms:.1} ms");
     // Make the device placement explicit so a CPU-vs-GPU run is never
     // mistaken for a kernel regression (the AUTO-sentinel trap).
-    println!(
-        "  n_gpu_layers  = {applied_n_gpu_layers} / {} total",
-        cpu.n_layers()
-    );
+    if applied_n_gpu_layers == u32::MAX {
+        // A per-layer forward (gen_arch SeqModel): it sized its own GPU cutoff at load.
+        println!("  n_gpu_layers  = the model's own (per-layer forward)");
+    } else {
+        println!(
+            "  n_gpu_layers  = {applied_n_gpu_layers} / {} total",
+            cpu.n_layers()
+        );
+    }
     println!(
         "  backend       = {}",
         bench_backend_report(backend, applied_n_gpu_layers)

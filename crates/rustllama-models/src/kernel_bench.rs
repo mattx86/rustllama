@@ -61,6 +61,8 @@ const FORMATS: &[(&str, G, Dtype)] = &[
     ("iq2_xxs", G::IQ2_XXS, Dtype::IQ2_XXSRaw),
     ("iq1_s", G::IQ1_S, Dtype::IQ1_SRaw),
     ("iq1_m", G::IQ1_M, Dtype::IQ1_MRaw),
+    ("mxfp4", G::Mxfp4, Dtype::Mxfp4Raw),
+    ("nvfp4", G::Nvfp4, Dtype::Nvfp4Raw),
 ];
 
 /// Names [`run`] accepts in its format filter.
@@ -114,9 +116,25 @@ fn weight_tensor(name: &str, ty: G, dtype: Dtype, m: usize, k: usize) -> Tensor 
     let seed = name
         .bytes()
         .fold(0x5eedu64, |s, b| s.rotate_left(7) ^ b as u64);
-    let src = synth_f32(m * k, seed);
     let mut bytes = vec![0u8; ty.byte_size((m * k) as u64) as usize];
-    rustllama_gguf::quantize::encode_tensor_from_f32(ty, &src, &mut bytes);
+    if ty == G::Nvfp4 {
+        // NVFP4's encoder takes a per-tensor scale, not this per-chunk path: random E2M1
+        // codes under E4M3 block scales of 1/8 .. 1.875 (`{codes[8], scale}`, 9 bytes a 16)
+        // — the kernels' work does not depend on the values.
+        let mut s = seed | 1;
+        for blk in bytes.chunks_exact_mut(9) {
+            for b in blk.iter_mut() {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (s >> 56) as u8;
+            }
+            blk[8] = 0x20 + (blk[8] & 0x1F);
+        }
+    } else {
+        let src = synth_f32(m * k, seed);
+        rustllama_gguf::quantize::encode_tensor_from_f32(ty, &src, &mut bytes);
+    }
     let shape: Vec<u64> = vec![m as u64, k as u64];
     Tensor {
         device: rustllama_tensor::Device::Cpu,

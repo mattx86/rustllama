@@ -2749,10 +2749,21 @@ fn load_hybrid_layers(
             let conv1d_len = ssm_conv1d.shape.iter().product::<u64>() as usize;
             let mut ssm_conv1d_f32 = vec![0.0f32; conv1d_len];
             dequant_or_copy_to_f32(&ssm_conv1d, &mut ssm_conv1d_f32);
+            let (attn_qkv, attn_gate, ssm_beta, ssm_alpha) =
+                if gguf.tensor(&format!("{prefix}.ssm_in.weight")).is_some() {
+                    qwen3next_ssm_projections(gguf, &prefix, hyb_cfg)?
+                } else {
+                    (
+                        load_weight(gguf, &format!("{prefix}.attn_qkv.weight"))?,
+                        load_weight(gguf, &format!("{prefix}.attn_gate.weight"))?,
+                        load_weight(gguf, &format!("{prefix}.ssm_beta.weight"))?,
+                        load_weight(gguf, &format!("{prefix}.ssm_alpha.weight"))?,
+                    )
+                };
             out.push(HybridLayer::Ssm(SsmBlockWeights {
                 attn_norm: load_norm(gguf, &format!("{prefix}.attn_norm.weight"))?,
-                attn_qkv: load_weight(gguf, &format!("{prefix}.attn_qkv.weight"))?,
-                attn_gate: load_weight(gguf, &format!("{prefix}.attn_gate.weight"))?,
+                attn_qkv,
+                attn_gate,
                 post_attention_norm: load_norm(
                     gguf,
                     &format!("{prefix}.post_attention_norm.weight"),
@@ -2761,8 +2772,8 @@ fn load_hybrid_layers(
                 ssm_conv1d_f32,
                 ssm_dt_bias: load_norm(gguf, &format!("{prefix}.ssm_dt.bias"))?,
                 ssm_a: load_norm(gguf, &format!("{prefix}.ssm_a"))?,
-                ssm_alpha: load_weight(gguf, &format!("{prefix}.ssm_alpha.weight"))?,
-                ssm_beta: load_weight(gguf, &format!("{prefix}.ssm_beta.weight"))?,
+                ssm_alpha,
+                ssm_beta,
                 ssm_norm: load_norm(gguf, &format!("{prefix}.ssm_norm.weight"))?,
                 ssm_out: load_weight(gguf, &format!("{prefix}.ssm_out.weight"))?,
                 ffn,
@@ -2770,6 +2781,103 @@ fn load_hybrid_layers(
         }
     }
     Ok(out)
+}
+
+/// The key head DeltaNet value head `h` reads: Qwen3.5 / 3.6 / 3.8 conversions put the
+/// value heads in TILED order (head h in key group `h % n_k`), Qwen3-Next's keep HF's
+/// GROUPED order (`h / (n_v / n_k)`, [`crate::llama_config::HybridConfig::v_grouped`]).
+#[inline]
+pub(crate) fn dn_key_head(h: usize, n_v: usize, n_k: usize, grouped: bool) -> usize {
+    if grouped {
+        h / (n_v / n_k)
+    } else {
+        h % n_k
+    }
+}
+
+/// Rows `r0..r1` of a 2-D weight as a weight of their own, a view on the same storage.
+fn row_view(t: &Tensor, r0: usize, r1: usize, name: String) -> Tensor {
+    let rows = t.out_dim();
+    let bytes = t.dtype.byte_size(t.element_count()) as usize;
+    let rb = bytes / rows;
+    let k = t.element_count() as usize / rows;
+    Tensor {
+        device: t.device.clone(),
+        dtype: t.dtype,
+        shape: vec![(r1 - r0) as u64, k as u64],
+        strides: vec![k as i64, 1],
+        storage: t.storage.slice(r0 * rb, (r1 - r0) * rb),
+        name,
+        dim_order: rustllama_tensor::DimOrder::RowMajor,
+    }
+}
+
+/// Qwen3-Next (`qwen3next`) stores a DeltaNet layer's input projections as HF fuses them:
+/// `ssm_in` per key head `g` = q (dk rows) | k (dk) | v (r dv) | z (r dv), and `ssm_ba` per
+/// key head = b (r rows) | a (r), with r = n_v / n_k value heads a key head (read off the
+/// official GGUF, every row equal to `in_proj_qkvz` / `in_proj_ba`). Their rows are
+/// reordered (`Tensor::permute_rows`, one owned copy) into the tensors Qwen3.5's files
+/// carry — `attn_qkv` (every q, every k, every v), `attn_gate` (z), `ssm_beta`,
+/// `ssm_alpha` — each a view on that copy. The value heads stay in HF's GROUPED order
+/// (`HybridConfig::v_grouped`): `ssm_out`'s columns are in it, and a block-quantized
+/// matrix's columns cannot be moved.
+#[allow(clippy::type_complexity)]
+fn qwen3next_ssm_projections(
+    gguf: &Gguf,
+    prefix: &str,
+    hyb: &crate::llama_config::HybridConfig,
+) -> Result<(Tensor, Tensor, Tensor, Tensor), LlamaLoadError> {
+    let bad = |m: String| LlamaLoadError::Config(crate::llama_config::ConfigError::BadType(m));
+    let n_k = hyb.ssm_group_count.max(1) as usize;
+    let n_v = hyb.ssm_time_step_rank as usize;
+    let inner = hyb.ssm_inner_size as usize;
+    if n_v == 0 || n_v % n_k != 0 || inner % n_v != 0 {
+        return Err(bad(format!(
+            "{prefix}: {n_v} value heads over {n_k} key heads, inner {inner}"
+        )));
+    }
+    let r = n_v / n_k;
+    let dv = inner / n_v;
+    let w_in = load_weight(gguf, &format!("{prefix}.ssm_in.weight"))?;
+    let w_ba = load_weight(gguf, &format!("{prefix}.ssm_ba.weight"))?;
+    let rows = w_in.out_dim();
+    let per = rows / n_k;
+    if rows % n_k != 0 || per <= 2 * r * dv || (per - 2 * r * dv) % 2 != 0 {
+        return Err(bad(format!(
+            "{prefix}.ssm_in: {rows} rows over {n_k} key heads"
+        )));
+    }
+    let dk = (per - 2 * r * dv) / 2;
+    // [q | k | v | z] each over the key heads in order.
+    let parts = [
+        (0, dk),
+        (dk, dk),
+        (2 * dk, r * dv),
+        (2 * dk + r * dv, r * dv),
+    ];
+    let perm: Vec<usize> = parts
+        .iter()
+        .flat_map(|&(off, n)| (0..n_k).flat_map(move |g| (0..n).map(move |i| g * per + off + i)))
+        .collect();
+    let qkv_rows = n_k * (2 * dk + r * dv);
+    let fused = w_in
+        .permute_rows(&perm)
+        .ok_or_else(|| bad(format!("{prefix}.ssm_in: rows not separable")))?;
+    if w_ba.out_dim() != 2 * n_v {
+        return Err(bad(format!("{prefix}.ssm_ba: {} rows", w_ba.out_dim())));
+    }
+    let perm_ba: Vec<usize> = (0..2)
+        .flat_map(|half| (0..n_k).flat_map(move |g| (0..r).map(move |i| g * 2 * r + half * r + i)))
+        .collect();
+    let ba = w_ba
+        .permute_rows(&perm_ba)
+        .ok_or_else(|| bad(format!("{prefix}.ssm_ba: rows not separable")))?;
+    Ok((
+        row_view(&fused, 0, qkv_rows, format!("{prefix}.attn_qkv.weight")),
+        row_view(&fused, qkv_rows, rows, format!("{prefix}.attn_gate.weight")),
+        row_view(&ba, 0, n_v, format!("{prefix}.ssm_beta.weight")),
+        row_view(&ba, n_v, 2 * n_v, format!("{prefix}.ssm_alpha.weight")),
+    ))
 }
 
 /// Load the per-layer weights for a Multi-head Latent Attention
@@ -3904,6 +4012,10 @@ pub struct DeltaNetCache {
     /// One entry per layer. SSM layers carry allocated buffers;
     /// full-attention layers carry [`DeltaNetLayerState::empty`].
     pub layers: Vec<DeltaNetLayerState>,
+    /// The CUDA device-resident forward's copy of this sequence's state
+    /// (`llama_arch/hybrid_dev.rs`); it may run ahead of `layers` until
+    /// [`sync_from_device`](Self::sync_from_device).
+    pub(crate) dev: Option<Box<hybrid_dev::HybState>>,
 }
 
 impl DeltaNetCache {
@@ -4011,13 +4123,14 @@ impl DeltaNetCache {
                 HybridLayer::FullAttention(_) => DeltaNetLayerState::empty(),
             })
             .collect();
-        Ok(Self { layers })
+        Ok(Self { layers, dev: None })
     }
 
     pub fn reset(&mut self) {
         for layer in self.layers.iter_mut() {
             layer.reset();
         }
+        hybrid_dev::host_wrote(self);
         // C1: host state was just zeroed → the resident GPU copy (if any) is stale.
         crate::accel::delta_net_invalidate_device();
     }
@@ -4028,6 +4141,7 @@ impl DeltaNetCache {
     /// layer is device-live. Engines call this immediately before snapshotting a
     /// hybrid anchor (the GPU decode step leaves host state behind on the hot path).
     pub fn sync_from_device(&mut self) {
+        hybrid_dev::sync_to_host(self);
         for (li, layer) in self.layers.iter_mut().enumerate() {
             if !layer.recurrent_state.is_empty() {
                 crate::accel::delta_net_sync_to_host(li, &mut layer.recurrent_state);
@@ -4071,6 +4185,7 @@ impl DeltaNetCache {
             live.conv_state.copy_from_slice(&src.conv_state);
             live.recurrent_state.copy_from_slice(&src.recurrent_state);
         }
+        hybrid_dev::host_wrote(self);
         // C1: host state was just overwritten from the anchor → the resident GPU
         // copy (if any) is stale; the next GPU step re-uploads from host.
         crate::accel::delta_net_invalidate_device();
@@ -6591,6 +6706,9 @@ pub struct LlamaModel {
     pub yarn_mscale: f32,
     /// Per-position RoPE `(cos, sin)` slabs for the host RoPE (see [`RopeCsCache`]).
     rope_cs: RopeCsCache,
+    /// The hybrid forward's CUDA device-resident form, built on first use
+    /// (`llama_arch/hybrid_dev.rs`; `None` where it does not apply).
+    hyb_dev: std::sync::OnceLock<Option<hybrid_dev::HybDev>>,
 }
 
 /// MoE expert placement, per model: whether the engine placed this model so (every
@@ -6908,6 +7026,7 @@ impl LlamaModel {
             rope_inv_freq,
             yarn_mscale,
             rope_cs,
+            hyb_dev: Default::default(),
         }
     }
 }
@@ -7989,12 +8108,9 @@ impl BatchedKv for HalfKv {
                 // 2. With no GPU for this layer, the tiled CPU kernels read the half
                 //    cache in place, a key tile converted at a time.
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                if window == 0
-                    && softcap == 0.0
-                    && !crate::accel::gpu_active_for_current_layer()
-                    && k::attn_tiled::usable(head_dim)
+                if !crate::accel::gpu_active_for_current_layer() && k::attn_tiled::usable(head_dim)
                 {
-                    k::attn_tiled::prefill_half(
+                    k::attn_tiled::prefill_half_ex(
                         q_buf,
                         k,
                         v,
@@ -8003,9 +8119,14 @@ impl BatchedKv for HalfKv {
                         n_heads,
                         n_kv_heads,
                         head_dim,
-                        max_ctx,
+                        k::attn_tiled::Layout::head_major(max_ctx, head_dim),
                         kv_len_base,
                         n_new,
+                        k::attn_tiled::Opts {
+                            softcap,
+                            window,
+                            ..k::attn_tiled::Opts::plain(head_dim)
+                        },
                     );
                     return;
                 }
@@ -8341,6 +8462,7 @@ impl LlamaModel {
             rope_inv_freq,
             yarn_mscale,
             rope_cs,
+            hyb_dev: Default::default(),
         }
     }
 
@@ -9843,6 +9965,10 @@ impl LlamaModel {
         dn_cache: &mut DeltaNetCache,
         logits_out: &mut [f32],
     ) {
+        // The CUDA device-resident form (`hybrid_dev.rs`) where it applies.
+        if self.hybrid_dev_forward(&[token_id], None, pos as usize, kv, dn_cache, logits_out) {
+            return;
+        }
         let hidden = self.forward_one_hybrid_to_hidden(token_id, pos, kv, dn_cache);
         // Final output norm + LM head.
         let cfg = &self.cfg;
@@ -9923,6 +10049,8 @@ impl LlamaModel {
         dn_cache: &mut DeltaNetCache,
     ) -> Vec<f32> {
         assert!((pos as usize) < kv.max_ctx, "pos exceeds max_ctx");
+        // A device-resident forward may hold the recurrent state ahead of the host copy.
+        hybrid_dev::take_to_host(dn_cache);
         let cfg = &self.cfg;
         assert!(
             self.weights.is_hybrid(),
@@ -10357,21 +10485,43 @@ impl LlamaModel {
                         // Reborrow the existing `&mut dn` (conv1d binding) immutably
                         // for the upload; released before the parallel arm's
                         // `recurrent_state.par_chunks_mut`.
+                        // The device step reads key head h % n_qk (TILED). GROUPED value
+                        // heads (Qwen3-Next) hand it every value head's own q / k copy:
+                        // n_qk = n_v, an identity mapping.
+                        let expanded: Vec<f32>;
+                        let (step_qkv, step_nqk, step_qb, step_kb) = if hyb.v_grouped {
+                            let qk = head_qk_dim;
+                            let mut e = vec![0f32; 2 * n_v_heads * qk + n_v_heads * head_v_dim];
+                            for h in 0..n_v_heads {
+                                let kh = dn_key_head(h, n_v_heads, n_qk_heads, true);
+                                e[h * qk..(h + 1) * qk]
+                                    .copy_from_slice(&qkv_conv[kh * qk..(kh + 1) * qk]);
+                                let (ks, kd) = (q_block_size + kh * qk, (n_v_heads + h) * qk);
+                                e[kd..kd + qk].copy_from_slice(&qkv_conv[ks..ks + qk]);
+                            }
+                            let vs = q_block_size + k_block_size;
+                            e[2 * n_v_heads * qk..]
+                                .copy_from_slice(&qkv_conv[vs..vs + n_v_heads * head_v_dim]);
+                            expanded = e;
+                            (&expanded[..], n_v_heads, n_v_heads * qk, n_v_heads * qk)
+                        } else {
+                            (&qkv_conv[..], n_qk_heads, q_block_size, k_block_size)
+                        };
                         gpu_step_done = crate::accel::try_delta_net_step_cuda(
                             li,
                             &dn.recurrent_state,
-                            &qkv_conv,
+                            step_qkv,
                             &gate_path,
                             &decay_all,
                             &beta,
                             &block.ssm_norm,
                             &mut v_out_concat,
                             n_v_heads,
-                            n_qk_heads,
+                            step_nqk,
                             head_qk_dim,
                             head_v_dim,
-                            q_block_size,
-                            k_block_size,
+                            step_qb,
+                            step_kb,
                             cfg.rms_eps,
                         );
                     }
@@ -10393,7 +10543,7 @@ impl LlamaModel {
                                 * delta_net_softplus(alpha[h] + block.ssm_dt_bias[h]);
                             // TILED V-head layout: V-slot h belongs to
                             // K-group `h % n_qk_heads`.
-                            let kh = h % n_qk_heads;
+                            let kh = dn_key_head(h, n_v_heads, n_qk_heads, hyb.v_grouped);
                             let q_off = kh * head_qk_dim;
                             let k_off = q_block_size + kh * head_qk_dim;
                             let v_off = q_block_size + k_block_size + h * head_v_dim;
@@ -10481,7 +10631,7 @@ impl LlamaModel {
                                  (h, (state_head, v_out_head))| {
                                     let decay = block.ssm_a[h]
                                         * delta_net_softplus(alpha[h] + block.ssm_dt_bias[h]);
-                                    let kh = h % n_qk_heads;
+                                    let kh = dn_key_head(h, n_v_heads, n_qk_heads, hyb.v_grouped);
                                     let q_off = kh * head_qk_dim;
                                     let k_off = q_block_size + kh * head_qk_dim;
                                     let v_off = q_block_size + k_block_size + h * head_v_dim;
@@ -11555,6 +11705,23 @@ impl LlamaModel {
             start_pos as usize + n <= kv.max_ctx,
             "chunk exceeds max_ctx"
         );
+        // The CUDA device-resident form (`hybrid_dev.rs`) where it applies (last row's
+        // logits only: the speculation path's every-row logits stay here).
+        if all_logits.is_none() {
+            let mut logits = vec![0.0f32; cfg.vocab_size];
+            if self.hybrid_dev_forward(
+                tokens,
+                embeds,
+                start_pos as usize,
+                kv,
+                dn_cache,
+                &mut logits,
+            ) {
+                return logits;
+            }
+        }
+        // A device-resident forward may hold the recurrent state ahead of the host copy.
+        hybrid_dev::take_to_host(dn_cache);
         assert!(
             self.weights.is_hybrid(),
             "forward_prefill_hybrid called on non-hybrid model — engine dispatch bug"
@@ -11889,7 +12056,7 @@ impl LlamaModel {
                                 let mut g_pk = vec![0.0f32; n_v_heads * nb];
                                 let mut beta_pk = vec![0.0f32; n_v_heads * nb];
                                 for h in 0..n_v_heads {
-                                    let kh = h % n_qk_heads;
+                                    let kh = dn_key_head(h, n_v_heads, n_qk_heads, hyb.v_grouped);
                                     let q_off = kh * head_qk_dim;
                                     let k_off = q_block_size + kh * head_qk_dim;
                                     let v_off = q_block_size + k_block_size + h * head_v_dim;
@@ -11960,7 +12127,8 @@ impl LlamaModel {
                                     .zip(chunk_out.par_chunks_mut(nb * head_v_dim))
                                     .enumerate()
                                     .for_each(|(h, (state_head, out_head_all))| {
-                                        let kh = h % n_qk_heads;
+                                        let kh =
+                                            dn_key_head(h, n_v_heads, n_qk_heads, hyb.v_grouped);
                                         let q_off = kh * head_qk_dim;
                                         let k_off = q_block_size + kh * head_qk_dim;
                                         let v_off = q_block_size + k_block_size + h * head_v_dim;
@@ -12099,7 +12267,7 @@ impl LlamaModel {
                                             * delta_net_softplus(
                                                 alpha[h] + block.ssm_dt_bias[h],
                                             );
-                                        let kh = h % n_qk_heads;
+                                        let kh = dn_key_head(h, n_v_heads, n_qk_heads, hyb.v_grouped);
                                         let q_off = kh * head_qk_dim;
                                         let k_off = q_block_size + kh * head_qk_dim;
                                         let v_off =
@@ -15666,13 +15834,12 @@ impl LlamaModel {
                         // converted at a time (no per-token allocation or dequant of the
                         // whole live region, which grew with the context).
                         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                        let tiled =
-                            swa_win == 0 && softcap == 0.0 && k::attn_tiled::usable(head_dim);
+                        let tiled = k::attn_tiled::usable(head_dim);
                         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                         let tiled = false;
                         if tiled {
                             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                            k::attn_tiled::decode_half(
+                            k::attn_tiled::decode_half_ex(
                                 &q_buf,
                                 k,
                                 v,
@@ -15681,8 +15848,13 @@ impl LlamaModel {
                                 n_heads,
                                 n_kv_heads,
                                 head_dim,
-                                max_ctx,
+                                k::attn_tiled::Layout::head_major(max_ctx, head_dim),
                                 kv_len,
+                                k::attn_tiled::Opts {
+                                    softcap,
+                                    window: swa_win,
+                                    ..k::attn_tiled::Opts::plain(head_dim)
+                                },
                             );
                         } else {
                             let mut k_f32 = vec![0f32; n_kv_heads * kv_len * head_dim];
@@ -20453,6 +20625,8 @@ impl crate::Model for LlamaModel {
 
 mod kv_slabs;
 pub use kv_slabs::KvSlabs;
+
+mod hybrid_dev;
 
 #[cfg(test)]
 mod tests;

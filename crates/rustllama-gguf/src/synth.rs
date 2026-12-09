@@ -350,6 +350,23 @@ impl Default for SynthMla {
     }
 }
 
+/// The tensor layout and arch a [`SynthHybrid`] model is written in. The values are
+/// the same model's in every layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SynthHybridLayout {
+    /// Arch `llama` with the hybrid keys, Qwen3.5's tensors (value heads TILED: head
+    /// `h` reads key head `h % n_k`).
+    #[default]
+    Llama,
+    /// Arch `qwen35`, the same tensors.
+    Qwen35,
+    /// Arch `qwen3next` (no `full_attention_interval` key: every fourth layer is
+    /// attention), Qwen3-Next's tensors: `ssm_in` per key head = q | k | v | z and
+    /// `ssm_ba` per key head = b | a, the value heads in HF's GROUPED order (head
+    /// `j = g r + i` = the tiled head `i n_k + g`) in every tensor indexed by them.
+    Qwen3Next,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SynthHybrid {
     pub full_attention_interval: u32,
@@ -360,6 +377,7 @@ pub struct SynthHybrid {
     pub ssm_inner_size: u32,
     pub shared_expert_feed_forward_length: Option<u32>,
     pub nextn_predict_layers: u32,
+    pub layout: SynthHybridLayout,
 }
 
 impl SynthHybrid {
@@ -384,6 +402,7 @@ impl SynthHybrid {
             ssm_inner_size,
             shared_expert_feed_forward_length: None,
             nextn_predict_layers: 0,
+            layout: SynthHybridLayout::Llama,
         }
     }
 }
@@ -433,8 +452,7 @@ pub fn write_synthetic_llama_gguf(path: &Path, params: &SynthLlama) {
 
     // Build a weight tensor at the requested dtype (F16 vs BF16). The
     // f32 source is the same in both cases; only the encoding differs.
-    let weight_tensor = |name: &str, dims: Vec<u64>, n: usize, tseed: u64| -> TensorSpec {
-        let f32s = random_f32(n, tseed);
+    let encode = |name: &str, dims: Vec<u64>, f32s: Vec<f32>| -> TensorSpec {
         match weight_dtype {
             SynthWeightDtype::F16 => {
                 let f16s = f32s.into_iter().map(f16::from_f32).collect();
@@ -443,44 +461,61 @@ pub fn write_synthetic_llama_gguf(path: &Path, params: &SynthLlama) {
             SynthWeightDtype::Bf16 => TensorSpec::bf16(name, dims, f32s),
         }
     };
+    let weight_tensor = |name: &str, dims: Vec<u64>, n: usize, tseed: u64| -> TensorSpec {
+        encode(name, dims, random_f32(n, tseed))
+    };
 
+    let layout = hybrid.map_or(SynthHybridLayout::Llama, |h| h.layout);
+    let arch = match layout {
+        SynthHybridLayout::Llama => "llama",
+        SynthHybridLayout::Qwen35 => "qwen35",
+        SynthHybridLayout::Qwen3Next => "qwen3next",
+    };
+    let k = |s: &str| format!("{arch}.{s}");
     // metadata
     let mut m = MetaBuilder::new();
-    m.string("general.architecture", "llama");
-    m.u32("llama.block_count", n_layers);
-    m.u32("llama.embedding_length", d_model);
-    m.u32("llama.feed_forward_length", d_ff);
-    m.u32("llama.attention.head_count", n_heads);
-    m.u32("llama.attention.head_count_kv", n_kv_heads);
-    m.f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
-    m.u32("llama.attention.key_length", head_dim);
-    m.u32("llama.rope.dimension_count", head_dim);
-    m.f32("llama.rope.freq_base", 10000.0);
-    m.u32("llama.context_length", ctx);
+    m.string("general.architecture", arch);
+    m.u32(&k("block_count"), n_layers);
+    m.u32(&k("embedding_length"), d_model);
+    m.u32(&k("feed_forward_length"), d_ff);
+    m.u32(&k("attention.head_count"), n_heads);
+    m.u32(&k("attention.head_count_kv"), n_kv_heads);
+    m.f32(&k("attention.layer_norm_rms_epsilon"), 1e-5);
+    m.u32(&k("attention.key_length"), head_dim);
+    m.u32(&k("rope.dimension_count"), head_dim);
+    m.f32(&k("rope.freq_base"), 10000.0);
+    m.u32(&k("context_length"), ctx);
     // MoE keys. Only emitted when the caller opts in via SynthLlama::moe.
     // Real Qwen3-MoE / Mixtral / DeepSeek-V3 GGUFs always carry these.
     if let Some(m_cfg) = moe {
-        m.u32("llama.expert_count", m_cfg.n_experts);
-        m.u32("llama.expert_used_count", m_cfg.n_experts_used);
+        m.u32(&k("expert_count"), m_cfg.n_experts);
+        m.u32(&k("expert_used_count"), m_cfg.n_experts_used);
         if m_cfg.n_experts_shared > 0 {
-            m.u32("llama.expert_shared_count", m_cfg.n_experts_shared);
+            m.u32(&k("expert_shared_count"), m_cfg.n_experts_shared);
         }
     }
     // Hybrid attention+SSM keys. Only emitted when the caller opts
     // in via SynthLlama::hybrid. Real `qwen35moe` GGUFs always
     // carry the `full_attention_interval` + `ssm.*` family.
     if let Some(h) = hybrid {
-        m.u32("llama.full_attention_interval", h.full_attention_interval);
-        m.u32("llama.ssm.state_size", h.ssm_state_size);
-        m.u32("llama.ssm.conv_kernel", h.ssm_conv_kernel);
-        m.u32("llama.ssm.group_count", h.ssm_group_count);
-        m.u32("llama.ssm.time_step_rank", h.ssm_time_step_rank);
-        m.u32("llama.ssm.inner_size", h.ssm_inner_size);
+        if h.layout == SynthHybridLayout::Qwen3Next {
+            assert_eq!(
+                h.full_attention_interval, 4,
+                "qwen3next has no interval key: 4"
+            );
+        } else {
+            m.u32(&k("full_attention_interval"), h.full_attention_interval);
+        }
+        m.u32(&k("ssm.state_size"), h.ssm_state_size);
+        m.u32(&k("ssm.conv_kernel"), h.ssm_conv_kernel);
+        m.u32(&k("ssm.group_count"), h.ssm_group_count);
+        m.u32(&k("ssm.time_step_rank"), h.ssm_time_step_rank);
+        m.u32(&k("ssm.inner_size"), h.ssm_inner_size);
         if let Some(sh) = h.shared_expert_feed_forward_length {
-            m.u32("llama.expert_shared_feed_forward_length", sh);
+            m.u32(&k("expert_shared_feed_forward_length"), sh);
         }
         if h.nextn_predict_layers > 0 {
-            m.u32("llama.nextn_predict_layers", h.nextn_predict_layers);
+            m.u32(&k("nextn_predict_layers"), h.nextn_predict_layers);
         }
     }
     let mut vocab_tokens: Vec<String> = (0..vocab).map(|i| format!("<tok_{i}>")).collect();
@@ -743,6 +778,104 @@ pub fn write_synthetic_llama_gguf(path: &Path, params: &SynthLlama) {
                     vec![d_q as u64, d_model as u64],
                     (d_q * d_model) as usize,
                     sd.wrapping_add(13),
+                ));
+            } else if h.layout == SynthHybridLayout::Qwen3Next {
+                // The tiled set's values below (same seeds), stored as Qwen3-Next
+                // stores them: grouped value head j = g r + i is tiled head i n_k + g.
+                let (nk, nv) = (n_qk_heads as usize, n_v_heads as usize);
+                let (dk, dv, dm) = (head_qk_dim as usize, head_v_dim as usize, d_model as usize);
+                let (r, ck, qkv) = (nv / nk, conv_kernel as usize, qkv_dim as usize);
+                let inner = ssm_inner as usize;
+                let tiled = |j: usize| (j % r) * nk + j / r;
+                let w_qkv = random_f32(dm * qkv, sd.wrapping_add(10));
+                let w_z = random_f32(dm * inner, sd.wrapping_add(11));
+                let conv = random_f32(ck * qkv, sd.wrapping_add(12));
+                let dt = random_f32(nv, sd.wrapping_add(13));
+                let a = random_f32(nv, sd.wrapping_add(14));
+                let w_alpha = random_f32(dm * nv, sd.wrapping_add(15));
+                let w_beta = random_f32(dm * nv, sd.wrapping_add(16));
+                let norm = random_f32(dv, sd.wrapping_add(17));
+                let w_out = random_f32(inner * dm, sd.wrapping_add(18));
+                let row = |w: &[f32], o: usize| w[o * dm..(o + 1) * dm].to_vec();
+                let mut ssm_in = Vec::with_capacity(dm * (qkv + inner));
+                let mut ssm_ba = Vec::with_capacity(dm * 2 * nv);
+                for g in 0..nk {
+                    for o in 0..dk {
+                        ssm_in.extend(row(&w_qkv, g * dk + o));
+                    }
+                    for o in 0..dk {
+                        ssm_in.extend(row(&w_qkv, nk * dk + g * dk + o));
+                    }
+                    for i in 0..r {
+                        for o in 0..dv {
+                            ssm_in.extend(row(&w_qkv, 2 * nk * dk + tiled(g * r + i) * dv + o));
+                        }
+                    }
+                    for i in 0..r {
+                        for o in 0..dv {
+                            ssm_in.extend(row(&w_z, tiled(g * r + i) * dv + o));
+                        }
+                    }
+                    for i in 0..r {
+                        ssm_ba.extend(row(&w_beta, tiled(g * r + i)));
+                    }
+                    for i in 0..r {
+                        ssm_ba.extend(row(&w_alpha, tiled(g * r + i)));
+                    }
+                }
+                // conv1d's channels (ne1) are q | k | v: only v's move.
+                let vb = 2 * nk * dk;
+                let chan = |c: usize| {
+                    if c < vb {
+                        c
+                    } else {
+                        vb + tiled((c - vb) / dv) * dv + (c - vb) % dv
+                    }
+                };
+                let conv_g: Vec<f32> = (0..qkv)
+                    .flat_map(|c| conv[chan(c) * ck..(chan(c) + 1) * ck].to_vec())
+                    .collect();
+                // ssm_out's input columns (ne0) are the value heads.
+                let out_g: Vec<f32> = (0..dm)
+                    .flat_map(|o| {
+                        let w = &w_out;
+                        (0..inner).map(move |c| w[o * inner + tiled(c / dv) * dv + c % dv])
+                    })
+                    .collect();
+                tensors.push(encode(
+                    &format!("{prefix}.ssm_in.weight"),
+                    vec![d_model as u64, (qkv_dim + ssm_inner) as u64],
+                    ssm_in,
+                ));
+                tensors.push(encode(
+                    &format!("{prefix}.ssm_ba.weight"),
+                    vec![d_model as u64, 2 * n_v_heads as u64],
+                    ssm_ba,
+                ));
+                tensors.push(encode(
+                    &format!("{prefix}.ssm_conv1d.weight"),
+                    vec![conv_kernel as u64, qkv_dim as u64],
+                    conv_g,
+                ));
+                tensors.push(TensorSpec::f32(
+                    &format!("{prefix}.ssm_dt.bias"),
+                    vec![n_v_heads as u64],
+                    (0..nv).map(|j| dt[tiled(j)]).collect(),
+                ));
+                tensors.push(TensorSpec::f32(
+                    &format!("{prefix}.ssm_a"),
+                    vec![n_v_heads as u64],
+                    (0..nv).map(|j| a[tiled(j)]).collect(),
+                ));
+                tensors.push(TensorSpec::f32(
+                    &format!("{prefix}.ssm_norm.weight"),
+                    vec![head_v_dim as u64],
+                    norm,
+                ));
+                tensors.push(encode(
+                    &format!("{prefix}.ssm_out.weight"),
+                    vec![ssm_inner as u64, d_model as u64],
+                    out_g,
                 ));
             } else {
                 // SSM / DeltaNet layer — the 11-tensor set.

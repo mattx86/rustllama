@@ -10132,7 +10132,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     }
 
     // gemm:q4_k_group — the grouped Q4_K launch (q/k/v stacked; gate+up with SwiGLU in
-    // registers) must give exactly the bits of one launch per matrix (+ silu_mul). Row
+    // registers) must give exactly the bits of one launch per matrix (+ silu_mul) — and with
+    // the GeGLU activation set (Gemma), of the same launches + gelu_mul. Row
     // counts that are not multiples of the 128- / 64-row tiles and a partial token tile.
     // Up to 48 tokens (the register-direct kernel: 13 / 20 / 27 / 33 / 37 / 48) the stacked
     // q/k/v launch splits K differently from three separate ones, so it is graded to a tight
@@ -10179,11 +10180,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             .map(|w| ck::CudaDeviceBuffer::from_host(&stream, w))
             .collect();
         let xb = cu_upload_f32(&stream, &x);
-        let outs: Option<Vec<ck::CudaDeviceBuffer>> =
-            [ms[0], ms[1], ms[2], mf, mf, mf, ms[0], ms[1], ms[2], mf]
-                .iter()
-                .map(|&m| ck::CudaDeviceBuffer::alloc(&stream, gn * m * 4))
-                .collect();
+        let outs: Option<Vec<ck::CudaDeviceBuffer>> = [
+            ms[0], ms[1], ms[2], mf, mf, mf, ms[0], ms[1], ms[2], mf, mf, mf,
+        ]
+        .iter()
+        .map(|&m| ck::CudaDeviceBuffer::alloc(&stream, gn * m * 4))
+        .collect();
         match (dev, xb, outs) {
             (Some(wd), Some(xb), Some(mut ob)) => {
                 let xp = xb.as_ptr() as *const f32;
@@ -10228,7 +10230,24 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                                 gn,
                                 true,
                             )?;
-                        Ok(a && b)
+                        // GeGLU: the same grouped launch with gelu_tanh in its epilogue.
+                        let c = short || {
+                            ck::gelu_mul_f32(&stream, op[3], op[4], op[10], gn * mf)?;
+                            ck::set_glu_act(&stream, true);
+                            let r = ck::gemm_q4_k_group(
+                                &stream,
+                                &[wd[3].as_ptr(), wd[4].as_ptr()],
+                                &[op[11], op[11]],
+                                &[mf, mf],
+                                xp,
+                                gk,
+                                gn,
+                                true,
+                            );
+                            ck::set_glu_act(&stream, false);
+                            r?
+                        };
+                        Ok(a && b && c)
                     })()
                 };
                 match res {
@@ -10243,7 +10262,13 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         let pairs: &[(usize, usize, usize)] = if short {
                             &[(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2])]
                         } else {
-                            &[(0, 6, ms[0]), (1, 7, ms[1]), (2, 8, ms[2]), (5, 9, mf)]
+                            &[
+                                (0, 6, ms[0]),
+                                (1, 7, ms[1]),
+                                (2, 8, ms[2]),
+                                (5, 9, mf),
+                                (10, 11, mf),
+                            ]
                         };
                         // Bits (long batch), or the worst difference relative to the
                         // matrix's largest output (up to 64 tokens: float addition order).
@@ -12407,13 +12432,133 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                     "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m); ".into();
             }
         }
+        // (5) Q8_0 / Q5_0 rows of 128-weight multiples that are not whole 256s (Gemma 3 1B's
+        // 1152, Qwen2.5-0.5B's 896): the raw blocks' int8 GEMM in its K % 128 form
+        // (gemm_legacy_w8a8_dense), within the fair W8A8 reference's tolerance at both tile
+        // widths and ragged rows / tokens; and its time vs the batched matvec at 512 tokens.
+        let mut ldetail = String::new();
+        if failed.is_none() {
+            'leg: for (tag, kind) in [
+                ("q8_0", ck::CudaPackedKind::Q8_0),
+                ("q5_0", ck::CudaPackedKind::Q5_0),
+            ] {
+                let lay = LAYOUTS.iter().find(|l| l.name == tag).expect("layout");
+                let cpu = cpu_matvec_for(tag);
+                for &(lm, lk) in &[(1000usize, 1152usize), (200, 896)] {
+                    let w = gen_quant_bytes(lay, lm, lk, 0x1E6A ^ lm as u32);
+                    for ln in [5usize, 16, 17, 40, 200] {
+                        let xh = gen_x(ln * lk, 4417);
+                        let mut cpu_out = vec![0f32; ln * lm];
+                        for r in 0..ln {
+                            let xr = int8_act_roundtrip(&xh[r * lk..(r + 1) * lk]);
+                            cpu(&w, &xr, &mut cpu_out[r * lm..(r + 1) * lm], lm, lk);
+                        }
+                        let (Some(wb), Some(xb), Some(mut ob)) = (
+                            ck::CudaDeviceBuffer::from_host(&stream, &w),
+                            cu_upload_f32(&stream, &xh),
+                            ck::CudaDeviceBuffer::alloc(&stream, ln * lm * 4),
+                        ) else {
+                            failed = Some(("KERNEL_ERR", "device-alloc-failed".to_string()));
+                            break 'leg;
+                        };
+                        // SAFETY: live device buffers on `stream` sized for (ln, lm, lk).
+                        let res = unsafe {
+                            ck::gemm_legacy_w8a8_dense(
+                                &stream,
+                                kind,
+                                wb.as_ptr(),
+                                xb.as_ptr() as *const f32,
+                                ob.as_mut_ptr() as *mut f32,
+                                lm,
+                                lk,
+                                ln,
+                            )
+                        };
+                        match res {
+                            Err(e) => {
+                                failed = Some(("KERNEL_ERR", format!("k%128 {tag} n={ln}: {e}")));
+                                break 'leg;
+                            }
+                            Ok(false) => {
+                                failed = Some(("MISCOMPUTE", format!("k%128 {tag}: not handled")));
+                                break 'leg;
+                            }
+                            Ok(true) => {}
+                        }
+                        // Graded as gemm:moe_down_w8a8 grades this kernel: the integer dot
+                        // is exact, so against the fair reference only the f32 fold order
+                        // differs — the worst error relative to the largest output (a
+                        // per-element relative error is dominated by near-zero outputs).
+                        let got = cu_download_f32(&ob, ln * lm);
+                        let (cos, _) = compare(&got, &cpu_out);
+                        let se = scale_err(&got, &cpu_out);
+                        worst_cos = worst_cos.min(cos);
+                        if !(cos > 0.99999 && se <= 1e-3) {
+                            failed = Some((
+                                "MISCOMPUTE",
+                                format!(
+                                    "k%128 {tag} {lm}x{lk} n={ln} cos={cos:.6} worst/scale={se:.3e}"
+                                ),
+                            ));
+                            break 'leg;
+                        }
+                    }
+                }
+                // Time at a Gemma 3 1B FFN shape, 512 tokens, vs the batched matvec.
+                let (pm, pk, pn) = (6912usize, 1152usize, 512usize);
+                let wp = gen_quant_bytes(lay, pm, pk, 0x1E6B);
+                let xp = gen_x(pn * pk, 58);
+                let (Some(wpb), Some(xpb), Some(mut opb)) = (
+                    ck::CudaDeviceBuffer::from_host(&stream, &wp),
+                    cu_upload_f32(&stream, &xp),
+                    ck::CudaDeviceBuffer::alloc(&stream, pn * pm * 4),
+                ) else {
+                    continue;
+                };
+                let (wptr, xptr, optr) = (
+                    wpb.as_ptr(),
+                    xpb.as_ptr() as *const f32,
+                    opb.as_mut_ptr() as *mut f32,
+                );
+                let bmv: Bmv = if kind == ck::CudaPackedKind::Q8_0 {
+                    ck::matvec_q8_0_packed_f32_batched
+                } else {
+                    ck::matvec_q5_0_packed_f32_batched
+                };
+                // SAFETY: live device buffers sized for (pm, pk, pn); each wrapper syncs.
+                let (t_l, t_mv) = unsafe {
+                    for _ in 0..2 {
+                        let _ =
+                            ck::gemm_legacy_w8a8_dense(&stream, kind, wptr, xptr, optr, pm, pk, pn);
+                        let _ = bmv(&stream, wptr, xptr, optr, pm, pk, pn);
+                    }
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..5 {
+                        let _ =
+                            ck::gemm_legacy_w8a8_dense(&stream, kind, wptr, xptr, optr, pm, pk, pn);
+                    }
+                    let tl = t0.elapsed().as_secs_f64();
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..5 {
+                        let _ = bmv(&stream, wptr, xptr, optr, pm, pk, pn);
+                    }
+                    (tl, t1.elapsed().as_secs_f64())
+                };
+                slow |= t_l >= t_mv * 0.95;
+                ldetail.push_str(&format!(
+                    "k%128 {tag} {pm}x{pk} n={pn}: {:.3} vs {:.3} ms; ",
+                    t_l * 1e3 / 5.0,
+                    t_mv * 1e3 / 5.0
+                ));
+            }
+        }
         if let Some((status, detail)) = failed {
             cu_emit(name, status, &detail);
             *counts.entry(status).or_default() += 1;
             continue;
         }
         let detail = format!(
-            "cos>={worst_cos:.6} over {} batch sizes x 2 shapes; {edetail}{gdetail}vs matvec ({PM}x{PK}): {}",
+            "cos>={worst_cos:.6} over {} batch sizes x 2 shapes; {edetail}{gdetail}{ldetail}vs matvec ({PM}x{PK}): {}",
             RAW_NS.len(),
             pdetail.join(", ")
         );
@@ -14970,25 +15115,31 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // history). Covers the shapes the GQA-grouped kernel splits on: group sizes 4, 8
         // and 1, and 3, 6, 7 (not dividing its 64 rows: idle rows at a block's end), a
         // partly filled last position block, a cached prefix (kv_len_base > 0), and
-        // window + softcap. K/V are rounded to f16 on the host so the CPU reference
-        // sees the same values; Q is sharpened (x3) so the softmax is not near-uniform.
+        // window + softcap; at head_dim 128 and 256 (Gemma, Qwen 3.5: 16-key tiles). K/V
+        // are rounded to f16 on the host so the CPU reference sees the same values; Q is
+        // sharpened (x3) so the softmax is not near-uniform.
         {
-            // (n_heads, n_kv_heads, kv_base, n_new, window, softcap)
-            let cases: [(usize, usize, usize, usize, i32, f32); 9] = [
-                (32, 8, 0, 200, 0, 0.0),
-                (32, 8, 61, 77, 40, 0.0),
-                (32, 8, 5, 45, 0, 50.0),
-                (32, 4, 3, 50, 0, 0.0),
-                (16, 16, 0, 33, 0, 0.0),
-                (24, 8, 0, 200, 0, 0.0),
-                (24, 8, 29, 85, 40, 0.0),
-                (12, 2, 7, 61, 0, 0.0),
-                (28, 4, 0, 130, 0, 30.0),
+            // (n_heads, n_kv_heads, kv_base, n_new, window, softcap, head_dim)
+            let cases: [(usize, usize, usize, usize, i32, f32, usize); 14] = [
+                (32, 8, 0, 200, 0, 0.0, 128),
+                (32, 8, 61, 77, 40, 0.0, 128),
+                (32, 8, 5, 45, 0, 50.0, 128),
+                (32, 4, 3, 50, 0, 0.0, 128),
+                (16, 16, 0, 33, 0, 0.0, 128),
+                (24, 8, 0, 200, 0, 0.0, 128),
+                (24, 8, 29, 85, 40, 0.0, 128),
+                (12, 2, 7, 61, 0, 0.0, 128),
+                (28, 4, 0, 130, 0, 30.0, 128),
+                (8, 4, 0, 200, 0, 0.0, 256),
+                (8, 4, 61, 77, 40, 50.0, 256),
+                (4, 1, 3, 130, 0, 0.0, 256),
+                (16, 4, 29, 85, 0, 0.0, 256),
+                (6, 2, 0, 45, 16, 30.0, 256),
             ];
-            let (hd, max_ctx) = (128usize, 320usize);
+            let max_ctx = 320usize;
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
             let mut err: Option<String> = None;
-            for (ci, &(nh, nkv, base, nn, win, cap)) in cases.iter().enumerate() {
+            for (ci, &(nh, nkv, base, nn, win, cap, hd)) in cases.iter().enumerate() {
                 let qv: Vec<f32> = gen_x(nn * nh * hd, 101 + ci as u32)
                     .iter()
                     .map(|x| x * 3.0)
@@ -15075,7 +15226,130 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         "attn:prefill_tc_f16kv",
                         key,
                         &format!(
-                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap)"
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 128/256)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // The 512-wide f16-mirror attention (Gemma 4's global layers): the GQA-shared kernel
+        // over prefill rows, and its split-KV decode (device position, last-block combine),
+        // vs the CPU flash prefill on the same f16-rounded K/V.
+        {
+            // (n_heads, n_kv_heads, kv_base, n_new, window, softcap, decode)
+            let cases: [(usize, usize, usize, usize, i32, f32, bool); 8] = [
+                (8, 1, 0, 77, 0, 0.0, false),
+                (8, 1, 150, 40, 64, 30.0, false),
+                (4, 2, 3, 50, 0, 0.0, false),
+                (2, 1, 0, 33, 0, 0.0, false),
+                (8, 1, 600, 1, 0, 0.0, true),
+                (8, 1, 450, 1, 128, 50.0, true),
+                (4, 2, 300, 1, 0, 0.0, true),
+                (8, 1, 5, 1, 0, 0.0, true),
+            ];
+            let (hd, max_ctx) = (512usize, 768usize);
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let mut err: Option<String> = None;
+            if !ck::ensure_decode_attn_scratch(&stream, 8, hd) {
+                err = Some("decode scratch".to_string());
+            }
+            for (ci, &(nh, nkv, base, nn, win, cap, dec)) in cases.iter().enumerate() {
+                if err.is_some() {
+                    break;
+                }
+                let qv: Vec<f32> = gen_x(nn * nh * hd, 201 + ci as u32)
+                    .iter()
+                    .map(|x| x * 3.0)
+                    .collect();
+                let kf: Vec<f32> = gen_x(nkv * max_ctx * hd, 203 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let vf: Vec<f32> = gen_x(nkv * max_ctx * hd, 207 + ci as u32)
+                    .iter()
+                    .map(|&x| half::f16::from_f32(x).to_f32())
+                    .collect();
+                let to_f16 = |x: &[f32]| -> Vec<u8> {
+                    x.iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect()
+                };
+                let mut cpu = vec![0f32; nn * nh * hd];
+                k::gqa_attention_flash_prefill_capped_windowed(
+                    &qv,
+                    &kf,
+                    &vf,
+                    &mut cpu,
+                    nh,
+                    nkv,
+                    hd,
+                    max_ctx,
+                    base,
+                    nn,
+                    win as usize,
+                    cap,
+                );
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob), Some(pb)) = (
+                    cu_upload_f32(&stream, &qv),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&kf)),
+                    ck::CudaDeviceBuffer::from_host(&stream, &to_f16(&vf)),
+                    ck::CudaDeviceBuffer::alloc(&stream, nn * nh * hd * 4),
+                    cu_upload_i32(&stream, &[base as i32]),
+                ) else {
+                    err = Some("alloc".to_string());
+                    break;
+                };
+                // SAFETY: q/out [nn*nh*hd] f32, k/v [nkv*max_ctx*hd] f16 on device, the
+                // position one int; base + nn <= max_ctx.
+                let res = unsafe {
+                    ck::flash_attn_rows_f16(
+                        &stream,
+                        qb.as_ptr() as *const f32,
+                        kb.as_ptr() as *const std::ffi::c_void,
+                        vb.as_ptr() as *const std::ffi::c_void,
+                        ob.as_mut_ptr() as *mut f32,
+                        nh,
+                        nkv,
+                        hd,
+                        max_ctx,
+                        if dec {
+                            pb.as_ptr() as *const i32
+                        } else {
+                            std::ptr::null()
+                        },
+                        if dec { 0 } else { base },
+                        nn,
+                        win,
+                        cap,
+                    )
+                };
+                if let Err(e) = res {
+                    err = Some(format!("case {ci}: {e}"));
+                    break;
+                }
+                let (cos, max_rel) = compare(&cu_download_f32(&ob, nn * nh * hd), &cpu);
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(max_rel);
+            }
+            match err {
+                Some(e) => {
+                    cu_emit("attn:rows_f16_wide", "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    // f32 arithmetic over f16 K/V: only the summation order differs.
+                    let key: &'static str = if worst_cos > 0.99999 && worst_rel < 1e-2 {
+                        "OK"
+                    } else {
+                        "MISCOMPUTE"
+                    };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        "attn:rows_f16_wide",
+                        key,
+                        &format!(
+                            "cos={worst_cos:.7} max_rel={worst_rel:.2e} (hd 512, gqa 8/2/2; prefill, swa64, cap; split decode)"
                         ),
                     );
                 }

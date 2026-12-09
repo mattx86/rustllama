@@ -536,6 +536,15 @@ impl PrefixCachePool {
         self.insert_entry(ids, kv, None, Some(dn_snap));
     }
 
+    /// An anchor (DeltaNet state, no image) for exactly `ids` is already pooled — the
+    /// turn-end commit put it there, so a later stash of the same live state would only
+    /// copy it again.
+    pub fn has_hybrid_anchor(&self, ids: &[u32]) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.dn.is_some() && e.image_hash.is_none() && e.ids == ids)
+    }
+
     /// Longest **anchor** entry (carries DeltaNet state) whose ids
     /// form a complete prefix of `ids`. Hybrid restore is
     /// all-or-nothing — the recurrent state is only valid at the

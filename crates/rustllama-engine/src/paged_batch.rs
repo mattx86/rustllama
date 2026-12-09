@@ -1657,10 +1657,11 @@ impl PagedBatchEngine {
                     // as a pool anchor so a later batch call that extends this
                     // conversation restores instead of re-prefilling. `active_indices`
                     // excludes done slots, so this runs exactly ONCE per slot.
-                    if let Some(h) = slots[i].hybrid.as_ref() {
+                    let slot = &mut slots[i];
+                    if let Some(h) = slot.hybrid.as_mut() {
                         if let Some(m) = self.sync_hybrid_pool.as_ref() {
                             if let Ok(mut p) = m.lock() {
-                                insert_hybrid_anchor(&mut p, &slots[i].history, &h.kv, &h.dn);
+                                insert_hybrid_anchor(&mut p, &slot.history, &h.kv, &mut h.dn);
                             }
                         }
                     }
@@ -2720,8 +2721,8 @@ fn driver_loop(
                 // same conversation restores instead of re-prefilling (see
                 // [`insert_hybrid_anchor`] — shared with the sync batch).
                 if let Some(pool) = hybrid_prefix_pool.as_mut() {
-                    if let Some(h) = slot.state.hybrid.as_ref() {
-                        insert_hybrid_anchor(pool, &slot.state.history, &h.kv, &h.dn);
+                    if let Some(h) = slot.state.hybrid.as_mut() {
+                        insert_hybrid_anchor(pool, &slot.state.history, &h.kv, &mut h.dn);
                     }
                 }
                 slot.state.cache.release_shared(&ctx.shared);
@@ -2911,10 +2912,12 @@ fn insert_hybrid_anchor(
     pool: &mut crate::prefix_cache::PrefixCachePool,
     history: &[u32],
     kv: &KvCache,
-    dn: &DeltaNetCache,
+    dn: &mut DeltaNetCache,
 ) {
     let n = kv.seq_len.min(history.len());
     if n > 0 {
+        // A device-resident forward may hold the state ahead of the host copy.
+        dn.sync_from_device();
         pool.snapshot_and_insert_hybrid(history[..n].to_vec(), kv, dn);
     }
 }

@@ -12,8 +12,8 @@ use rustllama_engine::batch_scheduler::Priority;
 use rustllama_engine::paged_batch::PagedBatchEngine;
 use rustllama_engine::{BeamParams, ContiguousEngine, EngineError, SamplingParams, SubmitOpts};
 use rustllama_gguf::synth::{
-    write_synthetic_llama_gguf, write_synthetic_lora_adapter_gguf, SynthHybrid, SynthLlama,
-    SynthLoraAdapter, SynthMoe,
+    write_synthetic_llama_gguf, write_synthetic_lora_adapter_gguf, SynthHybrid, SynthHybridLayout,
+    SynthLlama, SynthLoraAdapter, SynthMoe,
 };
 
 fn write_gguf(tag: &str) -> std::path::PathBuf {
@@ -1112,6 +1112,7 @@ fn write_hybrid_gguf(tag: &str) -> std::path::PathBuf {
             ssm_inner_size: 32,
             shared_expert_feed_forward_length: None,
             nextn_predict_layers: 0,
+            layout: SynthHybridLayout::Llama,
         }),
         ..SynthLlama::default()
     };

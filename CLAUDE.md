@@ -141,7 +141,11 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   sm_86 picks 4 = +5.2% decode), `RUSTLLAMA_Q4K_MMVQ_ROWS=1|2|4` overrides; the
   STANDALONE Q4_K matvec (o_proj, a Q4_K ffn_down) stays at 2 rows — 4 rows there is 115
   regs and 3.3 waves of a 2560-row matrix (decode 161.1 vs 162.2 tok/s) —
-  `RUSTLLAMA_Q4K_SOLO_ROWS=2|4` overrides that one alone;
+  `RUSTLLAMA_Q4K_SOLO_ROWS=2|4` overrides that one alone; at K <= 2048 (8 super-blocks, ONE
+  pass of a 4-warp block, so a 2-row block's launch is block-turnover bound) both take 4 rows
+  (`rsl_q4k_rows_k`) and Q6_K a 4-row kernel (`matvec_q6_k_mmvq_rows_kernel`,
+  `RUSTLLAMA_Q6K_ROWS=0` a row a block), the same bits — Gemma 1.1 2B decode 240.7 -> 261.3
+  tok/s (its tied 256000 x 2048 Q6_K head had run at ~240 GB/s);
   the decode block runs q/k/v and gate/up each as ONE fused multi-matrix MMVQ
   launch, mixed Q4_K/Q6_K, bit-identical to the separate launches —
   `RUSTLLAMA_MMVQ_FUSE=0` disables; decode attention over the f16 KV mirror is
@@ -443,8 +447,15 @@ commands in the chat REPL/TUI mirror this verb set):
   like the Mamba scan); its `LlamaModel` slot is a SHELL with zero embeddings, so every
   generation path (logprobs, prompt logprobs, CacheBlend) must route to `seq_model` —
   one that did not returned flat logits (`-ln V` everywhere). Projections go through
-  the normal matvec dispatch (GPU where enabled, layer cutoff sized to free VRAM);
-  norms, RoPE and attention run on the host over an f16 K/V cache. Routed experts (this
+  the normal matvec dispatch (GPU where enabled, layer cutoff sized to free VRAM by the
+  model itself, `plan_gpu`); norms, RoPE and attention run on the host over an f16 K/V
+  cache, attention through the tiled CPU kernels (`attn_tiled::{prefill,decode}_half_ex`:
+  `Opts` carries the scale, soft-cap, window, chunk and sinks, `Layout` the
+  position-major ring cache; they ran one (row, head) a task, key by key — Gemma 3 1B
+  Q4_K_M, CPU on the 10-core Broadwell: pp512 257 tok/s, decode 28.2 (llama.cpp CPU 160 /
+  20.2)). The engine's placement leaves a `SeqModel` alone (`seq_model_placement`): its
+  `LlamaModel` is a shell, and a per-tensor plan naming none of the real weights sent
+  every one to the CPU on any tuned GPU box. Routed experts (this
   forward and every other `SeqModel`) run through `gen_arch::run_routed`: in decode,
   every picked expert's gate / up as a few multi-matrix calls and then their downs the
   same way (`experts_one_row` → `matvec_tensor_dispatch_multi_x` →
@@ -464,6 +475,81 @@ commands in the chat REPL/TUI mirror this verb set):
   the dequantized weight (F32 / F16 / BF16 / Q8_0 / Q4_K / Q5_K / Q6_K) and prints each
   whose relative L2 error exceeds `<rel>`, with the input's max / rms — what sizes the
   int8-activation (W8A8) noise of a new model.
+- **Per-layer CUDA device-resident forwards** (`gen_arch/dev.rs` for `GenModel`,
+  `llama_arch/hybrid_dev.rs` for the `qwen35` hybrid; what they share in `dev_seq.rs`):
+  the residual, every projection, the norms, RoPE, the K/V writes and attention stay on
+  the GPU; the host embeds the tokens and reads the last row's logits. The host forwards
+  drove the GPU one op at a time with host I/O around each and attended (and ran the
+  delta rule) on the CPU. `dev_seq`: offsets into one device allocation (`Off`), the
+  model's small tensors packed and uploaded as one buffer (`Packer`), a request's
+  head-major f16 K/V mirror (`DevKv`), the decode step's captured graph (`StepGraph`;
+  `RUSTLLAMA_GEN_DEVICE_GRAPH=0` = eager steps), the LM head (`head_logits`: a packed head
+  of 32K+ rows runs as row chunks whose logits are copied down while the next computes,
+  `CudaMatvecCache::head_matvec_d2h` — so it runs after the step graph, not inside it;
+  a final soft-cap, Gemma 2's, applied per chunk on the device), the token rows
+  (`upload_rows`: the embedding and per-layer tables stay in host memory, a prompt's rows
+  go up RAW and are decoded on the device, `rsl_cuda_rows_dequant` — Q8_0 / Q4_0 / Q4_K /
+  Q5_K / Q6_K / F16 / BF16, the scalar host lookup's bits; Gemma 4 E2B's 8960-wide
+  per-layer table was 4.6M values dequantized on one host core and 18 MB of f32 uploaded
+  for a 512-token prompt, its Q4_0 rows are 2.6 MB), and the profiler
+  (`RUSTLLAMA_PHASE_PROFILE=1`: each op timed with a drain before and after, sums by label
+  to stderr). Projections go through the shared accel helpers:
+  `cuda_mm` / `cuda_mm_multi` / `cuda_mm_shared` (one input, several matrices, one
+  activation quantization) / `cuda_swiglu_ffn` (gate / up storing the product, then the
+  down under one quantization — SwiGLU or GeGLU, the activation passed down per stream,
+  `rsl_cuda_set_glu_act`, into every fused gate/up epilogue; graded by `gemm:q4_k_group`'s
+  GeGLU case); F32 / F16 / BF16 matrices (Gemma 3n / 4 keep some, and one kept a whole
+  model on the host) through `rsl_cuda_dense_mm`. Q8_0 / Q5_0 matrices with K % 128 == 0
+  but not 256 (Gemma 3 1B's d_model 1152) take an int8 tensor-core GEMM off the raw
+  blocks (`gemm_legacy_w8a8_dense`, graded with `gemm:raw_w8a8_tc`); they ran the batched
+  matvec. Attention: decode the split-KV f16 flash decode, prefill the f16 tensor-core
+  flash prefill (head widths to 256, soft-cap and window masks in the kernels), a 512-wide
+  head (Gemma 4's global layers) the GQA-shared wide kernel (`flash_attn_wide_f16_kernel`
+  behind `flash_attn_rows_f16`: a block a (kv head, split, query row) whose warps are the
+  group's q heads, so each K / V row is read once for the group; decode split-KV over ~64
+  positions a split with a last-block combine; graded by `attn:rows_f16_wide`;
+  `RUSTLLAMA_ATTN_WIDE=0` the per-(row, head) kernel, which ran a decode as 8 blocks — 167
+  us a layer at depth ~576 — and a 512-row prefill at 1.26 ms a layer). GenModel scope: the dense
+  layers (Gemma 1 / 2 / 3 / 3n / 4 E2B-E4B, GLM-4 dense, Ouro, `RUSTLLAMA_GEN_FORWARD`
+  models) incl. per-layer inputs, K/V sharing, AltUp, LAuReL, the sparse gate; no MoE,
+  sinks, chunked attention, NoPE temperature (those stay on the host forward).
+  `RUSTLLAMA_GEN_DEVICE=0|1` overrides its gate (default: the `attn:prefill_tc` and
+  `attn:kv_mirror_f16` verdicts). A launch that fails part-way moves the request's K/V to
+  the host stores and the host forward continues. The hybrid's state lives with the
+  sequence's caches (`HybState` in the `DeltaNetCache`: each DeltaNet layer's conv and
+  recurrent state on the device, the attention layers' f16 mirror); the device state runs
+  ahead of the host copy and `sync_from_device` brings it back at every snapshot point;
+  K/V rows drain to the host cache as the next layers run (the main path's async drain,
+  `drain_kv_rows_async`). Its delta rule runs a block a (v head, 32 state columns), each
+  warp holding 32 state rows in registers across the chunk, a row's norms and gates
+  computed a row ahead (`hyb_delta_rule_mw_kernel`; `RUSTLLAMA_HYB_DELTA_MW=0` the
+  one-warp kernel). Hybrid scope: dense-FFN `qwen35` without the Prism Hadamard
+  rotation, key heads 64 / 128, attention heads to 256; `RUSTLLAMA_HYBRID_DEVICE=0|1`.
+  A `SeqModel` request continues the last request's live state where its tokens are a
+  prefix of the prompt, or cuts it back to the common prefix where the model can drop
+  positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
+  (`ContiguousEngine::seq_state_for`; `RUSTLLAMA_SEQ_PREFIX_REUSE=0` starts each from
+  empty): a chat's next turn re-prefilled the whole conversation. A hybrid's turn end is
+  pooled by the commit; the next request no longer stashes that same state again
+  (`PrefixCachePool::has_hybrid_anchor`: Qwen3.5-4B's ~50 MB of recurrent state was copied a
+  second time inside the next request's time to first token). RTX 3070 Ti, pp512 ms / decode
+  tok/s, host forward -> device (llama.cpp): Gemma 3 1B Q4_K_M ~930 / ~52 -> 26.6 / 382.9
+  (28.6 / 322.6); Gemma 2 2B 46.7 / 212.6 (52.1 / 214.4); Gemma 3n E2B Q4_0 77.7 / 174.5
+  (107.6 / 171.0); Gemma 1.1 2B 43.4 / 261.3 (45.4 / 264.4); Gemma 4 E2B Q4_0 48.2 / 214.7
+  (27.7 / 209.0; the wide attention kernel took decode from 175.6, prefill from 53.4); Qwen3.5-4B
+  Q4_K_S 5467 / 48.9 -> 102.8 / 146.5 (91.5 / 145.3).
+- **Qwen3-Next (`qwen3next`: Qwen3-Next-80B-A3B, Qwen3-Coder-Next)** runs on the Qwen3.5
+  hybrid forward. Its GGUFs keep HF's layout: each DeltaNet layer's q / k / v / z fused in
+  `ssm_in` (per key head q | k | v | z) and b / a in `ssm_ba` (per key head b | a), the
+  value heads in GROUPED order (head j reads key head j / (n_v / n_k); Qwen3.5's GGUFs are
+  TILED, h % n_k), and no `full_attention_interval` key (every fourth layer is attention).
+  The loader permutes the fused rows into Qwen3.5's four tensors (`qwen3next_ssm_projections`,
+  row views of one permuted copy); the per-value-head tensors (conv v channels, `ssm_a`,
+  `ssm_dt`, `ssm_out` columns) stay grouped and `HybridConfig::v_grouped` picks the head
+  mapping (`dn_key_head`). The CUDA decode step gets q / k expanded per value head; the
+  per-layer device forward (`hybrid_dev.rs`) declines grouped models. `tests/qwen3next.rs`:
+  one model's values written in both layouts (`SynthHybridLayout`) give the same logits per
+  token and through the batched prefill. Never run on a real model (80B: no disk here).
 - **Qwen4 (`qwen4exp`, `rustllama-models/src/qwen4_arch.rs`, `Qwen4Model`):** a second
   `SeqModel` beside `GenModel` (`gen_arch::seq_arch` / `load_seq_model` pick either; the
   engine takes the `SeqLoaded`). The residual is FOUR streams (`hyper_connection.count`),
@@ -471,7 +557,10 @@ commands in the chat REPL/TUI mirror this verb set):
   mixer and FFN reads a MIX of them and writes back through per-stream injection weights:
   `hn` = each stream's RMSNorm (`hc_*_norm`, the `1 +` folded), `mix = mean_s(sigmoid(up ·
   silu(down · hn / hc))[s] * hn[s])`, `inj = 2 sigmoid(inject · hn / hc)` — `hc_*_down_inject`
-  holds the rank-256 down rows and then the `hc` inject rows; the head reads
+  holds the rank-256 down rows and then the `hc` inject rows (or `hc_*_down` + `hc_*_inject`
+  apart, as Qwen3.8-Flash-Next's GGUFs store them — and `attn_qkv` + `attn_gate`,
+  `ssm_beta` + `ssm_alpha`: `gen_arch::CatProj` loads a projection whole or in parts and
+  concatenates the parts' outputs per row, the input quantized once); the head reads
   `output_hc_*` (no inject, no final norm). Three of every four layers are Gated DeltaNet
   (`attn_qkv_gate` = q | k | v | z, value head h reading key head h % n_k — the GGUF's
   tiled order), the fourth gated attention (`attn_q` per head = q 256 | gate 256, q / k
@@ -567,7 +656,8 @@ commands in the chat REPL/TUI mirror this verb set):
   reference written from DeepSeek's `model.py`, with the window, the r = 128 ratio and the
   indexer's top_k shrunk so ~50 tokens reach every path), whole, as prefill + decode steps
   + chunks, and in chunks of three: max error 6e-7 against logits of ~0.5. Never run on a
-  real model (V4-Flash is 280B+: no disk for it here).
+  real model (V4-Flash is 280B+: no disk for it here); the V4-Flash and V4.1-Flash GGUFs'
+  metadata and tensor names (headers read remotely) match this loader.
 - **DeepSeek V4.1 (`deepseek41`)** runs on the same `DeepSeekV4Model` (DeepSeek's V4.1
   `model.py` / `engram.py`): no RMSNorm on the query heads; compressors without a position
   bias or overlap, a ratio-1 compressor ungated (its entry the projection alone); only the

@@ -62,6 +62,9 @@ pub struct ContiguousEngine {
     /// to this model. `None` (the default) on every model the transformer backend
     /// runs, so those paths are byte-identical.
     seq_model: Option<Arc<dyn rustllama_models::gen_arch::SeqModel>>,
+    /// The last request's [`Self::seq_model`] state and the tokens it has run: the next
+    /// request continues it over their common prefix ([`Self::seq_state_for`]).
+    seq_live: Mutex<Option<SeqLive>>,
     tokenizer: Option<Arc<Tokenizer>>,
     state: Arc<Mutex<EngineState>>,
     /// Dedicated SYCL worker thread. All streaming generation and
@@ -1117,7 +1120,13 @@ impl EngineState {
             // clobbers it (mirrors the dense branch's stash) — the
             // current conversation stays warm if a different thread's
             // request lands in between.
-            if self.last_ids.len() >= PREFIX_REUSE_MIN_TOKENS && kv.seq_len == self.last_ids.len() {
+            // Not when the turn-end commit already pooled exactly this state: the
+            // snapshot (Qwen3.5-4B: ~50 MB of recurrent state + the attention K/V) was
+            // copied again inside the next request's time to first token.
+            if self.last_ids.len() >= PREFIX_REUSE_MIN_TOKENS
+                && kv.seq_len == self.last_ids.len()
+                && !self.pool.has_hybrid_anchor(&self.last_ids)
+            {
                 if self.delta_net_cache.is_some() {
                     // C1: drain the resident GPU DeltaNet state to host so the
                     // captured anchor holds the CURRENT state, not a stale copy.
@@ -2662,6 +2671,7 @@ impl ContiguousEngine {
                 (None, Some(m)) => Some(m as Arc<dyn rustllama_models::gen_arch::SeqModel>),
                 (None, None) => None,
             },
+            seq_live: Mutex::new(None),
             expert_usage,
             kv_persist_owner: true,
             cacheblend: None,
@@ -3374,6 +3384,7 @@ impl ContiguousEngine {
             lock_registry,
             // Safetensors VLM path is never a canonical Mamba model.
             seq_model: None,
+            seq_live: Mutex::new(None),
             // Safetensors weights are owned-heap (nothing mmap-backed
             // to pin), so the expert learning cache never applies.
             expert_usage: None,
@@ -3549,6 +3560,7 @@ impl ContiguousEngine {
             lock_registry,
             // Packed MLX-affine VLM path is never a canonical Mamba model.
             seq_model: None,
+            seq_live: Mutex::new(None),
             // Packed MLX-affine weights are owned-heap blobs (nothing
             // mmap-backed to pin), so the expert learning cache never applies.
             expert_usage: None,
@@ -5181,6 +5193,8 @@ impl ContiguousEngine {
             eagle_head: self.eagle_head.clone(),
             // F9-tail — forks inherit the parent's canonical-Mamba model (Arc-shared).
             seq_model: self.seq_model.clone(),
+            // A fork starts with no live sequence of its own.
+            seq_live: Mutex::new(None),
             image_wrapper: self.image_wrapper.clone(),
             vision_feature_memo: Arc::clone(&self.vision_feature_memo),
             // Forks share the parent's locked ranges: they use the same
@@ -5311,6 +5325,39 @@ impl ContiguousEngine {
         self.model.moe_pipeline_stages().is_some()
     }
 
+    /// Whether this model runs on its own per-layer forward (a gen_arch `SeqModel`): it
+    /// places its own weights, so the placement step must go through
+    /// [`Self::auto_place_heat`] (which installs nothing for it) whatever a cached or
+    /// configured layer count says.
+    pub fn has_own_forward(&self) -> bool {
+        self.seq_model.is_some()
+    }
+
+    /// The placement of a model with its own per-layer forward ([`Self::seq_model`]):
+    /// that forward places its own weights — its load sized the GPU layer cutoff to the
+    /// free VRAM, and every forward installs it — and the engine's `model` is a shell
+    /// with nothing to place. So no per-tensor plan is installed (and a stale one is
+    /// cleared): a plan names only the shell's tensors, and every tensor a plan does not
+    /// name is a CPU-tier tensor — on a machine with measured device perf (any tuned
+    /// one) that sent every Gemma / GLM / Qwen4 / DeepSeek V4 / Inkling weight to the
+    /// CPU. `None` for every other model.
+    fn seq_model_placement(&mut self) -> Option<crate::placement_auto::AutoPlacementDecision> {
+        self.seq_model.as_ref()?;
+        rustllama_models::accel::set_multi_gpu_plan(None);
+        self.n_gpu_layers = u32::MAX;
+        Some(crate::placement_auto::AutoPlacementDecision {
+            n_gpu_layers: u32::MAX,
+            total_layers: self.model.cfg.n_layers as u32,
+            effective_budget_bytes: 0,
+            gpu_resident_bytes: 0,
+            device_global_mem_bytes: 0,
+            reason: "per-layer forward: the model places its own weights".to_string(),
+            placement_error: None,
+            vram_only_noop: false,
+            stream_window: None,
+        })
+    }
+
     /// Run the auto-placement planner against the currently loaded
     /// model + the active CPU-force patterns, and set
     /// `self.n_gpu_layers` to the planner's choice.
@@ -5344,6 +5391,9 @@ impl ContiguousEngine {
         &mut self,
         opts: &crate::placement_auto::AutoPlacementOpts,
     ) -> crate::placement_auto::AutoPlacementDecision {
+        if let Some(d) = self.seq_model_placement() {
+            return d;
+        }
         // Clear any stale multi-GPU heat plan: the VRAM-fit path is the
         // non-heat loader (and the tune-measurement loader), so no per-tensor
         // plan should be installed for it. Safe no-op when none is installed
@@ -5386,6 +5436,9 @@ impl ContiguousEngine {
         &mut self,
         opts: &crate::placement_auto::AutoPlacementOpts,
     ) -> crate::placement_auto::AutoPlacementDecision {
+        if let Some(d) = self.seq_model_placement() {
+            return d;
+        }
         // Merge engine cpu_force_patterns into the opts (same as plan_placement
         // / auto_place_layers), so a user's explicit CPU pins are honored.
         let mut effective = opts.clone();
@@ -5881,6 +5934,63 @@ impl ContiguousEngine {
             .collect())
     }
 
+    /// The state a [`SeqModel`](rustllama_models::gen_arch::SeqModel) request starts
+    /// from, and how many of `prompt`'s tokens it already holds. The live state of the
+    /// last request is continued where its tokens are a prefix of this prompt, or cut
+    /// back to the common prefix where the model can drop positions
+    /// ([`SeqModel::truncate`](rustllama_models::gen_arch::SeqModel::truncate): attention
+    /// K/V can, a recurrent state cannot) and at least `PREFIX_REUSE_MIN_TOKENS` are
+    /// shared. A chat's next turn re-sends the whole conversation: without this every
+    /// turn prefilled all of it again. The last prompt token always runs (its logits
+    /// give the first sampled token). Off with the prefix cache, under
+    /// `RUSTLLAMA_SEQ_PREFIX_REUSE=0`, and across LoRA adapters.
+    fn seq_state_for(
+        &self,
+        mm: &dyn rustllama_models::gen_arch::SeqModel,
+        sampling: &SamplingParams,
+        prompt: &[i32],
+    ) -> (Box<dyn std::any::Any + Send>, usize) {
+        let live = self.seq_live.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut l) = live.filter(|_| self.prefix_cache && seq_prefix_reuse_on()) {
+            if l.lora == sampling.lora_adapter && !prompt.is_empty() {
+                let lcp = l
+                    .ids
+                    .iter()
+                    .zip(prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(prompt.len() - 1);
+                if lcp == l.ids.len() {
+                    return (l.state, lcp);
+                }
+                if lcp >= PREFIX_REUSE_MIN_TOKENS && mm.truncate(l.state.as_mut(), lcp) {
+                    return (l.state, lcp);
+                }
+            }
+        }
+        (mm.new_state(), 0)
+    }
+
+    /// Keep a finished [`SeqModel`](rustllama_models::gen_arch::SeqModel) request's state
+    /// (it has run exactly `ids`) for the next request ([`Self::seq_state_for`]).
+    fn seq_state_keep(
+        &self,
+        sampling: &SamplingParams,
+        ids: Vec<i32>,
+        state: Box<dyn std::any::Any + Send>,
+    ) {
+        if !self.prefix_cache || !seq_prefix_reuse_on() {
+            return;
+        }
+        if let Ok(mut g) = self.seq_live.lock() {
+            *g = Some(SeqLive {
+                ids,
+                lora: sampling.lora_adapter.clone(),
+                state,
+            });
+        }
+    }
+
     /// [`Self::generate_token_ids_seq`] with each sampled token's logprobs (top
     /// `logprobs_k`, from the raw logits before the sampler touches them) when asked.
     fn generate_seq_logprobs(
@@ -5905,12 +6015,13 @@ impl ContiguousEngine {
         rustllama_models::accel::set_cpu_force_patterns(self.cpu_force_patterns.clone());
         let vocab = mm.vocab_size();
         let mut logits = vec![0f32; vocab];
-        let mut state = mm.new_state();
+        let (mut state, reused) = self.seq_state_for(mm, sampling, prompt_ids);
+        let mut ran: Vec<i32> = prompt_ids.to_vec();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
-        // Prefill: the whole prompt; the last token leaves the next-token logits in
-        // `logits`.
+        // Prefill: the prompt past what the live state already holds; the last token
+        // leaves the next-token logits in `logits`.
         let t_prefill = std::time::Instant::now();
-        mm.forward(prompt_ids, state.as_mut(), &mut logits);
+        mm.forward(&prompt_ids[reused..], state.as_mut(), &mut logits);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let mut decode_ms = 0.0f64;
 
@@ -5937,10 +6048,13 @@ impl ContiguousEngine {
             }
             let t_fwd = std::time::Instant::now();
             mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
+            ran.push(next_tok as i32);
             decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
         }
+        self.seq_state_keep(sampling, ran, state);
         self.commit_request_stats(seq_request_stats(
             prompt_ids.len(),
+            reused,
             out.len(),
             prefill_ms,
             decode_ms,
@@ -7031,10 +7145,11 @@ impl ContiguousEngine {
         rustllama_models::accel::set_cpu_force_patterns(self.cpu_force_patterns.clone());
         let vocab = mm.vocab_size();
         let mut logits = vec![0f32; vocab];
-        let mut state = mm.new_state();
+        let (mut state, reused) = self.seq_state_for(mm, sampling, prompt_ids);
+        let mut ran: Vec<i32> = prompt_ids.to_vec();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
         let t_prefill = std::time::Instant::now();
-        mm.forward(prompt_ids, state.as_mut(), &mut logits);
+        mm.forward(&prompt_ids[reused..], state.as_mut(), &mut logits);
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let mut decode_ms = 0.0f64;
         let mut emitted = 0usize;
@@ -7084,8 +7199,10 @@ impl ContiguousEngine {
             }
             let t_fwd = std::time::Instant::now();
             mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
+            ran.push(next_tok as i32);
             decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
         }
+        self.seq_state_keep(sampling, ran, state);
         // Flush any buffered partial multi-byte tail (truncated mid-char).
         let tail = utf8.flush(|ids| tokenizer.decode(ids, true).unwrap_or_default());
         if !tail.is_empty() {
@@ -7097,6 +7214,7 @@ impl ContiguousEngine {
         }
         self.commit_request_stats(seq_request_stats(
             prompt_ids.len(),
+            reused,
             emitted,
             prefill_ms,
             decode_ms,
@@ -7529,15 +7647,18 @@ fn prefill_prompt(
     should_stop: impl FnMut() -> bool,
 ) -> PromptPrefill {
     let n = prompt_ids.len();
-    // Same gate as run_chunked_prefill's batched branch (the only one whose output
-    // logits are the last row's) — and `effective <= n - 1` (the prefix-reuse cap)
-    // leaves at least the last token to run.
+    // Same gate as run_chunked_prefill's batched branches (the only ones whose output
+    // logits are the last row's: the dense one, or a hybrid's chunk prefill) — and
+    // `effective <= n - 1` (the prefix-reuse cap) leaves at least the last token to run.
     let fold = prefill_last_enabled()
         && n > 0
         && effective < n
-        && !model.weights.is_hybrid()
         && matches!(state.kv_backend, KvBackend::Contiguous(_))
-        && rustllama_models::accel::prefill_batched();
+        && if model.weights.is_hybrid() {
+            rustllama_models::accel::prefill_batched_hybrid()
+        } else {
+            rustllama_models::accel::prefill_batched()
+        };
     let target = if fold { n } else { n.saturating_sub(1) };
     let done = run_chunked_prefill(
         model,
@@ -13313,11 +13434,28 @@ mod tests {
     }
 }
 
-/// A [`SeqModel`](rustllama_models::gen_arch::SeqModel) request's stats: the whole prompt
-/// is one forward, whose logits give the first token; each later token is one decode
-/// forward.
+/// The live state of a [`SeqModel`](rustllama_models::gen_arch::SeqModel) engine: the last
+/// request's tokens (prompt + every generated token that was run) and the state after them.
+struct SeqLive {
+    ids: Vec<i32>,
+    /// The request's LoRA adapter: a state run under one is not another's.
+    lora: Option<String>,
+    state: Box<dyn std::any::Any + Send>,
+}
+
+/// `RUSTLLAMA_SEQ_PREFIX_REUSE=0` starts every per-layer-forward request from an empty
+/// state (default: continue the live one, [`ContiguousEngine::seq_state_for`]).
+fn seq_prefix_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_SEQ_PREFIX_REUSE").map_or(true, |v| v != "0"))
+}
+
+/// A [`SeqModel`](rustllama_models::gen_arch::SeqModel) request's stats: the prompt past
+/// the `reused` tokens the live state already held is one forward, whose logits give the
+/// first token; each later token is one decode forward.
 fn seq_request_stats(
     prompt_len: usize,
+    reused: usize,
     generated: usize,
     prefill_ms: f64,
     decode_ms: f64,
@@ -13325,7 +13463,8 @@ fn seq_request_stats(
     RequestStats {
         prefill_ms,
         decode_ms,
-        tokens_prefilled: prompt_len as u32,
+        tokens_prefilled: (prompt_len - reused) as u32,
+        cache_hit_tokens: reused as u32,
         tokens_generated: generated as u32,
         first_token_from_prefill: generated > 0,
         ..RequestStats::default()

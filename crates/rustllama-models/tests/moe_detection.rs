@@ -7,7 +7,9 @@
 //! sliced from the 3-D parent at load, and dense models stay on the
 //! dense `blocks` path.
 
-use rustllama_gguf::synth::{write_synthetic_llama_gguf, SynthHybrid, SynthLlama, SynthMoe};
+use rustllama_gguf::synth::{
+    write_synthetic_llama_gguf, SynthHybrid, SynthHybridLayout, SynthLlama, SynthMoe,
+};
 use rustllama_gguf::Gguf;
 use rustllama_models::llama_arch::LlamaWeights;
 use rustllama_models::llama_config::LlamaConfig;
@@ -79,6 +81,7 @@ fn hybrid_gguf_populates_hybrid_config_with_qwen35moe_shape() {
                 ssm_inner_size: 4096,
                 shared_expert_feed_forward_length: Some(512),
                 nextn_predict_layers: 1,
+                layout: SynthHybridLayout::Llama,
             }),
             ..SynthLlama::default()
         },

@@ -596,7 +596,7 @@ pub fn recommended_sampling_for_arch(arch: &str) -> Option<SamplingParams> {
         // (common on community quants) falls to the generic default and spirals
         // into run-on repetition + emoji spam mid-reasoning — the exact failure
         // this recipe exists to prevent.
-        "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => {
+        "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen3next" => {
             s.temperature = 0.7;
             s.top_p = 0.8;
             s.top_k = 20;

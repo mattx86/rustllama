@@ -14316,15 +14316,11 @@ pub fn gqa_attention_one_step_windowed(
     );
 }
 
-/// Soft-capping + sliding-window variant of [`gqa_attention_one_step`] for
-/// Gemma2. `softcap > 0.0` applies the attention-logit cap `s = c*tanh(s/c)`
-/// after the `1/sqrt(head_dim)` scale and before softmax, on top of the optional
-/// SWA window. `softcap == 0.0` delegates to the (SWA-aware) windowed dispatcher
-/// — which itself routes `window == 0` to the SIMD full-attention kernel — so
-/// non-Gemma2 callers are BIT-IDENTICAL to the pre-softcap path. A capping model
-/// has no SIMD twin (the cap is a per-score transcendental), so it takes the
-/// scalar kernel, correctness-first (softcap layers are the whole model but the
-/// scalar attention is a small slice of decode cost).
+/// Soft-capping + sliding-window variant of [`gqa_attention_one_step`] (Gemma 2,
+/// Mistral, gpt-oss). `softcap > 0.0` applies the attention-logit cap `s = c*tanh(s/c)`
+/// after the `1/sqrt(head_dim)` scale and before softmax, on top of the optional SWA
+/// window. Where the tiled kernels run ([`attn_tiled::usable`]) they take both (masked
+/// key tiles, the cap on each tile's scores); elsewhere the scalar kernel does.
 #[allow(clippy::too_many_arguments)]
 pub fn gqa_attention_one_step_capped_windowed(
     q: &[f32],
@@ -14339,6 +14335,26 @@ pub fn gqa_attention_one_step_capped_windowed(
     window: usize,
     softcap: f32,
 ) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if kv_len > 0 && attn_tiled::usable(head_dim) {
+        attn_tiled::decode_ex(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            attn_tiled::Layout::head_major(max_ctx, head_dim),
+            kv_len,
+            attn_tiled::Opts {
+                softcap: softcap.max(0.0),
+                window,
+                ..attn_tiled::Opts::plain(head_dim)
+            },
+        );
+        return;
+    }
     if softcap <= 0.0 {
         gqa_attention_one_step_windowed(
             q, k_cache, v_cache, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len, window,
@@ -14676,11 +14692,9 @@ pub fn gqa_attention_flash_decode_windowed(
     );
 }
 
-/// Soft-capping + sliding-window variant of [`gqa_attention_flash_decode`] for
-/// Gemma2. `softcap > 0.0` applies `s = c*tanh(s/c)` after the scale and before
-/// the online-softmax max/exp. `softcap == 0.0` delegates to the (SWA-aware)
-/// windowed dispatcher (SIMD when `window == 0`) — bit-identical for non-Gemma2
-/// callers; a capping model runs the scalar online-softmax (no SIMD twin).
+/// Soft-capping + sliding-window variant of [`gqa_attention_flash_decode`].
+/// `softcap > 0.0` applies `s = c*tanh(s/c)` after the scale and before the softmax.
+/// The tiled kernels take both where they run; elsewhere the scalar online softmax.
 #[allow(clippy::too_many_arguments)]
 pub fn gqa_attention_flash_decode_capped_windowed(
     q: &[f32],
@@ -14695,6 +14709,26 @@ pub fn gqa_attention_flash_decode_capped_windowed(
     window: usize,
     softcap: f32,
 ) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if kv_len > 0 && attn_tiled::usable(head_dim) {
+        attn_tiled::decode_ex(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            attn_tiled::Layout::head_major(max_ctx, head_dim),
+            kv_len,
+            attn_tiled::Opts {
+                softcap: softcap.max(0.0),
+                window,
+                ..attn_tiled::Opts::plain(head_dim)
+            },
+        );
+        return;
+    }
     if softcap <= 0.0 {
         gqa_attention_flash_decode_windowed(
             q, k_cache, v_cache, out, n_heads, n_kv_heads, head_dim, max_ctx, kv_len, window,
@@ -14881,11 +14915,10 @@ pub fn gqa_attention_flash_prefill_windowed(
     );
 }
 
-/// Soft-capping + sliding-window variant of [`gqa_attention_flash_prefill`] for
-/// Gemma2. `softcap > 0.0` applies `s = c*tanh(s/c)` after the scale and before
-/// the online-softmax max/exp, per query/key pair. `softcap == 0.0` delegates to
-/// the (SWA-aware) windowed dispatcher (SIMD when `window == 0`) — bit-identical
-/// for non-Gemma2 callers; a capping model runs the scalar prefill (no SIMD twin).
+/// Soft-capping + sliding-window variant of [`gqa_attention_flash_prefill`].
+/// `softcap > 0.0` applies `s = c*tanh(s/c)` after the scale and before the softmax,
+/// per query/key pair. The tiled kernels take both where they run; elsewhere the
+/// scalar prefill.
 #[allow(clippy::too_many_arguments)]
 pub fn gqa_attention_flash_prefill_capped_windowed(
     q: &[f32],
@@ -14901,6 +14934,27 @@ pub fn gqa_attention_flash_prefill_capped_windowed(
     window: usize,
     softcap: f32,
 ) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if attn_tiled::usable(head_dim) {
+        attn_tiled::prefill_ex(
+            q,
+            k_cache,
+            v_cache,
+            out,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            attn_tiled::Layout::head_major(max_ctx, head_dim),
+            kv_len_base,
+            n_new,
+            attn_tiled::Opts {
+                softcap: softcap.max(0.0),
+                window,
+                ..attn_tiled::Opts::plain(head_dim)
+            },
+        );
+        return;
+    }
     if softcap <= 0.0 {
         gqa_attention_flash_prefill_windowed(
             q,
