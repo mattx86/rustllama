@@ -692,12 +692,24 @@ pub fn measure_multi_gpu_candidates(
 /// device 0 first, else the active SYCL device), or `None` when no GPU is
 /// usable. Uses the SAME slug scheme as `system_fingerprint`, so the score
 /// lands under the key the planner looks up.
-fn active_gpu_slug() -> Option<(String, String)> {
+pub fn active_gpu_slug() -> Option<(String, String)> {
     if rustllama_models::accel::cuda_active() {
         if let Ok(info) = rustllama_kernels_cuda::device_info(0) {
             let slug = rustllama_tuner::cuda_gpu_key(&info);
             return Some((slug, format!("CUDA device 0 ({})", info.name)));
         }
+    }
+    if rustllama_models::accel::mlx_active() {
+        if let Ok(info) = rustllama_kernels_mlx::device_info(0) {
+            let slug = rustllama_tuner::mlx_gpu_key(&info);
+            return Some((slug, format!("Metal device 0 ({})", info.name)));
+        }
+    }
+    // `first_enabled_sycl_device_index` answers `Some(0)` with no SYCL device, and the
+    // stub build's `device_info(0)` succeeds with zeros: a Mac's Metal decode was banked
+    // as "sycl:0000::0MiB" (and the heat planner built a 0-byte GPU tier from it).
+    if rustllama_kernels_sycl::device_count().unwrap_or(0) == 0 {
+        return None;
     }
     let idx = rustllama_models::accel::first_enabled_sycl_device_index()?;
     let info = rustllama_kernels_sycl::device_info(idx).ok()?;

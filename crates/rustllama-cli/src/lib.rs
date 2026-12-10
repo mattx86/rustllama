@@ -10552,9 +10552,16 @@ fn cmd_tune_all(
         .unwrap_or(false);
     // Phase 3: per-device (GPU + CPU tier) measured decode tok/s. Feeds the
     // Phase 5 heat placement planner, which requires MEASURED perf.
+    // Cached only where it holds the ACTIVE GPU's own key: a Mac had banked its Metal
+    // decode under a phantom SYCL key, and the stage, skipped on any entry, never
+    // measured the Metal tier the planner looks up.
     let has_per_device_perf = cached
         .as_ref()
-        .map(|t| !t.per_device_perf.is_empty())
+        .map(|t| {
+            !t.per_device_perf.is_empty()
+                && rustllama_engine::measurement::active_gpu_slug()
+                    .is_none_or(|(slug, _)| t.per_device_perf.contains_key(&slug))
+        })
         .unwrap_or(false);
     let has_multi_gpu = own.is_some_and(|w| w.multi_gpu_mode.is_some());
     // Kernel verdicts are cached ONLY if present AND stamped by the

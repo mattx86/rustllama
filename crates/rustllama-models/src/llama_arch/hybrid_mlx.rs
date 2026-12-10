@@ -21,7 +21,7 @@ use super::hybrid_hv::{HvBackend, HvBuf, HvModel, HvPtrs};
 use super::hybrid_ops::{AttnPostArgs, DeltaArgs, HybLayout, HybOps, HybPlan};
 use super::LlamaModel;
 use crate::accel::{self, MlxHybCtx};
-use crate::dev_seq::Off;
+use crate::dev_seq::{prof, Off};
 
 /// The Metal backend of the host-visible hybrid forward.
 pub(super) struct Mlx;
@@ -127,6 +127,12 @@ struct MlxOps<'a, 'c> {
 impl MlxOps<'_, '_> {
     fn s(&self) -> &mk::MlxStream {
         self.cx.stream()
+    }
+
+    /// Run what the forward has encoded so far and open a new command buffer: the profiler's
+    /// drain (`RUSTLLAMA_PHASE_PROFILE`), so an op's time is its own command buffer's.
+    fn cut(&self) {
+        let _ = mk::hyb::end(self.s()) && mk::hyb::begin(self.s());
     }
 
     /// `y = W x` (`W` `[m][k]`, `n` rows).
@@ -321,5 +327,12 @@ impl HybOps for MlxOps<'_, '_> {
 
     fn attn_gate(&mut self, a: *mut f32, qg: *const f32, n: usize, nh: usize, hd: usize) -> bool {
         unsafe { mk::hyb::attn_gate(self.s(), a, qg, n, nh, hd) }
+    }
+
+    fn timed(&mut self, label: &'static str, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        let t = prof::begin_with(|| self.cut());
+        let ok = f(self);
+        prof::end_with(|| self.cut(), t, || label.into());
+        ok
     }
 }

@@ -2172,9 +2172,9 @@ pub fn consume_error_count() -> i32 {
 }
 
 /// The formats with fast kernels (`mlx/rsl_mlx_fast.metal`), in their mask order: format
-/// `i` is bit `i` of the mask (its decode matvec) and bit `8 + i` (its prefill GEMM).
+/// `i` is bit `i` of the mask (its decode matvec) and bit `16 + i` (its prefill GEMM).
 /// The names are the parity probes' (`matvec:mlx_fast:<name>`, `gemm:mlx_simd:<name>`).
-pub const FAST_FORMATS: [(&str, MlxPackedKind); 8] = [
+pub const FAST_FORMATS: [(&str, MlxPackedKind); 12] = [
     ("q4_k", MlxPackedKind::Q4_K),
     ("q6_k", MlxPackedKind::Q6_K),
     ("q8_0", MlxPackedKind::Q8_0),
@@ -2183,6 +2183,10 @@ pub const FAST_FORMATS: [(&str, MlxPackedKind); 8] = [
     ("q5_1", MlxPackedKind::Q5_1),
     ("q4_1", MlxPackedKind::Q4_1),
     ("iq4_nl", MlxPackedKind::Iq4_Nl),
+    ("q5_k", MlxPackedKind::Q5_K),
+    ("q3_k", MlxPackedKind::Q3_K),
+    ("q2_k", MlxPackedKind::Q2_K),
+    ("iq4_xs", MlxPackedKind::Iq4_Xs),
 ];
 
 /// The fast-kernel format index of `kind` (see [`FAST_FORMATS`]), `None` without one.
@@ -2203,6 +2207,10 @@ pub fn fast_block_code(i: usize) -> i32 {
         B::Q5_1,
         B::Q4_1,
         B::Iq4Nl,
+        B::Q5K,
+        B::Q3K,
+        B::Q2K,
+        B::Iq4Xs,
     ][i] as i32
 }
 
@@ -2213,7 +2221,7 @@ pub const fn fast_decode_bit(i: usize) -> u32 {
 
 /// Mask bit of format `i`'s prefill GEMM.
 pub const fn fast_gemm_bit(i: usize) -> u32 {
-    1 << (8 + i)
+    1 << (16 + i)
 }
 
 /// Which fast kernels run (process-wide; read by every matvec dispatch and the decode
@@ -4619,7 +4627,7 @@ impl MlxMatvecCache {
 
     /// Bytes of cached weights currently resident on the device.
     /// Which fast pipelines build on this device, in the mask's layout (bit `i` format
-    /// `i`'s decode matvec, bit `8 + i` its GEMM): 0 where `rsl_mlx_fast.metal` did not
+    /// `i`'s decode matvec, bit `16 + i` its GEMM): 0 where `rsl_mlx_fast.metal` did not
     /// compile or the library did not load.
     pub fn fast_available(&self) -> u32 {
         // SAFETY: FFI on the cache's live stream.

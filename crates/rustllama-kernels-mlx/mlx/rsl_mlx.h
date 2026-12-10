@@ -499,8 +499,9 @@ int rsl_mlx_moe_prefill_f32(rsl_mlx_stream *s, int n_tok, int d_model, int d_ff,
 int rsl_mlx_consume_error_count(void);
 
 /* Fast kernels (mlx/rsl_mlx_fast.metal, an optional metallib of their own). The mask
- * picks which run: bit f = the decode matvec of format f, bit 8 + f = the prefill GEMM;
- * formats 0 Q4_K, 1 Q6_K, 2 Q8_0, 3 Q4_0. `available` = the pipelines that build on the
+ * picks which run: bit f = the decode matvec of format f, bit 16 + f = the prefill GEMM;
+ * formats 0 Q4_K, 1 Q6_K, 2 Q8_0, 3 Q4_0, 4 Q5_0, 5 Q5_1, 6 Q4_1, 7 IQ4_NL, 8 Q5_K, 9 Q3_K,
+ * 10 Q2_K, 11 IQ4_XS. `available` = the pipelines that build on the
  * stream's device, as a mask in the same layout. `matvec`: out[N, M] = W . x^T (N == 1 the decode
  * kernel, N > 1 the simdgroup GEMM); 0 = ran, 1 = not taken (run the base kernel),
  * -1 = GPU failure (latched). */

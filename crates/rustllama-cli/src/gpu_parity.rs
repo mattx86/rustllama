@@ -2772,9 +2772,11 @@ fn hyb_kernel_check<D: HybProbeDev>(dev: &D) -> Result<(f64, f64, String), Strin
     for &(n, pos0, nh, nkv, hd, seed) in &[
         (5usize, 20usize, 8usize, 2usize, 256usize, 501u32),
         (1, 40, 8, 2, 256, 511),
+        // A decode row past one split (Metal: the split-KV kernel's partials + combine).
+        (1, 300, 16, 4, 256, 531),
         (37, 0, 4, 4, 128, 521),
     ] {
-        let cap = 64usize;
+        let cap = (pos0 + n).max(64);
         let q = gen_x(n * nh * hd, seed);
         let to16 = |v: Vec<f32>| -> Vec<u16> {
             v.iter()
@@ -20649,6 +20651,12 @@ fn probe_metal_fast(
                     (200, 2560, 7),
                     (130, 1024, 33),
                     (64, 512, 70),
+                    // The 64-token tile runs the whole 64 x 64 tiles (M % 64 == 0) and the
+                    // 32-token kernel the tokens past them: 64 + 36 here, 64 + 6 above; all
+                    // 128 whole; M = 200 the 32-token kernel alone.
+                    (256, 1024, 100),
+                    (192, 512, 128),
+                    (200, 1024, 100),
                 ]
             } else {
                 &[(512, 2048, 1), (1001, 2560, 1), (6, 512, 1)]
@@ -20690,11 +20698,18 @@ fn probe_metal_fast(
                     break;
                 }
                 let (cos, rel) = compare(&out, &refv);
+                // The per-element error is floored at 1e-3, so a reference element near zero
+                // can carry it past 0.02 on float order alone (Q6_K at 192x512x128: 0.0256,
+                // the 32- and 64-token kernels alike, the same bits); the error against the
+                // output's scale then decides.
+                let serr = scale_err(&out, &refv);
                 worst = (worst.0.min(cos), worst.1.max(rel));
-                if !(cos > 0.999 && rel < 0.02) {
+                if !(cos > 0.999 && (rel < 0.02 || serr < 1e-4)) {
                     failed = Some((
                         "MISCOMPUTE",
-                        format!("m={m} k={k} n={n}: cos={cos:.6} max_rel={rel:.4}"),
+                        format!(
+                            "m={m} k={k} n={n}: cos={cos:.6} max_rel={rel:.4} scale_err={serr:.2e}"
+                        ),
                     ));
                     break;
                 }

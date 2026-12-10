@@ -497,31 +497,33 @@ impl LlamaModel {
                         o.sp(s.be),
                         o.sp(s.o),
                     );
-                    let proj = if dec {
-                        o.mm_group(
-                            &[(&b.attn_qkv, qkv, plan.c), (&b.attn_gate, z, inner)],
-                            x,
-                            d,
-                            1,
-                        ) && o.mm_group(
-                            &[(&b.ssm_alpha, al, plan.n_v), (&b.ssm_beta, be, plan.n_v)],
-                            x,
-                            d,
-                            1,
-                        )
-                    } else {
-                        o.mm_group(
-                            &[
-                                (&b.attn_qkv, qkv, plan.c),
-                                (&b.attn_gate, z, inner),
-                                (&b.ssm_alpha, al, plan.n_v),
-                                (&b.ssm_beta, be, plan.n_v),
-                            ],
-                            x,
-                            d,
-                            n,
-                        )
-                    };
+                    let proj = o.timed("dn in-proj", |o| {
+                        if dec {
+                            o.mm_group(
+                                &[(&b.attn_qkv, qkv, plan.c), (&b.attn_gate, z, inner)],
+                                x,
+                                d,
+                                1,
+                            ) && o.mm_group(
+                                &[(&b.ssm_alpha, al, plan.n_v), (&b.ssm_beta, be, plan.n_v)],
+                                x,
+                                d,
+                                1,
+                            )
+                        } else {
+                            o.mm_group(
+                                &[
+                                    (&b.attn_qkv, qkv, plan.c),
+                                    (&b.attn_gate, z, inner),
+                                    (&b.ssm_alpha, al, plan.n_v),
+                                    (&b.ssm_beta, be, plan.n_v),
+                                ],
+                                x,
+                                d,
+                                n,
+                            )
+                        }
+                    });
                     if !proj {
                         return false;
                     }
@@ -557,7 +559,7 @@ impl LlamaModel {
                     }) {
                         return false;
                     }
-                    if !o.mm(&b.ssm_out, ob, x, d, inner, n) {
+                    if !o.timed("ssm_out", |o| o.mm(&b.ssm_out, ob, x, d, inner, n)) {
                         return false;
                     }
                     (&b.ffn, post_norm)
@@ -573,12 +575,14 @@ impl LlamaModel {
                     HybridLayer::FullAttention(b),
                 ) => {
                     let (qg, q, k, v, a) = (o.sp(s.qg), o.sp(s.q), o.sp(s.k), o.sp(s.v), o.sp(s.a));
-                    if !o.mm_group(
-                        &[(&b.w_q, qg, 2 * nq), (&b.w_k, k, nk), (&b.w_v, v, nk)],
-                        x,
-                        d,
-                        n,
-                    ) {
+                    if !o.timed("attn q/k/v proj", |o| {
+                        o.mm_group(
+                            &[(&b.w_q, qg, 2 * nq), (&b.w_k, k, nk), (&b.w_v, v, nk)],
+                            x,
+                            d,
+                            n,
+                        )
+                    }) {
                         return false;
                     }
                     let (km, vm, cap) = o.kv(slot);
@@ -619,7 +623,7 @@ impl LlamaModel {
                     }) {
                         return false;
                     }
-                    if !o.mm(&b.w_o, a, x, d, nq, n) {
+                    if !o.timed("attn o", |o| o.mm(&b.w_o, a, x, d, nq, n)) {
                         return false;
                     }
                     (&b.ffn, post_norm)
@@ -628,7 +632,8 @@ impl LlamaModel {
             };
             // The branch's residual add and the FFN norm in one op, the FFN, then its add
             // with the next layer's attention norm.
-            if !o.add_rmsnorm(h, x, o.small(post_norm), n, d, eps) {
+            let pn = o.small(post_norm);
+            if !o.timed("norms + adds", |o| o.add_rmsnorm(h, x, pn, n, d, eps)) {
                 return false;
             }
             let HybridFfn::Dense {
@@ -640,13 +645,15 @@ impl LlamaModel {
                 return false;
             };
             let (gt, up) = (o.sp(s.g), o.sp(s.u));
-            if !o.swiglu_ffn(w_gate, w_up, w_down, x, gt, up, ff, d, n) {
+            if !o.timed("ffn", |o| {
+                o.swiglu_ffn(w_gate, w_up, w_down, x, gt, up, ff, d, n)
+            }) {
                 return false;
             }
-            let next = match plan.layers.get(li + 1) {
+            let next = o.timed("norms + adds", |o| match plan.layers.get(li + 1) {
                 Some(nl) => o.add_rmsnorm(h, x, o.small(attn_norm(nl)), n, d, eps),
                 None => o.add(h, x, n * d),
-            };
+            });
             if !next {
                 return false;
             }

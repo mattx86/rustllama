@@ -56,7 +56,7 @@ use rustllama_models::accel::{DeviceTarget, GpuBackend, MultiGpuPlan};
 use rustllama_models::llama_arch::{HybridFfn, HybridLayer, LlamaWeights};
 use rustllama_tensor::Tensor;
 
-use crate::placement_auto::{AutoPlacementDecision, AutoPlacementOpts};
+use crate::placement_auto::{host_has_dedicated_vram, AutoPlacementDecision, AutoPlacementOpts};
 
 /// A placement tier the planner can assign tensors to.
 #[derive(Debug, Clone)]
@@ -950,14 +950,39 @@ fn build_tiers(
         });
     }
 
+    // --- Apple Metal device ---
+    // Apple Silicon has one GPU and one memory pool: its budget is the pool the
+    // VRAM-fit planner sizes against (`mlx_vram_budget`). There was no Metal tier:
+    // the per-device stage banked the Metal decode under a phantom SYCL key (below),
+    // and the planner built a 0-byte GPU tier from it — every model on a tuned Mac ran
+    // on the CPU (Qwen3-4B pp512 1.66 -> 3.02 s, decode 35 -> 27 tok/s).
+    if opts.gpu_enabled && rustllama_models::accel::mlx_active() {
+        if let Ok(info) = rustllama_kernels_mlx::device_info(0) {
+            let slug = rustllama_tuner::mlx_gpu_key(&info);
+            if let Some(&perf) = per_device_perf.get(&slug) {
+                catalog.push(GpuCatalogEntry {
+                    target: DeviceTarget {
+                        backend: GpuBackend::Metal,
+                        device_index: 0,
+                    },
+                    perf_score: perf,
+                    free_vram_bytes: info.total_mem_bytes,
+                    total_vram_bytes: info.total_mem_bytes,
+                    label: format!("Metal 0 ({})", info.name),
+                });
+            }
+        }
+    }
+
     // --- Intel / SYCL active device ---
     // Only the device the engine dispatches to is a usable SYCL target today
     // (the per-thread USM stream binds one device). Its unified index is the
     // first non-disabled physical SYCL GPU, already resolved by
-    // `first_enabled_sycl_device_index`.
-    if let Some(idx) = opts
-        .gpu_enabled
-        .then(|| rustllama_models::accel::first_enabled_sycl_device_index())
+    // `first_enabled_sycl_device_index` — which answers `Some(0)` on a host with NO
+    // SYCL device (its historical contract), where the stub build's `device_info(0)`
+    // succeeds with zeros: so only where a SYCL device enumerates.
+    if let Some(idx) = (opts.gpu_enabled && rustllama_kernels_sycl::device_count().unwrap_or(0) > 0)
+        .then(rustllama_models::accel::first_enabled_sycl_device_index)
         .flatten()
     {
         if let Ok(info) = rustllama_kernels_sycl::device_info(idx) {
@@ -1185,20 +1210,6 @@ pub struct HeatPlacementOutcome {
     /// The `n_gpu_layers` value the engine should set (always `total_layers` —
     /// the plan is per-tensor authoritative).
     pub applied_n_gpu_layers: u32,
-}
-
-/// Re-export of the placement_auto dedicated-VRAM probe so the tier logic and
-/// the caller agree on what `vram_only` means.
-fn host_has_dedicated_vram(fallback_device_index: u32) -> bool {
-    if rustllama_models::accel::cuda_active() {
-        return true;
-    }
-    let idx =
-        rustllama_models::accel::first_enabled_sycl_device_index().unwrap_or(fallback_device_index);
-    match rustllama_kernels_sycl::device_info(idx) {
-        Ok(info) => !info.is_integrated,
-        Err(_) => false,
-    }
 }
 
 #[cfg(test)]

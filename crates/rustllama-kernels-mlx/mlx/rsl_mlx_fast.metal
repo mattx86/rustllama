@@ -1,7 +1,9 @@
 // rsl_mlx_fast.metal — the Metal backend's fast decode matvecs and prefill GEMMs for the
-// common weight formats: Q4_K, Q6_K, Q8_0, Q4_0, and the other 32-weight-block formats
+// common weight formats: Q4_K, Q6_K, Q8_0, Q4_0, the other 32-weight-block formats
 // (Q5_0, Q5_1, Q4_1, IQ4_NL — what a Q4_K_M model stores its tensors of a K that is not a
-// multiple of 256 in: Gemma 3 1B's d_model 1152 puts q / k / v / gate / up in Q5_0).
+// multiple of 256 in: Gemma 3 1B's d_model 1152 puts q / k / v / gate / up in Q5_0), and
+// the other K-quants Q5_K, Q3_K, Q2_K, IQ4_XS (the bulk of Q4_K_S / Q5_K_M / Q3_K_M / Q2_K /
+// IQ4_XS models: Qwen3.5-4B Q4_K_S keeps every DeltaNet layer's ssm_out in Q5_K).
 //
 // Compiled into a metallib of its OWN (build.rs): these kernels were written without a
 // Mac, so a compile failure here must not take the base kernels in rsl_mlx.metal with
@@ -40,6 +42,10 @@ using namespace metal;
 #define RSL_MLXF_Q5_1 5
 #define RSL_MLXF_Q4_1 6
 #define RSL_MLXF_IQ4_NL 7
+#define RSL_MLXF_Q5_K 8
+#define RSL_MLXF_Q3_K 9
+#define RSL_MLXF_Q2_K 10
+#define RSL_MLXF_IQ4_XS 11
 
 #define MV_NSG 2   // simdgroups a decode threadgroup
 #define MV_R 4     // rows a simdgroup: each lane's activation loads serve all of them
@@ -409,6 +415,198 @@ RSL_MLXF_MV32(rsl_mlxf_mv_q5_1, RSL_MLXF_Q5_1)
 RSL_MLXF_MV32(rsl_mlxf_mv_q4_1, RSL_MLXF_Q4_1)
 RSL_MLXF_MV32(rsl_mlxf_mv_iq4_nl, RSL_MLXF_IQ4_NL)
 
+// Q5_K: 176 bytes / 256 = { f16 d; f16 dmin; u8 scales[12]; u8 qh[32]; u8 qs[128] } —
+// Q4_K's layout plus a fifth bit a weight: weight 64g + l (low nibble of qs[32g + l]) takes
+// bit 2g of qh[l], weight 64g + 32 + l (high nibble) bit 2g + 1. Q4_K's lanes: a lane's 16
+// qh bytes cover the same l as its qs bytes. w 4-byte aligned.
+static inline void rsl_mv_q5_k_body(device const uchar *w, device const float *x,
+                                    device float *out, int K, int M, uint tg, uint sg,
+                                    uint lane)
+{
+    const int nb = K / 256;
+    const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
+    const int il = (int)(lane & 7);
+    const int g = il >> 1;
+    const int hf = il & 1;
+    const uint sl = 2u * (uint)g;
+    float acc[MV_R];
+    for (int r = 0; r < MV_R; ++r) acc[r] = 0.0f;
+    for (int b = (int)(lane >> 3); b < nb; b += 4) {
+        device const float4 *xl = (device const float4 *)(x + b * 256 + g * 64 + hf * 16);
+        device const float4 *xh = (device const float4 *)(x + b * 256 + g * 64 + 32 + hf * 16);
+        float4 xlo[4], xhi[4];
+        float slo = 0.0f, shi = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            xlo[i] = xl[i];
+            xhi[i] = xh[i];
+            slo += rsl_sum4(xlo[i]);
+            shi += rsl_sum4(xhi[i]);
+        }
+        for (int r = 0; r < MV_R; ++r) {
+            const int m = row0 + r;
+            if (m >= M) break;
+            device const uchar *blk = w + ((ulong)m * (ulong)nb + (ulong)b) * 176ul;
+            const float d = rsl_f16_a2(blk);
+            const float dmin = rsl_f16_a2(blk + 2);
+            float sc0, mn0, sc1, mn1;
+            rsl_q4k_sm(blk + 4, 2 * g, sc0, mn0);
+            rsl_q4k_sm(blk + 4, 2 * g + 1, sc1, mn1);
+            device const uint *q = (device const uint *)(blk + 48 + g * 32 + hf * 16);
+            device const uint *qh = (device const uint *)(blk + 16 + hf * 16);
+            float dl = 0.0f, dh = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const uint u = q[i], h = qh[i];
+                const uint lo = (u & 0x0F0F0F0Fu) | (((h >> sl) & 0x01010101u) << 4);
+                const uint hi = ((u >> 4) & 0x0F0F0F0Fu) | (((h >> (sl + 1u)) & 0x01010101u) << 4);
+                dl += dot(rsl_bytes_f4(lo), xlo[i]);
+                dh += dot(rsl_bytes_f4(hi), xhi[i]);
+            }
+            acc[r] += d * (sc0 * dl + sc1 * dh) - dmin * (mn0 * slo + mn1 * shi);
+        }
+    }
+    for (int r = 0; r < MV_R; ++r) {
+        const float v = simd_sum(acc[r]);
+        const int m = row0 + r;
+        if (lane == 0 && m < M) out[m] = v;
+    }
+}
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q5_k, rsl_mv_q5_k_body)
+
+// Q3_K / Q2_K: half n (0..1) of 128 weights, shift j (0..3), l in 0..32: weight
+// 128n + 32j + l is 2 bits of qs[32n + l] at 2j, its scale index 8n + 2j + l/16.
+//   Q3_K 110 bytes = { u8 hmask[32]; u8 qs[64]; u8 scales[12]; f16 d }: plus bit 4n + j of
+//        hmask[l] as bit 2, minus 4, times d * (scale - 32) — the 16 6-bit scales packed
+//        low 4 bits in byte s (s < 8) / byte s - 8's high nibble, high 2 bits in byte
+//        8 + s % 4 at 2 (s / 4). 2-byte aligned.
+//   Q2_K  84 bytes = { u8 scales[16]; u8 qs[64]; f16 d; f16 dmin }: d (sc & 15) q -
+//        dmin (sc >> 4), sc = scales[index]. 4-byte aligned.
+// Q6_K's lanes: slot il = half il/4, l in [8(il%4), +8) for all four shifts (32 weights), the
+// -4 / minimum folded as a scale times the shift's activation sum.
+static inline float rsl_q3k_scale(device const uchar *sc, int s) {
+    const int lo = s < 8 ? (int)(sc[s] & 15) : (int)(sc[s - 8] >> 4);
+    const int hi = (int)(sc[8 + (s & 3)] >> (2 * (s >> 2))) & 3;
+    return (float)((lo | (hi << 4)) - 32);
+}
+
+template <int F>
+static inline void rsl_mv_q32_body(device const uchar *w, device const float *x,
+                                   device float *out, int K, int M, uint tg, uint sg,
+                                   uint lane)
+{
+    const int nb = K / 256;
+    const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
+    const int il = (int)(lane & 7);
+    const int n = il >> 2;
+    const int l0 = (il & 3) * 8;
+    const int h16 = l0 >> 4;
+    const ulong bb = F == RSL_MLXF_Q3_K ? 110ul : 84ul;
+    float acc[MV_R];
+    for (int r = 0; r < MV_R; ++r) acc[r] = 0.0f;
+    for (int b = (int)(lane >> 3); b < nb; b += 4) {
+        float4 xv[4][2];
+        float xs[4];
+        for (int j = 0; j < 4; ++j) {
+            device const float4 *xp =
+                (device const float4 *)(x + b * 256 + n * 128 + j * 32 + l0);
+            xv[j][0] = xp[0];
+            xv[j][1] = xp[1];
+            xs[j] = rsl_sum4(xv[j][0]) + rsl_sum4(xv[j][1]);
+        }
+        for (int r = 0; r < MV_R; ++r) {
+            const int m = row0 + r;
+            if (m >= M) break;
+            device const uchar *blk = w + ((ulong)m * (ulong)nb + (ulong)b) * bb;
+            if (F == RSL_MLXF_Q3_K) {
+                const uint q0 = rsl_u32_a2(blk + 32 + 32 * n + l0);
+                const uint q1 = rsl_u32_a2(blk + 32 + 32 * n + l0 + 4);
+                const uint h0 = rsl_u32_a2(blk + l0);
+                const uint h1 = rsl_u32_a2(blk + l0 + 4);
+                float s = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const uint qs = 2u * (uint)j, hs = 4u * (uint)n + (uint)j;
+                    const uint a0 = ((q0 >> qs) & 0x03030303u) | (((h0 >> hs) & 0x01010101u) << 2);
+                    const uint a1 = ((q1 >> qs) & 0x03030303u) | (((h1 >> hs) & 0x01010101u) << 2);
+                    const float dj = dot(rsl_bytes_f4(a0), xv[j][0])
+                                     + dot(rsl_bytes_f4(a1), xv[j][1]) - 4.0f * xs[j];
+                    s += rsl_q3k_scale(blk + 96, 8 * n + 2 * j + h16) * dj;
+                }
+                acc[r] += rsl_f16_a2(blk + 108) * s;
+            } else {
+                device const uint *qp = (device const uint *)(blk + 16 + 32 * n + l0);
+                const uint q0 = qp[0], q1 = qp[1];
+                float sd = 0.0f, sm = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const uint sc = (uint)blk[8 * n + 2 * j + h16];
+                    const uint qs = 2u * (uint)j;
+                    const float dj = dot(rsl_bytes_f4((q0 >> qs) & 0x03030303u), xv[j][0])
+                                     + dot(rsl_bytes_f4((q1 >> qs) & 0x03030303u), xv[j][1]);
+                    sd += (float)(sc & 15u) * dj;
+                    sm += (float)(sc >> 4) * xs[j];
+                }
+                acc[r] += rsl_f16_a2(blk + 80) * sd - rsl_f16_a2(blk + 82) * sm;
+            }
+        }
+    }
+    for (int r = 0; r < MV_R; ++r) {
+        const float v = simd_sum(acc[r]);
+        const int m = row0 + r;
+        if (lane == 0 && m < M) out[m] = v;
+    }
+}
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q3_k, rsl_mv_q32_body<RSL_MLXF_Q3_K>)
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q2_k, rsl_mv_q32_body<RSL_MLXF_Q2_K>)
+
+// IQ4_XS: 136 bytes / 256 = { f16 d; u16 scales_h; u8 scales_l[4]; u8 qs[128] }. Sub-block
+// ib (0..7) of 32: qs[16ib + j]'s low nibble is weight 32ib + j, its high 32ib + 16 + j,
+// value d (ls - 32) KV[nibble], ls = nibble ib % 2 of scales_l[ib / 2] | (scales_h >> 2ib &
+// 3) << 4. Lane slot il = sub-block il (32 weights). w 4-byte aligned.
+static inline float rsl_iq4xs_ls(device const uchar *blk, int ib) {
+    const uint sh = (uint)*(device const ushort *)(blk + 2);
+    const uint lo = ((uint)blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u;
+    return (float)((int)(lo | (((sh >> (2 * ib)) & 3u) << 4)) - 32);
+}
+
+static inline void rsl_mv_iq4_xs_body(device const uchar *w, device const float *x,
+                                      device float *out, int K, int M, uint tg, uint sg,
+                                      uint lane)
+{
+    const int nb = K / 256;
+    const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
+    const int ib = (int)(lane & 7);
+    float acc[MV_R];
+    for (int r = 0; r < MV_R; ++r) acc[r] = 0.0f;
+    for (int b = (int)(lane >> 3); b < nb; b += 4) {
+        device const float4 *xp = (device const float4 *)(x + b * 256 + ib * 32);
+        float4 xl[4], xh[4];
+        for (int i = 0; i < 4; ++i) {
+            xl[i] = xp[i];
+            xh[i] = xp[4 + i];
+        }
+        for (int r = 0; r < MV_R; ++r) {
+            const int m = row0 + r;
+            if (m >= M) break;
+            device const uchar *blk = w + ((ulong)m * (ulong)nb + (ulong)b) * 136ul;
+            device const uint *q = (device const uint *)(blk + 8 + 16 * ib);
+            float s = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const uint u = q[i];
+                const float4 lo = float4(RSL_IQ4NL_KV[u & 15u], RSL_IQ4NL_KV[(u >> 8) & 15u],
+                                         RSL_IQ4NL_KV[(u >> 16) & 15u], RSL_IQ4NL_KV[(u >> 24) & 15u]);
+                const float4 hi = float4(RSL_IQ4NL_KV[(u >> 4) & 15u], RSL_IQ4NL_KV[(u >> 12) & 15u],
+                                         RSL_IQ4NL_KV[(u >> 20) & 15u], RSL_IQ4NL_KV[u >> 28]);
+                s += dot(lo, xl[i]) + dot(hi, xh[i]);
+            }
+            acc[r] += rsl_f16_a2(blk) * rsl_iq4xs_ls(blk, ib) * s;
+        }
+    }
+    for (int r = 0; r < MV_R; ++r) {
+        const float v = simd_sum(acc[r]);
+        const int m = row0 + r;
+        if (lane == 0 && m < M) out[m] = v;
+    }
+}
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_iq4_xs, rsl_mv_iq4_xs_body)
+
 // ---------------------------------------------------------------------------------
 // 16 consecutive weights of a row, from column k (a multiple of 16), dequantized.
 // ---------------------------------------------------------------------------------
@@ -512,14 +710,123 @@ static inline void rsl_deq16_b32(device const uchar *row, int k, thread float *v
     }
 }
 
+static inline void rsl_deq16_q5_k(device const uchar *row, int k, thread float *v) {
+    const int b = k >> 8;
+    const int kin = k & 255;
+    const int g = kin >> 6;
+    const int off = kin & 63;
+    const int hi = off >> 5;          // 0: low nibbles (sub-block 2g), 1: high (2g+1)
+    const int bo = off & 31;          // 0 or 16
+    device const uchar *blk = row + (ulong)b * 176ul;
+    float sc, mn;
+    rsl_q4k_sm(blk + 4, 2 * g + hi, sc, mn);
+    const float ds = rsl_f16_a2(blk) * sc;
+    const float dm = rsl_f16_a2(blk + 2) * mn;
+    device const uint *q = (device const uint *)(blk + 48 + g * 32 + bo);
+    device const uint *qh = (device const uint *)(blk + 16 + bo);
+    const uint sh = (uint)hi * 4u;
+    const uint hs = (uint)(2 * g + hi);
+    for (int i = 0; i < 4; ++i) {
+        const uint u = ((q[i] >> sh) & 0x0F0F0F0Fu) | (((qh[i] >> hs) & 0x01010101u) << 4);
+        v[4 * i + 0] = ds * (float)(u & 0xFFu) - dm;
+        v[4 * i + 1] = ds * (float)((u >> 8) & 0xFFu) - dm;
+        v[4 * i + 2] = ds * (float)((u >> 16) & 0xFFu) - dm;
+        v[4 * i + 3] = ds * (float)(u >> 24) - dm;
+    }
+}
+
+// Q3_K / Q2_K (layouts at rsl_mv_q32_body): 16 weights of half n, shift j, l in [l0, +16).
+static inline void rsl_deq16_q3_k(device const uchar *row, int k, thread float *v) {
+    const int kin = k & 255;
+    const int n = kin >> 7;
+    const int j = (kin & 127) >> 5;
+    const int l0 = kin & 31;          // 0 or 16
+    device const uchar *blk = row + (ulong)(k >> 8) * 110ul;
+    const float dl = rsl_f16_a2(blk + 108) * rsl_q3k_scale(blk + 96, 8 * n + 2 * j + (l0 >> 4));
+    const uint qs = 2u * (uint)j, hs = 4u * (uint)n + (uint)j;
+    for (int i = 0; i < 4; ++i) {
+        const uint u = rsl_u32_a2(blk + 32 + 32 * n + l0 + 4 * i);
+        const uint h = rsl_u32_a2(blk + l0 + 4 * i);
+        const uint a = ((u >> qs) & 0x03030303u) | (((h >> hs) & 0x01010101u) << 2);
+        v[4 * i + 0] = dl * ((float)(a & 0xFFu) - 4.0f);
+        v[4 * i + 1] = dl * ((float)((a >> 8) & 0xFFu) - 4.0f);
+        v[4 * i + 2] = dl * ((float)((a >> 16) & 0xFFu) - 4.0f);
+        v[4 * i + 3] = dl * ((float)(a >> 24) - 4.0f);
+    }
+}
+
+static inline void rsl_deq16_q2_k(device const uchar *row, int k, thread float *v) {
+    const int kin = k & 255;
+    const int n = kin >> 7;
+    const int j = (kin & 127) >> 5;
+    const int l0 = kin & 31;          // 0 or 16
+    device const uchar *blk = row + (ulong)(k >> 8) * 84ul;
+    const uint sc = (uint)blk[8 * n + 2 * j + (l0 >> 4)];
+    const float dl = rsl_f16_a2(blk + 80) * (float)(sc & 15u);
+    const float ml = rsl_f16_a2(blk + 82) * (float)(sc >> 4);
+    device const uint *q = (device const uint *)(blk + 16 + 32 * n + l0);
+    const uint qs = 2u * (uint)j;
+    for (int i = 0; i < 4; ++i) {
+        const uint a = (q[i] >> qs) & 0x03030303u;
+        v[4 * i + 0] = dl * (float)(a & 0xFFu) - ml;
+        v[4 * i + 1] = dl * (float)((a >> 8) & 0xFFu) - ml;
+        v[4 * i + 2] = dl * (float)((a >> 16) & 0xFFu) - ml;
+        v[4 * i + 3] = dl * (float)(a >> 24) - ml;
+    }
+}
+
+static inline void rsl_deq16_iq4_xs(device const uchar *row, int k, thread float *v) {
+    const int kin = k & 255;
+    const int ib = kin >> 5;
+    const uint sh = (uint)((kin & 31) >> 4) * 4u;   // weights 16..31 of a sub-block: high nibbles
+    device const uchar *blk = row + (ulong)(k >> 8) * 136ul;
+    const float dl = rsl_f16_a2(blk) * rsl_iq4xs_ls(blk, ib);
+    device const uint *q = (device const uint *)(blk + 8 + 16 * ib);
+    for (int i = 0; i < 4; ++i) {
+        const uint u = q[i] >> sh;
+        v[4 * i + 0] = dl * RSL_IQ4NL_KV[u & 15u];
+        v[4 * i + 1] = dl * RSL_IQ4NL_KV[(u >> 8) & 15u];
+        v[4 * i + 2] = dl * RSL_IQ4NL_KV[(u >> 16) & 15u];
+        v[4 * i + 3] = dl * RSL_IQ4NL_KV[(u >> 24) & 15u];
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Prefill GEMM: out[n*M + m] = sum_k W[m,k] x[n*K + k], n < N. Grid: (ceil(M/64),
 // ceil(N/32)) threadgroups of 128 threads (4 simdgroups). K % 32 == 0 (every format's
-// block; the K-quants need K % 256 == 0, checked by the .mm). x 16-byte aligned.
+// block; the K-quants and IQ4_XS need K % 256 == 0, checked by the .mm). x 16-byte aligned.
 // Each K step: thread t dequantizes 16 weights (row t/2, half t%2) into sW and loads 8
 // activations (token t/4, part t%4) into sX; simdgroup s multiplies rows 16s..16s+15
 // by all 32 tokens.
 // ---------------------------------------------------------------------------------
+
+// Bytes of a weight row of K.
+template <int F>
+static inline ulong rsl_gemm_rb(int K) {
+    if (F == RSL_MLXF_Q4_K) return (ulong)(K / 256) * 144ul;
+    if (F == RSL_MLXF_Q6_K) return (ulong)(K / 256) * 210ul;
+    if (F == RSL_MLXF_Q8_0) return (ulong)(K / 32) * 34ul;
+    if (F == RSL_MLXF_Q4_0) return (ulong)(K / 32) * 18ul;
+    if (F == RSL_MLXF_Q5_K) return (ulong)(K / 256) * 176ul;
+    if (F == RSL_MLXF_Q3_K) return (ulong)(K / 256) * 110ul;
+    if (F == RSL_MLXF_Q2_K) return (ulong)(K / 256) * 84ul;
+    if (F == RSL_MLXF_IQ4_XS) return (ulong)(K / 256) * 136ul;
+    return (ulong)(K / 32) * (ulong)RSL_B32_BYTES(F);
+}
+
+// 16 weights of a row from column k (a multiple of 16), dequantized, for format F.
+template <int F>
+static inline void rsl_deq16(device const uchar *row, int k, thread float *v) {
+    if (F == RSL_MLXF_Q4_K) rsl_deq16_q4_k(row, k, v);
+    else if (F == RSL_MLXF_Q6_K) rsl_deq16_q6_k(row, k, v);
+    else if (F == RSL_MLXF_Q8_0) rsl_deq16_q8_0(row, k, v);
+    else if (F == RSL_MLXF_Q4_0) rsl_deq16_q4_0(row, k, v);
+    else if (F == RSL_MLXF_Q5_K) rsl_deq16_q5_k(row, k, v);
+    else if (F == RSL_MLXF_Q3_K) rsl_deq16_q3_k(row, k, v);
+    else if (F == RSL_MLXF_Q2_K) rsl_deq16_q2_k(row, k, v);
+    else if (F == RSL_MLXF_IQ4_XS) rsl_deq16_iq4_xs(row, k, v);
+    else rsl_deq16_b32<F>(row, k, v);
+}
 
 template <int F>
 static inline void rsl_gemm_body(
@@ -529,12 +836,7 @@ static inline void rsl_gemm_body(
 {
     const int m0 = (int)tgp.x * GM_BM;
     const int n0 = (int)tgp.y * GM_BN;
-    ulong rb;
-    if (F == RSL_MLXF_Q4_K) rb = (ulong)(K / 256) * 144ul;
-    else if (F == RSL_MLXF_Q6_K) rb = (ulong)(K / 256) * 210ul;
-    else if (F == RSL_MLXF_Q8_0) rb = (ulong)(K / 32) * 34ul;
-    else if (F == RSL_MLXF_Q4_0) rb = (ulong)(K / 32) * 18ul;
-    else rb = (ulong)(K / 32) * (ulong)RSL_B32_BYTES(F);
+    const ulong rb = rsl_gemm_rb<F>(K);
 
     simdgroup_float8x8 acc[2][4];
     for (int i = 0; i < 2; ++i)
@@ -553,11 +855,7 @@ static inline void rsl_gemm_body(
     for (int k0 = 0; k0 < K; k0 += GM_BK) {
         {
             float v[16];
-            if (F == RSL_MLXF_Q4_K) rsl_deq16_q4_k(wrow, k0 + wh, v);
-            else if (F == RSL_MLXF_Q6_K) rsl_deq16_q6_k(wrow, k0 + wh, v);
-            else if (F == RSL_MLXF_Q8_0) rsl_deq16_q8_0(wrow, k0 + wh, v);
-            else if (F == RSL_MLXF_Q4_0) rsl_deq16_q4_0(wrow, k0 + wh, v);
-            else rsl_deq16_b32<F>(wrow, k0 + wh, v);
+            rsl_deq16<F>(wrow, k0 + wh, v);
             // Rows past M read row M-1 (in bounds) and store zeros — a select, not a
             // multiply by 0, which would keep a NaN.
             threadgroup float *dst = sW + wr * GM_LD + wh;
@@ -629,3 +927,138 @@ RSL_MLXF_GEMM(rsl_mlxf_gemm_q5_0, RSL_MLXF_Q5_0)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q5_1, RSL_MLXF_Q5_1)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q4_1, RSL_MLXF_Q4_1)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_iq4_nl, RSL_MLXF_IQ4_NL)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_q5_k, RSL_MLXF_Q5_K)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_q3_k, RSL_MLXF_Q3_K)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_q2_k, RSL_MLXF_Q2_K)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq4_xs, RSL_MLXF_IQ4_XS)
+
+// ---------------------------------------------------------------------------------
+// The 64-token GEMM (the .mm runs it past 32 tokens): a 64-row x 64-token tile, BK 16, four
+// simdgroups each 16 rows x 64 tokens (2 x 8 accumulators). The activations are staged
+// k-major ([k][n]), so the B fragments load untransposed, and the next K step's weights
+// (dequantized) and activations are in registers before this step's MMAs. Each weight is
+// dequantized once per 64 tokens, not 32. Grid (M/64, N/64) of 128 threads: whole tiles only
+// (M % 64 == 0; the tokens past the last whole 64 go to the 32-token kernel).
+// 2 x 8 was the one 16-accumulator shape that ran well on an M4: 4 x 4 (2 x 2 simdgroups of
+// 32 x 32, or 4 x 1 of 32 rows) ran at ~0.55 TFLOPS, unrolled or not, and 2 x 16 at ~0.25.
+// Q4_K 9216x2560 / 2560x9216 at 256 tokens: 2.61 / 2.54 -> 2.94 / 2.84 TFLOPS, Q6_K 2.36 /
+// 2.29 -> 2.74 / 2.68, Q5_K 2.57 / 2.49 -> 2.91 / 2.81. The same bits as the 32-token
+// kernel's arithmetic (f32 tiles); half weight tiles gained 2-3% more, lossy, not taken.
+// ---------------------------------------------------------------------------------
+#define G6_BM 64
+#define G6_BN 64
+#define G6_BK 16
+#define G6_LDW (G6_BK + 8)   // W tile [64][LDW]
+#define G6_LDX (G6_BN + 8)   // X tile [16][LDX], k-major
+
+template <int F>
+static inline void rsl_gemm64_body(
+    device const uchar *w, device const float *x, device float *out,
+    int K, int M, int N, uint2 tgp, uint tid, uint sg,
+    threadgroup float *sW, threadgroup float *sX)
+{
+    const int m0 = (int)tgp.x * G6_BM;
+    const int n0 = (int)tgp.y * G6_BN;
+    const ulong rb = rsl_gemm_rb<F>(K);
+
+    simdgroup_float8x8 acc[2][8];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 8; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    // Threads 0..63 dequantize row tid's 16 weights a step; every thread loads two of the
+    // step's 64 x 4 activation float4s (token e / 4, columns 4 (e % 4)..).
+    const bool deq = tid < 64;
+    const int wm = m0 + (int)tid;
+    device const uchar *wrow = w + (ulong)min(wm, M - 1) * rb;
+    const bool wkeep = wm < M;
+    int xt[2], xp[2];
+    bool xkeep[2];
+    device const float *xrow[2];
+    for (int c = 0; c < 2; ++c) {
+        const int e = (int)tid + 128 * c;
+        xt[c] = e >> 2;
+        xp[c] = (e & 3) * 4;
+        xkeep[c] = n0 + xt[c] < N;
+        xrow[c] = x + (ulong)min(n0 + xt[c], N - 1) * (ulong)K;
+    }
+    float wv[16];
+    float4 xv[2];
+    if (deq) rsl_deq16<F>(wrow, 0, wv);
+    for (int c = 0; c < 2; ++c) xv[c] = *(device const float4 *)(xrow[c] + xp[c]);
+
+    for (int k0 = 0; k0 < K; k0 += G6_BK) {
+        if (deq) {
+            // Rows past M read row M-1 and store zeros (a select: a multiply would keep a NaN).
+            threadgroup float *dst = sW + (int)tid * G6_LDW;
+            for (int j = 0; j < 16; ++j) dst[j] = wkeep ? wv[j] : 0.0f;
+        }
+        for (int c = 0; c < 2; ++c) {
+            const float4 v = xkeep[c] ? xv[c] : float4(0.0f);
+            threadgroup float *d = sX + xp[c] * G6_LDX + xt[c];
+            d[0] = v.x;
+            d[G6_LDX] = v.y;
+            d[2 * G6_LDX] = v.z;
+            d[3 * G6_LDX] = v.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + G6_BK < K) {
+            if (deq) rsl_deq16<F>(wrow, k0 + G6_BK, wv);
+            for (int c = 0; c < 2; ++c)
+                xv[c] = *(device const float4 *)(xrow[c] + k0 + G6_BK + xp[c]);
+        }
+        for (int kk = 0; kk < G6_BK; kk += 8) {
+            simdgroup_float8x8 a[2], b[8];
+            for (int i = 0; i < 2; ++i)
+                simdgroup_load(a[i], sW + ((int)sg * 16 + i * 8) * G6_LDW + kk, G6_LDW);
+            for (int j = 0; j < 8; ++j) simdgroup_load(b[j], sX + kk * G6_LDX + j * 8, G6_LDX);
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Each accumulator (8 rows x 8 tokens) is the transpose of an [n][m] block of `out`,
+    // stored straight from the fragment. FULL TILES ONLY: the .mm runs this kernel over the
+    // whole 64 x 64 tiles and the 32-token kernel over the rest. Any edge path here (an
+    // 8 x 8 threadgroup scratch, a per-lane bounded store through thread_elements, even a
+    // `continue` for blocks past M / N) dropped the main loop from 2.9 to ~2.1 TFLOPS on an
+    // M4 though it never ran: the compiler stops keeping the 16 accumulators in registers.
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 8; ++j) {
+            const int m = m0 + (int)sg * 16 + i * 8;
+            const int n = n0 + j * 8;
+            if (m + 8 <= M && n + 8 <= N)
+                simdgroup_store(acc[i][j], out + (ulong)n * (ulong)M + (ulong)m, (ulong)M,
+                                ulong2(0, 0), true);
+        }
+}
+
+#define RSL_MLXF_GEMM64(NAME, F)                                                       \
+kernel void NAME(                                                                      \
+    device const uchar *w   [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *out [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    constant int &N         [[buffer(5)]],                                             \
+    uint2 tgp               [[threadgroup_position_in_grid]],                          \
+    uint tid                [[thread_index_in_threadgroup]],                           \
+    uint sg                 [[simdgroup_index_in_threadgroup]])                        \
+{                                                                                      \
+    threadgroup float sW[G6_BM * G6_LDW];                                              \
+    threadgroup float sX[G6_BK * G6_LDX];                                              \
+    rsl_gemm64_body<F>(w, x, out, K, M, N, tgp, tid, sg, sW, sX);                      \
+}
+
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q4_k, RSL_MLXF_Q4_K)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q6_k, RSL_MLXF_Q6_K)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q8_0, RSL_MLXF_Q8_0)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q4_0, RSL_MLXF_Q4_0)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q5_0, RSL_MLXF_Q5_0)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q5_1, RSL_MLXF_Q5_1)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q4_1, RSL_MLXF_Q4_1)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq4_nl, RSL_MLXF_IQ4_NL)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q5_k, RSL_MLXF_Q5_K)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q3_k, RSL_MLXF_Q3_K)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q2_k, RSL_MLXF_Q2_K)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq4_xs, RSL_MLXF_IQ4_XS)

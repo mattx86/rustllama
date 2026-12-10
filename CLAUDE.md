@@ -202,8 +202,16 @@ RAM and OOMs the new run. (This does **not** apply before a *build*; killing
   names as one-line wrappers. A kernel added to one backend goes in the macro list, so
   the other must have it too. SYCL keeps its own USM context (a different API shape).
 - VRAM-fit placement (`rustllama-engine/src/placement_auto.rs`,
-  `auto_n_gpu_layers`) budgets **CUDA-first** (mirrors dispatch), else SYCL,
-  else all-CPU.
+  `auto_n_gpu_layers`) budgets **CUDA-first** (mirrors dispatch), else Metal, else SYCL,
+  else all-CPU. Once `tune` has banked per-device decode perf, the HEAT planner
+  (`multi_gpu::plan_heat_placement` / `build_tiers`) places instead, one tier per measured
+  device: CUDA, Metal (`mlx_gpu_key`, the unified pool as its budget), the active SYCL device
+  — only where a SYCL device enumerates (`first_enabled_sycl_device_index` answers `Some(0)`
+  with none, and the stub build's `device_info(0)` succeeds with zeros) — and the CPU. A Mac
+  had banked its Metal decode as `sycl:0000::0MiB` (`measurement::active_gpu_slug` knew no
+  Metal), the planner built a 0-byte GPU tier from it, and after its first-load autotune
+  EVERY model there ran on the CPU (Qwen3-4B pp512 1.66 -> 3.02 s, decode 35 -> 27 tok/s).
+  `tune --all` re-measures per-device perf where the cache lacks the active GPU's own key.
 - Prefer-L0-over-OpenCL is only a **backend-view collapse** for enumeration; it
   is NOT a device preference — placement chooses the device.
 - Devices are fingerprinted by **driver-invariant UUID** (SYCL
@@ -648,8 +656,13 @@ commands in the chat REPL/TUI mirror this verb set):
   output gate; projections through the base / fast block-format matvecs and GEMMs. Gate:
   `hyb:dev_mlx` (`doctor --metal-parity`: the same CPU reference as `hyb:dev_sycl`, one
   backend-generic check, `hyb_kernel_check`, which grades both backends' attention kernels
-  too); `RUSTLLAMA_HYBRID_DEVICE=0|1`. Its kernels pass `hyb:dev_mlx` on an Apple M4 (the
-  delta rule 256 rows x 32 heads ~1.4 ms); not yet run on a real hybrid model.
+  too); `RUSTLLAMA_HYBRID_DEVICE=0|1`. A decode row's attention runs the split-KV flash
+  decode of the dense blocks (`mlx_encode_flash_decode_f32`, ~64 positions a split, its f16
+  form; head widths 64 / 128 / 256, group <= 8) — the per-(row, head) kernel a lane a key
+  slowed with depth. Qwen3.5-4B Q4_K_S on an Apple M4 (`--no-head`): pp512 3098 ms (the
+  base GEMMs for its Q5_K tensors) -> 1481 (llama.cpp 1288); decode at depth 512 24.3 ->
+  29.9 tok/s, flat with depth (llama.cpp 32.7; 33.05 at tg64); greedy text = the host
+  forward's.
   A `SeqModel` request continues the last request's live state where its tokens are a
   prefix of the prompt, or cuts it back to the common prefix where the model can drop
   positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
@@ -2543,13 +2556,28 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   library still ships and every fast probe SKIPs). Q4_K / Q6_K / Q8_0 / Q4_0 and the other
   32-weight-block formats Q5_0 / Q5_1 / Q4_1 / IQ4_NL (one templated lane and dequant,
   `rsl_mv_b32<F>` / `rsl_deq16_b32<F>`; the fifth bits spread into each byte by one
-  multiply, IQ4_NL's codebook a constant table): the DECODE
+  multiply, IQ4_NL's codebook a constant table), and Q5_K / Q3_K / Q2_K / IQ4_XS (Q5_K on
+  Q4_K's lanes, each lane OR-ing its fifth bits in from qh; Q3_K / Q2_K on Q6_K's lane map,
+  Q3_K's hmask bit into bit 2 of each byte and its -4 through the activation sums; IQ4_XS a
+  lane a 32-weight sub-block through IQ4_NL's codebook): the DECODE
   matvec in the CUDA MMVQ layout (two simdgroups x two rows a 64-thread threadgroup; K-quants
   8 lanes a super-block, 32 weights a lane; Q8_0 / Q4_0 4 lanes a block; the offset /
   minimum terms through the activation sums; `simd_sum` a row) — the base kernels were a
   thread a row — and the PREFILL GEMM on `simdgroup_float8x8` (a 64-row x 32-token tile,
   BK 32, four simdgroups of 16 rows x 32 tokens, weights dequantized to f32 threadgroup
-  tiles). The decode block (`rsl_mlx_decode_attn_block_f32`) takes them too
+  tiles; from 64 tokens a 64 x 64 tile, `rsl_mlxf_gemm64_*`: BK 16, four simdgroups of 16
+  rows x 64 tokens, the activations staged k-major so the B fragments load untransposed,
+  the next step's dequantized weights and activations in registers before this step's
+  MMAs — each weight dequantized once per 64 tokens. It takes WHOLE tiles only (M % 64 ==
+  0): the tokens past the last whole 64 run on the 32-token kernel as a GEMM of their own,
+  x and out advanced (`mlxf_gemm_plan` / `mlxf_enc_gemm`); `RUSTLLAMA_MLX_GEMM64=0` the
+  32-token kernel alone. Same arithmetic. Q4_K 9216x2560 at 256 tokens 2.61 -> 2.87 TFLOPS;
+  pp512 Qwen3-4B Q4_K_M 1637 -> 1482 ms, Qwen3.5-4B Q4_K_S 1617 -> 1481 (llama.cpp 1215 /
+  1288). **GOTCHA (Metal compiler, M4):** of the 16-accumulator shapes only 2 x 8 a
+  simdgroup ran well (4 x 4 ~0.55 TFLOPS, 2 x 16 ~0.25), and ANY edge path in its store — an
+  8 x 8 threadgroup scratch with simdgroup barriers, per-lane bounded stores through
+  `thread_elements`, even a `continue` past M / N — took the main loop from 2.9 to ~2.1
+  TFLOPS though it never ran; hence the whole tiles. The decode block (`rsl_mlx_decode_attn_block_f32`) takes them too
   (`mlx_block_mv`); its probe runs every case on both. Weight offsets must be 4- (Q4_K) or
   2-byte aligned, x 16-byte; else the base kernel runs. The decode block takes every GGUF
   block format the base matvec library has (codes 0..18, `mlx_block_weight_kind`), q/k/v
@@ -2565,15 +2593,18 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   the GEMMs 7-27x (2.0-2.3 TFLOPS at 2048x4096x512); the base Q8_0 / Q4_0 matvecs already
   stream ~105 GB/s (of ~120), their fast ones 0.97x / 0.88x and off. The 32-weight formats'
   GEMMs 8.8-10.7x the base kernel (2048x2048 at 128 tokens ~0.44 ms each); their decode
-  matvecs Q5_0 1.08x, Q5_1 1.07x, IQ4_NL 1.45x, Q4_1 0.89x (off). A Q4_K_M model keeps the
+  matvecs Q5_0 1.08x, Q5_1 1.07x, IQ4_NL 1.45x, Q4_1 0.89x (off). Q5_K / Q3_K / Q2_K /
+  IQ4_XS: decode 5.0x / 5.5x / 6.2x / 6.2x, GEMMs 21-23x (2048x2048 at 128 tokens 0.44-0.50
+  ms) — they had run the base kernels, and a Q4_K_S / Q4_K_M model's Q5_K tensors with them
+  (Qwen3.5-4B Q4_K_S: every ssm_out, attn_v and some ffn_down). A Q4_K_M model keeps the
   tensors whose K is not a multiple of 256 in Q5_0 (Gemma 3 1B's 1152: q / k / v / gate /
   up), which had run the base GEMM — a thread a row, every weight read once a token. TRIED AND REMOVED: a
-  64-token GEMM tile — 4 simdgroups as 2 x 2 of 32 rows x 32 tokens, 16 MMAs for 8 fragment
-  loads — at ~550 GFLOPS whether its weight tile was f32, half widened to f32 fragments
-  (`thread_elements`), or half times f32 fragments (mixed-type MMA), against 2.2 TFLOPS of
-  the 32-token kernel; half x half (activations rounded too) was 13% faster but saturated
-  an FFN input (LLM outlier channels pass half's range: the prefill-block probe's cos
-  -0.62).
+  64-token GEMM tile as 2 x 2 simdgroups of 32 rows x 32 tokens (16 MMAs for 8 fragment
+  loads) — ~550 GFLOPS whether its weight tile was f32, half widened to f32 fragments
+  (`thread_elements`), or half times f32 fragments (mixed-type MMA); half weight tiles in
+  the 64 x 64 kernel, +2-3% (lossy); half x half (activations rounded too), 13% faster but
+  it saturated an FFN input (LLM outlier channels pass half's range: the prefill-block
+  probe's cos -0.62).
 - **Metal device-resident blocks** (`rsl_mlx.mm`). DECODE CHAIN: consecutive dense layers'
   decode blocks encode without a wait, the residual in the stream's chain buffer, and
   `mlx_decode_chain_drain` waits once a token (like the SYCL chain);

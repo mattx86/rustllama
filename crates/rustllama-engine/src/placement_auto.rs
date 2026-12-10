@@ -256,7 +256,7 @@ pub fn auto_n_gpu_layers(
 ///
 /// `fallback_device_index` is the planner's SYCL device index, used only
 /// when the active-device selector yields nothing.
-fn host_has_dedicated_vram(fallback_device_index: u32) -> bool {
+pub(crate) fn host_has_dedicated_vram(fallback_device_index: u32) -> bool {
     if rustllama_models::accel::cuda_active() {
         return true;
     }
