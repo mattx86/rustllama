@@ -976,11 +976,7 @@ impl PagedBatchEngine {
             }
         }
         let model = Arc::new(model);
-        let model_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "rustllama-paged-batch".into());
+        let model_id = rustllama_tuner::model_key(path);
 
         // Spawn the driver thread. Owns its own clones of the
         // model + shared store + tokenizer; receives requests via

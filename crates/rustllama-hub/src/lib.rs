@@ -103,6 +103,34 @@ pub async fn hf_gguf_files(repo_id: &str) -> Result<Vec<HfFile>> {
     Ok(out)
 }
 
+/// The files of a repo that make a Hugging Face / mlx-community model DIRECTORY
+/// (`model pull owner/repo`): the safetensors shards and their index, `config.json`,
+/// the tokenizer files, the chat template and `generation_config.json`. Top-level
+/// files only (a GGUF repo's subfolders are other quants).
+pub fn model_dir_files(repo_files: &[HfFile]) -> Vec<String> {
+    repo_files
+        .iter()
+        .map(|f| f.rfilename.as_str())
+        .filter(|p| !p.contains('/'))
+        .filter(|p| {
+            let lc = p.to_ascii_lowercase();
+            lc.ends_with(".safetensors")
+                || lc.ends_with(".safetensors.index.json")
+                || matches!(
+                    lc.as_str(),
+                    "config.json"
+                        | "tokenizer.json"
+                        | "tokenizer_config.json"
+                        | "generation_config.json"
+                        | "special_tokens_map.json"
+                        | "chat_template.jinja"
+                        | "chat_template.json"
+                )
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// Given the main GGUF filename just pulled and the repo's full file list,
 /// return the repo-relative paths of COMPANION files worth fetching alongside
 /// it so the model is actually complete on disk — the single GGUF alone
@@ -316,6 +344,20 @@ pub fn resolve_model_spec(spec: &str, cache_dir: &Path) -> Option<PathBuf> {
             return Some(path);
         }
     }
+    // 2b. `owner/repo` alone: the model DIRECTORY `model pull owner/repo` writes.
+    if let Some((owner, repo)) = spec.split_once('/').filter(|(o, r)| {
+        !o.is_empty() && !r.is_empty() && !r.contains(['/', ':']) && !o.contains(':')
+    }) {
+        let dir = HubRef {
+            owner: owner.into(),
+            repo: repo.into(),
+            filename: String::new(),
+        }
+        .local_path(cache_dir);
+        if is_mlx_dir_shallow(&dir) {
+            return Some(dir);
+        }
+    }
     // 3a. A locally-dropped GGUF at the cache root (`<cache>/<id>.gguf`) —
     //     `list_cached` only walks the depth-2 hub layout, so check this first.
     let direct = cache_dir.join(format!("{spec}.gguf"));
@@ -448,8 +490,9 @@ fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
 
 /// Cheap MLX-directory probe used by discovery (no dependency on
 /// rustllama-safetensors, so the hub crate stays toolchain-free): does `dir`
-/// hold a `config.json` carrying a `quantization` block AND at least one
-/// `*.safetensors` shard? That's the mlx-lm / mlx-community marker. The
+/// hold a `config.json` carrying a `quantization` block (or, unquantized, a
+/// `model_type` beside a `tokenizer.json`) AND at least one `*.safetensors` shard?
+/// That is the mlx-lm / mlx-community / Hugging Face checkpoint marker. The
 /// engine's `load_auto` re-checks with the stricter `.scales`/`.biases`
 /// discriminator before committing to the MLX load path, so this only needs
 /// to be a fast, permissive filter for the listing. Any IO / parse error is
@@ -461,11 +504,17 @@ fn is_mlx_dir_shallow(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
         return false;
     };
-    let has_quant = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("quantization").map(|q| q.is_object()))
-        .unwrap_or(false);
-    if !has_quant {
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let has_quant = cfg.get("quantization").is_some_and(|q| q.is_object());
+    // An unquantized Hugging Face checkpoint (mlx-community's bf16 uploads, a plain
+    // HF download) opens as a GGUF too: a `model_type`, a `tokenizer.json`, and no
+    // other quantizer's `quantization_config`.
+    let hf_plain = cfg.get("model_type").is_some_and(|t| t.is_string())
+        && cfg.get("quantization_config").is_none()
+        && dir.join("tokenizer.json").is_file();
+    if !has_quant && !hf_plain {
         return false;
     }
     std::fs::read_dir(dir)

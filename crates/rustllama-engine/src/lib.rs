@@ -495,6 +495,11 @@ pub fn recommended_sampling(arch: &str, model_path: &std::path::Path) -> Option<
 /// recipe on purpose, where the files carry the thinking one. `None` when the file
 /// records none of them (or `model_path` is not a GGUF).
 pub fn recommended_sampling_from_gguf(model_path: &std::path::Path) -> Option<SamplingParams> {
+    // A model directory has no `general.sampling.*` (its generation_config.json is
+    // the tier above), and opening one again would re-read its tokenizer.
+    if model_path.is_dir() {
+        return None;
+    }
     let g = rustllama_gguf::Gguf::open(model_path).ok()?;
     let num = |k: &str| match g.metadata_get(&format!("general.sampling.{k}"))? {
         rustllama_gguf::MetadataValue::F32(v) => Some(*v),
@@ -643,7 +648,12 @@ pub fn recommended_sampling_for_arch(arch: &str) -> Option<SamplingParams> {
 pub fn recommended_sampling_from_generation_config(
     model_path: &std::path::Path,
 ) -> Option<SamplingParams> {
-    let dir = model_path.parent()?;
+    // Beside a model file, or inside a model directory.
+    let dir = if model_path.is_dir() {
+        model_path
+    } else {
+        model_path.parent()?
+    };
     let text = std::fs::read_to_string(dir.join("generation_config.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     sampling_from_generation_config_value(&value)

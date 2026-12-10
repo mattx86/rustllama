@@ -114,6 +114,12 @@ impl Tokenizer {
     /// This avoids depending on internals of the `tokenizers` crate and
     /// gives us robust GPT2 byte-level behavior for free.
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
+        // A model that carries its Hugging Face `tokenizer.json` (a safetensors / MLX
+        // directory opened as a GGUF; the GGUF spec's `tokenizer.huggingface.json`):
+        // that tokenizer as written, not one re-assembled from the vocabulary.
+        if let Some(json) = read_string_opt(gguf, "tokenizer.huggingface.json") {
+            return Self::from_hf_json(gguf, &json);
+        }
         let model = read_string(gguf, "tokenizer.ggml.model")?;
         let tokens = read_string_array(gguf, "tokenizer.ggml.tokens")?;
 
@@ -199,6 +205,57 @@ impl Tokenizer {
             add_bos,
             add_eos,
             chat_template,
+            byte_level_streaming,
+            extra_eog,
+        })
+    }
+
+    /// A Hugging Face `tokenizer.json`, with the special ids, BOS / EOS flags and chat
+    /// template from the GGUF's `tokenizer.*` keys. Its post-processor is dropped (BERT's
+    /// WordPiece keeps its `[CLS] … [SEP]`): a Llama 3 `TemplateProcessing` adds BOS to
+    /// every encode, a second one where the rendered chat prompt already starts with it —
+    /// [`Self::encode`] adds BOS itself from `tokenizer.ggml.add_bos_token`, only where
+    /// the text does not.
+    fn from_hf_json(gguf: &Gguf, json: &str) -> Result<Self> {
+        let mut v: Value =
+            serde_json::from_str(json).map_err(|e| TokenizerError::Load(e.to_string()))?;
+        let kind = v
+            .get("model")
+            .and_then(|m| m.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        if kind != "WordPiece" {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("post_processor".into(), Value::Null);
+            }
+        }
+        // The split-at-`<|` streaming encode equals one encode for byte-level BPE that
+        // injects no prefix space per segment.
+        let pre = v
+            .get("pre_tokenizer")
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let byte_level_streaming = kind == "BPE"
+            && pre.contains("\"ByteLevel\"")
+            && !pre.contains("\"add_prefix_space\":true");
+        let bytes = serde_json::to_vec(&v).map_err(|e| TokenizerError::Load(e.to_string()))?;
+        let inner =
+            HfTokenizer::from_bytes(bytes).map_err(|e| TokenizerError::Load(e.to_string()))?;
+        let vocab = inner.get_vocab_size(true);
+        let extra_eog = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
+            .iter()
+            .filter_map(|k| read_u32_opt(gguf, k))
+            .filter(|&id| (id as usize) < vocab)
+            .collect();
+        Ok(Self {
+            inner,
+            bos_token_id: read_u32_opt(gguf, "tokenizer.ggml.bos_token_id"),
+            eos_token_id: read_u32_opt(gguf, "tokenizer.ggml.eos_token_id"),
+            add_bos: read_bool_opt(gguf, "tokenizer.ggml.add_bos_token").unwrap_or(false),
+            add_eos: read_bool_opt(gguf, "tokenizer.ggml.add_eos_token").unwrap_or(false),
+            chat_template: read_string_opt(gguf, "tokenizer.chat_template")
+                .or_else(|| read_string_opt(gguf, "tokenizer.ggml.chat_template")),
             byte_level_streaming,
             extra_eog,
         })

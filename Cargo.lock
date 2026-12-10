@@ -4191,6 +4191,7 @@ dependencies = [
  "half",
  "memmap2",
  "rayon",
+ "serde_json",
  "thiserror 1.0.69",
  "tracing",
 ]

@@ -278,6 +278,29 @@ pub async fn tags(State(state): State<AppState>) -> Json<TagsOut> {
                         .and_then(|m| m.modified())
                         .map(rfc3339_utc)
                         .unwrap_or_else(|_| now_rfc3339());
+                    // The family and quantization off config.json (cheap: the
+                    // tokenizer is not read): `model_type`, MLX's `quantization`.
+                    let cfg: Option<serde_json::Value> =
+                        std::fs::read_to_string(entry.path.join("config.json"))
+                            .ok()
+                            .and_then(|t| serde_json::from_str(&t).ok());
+                    let family = cfg
+                        .as_ref()
+                        .and_then(|c| c.get("model_type")?.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "mlx".into());
+                    let quant = cfg
+                        .as_ref()
+                        .and_then(|c| c.get("quantization"))
+                        .map_or_else(
+                            || "unquantized".to_string(),
+                            |q| match (q.get("bits").and_then(|b| b.as_u64()), q.get("mode")) {
+                                (_, Some(m)) if m.as_str().is_some_and(|m| m != "affine") => {
+                                    m.as_str().unwrap_or("mlx").to_string()
+                                }
+                                (Some(b), _) => format!("mlx-{b}bit"),
+                                _ => "mlx".to_string(),
+                            },
+                        );
                     models.push(TagModel {
                         name: name.clone(),
                         model: name,
@@ -287,10 +310,10 @@ pub async fn tags(State(state): State<AppState>) -> Json<TagsOut> {
                         details: TagDetails {
                             parent_model: "",
                             format: "mlx",
-                            family: "mlx".into(),
-                            families: vec!["mlx".into()],
+                            family: family.clone(),
+                            families: vec![family],
                             parameter_size: "unknown".into(),
-                            quantization_level: "mlx".into(),
+                            quantization_level: quant,
                         },
                     });
                     continue;
@@ -2745,6 +2768,17 @@ pub async fn delete_model(
                         }
                         break;
                     }
+                }
+            }
+        }
+        // A model DIRECTORY (safetensors / MLX), named as the model list names it.
+        if !removed_from_cache {
+            if let Ok(models) = rustllama_hub::list_cached_models(&cache) {
+                if let Some(m) = models.into_iter().find(|m| m.is_dir && m.name == target) {
+                    for f in rustllama_gguf::model_files(&m.path) {
+                        removed_from_cache |= std::fs::remove_file(&f).is_ok();
+                    }
+                    let _ = std::fs::remove_dir(&m.path);
                 }
             }
         }
