@@ -2550,21 +2550,28 @@ static id<MTLComputePipelineState> mlx_block_fast_pso(id<MTLDevice> dev, int cod
     return (pso != nil && pso.maxTotalThreadsPerThreadgroup >= 64) ? pso : nil;
 }
 
-// Whether mlx_enc_mm's GEMM of a `code` weight over (M, N) would read a bf16 copy of its
-// input (the 64-token bf16-tile kernel, BX on and built): where it would, the producer of that
-// input writes the copy too.
-static bool mlx_bx_wants(id<MTLDevice> dev, int code, int M, int N) {
+// Whether mlx_enc_mm runs a `code` weight's N-token product (N > 1) on the fast GEMM: its mask
+// bit on, K and the offsets as its loads need. `fmt` = mlxf_fmt_of(code).
+static bool mlx_mm_fast_gemm_ok(int fmt, int K, size_t ow, size_t ox, size_t oy) {
+    return fmt >= 0 && ((g_mlxf_mask.load() >> (kMlxfGemmBit + fmt)) & 1) != 0
+           && (K % mlxf_k_align(fmt)) == 0 && (ow % mlxf_w_align(fmt)) == 0 && (ox % 16) == 0
+           && (oy % 4) == 0;
+}
+
+// How many leading tokens of mlx_enc_mm's product of a `code` weight (at offset ow) over x
+// [N][K] at ox read ONLY a bf16 copy of x (the 64-token bf16-tile kernel with BX on and built,
+// given a copy): 0 where none does. Where it is > 0 the producer of x writes the copy, and where
+// every GEMM of a group reads it for its 64-token region the producer skips those f32 rows.
+static int mlx_mm_bx_tokens(id<MTLDevice> dev, int code, size_t ow, size_t ox, size_t oy, int M,
+                            int K, int N) {
+    if (N <= 1 || !mlxf_bx_on()) return 0;
+    int align = 0;
+    if (mlx_block_matvec_kernel(code, &align) == nil || align <= 0 || (K % align) != 0) return 0;
     const int fmt = mlxf_fmt_of(code);
-    if (!mlxf_bx_on() || fmt < 0 || N < 64 || (M % 64) != 0 || !mlxf_gemm64_on()) return false;
-    if (((g_mlxf_mask.load() >> (kMlxfGemmBit + fmt)) & 1) == 0
-        || ((g_mlxf_bf16_mask.load() >> fmt) & 1) == 0)
-        return false;
-    NSString *n32 = mlxf_name(fmt, true);
-    if (n32 == nil) return false;
-    id<MTLComputePipelineState> p = mlxf_pipeline(
-        dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
-                                            withString:@"rsl_mlxf_gemm64x_"]);
-    return p != nil && p.maxTotalThreadsPerThreadgroup >= 128;
+    if (!mlx_mm_fast_gemm_ok(fmt, K, ow, ox, oy)) return 0;
+    MlxfGemmPlan plan;
+    if (!mlxf_gemm_plan(dev, fmt, M, N, &plan, true)) return 0;
+    return plan.xh ? plan.n64 : 0;
 }
 
 // Encode y[N][M] = W x into `enc` — W a block-format weight (rsl_formats.h `code`) at (bw,
@@ -2595,9 +2602,7 @@ static bool mlx_enc_mm(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev, int 
             tpg = 64;
             bind_n = false;
         }
-    } else if (fmt >= 0 && ((g_mlxf_mask.load() >> (kMlxfGemmBit + fmt)) & 1) != 0
-               && (K % mlxf_k_align(fmt)) == 0 && (ow % mlxf_w_align(fmt)) == 0
-               && (ox % 16) == 0 && (oy % 4) == 0) {
+    } else if (mlx_mm_fast_gemm_ok(fmt, K, ow, ox, oy)) {
         MlxfGemmPlan plan;
         if (mlxf_gemm_plan(dev, fmt, M, N, &plan, bxh != nil && (oxh % 16) == 0)) {
             mlxf_enc_gemm(enc, plan, bw, ow, bx, ox, by, oy, M, K, N, bxh, oxh);
@@ -4538,19 +4543,28 @@ extern "C" int rsl_mlx_prefill_block_f32(
             return 0;  // error already latched
         }
         // BX: the norm / activation launch feeding a GEMM group also writes its output as
-        // bf16 where a GEMM of the group reads that (mlx_bx_wants), into `pf_slab_h`. Not
-        // after the sandwich's attention norm (no bf16 form of that launch).
+        // bf16 where a GEMM of the group reads that (mlx_mm_bx_tokens), into `pf_slab_h` —
+        // and its f32 output only past the tokens EVERY GEMM of the group reads as bf16
+        // (`*_f32`: a row / element index). Not after the sandwich's attention norm (no bf16
+        // form of that launch).
+        auto Bo = [](size_t off) { return off * sizeof(float); };
+        const int bxq = mlx_mm_bx_tokens(dev, kq, owq, Bo(off_hnorm), Bo(off_q), (int)d_q, d_model, n_new);
+        const int bxk = mlx_mm_bx_tokens(dev, kk, owk, Bo(off_hnorm), Bo(off_k), (int)d_kv, d_model, n_new);
+        const int bxv = mlx_mm_bx_tokens(dev, kv_kind, owv, Bo(off_hnorm), Bo(off_v), (int)d_kv, d_model, n_new);
+        const int bxg = attn_only ? 0 : mlx_mm_bx_tokens(dev, kg, owg, Bo(off_hn2), Bo(off_gate), d_ff, d_model, n_new);
+        const int bxu = attn_only ? 0 : mlx_mm_bx_tokens(dev, ku, owu, Bo(off_hn2), Bo(off_up), d_ff, d_model, n_new);
+        const int bxd = attn_only ? 0 : mlx_mm_bx_tokens(dev, kd, owd, Bo(off_gate), Bo(off_o), d_model, d_ff, n_new);
         id<MTLComputePipelineState> pso_rms4x = nil, pso_add4x = nil, pso_actx = nil;
-        if (mlx_bx_wants(dev, kq, (int)d_q, n_new) || mlx_bx_wants(dev, kk, (int)d_kv, n_new)
-            || mlx_bx_wants(dev, kv_kind, (int)d_kv, n_new))
-            pso_rms4x = mlxf_pipeline(dev, @"rsl_mlxf_rmsnorm_bx");
-        if (!attn_only && !post_attn_norm
-            && (mlx_bx_wants(dev, kg, d_ff, n_new) || mlx_bx_wants(dev, ku, d_ff, n_new)))
+        if (bxq > 0 || bxk > 0 || bxv > 0) pso_rms4x = mlxf_pipeline(dev, @"rsl_mlxf_rmsnorm_bx");
+        if (!attn_only && !post_attn_norm && (bxg > 0 || bxu > 0))
             pso_add4x = mlxf_pipeline(dev, @"rsl_mlxf_add_rmsnorm_bx");
-        if (!attn_only && mlx_bx_wants(dev, kd, d_model, n_new))
+        if (bxd > 0)
             pso_actx = mlxf_pipeline(
                 dev, (act & 1) ? @"rsl_mlxf_gelu_mul_bx" : @"rsl_mlxf_silu_mul_bx");
         const bool bx_any = pso_rms4x != nil || pso_add4x != nil || pso_actx != nil;
+        const int rms_f32 = std::min(bxq, std::min(bxk, bxv));
+        const int add_f32 = std::min(bxg, bxu);
+        const int act_f32 = (int)((size_t)bxd * dff);  // <= cnt below
         // The slab is rewritten below: an FFN input kept in it is gone. Pending command
         // buffers (a MoE call's, chained blocks') are settled first where the host is about
         // to write what they touch: the residual, copied in. The slab itself is only
@@ -4651,7 +4665,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
             [enc setBuffer:slab offset:B(off_hnorm) atIndex:2];
             [enc setBytes:&dm length:sizeof(int) atIndex:3];
             [enc setBytes:&eps length:sizeof(float) atIndex:4];
-            if (pso_rms4x != nil) [enc setBuffer:slabh offset:0 atIndex:5];
+            if (pso_rms4x != nil) {
+                [enc setBuffer:slabh offset:0 atIndex:5];
+                [enc setBytes:&rms_f32 length:sizeof(int) atIndex:6];
+            }
             [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tpg(p), 1, 1)];
         }
@@ -4731,7 +4748,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
             [enc setBuffer:slab offset:B(off_hn2) atIndex:3];
             [enc setBytes:&dm length:sizeof(int) atIndex:4];
             [enc setBytes:&eps length:sizeof(float) atIndex:5];
-            if (pso_add4x != nil) [enc setBuffer:slabh offset:0 atIndex:6];
+            if (pso_add4x != nil) {
+                [enc setBuffer:slabh offset:0 atIndex:6];
+                [enc setBytes:&add_f32 length:sizeof(int) atIndex:7];
+            }
             [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tpg(p), 1, 1)];
         }
@@ -4757,7 +4777,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
                 [enc setBuffer:slab offset:B(off_up) atIndex:1];
                 [enc setBuffer:slab offset:B(off_gate) atIndex:2];
                 [enc setBytes:&cnt length:sizeof(int) atIndex:3];
-                if (pso_actx != nil) [enc setBuffer:slabh offset:0 atIndex:4];
+                if (pso_actx != nil) {
+                    [enc setBuffer:slabh offset:0 atIndex:4];
+                    [enc setBytes:&act_f32 length:sizeof(int) atIndex:5];
+                }
                 flat(p, (size_t)cnt);
             }
             bar();

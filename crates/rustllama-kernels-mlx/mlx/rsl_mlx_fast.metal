@@ -1819,7 +1819,9 @@ RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma8, RSL_MLXF_MA8)
 // The producers: the base library's rsl_mlx_rmsnorm_v4_f32_kernel /
 // rsl_mlx_add_rmsnorm_v4_f32_kernel / rsl_mlx_silu_mul_f32_kernel / rsl_mlx_gelu_mul_f32_kernel
 // with the same arithmetic (the f32 output is theirs) plus the bf16 copy `yb`. The tail past
-// the last whole 64 tokens still reads the f32 rows (the 32-token kernel).
+// the last whole 64 tokens still reads the f32 rows (the 32-token kernel): the f32 output is
+// stored only from row (element) `f32_from` on — 0 where some GEMM of the group reads f32
+// rows of the 64-token region too. The residual sum of the add + RMSNorm is always stored.
 static inline float rsl_bx_tg_sum(float v, threadgroup float *part, uint sg, uint lane, uint tpg) {
     v = simd_sum(v);
     if (lane == 0) part[sg] = v;
@@ -1835,6 +1837,7 @@ kernel void rsl_mlxf_rmsnorm_bx(
     constant int   &d       [[buffer(3)]],
     constant float &eps     [[buffer(4)]],
     device       bfloat4 *yb [[buffer(5)]],
+    constant int   &f32_from [[buffer(6)]],
     uint row                [[threadgroup_position_in_grid]],
     uint tid                [[thread_position_in_threadgroup]],
     uint tpg                [[threads_per_threadgroup]],
@@ -1843,6 +1846,7 @@ kernel void rsl_mlxf_rmsnorm_bx(
 {
     threadgroup float part[32];
     const int n4 = d / 4;
+    const bool f32 = (int)row >= f32_from;
     x += (ulong)row * (ulong)n4;
     y += (ulong)row * (ulong)n4;
     yb += (ulong)row * (ulong)n4;
@@ -1854,7 +1858,7 @@ kernel void rsl_mlxf_rmsnorm_bx(
     const float scale = rsqrt(rsl_bx_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
     for (int i = (int)tid; i < n4; i += (int)tpg) {
         const float4 v = x[i] * scale * w[i];
-        y[i] = v;
+        if (f32) y[i] = v;
         yb[i] = bfloat4(v);
     }
 }
@@ -1867,6 +1871,7 @@ kernel void rsl_mlxf_add_rmsnorm_bx(
     constant int   &d           [[buffer(4)]],
     constant float &eps         [[buffer(5)]],
     device       bfloat4 *yb    [[buffer(6)]],
+    constant int   &f32_from    [[buffer(7)]],
     uint row                    [[threadgroup_position_in_grid]],
     uint tid                    [[thread_position_in_threadgroup]],
     uint tpg                    [[threads_per_threadgroup]],
@@ -1875,6 +1880,7 @@ kernel void rsl_mlxf_add_rmsnorm_bx(
 {
     threadgroup float part[32];
     const int n4 = d / 4;
+    const bool f32 = (int)row >= f32_from;
     hidden += (ulong)row * (ulong)n4;
     branch += (ulong)row * (ulong)n4;
     y_norm += (ulong)row * (ulong)n4;
@@ -1888,7 +1894,7 @@ kernel void rsl_mlxf_add_rmsnorm_bx(
     const float scale = rsqrt(rsl_bx_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
     for (int i = (int)tid; i < n4; i += (int)tpg) {
         const float4 v = hidden[i] * scale * w[i];
-        y_norm[i] = v;
+        if (f32) y_norm[i] = v;
         yb[i] = bfloat4(v);
     }
 }
@@ -1899,6 +1905,7 @@ kernel void rsl_mlxf_silu_mul_bx(
     device       float *out  [[buffer(2)]],
     constant int &n          [[buffer(3)]],
     device       bfloat *ob  [[buffer(4)]],
+    constant int &f32_from   [[buffer(5)]],
     uint gid                 [[thread_position_in_grid]])
 {
     const int i = (int)gid;
@@ -1906,7 +1913,7 @@ kernel void rsl_mlxf_silu_mul_bx(
     const float xv = x[i];
     const float silu = xv / (1.0f + exp(-xv));
     const float v = silu * y[i];
-    out[i] = v;
+    if (i >= f32_from) out[i] = v;
     ob[i] = (bfloat)v;
 }
 
@@ -1916,6 +1923,7 @@ kernel void rsl_mlxf_gelu_mul_bx(
     device       float *out  [[buffer(2)]],
     constant int &n          [[buffer(3)]],
     device       bfloat *ob  [[buffer(4)]],
+    constant int &f32_from   [[buffer(5)]],
     uint gid                 [[thread_position_in_grid]])
 {
     const int i = (int)gid;
@@ -1923,7 +1931,7 @@ kernel void rsl_mlxf_gelu_mul_bx(
     const float xv = x[i];
     const float u2 = 1.5957692f * (xv + 0.044715f * xv * xv * xv);
     const float v = xv / (1.0f + exp(-u2)) * y[i];
-    out[i] = v;
+    if (i >= f32_from) out[i] = v;
     ob[i] = (bfloat)v;
 }
 #endif
