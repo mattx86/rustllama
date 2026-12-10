@@ -1127,6 +1127,17 @@ commands in the chat REPL/TUI mirror this verb set):
   the GGUF has no `add_bos_token` key (Llama-3.x GGUFs do not), the tokenizer family
   decides (`default_add_bos`): SentencePiece `llama` and the Llama-3 BPE pre-tokenizers
   (`llama-bpe`, `llama3`, `llama-v3`) yes, the rest no.
+- **MLX affine formats (MA2 .. MA8)** (`rustllama-gguf/src/ma.rs`): Apple MLX's affine
+  weights (`mlx.core.quantize`, mode "affine": codes + a scale and bias per group) re-laid
+  LOSSLESSLY into one row-major stream of 64-weight blocks — an f16 scale `s`, an f16 bias
+  `b`, then the codes in planes (weight `s q + b`): MA2 20 bytes (a 2-bit plane), MA3 28 (+ a
+  1-bit plane), MA4 36 (two Q4_1-ordered nibble halves), MA5 44, MA6 52 (nibbles + a 1- / 2-bit
+  plane), MA8 68. GGUF ids 1040..1045 (`GgmlType::Ma*`, `quantize --type ma4` etc.),
+  `Dtype::Ma*Raw` (raw at every size, every backend), `BlockFmt` codes 22..27 /
+  `PackedKind::Ma*` (`RSL_FMT_MA2..MA8`). An MLX group of 128 is two blocks under one header;
+  bf16 / f32 headers round to f16 (inexact only in f16's subnormal range). `ma::unpack_codes`
+  / `dequant_ma` are the reference every kernel is graded against; the CPU f32-activation
+  matvec and embedding lookup are `rustllama-kernels-cpu/src/ma.rs`.
 - **Split GGUFs** (`<stem>-0000k-of-0000n.gguf`; the metadata in file 1 with
   `split.count` / `split.tensors.count`): `Gguf::open` on ANY file of a set opens the
   whole set from file 1 — each tensor records its shard (`TensorInfo::shard`) and a

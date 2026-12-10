@@ -36,6 +36,7 @@ pub mod imatrix;
 pub mod iq1_grid;
 #[cfg(feature = "encoder")]
 pub mod iq_gpu;
+pub mod ma;
 mod parse;
 #[cfg(feature = "encoder")]
 pub mod quantize;

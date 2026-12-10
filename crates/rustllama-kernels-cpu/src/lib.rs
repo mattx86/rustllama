@@ -32,6 +32,7 @@ pub mod cascade;
 pub mod delta_net;
 pub mod hadamard;
 pub mod kv_pack;
+pub mod ma;
 pub mod mlx_affine;
 pub mod mxfp;
 pub mod mxfp_kv;
@@ -238,6 +239,12 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
             Dtype::PQ2_0Raw => Some(matvec_pq2_0_w_f32_a),
             Dtype::Nvfp4GgmlRaw => Some(nvfp4::matvec_nvfp4_ggml_w_f32_a),
             Dtype::Q2_0Raw => Some(matvec_q2_0_w_f32_a),
+            Dtype::Ma2Raw => Some(ma::matvec_ma2_w_f32_a),
+            Dtype::Ma3Raw => Some(ma::matvec_ma3_w_f32_a),
+            Dtype::Ma4Raw => Some(ma::matvec_ma4_w_f32_a),
+            Dtype::Ma5Raw => Some(ma::matvec_ma5_w_f32_a),
+            Dtype::Ma6Raw => Some(ma::matvec_ma6_w_f32_a),
+            Dtype::Ma8Raw => Some(ma::matvec_ma8_w_f32_a),
             // Decode/single-activation path stays on the exact
             // reference kernel: measured, the fastdot 4-accumulator
             // variant gives NO decode speedup (decode is memory-
@@ -721,6 +728,12 @@ pub fn matvec_tensor_serial(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k:
         Dtype::PTQ1_0Raw => matvec_ptq1_0_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::Nvfp4GgmlRaw => nvfp4::matvec_nvfp4_ggml_w_f32_a(as_bytes(w), x, out, m, k),
         Dtype::Q2_0Raw => matvec_q2_0_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Ma2Raw => ma::matvec_ma2_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Ma3Raw => ma::matvec_ma3_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Ma4Raw => ma::matvec_ma4_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Ma5Raw => ma::matvec_ma5_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Ma6Raw => ma::matvec_ma6_w_f32_a(as_bytes(w), x, out, m, k),
+        Dtype::Ma8Raw => ma::matvec_ma8_w_f32_a(as_bytes(w), x, out, m, k),
         // MLX affine packed blob — serial (nested-rayon-safe) variant.
         Dtype::MlxAffineRaw => {
             mlx_affine::matvec_mlx_affine_blob_w_f32_a(as_bytes(w), x, out, m, k)
@@ -8604,6 +8617,12 @@ pub fn embed_lookup_tensor(table: &Tensor, ids: &[i32], out: &mut [f32], d: usiz
         Dtype::IQ1_MRaw => embed_lookup_iq1_m(as_bytes(table), ids, out, d),
         Dtype::PQ2_0Raw => embed_lookup_pq2_0(as_bytes(table), ids, out, d),
         Dtype::PTQ1_0Raw => embed_lookup_ptq1_0(as_bytes(table), ids, out, d),
+        Dtype::Ma2Raw => ma::embed_lookup_ma(2, as_bytes(table), ids, out, d),
+        Dtype::Ma3Raw => ma::embed_lookup_ma(3, as_bytes(table), ids, out, d),
+        Dtype::Ma4Raw => ma::embed_lookup_ma(4, as_bytes(table), ids, out, d),
+        Dtype::Ma5Raw => ma::embed_lookup_ma(5, as_bytes(table), ids, out, d),
+        Dtype::Ma6Raw => ma::embed_lookup_ma(6, as_bytes(table), ids, out, d),
+        Dtype::Ma8Raw => ma::embed_lookup_ma(8, as_bytes(table), ids, out, d),
         // MLX-quantized token-embedding table: dequant only the requested
         // rows straight out of the packed blob (table stays packed).
         Dtype::MlxAffineRaw => {

@@ -1335,6 +1335,12 @@ fn target_block_size(dtype: GgmlType) -> u64 {
         // PrismML ternary group-128 formats (decode-only; no encoder).
         GgmlType::PQ2_0 | GgmlType::PTQ1_0 => 128,
         GgmlType::Q2_0 => 64,
+        GgmlType::Ma2
+        | GgmlType::Ma3
+        | GgmlType::Ma4
+        | GgmlType::Ma5
+        | GgmlType::Ma6
+        | GgmlType::Ma8 => 64,
         // OCP Microscaling: 32-element blocks (one E8M0 scale each).
         GgmlType::Mxfp4Ggml
         | GgmlType::Mxfp4
@@ -1384,6 +1390,12 @@ fn encoder_supported(dtype: GgmlType) -> bool {
             | GgmlType::Mxfp6
             | GgmlType::Mxfp8
             | GgmlType::Q2_0
+            | GgmlType::Ma2
+            | GgmlType::Ma3
+            | GgmlType::Ma4
+            | GgmlType::Ma5
+            | GgmlType::Ma6
+            | GgmlType::Ma8
             // FP8 (E4M3, per-tensor scale) — encoded via the dedicated
             // non-chunked branch (`encode_fp8_tensor`), NOT the per-chunk
             // `encode_from_f32`; the scale is written to metadata first.
@@ -1443,6 +1455,15 @@ fn dequant_to_f32(src_dtype: GgmlType, src_bytes: &[u8], out: &mut [f32]) -> Res
         GgmlType::PQ2_0 => dequant::dequant_pq2_0(src_bytes, out),
         GgmlType::PTQ1_0 => dequant::dequant_ptq1_0(src_bytes, out),
         GgmlType::Q2_0 => dequant::dequant_q2_0(src_bytes, out),
+        GgmlType::Ma2
+        | GgmlType::Ma3
+        | GgmlType::Ma4
+        | GgmlType::Ma5
+        | GgmlType::Ma6
+        | GgmlType::Ma8 => {
+            let bits = crate::ma::bits_of(src_dtype).expect("an MA type");
+            crate::ma::dequant_ma(bits, src_bytes, out)
+        }
         // OCP Microscaling (self-contained block scale in the bytes).
         // Upstream ggml MXFP4 (gpt-oss) as a re-quant source: decode its
         // native 17-byte layout directly (scale first, split-half nibbles).
@@ -1562,6 +1583,15 @@ fn encode_from_f32(target_dtype: GgmlType, src: &[f32], dst: &mut [u8]) {
         GgmlType::Mxfp4 => encode_mx::encode_mxfp4(src, dst),
         GgmlType::Mxfp4Ggml => encode_mx::encode_mxfp4_ggml(src, dst),
         GgmlType::Q2_0 => encode::encode_q2_0(src, dst),
+        GgmlType::Ma2
+        | GgmlType::Ma3
+        | GgmlType::Ma4
+        | GgmlType::Ma5
+        | GgmlType::Ma6
+        | GgmlType::Ma8 => {
+            let bits = crate::ma::bits_of(target_dtype).expect("an MA type");
+            crate::ma::encode_ma(bits, src, dst)
+        }
         GgmlType::Mxfp6 => encode_mx::encode_mxfp6(src, dst),
         GgmlType::Mxfp8 => encode_mx::encode_mxfp8(src, dst),
         // FP8 (E4M3, per-TENSOR scale) is `encoder_supported`, but its
