@@ -3452,6 +3452,12 @@ fn dequant_or_copy_to_f32(t: &Tensor, out: &mut [f32]) {
         Dtype::IQ2_SRaw => deq::dequant_iq2_s(bytes, out),
         Dtype::IQ3_XXSRaw => deq::dequant_iq3_xxs(bytes, out),
         Dtype::IQ3_SRaw => deq::dequant_iq3_s(bytes, out),
+        Dtype::Ma2Raw => rustllama_gguf::ma::dequant_ma(2, bytes, out),
+        Dtype::Ma3Raw => rustllama_gguf::ma::dequant_ma(3, bytes, out),
+        Dtype::Ma4Raw => rustllama_gguf::ma::dequant_ma(4, bytes, out),
+        Dtype::Ma5Raw => rustllama_gguf::ma::dequant_ma(5, bytes, out),
+        Dtype::Ma6Raw => rustllama_gguf::ma::dequant_ma(6, bytes, out),
+        Dtype::Ma8Raw => rustllama_gguf::ma::dequant_ma(8, bytes, out),
         other => panic!(
             "dequant_or_copy_to_f32: dtype {:?} not yet handled (extend the match arm + add the dequant_* helper in rustllama-gguf)",
             other
@@ -3757,6 +3763,14 @@ pub(crate) fn load_weight(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadEr
         // re-laid as Q4_0 (the same values exactly, its kernels' layout, twice the bytes).
         GgmlType::Q2_0 if !relay_for_gpu => Dtype::Q2_0Raw,
         GgmlType::Q2_0 => Dtype::Q4_0Raw,
+        // MLX affine (`rustllama_gguf::ma`, an MLX model re-laid at load): as stored on every
+        // backend — the blocks are the kernels' own layout.
+        GgmlType::Ma2 => Dtype::Ma2Raw,
+        GgmlType::Ma3 => Dtype::Ma3Raw,
+        GgmlType::Ma4 => Dtype::Ma4Raw,
+        GgmlType::Ma5 => Dtype::Ma5Raw,
+        GgmlType::Ma6 => Dtype::Ma6Raw,
+        GgmlType::Ma8 => Dtype::Ma8Raw,
         GgmlType::Q5_0 if w8a8_cpu || !fits_in_l3 => Dtype::Q5_0Raw,
         // Q4_1 / Q5_1: legacy 4/5-bit asymmetric formats. Same block-
         // shape as Q4_0/Q5_0 with an extra f16 min/offset; matvec is a
