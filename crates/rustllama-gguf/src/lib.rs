@@ -36,6 +36,7 @@ pub mod imatrix;
 pub mod iq1_grid;
 #[cfg(feature = "encoder")]
 pub mod iq_gpu;
+pub mod mlx;
 mod parse;
 #[cfg(feature = "encoder")]
 pub mod quantize;
@@ -86,6 +87,9 @@ pub enum GgufError {
     },
     #[error("split gguf {path:?}: {msg}")]
     Split { path: PathBuf, msg: String },
+    /// A safetensors model directory the importer cannot read ([`mlx`]).
+    #[error("safetensors model dir {path:?}: {msg}")]
+    Import { path: PathBuf, msg: String },
 }
 
 pub type Result<T> = std::result::Result<T, GgufError>;
@@ -161,6 +165,9 @@ pub struct Gguf {
     metadata: Vec<(String, MetadataValue)>,
     tensors: Vec<TensorInfo>,
     data_start: u64,
+    /// A safetensors directory's re-laid tensors ([`mlx`]), the data of shard
+    /// `mmaps.len()`: mapped and written on first access to it.
+    built: Option<Arc<mlx::Built>>,
 }
 
 impl Gguf {
@@ -168,6 +175,10 @@ impl Gguf {
     /// the header / metadata / tensor-info table.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // A Hugging Face / MLX safetensors directory opens as a virtual GGUF.
+        if path.is_dir() {
+            return mlx::open_dir(&path);
+        }
         // A later file of a split model opens the set from its first file.
         let path = match split_name(&path) {
             Some((_, no, _)) if no != 1 => split_sibling(&path, 1).unwrap_or(path),
@@ -185,12 +196,50 @@ impl Gguf {
             metadata: parsed.metadata,
             tensors: parsed.tensors,
             data_start: parsed.data_start,
+            built: None,
         };
         let count = meta_uint(&out.metadata, "split.count").unwrap_or(1);
         if count > 1 {
             out.open_shards(count as usize)?;
         }
         Ok(out)
+    }
+
+    /// A GGUF assembled in memory (a safetensors directory, [`mlx`]): `mmaps` are the
+    /// safetensors files (tensors read in place), `built` the re-laid rest (shard
+    /// `mmaps.len()`); `path` is the directory.
+    pub(crate) fn from_virtual(
+        path: PathBuf,
+        mmaps: Vec<Arc<Mmap>>,
+        shard_paths: Vec<PathBuf>,
+        metadata: Vec<(String, MetadataValue)>,
+        tensors: Vec<TensorInfo>,
+        built: Option<Arc<mlx::Built>>,
+    ) -> Self {
+        for m in &mmaps {
+            note_live_mapping(m);
+        }
+        Self {
+            path,
+            mmaps,
+            shard_paths,
+            version: 3,
+            alignment: GGUF_DEFAULT_ALIGNMENT,
+            metadata,
+            tensors,
+            data_start: 0,
+            built,
+        }
+    }
+
+    /// The mapping holding shard `shard`'s data (a virtual GGUF's built shard is
+    /// written here, on first use).
+    fn shard_map(&self, shard: usize) -> Option<&Arc<Mmap>> {
+        match self.mmaps.get(shard) {
+            Some(m) => Some(m),
+            None if shard == self.mmaps.len() => self.built.as_ref().map(|b| b.map()),
+            None => None,
+        }
     }
 
     /// Map and index files 2..=`count` of a split model.
@@ -325,9 +374,19 @@ pub fn split_name(path: &Path) -> Option<(String, usize, usize)> {
     (1..=n).contains(&k).then(|| (stem.to_string(), k, n))
 }
 
+/// Whether `path` is a model DIRECTORY that [`Gguf::open`] does not read: one only the
+/// safetensors loaders take (an AWQ / GPTQ export, a dir with no `tokenizer.json`).
+/// A directory the [`mlx`] importer reads is a GGUF to every caller.
+pub fn is_non_gguf_dir(path: &Path) -> bool {
+    path.is_dir() && !mlx::is_model_dir(path)
+}
+
 /// Bytes on disk of the model at `path`: the file's size, or for a file of a split set
 /// the sum over the set's files that exist (no header is read). 0 where unreadable.
 pub fn model_file_bytes(path: &Path) -> u64 {
+    if path.is_dir() {
+        return mlx::dir_weight_bytes(path);
+    }
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     match split_name(path) {
         Some((_, _, n)) => (1..=n)
@@ -339,8 +398,12 @@ pub fn model_file_bytes(path: &Path) -> u64 {
 }
 
 /// The files of the model at `path` that exist: every file of its split set, or the
-/// file alone. What deleting the model removes.
+/// file alone, or a model directory's own files ([`mlx::dir_model_files`]). What
+/// deleting the model removes.
 pub fn model_files(path: &Path) -> Vec<PathBuf> {
+    if path.is_dir() {
+        return mlx::dir_model_files(path);
+    }
     match split_name(path) {
         Some((_, _, n)) => (1..=n)
             .filter_map(|k| split_sibling(path, k))
@@ -377,7 +440,8 @@ impl Gguf {
 
     /// Total bytes of the model's files.
     pub fn file_bytes(&self) -> u64 {
-        self.mmaps.iter().map(|m| m.len() as u64).sum()
+        self.mmaps.iter().map(|m| m.len() as u64).sum::<u64>()
+            + self.built.as_ref().map_or(0, |b| b.len())
     }
 
     pub fn version(&self) -> u32 {
@@ -409,7 +473,7 @@ impl Gguf {
         let info = self.tensor(name)?;
         let start = info.abs_offset as usize;
         let end = start + info.byte_size as usize;
-        self.mmaps.get(info.shard)?.get(start..end)
+        self.shard_map(info.shard)?.get(start..end)
     }
 
     /// Type-erased handle to the mapping of the file holding `info`'s data, for
@@ -418,7 +482,9 @@ impl Gguf {
     /// the file mapping alive independently of this `Gguf`, so borrowed tensors stay
     /// valid after `drop(gguf)`.
     pub fn mmap_backing(&self, info: &TensorInfo) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
-        self.mmaps[info.shard].clone()
+        self.shard_map(info.shard)
+            .expect("tensor shard out of range")
+            .clone()
     }
 
     /// Architecture identifier from the `general.architecture` metadata key.
@@ -439,6 +505,7 @@ impl std::fmt::Debug for Gguf {
         f.debug_struct("Gguf")
             .field("path", &self.path)
             .field("files", &self.mmaps.len())
+            .field("built_bytes", &self.built.as_ref().map_or(0, |b| b.len()))
             .field("version", &self.version)
             .field("alignment", &self.alignment)
             .field("n_metadata", &self.metadata.len())

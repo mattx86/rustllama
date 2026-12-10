@@ -32,6 +32,9 @@ tracing.workspace = true
 # independent block-by-block work); rayon partitions chunks across
 # the worker pool and the writer remains single-threaded sequential.
 rayon = { workspace = true }
+# Safetensors model directories (`mlx`): the safetensors headers, config.json and the
+# tokenizer files are JSON.
+serde_json.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

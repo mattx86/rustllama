@@ -1705,7 +1705,10 @@ impl ContiguousEngine {
         // F32/contiguous KV defaults; the GGUF-specific kv_dtype / kv_layout /
         // kv_page_size options don't apply to the affine dir loader yet — the
         // same limitation the server documents on its dir load branch.)
-        if path.is_dir() {
+        // A Hugging Face / mlx-community directory the GGUF importer reads
+        // (`rustllama_gguf::mlx`: config.json + safetensors + tokenizer.json)
+        // takes the GGUF path below: `Gguf::open` presents it as a GGUF.
+        if path.is_dir() && !rustllama_gguf::mlx::is_model_dir(path) {
             return Self::load_auto(path, max_ctx);
         }
         // MoE expert cache: reset any previous model's pins + range
@@ -2057,11 +2060,7 @@ impl ContiguousEngine {
             None
         };
 
-        let model_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "rustllama-cpu".into());
+        let model_id = rustllama_tuner::model_key(path);
 
         // Post-load summary: one info-level line carrying the
         // dimensions clients care about when grepping logs (arch,
@@ -3184,6 +3183,14 @@ impl ContiguousEngine {
         // discriminator vs AWQ's `.scales`/`.qzeros`), then fall back to a
         // single `model.safetensors` for AWQ/GPTQ exported as a folder.
         if path.is_dir() {
+            // A directory the GGUF importer reads (an mlx-community checkpoint or
+            // an unquantized HF one, with its tokenizer.json) loads as a GGUF:
+            // every architecture, MoE and format the GGUF loaders take. The
+            // llama-only dequantizing transcode (`load_mlx`) remains for MLX
+            // dirs the importer does not read (no tokenizer.json / model_type).
+            if rustllama_gguf::mlx::is_model_dir(path) {
+                return Self::load_with_tokenizer(path, max_ctx);
+            }
             if Self::is_mlx_dir(path) {
                 return Self::load_mlx(path, max_ctx);
             }
@@ -3209,6 +3216,9 @@ impl ContiguousEngine {
                 // file (not the directory): route to the MLX loader on the
                 // parent dir. Plain AWQ/GPTQ keep the existing path.
                 if let Some(parent) = path.parent() {
+                    if rustllama_gguf::mlx::is_mlx_dir(parent) {
+                        return Self::load_with_tokenizer(parent, max_ctx);
+                    }
                     if Self::is_mlx_dir(parent) {
                         return Self::load_mlx(parent, max_ctx);
                     }
