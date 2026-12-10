@@ -765,7 +765,7 @@ mod tests {
     fn silu_and_softplus_basic() {
         assert!((silu(0.0) - 0.0).abs() < 1e-6);
         assert!(silu(10.0) > 9.9 && silu(10.0) < 10.001);
-        assert!(softplus(0.0).abs() - (1.0_f32.ln() + 0.69314) < 0.01);
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 0.01);
         assert!((softplus(100.0) - 100.0).abs() < 1e-3);
         assert!(softplus(-100.0) > 0.0 && softplus(-100.0) < 1e-30);
     }

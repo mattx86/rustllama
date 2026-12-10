@@ -441,6 +441,30 @@ pub const VERDICT_MOE_DEV_FFN_SYCL: &str = "moe:dev_ffn_sycl";
 /// prefill block's own verdicts.
 pub const VERDICT_MOE_DEV_PREFILL_SYCL: &str = "moe:dev_prefill_sycl";
 
+/// The Metal MoE decode FFN (`rsl_mlx_moe_ffn_f32`: after an attention-only decode block, a
+/// token's picked experts' gate / up, SiLU · up, downs and one weighted combine into the
+/// residual — the shared expert one more expert — encoded into a decode chain the next
+/// layer's block continues) — CORRECTNESS, banked by `tune --validate-kernels` from the
+/// `doctor --metal-parity` probe of the same name. `accel::mlx_moe_ffn_enabled` reads it
+/// (fail-closed).
+pub const VERDICT_MOE_DEV_FFN_MLX: &str = "moe:dev_ffn_mlx";
+
+/// The Metal MoE decode FFN ROUTED ON THE DEVICE (`rsl_mlx_moe_ffn_routed_f32`: the
+/// attention-only decode block chains, leaving its FFN input on the device; the router's
+/// logits, gating, top-k and weights, the picked experts' expert-indexed gate / up / down
+/// and the combine are encoded into the same chain — no host sync a layer) — CORRECTNESS,
+/// banked by `tune --validate-kernels` from the `doctor --metal-parity` probe of the same
+/// name. `accel::mlx_moe_route_enabled` reads it (fail-closed).
+pub const VERDICT_MOE_DEV_ROUTE_MLX: &str = "moe:dev_route_mlx";
+
+/// Kernel verdict: a MoE layer's PREFILL FFN on the Metal device (an attention-only
+/// prefill block keeps the residual and the FFN input on the device; the chunk is routed on
+/// the host; the rows gathered by expert, each expert's gate / up / down GEMM over its rows,
+/// the shared expert and one combine into the residual as ONE command buffer) —
+/// CORRECTNESS, banked by `tune --validate-kernels` from the `doctor --metal-parity` probe
+/// of the same name. `accel::mlx_moe_prefill_enabled` reads it (fail-closed).
+pub const VERDICT_MOE_DEV_PREFILL_MLX: &str = "moe:dev_prefill_mlx";
+
 /// The same block's PERF verdict: `tune --dev-prefill` on a SYCL GPU, set where the
 /// block's prefill beat the host prefill path by the clear-win margin. The dispatch
 /// (`accel::sycl_prefill_block_enabled`) needs both.

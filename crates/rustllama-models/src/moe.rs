@@ -857,16 +857,70 @@ fn shared_expert_add(
     }
 }
 
-/// A MoE layer's decode FFN on the SYCL device ([`crate::accel::try_moe_ffn_sycl`]),
-/// for a layer whose attention the SYCL decode block just ran alone (the post-attention
-/// residual is in its slab; `x` is the FFN input it returned). Routes here on the host
-/// exactly as [`moe_ffn_one_into`] does, then queues the picked experts and the shared
-/// expert on the device, the residual left there. `None`: not taken — nothing was queued
-/// and the host FFN must run (it routes again). `Some(true)`: the FFN ran and the
-/// residual stays on the device, chained. `Some(false)`: it ran but the residual came back
-/// to `hidden` (the shared expert was added on the host after a device decline).
+/// A MoE layer's decode FFN ROUTED ON THE METAL DEVICE ([`crate::accel::DevMoeRouted`],
+/// run by the decode block, `try_decode_attn_block_mlx_f32`), where nothing needs the picks
+/// on the host and the routing is what the device router does: no group-limited top-k, no
+/// expert-parallel split, spill, expert cache / readahead or MoE-tier usage learning, no
+/// router debugging. `None`: the host routes (the picked experts may still run on the
+/// device, [`try_moe_ffn_dev_decode`]).
+pub fn mlx_routed_args(
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+) -> Option<crate::accel::DevMoeRouted<'_>> {
+    let spec = &block.router_spec;
+    let grouped = spec.n_group > 1 && spec.topk_group >= 1 && spec.topk_group < spec.n_group;
+    if !crate::accel::mlx_moe_route_enabled()
+        || grouped
+        || crate::accel::multi_gpu_mode_is_expert()
+        || crate::accel::moe_spill_enabled()
+        || crate::accel::moe_host_picks_needed()
+        || debug_router_enabled()
+    {
+        return None;
+    }
+    let shared = match (
+        &block.w_gate_shared,
+        &block.w_up_shared,
+        &block.w_down_shared,
+    ) {
+        (Some(g), Some(u), Some(dn)) => Some((g, u, dn, shared_expert_width(g, d_model))),
+        (None, None, None) => None,
+        _ => return None,
+    };
+    Some(crate::accel::DevMoeRouted {
+        router: &block.router,
+        sel_bias: block.exp_probs_b.as_deref(),
+        sigmoid: matches!(spec.gating, GatingFunc::Sigmoid),
+        norm_topk: spec.norm_topk,
+        scale: spec.weights_scale,
+        top_k,
+        d_ff,
+        gate: &block.gate_per_expert,
+        up: &block.up_per_expert,
+        down: &block.down_per_expert,
+        shared,
+        shared_gate: if shared.is_some() {
+            block.shared_router.as_ref()
+        } else {
+            None
+        },
+    })
+}
+
+/// A MoE layer's decode FFN on a GPU ([`crate::accel::try_moe_ffn_sycl`] /
+/// [`crate::accel::try_moe_ffn_mlx`]), for a layer whose attention that device's decode
+/// block just ran alone (SYCL: the post-attention residual is in its slab; Metal: it is
+/// `hidden`, read back; `x` is the FFN input it returned). Routes here on the host exactly
+/// as [`moe_ffn_one_into`] does, then queues the picked experts and the shared expert on the
+/// device, the residual left there. `None`: not taken — nothing was queued and the host FFN
+/// must run (it routes again). `Some(true)`: the FFN ran and the residual stays on the
+/// device, chained. `Some(false)`: it ran but the residual came back to `hidden` (the shared
+/// expert was added on the host after a device decline).
 #[allow(clippy::too_many_arguments)]
-pub fn try_moe_ffn_sycl_decode(
+pub fn try_moe_ffn_dev_decode(
+    dev: crate::accel::DevMoe,
     x: &[f32],
     block: &LlamaMoeBlockWeights,
     d_model: usize,
@@ -881,7 +935,7 @@ pub fn try_moe_ffn_sycl_decode(
     expert_logits: &mut [f32],
     picks: &mut Vec<(usize, f32)>,
 ) -> Option<bool> {
-    use crate::accel::{SyclMoeExperts, SyclMoeOutcome};
+    use crate::accel::{DevMoe, DevMoeExperts, DevMoeOutcome};
     let (g0, d0) = (
         block.gate_per_expert.first()?,
         block.down_per_expert.first()?,
@@ -897,17 +951,16 @@ pub fn try_moe_ffn_sycl_decode(
     };
     // Everything that can decline before the token is routed (routing records usage):
     // the EP path and the spill / pin features keep the host FFN.
-    if crate::accel::multi_gpu_mode_is_expert()
-        || crate::accel::moe_spill_enabled()
-        || !crate::accel::sycl_moe_ffn_ready(
-            g0.dtype,
-            d0.dtype,
-            d_model,
-            d_ff,
-            top_k,
-            shared.map(|(g, _, dn, w)| (g.dtype, dn.dtype, w)),
-        )
-    {
+    let shared_fmt = shared.map(|(g, _, dn, w)| (g.dtype, dn.dtype, w));
+    let ready = match dev {
+        DevMoe::Sycl => {
+            crate::accel::sycl_moe_ffn_ready(g0.dtype, d0.dtype, d_model, d_ff, top_k, shared_fmt)
+        }
+        DevMoe::Mlx => {
+            crate::accel::mlx_moe_ffn_ready(g0.dtype, d0.dtype, d_model, d_ff, top_k, shared_fmt)
+        }
+    };
+    if crate::accel::multi_gpu_mode_is_expert() || crate::accel::moe_spill_enabled() || !ready {
         return None;
     }
     route_topk_into_spec(
@@ -932,7 +985,7 @@ pub fn try_moe_ffn_sycl_decode(
         down.push(&block.down_per_expert[e]);
         weights.push(w);
     }
-    let routed = SyclMoeExperts {
+    let routed = DevMoeExperts {
         gate: &gate,
         up: &up,
         down: &down,
@@ -942,7 +995,7 @@ pub fn try_moe_ffn_sycl_decode(
     let shared_w = [shared.map_or(1.0, |_| shared_expert_weight(x, block, d_model))];
     let shared_t = shared.map(|(g, u, dn, _)| ([g], [u], [dn]));
     let shared_e = match (&shared_t, shared) {
-        (Some((g, u, dn)), Some((_, _, _, w))) => Some(SyclMoeExperts {
+        (Some((g, u, dn)), Some((_, _, _, w))) => Some(DevMoeExperts {
             gate: g,
             up: u,
             down: dn,
@@ -951,14 +1004,24 @@ pub fn try_moe_ffn_sycl_decode(
         }),
         _ => None,
     };
-    match crate::accel::try_moe_ffn_sycl(x, d_model, &routed, shared_e.as_ref()) {
-        SyclMoeOutcome::Declined => None,
-        SyclMoeOutcome::Chained => Some(true),
-        SyclMoeOutcome::RoutedOnly => {
+    let outcome = match dev {
+        DevMoe::Sycl => crate::accel::try_moe_ffn_sycl(x, d_model, &routed, shared_e.as_ref()),
+        DevMoe::Mlx => {
+            crate::accel::try_moe_ffn_mlx(x, hidden, d_model, &routed, shared_e.as_ref())
+        }
+    };
+    match outcome {
+        DevMoeOutcome::Declined => None,
+        DevMoeOutcome::Chained => Some(true),
+        DevMoeOutcome::RoutedOnly => {
             // The residual is on the device without the shared expert: fetch it, add the
             // shared expert here.
-            if !crate::accel::sycl_decode_chain_drain(Some(hidden)) {
-                tracing::warn!("SYCL MoE FFN: the residual could not be read back");
+            let back = match dev {
+                DevMoe::Sycl => crate::accel::sycl_decode_chain_drain(Some(hidden)),
+                DevMoe::Mlx => crate::accel::mlx_decode_chain_drain(Some(hidden)),
+            };
+            if !back {
+                tracing::warn!("device MoE FFN: the residual could not be read back");
             }
             let mut add = vec![0.0f32; d_model];
             shared_expert_add(
@@ -1571,9 +1634,14 @@ fn chunk_shared_scale(
         .collect()
 }
 
-/// Whether a MoE layer's prefill can run on the SYCL device ([`moe_ffn_chunk_sycl`]):
-/// checked before the prefill block runs the layer's attention alone.
-pub fn moe_chunk_sycl_ready(block: &LlamaMoeBlockWeights, d_model: usize, d_ff: usize) -> bool {
+/// Whether a MoE layer's prefill can run on `dev` ([`moe_ffn_chunk_dev`]): checked before
+/// that device's prefill block runs the layer's attention alone.
+pub fn moe_chunk_dev_ready(
+    dev: crate::accel::DevMoe,
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+) -> bool {
     let (Some(g), Some(dn)) = (block.gate_per_expert.first(), block.down_per_expert.first()) else {
         return false;
     };
@@ -1584,17 +1652,26 @@ pub fn moe_chunk_sycl_ready(block: &LlamaMoeBlockWeights, d_model: usize, d_ff: 
         _ => None,
     };
     moe_chunk_prefill_applies(block)
-        && crate::accel::sycl_moe_prefill_ready(g.dtype, dn.dtype, d_model, d_ff, shared)
+        && match dev {
+            crate::accel::DevMoe::Sycl => {
+                crate::accel::sycl_moe_prefill_ready(g.dtype, dn.dtype, d_model, d_ff, shared)
+            }
+            crate::accel::DevMoe::Mlx => {
+                crate::accel::mlx_moe_prefill_ready(g.dtype, dn.dtype, d_model, d_ff, shared)
+            }
+        }
 }
 
-/// A MoE layer's FFN over an `n_tokens`-token prefill chunk on the SYCL device, after the
-/// prefill block ran the layer's attention alone: `hidden_rows` is the FFN input that
-/// block left (fetched for the router). The chunk is routed here and the experts queued
-/// ([`crate::accel::try_moe_prefill_sycl`]) adding into the residual the block kept on the
-/// device. `false` = nothing queued (a partial pick list, or the device declined): run the
-/// host FFN over `hidden_rows` and add it into the fetched residual.
+/// A MoE layer's FFN over an `n_tokens`-token prefill chunk on `dev` (SYCL or Metal), after
+/// that device's prefill block ran the layer's attention alone: `hidden_rows` is the FFN
+/// input that block left (fetched for the router). The chunk is routed here and the experts
+/// run on the device ([`crate::accel::try_moe_prefill_sycl`] /
+/// [`crate::accel::try_moe_prefill_mlx`]) adding into the residual the block kept there.
+/// `false` = nothing ran (a partial pick list, or the device declined): run the host FFN
+/// over `hidden_rows` and add it into the fetched residual.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_ffn_chunk_sycl(
+pub fn moe_ffn_chunk_dev(
+    dev: crate::accel::DevMoe,
     hidden_rows: &[f32],
     n_tokens: usize,
     block: &LlamaMoeBlockWeights,
@@ -1632,7 +1709,26 @@ pub fn moe_ffn_chunk_sycl(
     };
     let shared_scale: Option<Vec<f32>> = shared
         .map(|_| chunk_shared_scale(hidden_rows, n_tokens, d_model, block.shared_router.as_ref()));
-    crate::accel::try_moe_prefill_sycl(
+    type Run = fn(
+        usize,
+        usize,
+        usize,
+        usize,
+        &[i32],
+        &[i32],
+        &[f32],
+        &[(usize, usize, usize)],
+        &[Tensor],
+        &[Tensor],
+        &[Tensor],
+        Option<(&Tensor, &Tensor, &Tensor)>,
+        Option<&[f32]>,
+    ) -> bool;
+    let run: Run = match dev {
+        crate::accel::DevMoe::Sycl => crate::accel::try_moe_prefill_sycl,
+        crate::accel::DevMoe::Mlx => crate::accel::try_moe_prefill_mlx,
+    };
+    run(
         n_tokens,
         d_model,
         d_ff,

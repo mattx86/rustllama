@@ -51,6 +51,47 @@ using namespace metal;
 #define GM_LD 36   // threadgroup row stride (floats) of the W / X tiles
 #define GM_LDC 68  // threadgroup row stride of the output staging tile (32 x 64)
 
+// Every decode matvec comes as a pair: the plain kernel, and NAME_id — the device-routed MoE
+// FFN's (rsl_mlx_moe_ffn_routed_f32): threadgroup row y is expert slot s, whose weight is
+// expert ids[s] of a stacked expert tensor (`w_stride` bytes apart), its input
+// x + s * x_stride and its output out + s * o_stride — every picked expert's matvec in one
+// dispatch, the picks read on the device.
+struct RslMvId {
+    ulong w_stride;
+    int x_stride;
+    int o_stride;
+};
+
+#define RSL_MLXF_MV_PAIR(NAME, BODY)                                                   \
+kernel void NAME(                                                                      \
+    device const uchar *w   [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *out [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    uint tg                 [[threadgroup_position_in_grid]],                          \
+    uint sg                 [[simdgroup_index_in_threadgroup]],                        \
+    uint lane               [[thread_index_in_simdgroup]])                             \
+{                                                                                      \
+    BODY(w, x, out, K, M, tg, sg, lane);                                               \
+}                                                                                      \
+kernel void NAME##_id(                                                                 \
+    device const uchar *w   [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *out [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    device const int *ids   [[buffer(5)]],                                             \
+    constant RslMvId &a     [[buffer(6)]],                                             \
+    uint2 tg                [[threadgroup_position_in_grid]],                          \
+    uint sg                 [[simdgroup_index_in_threadgroup]],                        \
+    uint lane               [[thread_index_in_simdgroup]])                             \
+{                                                                                      \
+    const uint s = tg.y;                                                               \
+    BODY(w + (ulong)ids[s] * a.w_stride, x + (ulong)s * (ulong)a.x_stride,             \
+         out + (ulong)s * (ulong)a.o_stride, K, M, tg.x, sg, lane);                    \
+}
+
 static inline float rsl_f16_at(device const uchar *p) {
     return (float)as_type<half>((ushort)((ushort)p[0] | ((ushort)p[1] << 8)));
 }
@@ -81,15 +122,9 @@ static inline float rsl_sum4(float4 v) { return v.x + v.y + v.z + v.w; }
 // (0..3) of 64 weights is qs[32g .. 32g+32): low nibbles weights 64g + l, high nibbles
 // 64g + 32 + l. Lane slot il (0..7) = group il/2, 16-byte half il%2: 16 low-nibble and
 // 16 high-nibble weights. w 4-byte aligned.
-kernel void rsl_mlxf_mv_q4_k(
-    device const uchar *w   [[buffer(0)]],
-    device const float *x   [[buffer(1)]],
-    device       float *out [[buffer(2)]],
-    constant int &K         [[buffer(3)]],
-    constant int &M         [[buffer(4)]],
-    uint tg                 [[threadgroup_position_in_grid]],
-    uint sg                 [[simdgroup_index_in_threadgroup]],
-    uint lane               [[thread_index_in_simdgroup]])
+static inline void rsl_mv_q4_k_body(device const uchar *w, device const float *x,
+                                  device float *out, int K, int M, uint tg, uint sg,
+                                  uint lane)
 {
     const int nb = K / 256;
     const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
@@ -138,6 +173,7 @@ kernel void rsl_mlxf_mv_q4_k(
         if (lane == 0 && m < M) out[m] = v;
     }
 }
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q4_k, rsl_mv_q4_k_body)
 
 // Q6_K: 210 bytes / 256 = { u8 ql[128]; u8 qh[64]; i8 scales[16]; f16 d }. Half n (0..1)
 // of 128 weights, l in 0..32: weight n*128 + l + 32*qq (qq 0..3) is
@@ -145,15 +181,9 @@ kernel void rsl_mlxf_mv_q4_k(
 //    | ((qh[32n+l] >> 2qq) & 3) << 4) - 32,  scale scales[8n + l/16 + 2qq].
 // Lane slot il (0..7) = half il/4, l in [8(il%4), +8): 32 weights. 2-byte loads (the
 // 210-byte blocks are only 2-byte aligned).
-kernel void rsl_mlxf_mv_q6_k(
-    device const uchar *w   [[buffer(0)]],
-    device const float *x   [[buffer(1)]],
-    device       float *out [[buffer(2)]],
-    constant int &K         [[buffer(3)]],
-    constant int &M         [[buffer(4)]],
-    uint tg                 [[threadgroup_position_in_grid]],
-    uint sg                 [[simdgroup_index_in_threadgroup]],
-    uint lane               [[thread_index_in_simdgroup]])
+static inline void rsl_mv_q6_k_body(device const uchar *w, device const float *x,
+                                  device float *out, int K, int M, uint tg, uint sg,
+                                  uint lane)
 {
     const int nb = K / 256;
     const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
@@ -213,18 +243,13 @@ kernel void rsl_mlxf_mv_q6_k(
         if (lane == 0 && m < M) out[m] = v;
     }
 }
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q6_k, rsl_mv_q6_k_body)
 
 // Q8_0: 34 bytes / 32 = { f16 d; i8 qs[32] }. Lane slot il (0..3) = weights [8il, +8)
 // of a block; 8 blocks a step. 2-byte loads.
-kernel void rsl_mlxf_mv_q8_0(
-    device const uchar *w   [[buffer(0)]],
-    device const float *x   [[buffer(1)]],
-    device       float *out [[buffer(2)]],
-    constant int &K         [[buffer(3)]],
-    constant int &M         [[buffer(4)]],
-    uint tg                 [[threadgroup_position_in_grid]],
-    uint sg                 [[simdgroup_index_in_threadgroup]],
-    uint lane               [[thread_index_in_simdgroup]])
+static inline void rsl_mv_q8_0_body(device const uchar *w, device const float *x,
+                                  device float *out, int K, int M, uint tg, uint sg,
+                                  uint lane)
 {
     const int nb = K / 32;
     const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
@@ -253,19 +278,14 @@ kernel void rsl_mlxf_mv_q8_0(
         if (lane == 0 && m < M) out[m] = v;
     }
 }
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q8_0, rsl_mv_q8_0_body)
 
 // Q4_0: 18 bytes / 32 = { f16 d; u8 qs[16] }: low nibble j = weight j, high = j + 16,
 // value d * (nibble - 8). Lane slot il (0..3) = bytes [4il, +4): weights 4il..4il+3 and
 // 16+4il..; 8 blocks a step. 2-byte loads.
-kernel void rsl_mlxf_mv_q4_0(
-    device const uchar *w   [[buffer(0)]],
-    device const float *x   [[buffer(1)]],
-    device       float *out [[buffer(2)]],
-    constant int &K         [[buffer(3)]],
-    constant int &M         [[buffer(4)]],
-    uint tg                 [[threadgroup_position_in_grid]],
-    uint sg                 [[simdgroup_index_in_threadgroup]],
-    uint lane               [[thread_index_in_simdgroup]])
+static inline void rsl_mv_q4_0_body(device const uchar *w, device const float *x,
+                                  device float *out, int K, int M, uint tg, uint sg,
+                                  uint lane)
 {
     const int nb = K / 32;
     const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
@@ -295,6 +315,7 @@ kernel void rsl_mlxf_mv_q4_0(
         if (lane == 0 && m < M) out[m] = v;
     }
 }
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_q4_0, rsl_mv_q4_0_body)
 
 // The other 32-weight-block formats, as Q4_0's lanes: slot il (0..3) of a block is qs
 // bytes [4il, +4) — weights 4il.. (low nibbles) and 16 + 4il.. (high) — 8 blocks a step,
@@ -375,19 +396,13 @@ static inline void rsl_mv_b32(device const uchar *w, device const float *x, devi
     }
 }
 
-#define RSL_MLXF_MV32(NAME, F)                                                         \
-kernel void NAME(                                                                      \
-    device const uchar *w   [[buffer(0)]],                                             \
-    device const float *x   [[buffer(1)]],                                             \
-    device       float *out [[buffer(2)]],                                             \
-    constant int &K         [[buffer(3)]],                                             \
-    constant int &M         [[buffer(4)]],                                             \
-    uint tg                 [[threadgroup_position_in_grid]],                          \
-    uint sg                 [[simdgroup_index_in_threadgroup]],                        \
-    uint lane               [[thread_index_in_simdgroup]])                             \
-{                                                                                      \
-    rsl_mv_b32<F>(w, x, out, K, M, tg, sg, lane);                                      \
+template <int F>
+static inline void rsl_mv_b32_body(device const uchar *w, device const float *x,
+                                   device float *out, int K, int M, uint tg, uint sg,
+                                   uint lane) {
+    rsl_mv_b32<F>(w, x, out, K, M, tg, sg, lane);
 }
+#define RSL_MLXF_MV32(NAME, F) RSL_MLXF_MV_PAIR(NAME, rsl_mv_b32_body<F>)
 
 RSL_MLXF_MV32(rsl_mlxf_mv_q5_0, RSL_MLXF_Q5_0)
 RSL_MLXF_MV32(rsl_mlxf_mv_q5_1, RSL_MLXF_Q5_1)

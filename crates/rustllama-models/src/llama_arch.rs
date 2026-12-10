@@ -14921,6 +14921,21 @@ impl LlamaModel {
                             // CHAINED across dense layers like the SYCL block: a layer
                             // whose FFN ran here too is only encoded into the open
                             // command buffer (`hidden_on_mlx`), committed once a token.
+                            // A MoE layer chains too where its router and experts can
+                            // follow on the device (`mlx_moe_routed`).
+                            let mlx_moe_routed = match moe_cfg.as_ref() {
+                                Some(moe) if !skip_ffn_enabled() => {
+                                    self.weights.moe_blocks.as_ref().and_then(|mbs| {
+                                        crate::moe::mlx_routed_args(
+                                            mbs.get(layer_idx)?,
+                                            d,
+                                            d_ff,
+                                            moe.n_experts_used as usize,
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            };
                             let (mlx_ran, mlx_ffn, mlx_chained) =
                                 crate::accel::try_decode_attn_block_mlx_f32(
                                     block.w_q(),
@@ -14956,9 +14971,10 @@ impl LlamaModel {
                                     dev_window,
                                     dev_softcap,
                                     hidden_on_mlx,
-                                    cross_layer
+                                    (cross_layer || mlx_moe_routed.is_some())
                                         && !is_stage_last
                                         && crate::accel::mlx_block_chain_enabled(),
+                                    mlx_moe_routed.as_ref(),
                                 );
                             device_attn_is_mlx = mlx_ran;
                             if mlx_ran {
@@ -16169,16 +16185,26 @@ impl LlamaModel {
                 // below is replaced by adopting it — byte-identical to the two
                 // ops when the verdict is off/absent.
                 let mut down_residual_fused = false;
-                // The MoE FFN ran on the SYCL device and already added into the residual
-                // (on the device, or back in `hidden`): no host add below.
+                // The MoE FFN ran on the SYCL / Metal device and already added into the
+                // residual (on the device, or back in `hidden`): no host add below.
                 let mut moe_ffn_device = false;
                 if let Some(moe) = moe_cfg.as_ref() {
                     let mb = &self.weights.moe_blocks.as_ref().unwrap()[layer_idx];
-                    // After the SYCL decode block ran this layer's attention alone, the
-                    // picked experts run on the device too, on the residual it left there
+                    // After the SYCL / Metal decode block ran this layer's attention alone,
+                    // the picked experts run on the device too, on the residual it left
                     // (no host sync; the next layer's block chains on it).
-                    let sycl_moe = if device_attn_is_sycl && !skip_ffn_enabled() {
-                        crate::moe::try_moe_ffn_sycl_decode(
+                    let dev_moe = if skip_ffn_enabled() {
+                        None
+                    } else if device_attn_is_sycl {
+                        Some(crate::accel::DevMoe::Sycl)
+                    } else if device_attn_is_mlx {
+                        Some(crate::accel::DevMoe::Mlx)
+                    } else {
+                        None
+                    };
+                    let dev_moe_ran = if let Some(dev) = dev_moe {
+                        crate::moe::try_moe_ffn_dev_decode(
+                            dev,
                             &h_norm,
                             mb,
                             d,
@@ -16196,10 +16222,13 @@ impl LlamaModel {
                     } else {
                         None
                     };
-                    if let Some(on_device) = sycl_moe {
+                    if let Some(on_device) = dev_moe_ran {
                         moe_ffn_device = true;
                         if on_device {
-                            hidden_on_sycl = true;
+                            match dev_moe {
+                                Some(crate::accel::DevMoe::Mlx) => hidden_on_mlx = true,
+                                _ => hidden_on_sycl = true,
+                            }
                             hidden_dev_resident = true;
                         }
                     } else {
@@ -19722,16 +19751,17 @@ impl LlamaModel {
                 hidden_dev_resident = true;
                 continue;
             }
-            // A MoE layer on the SYCL prefill block (no CUDA GPU): the block runs its
+            // A MoE layer on the SYCL or Metal prefill block (no CUDA GPU): the block runs its
             // ATTENTION alone, keeping the residual on the device, the chunk is routed on the
             // host over the FFN input it left there, and the experts run on the device as one
-            // GEMM each over their sorted rows (`moe::moe_ffn_chunk_sycl`), adding into the
+            // GEMM each over their sorted rows (`moe::moe_ffn_chunk_dev`), adding into the
             // kept residual — the same chain as a dense layer's. The host path ran the
             // attention's GEMMs and every expert's as staged calls, a wait each.
-            let sycl_moe_ran = 'sycl_moe: {
+            let dev_moe_ran = 'dev_moe: {
+                use crate::accel::DevMoe;
                 let (Some(moe), Some(mbs)) = (moe_cfg.as_ref(), self.weights.moe_blocks.as_ref())
                 else {
-                    break 'sycl_moe false;
+                    break 'dev_moe false;
                 };
                 if tree.is_some()
                     || !self.device_rope_exact(kv_len_base + n_new.saturating_sub(1))
@@ -19742,61 +19772,86 @@ impl LlamaModel {
                     || crate::accel::multi_gpu_mode_is_context()
                     || crate::accel::cuda_active()
                 {
-                    break 'sycl_moe false;
+                    break 'dev_moe false;
                 }
                 let Some(mb) = mbs.get(layer_idx) else {
-                    break 'sycl_moe false;
+                    break 'dev_moe false;
                 };
-                if !crate::moe::moe_chunk_sycl_ready(mb, d, d_ff) {
-                    break 'sycl_moe false;
-                }
+                let dev = if crate::moe::moe_chunk_dev_ready(DevMoe::Sycl, mb, d, d_ff) {
+                    DevMoe::Sycl
+                } else if crate::moe::moe_chunk_dev_ready(DevMoe::Mlx, mb, d, d_ff) {
+                    DevMoe::Mlx
+                } else {
+                    break 'dev_moe false;
+                };
                 let host_kv = match &mut kv.layers.host()[layer_idx] {
                     KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
                     KvLayer::Half { bf16: false, k, v } => half_host_kv_rows(k, v),
-                    _ => break 'sycl_moe false,
+                    _ => break 'dev_moe false,
                 };
-                if !crate::accel::try_prefill_block_sycl_f32(
-                    block.w_q(),
-                    block.w_k(),
-                    block.w_v(),
-                    block.w_o(),
-                    block.attn_norm(),
-                    block.ffn_norm(),
-                    block.q_norm(),
-                    block.k_norm(),
-                    (
-                        block.b_q().map(|b| b.as_slice()),
-                        block.b_k().map(|b| b.as_slice()),
-                        block.b_v().map(|b| b.as_slice()),
-                    ),
-                    &self.rope_inv_freq,
-                    self.cfg.rope_interleaved,
-                    &mut hidden,
-                    host_kv,
-                    None,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    d,
-                    kv_len_base,
-                    n_new,
-                    max_ctx,
-                    cfg.n_layers,
-                    layer_idx,
-                    cfg.rms_eps,
-                    cfg.swa_window(layer_idx) as u32,
-                    cfg.attn_logit_softcapping.unwrap_or(0.0),
-                    hidden_on_sycl,
-                    true,
-                ) {
-                    break 'sycl_moe false;
+                // The layer's attention alone (`dense_ffn` None), the residual kept.
+                macro_rules! attn_only_block {
+                    ($block_fn:path, $resident:expr) => {
+                        $block_fn(
+                            block.w_q(),
+                            block.w_k(),
+                            block.w_v(),
+                            block.w_o(),
+                            block.attn_norm(),
+                            block.ffn_norm(),
+                            block.q_norm(),
+                            block.k_norm(),
+                            (
+                                block.b_q().map(|b| b.as_slice()),
+                                block.b_k().map(|b| b.as_slice()),
+                                block.b_v().map(|b| b.as_slice()),
+                            ),
+                            &self.rope_inv_freq,
+                            self.cfg.rope_interleaved,
+                            &mut hidden,
+                            host_kv,
+                            None,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            d,
+                            kv_len_base,
+                            n_new,
+                            max_ctx,
+                            cfg.n_layers,
+                            layer_idx,
+                            cfg.rms_eps,
+                            cfg.swa_window(layer_idx) as u32,
+                            cfg.attn_logit_softcapping.unwrap_or(0.0),
+                            $resident,
+                            true,
+                        )
+                    };
+                }
+                let attn_ran = match dev {
+                    DevMoe::Sycl => {
+                        attn_only_block!(crate::accel::try_prefill_block_sycl_f32, hidden_on_sycl)
+                    }
+                    DevMoe::Mlx => {
+                        attn_only_block!(crate::accel::try_prefill_block_mlx_f32, hidden_on_mlx)
+                    }
+                };
+                if !attn_ran {
+                    break 'dev_moe false;
                 }
                 // The attention ran: the residual is on the device now.
-                hidden_on_sycl = true;
+                match dev {
+                    DevMoe::Sycl => hidden_on_sycl = true,
+                    DevMoe::Mlx => hidden_on_mlx = true,
+                }
                 h_norm.resize(n_new * d, 0.0);
-                let have_in = crate::accel::fetch_prefill_ffn_in_sycl(&mut h_norm);
+                let have_in = match dev {
+                    DevMoe::Sycl => crate::accel::fetch_prefill_ffn_in_sycl(&mut h_norm),
+                    DevMoe::Mlx => crate::accel::fetch_prefill_ffn_in_mlx(&mut h_norm),
+                };
                 if have_in
-                    && crate::moe::moe_ffn_chunk_sycl(
+                    && crate::moe::moe_ffn_chunk_dev(
+                        dev,
                         &h_norm,
                         n_new,
                         mb,
@@ -19806,12 +19861,20 @@ impl LlamaModel {
                         moe.n_experts_used as usize,
                     )
                 {
-                    break 'sycl_moe true;
+                    break 'dev_moe true;
                 }
                 // The experts did not run on the device: finish the layer on the host over
                 // the post-attention residual.
-                crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
-                hidden_on_sycl = false;
+                match dev {
+                    DevMoe::Sycl => {
+                        crate::accel::fetch_resident_prefill_hidden_sycl_f32(&mut hidden);
+                        hidden_on_sycl = false;
+                    }
+                    DevMoe::Mlx => {
+                        crate::accel::fetch_resident_prefill_hidden_mlx_f32(&mut hidden);
+                        hidden_on_mlx = false;
+                    }
+                }
                 if !have_in {
                     prefill_rows_rmsnorm(&hidden, block.ffn_norm(), &mut h_norm, d, cfg.rms_eps);
                 }
@@ -19829,7 +19892,7 @@ impl LlamaModel {
                 prefill_rows_add(&mut hidden, &ffn_out, d);
                 true
             };
-            if sycl_moe_ran {
+            if dev_moe_ran {
                 continue;
             }
             // The SYCL device-resident prefill block (no CUDA GPU): a DENSE layer over

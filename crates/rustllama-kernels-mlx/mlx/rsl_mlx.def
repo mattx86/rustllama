@@ -34,6 +34,7 @@ EXPORTS
     rsl_mlx_malloc_from_host
     rsl_mlx_malloc_device
     rsl_mlx_free
+    rsl_mlx_wrap_host
     rsl_mlx_memcpy_h2d
     rsl_mlx_memcpy_d2h
 
@@ -149,6 +150,12 @@ EXPORTS
     ; Device-resident PREFILL block (one command buffer a layer)
     rsl_mlx_prefill_block_f32
     rsl_mlx_prefill_block_fetch
+    rsl_mlx_prefill_block_fetch_ffn_in
+    rsl_mlx_moe_ffn_f32
+    rsl_mlx_moe_prefill_f32
+    rsl_mlx_decode_block_next_moe
+    rsl_mlx_decode_block_fetch_ffn_in
+    rsl_mlx_moe_ffn_routed_f32
 
     ; Fast matvec / GEMM kernels (rsl_mlx_fast.metal) + their enable mask
     rsl_mlx_fast_set_mask

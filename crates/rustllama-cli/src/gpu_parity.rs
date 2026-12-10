@@ -20774,6 +20774,930 @@ fn probe_metal_fast(
     mk::set_fast_mask(saved);
 }
 
+/// `moe:dev_ffn_mlx` — the Metal MoE decode FFN (`mk::moe_ffn_f32`): `top_k` routed experts
+/// (gate / up one format, down another) and a WIDER shared expert encoded into a decode chain
+/// over a host residual, then drained back. Graded as the FFN's DELTA (the residual after
+/// minus before) against the CPU reference `sum_e w_e · W_down_e · (silu(W_gate_e x) ⊙ W_up_e
+/// x)`, for format pairs on the fast matvecs and on the base kernels only, top-k with the
+/// shared expert, top-1 with it and top-k without it, the base and the fast matvecs.
+fn probe_moe_ffn_mlx() -> (&'static str, String) {
+    use std::ffi::c_void;
+    const D_MODEL: usize = 512;
+    const D_FF: usize = 512;
+    const D_FF_SHARED: usize = 1536;
+    const TOP_K: usize = 4;
+    let started = Instant::now();
+    let Some(s) = mk::MlxStream::create(0) else {
+        return ("SKIP", "no Metal stream".to_string());
+    };
+    let pairs: [(&str, &str); 5] = [
+        ("q4_k", "q6_k"),
+        ("q4_k", "q5_0"),
+        ("q8_0", "q8_0"),
+        ("q4_0", "q4_1"),
+        ("q5_k", "iq4_xs"),
+    ];
+    let mut rng = XorShift(0x5EED);
+    let x: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(1.0)).collect();
+    let hidden0: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
+    let routed_w: Vec<f32> = (0..TOP_K).map(|e| 0.1 + 0.2 * e as f32).collect();
+    let shared_w = 0.7f32;
+    let ff = |e: usize| if e == TOP_K { D_FF_SHARED } else { D_FF };
+    let saved_mask = mk::fast_mask();
+    let fast_mv = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_decode_bit(i));
+    let (mut worst_cos, mut worst_rel, mut cases) = (1.0f64, 0.0f64, 0usize);
+    let mut ok_all = true;
+    let mut fail: Option<(&'static str, String)> = None;
+    'pairs: for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
+        let (Some(cgu), Some(cd), Some(lgu), Some(ld)) = (
+            sycl_block_code(fgu),
+            sycl_block_code(fd),
+            layout_find(fgu),
+            layout_find(fd),
+        ) else {
+            fail = Some(("KERNEL_ERR", format!("no block code / layout {fgu}/{fd}")));
+            break;
+        };
+        let (mv_gu, mv_d) = (cpu_matvec_for(fgu), cpu_matvec_for(fd));
+        let seed = 0x2000 * (pi as u32 + 1);
+        // Experts 0..TOP_K routed, TOP_K the shared expert.
+        let n_exp = TOP_K + 1;
+        let g: Vec<Vec<u8>> = (0..n_exp)
+            .map(|e| gen_quant_bytes(lgu, ff(e), D_MODEL, seed + 3 * e as u32))
+            .collect();
+        let u: Vec<Vec<u8>> = (0..n_exp)
+            .map(|e| gen_quant_bytes(lgu, ff(e), D_MODEL, seed + 3 * e as u32 + 1))
+            .collect();
+        let dn: Vec<Vec<u8>> = (0..n_exp)
+            .map(|e| gen_quant_bytes(ld, D_MODEL, ff(e), seed + 3 * e as u32 + 2))
+            .collect();
+        let bufs: Option<Vec<_>> = (0..n_exp)
+            .map(|e| {
+                Some((
+                    mk::MlxDeviceBuffer::from_host(&s, &g[e])?,
+                    mk::MlxDeviceBuffer::from_host(&s, &u[e])?,
+                    mk::MlxDeviceBuffer::from_host(&s, &dn[e])?,
+                ))
+            })
+            .collect();
+        let Some(bufs) = bufs else {
+            fail = Some(("KERNEL_ERR", "Metal buffer allocation failed".to_string()));
+            break;
+        };
+        let ptr = |sel: usize, e: usize| -> *const c_void {
+            match sel {
+                0 => bufs[e].0.as_ptr(),
+                1 => bufs[e].1.as_ptr(),
+                _ => bufs[e].2.as_ptr(),
+            }
+        };
+        let (sg, su, sd) = ([ptr(0, TOP_K)], [ptr(1, TOP_K)], [ptr(2, TOP_K)]);
+        let sw = [shared_w];
+        let shared = mk::MoeSet {
+            gate: &sg,
+            up: &su,
+            down: &sd,
+            code_gu: cgu.code(),
+            code_down: cd.code(),
+            d_ff: D_FF_SHARED,
+            weights: &sw,
+        };
+        for mask in [0, fast_mv] {
+            mk::set_fast_mask(mask);
+            for (n_routed, with_shared) in [(TOP_K, true), (1, true), (TOP_K, false)] {
+                let gp: Vec<*const c_void> = (0..n_routed).map(|e| ptr(0, e)).collect();
+                let up: Vec<*const c_void> = (0..n_routed).map(|e| ptr(1, e)).collect();
+                let dp: Vec<*const c_void> = (0..n_routed).map(|e| ptr(2, e)).collect();
+                let routed = mk::MoeSet {
+                    gate: &gp,
+                    up: &up,
+                    down: &dp,
+                    code_gu: cgu.code(),
+                    code_down: cd.code(),
+                    d_ff: D_FF,
+                    weights: &routed_w[..n_routed],
+                };
+                // SAFETY: every pointer is a live buffer of `s` holding the format and shape
+                // stated; the drain below completes the chain before any of them drops.
+                let r = unsafe {
+                    mk::moe_ffn_f32(
+                        &s,
+                        &x,
+                        &hidden0,
+                        &routed,
+                        with_shared.then_some(&shared),
+                        false,
+                    )
+                };
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        fail = Some(("SKIP", format!("moe-ffn-declined {fgu}/{fd}")));
+                        break 'pairs;
+                    }
+                    Err(e) => {
+                        fail = Some(("KERNEL_ERR", format!("moe-ffn {fgu}/{fd}: {e}")));
+                        break 'pairs;
+                    }
+                }
+                let mut hidden = vec![0f32; D_MODEL];
+                // SAFETY: `s` is this probe's stream; `hidden` is the model width.
+                if let Err(e) = unsafe { mk::decode_block_drain(&s, Some(&mut hidden)) } {
+                    fail = Some(("KERNEL_ERR", format!("drain {fgu}/{fd}: {e}")));
+                    break 'pairs;
+                }
+                let mut delta_ref = vec![0f32; D_MODEL];
+                let experts = (0..n_routed)
+                    .map(|e| (e, routed_w[e]))
+                    .chain(with_shared.then_some((TOP_K, shared_w)));
+                for (e, w) in experts {
+                    let f = ff(e);
+                    let (mut gv, mut uv, mut av) = (vec![0f32; f], vec![0f32; f], vec![0f32; f]);
+                    mv_gu(&g[e], &x, &mut gv, f, D_MODEL);
+                    mv_gu(&u[e], &x, &mut uv, f, D_MODEL);
+                    k::silu_mul_f32(&gv, &uv, &mut av);
+                    let mut o = vec![0f32; D_MODEL];
+                    mv_d(&dn[e], &av, &mut o, D_MODEL, f);
+                    for (d, v) in delta_ref.iter_mut().zip(&o) {
+                        *d += w * v;
+                    }
+                }
+                if !delta_ref.iter().all(|v| v.is_finite()) {
+                    fail = Some(("SKIP", "cpu-reference-nonfinite".to_string()));
+                    break 'pairs;
+                }
+                let delta: Vec<f32> = hidden.iter().zip(&hidden0).map(|(h, a)| h - a).collect();
+                // Only the f32 summation order differs from the reference: scale-relative.
+                let (cos, _) = compare(&delta, &delta_ref);
+                let rel = scale_err(&delta, &delta_ref);
+                cases += 1;
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(rel);
+                if !(cos > 0.99999 && rel < 1e-3) {
+                    ok_all = false;
+                }
+            }
+        }
+    }
+    mk::set_fast_mask(saved_mask);
+    if let Some(f) = fail {
+        return f;
+    }
+    (
+        if ok_all { "OK" } else { "MISCOMPUTE" },
+        format!(
+            "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={cases} (q4_k/q6_k q4_k/q5_0 \
+             q8_0/q8_0 q4_0/q4_1 q5_k/iq4_xs; top{TOP_K}+shared {D_FF_SHARED}, top1+shared, \
+             top{TOP_K}; base + fast matvecs) ms={}",
+            started.elapsed().as_millis()
+        ),
+    )
+}
+
+/// `moe:dev_route_mlx` — the Metal MoE decode FFN ROUTED ON THE DEVICE
+/// (`mk::moe_ffn_routed_f32`): an attention-only decode block chains for it
+/// (`mk::decode_block_next_moe`), then the router, the picked experts' expert-indexed gate /
+/// up / down over STACKED expert tensors, the shared expert and the combine are encoded into
+/// the same chain and drained. Graded as the FFN's delta (the drained residual minus the same
+/// block's residual run unchained) against the CPU: routing over the unchained block's FFN
+/// input (f64 logits; softmax or sigmoid, top-k by score + bias with ties to the lower index,
+/// renormalized, scaled), the picked experts and the shared expert through the CPU matvecs.
+/// Also: a chained block with no FFN after it, drained, hands back the unchained run's FFN
+/// input and residual bit for bit (`mk::decode_block_fetch_ffn_in`, the decline path). Four
+/// format pairs; softmax + gated shared expert, sigmoid + bias + scale + ungated shared
+/// expert, softmax unnormalized without one; base and fast matvecs.
+fn probe_moe_route_mlx() -> (&'static str, String) {
+    const HEAD_DIM: usize = 64;
+    const N_HEADS: usize = 4;
+    const N_KV: usize = 2;
+    const D_MODEL: usize = 512;
+    const D_FF: usize = 512;
+    const D_FF_SHARED: usize = 1024;
+    const N_EXP: usize = 40;
+    const MAX_CTX: usize = 8;
+    const EPS: f32 = 1e-5;
+    let started = Instant::now();
+    let Some(s) = mk::MlxStream::create(0) else {
+        return ("SKIP", "no Metal stream".to_string());
+    };
+    let d_q = N_HEADS * HEAD_DIM;
+    let d_kv = N_KV * HEAD_DIM;
+    let (Some(q4k), Some(cq)) = (layout_find("q4_k"), sycl_block_code("q4_k")) else {
+        return ("KERNEL_ERR", "no q4_k layout / code".to_string());
+    };
+    let wq = gen_quant_bytes(q4k, d_q, D_MODEL, 0x3101);
+    let wk = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x3202);
+    let wv = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x3303);
+    let wo = gen_quant_bytes(q4k, D_MODEL, d_q, 0x3404);
+    let mut rng = XorShift(0x3E0F);
+    let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    // Alternating signs: the FFN input's sum is then ~0. The synthetic Q4_K weights have a
+    // mean of ~+1.6, so with every norm weight positive each gate row was ~mu * sum(x),
+    // all ~-360, SiLU zeroed every expert and the delta rounded to exactly 0.
+    let ffn_norm: Vec<f32> = (0..D_MODEL)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 } * (0.5 + rng.f32_pm(0.2)))
+        .collect();
+    let inv_freq: Vec<f32> = (0..HEAD_DIM / 2)
+        .map(|j| 1.0f32 / 10000f32.powf(2.0 * j as f32 / HEAD_DIM as f32))
+        .collect();
+    let hidden0: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(1.0)).collect();
+    let router: Vec<f32> = (0..N_EXP * D_MODEL).map(|_| rng.f32_pm(0.25)).collect();
+    let sh_gate: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(0.1)).collect();
+    let bias: Vec<f32> = (0..N_EXP).map(|_| rng.f32_pm(0.05)).collect();
+    let zeros = vec![0f32; N_KV * MAX_CTX * HEAD_DIM];
+    let (
+        Some(bq),
+        Some(bk),
+        Some(bv),
+        Some(bo),
+        Some(br),
+        Some(bsh),
+        Some(mut kmir),
+        Some(mut vmir),
+    ) = (
+        mk::MlxDeviceBuffer::from_host(&s, &wq),
+        mk::MlxDeviceBuffer::from_host(&s, &wk),
+        mk::MlxDeviceBuffer::from_host(&s, &wv),
+        mk::MlxDeviceBuffer::from_host(&s, &wo),
+        mk_upload_f32(&s, &router),
+        mk_upload_f32(&s, &sh_gate),
+        mk_upload_f32(&s, &zeros),
+        mk_upload_f32(&s, &zeros),
+    )
+    else {
+        return ("SKIP", "device-alloc-failed".to_string());
+    };
+    let (kmir_p, vmir_p) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
+    // One attention-only decode block at position 0 (kv_len 1): `chain_out` leaves it open.
+    let run_block = |chain_out: bool,
+                     hidden: &mut [f32],
+                     hn2: &mut [f32]|
+     -> Result<(bool, bool, bool), mk::MlxError> {
+        let mut k_row = vec![0f32; d_kv];
+        let mut v_row = vec![0f32; d_kv];
+        let null = std::ptr::null();
+        // SAFETY: the weights / mirrors are live buffers of `s` in the formats and shapes
+        // given; the host slices are the model width / K-V width.
+        unsafe {
+            mk::decode_attn_block_f32(
+                &s,
+                bq.as_ptr(),
+                cq.code(),
+                bk.as_ptr(),
+                cq.code(),
+                bv.as_ptr(),
+                cq.code(),
+                bo.as_ptr(),
+                cq.code(),
+                None,
+                attn_norm.as_ptr(),
+                ffn_norm.as_ptr(),
+                inv_freq.as_ptr(),
+                null,
+                null,
+                [null; 3],
+                mk::GenExtras::default(),
+                hidden.as_mut_ptr(),
+                hn2.as_mut_ptr(),
+                k_row.as_mut_ptr(),
+                v_row.as_mut_ptr(),
+                kmir_p,
+                vmir_p,
+                N_HEADS as u32,
+                N_KV as u32,
+                HEAD_DIM as u32,
+                D_MODEL as u32,
+                0,
+                MAX_CTX as u32,
+                1,
+                EPS,
+                0,
+                0.0,
+                false,
+                false,
+                chain_out,
+            )
+        }
+    };
+    let pairs: [(&str, &str); 4] = [
+        ("q4_k", "q6_k"),
+        ("q8_0", "q4_0"),
+        ("q5_0", "q4_1"),
+        ("iq4_nl", "q5_1"),
+    ];
+    // (sigmoid, norm_topk, bias, scale, top_k, shared: 0 none / 1 gated / 2 ungated)
+    let cases: [(bool, bool, bool, f32, usize, u8); 3] = [
+        (false, true, false, 1.0, 8, 1),
+        (true, true, true, 2.5, 6, 2),
+        (false, false, false, 1.0, 4, 0),
+    ];
+    let saved_mask = mk::fast_mask();
+    let fast_mv = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_decode_bit(i));
+    let (mut worst_cos, mut worst_rel, mut min_margin, mut n_cases) =
+        (1.0f64, 0.0f64, f32::INFINITY, 0usize);
+    let (mut ok_all, mut fetch_exact) = (true, true);
+    let mut first_bad = String::new();
+    let mut fail: Option<(&'static str, String)> = None;
+    'masks: for mask in [0, fast_mv] {
+        mk::set_fast_mask(mask);
+        // The reference block, unchained: its residual and FFN input.
+        let mut hidden_attn = hidden0.clone();
+        let mut hn2 = vec![0f32; D_MODEL];
+        match run_block(false, &mut hidden_attn, &mut hn2) {
+            Ok((true, _, false)) => {}
+            Ok(r) => {
+                fail = Some(("SKIP", format!("block declined {r:?}")));
+                break;
+            }
+            Err(e) => {
+                fail = Some(("KERNEL_ERR", format!("block: {e}")));
+                break;
+            }
+        }
+        // The decline path: chained for a routed FFN that does not follow.
+        mk::decode_block_next_moe(&s);
+        let (mut hid_c, mut hn_c) = (hidden0.clone(), vec![0f32; D_MODEL]);
+        match run_block(true, &mut hid_c, &mut hn_c) {
+            Ok((true, false, true)) => {}
+            Ok(r) => {
+                fail = Some((
+                    "MISCOMPUTE",
+                    format!("attention-only block did not chain {r:?}"),
+                ));
+                break;
+            }
+            Err(e) => {
+                fail = Some(("KERNEL_ERR", format!("chained block: {e}")));
+                break;
+            }
+        }
+        let mut drained = vec![0f32; D_MODEL];
+        let mut fetched = vec![0f32; D_MODEL];
+        // SAFETY: `s` is this probe's stream; the buffers are the model width.
+        let got = unsafe {
+            mk::decode_block_drain(&s, Some(&mut drained)).is_ok()
+                && mk::decode_block_fetch_ffn_in(&s, &mut fetched)
+        };
+        fetch_exact &= got && fetched == hn2 && drained == hidden_attn;
+        // CPU reference scores over the reference FFN input (f64 logits).
+        let dot = |w: &[f32]| -> f32 {
+            w.iter()
+                .zip(&hn2)
+                .map(|(a, b)| *a as f64 * *b as f64)
+                .sum::<f64>() as f32
+        };
+        let logits: Vec<f32> = (0..N_EXP)
+            .map(|e| dot(&router[e * D_MODEL..][..D_MODEL]))
+            .collect();
+        let sh_logit = dot(&sh_gate);
+        for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
+            let (Some(cgu), Some(cd), Some(lgu), Some(ld)) = (
+                sycl_block_code(fgu),
+                sycl_block_code(fd),
+                layout_find(fgu),
+                layout_find(fd),
+            ) else {
+                fail = Some(("KERNEL_ERR", format!("no block code / layout {fgu}/{fd}")));
+                break 'masks;
+            };
+            let (mv_gu, mv_d) = (cpu_matvec_for(fgu), cpu_matvec_for(fd));
+            // Even seeds: `gen_quant_bytes` seeds with `seed | 1`.
+            let seed = 0x4000 * (pi as u32 + 1);
+            let g = gen_quant_bytes(lgu, N_EXP * D_FF, D_MODEL, seed);
+            let u = gen_quant_bytes(lgu, N_EXP * D_FF, D_MODEL, seed + 2);
+            let dn = gen_quant_bytes(ld, N_EXP * D_MODEL, D_FF, seed + 4);
+            let sg = gen_quant_bytes(lgu, D_FF_SHARED, D_MODEL, seed + 6);
+            let su = gen_quant_bytes(lgu, D_FF_SHARED, D_MODEL, seed + 8);
+            let sd = gen_quant_bytes(ld, D_MODEL, D_FF_SHARED, seed + 10);
+            let (stride_gu, stride_d) = (g.len() / N_EXP, dn.len() / N_EXP);
+            let (Some(bg), Some(bu), Some(bd), Some(bsg), Some(bsu), Some(bsd)) = (
+                mk::MlxDeviceBuffer::from_host(&s, &g),
+                mk::MlxDeviceBuffer::from_host(&s, &u),
+                mk::MlxDeviceBuffer::from_host(&s, &dn),
+                mk::MlxDeviceBuffer::from_host(&s, &sg),
+                mk::MlxDeviceBuffer::from_host(&s, &su),
+                mk::MlxDeviceBuffer::from_host(&s, &sd),
+            ) else {
+                fail = Some(("SKIP", "device-alloc-failed".to_string()));
+                break 'masks;
+            };
+            // One expert's FFN through the CPU matvecs.
+            let expert = |gw: &[u8], uw: &[u8], dw: &[u8], f: usize, out: &mut [f32], w: f32| {
+                let (mut gv, mut uv, mut av) = (vec![0f32; f], vec![0f32; f], vec![0f32; f]);
+                mv_gu(gw, &hn2, &mut gv, f, D_MODEL);
+                mv_gu(uw, &hn2, &mut uv, f, D_MODEL);
+                k::silu_mul_f32(&gv, &uv, &mut av);
+                let mut o = vec![0f32; D_MODEL];
+                mv_d(dw, &av, &mut o, D_MODEL, f);
+                for (d, v) in out.iter_mut().zip(&o) {
+                    *d += w * v;
+                }
+            };
+            for &(sigmoid, norm_topk, has_bias, scale, top_k, shared) in &cases {
+                let mut score = logits.clone();
+                if sigmoid {
+                    for v in score.iter_mut() {
+                        *v = 1.0 / (1.0 + (-*v).exp());
+                    }
+                } else {
+                    let mx = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0f32;
+                    for v in score.iter_mut() {
+                        *v = (*v - mx).exp();
+                        sum += *v;
+                    }
+                    for v in score.iter_mut() {
+                        *v /= sum;
+                    }
+                }
+                let sel = |e: usize| score[e] + if has_bias { bias[e] } else { 0.0 };
+                let picks = rustllama_models::moe::top_k_by(N_EXP, top_k, sel);
+                let mut sorted: Vec<f32> = (0..N_EXP).map(sel).collect();
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                min_margin = min_margin.min(sorted[top_k - 1] - sorted[top_k]);
+                let mut wts: Vec<f32> = picks.iter().map(|&e| score[e]).collect();
+                if norm_topk {
+                    let sum: f32 = wts.iter().sum();
+                    for w in wts.iter_mut() {
+                        *w /= sum;
+                    }
+                }
+                for w in wts.iter_mut() {
+                    *w *= scale;
+                }
+                let mut delta_ref = vec![0f32; D_MODEL];
+                for (&e, &w) in picks.iter().zip(&wts) {
+                    expert(
+                        &g[e * stride_gu..][..stride_gu],
+                        &u[e * stride_gu..][..stride_gu],
+                        &dn[e * stride_d..][..stride_d],
+                        D_FF,
+                        &mut delta_ref,
+                        w,
+                    );
+                }
+                if shared != 0 {
+                    let w = if shared == 1 {
+                        1.0 / (1.0 + (-sh_logit).exp())
+                    } else {
+                        1.0
+                    };
+                    expert(&sg, &su, &sd, D_FF_SHARED, &mut delta_ref, w);
+                }
+                if !delta_ref.iter().all(|v| v.is_finite()) {
+                    fail = Some(("SKIP", "cpu-reference-nonfinite".to_string()));
+                    break 'masks;
+                }
+                let dev = mk::MoeRoutedDev {
+                    d_model: D_MODEL,
+                    n_exp: N_EXP,
+                    top_k,
+                    router: br.as_ptr(),
+                    router_f16: false,
+                    sigmoid,
+                    norm_topk,
+                    scale,
+                    d_ff: D_FF,
+                    gate: bg.as_ptr(),
+                    up: bu.as_ptr(),
+                    code_gu: cgu.code(),
+                    stride_gu: stride_gu as u64,
+                    down: bd.as_ptr(),
+                    code_down: cd.code(),
+                    stride_down: stride_d as u64,
+                    shared: (shared != 0).then(|| mk::MoeSharedDev {
+                        d_ff: D_FF_SHARED,
+                        gate: bsg.as_ptr(),
+                        up: bsu.as_ptr(),
+                        code_gu: cgu.code(),
+                        down: bsd.as_ptr(),
+                        code_down: cd.code(),
+                    }),
+                    shared_gate: if shared == 1 {
+                        bsh.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    shared_gate_f16: false,
+                    gelu: false,
+                };
+                let sel_bias = has_bias.then_some(&bias[..]);
+                // SAFETY: every pointer is a live buffer of `s` in the format and shape stated
+                // (N_EXP experts at their strides); the drain below completes the chain.
+                match unsafe { mk::moe_ffn_routed_f32(&s, &dev, sel_bias, true) } {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        fail = Some(("SKIP", format!("routed-ffn-declined {fgu}/{fd}")));
+                        break 'masks;
+                    }
+                    Err(e) => {
+                        fail = Some(("KERNEL_ERR", format!("dry run {fgu}/{fd}: {e}")));
+                        break 'masks;
+                    }
+                }
+                mk::decode_block_next_moe(&s);
+                let (mut hid, mut hn) = (hidden0.clone(), vec![0f32; D_MODEL]);
+                if !matches!(run_block(true, &mut hid, &mut hn), Ok((true, false, true))) {
+                    fail = Some((
+                        "MISCOMPUTE",
+                        "attention-only block did not chain".to_string(),
+                    ));
+                    break 'masks;
+                }
+                // SAFETY: as the dry run; the chain the block left is open on `s`.
+                let r = unsafe { mk::moe_ffn_routed_f32(&s, &dev, sel_bias, false) };
+                let mut hidden_dev = vec![0f32; D_MODEL];
+                // SAFETY: `s` is this probe's stream; the model width.
+                let drained = unsafe { mk::decode_block_drain(&s, Some(&mut hidden_dev)) };
+                match (r, drained) {
+                    (Ok(true), Ok(())) => {}
+                    (r, d) => {
+                        fail = Some((
+                            "KERNEL_ERR",
+                            format!("routed ffn {fgu}/{fd}: {r:?} / drain {d:?}"),
+                        ));
+                        break 'masks;
+                    }
+                }
+                let delta: Vec<f32> = hidden_dev
+                    .iter()
+                    .zip(&hidden_attn)
+                    .map(|(h, a)| h - a)
+                    .collect();
+                let (cos, _) = compare(&delta, &delta_ref);
+                let rel = scale_err(&delta, &delta_ref);
+                n_cases += 1;
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(rel);
+                if !(cos > 0.99999 && rel < 1e-3) {
+                    ok_all = false;
+                    if first_bad.is_empty() {
+                        first_bad = format!(
+                            " first_bad={fgu}/{fd}:sigmoid={sigmoid}:top{top_k}:shared={shared}:\
+                             mask={mask:#x}:cos={cos:.6}:rel={rel:.2e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    mk::set_fast_mask(saved_mask);
+    if let Some(f) = fail {
+        return f;
+    }
+    (
+        if ok_all && fetch_exact {
+            "OK"
+        } else {
+            "MISCOMPUTE"
+        },
+        format!(
+            "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={n_cases}{first_bad} \
+             min_route_margin={min_margin:.2e} fetch_exact={fetch_exact} (q4_k/q6_k q8_0/q4_0 \
+             q5_0/q4_1 iq4_nl/q5_1; {N_EXP} experts: softmax top8 + gated shared, sigmoid + \
+             bias x2.5 top6 + shared, softmax unnormalized top4; base + fast matvecs) ms={}",
+            started.elapsed().as_millis()
+        ),
+    )
+}
+
+/// `moe:dev_prefill_mlx`: an ATTENTION-ONLY Metal prefill block (the residual and the FFN
+/// input kept on the device), then the MoE prefill over the chunk's rows sorted by expert —
+/// graded as the residual's change against the CPU reference over the block's own FFN input
+/// (five format pairs; 24 / 100 tokens with a gated shared expert, 40 without; base and
+/// fast GEMMs).
+fn probe_moe_prefill_mlx() -> (&'static str, String) {
+    use std::ffi::c_void;
+    const HEAD_DIM: usize = 64;
+    const N_HEADS: usize = 4;
+    const N_KV: usize = 2;
+    const D_MODEL: usize = 512;
+    const D_FF: usize = 512;
+    const D_FF_SHARED: usize = 1024;
+    const N_EXP: usize = 6;
+    const TOP_K: usize = 2;
+    const MAX_CTX: usize = 128;
+    const EPS: f32 = 1e-5;
+    let started = Instant::now();
+    let Some(s) = mk::MlxStream::create(0) else {
+        return ("SKIP", "no Metal stream".to_string());
+    };
+    let d_q = N_HEADS * HEAD_DIM;
+    let d_kv = N_KV * HEAD_DIM;
+    let (Some(q4k), Some(cq)) = (layout_find("q4_k"), sycl_block_code("q4_k")) else {
+        return ("KERNEL_ERR", "no q4_k layout / code".to_string());
+    };
+    let wq = gen_quant_bytes(q4k, d_q, D_MODEL, 0x2101);
+    let wk = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x2202);
+    let wv = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x2303);
+    let wo = gen_quant_bytes(q4k, D_MODEL, d_q, 0x2404);
+    let mut rng = XorShift(0x2E0F);
+    let attn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let ffn_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let inv_freq: Vec<f32> = (0..HEAD_DIM / 2)
+        .map(|j| 1.0f32 / 10000f32.powf(2.0 * j as f32 / HEAD_DIM as f32))
+        .collect();
+    let zeros = vec![0f32; N_KV * MAX_CTX * HEAD_DIM];
+    let (Some(bq), Some(bk), Some(bv), Some(bo), Some(mut kmir), Some(mut vmir)) = (
+        mk::MlxDeviceBuffer::from_host(&s, &wq),
+        mk::MlxDeviceBuffer::from_host(&s, &wk),
+        mk::MlxDeviceBuffer::from_host(&s, &wv),
+        mk::MlxDeviceBuffer::from_host(&s, &wo),
+        mk_upload_f32(&s, &zeros),
+        mk_upload_f32(&s, &zeros),
+    ) else {
+        return ("SKIP", "device-alloc-failed".to_string());
+    };
+    let pw = |b: &mk::MlxDeviceBuffer<'_>| mk::PrefillWeight {
+        ptr: b.as_ptr(),
+        code: cq.code(),
+    };
+    let none = mk::PrefillWeight {
+        ptr: std::ptr::null(),
+        code: 0,
+    };
+    let weights = mk::PrefillWeights {
+        q: pw(&bq),
+        k: pw(&bk),
+        v: pw(&bv),
+        o: pw(&bo),
+        gate: none,
+        up: none,
+        down: none,
+        d_ff: 0,
+    };
+    let norms = mk::PrefillNorms {
+        attn_norm: attn_norm.as_ptr(),
+        ffn_norm: ffn_norm.as_ptr(),
+        inv_freq: inv_freq.as_ptr(),
+        q_norm: std::ptr::null(),
+        k_norm: std::ptr::null(),
+        bias: [std::ptr::null(); 3],
+    };
+    let shape = |n_tok: usize| mk::PrefillShape {
+        n_heads: N_HEADS as u32,
+        n_kv_heads: N_KV as u32,
+        head_dim: HEAD_DIM as u32,
+        d_model: D_MODEL as u32,
+        kv_len_base: 0,
+        n_new: n_tok as u32,
+        max_ctx: MAX_CTX as u32,
+        rms_eps: EPS,
+        window: 0,
+        softcap: 0.0,
+        rope_interleaved: false,
+    };
+    let pairs: [(&str, &str); 5] = [
+        ("q4_k", "q6_k"),
+        ("q4_k", "q5_0"),
+        ("q8_0", "q8_0"),
+        ("q4_0", "q4_1"),
+        ("q5_k", "iq4_xs"),
+    ];
+    let saved_mask = mk::fast_mask();
+    let fast_gemm = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_gemm_bit(i));
+    let (mut worst_cos, mut worst_rel, mut cases) = (1.0f64, 0.0f64, 0usize);
+    let mut ok_all = true;
+    let mut fail: Option<(&'static str, String)> = None;
+    'pairs: for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
+        let (Some(cgu), Some(cd), Some(lgu), Some(ld)) = (
+            sycl_block_code(fgu),
+            sycl_block_code(fd),
+            layout_find(fgu),
+            layout_find(fd),
+        ) else {
+            fail = Some(("KERNEL_ERR", format!("no block code / layout {fgu}/{fd}")));
+            break;
+        };
+        let (mv_gu, mv_d) = (cpu_matvec_for(fgu), cpu_matvec_for(fd));
+        let seed = 0x3000 * (pi as u32 + 1);
+        // Experts 0..N_EXP routed, N_EXP the shared one.
+        let ff_of = |e: usize| if e == N_EXP { D_FF_SHARED } else { D_FF };
+        let g: Vec<Vec<u8>> = (0..=N_EXP)
+            .map(|e| gen_quant_bytes(lgu, ff_of(e), D_MODEL, seed + 3 * e as u32))
+            .collect();
+        let u: Vec<Vec<u8>> = (0..=N_EXP)
+            .map(|e| gen_quant_bytes(lgu, ff_of(e), D_MODEL, seed + 3 * e as u32 + 1))
+            .collect();
+        let dn: Vec<Vec<u8>> = (0..=N_EXP)
+            .map(|e| gen_quant_bytes(ld, D_MODEL, ff_of(e), seed + 3 * e as u32 + 2))
+            .collect();
+        let bufs: Option<Vec<_>> = (0..=N_EXP)
+            .map(|e| {
+                Some((
+                    mk::MlxDeviceBuffer::from_host(&s, &g[e])?,
+                    mk::MlxDeviceBuffer::from_host(&s, &u[e])?,
+                    mk::MlxDeviceBuffer::from_host(&s, &dn[e])?,
+                ))
+            })
+            .collect();
+        let Some(bufs) = bufs else {
+            fail = Some(("KERNEL_ERR", "Metal buffer allocation failed".to_string()));
+            break;
+        };
+        let ptr = |sel: usize, e: usize| -> *const c_void {
+            match sel {
+                0 => bufs[e].0.as_ptr(),
+                1 => bufs[e].1.as_ptr(),
+                _ => bufs[e].2.as_ptr(),
+            }
+        };
+        let (sg, su, sd) = ([ptr(0, N_EXP)], [ptr(1, N_EXP)], [ptr(2, N_EXP)]);
+        let shared = mk::MoeSet {
+            gate: &sg,
+            up: &su,
+            down: &sd,
+            code_gu: cgu.code(),
+            code_down: cd.code(),
+            d_ff: D_FF_SHARED,
+            weights: &[],
+        };
+        for mask in [0, fast_gemm] {
+            for (n_tok, with_shared) in [(24usize, true), (100, true), (40, false)] {
+                let mut hidden: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
+                mk::set_fast_mask(mask);
+                // SAFETY: the weights and mirrors are live buffers of `s` of the shapes
+                // above; the norms and `hidden` are host vectors of the documented lengths;
+                // the call waits before returning.
+                let r = unsafe {
+                    mk::prefill_block_f32(
+                        &s,
+                        &weights,
+                        &norms,
+                        mk::GenExtras::default(),
+                        hidden.as_mut_ptr(),
+                        kmir.as_mut_ptr(),
+                        vmir.as_mut_ptr(),
+                        shape(n_tok),
+                        false,
+                        true,
+                    )
+                };
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        fail = Some(("SKIP", "attention-only-block-declined".to_string()));
+                        break 'pairs;
+                    }
+                    Err(e) => {
+                        fail = Some(("KERNEL_ERR", format!("attn-block {e:?}")));
+                        break 'pairs;
+                    }
+                }
+                let mut hn = vec![0f32; n_tok * D_MODEL];
+                let mut hidden_a = vec![0f32; n_tok * D_MODEL];
+                // SAFETY: `s` is this probe's stream; the slices are the chunk's size.
+                let fetched = unsafe {
+                    (
+                        mk::prefill_block_fetch_ffn_in(&s, &mut hn),
+                        mk::prefill_block_fetch(&s, &mut hidden_a),
+                    )
+                };
+                if fetched != (true, true) {
+                    fail = Some((
+                        "KERNEL_ERR",
+                        format!("fetch (ffn_in, hidden) = {fetched:?}"),
+                    ));
+                    break 'pairs;
+                }
+                // Picks: two distinct experts a token, weights in (0.1, 0.9).
+                let picks: Vec<[(usize, f32); TOP_K]> = (0..n_tok)
+                    .map(|t| {
+                        let e0 = t % N_EXP;
+                        let e1 = (e0 + 1 + t % (N_EXP - 1)) % N_EXP;
+                        [(e0, 0.5 + rng.f32_pm(0.4)), (e1, 0.5 + rng.f32_pm(0.4))]
+                    })
+                    .collect();
+                let shared_scale: Vec<f32> = (0..n_tok).map(|_| 0.5 + rng.f32_pm(0.4)).collect();
+                // Sort the (token, pick) rows by expert (moe.rs' grouping).
+                let mut perm = Vec::with_capacity(n_tok * TOP_K);
+                let mut combine = vec![0i32; n_tok * TOP_K];
+                let mut wts = vec![0f32; n_tok * TOP_K];
+                let (mut first, mut rows, mut ge) = (Vec::new(), Vec::new(), Vec::new());
+                for e in 0..N_EXP {
+                    let s0 = perm.len();
+                    for (t, p) in picks.iter().enumerate() {
+                        for (j, &(pe, w)) in p.iter().enumerate() {
+                            if pe == e {
+                                combine[t * TOP_K + j] = perm.len() as i32;
+                                wts[t * TOP_K + j] = w;
+                                perm.push(t as i32);
+                            }
+                        }
+                    }
+                    if perm.len() > s0 {
+                        first.push(s0 as i32);
+                        rows.push((perm.len() - s0) as i32);
+                        ge.push(e);
+                    }
+                }
+                let gp: Vec<*const c_void> = ge.iter().map(|&e| ptr(0, e)).collect();
+                let up: Vec<*const c_void> = ge.iter().map(|&e| ptr(1, e)).collect();
+                let dp: Vec<*const c_void> = ge.iter().map(|&e| ptr(2, e)).collect();
+                let routed = mk::MoeSet {
+                    gate: &gp,
+                    up: &up,
+                    down: &dp,
+                    code_gu: cgu.code(),
+                    code_down: cd.code(),
+                    d_ff: D_FF,
+                    weights: &[],
+                };
+                let routing = mk::MoeChunkRouting {
+                    perm: &perm,
+                    combine: &combine,
+                    wts: &wts,
+                    first: &first,
+                    rows: &rows,
+                    top_k: TOP_K,
+                };
+                // SAFETY: every pointer is a live buffer of `s` holding the format and shape
+                // stated; the attention-only block above left the residual and the FFN input;
+                // the call waits before returning.
+                let r = unsafe {
+                    mk::moe_prefill_f32(
+                        &s,
+                        n_tok,
+                        D_MODEL,
+                        &routing,
+                        &routed,
+                        with_shared.then_some(&shared),
+                        with_shared.then_some(shared_scale.as_slice()),
+                        false,
+                    )
+                };
+                mk::set_fast_mask(saved_mask);
+                match r {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        fail = Some(("SKIP", format!("moe-prefill-declined {fgu}/{fd}")));
+                        break 'pairs;
+                    }
+                    Err(e) => {
+                        fail = Some(("KERNEL_ERR", format!("moe-prefill {fgu}/{fd}: {e}")));
+                        break 'pairs;
+                    }
+                }
+                let mut hidden_b = vec![0f32; n_tok * D_MODEL];
+                // SAFETY: as above.
+                if !unsafe { mk::prefill_block_fetch(&s, &mut hidden_b) } {
+                    fail = Some(("KERNEL_ERR", "fetch hidden after moe-prefill".to_string()));
+                    break 'pairs;
+                }
+                // CPU reference over the block's own FFN input, every token's picks + shared.
+                let mut delta_ref = vec![0f32; n_tok * D_MODEL];
+                for t in 0..n_tok {
+                    let x = &hn[t * D_MODEL..(t + 1) * D_MODEL];
+                    let experts = picks[t]
+                        .iter()
+                        .copied()
+                        .chain(with_shared.then_some((N_EXP, shared_scale[t])));
+                    for (e, w) in experts {
+                        let ff = ff_of(e);
+                        let (mut gv, mut uv, mut av) =
+                            (vec![0f32; ff], vec![0f32; ff], vec![0f32; ff]);
+                        mv_gu(&g[e], x, &mut gv, ff, D_MODEL);
+                        mv_gu(&u[e], x, &mut uv, ff, D_MODEL);
+                        k::silu_mul_f32(&gv, &uv, &mut av);
+                        let mut o = vec![0f32; D_MODEL];
+                        mv_d(&dn[e], &av, &mut o, D_MODEL, ff);
+                        for (d, v) in delta_ref[t * D_MODEL..(t + 1) * D_MODEL].iter_mut().zip(&o) {
+                            *d += w * v;
+                        }
+                    }
+                }
+                if !delta_ref.iter().all(|v| v.is_finite()) {
+                    fail = Some(("SKIP", "cpu-reference-nonfinite".to_string()));
+                    break 'pairs;
+                }
+                let delta: Vec<f32> = hidden_b.iter().zip(&hidden_a).map(|(b, a)| b - a).collect();
+                // Only the f32 summation order differs from the reference: scale-relative.
+                let (cos, _) = compare(&delta, &delta_ref);
+                let rel = scale_err(&delta, &delta_ref);
+                cases += 1;
+                worst_cos = worst_cos.min(cos);
+                worst_rel = worst_rel.max(rel);
+                if !(cos > 0.99999 && rel < 1e-3) {
+                    ok_all = false;
+                }
+            }
+        }
+    }
+    mk::set_fast_mask(saved_mask);
+    if let Some(f) = fail {
+        return f;
+    }
+    (
+        if ok_all { "OK" } else { "MISCOMPUTE" },
+        format!(
+            "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={cases} (q4_k/q6_k q4_k/q5_0 \
+             q8_0/q8_0 q4_0/q4_1 q5_k/iq4_xs; {N_EXP} experts top{TOP_K}, 24 + 100 tokens with \
+             a gated shared expert {D_FF_SHARED}, 40 without; base + fast GEMMs) ms={}",
+            started.elapsed().as_millis()
+        ),
+    )
+}
+
 pub fn run_metal_parity() -> anyhow::Result<()> {
     println!("Metal (MLX) kernel parity harness (Apple GPU backend, in-process)");
     let n_dev = mk::device_count();
@@ -23473,6 +24397,30 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             cu_emit(name, key, &detail);
             *counts.entry(key).or_default() += 1;
         }
+    }
+
+    // `moe:dev_ffn_mlx`: the MoE decode FFN on a decode chain.
+    {
+        let name = rustllama_tuner::VERDICT_MOE_DEV_FFN_MLX;
+        let (key, detail) = probe_moe_ffn_mlx();
+        cu_emit(name, key, &detail);
+        *counts.entry(key).or_default() += 1;
+    }
+
+    // `moe:dev_route_mlx`: the MoE decode FFN routed on the device, inside the chain.
+    {
+        let name = rustllama_tuner::VERDICT_MOE_DEV_ROUTE_MLX;
+        let (key, detail) = probe_moe_route_mlx();
+        cu_emit(name, key, &detail);
+        *counts.entry(key).or_default() += 1;
+    }
+
+    // `moe:dev_prefill_mlx`: the MoE prefill after an attention-only prefill block.
+    {
+        let name = rustllama_tuner::VERDICT_MOE_DEV_PREFILL_MLX;
+        let (key, detail) = probe_moe_prefill_mlx();
+        cu_emit(name, key, &detail);
+        *counts.entry(key).or_default() += 1;
     }
 
     // `hyb:dev_mlx`: the hybrid (qwen35) forward's own kernels against the CPU reference the

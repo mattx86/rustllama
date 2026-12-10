@@ -8,7 +8,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use memmap2::{Mmap, MmapOptions};
 
@@ -114,6 +114,34 @@ impl TensorInfo {
     }
 }
 
+/// Every GGUF mapping that is still alive (weak), so a device backend that can bind
+/// mapped bytes in place (Metal's no-copy buffers) can find the mapping a weight's bytes
+/// lie in, and keep it alive while it does ([`mapping_containing`]).
+static LIVE_MAPPINGS: Mutex<Vec<Weak<Mmap>>> = Mutex::new(Vec::new());
+
+fn note_live_mapping(m: &Arc<Mmap>) {
+    let mut v = LIVE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|w| w.strong_count() > 0);
+    v.push(Arc::downgrade(m));
+}
+
+/// The live GGUF mapping that holds host bytes `[ptr, ptr + len)`, or `None` (bytes of a
+/// heap copy, or of a mapping already dropped). The returned handle keeps the mapping
+/// alive.
+pub fn mapping_containing(
+    ptr: *const u8,
+    len: usize,
+) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
+    let p = ptr as usize;
+    let e = p.checked_add(len)?;
+    let v = LIVE_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    v.iter().filter_map(Weak::upgrade).find_map(|m| {
+        let b = m.as_ptr() as usize;
+        let inside = p >= b && e <= b + m.len();
+        inside.then_some(m as Arc<dyn AsRef<[u8]> + Send + Sync>)
+    })
+}
+
 /// Parsed GGUF file. Holds an [`Mmap`] of the file and indexes into it.
 ///
 /// A SPLIT model (`<name>-00001-of-00003.gguf`, ...: the metadata in the first file, the
@@ -146,9 +174,11 @@ impl Gguf {
             _ => path,
         };
         let (mmap, parsed) = map_and_parse(&path)?;
+        let mmap = Arc::new(mmap);
+        note_live_mapping(&mmap);
         let mut out = Self {
             path,
-            mmaps: vec![Arc::new(mmap)],
+            mmaps: vec![mmap],
             shard_paths: Vec::new(),
             version: parsed.version,
             alignment: parsed.alignment,
@@ -197,7 +227,9 @@ impl Gguf {
                 t.shard = i - 1;
                 t
             }));
-            self.mmaps.push(Arc::new(mmap));
+            let mmap = Arc::new(mmap);
+            note_live_mapping(&mmap);
+            self.mmaps.push(mmap);
             self.shard_paths.push(p);
         }
         if let Some(total) = meta_uint(&self.metadata, "split.tensors.count") {

@@ -79,6 +79,7 @@
 #include <dispatch/dispatch.h>  // dispatch_data_create for newLibraryWithData:
 #include <mutex>
 #include <vector>
+#include <unistd.h>  // getpagesize: the no-copy wraps' page alignment
 // The Metal shader library: build.rs compiles rsl_mlx.metal → a .metallib and
 // bin2c's it into this generated header as `static const unsigned char
 // rsl_mlx_metallib[]` + `rsl_mlx_metallib_len`. We EMBED the metallib (rather
@@ -134,6 +135,22 @@ struct rsl_mlx_stream {
     id<MTLBuffer> pf_slab;  // strong
     id<MTLBuffer> pf_hid;   // strong
     size_t pf_hid_elems;
+    // An ATTENTION-ONLY prefill block (d_ff 0: a MoE layer) leaves the chunk's FFN input —
+    // the post-attention norm, `pf_ffn_elems` floats — in `pf_slab` at float `pf_ffn_off`,
+    // for the router (rsl_mlx_prefill_block_fetch_ffn_in) and rsl_mlx_moe_prefill_f32
+    // (0 = none). `pf_moe`: that call's slab, grown as needed.
+    size_t pf_ffn_off;
+    size_t pf_ffn_elems;
+    id<MTLBuffer> pf_moe;  // strong
+    // The device-routed MoE decode (rsl_mlx_moe_ffn_routed_f32): `chain_moe_next` (set by
+    // rsl_mlx_decode_block_next_moe, consumed by the next decode block) lets an
+    // attention-only block chain; it then leaves its FFN input — the post-attention norm,
+    // d_model floats — in `moe_in_buf` at byte `moe_in_off` (nil = none), for the routed
+    // FFN that encodes after it. `moe_slabs`: that FFN's slabs, one a chain position.
+    int chain_moe_next;
+    id<MTLBuffer> moe_in_buf;  // strong
+    size_t moe_in_off;
+    NSMutableArray *moe_slabs;  // strong; id<MTLBuffer>
 };
 #endif
 
@@ -225,19 +242,35 @@ static void mlx_registry_insert(void *base, id<MTLBuffer> buf, size_t len) {
 }
 
 // Index of the allocation whose [base, base+len) contains `ptr` (base
-// inclusive); -1 if none. Caller holds g_mlx_alloc_mutex.
+// inclusive); -1 if none. Spans can OVERLAP: the no-copy wraps of a mapped model
+// file (rsl_mlx_wrap_host) are windows of one mapping, and a window starts at the
+// page of the weight that needed it. Of the spans holding `ptr` this returns the one
+// that reaches FURTHEST past it: if any span holds a whole weight [ptr, ptr + len),
+// that one does, whatever len is (the resolver is only handed the pointer).
+// Caller holds g_mlx_alloc_mutex.
 static long mlx_registry_find_locked(const void *ptr) {
     const uint8_t *p = (const uint8_t *)ptr;
+    long best = -1;
+    const uint8_t *best_end = nullptr;
     for (size_t i = 0; i < g_mlx_allocs.size(); ++i) {
         const uint8_t *b = (const uint8_t *)g_mlx_allocs[i].base;
-        if (p >= b && p < b + g_mlx_allocs[i].len) return (long)i;
+        const uint8_t *e = b + g_mlx_allocs[i].len;
+        if (p >= b && p < e && (best < 0 || e > best_end)) {
+            best = (long)i;
+            best_end = e;
+        }
     }
-    return -1;
+    return best;
 }
 
 static void mlx_registry_remove(void *ptr) {
     std::lock_guard<std::mutex> lk(g_mlx_alloc_mutex);
-    long i = mlx_registry_find_locked(ptr);
+    // A free names its allocation's base; with overlapping wraps a containing-span
+    // search could pick a neighbour, so the exact base is looked for first.
+    long i = -1;
+    for (size_t j = 0; j < g_mlx_allocs.size(); ++j)
+        if (g_mlx_allocs[j].base == ptr) { i = (long)j; break; }
+    if (i < 0) i = mlx_registry_find_locked(ptr);
     if (i < 0) return;  // foreign / double free — ignore defensively
     // Reclaim the +1 taken at insert; ARC releases the buffer when `buf` (a
     // local strong) leaves this scope.
@@ -857,6 +890,63 @@ extern "C" void rsl_mlx_free(rsl_mlx_stream *s, void *dev_ptr) {
     mlx_registry_remove(dev_ptr);  // finds the owning MTLBuffer + ARC-releases it
 #else
     (void)s; (void)dev_ptr;
+#endif
+}
+
+// Make host bytes [ptr, ptr + len) of a mapped file [map_base, map_base + map_len)
+// bindable by every kernel WITHOUT a copy: a no-copy shared MTLBuffer over the
+// mapping's pages (newBufferWithBytesNoCopy — page-aligned start and length), entered
+// in the registry so mlx_resolve finds ptr inside it. The whole mapping is one buffer
+// where it fits the device's maxBufferLength, else a window of that length from ptr's
+// page (a later weight past its end gets a window of its own; the resolver takes the
+// span reaching furthest). Every copy-path weight was a second copy of the model in
+// the same unified memory. `keepalive` (the mapping's owner) is ALWAYS consumed:
+// `release(keepalive)` runs when the buffer is deallocated — after the last command
+// buffer holding it completes, so the pages outlive every GPU read — or at once on
+// failure. Returns the wrap's base (free it with rsl_mlx_free) and its length in
+// *out_len, NULL on failure.
+extern "C" void *rsl_mlx_wrap_host(rsl_mlx_stream *s, const void *map_base,
+                                   unsigned long long map_len, const void *ptr,
+                                   unsigned long long len, void *keepalive,
+                                   void (*release)(void *), unsigned long long *out_len) {
+#if RSL_MLX_HAVE_METAL
+    auto fail = [&]() -> void * {
+        if (release) release(keepalive);
+        return nullptr;
+    };
+    if (s == nullptr || map_base == nullptr || ptr == nullptr || len == 0) return fail();
+    const uintptr_t page = (uintptr_t)getpagesize();
+    const uintptr_t mb = (uintptr_t)map_base & ~(page - 1);
+    const uintptr_t me = ((uintptr_t)map_base + (uintptr_t)map_len + page - 1) & ~(page - 1);
+    const uintptr_t p0 = (uintptr_t)ptr, p1 = p0 + (uintptr_t)len;
+    if (p0 < (uintptr_t)map_base || p1 > (uintptr_t)map_base + (uintptr_t)map_len) return fail();
+    const uintptr_t max_len = (uintptr_t)[s->device maxBufferLength] & ~(page - 1);
+    uintptr_t w0 = mb, w1 = me;
+    if (w1 - w0 > max_len) {
+        w0 = p0 & ~(page - 1);
+        w1 = std::min(me, w0 + max_len);
+        if (p1 > w1) return fail();  // a weight longer than one buffer can be
+    }
+    @autoreleasepool {
+        void (^dealloc)(void *, NSUInteger) = nil;
+        if (release) {
+            void *ka = keepalive;
+            void (*rel)(void *) = release;
+            dealloc = ^(void *, NSUInteger) { rel(ka); };
+        }
+        id<MTLBuffer> buf = [s->device newBufferWithBytesNoCopy:(void *)w0
+                                                         length:(NSUInteger)(w1 - w0)
+                                                        options:MTLResourceStorageModeShared
+                                                    deallocator:dealloc];
+        if (buf == nil) return fail();  // no buffer: the deallocator never runs
+        mlx_registry_insert((void *)w0, buf, (size_t)(w1 - w0));
+        if (out_len) *out_len = (unsigned long long)(w1 - w0);
+        return (void *)w0;
+    }
+#else
+    (void)s; (void)map_base; (void)map_len; (void)ptr; (void)len; (void)out_len;
+    if (release) release(keepalive);
+    return nullptr;
 #endif
 }
 
@@ -2503,6 +2593,13 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
 #if RSL_MLX_HAVE_METAL
     if (ffn_ran) *ffn_ran = 0;
     if (chained) *chained = 0;
+    // A device-routed MoE FFN follows this block (rsl_mlx_decode_block_next_moe): an
+    // attention-only layer chains too, leaving its FFN input for that FFN.
+    const bool moe_next = s != nullptr && s->chain_moe_next != 0;
+    if (s != nullptr) {
+        s->chain_moe_next = 0;
+        s->moe_in_buf = nil;
+    }
     if (chain_in && (s == nullptr || s->chain_cb == nil || s->chain_hid == nil
                      || s->chain_hid.length < (NSUInteger)d_model * sizeof(float))) {
         return 0;  // no open chain to continue (the caller drains and runs it unchained)
@@ -2682,7 +2779,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         // Only a layer whose FFN runs here chains (its residual is complete on return).
         // Timing splits (RSL_MLX_PROF=12) never chain.
         const bool prof_split_env = mlx_prof_on() && std::getenv("RSL_MLX_PROF")[1] == '2';
-        const bool chain_o = chain_out != 0 && do_ffn && !prof_split_env;
+        const bool chain_o = chain_out != 0 && (do_ffn || moe_next) && !prof_split_env;
         const bool use_chain_hid = chain_in != 0 || chain_o;
         if (use_chain_hid && !chain_in
             && (s->chain_hid == nil || s->chain_hid.length < (NSUInteger)d_model * sizeof(float))) {
@@ -3039,6 +3136,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
               [enc dispatchThreadgroups:MTLSizeMake((total + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)]; }
         }
 
+        if (chain_o && !do_ffn) {
+            // Attention only: the device-routed MoE FFN reads the post-attention norm.
+            s->moe_in_buf = slab;
+            s->moe_in_off = off_hnorm2 * sizeof(float);
+        }
         if (chain_o) {
             // Leave the command buffer open for the next layer; the residual stays in the
             // chain buffer, this layer's K / V rows in the mirrors (the slab lives as long
@@ -3066,14 +3168,14 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
                     // drains (waiting for these) and runs it unchained.
                     s->chain_cb = nil;
                     s->chain_enc = nil;
-                    if (ffn_ran) *ffn_ran = 1;
+                    if (ffn_ran) *ffn_ran = do_ffn ? 1 : 0;
                     if (chained) *chained = 1;
                     return 1;
                 }
             }
             s->chain_cb = cb;
             s->chain_enc = enc;
-            if (ffn_ran) *ffn_ran = 1;
+            if (ffn_ran) *ffn_ran = do_ffn ? 1 : 0;
             if (chained) *chained = 1;
             return 1;
         }
@@ -3218,6 +3320,452 @@ extern "C" int rsl_mlx_decode_block_drain(rsl_mlx_stream *s, float *hidden, int 
 #endif
 }
 
+// The next decode block may chain with its attention alone: a device-routed MoE FFN
+// (rsl_mlx_moe_ffn_routed_f32) encodes after it. One block only.
+extern "C" void rsl_mlx_decode_block_next_moe(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s != nullptr) s->chain_moe_next = 1;
+#else
+    (void)s;
+#endif
+}
+
+// The FFN input (`n` floats) an attention-only chained block left — for the host FFN when
+// the routed FFN after it could not be encoded. Call after the drain (the GPU wrote it).
+// 1 = copied, 0 = none.
+extern "C" int rsl_mlx_decode_block_fetch_ffn_in(rsl_mlx_stream *s, float *out, int n) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || out == nullptr || n <= 0 || s->moe_in_buf == nil
+        || s->moe_in_off + (size_t)n * sizeof(float) > s->moe_in_buf.length) {
+        return 0;
+    }
+    std::memcpy(out, (const char *)[s->moe_in_buf contents] + s->moe_in_off,
+                (size_t)n * sizeof(float));
+    return 1;
+#else
+    (void)s; (void)out; (void)n;
+    return 0;
+#endif
+}
+
+#if RSL_MLX_HAVE_METAL
+static id<MTLBuffer> mlx_moe_slab(rsl_mlx_stream *s, int i, NSUInteger bytes) {
+    if (s->moe_slabs == nil) s->moe_slabs = [NSMutableArray array];
+    while ((int)s->moe_slabs.count <= i) [s->moe_slabs addObject:[NSNull null]];
+    id cur = s->moe_slabs[(NSUInteger)i];
+    if (cur == (id)[NSNull null] || [(id<MTLBuffer>)cur length] < bytes) {
+        id<MTLBuffer> b = [s->device newBufferWithLength:bytes
+                                                 options:MTLResourceStorageModeShared];
+        if (b == nil) return nil;
+        s->moe_slabs[(NSUInteger)i] = b;
+        return b;
+    }
+    return (id<MTLBuffer>)cur;
+}
+// The expert-indexed fast decode matvec of block format `code` (rsl_mlx_fast.metal's
+// NAME_id), nil where the format has none or it did not build.
+static id<MTLComputePipelineState> mlxf_id_pso(id<MTLDevice> dev, int code) {
+    const int fmt = mlxf_fmt_of(code);
+    if (fmt < 0) return nil;
+    NSString *n = [mlxf_name(fmt, false) stringByAppendingString:@"_id"];
+    id<MTLComputePipelineState> p = mlxf_pipeline(dev, n);
+    return (p != nil && p.maxTotalThreadsPerThreadgroup >= 64) ? p : nil;
+}
+struct RslMvIdHost {
+    uint64_t w_stride;
+    int32_t x_stride;
+    int32_t o_stride;
+};
+struct RslMoeRouteHost {
+    int d, n_exp, top_k, sigmoid, norm_topk, has_bias, router_f16, has_sh, sh_f16;
+    float scale;
+};
+#endif
+
+// A MoE layer's decode FFN with the ROUTER ON THE DEVICE, encoded into the decode chain an
+// attention-only block left open (rsl_mlx_decode_block_next_moe, then the block with
+// chain_out): one threadgroup computes the router logits from that block's FFN input, the
+// scores (softmax / sigmoid), the top_k by score + `sel_bias` (ties to the lower index) and
+// their weights (renormalized where `norm_topk`, times `w_scale`) — the CPU router's
+// semantics; then every picked expert's gate and up as ONE expert-indexed dispatch each
+// (stacked expert tensors: expert e at `wg + e * stride_gu`), one SiLU · up over their rows,
+// their downs as one dispatch, and the combine adding sum_j w_j · down_j into the chain's
+// residual — the shared expert (its own width `sh_d_ff`, weight sigmoid(w_shgate · x) where
+// given, else 1) beside them. No host sync: the next layer's block continues the chain.
+// The host-routed rsl_mlx_moe_ffn_f32 waited for the attention and routed on the host.
+// Router rows f32 or f16 (`router_f16`); `sel_bias` / the shared gate host vectors staged
+// each call. `dry_run` = 1: check every format, shape, pointer and pipeline without the
+// chain (the caller asks before letting the block chain); 1 = ok / encoded, 0 = declined
+// with nothing encoded.
+extern "C" int rsl_mlx_moe_ffn_routed_f32(
+    rsl_mlx_stream *s, int d_model, int n_exp, int top_k, const void *w_router,
+    int router_f16, const float *sel_bias, int gating_sigmoid, int norm_topk, float w_scale,
+    int d_ff, const void *wg, const void *wu, int kgu, unsigned long long stride_gu,
+    const void *wd, int kd, unsigned long long stride_d, int sh_d_ff, const void *wg_s,
+    const void *wu_s, int kgu_s, const void *wd_s, int kd_s, const void *w_shgate,
+    int shgate_f16, int act, int dry_run) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || d_model <= 0 || (d_model % 4) != 0 || n_exp <= 0 || n_exp > 512
+        || top_k <= 0 || top_k > 16 || top_k > n_exp || d_ff <= 0 || w_router == nullptr
+        || wg == nullptr || wu == nullptr || wd == nullptr || stride_gu == 0 || stride_d == 0) {
+        return 0;
+    }
+    const bool shared = sh_d_ff > 0;
+    if (shared && (wg_s == nullptr || wu_s == nullptr || wd_s == nullptr)) return 0;
+    if (!dry_run && (s->chain_cb == nil || s->chain_enc == nil || s->moe_in_buf == nil
+                     || s->chain_hid == nil || (s->moe_in_off % 16) != 0)) {
+        return 0;
+    }
+    id<MTLDevice> dev = s->device;
+    // The routed experts: the expert-indexed fast matvecs (every expert at one stride).
+    const int fgu = mlxf_fmt_of(kgu), fd = mlxf_fmt_of(kd);
+    if (fgu < 0 || fd < 0 || (d_ff % 4) != 0 || (d_model % mlxf_k_align(fgu)) != 0
+        || (d_ff % mlxf_k_align(fd)) != 0)
+        return 0;
+    id<MTLComputePipelineState> pg = mlxf_id_pso(dev, kgu);
+    id<MTLComputePipelineState> pd = mlxf_id_pso(dev, kd);
+    // The shared expert: the plain matvecs (mlx_enc_mm cannot fail past this check).
+    auto takes = [&](int code, int K) {
+        int align = 0;
+        NSString *n = mlx_block_matvec_kernel(code, &align);
+        return n != nil && align > 0 && (K % align) == 0 && mlx_pipeline(dev, n) != nil;
+    };
+    if (shared && (!takes(kgu_s, d_model) || !takes(kd_s, sh_d_ff))) return 0;
+    id<MTLComputePipelineState> pso_route = mlx_pipeline(dev, @"rsl_mlx_moe_route_kernel");
+    id<MTLComputePipelineState> pso_act = mlx_pipeline(
+        dev, (act & 1) ? @"rsl_mlx_gelu_mul_f32_kernel" : @"rsl_mlx_silu_mul_f32_kernel");
+    id<MTLComputePipelineState> pso_comb = mlx_pipeline(dev, @"rsl_mlx_moe_combine_f32_kernel");
+    if (pg == nil || pd == nil || pso_route == nil || pso_act == nil || pso_comb == nil
+        || pso_route.maxTotalThreadsPerThreadgroup < 256) {
+        return 0;
+    }
+    size_t ogu = 0, ou = 0, od = 0, orr = 0, osh = 0;
+    id<MTLBuffer> bg = mlx_resolve(wg, &ogu);
+    id<MTLBuffer> bu = mlx_resolve(wu, &ou);
+    id<MTLBuffer> bd = mlx_resolve(wd, &od);
+    id<MTLBuffer> br = mlx_resolve(w_router, &orr);
+    id<MTLBuffer> bsh = w_shgate != nullptr ? mlx_resolve(w_shgate, &osh) : nil;
+    if (bg == nil || bu == nil || bd == nil || br == nil || (w_shgate != nullptr && bsh == nil))
+        return 0;
+    // Every expert inside its buffer; offsets / strides the fast kernels' loads take.
+    const uint64_t n_e = (uint64_t)n_exp;
+    if (ogu + n_e * stride_gu > bg.length || ou + n_e * stride_gu > bu.length
+        || od + n_e * stride_d > bd.length) {
+        return 0;
+    }
+    const size_t wag = mlxf_w_align(fgu), wad = mlxf_w_align(fd);
+    if ((ogu % wag) != 0 || (ou % wag) != 0 || (stride_gu % wag) != 0 || (od % wad) != 0
+        || (stride_d % wad) != 0 || (orr % 4) != 0) {
+        return 0;
+    }
+    size_t osgu = 0, osu = 0, osd = 0;
+    id<MTLBuffer> bsg = nil, bsu = nil, bsd = nil;
+    if (shared) {
+        bsg = mlx_resolve(wg_s, &osgu);
+        bsu = mlx_resolve(wu_s, &osu);
+        bsd = mlx_resolve(wd_s, &osd);
+        if (bsg == nil || bsu == nil || bsd == nil) return 0;
+    }
+    if (dry_run) return 1;
+    @autoreleasepool {
+        // Slab (floats): bias | ids | w | gate | up | act | downs — the routed experts' rows
+        // first, the shared expert's after them (one act / combine launch covers all).
+        auto r4 = [](size_t v) { return (v + 3) & ~(size_t)3; };
+        const int n_tot = top_k + (shared ? 1 : 0);
+        const size_t ff_all = (size_t)top_k * (size_t)d_ff + (shared ? (size_t)sh_d_ff : 0);
+        const size_t off_b = 0;
+        const size_t off_id = r4(off_b + (size_t)n_exp);
+        const size_t off_w = r4(off_id + (size_t)n_tot);
+        const size_t off_g = r4(off_w + (size_t)n_tot);
+        const size_t off_u = r4(off_g + ff_all);
+        const size_t off_a = r4(off_u + ff_all);
+        const size_t off_d = r4(off_a + ff_all);
+        const size_t elems = off_d + (size_t)n_tot * (size_t)d_model;
+        id<MTLBuffer> slab = mlx_moe_slab(s, s->chain_n, (NSUInteger)(elems * sizeof(float)));
+        if (slab == nil) { g_rsl_mlx_errors++; return 0; }
+        float *sb = (float *)[slab contents];
+        if (sel_bias) std::memcpy(sb + off_b, sel_bias, (size_t)n_exp * sizeof(float));
+        // A shared expert with no gate weighs 1 (the route kernel writes a gated one's).
+        if (shared && w_shgate == nullptr) sb[off_w + (size_t)top_k] = 1.0f;
+        id<MTLComputeCommandEncoder> enc = s->chain_enc;
+        // (The attention-only block consumed any pending FFN add; apply one regardless.)
+        if (s->chain_pend != nil && !mlx_apply_pending_add(s, enc)) return 0;
+        static const bool serial_enc = [] {
+            const char *e = std::getenv("RUSTLLAMA_MLX_CONCURRENT");
+            return e && *e == '0';
+        }();
+        auto bar = [&]() {
+            if (!serial_enc && !mlx_nobar()) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        auto B = [](size_t e) { return (size_t)(e * sizeof(float)); };
+        id<MTLBuffer> xb = s->moe_in_buf;
+        const size_t xo = s->moe_in_off;
+        bar();  // the block's norm wrote the FFN input
+        // route: ids / weights
+        {
+            RslMoeRouteHost rp = {d_model, n_exp, top_k, gating_sigmoid ? 1 : 0,
+                                  norm_topk ? 1 : 0, sel_bias ? 1 : 0, router_f16 ? 1 : 0,
+                                  w_shgate ? 1 : 0, shgate_f16 ? 1 : 0, w_scale};
+            [enc setComputePipelineState:pso_route];
+            [enc setBuffer:xb offset:xo atIndex:0];
+            [enc setBuffer:br offset:orr atIndex:1];
+            [enc setBuffer:slab offset:B(off_b) atIndex:2];
+            [enc setBuffer:(bsh != nil ? bsh : br) offset:(bsh != nil ? osh : orr) atIndex:3];
+            [enc setBuffer:slab offset:B(off_id) atIndex:4];
+            [enc setBuffer:slab offset:B(off_w) atIndex:5];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+            const NSUInteger tpg = std::min<NSUInteger>(1024, pso_route.maxTotalThreadsPerThreadgroup) & ~(NSUInteger)31;
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        }
+        // The shared expert's gate / up need only x: alongside the router.
+        if (shared) {
+            mlx_enc_mm(enc, dev, kgu_s, bsg, osgu, xb, xo, slab,
+                       B(off_g + (size_t)top_k * (size_t)d_ff), sh_d_ff, d_model, 1);
+            mlx_enc_mm(enc, dev, kgu_s, bsu, osu, xb, xo, slab,
+                       B(off_u + (size_t)top_k * (size_t)d_ff), sh_d_ff, d_model, 1);
+        }
+        bar();
+        // gate_j / up_j = W_{ids[j]} x: one dispatch each, threadgroup row y = slot j
+        auto enc_id = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> bw, size_t ow,
+                          uint64_t stride, id<MTLBuffer> bx, size_t ox, int x_stride,
+                          size_t oo, int o_stride, int M, int K) {
+            const RslMvIdHost a = {stride, x_stride, o_stride};
+            const int kk = K, mm = M;
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bw offset:ow atIndex:0];
+            [enc setBuffer:bx offset:ox atIndex:1];
+            [enc setBuffer:slab offset:oo atIndex:2];
+            [enc setBytes:&kk length:sizeof(int) atIndex:3];
+            [enc setBytes:&mm length:sizeof(int) atIndex:4];
+            [enc setBuffer:slab offset:B(off_id) atIndex:5];
+            [enc setBytes:&a length:sizeof(a) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((M + kMlxfMvRows - 1) / kMlxfMvRows),
+                                                  (NSUInteger)top_k, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        };
+        enc_id(pg, bg, ogu, stride_gu, xb, xo, 0, B(off_g), d_ff, d_ff, d_model);
+        enc_id(pg, bu, ou, stride_gu, xb, xo, 0, B(off_u), d_ff, d_ff, d_model);
+        bar();
+        // act = silu(gate) · up (GeGLU: gelu_tanh) over every expert's rows
+        {
+            const int n = (int)ff_all;
+            [enc setComputePipelineState:pso_act];
+            [enc setBuffer:slab offset:B(off_g) atIndex:0];
+            [enc setBuffer:slab offset:B(off_u) atIndex:1];
+            [enc setBuffer:slab offset:B(off_a) atIndex:2];
+            [enc setBytes:&n length:sizeof(int) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        // down_j = Wd_{ids[j]} act_j ; the shared expert's down
+        enc_id(pd, bd, od, stride_d, slab, B(off_a), d_ff, B(off_d), d_model, d_model, d_ff);
+        if (shared) {
+            mlx_enc_mm(enc, dev, kd_s, bsd, osd, slab, B(off_a + (size_t)top_k * (size_t)d_ff),
+                       slab, B(off_d + (size_t)top_k * (size_t)d_model), d_model, sh_d_ff, 1);
+        }
+        bar();
+        // hidden += sum_j w_j down_j (+ the shared expert's, at its weight)
+        {
+            const int dm = d_model;
+            [enc setComputePipelineState:pso_comb];
+            [enc setBuffer:s->chain_hid offset:0 atIndex:0];
+            [enc setBuffer:slab offset:B(off_d) atIndex:1];
+            [enc setBuffer:slab offset:B(off_w) atIndex:2];
+            [enc setBytes:&dm length:sizeof(int) atIndex:3];
+            [enc setBytes:&n_tot length:sizeof(int) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)dm + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        s->moe_in_buf = nil;
+        return 1;
+    }
+#else
+    (void)s; (void)d_model; (void)n_exp; (void)top_k; (void)w_router; (void)router_f16;
+    (void)sel_bias; (void)gating_sigmoid; (void)norm_topk; (void)w_scale; (void)d_ff; (void)wg;
+    (void)wu; (void)kgu; (void)stride_gu; (void)wd; (void)kd; (void)stride_d; (void)sh_d_ff;
+    (void)wg_s; (void)wu_s; (void)kgu_s; (void)wd_s; (void)kd_s; (void)w_shgate;
+    (void)shgate_f16; (void)act; (void)dry_run;
+    return 0;
+#endif
+}
+
+// A MoE layer's decode FFN, OPENING a decode chain (the SYCL twin is rsl_moe_ffn_usm): after
+// an attention-only decode block returned the post-attention residual `hidden` and the FFN
+// input `x` (HOST, d_model each; the host routed on x), every picked expert's gate and up
+// (concurrent), one SiLU · up launch over all their rows, their downs, and one combine adding
+// sum_e w_e · down_e into the residual — the shared expert, where given, one more expert of
+// its own width (`sh_d_ff` > 0) and weight. The residual stays in the chain buffer and the
+// command buffer open: the next layer's decode block continues it (chain_in),
+// rsl_mlx_decode_block_drain completes it. Weights: DEVICE pointers (registry-resolvable),
+// one block format code for the routed gates / ups, one for their downs, the shared expert's
+// own. Returns 1 = encoded, 0 = declined with nothing encoded (a chain already open, a format
+// / K the matvecs do not take, a buffer or pipeline missing).
+extern "C" int rsl_mlx_moe_ffn_f32(rsl_mlx_stream *s, const float *x, const float *hidden,
+                                   int d_model, int n_routed, int d_ff,
+                                   const void *const *wg, const void *const *wu, int kgu,
+                                   const void *const *wd, int kd, const float *w_routed,
+                                   int sh_d_ff, const void *wg_s, const void *wu_s, int kgu_s,
+                                   const void *wd_s, int kd_s, float w_shared, int act) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || x == nullptr || hidden == nullptr || d_model <= 0 || n_routed <= 0
+        || n_routed > 64 || d_ff <= 0 || wg == nullptr || wu == nullptr || wd == nullptr
+        || w_routed == nullptr) {
+        return 0;
+    }
+    // Only a fresh chain: the attention-only block before this committed and waited for
+    // everything (a chain still open holds a residual this call would not see).
+    if (s->chain_cb != nil || s->chain_pend != nil
+        || (s->chain_sent != nil && s->chain_sent.count > 0)) {
+        return 0;
+    }
+    const bool shared = sh_d_ff > 0;
+    if (shared && (wg_s == nullptr || wu_s == nullptr || wd_s == nullptr)) return 0;
+    id<MTLDevice> dev = s->device;
+    // Every format / K and base pipeline before anything is encoded (mlx_enc_mm then cannot
+    // fail: the fast kernel where it applies, else this base pipeline).
+    auto takes = [&](int code, int K) {
+        int align = 0;
+        NSString *n = mlx_block_matvec_kernel(code, &align);
+        return n != nil && align > 0 && (K % align) == 0 && mlx_pipeline(dev, n) != nil;
+    };
+    if (!takes(kgu, d_model) || !takes(kd, d_ff)) return 0;
+    if (shared && (!takes(kgu_s, d_model) || !takes(kd_s, sh_d_ff))) return 0;
+    id<MTLComputePipelineState> pso_act = mlx_pipeline(
+        dev, (act & 1) ? @"rsl_mlx_gelu_mul_f32_kernel" : @"rsl_mlx_silu_mul_f32_kernel");
+    id<MTLComputePipelineState> pso_comb = mlx_pipeline(dev, @"rsl_mlx_moe_combine_f32_kernel");
+    if (pso_act == nil || pso_comb == nil) return 0;  // error latched
+    const int n_tot = n_routed + (shared ? 1 : 0);
+    @autoreleasepool {
+        // Unretained: the registry owns every weight buffer (they outlive this call).
+        struct W { __unsafe_unretained id<MTLBuffer> b; size_t o; };
+        std::vector<W> g((size_t)n_tot), u((size_t)n_tot), dn((size_t)n_tot);
+        for (int e = 0; e < n_tot; ++e) {
+            const bool sh = e == n_routed;
+            g[e].b = mlx_resolve(sh ? wg_s : wg[e], &g[e].o);
+            u[e].b = mlx_resolve(sh ? wu_s : wu[e], &u[e].o);
+            dn[e].b = mlx_resolve(sh ? wd_s : wd[e], &dn[e].o);
+            if (g[e].b == nil || u[e].b == nil || dn[e].b == nil) {
+                g_rsl_mlx_errors++;
+                return 0;
+            }
+        }
+        // Slab (floats): x | w | gate | up | act | downs — gate / up / act hold every routed
+        // expert's d_ff rows and then the shared expert's, so one launch covers them all.
+        auto r4 = [](size_t v) { return (v + 3) & ~(size_t)3; };
+        const size_t ff_all = (size_t)n_routed * (size_t)d_ff + (shared ? (size_t)sh_d_ff : 0);
+        const size_t off_x = 0;
+        const size_t off_w = r4(off_x + (size_t)d_model);
+        const size_t off_g = r4(off_w + (size_t)n_tot);
+        const size_t off_u = r4(off_g + ff_all);
+        const size_t off_a = r4(off_u + ff_all);
+        const size_t off_d = r4(off_a + ff_all);
+        const size_t elems = off_d + (size_t)n_tot * (size_t)d_model;
+        // A new chain: slab 0, whose last user (an unchained block) has completed.
+        id<MTLBuffer> slab = mlx_block_slab(s, 0, (NSUInteger)(elems * sizeof(float)));
+        if (slab == nil) { g_rsl_mlx_errors++; return 0; }
+        if (s->chain_hid == nil || s->chain_hid.length < (NSUInteger)d_model * sizeof(float)) {
+            s->chain_hid = [dev newBufferWithLength:(NSUInteger)d_model * sizeof(float)
+                                            options:MTLResourceStorageModeShared];
+            if (s->chain_hid == nil) { g_rsl_mlx_errors++; return 0; }
+        }
+        float *sb = (float *)[slab contents];
+        std::memcpy(sb + off_x, x, (size_t)d_model * sizeof(float));
+        std::memcpy(sb + off_w, w_routed, (size_t)n_routed * sizeof(float));
+        if (shared) sb[off_w + n_routed] = w_shared;
+        std::memcpy([s->chain_hid contents], hidden, (size_t)d_model * sizeof(float));
+
+        static const bool serial_enc = [] {
+            const char *e = std::getenv("RUSTLLAMA_MLX_CONCURRENT");
+            return e && *e == '0';
+        }();
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc =
+            cb == nil ? nil
+            : serial_enc ? [cb computeCommandEncoder]
+                         : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (cb == nil || enc == nil) { g_rsl_mlx_errors++; return 0; }
+        auto bar = [&]() {
+            if (!serial_enc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        auto B = [](size_t e) { return (size_t)(e * sizeof(float)); };
+        auto ff_of = [&](int e) { return e == n_routed ? sh_d_ff : d_ff; };
+        auto row0 = [&](int e) { return (size_t)e * (size_t)d_ff; };  // shared: n_routed * d_ff
+        // gate_e = Wg_e x ; up_e = Wu_e x
+        for (int e = 0; e < n_tot; ++e) {
+            const int code = e == n_routed ? kgu_s : kgu;
+            mlx_enc_mm(enc, dev, code, g[e].b, g[e].o, slab, B(off_x), slab, B(off_g + row0(e)),
+                       ff_of(e), d_model, 1);
+            mlx_enc_mm(enc, dev, code, u[e].b, u[e].o, slab, B(off_x), slab, B(off_u + row0(e)),
+                       ff_of(e), d_model, 1);
+        }
+        bar();
+        // act = silu(gate) · up (GeGLU: gelu_tanh) over every expert's rows
+        {
+            const int n = (int)ff_all;
+            [enc setComputePipelineState:pso_act];
+            [enc setBuffer:slab offset:B(off_g) atIndex:0];
+            [enc setBuffer:slab offset:B(off_u) atIndex:1];
+            [enc setBuffer:slab offset:B(off_a) atIndex:2];
+            [enc setBytes:&n length:sizeof(int) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+        // down_e = Wd_e act_e
+        for (int e = 0; e < n_tot; ++e) {
+            mlx_enc_mm(enc, dev, e == n_routed ? kd_s : kd, dn[e].b, dn[e].o, slab,
+                       B(off_a + row0(e)), slab, B(off_d + (size_t)e * (size_t)d_model), d_model,
+                       ff_of(e), 1);
+        }
+        bar();
+        // hidden += sum_e w_e down_e
+        {
+            const int dm = d_model;
+            [enc setComputePipelineState:pso_comb];
+            [enc setBuffer:s->chain_hid offset:0 atIndex:0];
+            [enc setBuffer:slab offset:B(off_d) atIndex:1];
+            [enc setBuffer:slab offset:B(off_w) atIndex:2];
+            [enc setBytes:&dm length:sizeof(int) atIndex:3];
+            [enc setBytes:&n_tot length:sizeof(int) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)dm + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        // The chain's first layer: committed at once (the GPU starts while the host encodes
+        // the next layer), a fresh buffer left open for it — as a chained decode block does.
+        s->chain_n = 1;
+        s->chain_t0 = mlx_prof_on() ? mlx_now_s() : 0.0;
+        s->chain_failed = 0;
+        if (mlx_chain_commit_every() > 0) {
+            [enc endEncoding];
+            [cb commit];
+            if (s->chain_sent == nil) s->chain_sent = [NSMutableArray array];
+            [s->chain_sent addObject:cb];
+            cb = [s->queue commandBuffer];
+            enc = cb == nil ? nil
+                  : serial_enc ? [cb computeCommandEncoder]
+                               : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (cb == nil || enc == nil) {
+                // Committed (it runs); the chain just cannot continue: the next block finds no
+                // open buffer and the caller drains, which waits for it.
+                s->chain_cb = nil;
+                s->chain_enc = nil;
+                return 1;
+            }
+        }
+        s->chain_cb = cb;
+        s->chain_enc = enc;
+        return 1;
+    }
+#else
+    (void)s; (void)x; (void)hidden; (void)d_model; (void)n_routed; (void)d_ff; (void)wg;
+    (void)wu; (void)kgu; (void)wd; (void)kd; (void)w_routed; (void)sh_d_ff; (void)wg_s;
+    (void)wu_s; (void)kgu_s; (void)wd_s; (void)kd_s; (void)w_shared; (void)act;
+    return 0;
+#endif
+}
+
 #if RSL_MLX_HAVE_METAL
 // RUSTLLAMA_MLX_CONCURRENT=0: the blocks' encoders serial (the GPU drains between every pair
 // of dispatches) instead of concurrent with explicit barriers. Diagnostic.
@@ -3268,13 +3816,17 @@ extern "C" int rsl_mlx_prefill_block_f32(
     int n_new, int max_ctx, float rms_eps, int window, float softcap, int rope_il,
     int hidden_resident, int keep_hidden) {
 #if RSL_MLX_HAVE_METAL
-    if (s == nullptr || !wq_dev || !wk_dev || !wv_dev || !wo_dev || !wg_dev || !wu_dev
-        || !wd_dev || !attn_norm || !ffn_norm || !inv_freq || !hidden || !k_mirror
-        || !v_mirror) {
+    // d_ff 0: ATTENTION ONLY (a MoE layer, whose experts rsl_mlx_moe_prefill_f32 runs) —
+    // the residual add + post-attention norm is the last stage, its output kept in the
+    // slab for the router (rsl_mlx_prefill_block_fetch_ffn_in).
+    const bool attn_only = d_ff == 0;
+    if (s == nullptr || !wq_dev || !wk_dev || !wv_dev || !wo_dev
+        || (!attn_only && (!wg_dev || !wu_dev || !wd_dev)) || !attn_norm || !ffn_norm
+        || !inv_freq || !hidden || !k_mirror || !v_mirror) {
         return 0;
     }
     if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || d_model <= 0 || n_new <= 0
-        || d_ff <= 0 || (head_dim % 2) != 0 || head_dim > 256 || (n_heads % n_kv_heads) != 0
+        || d_ff < 0 || (head_dim % 2) != 0 || head_dim > 256 || (n_heads % n_kv_heads) != 0
         || (d_model % 4) != 0 || kv_len_base < 0 || max_ctx <= 0
         || kv_len_base + n_new > max_ctx || (long)n_new * (long)d_ff > 0x7fffffffL
         || (long)n_new * (long)d_model > 0x7fffffffL) {
@@ -3325,13 +3877,14 @@ extern "C" int rsl_mlx_prefill_block_f32(
         id<MTLBuffer> bwk = mlx_resolve(wk_dev, &owk);
         id<MTLBuffer> bwv = mlx_resolve(wv_dev, &owv);
         id<MTLBuffer> bwo = mlx_resolve(wo_dev, &owo);
-        id<MTLBuffer> bwg = mlx_resolve(wg_dev, &owg);
-        id<MTLBuffer> bwu = mlx_resolve(wu_dev, &owu);
-        id<MTLBuffer> bwd = mlx_resolve(wd_dev, &owd);
+        id<MTLBuffer> bwg = attn_only ? nil : mlx_resolve(wg_dev, &owg);
+        id<MTLBuffer> bwu = attn_only ? nil : mlx_resolve(wu_dev, &owu);
+        id<MTLBuffer> bwd = attn_only ? nil : mlx_resolve(wd_dev, &owd);
         id<MTLBuffer> bkm = mlx_resolve(k_mirror, &okm);
         id<MTLBuffer> bvm = mlx_resolve(v_mirror, &ovm);
-        if (bwq == nil || bwk == nil || bwv == nil || bwo == nil || bwg == nil || bwu == nil
-            || bwd == nil || bkm == nil || bvm == nil) {
+        if (bwq == nil || bwk == nil || bwv == nil || bwo == nil
+            || (!attn_only && (bwg == nil || bwu == nil || bwd == nil)) || bkm == nil
+            || bvm == nil) {
             return 0;
         }
         id<MTLComputePipelineState> pso_rms4 = mlx_pipeline(dev, @"rsl_mlx_rmsnorm_v4_f32_kernel");
@@ -3352,6 +3905,8 @@ extern "C" int rsl_mlx_prefill_block_f32(
             || pso_add == nil || pso_flash == nil) {
             return 0;  // error already latched
         }
+        // The slab is rewritten below: an FFN input kept in it is gone.
+        s->pf_ffn_elems = 0;
         if (!mlx_grow_shared(dev, &s->pf_slab, slab_elems * sizeof(float))) {
             g_rsl_mlx_errors++;
             return 0;
@@ -3491,42 +4046,44 @@ extern "C" int rsl_mlx_prefill_block_f32(
             [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_add4), 1, 1)];
         }
-        bar();
-        // 7. gate / up = W hnorm2 (over the attention's dead region).
-        if (!mlx_enc_mm(enc, dev, kg, bwg, owg, slab, B(off_hn2), slab, B(off_gate), d_ff,
-                        d_model, n_new)
-            || !mlx_enc_mm(enc, dev, ku, bwu, owu, slab, B(off_hn2), slab, B(off_up), d_ff,
-                           d_model, n_new)) {
-            return decline();
-        }
-        bar();
-        // 8. gate = silu(gate) * up (GeGLU: gelu_tanh), in place.
-        {
-            const int cnt = (int)(n * dff);
-            [enc setComputePipelineState:pso_silu];
-            [enc setBuffer:slab offset:B(off_gate) atIndex:0];
-            [enc setBuffer:slab offset:B(off_up) atIndex:1];
-            [enc setBuffer:slab offset:B(off_gate) atIndex:2];
-            [enc setBytes:&cnt length:sizeof(int) atIndex:3];
-            flat(pso_silu, (size_t)cnt);
-        }
-        bar();
-        // 9. o = Wd act.
-        if (!mlx_enc_mm(enc, dev, kd, bwd, owd, slab, B(off_gate), slab, B(off_o), d_model,
-                        d_ff, n_new)) {
-            return decline();
-        }
-        bar();
-        // 10. hidden += o (sandwich: rmsnorm(o) * post_ffn_norm).
-        if (post_ffn_norm) {
-            norm_add(off_pfn, off_pfn, off_o, 0);
-        } else {
-            const int cnt = (int)(n * d);
-            [enc setComputePipelineState:pso_add];
-            [enc setBuffer:hb offset:0 atIndex:0];
-            [enc setBuffer:slab offset:B(off_o) atIndex:1];
-            [enc setBytes:&cnt length:sizeof(int) atIndex:2];
-            flat(pso_add, (size_t)cnt);
+        if (!attn_only) {
+            bar();
+            // 7. gate / up = W hnorm2 (over the attention's dead region).
+            if (!mlx_enc_mm(enc, dev, kg, bwg, owg, slab, B(off_hn2), slab, B(off_gate), d_ff,
+                            d_model, n_new)
+                || !mlx_enc_mm(enc, dev, ku, bwu, owu, slab, B(off_hn2), slab, B(off_up),
+                               d_ff, d_model, n_new)) {
+                return decline();
+            }
+            bar();
+            // 8. gate = silu(gate) * up (GeGLU: gelu_tanh), in place.
+            {
+                const int cnt = (int)(n * dff);
+                [enc setComputePipelineState:pso_silu];
+                [enc setBuffer:slab offset:B(off_gate) atIndex:0];
+                [enc setBuffer:slab offset:B(off_up) atIndex:1];
+                [enc setBuffer:slab offset:B(off_gate) atIndex:2];
+                [enc setBytes:&cnt length:sizeof(int) atIndex:3];
+                flat(pso_silu, (size_t)cnt);
+            }
+            bar();
+            // 9. o = Wd act.
+            if (!mlx_enc_mm(enc, dev, kd, bwd, owd, slab, B(off_gate), slab, B(off_o),
+                            d_model, d_ff, n_new)) {
+                return decline();
+            }
+            bar();
+            // 10. hidden += o (sandwich: rmsnorm(o) * post_ffn_norm).
+            if (post_ffn_norm) {
+                norm_add(off_pfn, off_pfn, off_o, 0);
+            } else {
+                const int cnt = (int)(n * d);
+                [enc setComputePipelineState:pso_add];
+                [enc setBuffer:hb offset:0 atIndex:0];
+                [enc setBuffer:slab offset:B(off_o) atIndex:1];
+                [enc setBytes:&cnt length:sizeof(int) atIndex:2];
+                flat(pso_add, (size_t)cnt);
+            }
         }
         [enc endEncoding];
         const double t_enc = mlx_prof_on() ? mlx_now_s() : 0.0;
@@ -3543,6 +4100,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
                          cb.GPUEndTime - cb.GPUStartTime);
         }
         s->pf_hid_elems = hid_elems;
+        if (attn_only) {
+            s->pf_ffn_off = off_hn2;
+            s->pf_ffn_elems = hid_elems;
+        }
         if (!keep_hidden) std::memcpy(hidden, [hb contents], hid_elems * sizeof(float));
         return 1;
     }
@@ -3572,6 +4133,266 @@ extern "C" int rsl_mlx_prefill_block_fetch(rsl_mlx_stream *s, float *hidden, lon
     return 1;
 #else
     (void)s; (void)hidden; (void)n_elems;
+    return 0;
+#endif
+}
+
+// Copy the FFN input an attention-only rsl_mlx_prefill_block_f32 call (d_ff 0) left — the
+// chunk's post-attention norm, n_new x d_model — into `out` (`n_elems` floats), for the
+// router. 1 = copied; 0 = none of that size.
+extern "C" int rsl_mlx_prefill_block_fetch_ffn_in(rsl_mlx_stream *s, float *out,
+                                                  long n_elems) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || out == nullptr || n_elems <= 0 || s->pf_slab == nil
+        || s->pf_ffn_elems != (size_t)n_elems) {
+        return 0;
+    }
+    std::memcpy(out, (const float *)[s->pf_slab contents] + s->pf_ffn_off,
+                (size_t)n_elems * sizeof(float));
+    return 1;
+#else
+    (void)s; (void)out; (void)n_elems;
+    return 0;
+#endif
+}
+
+// A MoE layer's routed + shared experts over an n_tok-row prefill chunk, after an
+// attention-only rsl_mlx_prefill_block_f32 call kept the residual (`pf_hid`) and left the
+// FFN input in its slab — the Metal twin of the SYCL / CUDA grouped MoE prefill, ONE command
+// buffer: the input's rows gathered into expert order (`perm`: sorted row -> token), each
+// expert's gate / up GEMM over its run of rows (group i: rows g_first[i] .. + g_rows[i],
+// weights wg[i] / wu[i] / wd[i] — device pointers, one format code for the gates / ups, one
+// for the downs), one SiLU (GeGLU: act bit 0) over all of them, each expert's down GEMM, the
+// shared expert (sh_d_ff > 0) over the unsorted rows, and one combine adding every token's
+// picks (`combine[t * top_k + j]`: the sorted row of token t's pick j, `wts` its weight) and
+// its shared expert (times shared_scale[t]; null = 1) into the residual, which stays resident
+// for the next layer's block. The host path ran every expert's three GEMMs as their own
+// command buffer and wait. 1 = ran; 0 = declined, nothing run (the residual intact); -1 =
+// the GPU failed (latched; the residual is lost).
+extern "C" int rsl_mlx_moe_prefill_f32(
+    rsl_mlx_stream *s, int n_tok, int d_model, int d_ff, int top_k, const int *perm,
+    const int *combine, const float *wts, int n_groups, const int *g_first,
+    const int *g_rows, const void *const *wg, const void *const *wu, int kgu,
+    const void *const *wd, int kd, int sh_d_ff, const void *wg_s, const void *wu_s,
+    int kgu_s, const void *wd_s, int kd_s, const float *shared_scale, int act) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || n_tok <= 0 || d_model <= 0 || (d_model % 4) != 0 || d_ff <= 0
+        || top_k <= 0 || perm == nullptr || combine == nullptr || wts == nullptr
+        || n_groups <= 0 || g_first == nullptr || g_rows == nullptr || wg == nullptr
+        || wu == nullptr || wd == nullptr) {
+        return 0;
+    }
+    const size_t n = (size_t)n_tok;
+    const size_t d = (size_t)d_model;
+    const size_t dff = (size_t)d_ff;
+    const size_t R = n * (size_t)top_k;
+    const size_t hid_elems = n * d;
+    const bool shared = sh_d_ff > 0;
+    const size_t sff = shared ? (size_t)sh_d_ff : 0;
+    // A decode chain open on this stream belongs to its own forward; the residual and the
+    // FFN input must be the attention-only block's of this chunk.
+    if (s->chain_cb != nil || s->pf_hid == nil || s->pf_hid_elems != hid_elems
+        || s->pf_slab == nil || s->pf_ffn_elems != hid_elems) {
+        return 0;
+    }
+    if ((long)R * (long)d > 0x7fffffffL || (long)R * (long)dff > 0x7fffffffL
+        || (long)n * (long)sff > 0x7fffffffL) {
+        return 0;
+    }
+    if (shared && (wg_s == nullptr || wu_s == nullptr || wd_s == nullptr)) return 0;
+    // The groups tile the sorted rows [0, R) in order.
+    {
+        long next = 0;
+        for (int i = 0; i < n_groups; ++i) {
+            if (g_first[i] != next || g_rows[i] <= 0) return 0;
+            next += g_rows[i];
+        }
+        if (next != (long)R) return 0;
+    }
+    id<MTLDevice> dev = s->device;
+    // Every format / K and base pipeline before anything is encoded (mlx_enc_mm then cannot
+    // fail: the fast GEMM where it applies, else this base pipeline).
+    auto takes = [&](int code, int K) {
+        int align = 0;
+        NSString *nm = mlx_block_matvec_kernel(code, &align);
+        return nm != nil && align > 0 && (K % align) == 0 && mlx_pipeline(dev, nm) != nil;
+    };
+    if (!takes(kgu, d_model) || !takes(kd, d_ff)) return 0;
+    if (shared && (!takes(kgu_s, d_model) || !takes(kd_s, sh_d_ff))) return 0;
+    id<MTLComputePipelineState> pso_act = mlx_pipeline(
+        dev, (act & 1) ? @"rsl_mlx_gelu_mul_f32_kernel" : @"rsl_mlx_silu_mul_f32_kernel");
+    id<MTLComputePipelineState> pso_gat = mlx_pipeline(dev, @"rsl_mlx_gather_rows_f32_kernel");
+    id<MTLComputePipelineState> pso_comb =
+        mlx_pipeline(dev, @"rsl_mlx_moe_combine_rows_f32_kernel");
+    if (pso_act == nil || pso_gat == nil || pso_comb == nil) return 0;  // error latched
+    const double t_start = mlx_prof_on() ? mlx_now_s() : 0.0;
+    @autoreleasepool {
+        // Unretained: the registry owns every weight buffer (they outlive this call).
+        struct W { __unsafe_unretained id<MTLBuffer> b; size_t o; };
+        std::vector<W> g((size_t)n_groups), u((size_t)n_groups), dn((size_t)n_groups);
+        for (int i = 0; i < n_groups; ++i) {
+            g[i].b = mlx_resolve(wg[i], &g[i].o);
+            u[i].b = mlx_resolve(wu[i], &u[i].o);
+            dn[i].b = mlx_resolve(wd[i], &dn[i].o);
+            if (g[i].b == nil || u[i].b == nil || dn[i].b == nil) {
+                g_rsl_mlx_errors++;
+                return 0;
+            }
+        }
+        W sg{nil, 0}, su{nil, 0}, sd{nil, 0};
+        if (shared) {
+            sg.b = mlx_resolve(wg_s, &sg.o);
+            su.b = mlx_resolve(wu_s, &su.o);
+            sd.b = mlx_resolve(wd_s, &sd.o);
+            if (sg.b == nil || su.b == nil || sd.b == nil) {
+                g_rsl_mlx_errors++;
+                return 0;
+            }
+        }
+        // Slab (floats; every region 16-byte aligned): X [R][d] — the gathered input, then
+        // (dead once gate / up have read it) the downs — | G, U [R][d_ff] | the shared
+        // expert's SG, SU [n][sh_d_ff] and SD [n][d] | perm, combine (ints), wts [R] |
+        // shared_scale [n].
+        auto r4 = [](size_t v) { return (v + 3) & ~(size_t)3; };
+        const size_t off_x = 0;
+        const size_t off_g = off_x + r4(R * d);
+        const size_t off_u = off_g + r4(R * dff);
+        const size_t off_sg = off_u + r4(R * dff);
+        const size_t off_su = off_sg + r4(n * sff);
+        const size_t off_sd = off_su + r4(n * sff);
+        const size_t off_perm = off_sd + (shared ? r4(n * d) : 0);
+        const size_t off_comb = off_perm + r4(R);
+        const size_t off_wts = off_comb + r4(R);
+        const size_t off_ss = off_wts + r4(R);
+        const bool has_ss = shared && shared_scale != nullptr;
+        const size_t elems = off_ss + (has_ss ? r4(n) : 0);
+        if (!mlx_grow_shared(dev, &s->pf_moe, elems * sizeof(float))) {
+            g_rsl_mlx_errors++;
+            return 0;
+        }
+        id<MTLBuffer> mo = s->pf_moe;
+        id<MTLBuffer> fin = s->pf_slab;
+        const size_t off_in = s->pf_ffn_off;
+        float *mb = (float *)[mo contents];
+        std::memcpy(mb + off_perm, perm, R * sizeof(int));
+        std::memcpy(mb + off_comb, combine, R * sizeof(int));
+        std::memcpy(mb + off_wts, wts, R * sizeof(float));
+        if (has_ss) std::memcpy(mb + off_ss, shared_scale, n * sizeof(float));
+
+        const bool serial = mlx_serial_enc();
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc =
+            cb == nil ? nil
+            : serial  ? [cb computeCommandEncoder]
+                      : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (cb == nil || enc == nil) { g_rsl_mlx_errors++; return 0; }
+        auto bar = [&]() {
+            if (!serial) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
+        // Nothing is committed until the end: a GEMM that cannot be encoded ends the encoder
+        // and drops the command buffer (the residual untouched).
+        auto decline = [&]() -> int {
+            [enc endEncoding];
+            return 0;
+        };
+        auto B = [](size_t off) { return off * sizeof(float); };
+        auto act_pass = [&](size_t og, size_t ou, size_t cnt) {
+            const int c = (int)cnt;
+            [enc setComputePipelineState:pso_act];
+            [enc setBuffer:mo offset:B(og) atIndex:0];
+            [enc setBuffer:mo offset:B(ou) atIndex:1];
+            [enc setBuffer:mo offset:B(og) atIndex:2];
+            [enc setBytes:&c length:sizeof(int) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((cnt + 255) / 256, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+        // 1. X = the FFN input's rows in expert order.
+        {
+            const int d4 = d_model / 4;
+            [enc setComputePipelineState:pso_gat];
+            [enc setBuffer:fin offset:B(off_in) atIndex:0];
+            [enc setBuffer:mo offset:B(off_perm) atIndex:1];
+            [enc setBuffer:mo offset:B(off_x) atIndex:2];
+            [enc setBytes:&d4 length:sizeof(int) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)d4 + 63) / 64, R, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        bar();
+        // 2. Each expert's gate / up over its rows; the shared expert's over every row (it
+        //    reads the unsorted input, so it runs beside the gather).
+        for (int i = 0; i < n_groups; ++i) {
+            const size_t f = (size_t)g_first[i];
+            if (!mlx_enc_mm(enc, dev, kgu, g[i].b, g[i].o, mo, B(off_x + f * d), mo,
+                            B(off_g + f * dff), d_ff, d_model, g_rows[i])
+                || !mlx_enc_mm(enc, dev, kgu, u[i].b, u[i].o, mo, B(off_x + f * d), mo,
+                               B(off_u + f * dff), d_ff, d_model, g_rows[i])) {
+                return decline();
+            }
+        }
+        if (shared
+            && (!mlx_enc_mm(enc, dev, kgu_s, sg.b, sg.o, fin, B(off_in), mo, B(off_sg),
+                            sh_d_ff, d_model, n_tok)
+                || !mlx_enc_mm(enc, dev, kgu_s, su.b, su.o, fin, B(off_in), mo, B(off_su),
+                               sh_d_ff, d_model, n_tok))) {
+            return decline();
+        }
+        bar();
+        // 3. G = silu(G) * U (GeGLU: gelu_tanh), in place; the shared expert's likewise.
+        act_pass(off_g, off_u, R * dff);
+        if (shared) act_pass(off_sg, off_su, n * sff);
+        bar();
+        // 4. Each expert's down over its rows, into X's rows (X is dead); the shared
+        //    expert's into SD.
+        for (int i = 0; i < n_groups; ++i) {
+            const size_t f = (size_t)g_first[i];
+            if (!mlx_enc_mm(enc, dev, kd, dn[i].b, dn[i].o, mo, B(off_g + f * dff), mo,
+                            B(off_x + f * d), d_model, d_ff, g_rows[i])) {
+                return decline();
+            }
+        }
+        if (shared && !mlx_enc_mm(enc, dev, kd_s, sd.b, sd.o, mo, B(off_sg), mo, B(off_sd),
+                                  d_model, sh_d_ff, n_tok)) {
+            return decline();
+        }
+        bar();
+        // 5. residual += sum_j w_j down_j (+ the gated shared expert).
+        {
+            struct { int d, top_k, has_shared, has_ss; } p = {d_model, top_k, shared ? 1 : 0,
+                                                             has_ss ? 1 : 0};
+            [enc setComputePipelineState:pso_comb];
+            [enc setBuffer:s->pf_hid offset:0 atIndex:0];
+            [enc setBuffer:mo offset:B(off_x) atIndex:1];
+            [enc setBuffer:mo offset:B(off_comb) atIndex:2];
+            [enc setBuffer:mo offset:B(off_wts) atIndex:3];
+            // An absent shared expert / scale binds the slab (never read).
+            [enc setBuffer:mo offset:B(shared ? off_sd : 0) atIndex:4];
+            [enc setBuffer:mo offset:B(has_ss ? off_ss : 0) atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)d_model + 255) / 256, n, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc endEncoding];
+        const double t_enc = mlx_prof_on() ? mlx_now_s() : 0.0;
+        [cb commit];
+        [cb waitUntilCompleted];
+        s->pf_ffn_elems = 0;
+        if (cb.status == MTLCommandBufferStatusError) {
+            g_rsl_mlx_errors++;
+            s->pf_hid_elems = 0;
+            return -1;
+        }
+        if (mlx_prof_on()) {
+            static MlxProf prof;
+            mlx_prof_add(prof, "moe prefill", mlx_now_s() - t_start, t_enc - t_start,
+                         cb.GPUEndTime - cb.GPUStartTime);
+        }
+        return 1;
+    }
+#else
+    (void)s; (void)n_tok; (void)d_model; (void)d_ff; (void)top_k; (void)perm; (void)combine;
+    (void)wts; (void)n_groups; (void)g_first; (void)g_rows; (void)wg; (void)wu; (void)kgu;
+    (void)wd; (void)kd; (void)sh_d_ff; (void)wg_s; (void)wu_s; (void)kgu_s; (void)wd_s;
+    (void)kd_s; (void)shared_scale; (void)act;
     return 0;
 #endif
 }

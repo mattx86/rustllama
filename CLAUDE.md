@@ -704,7 +704,8 @@ commands in the chat REPL/TUI mirror this verb set):
   stream; capacity grown by doubling), seeded from / read back into the f16 host store.
   Gate: `RUSTLLAMA_GEN_MLX=0|1`, default the Metal prefill block's verdict (decode also the
   decode block's); `doctor --metal-parity`'s block probes run a gen variant (sandwich +
-  GeGLU). Gemma 3 1B Q4_K_M on an M4, pp512 / decode at depth 512 (llama.cpp 2037 / 100.8):
+  GeGLU). Gemma 3 1B Q4_K_M on an M4, pp512 / decode at depth 512 (llama.cpp 251 ms — 2037
+  tok/s — / 100.8):
   host forward 2520 ms / ~15 tok/s -> 381 ms / 89.8 (with the Q5_0 GEMM below; the blocks
   alone, Q5_0 on the base kernel, 2520 ms / 81.5). Greedy text identical device vs host.
   What is left of decode: the 262144-row Q8_0 LM head, ~3 ms of the ~11 ms token, in its
@@ -1729,6 +1730,57 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   Xe, two interleaved rounds: pp512 5.7-6.0 s (host GEMMs) -> 2.23-2.67 s (llama.cpp SYCL
   2.69-2.76 s), pp128 1.14-1.21 s (1.29-1.34 s); teacher-forced top-1 vs llama.cpp
   unchanged (108 / 110, 58 / 58, 43 / 44).
+- `RUSTLLAMA_MLX_MOE_FFN=0|1` / `RUSTLLAMA_MLX_MOE_PREFILL=0|1` — the Metal twins of the two
+  SYCL MoE paths above, off / forced (default: the `moe:dev_ffn_mlx` / `moe:dev_prefill_mlx`
+  verdicts, `doctor --metal-parity` / `tune --validate-kernels`, and the Metal decode /
+  prefill block's own gate; fail-closed). DECODE: the decode block runs the layer's
+  attention alone, the host routes the returned FFN input, and `rsl_mlx_moe_ffn_f32` encodes
+  every picked expert's gate / up, SiLU · up and down, the shared expert, and one weighted
+  combine into the residual as ONE encode that opens a decode chain the next layer's block
+  continues (`accel::try_moe_ffn_mlx`). It had run three matvecs per expert, each its own
+  command buffer and wait. PREFILL: the prefill block takes `d_ff = 0` (attention alone,
+  the post-attention norm left in the slab, `rsl_mlx_prefill_block_fetch_ffn_in`), and
+  `rsl_mlx_moe_prefill_f32` runs, as one command buffer, the gather by the sort's
+  permutation, each expert's gate / up and down GEMM over its rows (the fast simdgroup
+  GEMMs where their bit is on), the shared expert, and the combine into the resident
+  residual. ONE driver serves both backends (`moe::moe_ffn_chunk_dev` / `moe_chunk_dev_ready`
+  and `try_moe_ffn_dev_decode`, over `accel::DevMoe`): the routing and the sort are the
+  shared `route_chunk` / `sort_chunk_by_expert`. Graded vs the CPU reference over five
+  format pairs (`probe_moe_ffn_mlx` / `probe_moe_prefill_mlx`: top-4 / top-1 with a
+  shared expert, and 24 / 100 / 40 rows, on the base and fast kernels). Granite 3.1 3B-A800M
+  Q4_K_M on an M4: decode at depth 512 7.3 -> 56.3 tok/s (llama.cpp 122.8), pp512 1662 ->
+  518 ms (llama.cpp 330 ms, 1551 tok/s); greedy text the same device vs host.
+  `RUSTLLAMA_MLX_MOE_ROUTE=0|1` — the decode ROUTER on the device, off / forced (default: the
+  `moe:dev_route_mlx` verdict; fail-closed). The host-routed decode above had one host round
+  trip a layer: the attention block was committed and waited on before the host could route.
+  Here the attention-only block CHAINS (`mk::decode_block_next_moe` before it: the FFN input
+  stays in its slab) and `rsl_mlx_moe_ffn_routed_f32` encodes into the same open chain: one
+  threadgroup routes (`rsl_mlx_moe_route_kernel`: the logits from f32 / f16 router rows, softmax
+  or sigmoid, top-k by score + selection bias with ties to the lower index, renormalized and
+  scaled — the CPU router's semantics, and the shared expert's sigmoid gate), every picked
+  expert's gate and up as ONE expert-indexed dispatch each (the fast matvecs' `NAME_id` forms in
+  `rsl_mlx_fast.metal`, `RSL_MLXF_MV_PAIR`: threadgroup row y = the pick, its expert read off
+  the ids buffer; every expert of a stacked tensor at one stride), one SiLU / GeGLU pass, the
+  downs as one dispatch, the shared expert beside them, and the combine into the chain's
+  residual — no host sync until the token's drain. Taken only where the stacked experts lie at
+  a uniform stride inside ONE GGUF mapping (`mlx_stacked_span`, bound no-copy through
+  `MlxMatvecCache::mapped_device_ptr`) and nothing needs the picks on the host
+  (`accel::moe_host_picks_needed`: the tier's usage learning, the expert cache, router debug;
+  not with group-limited top-k, expert parallelism or spill); a decline after the block has
+  chained drains it, reads the FFN input back (`rsl_mlx_decode_block_fetch_ffn_in`) and runs
+  the host-routed path. Graded by `probe_moe_route_mlx` (four format pairs x softmax top-8 +
+  gated shared / sigmoid + bias x 2.5 top-6 + shared / unnormalized top-4, base and fast
+  kernels, residual vs the CPU reference; the decline's fetch bit-exact). Granite 3.1
+  3B-A800M on the M4, decode at depth 512: 59.0 -> 99.1 tok/s (llama.cpp 122.7), greedy text
+  identical device- vs host-routed.
+- `RUSTLLAMA_MLX_NOCOPY=0` — copy every weight into a Metal buffer of its own again (default:
+  a weight inside a GGUF mapping is WRAPPED, `newBufferWithBytesNoCopy` over the page-aligned
+  span of the mapping that holds it — `rsl_mlx_wrap_host`, `rustllama_gguf::mapping_containing`
+  — so the GPU reads the file pages the host already maps: no second, private copy of the
+  model). The registry resolves a pointer into any wrapped span, overlapping spans included.
+  Peak footprint at ctx 4096 (`/usr/bin/time -l`, M4), copy -> wrapped: Qwen3-4B Q4_K_M 3978 ->
+  1601 MiB, Qwen3-0.6B Q8_0 1859 -> 1254, Granite 3.1 3B-A800M 2663 -> 815; same speed. Most of
+  what remains over llama.cpp's (229 / 204 / 152) is the f32 K/V mirrors beside the host K/V.
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.

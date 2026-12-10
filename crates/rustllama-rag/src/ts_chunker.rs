@@ -220,7 +220,7 @@ fn walk_definitions(
 }
 
 fn is_definition_kind(kind: &str) -> bool {
-    DEFINITION_KINDS.iter().any(|k| *k == kind)
+    DEFINITION_KINDS.contains(&kind)
 }
 
 #[cfg(test)]

@@ -124,6 +124,16 @@ extern "C" {
     ) -> *mut c_void;
     fn rsl_mlx_malloc_device(s: *mut RslMlxStreamRaw, n_bytes: u64) -> *mut c_void;
     fn rsl_mlx_free(s: *mut RslMlxStreamRaw, dev_ptr: *mut c_void);
+    fn rsl_mlx_wrap_host(
+        s: *mut RslMlxStreamRaw,
+        map_base: *const c_void,
+        map_len: u64,
+        ptr: *const c_void,
+        len: u64,
+        keepalive: *mut c_void,
+        release: Option<unsafe extern "C" fn(*mut c_void)>,
+        out_len: *mut u64,
+    ) -> *mut c_void;
     fn rsl_mlx_memcpy_h2d(
         s: *mut RslMlxStreamRaw,
         dst_dev: *mut c_void,
@@ -1166,6 +1176,67 @@ extern "C" {
         d_model: c_int,
     ) -> c_int;
 
+    // A MoE layer's decode FFN opening a decode chain (see `moe_ffn_f32`).
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_moe_ffn_f32(
+        s: *mut RslMlxStreamRaw,
+        x: *const f32,
+        hidden: *const f32,
+        d_model: c_int,
+        n_routed: c_int,
+        d_ff: c_int,
+        wg: *const *const c_void,
+        wu: *const *const c_void,
+        kgu: c_int,
+        wd: *const *const c_void,
+        kd: c_int,
+        w_routed: *const f32,
+        sh_d_ff: c_int,
+        wg_s: *const c_void,
+        wu_s: *const c_void,
+        kgu_s: c_int,
+        wd_s: *const c_void,
+        kd_s: c_int,
+        w_shared: f32,
+        act: c_int,
+    ) -> c_int;
+
+    // The device-routed MoE decode FFN (see `moe_ffn_routed_f32`).
+    fn rsl_mlx_decode_block_next_moe(s: *mut RslMlxStreamRaw);
+    fn rsl_mlx_decode_block_fetch_ffn_in(s: *mut RslMlxStreamRaw, out: *mut f32, n: c_int)
+        -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_moe_ffn_routed_f32(
+        s: *mut RslMlxStreamRaw,
+        d_model: c_int,
+        n_exp: c_int,
+        top_k: c_int,
+        w_router: *const c_void,
+        router_f16: c_int,
+        sel_bias: *const f32,
+        gating_sigmoid: c_int,
+        norm_topk: c_int,
+        w_scale: f32,
+        d_ff: c_int,
+        wg: *const c_void,
+        wu: *const c_void,
+        kgu: c_int,
+        stride_gu: u64,
+        wd: *const c_void,
+        kd: c_int,
+        stride_d: u64,
+        sh_d_ff: c_int,
+        wg_s: *const c_void,
+        wu_s: *const c_void,
+        kgu_s: c_int,
+        wd_s: *const c_void,
+        kd_s: c_int,
+        w_shgate: *const c_void,
+        shgate_f16: c_int,
+        act: c_int,
+        dry_run: c_int,
+    ) -> c_int;
+
     // The device-resident PREFILL block (see `prefill_block_f32`).
     #[allow(clippy::too_many_arguments)]
     fn rsl_mlx_prefill_block_f32(
@@ -1218,6 +1289,40 @@ extern "C" {
         s: *mut RslMlxStreamRaw,
         hidden: *mut f32,
         n_elems: core::ffi::c_long,
+    ) -> c_int;
+
+    fn rsl_mlx_prefill_block_fetch_ffn_in(
+        s: *mut RslMlxStreamRaw,
+        out: *mut f32,
+        n_elems: core::ffi::c_long,
+    ) -> c_int;
+
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_moe_prefill_f32(
+        s: *mut RslMlxStreamRaw,
+        n_tok: c_int,
+        d_model: c_int,
+        d_ff: c_int,
+        top_k: c_int,
+        perm: *const i32,
+        combine: *const i32,
+        wts: *const f32,
+        n_groups: c_int,
+        g_first: *const i32,
+        g_rows: *const i32,
+        wg: *const *const c_void,
+        wu: *const *const c_void,
+        kgu: c_int,
+        wd: *const *const c_void,
+        kd: c_int,
+        sh_d_ff: c_int,
+        wg_s: *const c_void,
+        wu_s: *const c_void,
+        kgu_s: c_int,
+        wd_s: *const c_void,
+        kd_s: c_int,
+        shared_scale: *const f32,
+        act: c_int,
     ) -> c_int;
 
     fn rsl_mlx_consume_error_count() -> c_int;
@@ -3645,6 +3750,241 @@ pub unsafe fn decode_block_drain(
     }
 }
 
+/// One set of MoE experts for [`moe_ffn_f32`]: each expert's gate / up / down DEVICE
+/// pointers (this stream's registry-resolvable buffers), the block format code of the gates /
+/// ups and of the downs, the FFN width, and each expert's weight.
+pub struct MoeSet<'a> {
+    pub gate: &'a [*const c_void],
+    pub up: &'a [*const c_void],
+    pub down: &'a [*const c_void],
+    pub code_gu: i32,
+    pub code_down: i32,
+    pub d_ff: usize,
+    pub weights: &'a [f32],
+}
+
+/// A MoE layer's decode FFN on the Metal device after an attention-only
+/// [`decode_attn_block_f32`] (which returned `hidden`, the post-attention residual, and `x`,
+/// the FFN input the host routed on): the routed experts' gate / up, SiLU (`gelu`: GeGLU) ·
+/// up, their downs and one weighted combine into the residual — `shared` one more expert
+/// with its own width and weight — encoded into a NEW decode chain that is left open: the
+/// next layer's block continues it (`chain_in`), [`decode_block_drain`] completes it.
+/// `Ok(true)` = encoded; `Ok(false)` = declined, nothing encoded (a chain already open, a
+/// format / K the matvecs do not take, more than 64 experts); `Err` = declined on an error
+/// (a buffer or pipeline missing).
+///
+/// # Safety
+///
+/// No other thread may use `stream` until the chain is drained; every pointer in `routed` /
+/// `shared` is a live device buffer of this stream holding the format and shape it claims
+/// (`[d_ff][d_model]` gate / up, `[d_model][d_ff]` down).
+pub unsafe fn moe_ffn_f32(
+    stream: &MlxStream,
+    x: &[f32],
+    hidden: &[f32],
+    routed: &MoeSet<'_>,
+    shared: Option<&MoeSet<'_>>,
+    gelu: bool,
+) -> Result<bool, MlxError> {
+    let d_model = x.len();
+    let n = routed.gate.len();
+    if hidden.len() != d_model
+        || n == 0
+        || routed.up.len() != n
+        || routed.down.len() != n
+        || routed.weights.len() != n
+        || shared.is_some_and(|s| s.gate.len() != 1 || s.up.len() != 1 || s.down.len() != 1)
+    {
+        return Ok(false);
+    }
+    let null = core::ptr::null();
+    let (sff, sg, su, skgu, sd, skd, sw) = match shared {
+        Some(s) => (
+            s.d_ff as c_int,
+            s.gate[0],
+            s.up[0],
+            s.code_gu,
+            s.down[0],
+            s.code_down,
+            s.weights.first().copied().unwrap_or(1.0),
+        ),
+        None => (0, null, null, 0, null, 0, 0.0),
+    };
+    let r = rsl_mlx_moe_ffn_f32(
+        stream.raw(),
+        x.as_ptr(),
+        hidden.as_ptr(),
+        d_model as c_int,
+        n as c_int,
+        routed.d_ff as c_int,
+        routed.gate.as_ptr(),
+        routed.up.as_ptr(),
+        routed.code_gu,
+        routed.down.as_ptr(),
+        routed.code_down,
+        routed.weights.as_ptr(),
+        sff,
+        sg,
+        su,
+        skgu,
+        sd,
+        skd,
+        sw,
+        gelu as c_int,
+    );
+    let errs = rsl_mlx_consume_error_count();
+    // Encoded = a chain is open, whatever else the latch holds: the caller must drain it.
+    if r == 1 {
+        return Ok(true);
+    }
+    if errs != 0 {
+        return Err(MlxError::Kernel(errs));
+    }
+    Ok(false)
+}
+
+/// Most experts the device router takes ([`moe_ffn_routed_f32`]; its threadgroup arrays).
+pub const MOE_ROUTE_MAX_EXPERTS: usize = 512;
+/// Most picks a token the device router takes.
+pub const MOE_ROUTE_MAX_TOPK: usize = 16;
+
+/// The shared expert of a device-routed MoE decode FFN: its width, gate / up (one format,
+/// `[d_ff][d_model]`) and down (`[d_model][d_ff]`) DEVICE pointers.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeSharedDev {
+    pub d_ff: usize,
+    pub gate: *const c_void,
+    pub up: *const c_void,
+    pub code_gu: i32,
+    pub down: *const c_void,
+    pub code_down: i32,
+}
+
+/// A MoE layer for [`moe_ffn_routed_f32`]: the router (`[n_exp][d_model]` f32 or f16 rows,
+/// DEVICE), its policy, and the experts as STACKED tensors — expert e's gate / up at
+/// `gate + e * stride_gu`, its down at `down + e * stride_down` (DEVICE; one format each).
+/// `shared_gate`: the shared expert's sigmoid gate row (`[d_model]`, f32 / f16; null = the
+/// shared expert weighs 1).
+#[derive(Clone, Copy, Debug)]
+pub struct MoeRoutedDev {
+    pub d_model: usize,
+    pub n_exp: usize,
+    pub top_k: usize,
+    pub router: *const c_void,
+    pub router_f16: bool,
+    pub sigmoid: bool,
+    pub norm_topk: bool,
+    pub scale: f32,
+    pub d_ff: usize,
+    pub gate: *const c_void,
+    pub up: *const c_void,
+    pub code_gu: i32,
+    pub stride_gu: u64,
+    pub down: *const c_void,
+    pub code_down: i32,
+    pub stride_down: u64,
+    pub shared: Option<MoeSharedDev>,
+    pub shared_gate: *const c_void,
+    pub shared_gate_f16: bool,
+    pub gelu: bool,
+}
+
+/// Let the NEXT [`decode_attn_block_f32`] on `stream` chain with its attention alone
+/// (`chain_out`), leaving its FFN input on the device for [`moe_ffn_routed_f32`]. One call,
+/// one block.
+pub fn decode_block_next_moe(stream: &MlxStream) {
+    // SAFETY: FFI; the stream is live.
+    unsafe { rsl_mlx_decode_block_next_moe(stream.raw()) }
+}
+
+/// The FFN input an attention-only chained block left (see [`decode_block_next_moe`]), for
+/// the host FFN where the routed FFN could not follow — after [`decode_block_drain`].
+/// `false` = none.
+///
+/// # Safety
+///
+/// No other thread may use `stream`; the chain has been drained.
+pub unsafe fn decode_block_fetch_ffn_in(stream: &MlxStream, out: &mut [f32]) -> bool {
+    rsl_mlx_decode_block_fetch_ffn_in(stream.raw(), out.as_mut_ptr(), out.len() as c_int) == 1
+}
+
+/// A MoE layer's decode FFN ROUTED ON THE DEVICE, encoded into the decode chain an
+/// attention-only block left open ([`decode_block_next_moe`], then the block with
+/// `chain_out`): the router, the picked experts' gate / up, SiLU (`gelu`: GeGLU) · up, their
+/// downs, the shared expert and one weighted combine into the chain's residual — no host
+/// sync before the next layer's block. `dry_run`: check every format, shape and pointer
+/// without a chain (nothing encoded) — ask before letting the block chain. `Ok(true)` = ok /
+/// encoded, `Ok(false)` = declined (nothing encoded), `Err` = declined on an error.
+///
+/// # Safety
+///
+/// No other thread may use `stream` until the chain is drained; every pointer in `m` is a
+/// live device buffer of this stream's device holding the format and shape it claims (all
+/// `n_exp` experts at their strides); `sel_bias` is `n_exp` long.
+pub unsafe fn moe_ffn_routed_f32(
+    stream: &MlxStream,
+    m: &MoeRoutedDev,
+    sel_bias: Option<&[f32]>,
+    dry_run: bool,
+) -> Result<bool, MlxError> {
+    if sel_bias.is_some_and(|b| b.len() != m.n_exp)
+        || m.n_exp > MOE_ROUTE_MAX_EXPERTS
+        || m.top_k > MOE_ROUTE_MAX_TOPK
+    {
+        return Ok(false);
+    }
+    let null = core::ptr::null();
+    let (sff, sg, su, skgu, sd, skd) = match m.shared {
+        Some(s) => (
+            s.d_ff as c_int,
+            s.gate,
+            s.up,
+            s.code_gu,
+            s.down,
+            s.code_down,
+        ),
+        None => (0, null, null, 0, null, 0),
+    };
+    let r = rsl_mlx_moe_ffn_routed_f32(
+        stream.raw(),
+        m.d_model as c_int,
+        m.n_exp as c_int,
+        m.top_k as c_int,
+        m.router,
+        m.router_f16 as c_int,
+        sel_bias.map_or(core::ptr::null(), |b| b.as_ptr()),
+        m.sigmoid as c_int,
+        m.norm_topk as c_int,
+        m.scale,
+        m.d_ff as c_int,
+        m.gate,
+        m.up,
+        m.code_gu,
+        m.stride_gu,
+        m.down,
+        m.code_down,
+        m.stride_down,
+        sff,
+        sg,
+        su,
+        skgu,
+        sd,
+        skd,
+        m.shared_gate,
+        m.shared_gate_f16 as c_int,
+        m.gelu as c_int,
+        dry_run as c_int,
+    );
+    let errs = rsl_mlx_consume_error_count();
+    if r == 1 {
+        return Ok(true);
+    }
+    if errs != 0 {
+        return Err(MlxError::Kernel(errs));
+    }
+    Ok(false)
+}
+
 /// The generic per-layer forward's extras both Metal blocks take (`GenModel`: Gemma 2 / 3,
 /// GLM-4): the SANDWICH norms (HOST f32, `d_model` each; null = absent) — the attention
 /// output normed by `post_attn_norm` before its residual add, the FFN output by
@@ -3827,6 +4167,123 @@ pub unsafe fn prefill_block_fetch(stream: &MlxStream, hidden: &mut [f32]) -> boo
     ) == 1
 }
 
+/// Copy the FFN input an ATTENTION-ONLY [`prefill_block_f32`] call (`d_ff` 0, the FFN
+/// weights null) left on the device — the chunk's post-attention norm, `n_new · d_model` —
+/// into `out`, for the router. `false` = none of that size.
+///
+/// # Safety
+///
+/// No other thread uses `stream`.
+pub unsafe fn prefill_block_fetch_ffn_in(stream: &MlxStream, out: &mut [f32]) -> bool {
+    rsl_mlx_prefill_block_fetch_ffn_in(
+        stream.raw(),
+        out.as_mut_ptr(),
+        out.len() as core::ffi::c_long,
+    ) == 1
+}
+
+/// A prefill chunk's MoE routing for [`moe_prefill_f32`]: the chunk's `n_tok · top_k`
+/// (token, pick) rows sorted by expert. Sorted row `i` is token `perm[i]`; group `g` (one
+/// expert) is rows `first[g] .. first[g] + rows[g]`; `combine[t · top_k + j]` is token `t`'s
+/// pick `j`'s sorted row and `wts[t · top_k + j]` its routing weight.
+pub struct MoeChunkRouting<'a> {
+    pub perm: &'a [i32],
+    pub combine: &'a [i32],
+    pub wts: &'a [f32],
+    pub first: &'a [i32],
+    pub rows: &'a [i32],
+    pub top_k: usize,
+}
+
+/// A MoE layer's routed + shared experts over an `n_tok`-row prefill chunk
+/// (`rsl_mlx_moe_prefill_f32`), after an attention-only [`prefill_block_f32`] call kept the
+/// residual and left the FFN input on the device: ONE command buffer — the rows gathered
+/// into expert order, each expert's gate / up / down GEMM over its rows, one SiLU (GeGLU
+/// with `gelu`), the shared expert over every row (gated per token by `shared_scale`, else
+/// 1), one combine into the residual, which stays resident. `routed` holds group `g`'s
+/// expert at index `g` (its `weights` unused: the routing carries them); `shared` one
+/// expert. `Ok(true)` = ran; `Ok(false)` = declined, nothing ran (the residual intact);
+/// `Err` = the GPU failed (the residual is lost).
+///
+/// # Safety
+///
+/// The weight pointers are registered device buffers' packed bytes of `d_ff x d_model`
+/// (gate / up) and `d_model x d_ff` (down) matrices in the given formats (the shared
+/// expert's of its own width); no other thread uses `stream`.
+pub unsafe fn moe_prefill_f32(
+    stream: &MlxStream,
+    n_tok: usize,
+    d_model: usize,
+    routing: &MoeChunkRouting<'_>,
+    routed: &MoeSet<'_>,
+    shared: Option<&MoeSet<'_>>,
+    shared_scale: Option<&[f32]>,
+    gelu: bool,
+) -> Result<bool, MlxError> {
+    let r_rows = n_tok * routing.top_k;
+    let groups = routing.first.len();
+    if n_tok == 0
+        || routing.top_k == 0
+        || groups == 0
+        || routing.rows.len() != groups
+        || routed.gate.len() != groups
+        || routed.up.len() != groups
+        || routed.down.len() != groups
+        || routing.perm.len() != r_rows
+        || routing.combine.len() != r_rows
+        || routing.wts.len() != r_rows
+        || shared_scale.is_some_and(|s| s.len() != n_tok)
+        || shared.is_some_and(|s| s.gate.len() != 1 || s.up.len() != 1 || s.down.len() != 1)
+    {
+        return Ok(false);
+    }
+    let null = core::ptr::null::<c_void>();
+    let (sh_ff, wg_s, wu_s, kgu_s, wd_s, kd_s) = match shared {
+        Some(s) => (
+            s.d_ff as c_int,
+            s.gate[0],
+            s.up[0],
+            s.code_gu,
+            s.down[0],
+            s.code_down,
+        ),
+        None => (0, null, null, 0, null, 0),
+    };
+    let r = rsl_mlx_moe_prefill_f32(
+        stream.raw(),
+        n_tok as c_int,
+        d_model as c_int,
+        routed.d_ff as c_int,
+        routing.top_k as c_int,
+        routing.perm.as_ptr(),
+        routing.combine.as_ptr(),
+        routing.wts.as_ptr(),
+        groups as c_int,
+        routing.first.as_ptr(),
+        routing.rows.as_ptr(),
+        routed.gate.as_ptr(),
+        routed.up.as_ptr(),
+        routed.code_gu,
+        routed.down.as_ptr(),
+        routed.code_down,
+        sh_ff,
+        wg_s,
+        wu_s,
+        kgu_s,
+        wd_s,
+        kd_s,
+        shared_scale.map_or(core::ptr::null(), |s| s.as_ptr()),
+        gelu as c_int,
+    );
+    // The latch is drained either way; a decline (0) ran nothing.
+    let errs = consume_error_count();
+    match r {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(MlxError::Kernel(errs)),
+    }
+}
+
 // ============================================================
 // Device-resident packed-matvec cache (host-orchestrated dispatch)
 // ============================================================
@@ -3919,11 +4376,98 @@ impl Drop for RawDevBuf {
     }
 }
 
+/// A host mapping (a model file's) that holds some weight's bytes: what
+/// [`MlxMatvecCache`] wraps as a no-copy device buffer instead of copying the weight.
+pub struct HostMapping {
+    /// The mapping's first byte and length.
+    pub base: *const u8,
+    pub len: usize,
+    /// The mapping's owner, kept alive by the device buffer that wraps it.
+    pub owner: Box<dyn std::any::Any + Send + Sync>,
+}
+
+/// Finds the [`HostMapping`] holding host bytes `[ptr, ptr + len)`, or `None` (a heap
+/// copy, a format re-laid at load): installed by the model layer, which knows the GGUF
+/// mappings ([`set_host_mapping_resolver`]).
+pub type HostMappingResolver = fn(*const u8, usize) -> Option<HostMapping>;
+
+static HOST_MAPPING_RESOLVER: std::sync::OnceLock<HostMappingResolver> = std::sync::OnceLock::new();
+
+/// Install the resolver the weight caches ask before copying a weight (once a process;
+/// a second call is ignored).
+pub fn set_host_mapping_resolver(f: HostMappingResolver) {
+    let _ = HOST_MAPPING_RESOLVER.set(f);
+}
+
+/// `RUSTLLAMA_MLX_NOCOPY=0` copies every weight into a buffer of its own again.
+fn nocopy_weights_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTLLAMA_MLX_NOCOPY").map_or(true, |v| v != "0"))
+}
+
+/// The deallocator of a no-copy wrap: drops the mapping's owner (a leaked
+/// `Box<Box<dyn Any>>`, a thin pointer through the C side).
+unsafe extern "C" fn release_host_mapping(p: *mut c_void) {
+    if !p.is_null() {
+        // SAFETY: `p` came from `Box::into_raw` in `MlxMatvecCache::wrap_weight`, and the
+        // C side calls this exactly once (the buffer's deallocator, or its failure path).
+        drop(unsafe { Box::from_raw(p as *mut Box<dyn std::any::Any + Send + Sync>) });
+    }
+}
+
+/// A cached weight: a buffer of its own (the bytes copied in), or bytes that already
+/// lie inside one of the cache's no-copy wraps of a mapped file (bound in place: the
+/// host address is the device address).
+enum WeightBuf {
+    Copy(RawDevBuf),
+    Mapped { ptr: *mut c_void, len: usize },
+}
+
+impl WeightBuf {
+    fn ptr(&self) -> *mut c_void {
+        match self {
+            Self::Copy(b) => b.ptr,
+            Self::Mapped { ptr, .. } => *ptr,
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Copy(b) => b.cap_bytes,
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+    /// Bytes this entry holds beyond the mapping (counted against the budget).
+    fn copied_bytes(&self) -> usize {
+        match self {
+            Self::Copy(b) => b.cap_bytes,
+            Self::Mapped { .. } => 0,
+        }
+    }
+}
+
+/// A no-copy device buffer over a mapped file's pages (`rsl_mlx_wrap_host`): its
+/// registry entry goes on drop; the buffer itself, and with it the mapping's owner,
+/// once no command buffer holds it.
+struct NoCopyWrap {
+    base: *mut c_void,
+    len: usize,
+    raw_stream: *mut RslMlxStreamRaw,
+}
+
+impl Drop for NoCopyWrap {
+    fn drop(&mut self) {
+        // SAFETY: `base` is a registry entry this wrap created; removed once.
+        unsafe { rsl_mlx_free(self.raw_stream, self.base) };
+    }
+}
+
 /// Process-/model-lifetime device-resident weight cache + scratch for the
 /// packed-matvec MLX dispatch. See the module comment above.
 pub struct MlxMatvecCache {
     // Declared before `stream` so buffers drop (and free) first.
-    weights: HashMap<usize, RawDevBuf>,
+    weights: HashMap<usize, WeightBuf>,
+    // The no-copy wraps of mapped model files that `Mapped` weights lie in.
+    wraps: Vec<NoCopyWrap>,
     x_scratch: Option<RawDevBuf>,
     out_scratch: Option<RawDevBuf>,
     // B2 (Kindi rmsfold): device-resident folded-projection scratch — GPU
@@ -3977,6 +4521,7 @@ impl MlxMatvecCache {
         let stream = MlxStream::create(device_index)?;
         Some(Self {
             weights: HashMap::new(),
+            wraps: Vec::new(),
             x_scratch: None,
             out_scratch: None,
             rmsfold_hidden: None,
@@ -4124,6 +4669,7 @@ impl MlxMatvecCache {
     /// accumulate until OOM. (Mirrors `CudaMatvecCache::clear`.)
     pub fn clear(&mut self) {
         self.weights.clear();
+        self.wraps.clear();
         self.used_bytes = 0;
         self.layer_keys.clear();
         self.layer_last_used.clear();
@@ -4189,7 +4735,7 @@ impl MlxMatvecCache {
             if let Some(keys) = self.layer_keys.remove(&victim) {
                 for k in keys {
                     if let Some(buf) = self.weights.remove(&k) {
-                        self.used_bytes = self.used_bytes.saturating_sub(buf.cap_bytes);
+                        self.used_bytes = self.used_bytes.saturating_sub(buf.copied_bytes());
                     }
                 }
             }
@@ -4230,7 +4776,65 @@ impl MlxMatvecCache {
         }
         self.weights
             .get(&weight_key)
-            .map(|b| b.ptr as *const c_void)
+            .map(|b| b.ptr() as *const c_void)
+    }
+
+    /// The device pointer of `w` where its bytes lie in a mapped model file this cache
+    /// wraps (or now can): the weight bound in place, never copied, with no cache entry —
+    /// for a STACKED tensor read at per-expert offsets ([`moe_ffn_routed_f32`]), whose
+    /// per-expert views have entries of their own at the same addresses. `None` for an
+    /// owned (heap) weight, or under layer streaming.
+    pub fn mapped_device_ptr(&mut self, w: &[u8]) -> Option<*const c_void> {
+        (self.stream_window_layers == 0 && self.wrap_weight(w))
+            .then_some(w.as_ptr() as *const c_void)
+    }
+
+    /// Whether `w`'s bytes lie in a mapped model file this cache wraps (or now does):
+    /// then the weight is bound in place and never copied. A wrap is the whole mapping
+    /// where the device takes a buffer that long, else a window from the weight's page.
+    fn wrap_weight(&mut self, w: &[u8]) -> bool {
+        if w.is_empty() || !nocopy_weights_enabled() {
+            return false;
+        }
+        let p = w.as_ptr() as usize;
+        let e = p + w.len();
+        let covered = |x: &NoCopyWrap| x.base as usize <= p && e <= x.base as usize + x.len;
+        if self.wraps.iter().any(covered) {
+            return true;
+        }
+        let Some(resolve) = HOST_MAPPING_RESOLVER.get() else {
+            return false;
+        };
+        let Some(m) = resolve(w.as_ptr(), w.len()) else {
+            return false;
+        };
+        let owner = Box::into_raw(Box::new(m.owner)) as *mut c_void;
+        let mut len = 0u64;
+        // SAFETY: FFI; `owner` is consumed by the C side (released when the buffer is
+        // deallocated, or at once on failure), never touched here again.
+        let base = unsafe {
+            rsl_mlx_wrap_host(
+                self.stream.raw(),
+                m.base as *const c_void,
+                m.len as u64,
+                w.as_ptr() as *const c_void,
+                w.len() as u64,
+                owner,
+                Some(release_host_mapping),
+                &mut len,
+            )
+        };
+        if base.is_null() {
+            return false;
+        }
+        let wrap = NoCopyWrap {
+            base,
+            len: len as usize,
+            raw_stream: self.stream.raw(),
+        };
+        let ok = covered(&wrap);
+        self.wraps.push(wrap);
+        ok
     }
 
     fn ensure_weight(&mut self, weight_key: usize, w_bytes: &[u8]) -> bool {
@@ -4240,18 +4844,29 @@ impl MlxMatvecCache {
             self.layer_last_used.insert(tag, self.tick);
         }
         if let Some(existing) = self.weights.get(&weight_key) {
-            if existing.cap_bytes == w_bytes.len() {
+            if existing.len() == w_bytes.len() {
                 return true;
             }
             // Stale entry from a prior model (host-address key reused across
             // reloads for a different-sized weight) — evict + re-upload so the
             // kernel never reads a wrong-sized buffer. (Clean reload also calls
             // `clear`; this is the per-entry safety net.)
-            self.used_bytes = self.used_bytes.saturating_sub(existing.cap_bytes);
+            self.used_bytes = self.used_bytes.saturating_sub(existing.copied_bytes());
             self.weights.remove(&weight_key);
             if self.stream_window_layers > 0 {
                 self.untrack_key(weight_key);
             }
+        }
+        if self.wrap_weight(w_bytes) {
+            // Bound in place inside a wrap of its mapped file: no copy, no budget.
+            let ptr = w_bytes.as_ptr() as *mut c_void;
+            let len = w_bytes.len();
+            self.weights
+                .insert(weight_key, WeightBuf::Mapped { ptr, len });
+            if self.stream_window_layers > 0 {
+                self.layer_keys.entry(tag).or_default().push(weight_key);
+            }
+            return true;
         }
         if self.used_bytes + w_bytes.len() > self.budget_bytes {
             // Over budget. Legacy: decline → caller falls back to CPU. Streaming:
@@ -4267,7 +4882,7 @@ impl MlxMatvecCache {
             return false;
         }
         self.used_bytes += w_bytes.len();
-        self.weights.insert(weight_key, buf);
+        self.weights.insert(weight_key, WeightBuf::Copy(buf));
         if self.stream_window_layers > 0 {
             self.layer_keys.entry(tag).or_default().push(weight_key);
         }
@@ -4404,7 +5019,7 @@ impl MlxMatvecCache {
             (wk_key, &mut *out_k, mkv),
             (wv_key, &mut *out_v, mkv),
         ] {
-            let w_ptr = self.weights[&w_key].ptr;
+            let w_ptr = self.weights[&w_key].ptr();
             let out_ptr = self.rmsfold_out.as_ref().unwrap().ptr as *mut f32;
             // SAFETY: w (cached), xrot (resident), out (scratch ≥ m) live on
             // `self.stream`; the wrapper synchronizes before returning. The picker
@@ -4562,8 +5177,8 @@ impl MlxMatvecCache {
         }
         // Stage 3 — gate + up matvecs read the SAME resident xrot (d → d_ff).
         let xrot_cptr = self.rmsfold_xrot.as_ref().unwrap().ptr as *const f32;
-        let wg_ptr = self.weights[&wg_key].ptr;
-        let wu_ptr = self.weights[&wu_key].ptr;
+        let wg_ptr = self.weights[&wg_key].ptr();
+        let wu_ptr = self.weights[&wu_key].ptr();
         let gate_ptr = self.ffn_gate.as_ref().unwrap().ptr as *mut f32;
         let up_ptr = self.ffn_up.as_ref().unwrap().ptr as *mut f32;
         // SAFETY: cached weights + resident xrot + ffn scratch (≥ d_ff) on the
@@ -4596,7 +5211,7 @@ impl MlxMatvecCache {
         }
         // Stage 6 — down matvec: arot → out (d_ff → d).
         let arot_cptr = self.ffn_arot.as_ref().unwrap().ptr as *const f32;
-        let wd_ptr = self.weights[&wd_key].ptr;
+        let wd_ptr = self.weights[&wd_key].ptr();
         let out_ptr = self.rmsfold_out.as_ref().unwrap().ptr as *mut f32;
         // SAFETY: cached weight + resident arot + rmsfold_out (≥ d) on the stream.
         // Picker routes by `kind` (PTQ1_0 / PQ2_0).
@@ -4646,7 +5261,7 @@ impl MlxMatvecCache {
         if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
             return false;
         }
-        let w_ptr = self.weights[&weight_key].ptr;
+        let w_ptr = self.weights[&weight_key].ptr();
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
         if let Some(ok) = self.try_fast(kind, w_ptr, x_ptr, out_ptr, m, k, 1) {
@@ -4792,8 +5407,8 @@ impl MlxMatvecCache {
         if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
             return false;
         }
-        let gw_ptr = self.weights[&gate_key].ptr;
-        let uw_ptr = self.weights[&up_key].ptr;
+        let gw_ptr = self.weights[&gate_key].ptr();
+        let uw_ptr = self.weights[&up_key].ptr();
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         // out_scratch holds [gate_out(M) | up_out(M)]; up starts at element M.
         let gout_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
@@ -4996,7 +5611,7 @@ impl MlxMatvecCache {
         if !self.x_scratch.as_mut().unwrap().upload(x_bytes) {
             return false;
         }
-        let w_ptr = self.weights[&weight_key].ptr;
+        let w_ptr = self.weights[&weight_key].ptr();
         let x_ptr = self.x_scratch.as_ref().unwrap().ptr as *const f32;
         let out_ptr = self.out_scratch.as_ref().unwrap().ptr as *mut f32;
         if let Some(ok) = self.try_fast(kind, w_ptr, x_ptr, out_ptr, m, k, n) {

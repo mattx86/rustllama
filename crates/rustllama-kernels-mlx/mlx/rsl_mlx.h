@@ -77,6 +77,14 @@ void *rsl_mlx_malloc_from_host(rsl_mlx_stream *s, const void *src,
                                unsigned long long n_bytes);
 void *rsl_mlx_malloc_device(rsl_mlx_stream *s, unsigned long long n_bytes);
 void rsl_mlx_free(rsl_mlx_stream *s, void *dev_ptr);
+/* Wrap host bytes [ptr, ptr+len) of a mapped file [map_base, map_base+map_len) as a
+ * no-copy device buffer (the whole mapping, or a maxBufferLength window from ptr's page).
+ * `release(keepalive)` runs when the buffer is deallocated (or at once on failure).
+ * Returns the wrap's base (free with rsl_mlx_free), its length in *out_len; NULL on
+ * failure. */
+void *rsl_mlx_wrap_host(rsl_mlx_stream *s, const void *map_base, unsigned long long map_len,
+                        const void *ptr, unsigned long long len, void *keepalive,
+                        void (*release)(void *), unsigned long long *out_len);
 
 /* Host<->device copies on the stream (blocking). Return 0 on success.
  * On unified memory these are memcpy (or a no-op when the pointer already
@@ -402,6 +410,39 @@ int rsl_mlx_decode_attn_block_f32(rsl_mlx_stream *s,
  * 1 = done (also with nothing chained), 0 = a GPU error (the residual is lost). */
 int rsl_mlx_decode_block_drain(rsl_mlx_stream *s, float *hidden, int d_model);
 
+/* A MoE layer's decode FFN after an attention-only decode block: the picked experts' gate /
+ * up, SiLU (act bit 0: GeGLU) · up, downs and a weighted combine into the residual `hidden`
+ * (HOST, post-attention), opening a decode chain left open for the next block (drained by
+ * rsl_mlx_decode_block_drain). x: the FFN input (HOST). Weights: device pointers, one code for
+ * the routed gates / ups and one for their downs; the shared expert (sh_d_ff > 0) its own.
+ * 1 = encoded, 0 = declined (nothing encoded). */
+int rsl_mlx_moe_ffn_f32(rsl_mlx_stream *s, const float *x, const float *hidden, int d_model,
+                        int n_routed, int d_ff, const void *const *wg, const void *const *wu,
+                        int kgu, const void *const *wd, int kd, const float *w_routed,
+                        int sh_d_ff, const void *wg_s, const void *wu_s, int kgu_s,
+                        const void *wd_s, int kd_s, float w_shared, int act);
+
+/* The DEVICE-ROUTED MoE decode FFN. rsl_mlx_decode_block_next_moe(s) lets the next decode
+ * block chain with its attention alone (chain_out), leaving its FFN input on the device;
+ * rsl_mlx_moe_ffn_routed_f32 then encodes, into that chain, the router (logits, softmax /
+ * sigmoid, top_k by score + sel_bias with ties to the lower index, renormalized where
+ * norm_topk, times w_scale), every picked expert's gate / up / down as one expert-indexed
+ * dispatch each (stacked tensors: expert e at w + e * stride), the shared expert
+ * (sh_d_ff > 0; weight sigmoid(w_shgate . x), or 1 where w_shgate is null) and one combine
+ * into the chain's residual. Router / shared gate rows f32 or f16 (device pointers);
+ * sel_bias HOST (n_exp floats, null = none). dry_run = 1 checks without encoding. 1 = ok /
+ * encoded, 0 = declined (nothing encoded). rsl_mlx_decode_block_fetch_ffn_in copies the FFN
+ * input such a block left (after a drain) into `out`: 1 = copied, 0 = none. */
+void rsl_mlx_decode_block_next_moe(rsl_mlx_stream *s);
+int rsl_mlx_decode_block_fetch_ffn_in(rsl_mlx_stream *s, float *out, int n);
+int rsl_mlx_moe_ffn_routed_f32(
+    rsl_mlx_stream *s, int d_model, int n_exp, int top_k, const void *w_router,
+    int router_f16, const float *sel_bias, int gating_sigmoid, int norm_topk, float w_scale,
+    int d_ff, const void *wg, const void *wu, int kgu, unsigned long long stride_gu,
+    const void *wd, int kd, unsigned long long stride_d, int sh_d_ff, const void *wg_s,
+    const void *wu_s, int kgu_s, const void *wd_s, int kd_s, const void *w_shgate,
+    int shgate_f16, int act, int dry_run);
+
 /* The device-resident PREFILL block: one dense layer (attention + SwiGLU FFN) over an
  * n_new-row chunk in one command buffer. Weights are device pointers + block format codes
  * (as the decode block's); norms / inv_freq / head norms / biases HOST f32 (null = absent).
@@ -428,6 +469,24 @@ int rsl_mlx_prefill_block_f32(rsl_mlx_stream *s,
 /* Copy the residual the prefill block kept (keep_hidden) into `hidden` (n_elems floats).
  * 1 = copied, 0 = no kept residual of that size. */
 int rsl_mlx_prefill_block_fetch(rsl_mlx_stream *s, float *hidden, long n_elems);
+
+/* Copy the FFN input an attention-only prefill block (d_ff 0) left — the chunk's
+ * post-attention norm — into `out` (n_elems floats). 1 = copied, 0 = none of that size. */
+int rsl_mlx_prefill_block_fetch_ffn_in(rsl_mlx_stream *s, float *out, long n_elems);
+
+/* A MoE layer's routed + shared experts over an n_tok-row prefill chunk, adding into the
+ * residual an attention-only prefill block kept: rows sorted by expert (perm: sorted row ->
+ * token; group i = rows g_first[i] .. + g_rows[i] with weights wg[i] / wu[i] / wd[i];
+ * combine[t * top_k + j] = token t's pick j's sorted row, wts its weight), the shared expert
+ * (sh_d_ff > 0) gated per token by shared_scale (null = 1). One command buffer. 1 = ran,
+ * 0 = declined (nothing run), -1 = the GPU failed (the residual is lost). */
+int rsl_mlx_moe_prefill_f32(rsl_mlx_stream *s, int n_tok, int d_model, int d_ff, int top_k,
+                            const int *perm, const int *combine, const float *wts,
+                            int n_groups, const int *g_first, const int *g_rows,
+                            const void *const *wg, const void *const *wu, int kgu,
+                            const void *const *wd, int kd, int sh_d_ff, const void *wg_s,
+                            const void *wu_s, int kgu_s, const void *wd_s, int kd_s,
+                            const float *shared_scale, int act);
 
 /* Consume + reset this thread's kernel error latch (mirrors the CUDA/SYCL
  * crates' per-thread error tracking so the Rust wrapper can fall back to

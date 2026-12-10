@@ -506,6 +506,200 @@ kernel void rsl_mlx_add_f32_kernel(
     dst[i] += src[i];
 }
 
+// hidden[i] += sum_e w[e] * downs[e][i] — the MoE decode FFN's combine (rsl_mlx_moe_ffn_f32):
+// the routed experts' down projections in pick order, then the shared expert's, summed from
+// zero in that order and added once, as the host FFN does.
+kernel void rsl_mlx_moe_combine_f32_kernel(
+    device       float *hidden [[buffer(0)]],
+    device const float *downs  [[buffer(1)]],
+    device const float *w      [[buffer(2)]],
+    constant int &d            [[buffer(3)]],
+    constant int &n_e          [[buffer(4)]],
+    uint gid                   [[thread_position_in_grid]])
+{
+    const int i = (int)gid;
+    if (i >= d) return;
+    float acc = 0.0f;
+    for (int e = 0; e < n_e; ++e) acc += w[e] * downs[(ulong)e * (ulong)d + (ulong)i];
+    hidden[i] += acc;
+}
+
+// The device-routed MoE decode's router (rsl_mlx_moe_ffn_routed_f32), the CPU router's
+// semantics (moe::route_topk_into_spec): logits = Wr x; scores = softmax over every expert
+// (or a sigmoid each); selection = score + bias; the top_k by selection, best first, ties to
+// the lower index (rank_desc); each pick's weight its SCORE, renormalized over the picks
+// (norm_topk, summed best first) and times `scale`. With a shared-expert gate (Qwen2-MoE)
+// wts[top_k] = sigmoid(wsh . x). One threadgroup: every simdgroup a share of the logits,
+// then simdgroup 0 the rest. Router rows f32 or f16 (`router_f16`, `sh_f16`).
+#define RSL_ROUTE_MAX_EXPERTS 512
+struct RslMoeRoute {
+    int d;
+    int n_exp;
+    int top_k;
+    int sigmoid;
+    int norm_topk;
+    int has_bias;
+    int router_f16;
+    int has_sh;
+    int sh_f16;
+    float scale;
+};
+
+static inline float rsl_route_dot(device const uchar *row, int f16, device const float *x, int d,
+                                  uint lane) {
+    float acc = 0.0f;
+    if (f16 != 0) {
+        device const half *r = (device const half *)row;
+        for (int k = (int)lane; k < d; k += 32) acc += (float)r[k] * x[k];
+    } else {
+        device const float *r = (device const float *)row;
+        for (int k = (int)lane; k < d; k += 32) acc += r[k] * x[k];
+    }
+    return simd_sum(acc);
+}
+
+kernel void rsl_mlx_moe_route_kernel(
+    device const float *x      [[buffer(0)]],
+    device const uchar *wr     [[buffer(1)]],
+    device const float *bias   [[buffer(2)]],
+    device const uchar *wsh    [[buffer(3)]],
+    device       int   *ids    [[buffer(4)]],
+    device       float *wts    [[buffer(5)]],
+    constant RslMoeRoute &p    [[buffer(6)]],
+    uint sg                    [[simdgroup_index_in_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint nsg                   [[simdgroups_per_threadgroup]])
+{
+    threadgroup float sc[RSL_ROUTE_MAX_EXPERTS + 1];
+    threadgroup float sel[RSL_ROUTE_MAX_EXPERTS];
+    const int n = p.n_exp;
+    const ulong rb = (ulong)p.d * (p.router_f16 != 0 ? 2ul : 4ul);
+    for (int e = (int)sg; e < n + p.has_sh; e += (int)nsg) {
+        const float v = e < n ? rsl_route_dot(wr + (ulong)e * rb, p.router_f16, x, p.d, lane)
+                              : rsl_route_dot(wsh, p.sh_f16, x, p.d, lane);
+        if (lane == 0) sc[e] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    if (p.sigmoid != 0) {
+        for (int e = (int)lane; e < n; e += 32) sc[e] = 1.0f / (1.0f + precise::exp(-sc[e]));
+    } else {
+        float mx = -INFINITY;
+        for (int e = (int)lane; e < n; e += 32) mx = max(mx, sc[e]);
+        mx = simd_max(mx);
+        float sum = 0.0f;
+        for (int e = (int)lane; e < n; e += 32) {
+            const float v = precise::exp(sc[e] - mx);
+            sc[e] = v;
+            sum += v;
+        }
+        sum = simd_sum(sum);
+        const float inv = sum > 0.0f ? 1.0f / sum : 1.0f;
+        if (sum > 0.0f)
+            for (int e = (int)lane; e < n; e += 32) sc[e] *= inv;
+    }
+    for (int e = (int)lane; e < n; e += 32) {
+        const float v = sc[e] + (p.has_bias != 0 ? bias[e] : 0.0f);
+        sel[e] = isnan(v) ? -INFINITY : v;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float picked_sum = 0.0f;
+    for (int j = 0; j < p.top_k; ++j) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (int e = (int)lane; e < n; e += 32) {
+            const float v = sel[e];
+            if (v > bv || (v == bv && e < bi)) {
+                bv = v;
+                bi = e;
+            }
+        }
+        // Butterfly: every lane ends with the same (best, lowest index).
+        for (ushort o = 16; o > 0; o >>= 1) {
+            const float ov = simd_shuffle_xor(bv, o);
+            const int oi = simd_shuffle_xor(bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (bi >= n) bi = 0;  // every remaining selection -inf: cannot happen for k <= n
+        if (lane == 0) {
+            ids[j] = bi;
+            wts[j] = sc[bi];
+            sel[bi] = -INFINITY;
+        }
+        picked_sum += sc[bi];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0) {
+        if (p.norm_topk != 0 && picked_sum > 0.0f) {
+            const float inv = 1.0f / picked_sum;
+            for (int j = 0; j < p.top_k; ++j) wts[j] *= inv;
+        }
+        if (p.scale != 1.0f)
+            for (int j = 0; j < p.top_k; ++j) wts[j] *= p.scale;
+        if (p.has_sh != 0) {
+            const float g = sc[n];
+            float w;
+            if (g >= 0.0f) {
+                w = 1.0f / (1.0f + precise::exp(-g));
+            } else {
+                const float e = precise::exp(g);
+                w = e / (1.0f + e);
+            }
+            wts[p.top_k] = w;
+        }
+    }
+}
+
+// The MoE PREFILL's gather (rsl_mlx_moe_prefill_f32): dst row r = src row perm[r], float4s;
+// a threadgroup row of 64 lanes per grid x, a row per grid y.
+kernel void rsl_mlx_gather_rows_f32_kernel(
+    device const float4 *src  [[buffer(0)]],
+    device const int    *perm [[buffer(1)]],
+    device       float4 *dst  [[buffer(2)]],
+    constant int &d4          [[buffer(3)]],
+    uint2 gid                 [[thread_position_in_grid]])
+{
+    const int i = (int)gid.x;
+    if (i >= d4) return;
+    const ulong r = (ulong)gid.y;
+    dst[r * (ulong)d4 + (ulong)i] = src[(ulong)perm[r] * (ulong)d4 + (ulong)i];
+}
+
+// The MoE PREFILL's combine: hidden[t][i] += sum_j wts[t k + j] * downs[comb[t k + j]][i]
+// (picks in pick order), then + (ss ? ss[t] : 1) * shared[t][i] where the layer has a shared
+// expert. A thread an element, a row per grid y.
+struct RslMoeComb {
+    int d;
+    int top_k;
+    int has_shared;
+    int has_ss;
+};
+kernel void rsl_mlx_moe_combine_rows_f32_kernel(
+    device       float *hidden [[buffer(0)]],
+    device const float *downs  [[buffer(1)]],
+    device const int   *comb   [[buffer(2)]],
+    device const float *wts    [[buffer(3)]],
+    device const float *sh     [[buffer(4)]],
+    device const float *ss     [[buffer(5)]],
+    constant RslMoeComb &p     [[buffer(6)]],
+    uint2 gid                  [[thread_position_in_grid]])
+{
+    const int i = (int)gid.x;
+    if (i >= p.d) return;
+    const int t = (int)gid.y;
+    const ulong d = (ulong)p.d;
+    float acc = 0.0f;
+    for (int j = 0; j < p.top_k; ++j) {
+        const int k = t * p.top_k + j;
+        acc += wts[k] * downs[(ulong)comb[k] * d + (ulong)i];
+    }
+    if (p.has_shared) acc += (p.has_ss ? ss[t] : 1.0f) * sh[(ulong)t * d + (ulong)i];
+    hidden[(ulong)t * d + (ulong)i] += acc;
+}
+
 // out[i,:] = table[ids[i],:] (d elems); ids[i] < 0 -> zero row. Flat grid
 // over n_ids*d. `ids` is a device pointer. Ports rsl_embedding_lookup_usm.
 kernel void rsl_mlx_embedding_lookup_f32_kernel(

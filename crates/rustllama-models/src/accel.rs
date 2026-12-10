@@ -1819,9 +1819,25 @@ fn mlx_cache() -> Option<&'static Mutex<mk::MlxMatvecCache>> {
             }
             let cache = mk::MlxMatvecCache::new(0, budget)?;
             mk::set_fast_mask(mlx_fast_mask());
+            mk::set_host_mapping_resolver(mlx_host_mapping);
             Some(Mutex::new(cache))
         })
         .as_ref()
+}
+
+/// The GGUF mapping a weight's bytes lie in, for the Metal cache's NO-COPY weights: a
+/// zero-copy (borrowed) tensor is bound in place, through a no-copy buffer over its
+/// file's pages (`MlxMatvecCache::wrap_weight`), instead of being copied into a buffer of
+/// its own — on unified memory that copy was a second copy of the model beside the
+/// mapping. `RUSTLLAMA_MLX_NOCOPY=0` copies again.
+fn mlx_host_mapping(ptr: *const u8, len: usize) -> Option<mk::HostMapping> {
+    let m = rustllama_gguf::mapping_containing(ptr, len)?;
+    let bytes: &[u8] = (*m).as_ref();
+    Some(mk::HostMapping {
+        base: bytes.as_ptr(),
+        len: bytes.len(),
+        owner: Box::new(m),
+    })
 }
 
 /// Which of the fast Metal kernels (`mlx/rsl_mlx_fast.metal`: the MMVQ-layout decode
@@ -14244,9 +14260,18 @@ pub fn sycl_moe_ffn_enabled() -> bool {
     })
 }
 
-/// One set of experts for [`try_moe_ffn_sycl`]: each expert's `[d_ff][d_model]` gate and
-/// up and `[d_model][d_ff]` down (gate / up one format, down one format) and its weight.
-pub struct SyclMoeExperts<'a> {
+/// The device a MoE layer's decode FFN runs on after that device's decode block ran the
+/// layer's attention alone ([`try_moe_ffn_sycl`], [`try_moe_ffn_mlx`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevMoe {
+    Sycl,
+    Mlx,
+}
+
+/// One set of experts for a device MoE decode FFN ([`try_moe_ffn_sycl`],
+/// [`try_moe_ffn_mlx`]): each expert's `[d_ff][d_model]` gate and up and `[d_model][d_ff]`
+/// down (gate / up one format, down one format) and its weight.
+pub struct DevMoeExperts<'a> {
     pub gate: &'a [&'a Tensor],
     pub up: &'a [&'a Tensor],
     pub down: &'a [&'a Tensor],
@@ -14254,11 +14279,39 @@ pub struct SyclMoeExperts<'a> {
     pub d_ff: usize,
 }
 
+/// A MoE layer for the Metal decode FFN ROUTED ON THE DEVICE ([`try_decode_attn_block_mlx_f32`]'s
+/// `moe_routed`; built by [`crate::moe::mlx_routed_args`]): the router (`[n_exp][d_model]`,
+/// f32 / f16) and its policy (gating, renormalization, scale, the selection bias), the
+/// per-expert views of the stacked expert tensors (expert e's gate / up `[d_ff][d_model]`,
+/// down `[d_model][d_ff]`), the shared expert `(gate, up, down, width)` and its sigmoid gate
+/// row (`None`: weight 1).
+pub struct DevMoeRouted<'a> {
+    pub router: &'a Tensor,
+    pub sel_bias: Option<&'a [f32]>,
+    pub sigmoid: bool,
+    pub norm_topk: bool,
+    pub scale: f32,
+    pub top_k: usize,
+    pub d_ff: usize,
+    pub gate: &'a [Tensor],
+    pub up: &'a [Tensor],
+    pub down: &'a [Tensor],
+    pub shared: Option<(&'a Tensor, &'a Tensor, &'a Tensor, usize)>,
+    pub shared_gate: Option<&'a Tensor>,
+}
+
+/// Whether a host feature reads each decode token's routed picks — the MoE tier's usage
+/// learning ([`record_routed_usage`]), the expert cache / readahead
+/// ([`note_routed_experts`]) — so the picks must be made on the host.
+pub fn moe_host_picks_needed() -> bool {
+    (moe_tier_active() && !synthetic_run()) || moe_expert_cache_max_bytes() != 0
+}
+
 /// The block format codes of a set of experts' gate / up and down, where the SYCL MoE FFN
 /// takes them: every gate and up one format and every down one format, each a decode
 /// block format whose matvec passed its verdict, K-aligned, at most
 /// [`sk::MOE_FFN_MAX_EXPERTS`] experts.
-fn sycl_moe_codes(e: &SyclMoeExperts<'_>, d_model: usize) -> Option<(i32, i32)> {
+fn sycl_moe_codes(e: &DevMoeExperts<'_>, d_model: usize) -> Option<(i32, i32)> {
     let n = e.gate.len();
     if n == 0
         || n > sk::MOE_FFN_MAX_EXPERTS
@@ -14303,9 +14356,9 @@ pub fn sycl_moe_ffn_ready(
         && shared.is_none_or(|(g, dn, ff)| fits(g, dn, ff))
 }
 
-/// What [`try_moe_ffn_sycl`] did.
+/// What [`try_moe_ffn_sycl`] / [`try_moe_ffn_mlx`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyclMoeOutcome {
+pub enum DevMoeOutcome {
     /// Nothing queued: run the host FFN (the device residual, if any, is unchanged).
     Declined,
     /// Every expert ran; the residual (FFN added) stays on the device, chained — the next
@@ -14329,19 +14382,19 @@ pub enum SyclMoeOutcome {
 pub fn try_moe_ffn_sycl(
     x: &[f32],
     d_model: usize,
-    routed: &SyclMoeExperts<'_>,
-    shared: Option<&SyclMoeExperts<'_>>,
-) -> SyclMoeOutcome {
+    routed: &DevMoeExperts<'_>,
+    shared: Option<&DevMoeExperts<'_>>,
+) -> DevMoeOutcome {
     if x.len() != d_model || !sycl_moe_ffn_enabled() || !usm_attn_enabled() {
-        return SyclMoeOutcome::Declined;
+        return DevMoeOutcome::Declined;
     }
     let Some((kgu, kd)) = sycl_moe_codes(routed, d_model) else {
-        return SyclMoeOutcome::Declined;
+        return DevMoeOutcome::Declined;
     };
     let shared_codes = match shared {
         Some(s) => match sycl_moe_codes(s, d_model) {
             Some(c) => Some(c),
-            None => return SyclMoeOutcome::Declined,
+            None => return DevMoeOutcome::Declined,
         },
         None => None,
     };
@@ -14350,7 +14403,7 @@ pub fn try_moe_ffn_sycl(
         Vec<*const std::ffi::c_void>,
         Vec<*const std::ffi::c_void>,
     );
-    let resolve = |ctx: &mut UsmAttnContext, e: &SyclMoeExperts<'_>| -> Option<Ptrs> {
+    let resolve = |ctx: &mut UsmAttnContext, e: &DevMoeExperts<'_>| -> Option<Ptrs> {
         let mut out: Ptrs = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..e.gate.len() {
             out.0
@@ -14364,19 +14417,19 @@ pub fn try_moe_ffn_sycl(
     };
     let outcome = USM_ATTN.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
-            return SyclMoeOutcome::Declined;
+            return DevMoeOutcome::Declined;
         };
         let Some(ctx) = slot.as_mut() else {
-            return SyclMoeOutcome::Declined;
+            return DevMoeOutcome::Declined;
         };
         // Every pointer before anything is queued: a half-run FFN cannot be undone.
         let Some(rp) = resolve(ctx, routed) else {
-            return SyclMoeOutcome::Declined;
+            return DevMoeOutcome::Declined;
         };
         let sp = match shared {
             Some(s) => match resolve(ctx, s) {
                 Some(p) => Some(p),
-                None => return SyclMoeOutcome::Declined,
+                None => return DevMoeOutcome::Declined,
             },
             None => None,
         };
@@ -14399,14 +14452,14 @@ pub fn try_moe_ffn_sycl(
         };
         match first {
             Ok(true) => {}
-            Ok(false) => return SyclMoeOutcome::Declined,
+            Ok(false) => return DevMoeOutcome::Declined,
             Err(_) => {
                 note_sycl_failure();
-                return SyclMoeOutcome::Declined;
+                return DevMoeOutcome::Declined;
             }
         }
         let (Some(s), Some(sp), Some((sgu, sd))) = (shared, sp, shared_codes) else {
-            return SyclMoeOutcome::Chained;
+            return DevMoeOutcome::Chained;
         };
         // SAFETY: as above; `None` reuses the input the first call staged.
         let second = unsafe {
@@ -14424,15 +14477,15 @@ pub fn try_moe_ffn_sycl(
             )
         };
         match second {
-            Ok(true) => SyclMoeOutcome::Chained,
-            Ok(false) => SyclMoeOutcome::RoutedOnly,
+            Ok(true) => DevMoeOutcome::Chained,
+            Ok(false) => DevMoeOutcome::RoutedOnly,
             Err(_) => {
                 note_sycl_failure();
-                SyclMoeOutcome::RoutedOnly
+                DevMoeOutcome::RoutedOnly
             }
         }
     });
-    if outcome != SyclMoeOutcome::Declined {
+    if outcome != DevMoeOutcome::Declined {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::info!(
@@ -16406,6 +16459,11 @@ pub fn try_decode_attn_block_mlx_f32(
     // committed; `hidden` and the host K/V row are written only by the drain.
     hidden_resident: bool,
     chain: bool,
+    // A MoE layer whose FFN may be ROUTED on the device right after this block (no
+    // `dense_ffn`): where it resolves ([`mlx_routed_resolve`]) and `chain` is set, the block
+    // chains with its attention alone and the router + picked experts are encoded into the
+    // same chain — `(true, true, true)`, as a dense layer whose FFN ran here.
+    moe_routed: Option<&DevMoeRouted<'_>>,
 ) -> (bool, bool, bool) {
     // Gates: perf verdict/force, MLX active for this layer.
     if !dev_attn_mlx_enabled() || !mlx_active() || !gpu_active_for_current_layer() {
@@ -16498,6 +16556,8 @@ pub fn try_decode_attn_block_mlx_f32(
     // Returns `(ran, ffn_ran)` like the SYCL path: `ran` = the device block
     // handled this layer's attention; `ffn_ran` = the fused dense FFN also ran on
     // device (host FFN skipped). `(false, _)` ⇒ decline to the per-op/CPU ladder.
+    // The routed MoE FFN could not follow a block that chained for it: see below.
+    let moe_recover = std::cell::Cell::new(false);
     let (ran, ffn_ran, chained) = MLX_ATTN.with(|cell| {
         let mut slot = cell.borrow_mut();
         let needs_rebuild = match slot.as_ref() {
@@ -16572,8 +16632,19 @@ pub fn try_decode_attn_block_mlx_f32(
         } else {
             None
         };
+        // A MoE layer whose router and experts can follow on the device: the block chains
+        // with its attention alone, leaving the FFN input for them.
+        let moe_dev = match moe_routed {
+            Some(m) if chain && dense_ffn_raw.is_none() => {
+                mlx_routed_resolve(&ctx.stream, m, d_model)
+            }
+            _ => None,
+        };
+        if moe_dev.is_some() {
+            mk::decode_block_next_moe(&ctx.stream);
+        }
         // Chain only a layer whose FFN runs here too (nobody then reads `h_norm2`).
-        let defer = chain && dense_ffn_raw.is_some();
+        let defer = chain && (dense_ffn_raw.is_some() || moe_dev.is_some());
         // Extract the remaining raw pointers (raw ptrs don't hold the borrow).
         let stream_raw: *const mk::MlxStream = &ctx.stream;
         let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
@@ -16625,11 +16696,20 @@ pub fn try_decode_attn_block_mlx_f32(
             )
         };
         match res {
-            Ok((true, ffn, chained)) => {
+            Ok((true, mut ffn, chained)) => {
                 // The device KV-write scattered mirror row [pos]; advance the
                 // valid range the same way the per-op decode path does.
                 if pos as u32 == valid {
                     ctx.kv_valid_len_f32[layer_idx] = pos as u32 + 1;
+                }
+                if let (true, false, Some(dev)) = (chained, ffn, moe_dev.as_ref()) {
+                    // The routed MoE FFN, into the chain the attention-only block left.
+                    // SAFETY: as the dry run's pointers; the chain is open on this stream.
+                    let sel_bias = moe_routed.and_then(|m| m.sel_bias);
+                    match unsafe { mk::moe_ffn_routed_f32(&ctx.stream, dev, sel_bias, false) } {
+                        Ok(true) => ffn = true,
+                        _ => moe_recover.set(true),
+                    }
                 }
                 if chained {
                     // This layer's K / V row stays in its mirrors until the drain.
@@ -16648,12 +16728,45 @@ pub fn try_decode_attn_block_mlx_f32(
                     // layers chained before it are complete: their rows go to the host
                     // caches now.
                     mlx_chain_scatter_pending(ctx);
+                    MLX_CHAIN_OPEN.set(false);
                 }
                 (true, ffn, chained)
             }
             _ => (false, false, false),
         }
     });
+    if moe_recover.get() {
+        // The block chained with its attention alone but the routed FFN was not encoded:
+        // complete the chain (the residual into `hidden`, every chained layer's K / V row
+        // into its host cache) and hand the host FFN its input, as an unchained
+        // attention-only block would have.
+        if !mlx_decode_chain_drain(Some(&mut *hidden)) {
+            tracing::warn!("Metal routed MoE FFN declined and the chain drain failed");
+        }
+        let fetched = MLX_ATTN.with(|cell| {
+            let Ok(slot) = cell.try_borrow() else {
+                return false;
+            };
+            // SAFETY: the chain was drained above; `h_norm2` is d_model long (checked).
+            slot.as_ref().is_some_and(|ctx| unsafe {
+                mk::decode_block_fetch_ffn_in(&ctx.stream, &mut *h_norm2)
+            })
+        });
+        if !fetched {
+            rustllama_kernels_cpu::rmsnorm_f32_row(hidden, post_norm, h_norm2, rms_eps);
+        }
+        return (true, false, false);
+    }
+    if ran && chained && ffn_ran && moe_routed.is_some() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "Metal device-routed MoE decode FFN ENGAGED — router, top-k and the picked \
+                 experts run inside the decode chain, no host sync a layer (verdict \
+                 moe:dev_route_mlx) (logged once)"
+            );
+        });
+    }
     if ran && !chained {
         // Append this token's post-RoPE K / plain V (just written into k_buf/v_buf
         // by the block) into the host KV cache at `pos` (head-major), so the host
@@ -16686,6 +16799,10 @@ thread_local! {
     /// [`mlx_decode_chain_drain`]).
     static MLX_CHAIN_PENDING: std::cell::RefCell<Vec<BlkChainPending>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// A Metal decode chain is open that no entry of `MLX_CHAIN_PENDING` stands for: a MoE
+    /// FFN ([`try_moe_ffn_mlx`]) opened it. Cleared by the drain, or by the block that
+    /// commits the chain with its own layer.
+    static MLX_CHAIN_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether consecutive dense layers may CHAIN on the Metal decode block (encoded into one
@@ -16705,10 +16822,12 @@ pub fn mlx_block_chain_enabled() -> bool {
 /// error — the host `hidden` is then stale.
 pub fn mlx_decode_chain_drain(hidden: Option<&mut [f32]>) -> bool {
     let want_hidden = hidden.is_some();
-    if MLX_CHAIN_PENDING.with(|p| p.borrow().is_empty()) {
-        // Nothing chained: no command buffer is open (only a chained layer leaves one).
+    if MLX_CHAIN_PENDING.with(|p| p.borrow().is_empty()) && !MLX_CHAIN_OPEN.get() {
+        // Nothing chained: no command buffer is open (only a chained layer or a MoE FFN
+        // leaves one).
         return true;
     }
+    MLX_CHAIN_OPEN.set(false);
     MLX_ATTN.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return !want_hidden;
@@ -16729,6 +16848,331 @@ pub fn mlx_decode_chain_drain(hidden: Option<&mut [f32]>) -> bool {
         mlx_chain_scatter_pending(ctx);
         true
     })
+}
+
+/// Whether a MoE layer's decode FFN runs on the Metal device after the decode block ran its
+/// attention alone ([`try_moe_ffn_mlx`]): the `moe:dev_ffn_mlx` parity verdict (fail-closed),
+/// `RUSTLLAMA_MLX_MOE_FFN=0|1` overriding.
+pub fn mlx_moe_ffn_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_MLX_MOE_FFN",
+            rustllama_tuner::VERDICT_MOE_DEV_FFN_MLX,
+        )
+    })
+}
+
+/// Most experts one Metal MoE FFN call takes (`rsl_mlx_moe_ffn_f32`).
+const MLX_MOE_MAX_EXPERTS: usize = 64;
+
+/// Whether a MoE layer's decode FFN may be ROUTED on the Metal device, inside the decode
+/// chain ([`try_decode_attn_block_mlx_f32`]'s `moe_routed`): the `moe:dev_route_mlx` parity
+/// verdict (fail-closed), `RUSTLLAMA_MLX_MOE_ROUTE=0|1` overriding.
+pub fn mlx_moe_route_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_MLX_MOE_ROUTE",
+            rustllama_tuner::VERDICT_MOE_DEV_ROUTE_MLX,
+        )
+    })
+}
+
+/// The bytes the views `ts` cover where they lie end to end at one stride inside one mapped
+/// model file (the stacked expert tensor they were cut from, zero-copy) — and the stride.
+fn mlx_stacked_span(ts: &[Tensor]) -> Option<(&[u8], u64)> {
+    let first = as_bytes(ts.first()?);
+    let stride = first.len();
+    let base = first.as_ptr() as usize;
+    if stride == 0 {
+        return None;
+    }
+    for (i, t) in ts.iter().enumerate() {
+        let b = as_bytes(t);
+        if t.dtype != ts[0].dtype || b.len() != stride || b.as_ptr() as usize != base + i * stride {
+            return None;
+        }
+    }
+    let len = stride * ts.len();
+    // One mapping holds the whole span (the views keep it alive): only then is it one
+    // allocation the device can bind in place.
+    rustllama_gguf::mapping_containing(first.as_ptr(), len)?;
+    // SAFETY: [base, base + len) lies inside one live file mapping (checked above), which
+    // the views borrowed for `ts`'s lifetime keep mapped.
+    Some((
+        unsafe { std::slice::from_raw_parts(first.as_ptr(), len) },
+        stride as u64,
+    ))
+}
+
+/// Resolve a MoE layer for the device-routed Metal FFN: its device pointers (the stacked
+/// experts bound in place in their mapped file, the router / shared expert through the
+/// matvec cache) and a dry run of `rsl_mlx_moe_ffn_routed_f32`'s checks. `None` = the host
+/// routes this layer.
+fn mlx_routed_resolve(
+    stream: &mk::MlxStream,
+    m: &DevMoeRouted<'_>,
+    d_model: usize,
+) -> Option<mk::MoeRoutedDev> {
+    let n = m.gate.len();
+    if !mlx_moe_route_enabled()
+        || n == 0
+        || n > mk::MOE_ROUTE_MAX_EXPERTS
+        || m.up.len() != n
+        || m.down.len() != n
+        || m.top_k == 0
+        || m.top_k > n
+        || m.top_k > mk::MOE_ROUTE_MAX_TOPK
+        || m.d_ff == 0
+        || m.sel_bias.is_some_and(|b| b.len() != n)
+    {
+        return None;
+    }
+    let rows_f16 = |t: &Tensor, rows: usize| -> Option<bool> {
+        let f16 = match t.dtype {
+            Dtype::F32 => false,
+            Dtype::F16 => true,
+            _ => return None,
+        };
+        (as_bytes(t).len() == rows * d_model * if f16 { 2 } else { 4 }).then_some(f16)
+    };
+    let router_f16 = rows_f16(m.router, n)?;
+    let shared_gate_f16 = match m.shared_gate {
+        Some(t) => rows_f16(t, 1)?,
+        None => false,
+    };
+    if m.up[0].dtype != m.gate[0].dtype {
+        return None;
+    }
+    let (kgu, _) = mlx_block_weight_kind(m.gate[0].dtype)?;
+    let (kd, _) = mlx_block_weight_kind(m.down[0].dtype)?;
+    let (gs, stride_gu) = mlx_stacked_span(m.gate)?;
+    let (us, stride_u) = mlx_stacked_span(m.up)?;
+    let (ds, stride_down) = mlx_stacked_span(m.down)?;
+    if stride_u != stride_gu {
+        return None;
+    }
+    let shared_codes = match m.shared {
+        Some((g, u, d, w)) => {
+            if u.dtype != g.dtype || w == 0 {
+                return None;
+            }
+            Some((
+                mlx_block_weight_kind(g.dtype)?.0,
+                mlx_block_weight_kind(d.dtype)?.0,
+            ))
+        }
+        None => None,
+    };
+    let mut cache = mlx_cache()?.lock().ok()?;
+    let mut dev_ptr = |t: &Tensor| {
+        let b = as_bytes(t);
+        cache.weight_device_ptr(b.as_ptr() as usize, b)
+    };
+    let router = dev_ptr(m.router)?;
+    let shared_gate = match m.shared_gate {
+        Some(t) => dev_ptr(t)?,
+        None => std::ptr::null(),
+    };
+    let shared = match (m.shared, shared_codes) {
+        (Some((g, u, d, w)), Some((code_gu, code_down))) => Some(mk::MoeSharedDev {
+            d_ff: w,
+            gate: dev_ptr(g)?,
+            up: dev_ptr(u)?,
+            code_gu,
+            down: dev_ptr(d)?,
+            code_down,
+        }),
+        _ => None,
+    };
+    let gate = cache.mapped_device_ptr(gs)?;
+    let up = cache.mapped_device_ptr(us)?;
+    let down = cache.mapped_device_ptr(ds)?;
+    drop(cache);
+    let dev = mk::MoeRoutedDev {
+        d_model,
+        n_exp: n,
+        top_k: m.top_k,
+        router,
+        router_f16,
+        sigmoid: m.sigmoid,
+        norm_topk: m.norm_topk,
+        scale: m.scale,
+        d_ff: m.d_ff,
+        gate,
+        up,
+        code_gu: kgu,
+        stride_gu,
+        down,
+        code_down: kd,
+        stride_down,
+        shared,
+        shared_gate,
+        shared_gate_f16,
+        gelu: false,
+    };
+    // SAFETY: a dry run — checks only, nothing encoded; every pointer is a live device
+    // buffer (the cache's uploads, or wraps of the mapped file) in the format and shape the
+    // checks above established.
+    matches!(
+        unsafe { mk::moe_ffn_routed_f32(stream, &dev, m.sel_bias, true) },
+        Ok(true)
+    )
+    .then_some(dev)
+}
+
+/// The block format codes of a set of experts' gate / up and down where the Metal MoE FFN
+/// takes them: every gate and up one format and every down one format, each a format the
+/// Metal matvecs take, K-aligned.
+fn mlx_moe_codes(e: &DevMoeExperts<'_>, d_model: usize) -> Option<(i32, i32)> {
+    let n = e.gate.len();
+    if n == 0
+        || n > MLX_MOE_MAX_EXPERTS
+        || e.up.len() != n
+        || e.down.len() != n
+        || e.weights.len() != n
+        || e.d_ff == 0
+    {
+        return None;
+    }
+    let dg = e.gate[0].dtype;
+    let dd = e.down[0].dtype;
+    if e.gate.iter().chain(e.up).any(|t| t.dtype != dg) || e.down.iter().any(|t| t.dtype != dd) {
+        return None;
+    }
+    let (kgu, agu) = mlx_block_weight_kind(dg)?;
+    let (kd, ad) = mlx_block_weight_kind(dd)?;
+    (d_model % agu == 0 && e.d_ff % ad == 0).then_some((kgu, kd))
+}
+
+/// Whether [`try_moe_ffn_mlx`] can take a layer whose experts are of these formats and
+/// widths — checked BEFORE the token is routed (routing records expert usage). `shared`:
+/// the shared expert's gate / down formats and width.
+pub fn mlx_moe_ffn_ready(
+    expert_gu: Dtype,
+    expert_down: Dtype,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+    shared: Option<(Dtype, Dtype, usize)>,
+) -> bool {
+    let fits = |gu: Dtype, dn: Dtype, ff: usize| {
+        matches!(
+            (mlx_block_weight_kind(gu), mlx_block_weight_kind(dn)),
+            (Some((_, agu)), Some((_, ad))) if d_model % agu == 0 && ff > 0 && ff % ad == 0
+        )
+    };
+    mlx_moe_ffn_enabled()
+        && dev_attn_mlx_enabled()
+        && mlx_active()
+        && (1..=MLX_MOE_MAX_EXPERTS).contains(&top_k)
+        && fits(expert_gu, expert_down, d_ff)
+        && shared.is_none_or(|(g, dn, ff)| fits(g, dn, ff))
+}
+
+/// A MoE layer's decode FFN on the Metal device, right after
+/// [`try_decode_attn_block_mlx_f32`] ran the layer's attention alone and returned `hidden`
+/// (the post-attention residual) and `x` (the FFN input, which the host routed): `routed`
+/// (the picked experts and their weights) and `shared` (one expert, its own width and
+/// weight) as one encode — gate / up, SiLU · up, downs, one weighted combine into the
+/// residual — opening a decode chain the next layer's block continues; no host sync. The
+/// host path ran each expert's three matvecs as their own command buffer and wait. Weights
+/// resolve like the block's (the matvec cache's uploads). `Chained` (the residual is in the
+/// chain: drain it before reading `hidden`) or `Declined` (nothing encoded).
+pub fn try_moe_ffn_mlx(
+    x: &[f32],
+    hidden: &[f32],
+    d_model: usize,
+    routed: &DevMoeExperts<'_>,
+    shared: Option<&DevMoeExperts<'_>>,
+) -> DevMoeOutcome {
+    if x.len() != d_model || hidden.len() != d_model || !mlx_moe_ffn_enabled() || !mlx_active() {
+        return DevMoeOutcome::Declined;
+    }
+    let Some((kgu, kd)) = mlx_moe_codes(routed, d_model) else {
+        return DevMoeOutcome::Declined;
+    };
+    let shared_codes = match shared {
+        Some(s) => match mlx_moe_codes(s, d_model) {
+            Some(c) if s.gate.len() == 1 => Some(c),
+            _ => return DevMoeOutcome::Declined,
+        },
+        None => None,
+    };
+    type Ptrs = (
+        Vec<*const std::ffi::c_void>,
+        Vec<*const std::ffi::c_void>,
+        Vec<*const std::ffi::c_void>,
+    );
+    let resolve = |ctx: &mut MlxAttnContext, e: &DevMoeExperts<'_>| -> Option<Ptrs> {
+        let mut out: Ptrs = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..e.gate.len() {
+            out.0.push(resolve_block_weight_mlx(ctx, e.gate[i])?);
+            out.1.push(resolve_block_weight_mlx(ctx, e.up[i])?);
+            out.2.push(resolve_block_weight_mlx(ctx, e.down[i])?);
+        }
+        Some(out)
+    };
+    let outcome = MLX_ATTN.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return DevMoeOutcome::Declined;
+        };
+        let Some(ctx) = slot.as_mut() else {
+            return DevMoeOutcome::Declined;
+        };
+        // Every pointer before anything is encoded.
+        let Some(rp) = resolve(ctx, routed) else {
+            return DevMoeOutcome::Declined;
+        };
+        let sp = match shared {
+            Some(s) => match resolve(ctx, s) {
+                Some(p) => Some(p),
+                None => return DevMoeOutcome::Declined,
+            },
+            None => None,
+        };
+        let rset = mk::MoeSet {
+            gate: &rp.0,
+            up: &rp.1,
+            down: &rp.2,
+            code_gu: kgu,
+            code_down: kd,
+            d_ff: routed.d_ff,
+            weights: routed.weights,
+        };
+        let sset = match (shared, &sp, shared_codes) {
+            (Some(s), Some(p), Some((sgu, sd))) => Some(mk::MoeSet {
+                gate: &p.0,
+                up: &p.1,
+                down: &p.2,
+                code_gu: sgu,
+                code_down: sd,
+                d_ff: s.d_ff,
+                weights: s.weights,
+            }),
+            _ => None,
+        };
+        // SAFETY: the pointers are the matvec cache's uploads of the experts' weights, in
+        // the formats and shapes `mlx_moe_codes` checked, alive until the cache clears (a
+        // model unload, which drains first); the stream is this thread's context's.
+        match unsafe { mk::moe_ffn_f32(&ctx.stream, x, hidden, &rset, sset.as_ref(), false) } {
+            Ok(true) => DevMoeOutcome::Chained,
+            Ok(false) | Err(_) => DevMoeOutcome::Declined,
+        }
+    });
+    if outcome == DevMoeOutcome::Chained {
+        MLX_CHAIN_OPEN.set(true);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "Metal MoE decode FFN ENGAGED — a layer's picked experts run in one encode on \
+                 the decode chain, no host sync before the next layer (verdict \
+                 moe:dev_ffn_mlx) (logged once)"
+            );
+        });
+    }
+    outcome
 }
 
 /// Write the chained layers' K / V rows (complete: the chain's command buffer has run)
@@ -16821,7 +17265,9 @@ pub fn mlx_prefill_block_enabled() -> bool {
 /// are in the host caches at `kv_len_base..` (copied from the f32 mirrors the block wrote
 /// them into), and the mirrors are valid through `kv_len_base + n_new`. `false` = declined
 /// (with `hidden_resident` the caller must fetch the residual back before the host path).
-/// F32 or f16 host K/V, no tree, no MoE (`dense_ffn` is required).
+/// F32 or f16 host K/V, no tree. `dense_ffn` `None` runs the layer's ATTENTION alone (a MoE
+/// layer, whose experts [`try_moe_prefill_mlx`] runs): its last stage is the residual add +
+/// post-attention norm, whose output stays on the device ([`fetch_prefill_ffn_in_mlx`]).
 #[allow(clippy::too_many_arguments)]
 pub fn try_prefill_block_mlx_f32(
     w_q: &Tensor,
@@ -16863,13 +17309,11 @@ pub fn try_prefill_block_mlx_f32(
     {
         return false;
     }
-    let Some((wg, wu, wd, d_ff)) = dense_ffn else {
-        return false;
-    };
+    let d_ff = dense_ffn.map_or(0, |f| f.3);
     let d_q = n_heads * head_dim;
     let d_kv = n_kv_heads * head_dim;
     let (b_q, b_k, b_v) = qkv_bias;
-    if d_ff == 0
+    if dense_ffn.is_some_and(|f| f.3 == 0)
         || q_norm.is_some_and(|w| w.len() != head_dim)
         || k_norm.is_some_and(|w| w.len() != head_dim)
         || b_q.is_some_and(|b| b.len() != d_q)
@@ -16898,10 +17342,12 @@ pub fn try_prefill_block_mlx_f32(
     ) else {
         return false;
     };
-    let (Some((kg, _)), Some((ku, _)), Some((kd, _))) =
-        (kind(wg, d_model), kind(wu, d_model), kind(wd, d_ff))
-    else {
-        return false;
+    let ffn_codes = match dense_ffn {
+        Some((wg, wu, wd, _)) => match (kind(wg, d_model), kind(wu, d_model), kind(wd, d_ff)) {
+            (Some((kg, _)), Some((ku, _)), Some((kd, _))) => Some((kg, ku, kd)),
+            _ => return false,
+        },
+        None => None,
     };
     let cfg = MlxAttnConfig {
         n_layers: n_layers as u32,
@@ -16963,8 +17409,20 @@ pub fn try_prefill_block_mlx_f32(
         else {
             return false;
         };
-        let (Some(gate), Some(up), Some(down)) = (res(wg, kg), res(wu, ku), res(wd, kd)) else {
-            return false;
+        // Attention only: the FFN weights null, `d_ff` 0.
+        let none = mk::PrefillWeight {
+            ptr: std::ptr::null(),
+            code: 0,
+        };
+        let (gate, up, down) = match (dense_ffn, ffn_codes) {
+            (Some((wg, wu, wd, _)), Some((kg, ku, kd))) => {
+                let (Some(gate), Some(up), Some(down)) = (res(wg, kg), res(wu, ku), res(wd, kd))
+                else {
+                    return false;
+                };
+                (gate, up, down)
+            }
+            _ => (none, none, none),
         };
         let weights = mk::PrefillWeights {
             q,
@@ -17076,6 +17534,241 @@ pub fn fetch_resident_prefill_hidden_mlx_f32(hidden: &mut [f32]) -> bool {
         // SAFETY: this thread's context's stream; `hidden` is a host slice.
         unsafe { mk::prefill_block_fetch(&ctx.stream, hidden) }
     })
+}
+
+/// Read the FFN input an attention-only [`try_prefill_block_mlx_f32`] call (`dense_ffn`
+/// `None`) left on the device — the chunk's post-attention norm, `n_new · d_model` — into
+/// `out`, for the router. `false` = none of that size; the residual stays on the device
+/// either way.
+pub fn fetch_prefill_ffn_in_mlx(out: &mut [f32]) -> bool {
+    MLX_ATTN.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_ref() else {
+            return false;
+        };
+        // SAFETY: this thread's context's stream; `out` is a host slice.
+        unsafe { mk::prefill_block_fetch_ffn_in(&ctx.stream, out) }
+    })
+}
+
+/// Whether a MoE layer's PREFILL runs on the Metal device: the prefill block takes its
+/// attention alone, [`try_moe_prefill_mlx`] its experts, the residual staying on the device.
+/// `RUSTLLAMA_MLX_MOE_PREFILL=0|1` off / forced, else the parity verdict
+/// `moe:dev_prefill_mlx` (fail-closed); either way only where the prefill block itself runs
+/// ([`mlx_prefill_block_enabled`]).
+pub fn mlx_moe_prefill_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_MLX_MOE_PREFILL",
+            rustllama_tuner::VERDICT_MOE_DEV_PREFILL_MLX,
+        )
+    }) && mlx_prefill_block_enabled()
+}
+
+/// Whether [`try_moe_prefill_mlx`] can take a layer whose experts are of these formats and
+/// widths — checked BEFORE the attention-only block runs and the chunk is routed.
+/// `shared`: the shared expert's gate / down formats and width.
+pub fn mlx_moe_prefill_ready(
+    expert_gu: Dtype,
+    expert_down: Dtype,
+    d_model: usize,
+    d_ff: usize,
+    shared: Option<(Dtype, Dtype, usize)>,
+) -> bool {
+    let fits = |gu: Dtype, dn: Dtype, ff: usize| {
+        matches!(
+            (mlx_block_weight_kind(gu), mlx_block_weight_kind(dn)),
+            (Some((_, agu)), Some((_, ad))) if d_model % agu == 0 && ff > 0 && ff % ad == 0
+        )
+    };
+    mlx_moe_prefill_enabled()
+        && mlx_active()
+        && !cuda_active()
+        && d_model % 4 == 0
+        && fits(expert_gu, expert_down, d_ff)
+        && shared.is_none_or(|(g, dn, ff)| fits(g, dn, ff))
+}
+
+/// A MoE layer's routed + shared experts over an `n_tok`-token prefill chunk on the Metal
+/// device, after an attention-only [`try_prefill_block_mlx_f32`] call kept the residual and
+/// the FFN input there — the Metal twin of [`try_moe_prefill_sycl`], with the same routing
+/// arguments (`perm`: sorted row → token; `groups`: `(first row, rows, expert)`;
+/// `combine[t · top_k + j]`: token `t`'s pick `j`'s sorted row; `wts`: its routing weight;
+/// `shared` gated per token by `shared_scale`, else 1). ONE command buffer: the rows
+/// gathered by expert, each expert's gate / up / down GEMM over its rows, one SiLU, the
+/// shared expert, one combine into the residual, which stays on the device for the next
+/// layer's block. The host path ran every expert's three GEMMs as their own command buffer
+/// and wait. `false` = nothing ran (formats, an upload, or the C side declined): the
+/// residual is unchanged on the device — unless the GPU failed (logged), which loses it.
+#[allow(clippy::too_many_arguments)]
+pub fn try_moe_prefill_mlx(
+    n_tok: usize,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+    perm: &[i32],
+    combine: &[i32],
+    wts: &[f32],
+    groups: &[(usize, usize, usize)],
+    gate: &[Tensor],
+    up: &[Tensor],
+    down: &[Tensor],
+    shared: Option<(&Tensor, &Tensor, &Tensor)>,
+    shared_scale: Option<&[f32]>,
+) -> bool {
+    if !mlx_moe_prefill_enabled() || !mlx_active() || groups.is_empty() {
+        return false;
+    }
+    // One format for every routed gate and up, one for every down.
+    let e0 = groups[0].2;
+    if e0 >= gate.len() || e0 >= down.len() {
+        return false;
+    }
+    let (dg, dd) = (gate[e0].dtype, down[e0].dtype);
+    if groups.iter().any(|&(_, _, e)| {
+        e >= gate.len()
+            || e >= up.len()
+            || e >= down.len()
+            || gate[e].dtype != dg
+            || up[e].dtype != dg
+            || down[e].dtype != dd
+    }) {
+        return false;
+    }
+    let (Some((kgu, agu)), Some((kd, ad))) = (mlx_block_weight_kind(dg), mlx_block_weight_kind(dd))
+    else {
+        return false;
+    };
+    if d_model % agu != 0 || d_ff % ad != 0 {
+        return false;
+    }
+    let shared = match shared {
+        Some((g, u, dn)) => {
+            let ff = crate::moe::shared_expert_width(g, d_model);
+            match (
+                mlx_block_weight_kind(g.dtype),
+                mlx_block_weight_kind(dn.dtype),
+            ) {
+                (Some((ks, a1)), Some((ksd, a2)))
+                    if g.dtype == u.dtype && d_model % a1 == 0 && ff > 0 && ff % a2 == 0 =>
+                {
+                    Some((g, u, dn, ks, ksd, ff))
+                }
+                _ => return false,
+            }
+        }
+        None => None,
+    };
+    let first: Vec<i32> = groups.iter().map(|g| g.0 as i32).collect();
+    let rows: Vec<i32> = groups.iter().map(|g| g.1 as i32).collect();
+    let ran = MLX_ATTN.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_mut() else {
+            return false;
+        };
+        // Every pointer before anything runs.
+        let n = groups.len();
+        let (mut wg, mut wu, mut wd) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for &(_, _, e) in groups {
+            let (Some(g), Some(u), Some(d)) = (
+                resolve_block_weight_mlx(ctx, &gate[e]),
+                resolve_block_weight_mlx(ctx, &up[e]),
+                resolve_block_weight_mlx(ctx, &down[e]),
+            ) else {
+                return false;
+            };
+            wg.push(g);
+            wu.push(u);
+            wd.push(d);
+        }
+        let sp = match shared {
+            Some((g, u, dn, ..)) => {
+                let (Some(a), Some(b), Some(c)) = (
+                    resolve_block_weight_mlx(ctx, g),
+                    resolve_block_weight_mlx(ctx, u),
+                    resolve_block_weight_mlx(ctx, dn),
+                ) else {
+                    return false;
+                };
+                Some(([a], [b], [c]))
+            }
+            None => None,
+        };
+        let rset = mk::MoeSet {
+            gate: &wg,
+            up: &wu,
+            down: &wd,
+            code_gu: kgu,
+            code_down: kd,
+            d_ff,
+            weights: &[],
+        };
+        let sset = match (shared, &sp) {
+            (Some((_, _, _, ks, ksd, ff)), Some(p)) => Some(mk::MoeSet {
+                gate: &p.0,
+                up: &p.1,
+                down: &p.2,
+                code_gu: ks,
+                code_down: ksd,
+                d_ff: ff,
+                weights: &[],
+            }),
+            _ => None,
+        };
+        let routing = mk::MoeChunkRouting {
+            perm,
+            combine,
+            wts,
+            first: &first,
+            rows: &rows,
+            top_k,
+        };
+        // SAFETY: the pointers are the matvec cache's uploads of the experts' weights, in
+        // the formats and shapes checked above, alive until the cache clears (a model
+        // unload); the stream is this thread's context's, whose attention-only block left
+        // the residual and the FFN input; the call waits before returning.
+        match unsafe {
+            mk::moe_prefill_f32(
+                &ctx.stream,
+                n_tok,
+                d_model,
+                &routing,
+                &rset,
+                sset.as_ref(),
+                shared.and(shared_scale),
+                false,
+            )
+        } {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(
+                    "Metal MoE prefill failed ({e}); the layer's residual on the device is lost"
+                );
+                false
+            }
+        }
+    });
+    if ran {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "Metal MoE PREFILL ENGAGED — a MoE layer's experts run over the chunk's rows \
+                 sorted by expert in one command buffer after the attention-only prefill \
+                 block, the residual kept on the device (verdict moe:dev_prefill_mlx) (logged \
+                 once)"
+            );
+        });
+    }
+    ran
 }
 
 /// Drain the cross-layer-resident `hidden` (#2 Phase 2) from the CUDA activation
