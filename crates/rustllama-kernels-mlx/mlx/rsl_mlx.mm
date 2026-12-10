@@ -80,6 +80,7 @@
 #include <mutex>
 #include <vector>
 #include <unistd.h>  // getpagesize: the no-copy wraps' page alignment
+#include <sys/mman.h>  // rsl_mlx_host_alloc: anonymous pages for the unified K/V
 // The Metal shader library: build.rs compiles rsl_mlx.metal → a .metallib and
 // bin2c's it into this generated header as `static const unsigned char
 // rsl_mlx_metallib[]` + `rsl_mlx_metallib_len`. We EMBED the metallib (rather
@@ -950,6 +951,41 @@ extern "C" void *rsl_mlx_wrap_host(rsl_mlx_stream *s, const void *map_base,
 #endif
 }
 
+// `n_bytes` of fresh anonymous pages (zero until written, resident only once touched) the
+// GPU binds IN PLACE: one no-copy shared buffer over them, entered in the registry (so every
+// kernel resolves a pointer into them), unmapped by its deallocator once the last command
+// buffer holding it completes. The host K/V cache's slabs on unified memory: the Metal blocks
+// attend over them directly where they kept f32 mirrors of their own beside them. Free with
+// rsl_mlx_free. NULL off Apple or on failure.
+extern "C" void *rsl_mlx_host_alloc(int device_index, unsigned long long n_bytes) {
+#if RSL_MLX_HAVE_METAL
+    if (n_bytes == 0) return nullptr;
+    @autoreleasepool {
+        id<MTLDevice> dev = mlx_device_at(device_index);
+        if (dev == nil) return nullptr;
+        const size_t page = (size_t)getpagesize();
+        const size_t len = ((size_t)n_bytes + page - 1) & ~(page - 1);
+        if (len > (size_t)[dev maxBufferLength]) return nullptr;
+        void *p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) return nullptr;
+        id<MTLBuffer> buf =
+            [dev newBufferWithBytesNoCopy:p
+                                   length:(NSUInteger)len
+                                  options:MTLResourceStorageModeShared
+                              deallocator:^(void *ptr, NSUInteger n) { munmap(ptr, (size_t)n); }];
+        if (buf == nil) {
+            munmap(p, len);
+            return nullptr;
+        }
+        mlx_registry_insert(p, buf, len);
+        return p;
+    }
+#else
+    (void)device_index; (void)n_bytes;
+    return nullptr;
+#endif
+}
+
 extern "C" int rsl_mlx_memcpy_h2d(rsl_mlx_stream *s, void *dst_dev,
                                   const void *src_host,
                                   unsigned long long n_bytes) {
@@ -1584,11 +1620,20 @@ extern "C" int rsl_mlx_flash_attn_decode_paged_f32(rsl_mlx_stream *s, const floa
 #endif
 }
 #if RSL_MLX_HAVE_METAL
-// The causal f32 flash prefill's pipeline: the tiled kernel (rsl_mlx_flash_prefill_tiled_f32:
+// The f16-K/V twin of an f32-mirror kernel's name (`kvh`): `_f32` -> `_h` (rsl_mlx.metal
+// instantiates every mirror reader and writer for both: the blocks attend over the host's
+// f16 K/V slabs in place where those are the mirror — unified memory).
+static NSString *mlx_kvn(NSString *name, bool kvh) {
+    return kvh ? [name stringByReplacingOccurrencesOfString:@"_f32" withString:@"_h"] : name;
+}
+
+// The causal flash prefill's pipeline: the tiled kernel (rsl_mlx_flash_prefill_tiled_*:
 // head widths 64 / 128, 16-byte-aligned operands; RUSTLLAMA_MLX_PREFILL_TILED=0 off) where it
-// builds and takes 128 threads (`*tiled`), else the simdgroup-a-(head, query) kernel.
+// builds and takes 128 threads (`*tiled`), else the simdgroup-a-(head, query) kernel. `kvh`:
+// the K / V caches are f16.
 static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int head_dim,
-                                                         bool aligned, bool *tiled) {
+                                                         bool aligned, bool *tiled,
+                                                         bool kvh = false) {
     static const bool tiled_off = [] {
         const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_TILED");
         return e != nullptr && e[0] == '0';
@@ -1596,14 +1641,15 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
     *tiled = false;
     if (!tiled_off && aligned && (head_dim == 64 || head_dim == 128)) {
         id<MTLComputePipelineState> p = mlx_pipeline(
-            dev, head_dim == 64 ? @"rsl_mlx_flash_prefill_tiled_f32_d64"
-                                : @"rsl_mlx_flash_prefill_tiled_f32_d128");
+            dev, mlx_kvn(head_dim == 64 ? @"rsl_mlx_flash_prefill_tiled_f32_d64"
+                                        : @"rsl_mlx_flash_prefill_tiled_f32_d128",
+                         kvh));
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) {
             *tiled = true;
             return p;
         }
     }
-    return mlx_pipeline(dev, @"rsl_mlx_flash_attn_prefill_f32_kernel");
+    return mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_flash_attn_prefill_f32_kernel", kvh));
 }
 
 // Encode the causal flash prefill of `pso` (from mlx_flash_prefill_pso): q / out [n_new]
@@ -2378,12 +2424,13 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
                                         id<MTLBuffer> bo, size_t oo, id<MTLBuffer> bp,
                                         size_t op, int n_heads, int n_kv_heads, int head_dim,
                                         int max_ctx, int kv_len, int window, float softcap,
-                                        bool concurrent) {
+                                        bool concurrent, bool kvh = false) {
     const int n_gqa = n_heads / n_kv_heads;
     NSString *name = head_dim == 64    ? @"rsl_mlx_flash_decode_split_f32_d64"
                      : head_dim == 128 ? @"rsl_mlx_flash_decode_split_f32_d128"
                      : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
                                        : nil;
+    if (name != nil) name = mlx_kvn(name, kvh);
     static const bool split_off = [] {
         const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT");
         return e && *e == '0';
@@ -2428,7 +2475,8 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
         }
         return true;
     }
-    id<MTLComputePipelineState> pso = mlx_pipeline(dev, @"rsl_mlx_flash_attn_decode_f32_kernel");
+    id<MTLComputePipelineState> pso =
+        mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_flash_attn_decode_f32_kernel", kvh));
     if (pso == nil) return false;
     [enc setComputePipelineState:pso];
     [enc setBuffer:bq offset:oq atIndex:0];
@@ -2449,14 +2497,15 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
 
 // Build every pipeline mlx_encode_flash_decode_f32 may pick for this width, so a caller can
 // decline before encoding anything (pipelines are cached; the error is latched on a miss).
-static bool mlx_fd_prepare(id<MTLDevice> dev, int head_dim) {
-    if (mlx_pipeline(dev, @"rsl_mlx_flash_attn_decode_f32_kernel") == nil) return false;
+static bool mlx_fd_prepare(id<MTLDevice> dev, int head_dim, bool kvh = false) {
+    if (mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_flash_attn_decode_f32_kernel", kvh)) == nil)
+        return false;
     NSString *name = head_dim == 64    ? @"rsl_mlx_flash_decode_split_f32_d64"
                      : head_dim == 128 ? @"rsl_mlx_flash_decode_split_f32_d128"
                      : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
                                        : nil;
     if (name == nil) return true;
-    return mlx_pipeline(dev, name) != nil
+    return mlx_pipeline(dev, mlx_kvn(name, kvh)) != nil
            && mlx_pipeline(dev, @"rsl_mlx_flash_decode_combine_f32_kernel") != nil;
 }
 
@@ -2681,14 +2730,18 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         id<MTLComputePipelineState> pso_mvk = mlx_pipeline(dev, mvk_name);
         id<MTLComputePipelineState> pso_mvv = mlx_pipeline(dev, mvv_name);
         id<MTLComputePipelineState> pso_rope = mlx_pipeline(dev, @"rsl_mlx_rope_f32_kernel");
-        id<MTLComputePipelineState> pso_kvw = mlx_pipeline(dev, @"rsl_mlx_kv_write_f32_kernel");
-        id<MTLComputePipelineState> pso_flash = mlx_pipeline(dev, @"rsl_mlx_flash_attn_decode_f32_kernel");
+        // `act` bit 2: the K / V mirrors are f16 (the host's unified f16 slabs).
+        const bool kvh = (act & 4) != 0;
+        id<MTLComputePipelineState> pso_kvw =
+            mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_kv_write_f32_kernel", kvh));
+        id<MTLComputePipelineState> pso_flash =
+            mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_flash_attn_decode_f32_kernel", kvh));
         id<MTLComputePipelineState> pso_mvo = mlx_pipeline(dev, mvo_name);
         id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_f32_kernel");
         // The fused q / k / v post (the prefill block's kernel, one row): head widths to 256.
         id<MTLComputePipelineState> pso_post =
             (mlx_decode_post() && head_dim <= 256)
-                ? mlx_pipeline(dev, @"rsl_mlx_prefill_qkv_post_f32") : nil;
+                ? mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_prefill_qkv_post_f32", kvh)) : nil;
         // Bias adds (rsl_mlx_add_f32_kernel) only where a bias is given; the head norms
         // reuse pso_rms (it indexes rows by threadgroup: one row a head, in place).
         const bool any_bias = bq != nullptr || bk != nullptr || bv != nullptr;
@@ -2730,7 +2783,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         // The generic forward's extras (sandwich norms, GeGLU) need the whole layer here:
         // the host FFN an attention-only block leaves would apply neither.
         const bool sandwich = post_attn_norm != nullptr || post_ffn_norm != nullptr;
-        if ((sandwich || act != 0) && !do_ffn) return 0;
+        if ((sandwich || (act & 3) != 0) && !do_ffn) return 0;
         id<MTLComputePipelineState> pso_nadd =
             sandwich ? mlx_pipeline(dev, @"rsl_mlx_norm_add_rmsnorm_v4_f32_kernel") : nil;
         if (sandwich && pso_nadd == nil) return 0;  // error already latched
@@ -2792,7 +2845,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         float *hp = (float *)((char *)[hb contents] + hoff);
         // Every pipeline the flash decode will use, before anything is encoded (a chained
         // layer must not leave a half-encoded layer in the open command buffer).
-        if (!mlx_fd_prepare(dev, head_dim)) return 0;
+        if (!mlx_fd_prepare(dev, head_dim, kvh)) return 0;
         // Stage host inputs into the slab (the residual only outside a chain: inside one,
         // the previous layer's queued kernels write it).
         if (!chain_in) std::memcpy(hp, hidden, (size_t)d_model * sizeof(float));
@@ -3032,7 +3085,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         if (!mlx_encode_flash_decode_f32(enc, dev, slab, off_q * sizeof(float), bkm, okm, bvm,
                                          ovm, slab, off_attn * sizeof(float), slab,
                                          off_part * sizeof(float), nh, nkv, hd, mc, kl, win,
-                                         sc, !serial_enc)) {
+                                         sc, !serial_enc, kvh)) {
             // (mlx_fd_prepare built every pipeline, so this is not reached.) A continued
             // chain's encoder belongs to the drain, which reports the chain lost.
             if (chain_in) s->chain_failed = 1;
@@ -3889,7 +3942,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
         }
         id<MTLComputePipelineState> pso_rms4 = mlx_pipeline(dev, @"rsl_mlx_rmsnorm_v4_f32_kernel");
         id<MTLComputePipelineState> pso_add4 = mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel");
-        id<MTLComputePipelineState> pso_post = mlx_pipeline(dev, @"rsl_mlx_prefill_qkv_post_f32");
+        // `act` bit 2: the K / V mirrors are f16 (the host's unified f16 slabs).
+        const bool kvh = (act & 4) != 0;
+        id<MTLComputePipelineState> pso_post =
+            mlx_pipeline(dev, mlx_kvn(@"rsl_mlx_prefill_qkv_post_f32", kvh));
         id<MTLComputePipelineState> pso_silu = mlx_pipeline(
             dev, (act & 1) ? @"rsl_mlx_gelu_mul_f32_kernel" : @"rsl_mlx_silu_mul_f32_kernel");
         // The generic forward's sandwich norms (Gemma 2 / 3, GLM-4).
@@ -3899,7 +3955,7 @@ extern "C" int rsl_mlx_prefill_block_f32(
         id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel");
         bool tiled = false;
         id<MTLComputePipelineState> pso_flash = mlx_flash_prefill_pso(
-            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled);
+            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled, kvh);
         if (pso_rms4 == nil || pso_add4 == nil || pso_post == nil || pso_silu == nil
             || (sandwich && pso_nadd == nil)
             || pso_add == nil || pso_flash == nil) {

@@ -124,6 +124,7 @@ extern "C" {
     ) -> *mut c_void;
     fn rsl_mlx_malloc_device(s: *mut RslMlxStreamRaw, n_bytes: u64) -> *mut c_void;
     fn rsl_mlx_free(s: *mut RslMlxStreamRaw, dev_ptr: *mut c_void);
+    fn rsl_mlx_host_alloc(device_index: c_int, n_bytes: u64) -> *mut c_void;
     fn rsl_mlx_wrap_host(
         s: *mut RslMlxStreamRaw,
         map_base: *const c_void,
@@ -1939,6 +1940,62 @@ impl Drop for MlxStream {
     fn drop(&mut self) {
         // SAFETY: `raw` came from rsl_mlx_stream_create and is freed once.
         unsafe { rsl_mlx_stream_destroy(self.raw) };
+    }
+}
+
+/// `len` elements of host memory the Metal kernels bind IN PLACE: fresh anonymous pages
+/// (zero until written, resident only once touched) under one no-copy shared buffer in the
+/// device registry (`rsl_mlx_host_alloc`), so a pointer into them is a device pointer. The
+/// host K/V cache's slabs on unified memory: the decode / prefill blocks attend over them
+/// directly instead of over f32 mirrors of their own. Dropping it releases the registry's
+/// reference; the pages are unmapped once no command buffer holds the buffer.
+pub struct MlxHostBuf<T: Copy> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+}
+
+// SAFETY: plain host memory owned by this value (the device side only reads / writes it
+// through kernels the owner synchronizes with), like a `Vec<T>`.
+unsafe impl<T: Copy + Send> Send for MlxHostBuf<T> {}
+unsafe impl<T: Copy + Sync> Sync for MlxHostBuf<T> {}
+
+impl<T: Copy> MlxHostBuf<T> {
+    /// `len` zeroed elements on device `device_index`; `None` off Apple, for `len` 0, or
+    /// when the device will not take the buffer.
+    pub fn alloc_zeroed(device_index: u32, len: usize) -> Option<Self> {
+        let bytes = len.checked_mul(std::mem::size_of::<T>())?;
+        if bytes == 0 {
+            return None;
+        }
+        // SAFETY: FFI; returns null on failure, else page-aligned zeroed memory of at
+        // least `bytes` bytes that lives until `rsl_mlx_free`.
+        let p = unsafe { rsl_mlx_host_alloc(device_index as c_int, bytes as u64) };
+        std::ptr::NonNull::new(p as *mut T).map(|ptr| Self { ptr, len })
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr()
+    }
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: `len` initialized (zeroed) elements owned by self.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: as `as_slice`, uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T: Copy> Drop for MlxHostBuf<T> {
+    fn drop(&mut self) {
+        // SAFETY: the base `rsl_mlx_host_alloc` returned, freed once (the stream argument
+        // is unused by the registry).
+        unsafe { rsl_mlx_free(std::ptr::null_mut(), self.ptr.as_ptr() as *mut c_void) };
     }
 }
 
@@ -3997,12 +4054,15 @@ pub struct GenExtras {
     pub post_ffn_norm: *const f32,
     pub gelu: bool,
     pub need_ffn: bool,
+    /// The K / V mirrors passed are f16, not f32: the host cache's own f16 slabs
+    /// ([`MlxHostBuf`]), which the block attends over in place on unified memory.
+    pub kv_f16: bool,
 }
 
 impl GenExtras {
-    /// The C side's `act` flags: bit 0 GeGLU, bit 1 the FFN must run.
+    /// The C side's `act` flags: bit 0 GeGLU, bit 1 the FFN must run, bit 2 f16 K/V.
     fn act(&self) -> c_int {
-        self.gelu as c_int | (self.need_ffn as c_int) << 1
+        self.gelu as c_int | (self.need_ffn as c_int) << 1 | (self.kv_f16 as c_int) << 2
     }
 }
 
@@ -4013,6 +4073,7 @@ impl Default for GenExtras {
             post_ffn_norm: core::ptr::null(),
             gelu: false,
             need_ffn: false,
+            kv_f16: false,
         }
     }
 }

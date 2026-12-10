@@ -86,6 +86,11 @@ void *rsl_mlx_wrap_host(rsl_mlx_stream *s, const void *map_base, unsigned long l
                         const void *ptr, unsigned long long len, void *keepalive,
                         void (*release)(void *), unsigned long long *out_len);
 
+/* `n_bytes` of fresh anonymous pages bound in place as a no-copy device buffer (zero
+ * until written); the host K/V slabs the Metal blocks attend over on unified memory.
+ * Free with rsl_mlx_free. NULL off Apple or on failure. */
+void *rsl_mlx_host_alloc(int device_index, unsigned long long n_bytes);
+
 /* Host<->device copies on the stream (blocking). Return 0 on success.
  * On unified memory these are memcpy (or a no-op when the pointer already
  * aliases host memory). */

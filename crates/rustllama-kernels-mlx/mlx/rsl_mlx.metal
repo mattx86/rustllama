@@ -53,6 +53,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// A K / V cache row element as f32: the decode / prefill blocks attend over f32 mirrors or,
+// where the host cache IS the mirror on unified memory, its f16 slabs (the `_h` kernels).
+inline float4 rsl_kv4(device const float *p, int i) { return ((device const float4 *)p)[i]; }
+inline float4 rsl_kv4(device const half *p, int i) {
+    return float4(((device const half4 *)p)[i]);
+}
+
 // IQ1/IQ2/IQ3 codebook grids + KSIGNS/KMASK sign tables, generated from the
 // gguf crate's Rust grid sources by build.rs into $OUT/iq_grids_metal.h (on the
 // shader include path via `-I$OUT`). Provides the `constant` arrays
@@ -303,9 +310,10 @@ kernel void rsl_mlx_rope_f32_kernel(
 // flash-decode kernel reads F32 K/V — so the whole decode block stays single-
 // precision end to end (bit-exact to the CPU reference up to reduction order),
 // with no f16 round-trip anywhere. The SYCL analogue is rsl_kv_write_f16_nowait.
-kernel void rsl_mlx_kv_write_f32_kernel(
+template <typename KT>
+kernel void rsl_mlx_kv_write_kernel(
     device const float *src    [[buffer(0)]],
-    device       float *mirror [[buffer(1)]],
+    device       KT    *mirror [[buffer(1)]],
     constant int &n_kv_heads   [[buffer(2)]],
     constant int &head_dim     [[buffer(3)]],
     constant int &pos          [[buffer(4)]],
@@ -317,8 +325,14 @@ kernel void rsl_mlx_kv_write_f32_kernel(
     if (flat >= total) return;
     const int h = flat / head_dim;
     const int d = flat % head_dim;
-    mirror[(h * max_ctx + pos) * head_dim + d] = src[flat];
+    mirror[(h * max_ctx + pos) * head_dim + d] = KT(src[flat]);
 }
+template [[host_name("rsl_mlx_kv_write_f32_kernel")]] kernel void
+rsl_mlx_kv_write_kernel<float>(device const float *, device float *, constant int &,
+    constant int &, constant int &, constant int &, uint);
+template [[host_name("rsl_mlx_kv_write_h_kernel")]] kernel void
+rsl_mlx_kv_write_kernel<half>(device const float *, device half *, constant int &,
+    constant int &, constant int &, constant int &, uint);
 
 // The PREFILL block's step between the q / k / v GEMMs and attention, a simdgroup a (row,
 // head slot): slots [0, nh) the q heads (in place), [nh, nh + nkv) the k heads and [nh +
@@ -331,12 +345,13 @@ struct RslPfPost {
     int has_bq, has_bk, has_bv, has_qn, has_kn;
     float eps;
 };
-kernel void rsl_mlx_prefill_qkv_post_f32(
+template <typename KT>
+kernel void rsl_mlx_prefill_qkv_post(
     device       float *q    [[buffer(0)]],   // [n][nh][hd], rotated in place
     device const float *k    [[buffer(1)]],   // [n][nkv][hd]
     device const float *v    [[buffer(2)]],
-    device       float *kmir [[buffer(3)]],   // [nkv][max_ctx][hd]
-    device       float *vmir [[buffer(4)]],
+    device       KT    *kmir [[buffer(3)]],   // [nkv][max_ctx][hd]
+    device       KT    *vmir [[buffer(4)]],
     device const float *bq   [[buffer(5)]],
     device const float *bk   [[buffer(6)]],
     device const float *bv   [[buffer(7)]],
@@ -364,10 +379,12 @@ kernel void rsl_mlx_prefill_qkv_post_f32(
     device const float *b = kind == 0 ? (p.has_bq ? bq + h * hd : nullptr)
                           : kind == 1 ? (p.has_bk ? bk + h * hd : nullptr)
                                       : (p.has_bv ? bv + h * hd : nullptr);
-    device float *dst = kind == 0 ? q + ((long)r * p.nh + h) * hd
-                                  : (kind == 1 ? kmir : vmir) + ((long)h * p.max_ctx + pos) * hd;
+    // q is rotated in place (f32); k / v rows go into the mirrors (KT: f32, or f16 rounded
+    // to nearest even — the host cache's own f16 conversion).
+    device float *qd = q + ((long)r * p.nh + h) * hd;
+    device KT *md = (kind == 1 ? kmir : vmir) + ((long)h * p.max_ctx + pos) * hd;
     if (kind == 2) {
-        for (int i = lane; i < hd; i += 32) dst[i] = src[i] + (b != nullptr ? b[i] : 0.0f);
+        for (int i = lane; i < hd; i += 32) md[i] = KT(src[i] + (b != nullptr ? b[i] : 0.0f));
         return;
     }
     float x0[4], x1[4];
@@ -400,10 +417,27 @@ kernel void rsl_mlx_prefill_qkv_post_f32(
         const float angle = (float)pos * inv_freq[j];
         const float c = cos(angle);
         const float si = sin(angle);
-        dst[i0] = a0 * c - a1 * si;
-        dst[i1] = a0 * si + a1 * c;
+        const float o0 = a0 * c - a1 * si;
+        const float o1 = a0 * si + a1 * c;
+        if (kind == 0) {
+            qd[i0] = o0;
+            qd[i1] = o1;
+        } else {
+            md[i0] = KT(o0);
+            md[i1] = KT(o1);
+        }
     }
 }
+template [[host_name("rsl_mlx_prefill_qkv_post_f32")]] kernel void
+rsl_mlx_prefill_qkv_post<float>(device float *, device const float *, device const float *,
+    device float *, device float *, device const float *, device const float *,
+    device const float *, device const float *, device const float *, device const float *,
+    constant RslPfPost &, uint2, uint2);
+template [[host_name("rsl_mlx_prefill_qkv_post_h")]] kernel void
+rsl_mlx_prefill_qkv_post<half>(device float *, device const float *, device const float *,
+    device half *, device half *, device const float *, device const float *,
+    device const float *, device const float *, device const float *, device const float *,
+    constant RslPfPost &, uint2, uint2);
 
 // out[i] = silu(x[i]) * y[i], silu(v) = v / (1 + exp(-v)). Ports rsl_silu_mul_usm.
 kernel void rsl_mlx_silu_mul_f32_kernel(
@@ -731,10 +765,11 @@ kernel void rsl_mlx_embedding_lookup_f32_kernel(
 // attended range to the last `window` cached positions, and the Gemma2
 // attention-logit soft-cap `s = c*tanh(s/c)` is applied after the `1/sqrt`
 // scale and before the online-softmax max/exp. Byte-identical passthroughs at 0.
-kernel void rsl_mlx_flash_attn_decode_f32_kernel(
+template <typename KT>
+kernel void rsl_mlx_flash_attn_decode_kernel(
     device const float *q    [[buffer(0)]],
-    device const float *k    [[buffer(1)]],
-    device const float *v    [[buffer(2)]],
+    device const KT    *k    [[buffer(1)]],
+    device const KT    *v    [[buffer(2)]],
     device       float *out  [[buffer(3)]],
     constant int &n_heads    [[buffer(4)]],
     constant int &n_kv_heads [[buffer(5)]],
@@ -763,7 +798,7 @@ kernel void rsl_mlx_flash_attn_decode_f32_kernel(
         const int kv_off = (kv_h * max_ctx + t) * head_dim;
         float partial = 0.0f;
         for (int i = (int)lane; i < head_dim; i += (int)lane_count)
-            partial += q[q_base + i] * k[kv_off + i];
+            partial += q[q_base + i] * float(k[kv_off + i]);
         float s_dot = simd_sum(partial) * scale;
         // Gemma2 attention-logit soft-cap (no-op at softcap==0).
         if (softcap > 0.0f) s_dot = softcap * tanh(s_dot / softcap);
@@ -772,13 +807,21 @@ kernel void rsl_mlx_flash_attn_decode_f32_kernel(
         const float p = exp(s_dot - m_new);
         l = l * rescale + p;
         for (int i = (int)lane; i < head_dim; i += (int)lane_count)
-            tg_acc[i] = tg_acc[i] * rescale + p * v[kv_off + i];
+            tg_acc[i] = tg_acc[i] * rescale + p * float(v[kv_off + i]);
         m = m_new;
     }
     const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
     for (int i = (int)lane; i < head_dim; i += (int)lane_count)
         out[q_base + i] = tg_acc[i] * inv_l;
 }
+template [[host_name("rsl_mlx_flash_attn_decode_f32_kernel")]] kernel void
+rsl_mlx_flash_attn_decode_kernel<float>(device const float *, device const float *,
+    device const float *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, uint, uint, uint);
+template [[host_name("rsl_mlx_flash_attn_decode_h_kernel")]] kernel void
+rsl_mlx_flash_attn_decode_kernel<half>(device const float *, device const half *,
+    device const half *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, uint, uint, uint);
 
 // SPLIT-KV, GQA-SHARED flash decode over the F32 mirror [n_kv_heads, max_ctx, head_dim]
 // (the decode block's attention; rsl_mlx_flash_attn_decode_f32_kernel above is the
@@ -796,11 +839,11 @@ kernel void rsl_mlx_flash_attn_decode_f32_kernel(
 // a key's V row is one coalesced read. One split writes `out` normalized; several leave
 // (m, l, acc[head_dim]) a (head, split) in `part` for the combine kernel below. Float
 // summation order differs from the CPU reference (graded with tolerance by attn:decode).
-template <int DPL>
-kernel void rsl_mlx_flash_decode_split_f32(
+template <int DPL, typename KT>
+kernel void rsl_mlx_flash_decode_split(
     device const float *q    [[buffer(0)]],
-    device const float *k    [[buffer(1)]],
-    device const float *v    [[buffer(2)]],
+    device const KT    *k    [[buffer(1)]],
+    device const KT    *v    [[buffer(2)]],
     device       float *out  [[buffer(3)]],
     device       float *part [[buffer(4)]],
     constant int &n_heads    [[buffer(5)]],
@@ -831,8 +874,8 @@ kernel void rsl_mlx_flash_decode_split_f32(
     for (int i = (int)lane; i < D; i += 32) qh[i] = q[head * D + i];
     simdgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const float4 *q4 = qs + (int)sg * (D / 4);
-    device const float *kb = k + (long)kv_h * max_ctx * D;
-    device const float *vb = v + (long)kv_h * max_ctx * D;
+    device const KT *kb = k + (long)kv_h * max_ctx * D;
+    device const KT *vb = v + (long)kv_h * max_ctx * D;
     float m = -INFINITY;
     float l = 0.0f;
     float acc[DPL];
@@ -842,9 +885,9 @@ kernel void rsl_mlx_flash_decode_split_f32(
         const bool live = t < hi;
         float s = -INFINITY;
         if (live) {
-            device const float4 *kr = (device const float4 *)(kb + (long)t * D);
+            device const KT *kr = kb + (long)t * D;
             float d = 0.0f;
-            for (int i = 0; i < D / 4; ++i) d += dot(q4[i], kr[i]);
+            for (int i = 0; i < D / 4; ++i) d += dot(q4[i], rsl_kv4(kr, i));
             s = d * scale;
             // Gemma2 attention-logit soft-cap (no-op at softcap == 0).
             if (softcap > 0.0f) s = softcap * tanh(s / softcap);
@@ -856,10 +899,10 @@ kernel void rsl_mlx_flash_decode_split_f32(
         l = l * resc + simd_sum(p);
         for (int j = 0; j < DPL; ++j) acc[j] *= resc;
         const int nk = min(32, hi - t0);
-        device const float *vr = vb + (long)t0 * D + (int)lane;
+        device const KT *vr = vb + (long)t0 * D + (int)lane;
         for (int jj = 0; jj < nk; ++jj) {
             const float pj = simd_shuffle(p, (ushort)jj);
-            for (int j = 0; j < DPL; ++j) acc[j] += pj * vr[jj * D + j * 32];
+            for (int j = 0; j < DPL; ++j) acc[j] += pj * float(vr[jj * D + j * 32]);
         }
         m = m_new;
     }
@@ -876,18 +919,33 @@ kernel void rsl_mlx_flash_decode_split_f32(
     }
 }
 template [[host_name("rsl_mlx_flash_decode_split_f32_d64")]] kernel void
-rsl_mlx_flash_decode_split_f32<2>(device const float *, device const float *,
+rsl_mlx_flash_decode_split<2, float>(device const float *, device const float *,
     device const float *, device float *, device float *, constant int &, constant int &,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint, uint);
 template [[host_name("rsl_mlx_flash_decode_split_f32_d128")]] kernel void
-rsl_mlx_flash_decode_split_f32<4>(device const float *, device const float *,
+rsl_mlx_flash_decode_split<4, float>(device const float *, device const float *,
     device const float *, device float *, device float *, constant int &, constant int &,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint, uint);
 template [[host_name("rsl_mlx_flash_decode_split_f32_d256")]] kernel void
-rsl_mlx_flash_decode_split_f32<8>(device const float *, device const float *,
+rsl_mlx_flash_decode_split<8, float>(device const float *, device const float *,
     device const float *, device float *, device float *, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_decode_split_h_d64")]] kernel void
+rsl_mlx_flash_decode_split<2, half>(device const float *, device const half *,
+    device const half *, device float *, device float *, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_decode_split_h_d128")]] kernel void
+rsl_mlx_flash_decode_split<4, half>(device const float *, device const half *,
+    device const half *, device float *, device float *, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_decode_split_h_d256")]] kernel void
+rsl_mlx_flash_decode_split<8, half>(device const float *, device const half *,
+    device const half *, device float *, device float *, constant int &, constant int &,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint, uint);
 
@@ -996,10 +1054,11 @@ kernel void rsl_mlx_flash_attn_decode_paged_f32_kernel(
 // `window` (0 = full causal): a query at abs pos `P = kv_len_base + q_pos`
 // attends keys `[max(0, P-window+1), P]`; `softcap` (0 = off): Gemma2
 // attention-logit cap after the scale, before softmax. Byte-identical at 0.
-kernel void rsl_mlx_flash_attn_prefill_f32_kernel(
+template <typename KT>
+kernel void rsl_mlx_flash_attn_prefill_kernel(
     device const float *q    [[buffer(0)]],
-    device const float *k    [[buffer(1)]],
-    device const float *v    [[buffer(2)]],
+    device const KT    *k    [[buffer(1)]],
+    device const KT    *v    [[buffer(2)]],
     device       float *out  [[buffer(3)]],
     constant int &n_heads    [[buffer(4)]],
     constant int &n_kv_heads [[buffer(5)]],
@@ -1036,7 +1095,7 @@ kernel void rsl_mlx_flash_attn_prefill_f32_kernel(
         const int kv_off = (kv_h * max_ctx + t) * head_dim;
         float partial = 0.0f;
         for (int i = (int)lane; i < head_dim; i += (int)lane_count)
-            partial += q[q_off + i] * k[kv_off + i];
+            partial += q[q_off + i] * float(k[kv_off + i]);
         float s_dot = simd_sum(partial) * scale;
         // Gemma2 attention-logit soft-cap (no-op at softcap==0).
         if (softcap > 0.0f) s_dot = softcap * tanh(s_dot / softcap);
@@ -1045,13 +1104,23 @@ kernel void rsl_mlx_flash_attn_prefill_f32_kernel(
         const float p = exp(s_dot - m_new);
         l = l * rescale + p;
         for (int i = (int)lane; i < head_dim; i += (int)lane_count)
-            tg_acc[i] = tg_acc[i] * rescale + p * v[kv_off + i];
+            tg_acc[i] = tg_acc[i] * rescale + p * float(v[kv_off + i]);
         m = m_new;
     }
     const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
     for (int i = (int)lane; i < head_dim; i += (int)lane_count)
         out[q_off + i] = tg_acc[i] * inv_l;
 }
+template [[host_name("rsl_mlx_flash_attn_prefill_f32_kernel")]] kernel void
+rsl_mlx_flash_attn_prefill_kernel<float>(device const float *, device const float *,
+    device const float *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant int &, constant float &, uint2,
+    uint2, uint2);
+template [[host_name("rsl_mlx_flash_attn_prefill_h_kernel")]] kernel void
+rsl_mlx_flash_attn_prefill_kernel<half>(device const float *, device const half *,
+    device const half *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant int &, constant float &, uint2,
+    uint2, uint2);
 
 // Tiled flash prefill over the f32 K/V cache, head_dim D = 64 / 128 (the kernel above
 // walked the keys one at a time per (head, query), a dependent dot + simd_sum + exp a key:
@@ -1066,11 +1135,11 @@ kernel void rsl_mlx_flash_attn_prefill_f32_kernel(
 // diagonal MMA only where some row's max moved (a rescale of exactly 1 is the identity),
 // then V staged into the same buffer and O += P·V. All f32: the CPU reference's values
 // to summation order (Q is scaled before the dot). Blocks run longest (latest) first.
-template <int D>
-kernel void rsl_mlx_flash_prefill_tiled_f32(
+template <int D, typename KT>
+kernel void rsl_mlx_flash_prefill_tiled(
     device const float *q     [[buffer(0)]],
-    device const float *k     [[buffer(1)]],
-    device const float *v     [[buffer(2)]],
+    device const KT    *k     [[buffer(1)]],
+    device const KT    *v     [[buffer(2)]],
     device       float *out   [[buffer(3)]],
     constant int &n_heads     [[buffer(4)]],
     constant int &n_kv_heads  [[buffer(5)]],
@@ -1107,8 +1176,8 @@ kernel void rsl_mlx_flash_prefill_tiled_f32(
     const int p_lo = kv_len_base + q0;
     const int t_lo = (window > 0 && p_lo - window + 1 > 0) ? (p_lo - window + 1) : 0;
     const int t_end = kv_len_base + q0 + pv;
-    device const float *kb = k + (long)kv_h * max_ctx * D;
-    device const float *vb = v + (long)kv_h * max_ctx * D;
+    device const KT *kb = k + (long)kv_h * max_ctx * D;
+    device const KT *vb = v + (long)kv_h * max_ctx * D;
 
     for (int i = tid; i < BK * D4; i += 128) {
         const int r = i / D4;
@@ -1151,7 +1220,7 @@ kernel void rsl_mlx_flash_prefill_tiled_f32(
             const int r = i / D4;
             const int c4 = i % D4;
             tile4[r * (DS / 4) + c4] =
-                r < nk ? ((device const float4 *)(kb + (long)(t0 + r) * D))[c4] : float4(0.0f);
+                r < nk ? rsl_kv4(kb + (long)(t0 + r) * D, c4) : float4(0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // Does any row of this simdgroup see a key of the tile?
@@ -1214,7 +1283,7 @@ kernel void rsl_mlx_flash_prefill_tiled_f32(
             const int r = i / D4;
             const int c4 = i % D4;
             tile4[r * (DS / 4) + c4] =
-                r < nk ? ((device const float4 *)(vb + (long)(t0 + r) * D))[c4] : float4(0.0f);
+                r < nk ? rsl_kv4(vb + (long)(t0 + r) * D, c4) : float4(0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_on) {
@@ -1250,13 +1319,23 @@ kernel void rsl_mlx_flash_prefill_tiled_f32(
     }
 }
 template [[host_name("rsl_mlx_flash_prefill_tiled_f32_d64")]] kernel void
-rsl_mlx_flash_prefill_tiled_f32<64>(device const float *, device const float *,
+rsl_mlx_flash_prefill_tiled<64, float>(device const float *, device const float *,
     device const float *, device float *, constant int &, constant int &, constant int &,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint2, uint, uint);
 template [[host_name("rsl_mlx_flash_prefill_tiled_f32_d128")]] kernel void
-rsl_mlx_flash_prefill_tiled_f32<128>(device const float *, device const float *,
+rsl_mlx_flash_prefill_tiled<128, float>(device const float *, device const float *,
     device const float *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_prefill_tiled_h_d64")]] kernel void
+rsl_mlx_flash_prefill_tiled<64, half>(device const float *, device const half *,
+    device const half *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint2, uint, uint);
+template [[host_name("rsl_mlx_flash_prefill_tiled_h_d128")]] kernel void
+rsl_mlx_flash_prefill_tiled<128, half>(device const float *, device const half *,
+    device const half *, device float *, constant int &, constant int &, constant int &,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint2, uint, uint);
 

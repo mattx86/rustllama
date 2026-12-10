@@ -23545,6 +23545,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         post_ffn_norm: pfn.as_ptr(),
                         gelu: true,
                         need_ffn: true,
+                        kv_f16: false,
                     }
                 } else {
                     mk::GenExtras::default()
@@ -23667,16 +23668,46 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     // block whichever the forward pass's mask picks.
                     let fast_decode =
                         (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_decode_bit(i));
-                    let runs = [0u32, fast_decode]
-                        .into_iter()
-                        .flat_map(|m| cases.map(|c| (m, c)));
-                    for (mask, (window, softcap)) in runs {
+                    // The same runs over f16 mirrors (`kv_f16`: the unified f16 host K/V the
+                    // forward hands the block in place) — the reference attends over the
+                    // f16-rounded cache, the rows read back are graded against their f16 values.
+                    let round16 = |v: &[f32]| -> Vec<f32> {
+                        v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
+                    };
+                    let mir16 = |src: &[f32]| {
+                        mk::MlxHostBuf::<u16>::alloc_zeroed(0, src.len()).map(|mut b| {
+                            for (d, &x) in b.as_mut_slice().iter_mut().zip(src) {
+                                *d = half::f16::from_f32(x).to_bits();
+                            }
+                            b
+                        })
+                    };
+                    let (kcache16, vcache16) = (round16(&kcache), round16(&vcache));
+                    let k_hist_dev = if il {
+                        rope_il_perm(&k_hist, 1, HEAD_DIM)
+                    } else {
+                        k_hist.clone()
+                    };
+                    let (Some(mut k16), Some(mut v16)) = (mir16(&k_hist_dev), mir16(&v_hist))
+                    else {
+                        early = Some(("SKIP", "f16-mirror-alloc-failed".to_string()));
+                        break;
+                    };
+                    let runs = [
+                        (false, 0u32),
+                        (false, fast_decode),
+                        (true, 0),
+                        (true, fast_decode),
+                    ]
+                    .into_iter()
+                    .flat_map(|(h, m)| cases.map(|c| (h, m, c)));
+                    for (kvh, mask, (window, softcap)) in runs {
                         // CPU reference attention + o-proj + residual + post-norm + FFN.
                         let mut attn_ref = vec![0f32; d_q];
                         k::gqa_attention_one_step_capped_windowed(
                             &q_ref,
-                            &kcache,
-                            &vcache,
+                            if kvh { &kcache16 } else { &kcache },
+                            if kvh { &vcache16 } else { &vcache },
                             &mut attn_ref,
                             N_HEADS,
                             N_KV,
@@ -23769,13 +23800,24 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 } else {
                                     [std::ptr::null(); 3]
                                 },
-                                gen_x,
+                                mk::GenExtras {
+                                    kv_f16: kvh,
+                                    ..gen_x
+                                },
                                 hidden_dev.as_mut_ptr(),
                                 hnorm2_dev.as_mut_ptr(),
                                 k_row_dev.as_mut_ptr(),
                                 v_row_dev.as_mut_ptr(),
-                                kmir.as_mut_ptr(),
-                                vmir.as_mut_ptr(),
+                                if kvh {
+                                    k16.as_mut_slice().as_mut_ptr().cast()
+                                } else {
+                                    kmir.as_mut_ptr()
+                                },
+                                if kvh {
+                                    v16.as_mut_slice().as_mut_ptr().cast()
+                                } else {
+                                    vmir.as_mut_ptr()
+                                },
                                 N_HEADS as u32,
                                 N_KV as u32,
                                 HEAD_DIM as u32,
@@ -23971,7 +24013,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         &format!(
                             "cos={worst_cos:.6} max_rel={worst_rel:.4} \
                                  (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen / gen (sandwich + GeGLU) variants, base + \
-                                 fast matvecs; chain_exact)"
+                                 fast matvecs, f32 + f16 mirrors; chain_exact)"
                         ),
                     );
                 }
@@ -24074,6 +24116,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         post_ffn_norm: pfn.as_ptr(),
                         gelu: true,
                         need_ffn: true,
+                        kv_f16: false,
                     }
                 } else {
                     mk::GenExtras::default()
@@ -24210,14 +24253,43 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     softcap,
                     rope_interleaved: il,
                 };
-                for mask in [0u32, fast_gemm] {
+                // The same runs over f16 mirrors (`kv_f16`: the unified f16 host K/V the
+                // forward hands the block in place) — the reference attends over the
+                // f16-rounded cache, the rows read back are graded against their f16 values.
+                let round16 = |v: &[f32]| -> Vec<f32> {
+                    v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
+                };
+                let mir16 = |src: &[f32]| {
+                    mk::MlxHostBuf::<u16>::alloc_zeroed(0, src.len()).map(|mut b| {
+                        for (d, &x) in b.as_mut_slice().iter_mut().zip(src) {
+                            *d = half::f16::from_f32(x).to_bits();
+                        }
+                        b
+                    })
+                };
+                let (kcache16, vcache16) = (round16(&kcache), round16(&vcache));
+                let k_hist_dev = if il {
+                    rope_il_perm(&k_hist, 1, HD)
+                } else {
+                    k_hist.clone()
+                };
+                let (Some(mut k16), Some(mut v16)) = (mir16(&k_hist_dev), mir16(&v_hist)) else {
+                    early = Some(("SKIP", "f16-mirror-alloc-failed".to_string()));
+                    break;
+                };
+                for (kvh, mask) in [
+                    (false, 0u32),
+                    (false, fast_gemm),
+                    (true, 0),
+                    (true, fast_gemm),
+                ] {
                     for (window, softcap) in [(0u32, 0.0f32), (WIN, 0.0), (0, 50.0)] {
                         // CPU reference: attention, then the rest of the layer a row at a time.
                         let mut attn = vec![0f32; N * d_q];
                         k::gqa_attention_flash_prefill_capped_windowed(
                             &q_all,
-                            &kcache,
-                            &vcache,
+                            if kvh { &kcache16 } else { &kcache },
+                            if kvh { &vcache16 } else { &vcache },
                             &mut attn,
                             NH,
                             NKV,
@@ -24274,10 +24346,21 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 &fs,
                                 &weights,
                                 &norms,
-                                gen_x,
+                                mk::GenExtras {
+                                    kv_f16: kvh,
+                                    ..gen_x
+                                },
                                 hidden_dev.as_mut_ptr(),
-                                kmir.as_mut_ptr(),
-                                vmir.as_mut_ptr(),
+                                if kvh {
+                                    k16.as_mut_slice().as_mut_ptr().cast()
+                                } else {
+                                    kmir.as_mut_ptr()
+                                },
+                                if kvh {
+                                    v16.as_mut_slice().as_mut_ptr().cast()
+                                } else {
+                                    vmir.as_mut_ptr()
+                                },
                                 shape(window, softcap),
                                 false,
                                 false,
@@ -24303,8 +24386,20 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         worst_rel = worst_rel.max(scale_err(&gd, &cd));
                         // The chunk's K / V rows, out of the mirrors, row-major like the
                         // reference's (K back to half-split order where interleaved).
-                        let km = mk_download_f32(&kmir, mirror_elems);
-                        let vm = mk_download_f32(&vmir, mirror_elems);
+                        let wide = |b: &mk::MlxHostBuf<u16>| -> Vec<f32> {
+                            b.as_slice()
+                                .iter()
+                                .map(|&x| half::f16::from_bits(x).to_f32())
+                                .collect()
+                        };
+                        let (km, vm) = if kvh {
+                            (wide(&k16), wide(&v16))
+                        } else {
+                            (
+                                mk_download_f32(&kmir, mirror_elems),
+                                mk_download_f32(&vmir, mirror_elems),
+                            )
+                        };
                         let gather = |m: &[f32]| -> Vec<f32> {
                             (0..N)
                                 .flat_map(|r| {
@@ -24320,9 +24415,14 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         } else {
                             k_rows.clone()
                         };
+                        let (k_ref, v_ref) = if kvh {
+                            (round16(&k_ref), round16(&v_rows))
+                        } else {
+                            (k_ref, v_rows.clone())
+                        };
                         worst_kv = worst_kv
                             .min(compare(&gather(&km), &k_ref).0)
-                            .min(compare(&gather(&vm), &v_rows).0);
+                            .min(compare(&gather(&vm), &v_ref).0);
                     }
                 }
                 // Kept residual: two layers with `keep_hidden` / `hidden_resident` must be the
@@ -24389,8 +24489,8 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     format!(
                         "cos={worst_cos:.6} scale_err={worst_rel:.1e} kv_cos={worst_kv:.6} \
                          ({N} rows after {BASE}; pass+swa{WIN}+cap50 x llama (interleaved) / \
-                         qwen / gen (sandwich + GeGLU) variants, base + fast GEMMs; kept residual \
-                         bit-identical)"
+                         qwen / gen (sandwich + GeGLU) variants, base + fast GEMMs, f32 + f16 \
+                         mirrors; kept residual bit-identical)"
                     ),
                 ),
             };

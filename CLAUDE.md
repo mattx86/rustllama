@@ -1780,7 +1780,28 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   model). The registry resolves a pointer into any wrapped span, overlapping spans included.
   Peak footprint at ctx 4096 (`/usr/bin/time -l`, M4), copy -> wrapped: Qwen3-4B Q4_K_M 3978 ->
   1601 MiB, Qwen3-0.6B Q8_0 1859 -> 1254, Granite 3.1 3B-A800M 2663 -> 815; same speed. Most of
-  what remains over llama.cpp's (229 / 204 / 152) is the f32 K/V mirrors beside the host K/V.
+  what remained over llama.cpp's (229 / 204 / 152 — which leave out its no-copy K/V buffer, see
+  the GOTCHA below) was the f32 K/V mirrors beside the host K/V: `RUSTLLAMA_MLX_UNIFIED_KV`.
+- `RUSTLLAMA_MLX_UNIFIED_KV=0` — keep the Metal blocks' own f32 K/V mirrors beside the host K/V
+  cache (default on Apple: the host cache's f32 / f16 slabs are anonymous pages a no-copy Metal
+  buffer wraps — `rsl_mlx_host_alloc`, `MlxHostBuf`, `KvBuf::Mlx` — and the decode and prefill
+  blocks attend over them IN PLACE, `HostKvRows::Dev32` / `Dev16` under `mlx_unified_kv`:
+  nothing seeded, no mirror, no row written back; SYCL's unified K/V on an iGPU is the same
+  idea). The kernels that touch K/V are templated on its element type (`act` bit 2 = f16
+  slabs: the K/V write, the qkv post, the split / one-pass flash decode, the tiled / per-row
+  flash prefill), so `kv_dtype = "f16"` attends over f16 rows on the GPU — it had been widened
+  into an f32 mirror. `doctor --metal-parity`'s block probes run every case over f16 mirrors
+  too, the reference attending over the f16-rounded cache. Qwen3-4B Q4_K_M at ctx 1024 after a
+  574-token request (the server, `footprint --vmObjectDirty`): f32 + mirror 687 MiB, f16 +
+  mirror 607, unified f32 524, unified f16 376 (llama.cpp, f16 K/V: 383); pp512 / decode the
+  same (~1.66 s, 34-35 tok/s); greedy text identical across all four (and for Llama-3.2-3B,
+  Granite 3.1 3B-A800M, Qwen3-0.6B). The tuner's K/V stage now banks f16 there by itself
+  (Qwen3-4B quick grid: f16 35.6 vs f32 35.4 tok/s, both 100% top-1; q8_0 / q4_0 39% / 59% and
+  ~10 tok/s on the host attention path) — llama.cpp's default. **GOTCHA (measuring):**
+  pages a no-copy Metal buffer wraps are not in `phys_footprint` (`/usr/bin/time -l`'s "peak
+  memory footprint", `footprint`'s default) — the unified K/V and llama.cpp's own K/V both
+  vanish from it (f16 and f32 read the same 287 MiB). Use `footprint --vmObjectDirty <pid>`:
+  Metal wires such a buffer whole, so its full `max_ctx` size counts, as llama.cpp's does.
 - `RUSTLLAMA_RESULT_CACHE_MB=<n>` — byte budget of each result cache (embeddings,
   reranker scores: exact, per loaded model, LRU; `rustllama-server/src/result_cache.rs`);
   `0` disables. Config: `[server].result_cache_mb` (default 32); env wins.

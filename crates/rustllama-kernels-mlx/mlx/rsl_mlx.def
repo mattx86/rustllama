@@ -35,6 +35,7 @@ EXPORTS
     rsl_mlx_malloc_device
     rsl_mlx_free
     rsl_mlx_wrap_host
+    rsl_mlx_host_alloc
     rsl_mlx_memcpy_h2d
     rsl_mlx_memcpy_d2h
 

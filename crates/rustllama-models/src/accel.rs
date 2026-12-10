@@ -4614,6 +4614,19 @@ pub fn sycl_unified_kv() -> bool {
     )
 }
 
+/// True where a model's f32 / f16 K/V cache slabs are Metal-bindable host memory (no-copy
+/// buffers over anonymous pages, `rustllama_kernels_mlx::MlxHostBuf`) and the Metal decode /
+/// prefill blocks attend over them IN PLACE ([`HostKvRows::Dev32`] / [`HostKvRows::Dev16`]):
+/// an Apple GPU shares the host's memory, so the f32 mirrors the blocks kept beside the host
+/// cache were a second full copy of the K/V in the same RAM (allocated whole, at `max_ctx`
+/// positions), seeded from it and written back to it a row at a time. Off every other GPU.
+/// `RUSTLLAMA_MLX_UNIFIED_KV=0` keeps the mirrors.
+pub fn mlx_unified_kv() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("RUSTLLAMA_MLX_UNIFIED_KV").map_or(true, |v| v != "0"))
+        && mlx_active()
+}
+
 /// VRAM (bytes) of the first enabled DEDICATED (non-integrated) SYCL device, for
 /// the MoE tier auto-enable on a SYCL box with no NVIDIA GPU (Intel Arc/PVC).
 /// `None` on an integrated iGPU (Iris Xe — its "VRAM" is a shared-LPDDR aperture,
@@ -13730,13 +13743,20 @@ pub enum HostKvRows<'a> {
         k: &'a mut [u16],
         v: &'a mut [u16],
     },
-    /// f16 slabs in shared USM on an integrated SYCL GPU ([`sycl_unified_kv`]): the SYCL
-    /// decode and prefill blocks attend over THESE as their K/V mirror and write each
-    /// token's rows into them — no mirror of their own, no seed, no write-back. Every
-    /// other reader takes them as [`Self::F16`] (host-addressable f16 memory).
+    /// f16 slabs the GPU blocks attend over IN PLACE — shared USM on an integrated SYCL GPU
+    /// ([`sycl_unified_kv`]), or no-copy Metal buffers on Apple ([`mlx_unified_kv`]): the
+    /// SYCL / Metal decode and prefill blocks take THESE as their K/V mirror and write each
+    /// token's rows into them — no mirror of their own, no seed, no write-back. Every other
+    /// reader takes them as [`Self::F16`] (host-addressable f16 memory).
     Dev16 {
         k: &'a mut [u16],
         v: &'a mut [u16],
+    },
+    /// f32 slabs the Metal blocks attend over in place ([`mlx_unified_kv`]), as
+    /// [`Self::Dev16`]. Every other reader takes them as [`Self::F32`].
+    Dev32 {
+        k: &'a mut [f32],
+        v: &'a mut [f32],
     },
 }
 
@@ -13746,7 +13766,7 @@ enum HostKvRaw {
     F32(*mut f32, *mut f32),
     F16(*mut u16, *mut u16),
     /// The rows are already in the slab (the block's mirror): nothing to write back.
-    Dev16,
+    Dev,
 }
 
 impl HostKvRows<'_> {
@@ -13755,18 +13775,40 @@ impl HostKvRows<'_> {
             HostKvRows::F32 { k, v } => HostKvRows::F32 { k, v },
             HostKvRows::F16 { k, v } => HostKvRows::F16 { k, v },
             HostKvRows::Dev16 { k, v } => HostKvRows::Dev16 { k, v },
+            HostKvRows::Dev32 { k, v } => HostKvRows::Dev32 { k, v },
         }
     }
 
     fn src(&self) -> (KvSrc<'_>, KvSrc<'_>) {
         match self {
-            HostKvRows::F32 { k, v } => (KvSrc::F32(k), KvSrc::F32(v)),
+            HostKvRows::F32 { k, v } | HostKvRows::Dev32 { k, v } => (KvSrc::F32(k), KvSrc::F32(v)),
             HostKvRows::F16 { k, v } | HostKvRows::Dev16 { k, v } => (KvSrc::F16(k), KvSrc::F16(v)),
         }
     }
 
-    /// The slabs ARE the SYCL blocks' K/V mirror ([`Self::Dev16`]): their pointers.
+    /// The slabs ARE the Metal blocks' K/V mirror ([`Self::Dev32`] / [`Self::Dev16`] under
+    /// [`mlx_unified_kv`]): their pointers, and whether they are f16.
+    fn mlx_mirror(&mut self) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, bool)> {
+        if !mlx_unified_kv() {
+            return None;
+        }
+        match self {
+            HostKvRows::Dev32 { k, v } => {
+                Some((k.as_mut_ptr().cast(), v.as_mut_ptr().cast(), false))
+            }
+            HostKvRows::Dev16 { k, v } => {
+                Some((k.as_mut_ptr().cast(), v.as_mut_ptr().cast(), true))
+            }
+            _ => None,
+        }
+    }
+
+    /// The slabs ARE the SYCL blocks' K/V mirror ([`Self::Dev16`] under
+    /// [`sycl_unified_kv`]): their pointers.
     fn dev_mirror(&mut self) -> Option<(*mut u16, *mut u16)> {
+        if !sycl_unified_kv() {
+            return None;
+        }
         match self {
             HostKvRows::Dev16 { k, v } => Some((k.as_mut_ptr(), v.as_mut_ptr())),
             _ => None,
@@ -13783,7 +13825,7 @@ impl HostKvRows<'_> {
         match self {
             HostKvRows::F32 { k, v } => HostKvRaw::F32(k.as_mut_ptr(), v.as_mut_ptr()),
             HostKvRows::F16 { k, v } => HostKvRaw::F16(k.as_mut_ptr(), v.as_mut_ptr()),
-            HostKvRows::Dev16 { .. } => HostKvRaw::Dev16,
+            HostKvRows::Dev16 { .. } | HostKvRows::Dev32 { .. } => HostKvRaw::Dev,
         }
     }
 
@@ -13802,7 +13844,7 @@ impl HostKvRows<'_> {
             let dst = (h * max_ctx + pos) * head_dim;
             let s = h * head_dim..(h + 1) * head_dim;
             match self {
-                HostKvRows::F32 { k, v } => {
+                HostKvRows::F32 { k, v } | HostKvRows::Dev32 { k, v } => {
                     k[dst..dst + head_dim].copy_from_slice(&k_row[s.clone()]);
                     v[dst..dst + head_dim].copy_from_slice(&v_row[s]);
                 }
@@ -13821,8 +13863,8 @@ impl HostKvRows<'_> {
 
 impl HostKvRows<'_> {
     /// Write rows `base .. base + n` of every kv head from f32 mirrors of the same layout
-    /// (`[n_kv_heads][max_ctx][head_dim]`): one contiguous run a head. `Dev16` slabs are
-    /// the SYCL blocks' own mirror and are not written here.
+    /// (`[n_kv_heads][max_ctx][head_dim]`): one contiguous run a head. `Dev16` / `Dev32`
+    /// slabs are the SYCL / Metal blocks' own mirror and are not written here.
     ///
     /// # Safety
     ///
@@ -13856,7 +13898,7 @@ impl HostKvRows<'_> {
                         *d = half::f16::from_f32(x).to_bits();
                     }
                 }
-                HostKvRows::Dev16 { .. } => {}
+                HostKvRows::Dev16 { .. } | HostKvRows::Dev32 { .. } => {}
             }
         }
     }
@@ -14571,7 +14613,7 @@ fn sycl_blk_scatter_pending(ctx: &mut UsmAttnContext, hidden: Option<&mut [f32]>
                     v: std::slice::from_raw_parts_mut(v, n),
                 },
                 // the block wrote the row into the slab itself
-                HostKvRaw::Dev16 => continue,
+                HostKvRaw::Dev => continue,
             };
             rows.write_token(
                 &src[..d_kv],
@@ -14948,7 +14990,7 @@ pub fn try_prefill_block_sycl_f32(
                     HostKvRaw::F32(k, v) => sk::HostKvPtr::F32 { k, v },
                     HostKvRaw::F16(k, v) => sk::HostKvPtr::F16 { k, v },
                     // the mirror IS the host slab: no copy down
-                    HostKvRaw::Dev16 => sk::HostKvPtr::None,
+                    HostKvRaw::Dev => sk::HostKvPtr::None,
                 },
                 kmir,
                 vmir,
@@ -15733,6 +15775,7 @@ impl GenBlockLayer<'_> {
             post_ffn_norm: p(self.post_ffn_norm),
             gelu: self.gelu,
             need_ffn: true,
+            kv_f16: false,
         }
     }
 }
@@ -16533,24 +16576,29 @@ pub fn try_decode_attn_block_mlx_f32(
         head_dim: head_dim as u32,
         max_ctx: max_ctx as u32,
     };
-    // Seed the F32 KV mirror with the prefill history rows [valid..pos) from the
+    // Unified memory ([`mlx_unified_kv`]): the host slabs ARE the mirror — the block writes
+    // this token's row into them and attends over them; nothing is seeded or written back.
+    let unified = host_kv.mlx_mirror();
+    // Else seed the F32 KV mirror with the prefill history rows [valid..pos) from the
     // host KV cache (a no-op once resident) BEFORE borrowing the context below —
     // this call re-enters MLX_ATTN itself, so it must not nest inside our own
     // borrow. After it, `kv_valid_len_f32[layer_idx] == pos` (so the gap check
     // passes) and the context exists with the matching cfg. Identical to the seed
     // the per-op MLX flash-decode path runs.
-    let (k_src, v_src) = host_kv.src();
-    dev_attn::decode_seed_kv_rows::<dev_attn::MlxAttn>(
-        k_src,
-        v_src,
-        layer_idx,
-        pos as u32,
-        n_heads as u32,
-        n_kv_heads as u32,
-        head_dim as u32,
-        max_ctx as u32,
-        n_layers as u32,
-    );
+    if unified.is_none() {
+        let (k_src, v_src) = host_kv.src();
+        dev_attn::decode_seed_kv_rows::<dev_attn::MlxAttn>(
+            k_src,
+            v_src,
+            layer_idx,
+            pos as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            max_ctx as u32,
+            n_layers as u32,
+        );
+    }
     let kv_len = (pos + 1) as u32;
     let mirror_bytes = n_kv_heads * max_ctx * head_dim * 4;
     // Returns `(ran, ffn_ran)` like the SYCL path: `ran` = the device block
@@ -16587,15 +16635,17 @@ pub fn try_decode_attn_block_mlx_f32(
             ctx.kv_epoch_f32 = epoch;
         }
         let valid = ctx.kv_valid_len_f32[layer_idx];
-        if pos as u32 > valid {
-            return (false, false, false);
-        }
-        // Ensure the layer's persistent F32 K/V mirrors exist (the seed normally
-        // allocated them already; this covers pos==0 with no history to seed).
-        if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
-        {
-            return (false, false, false);
+        if unified.is_none() {
+            if pos as u32 > valid {
+                return (false, false, false);
+            }
+            // Ensure the layer's persistent F32 K/V mirrors exist (the seed normally
+            // allocated them already; this covers pos==0 with no history to seed).
+            if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
+                || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
+            {
+                return (false, false, false);
+            }
         }
         // Resolve the four weights to device pointers (cached per-block upload).
         // Sequential (not a tuple) because each borrows `ctx` mutably to upload;
@@ -16647,8 +16697,14 @@ pub fn try_decode_attn_block_mlx_f32(
         let defer = chain && (dense_ffn_raw.is_some() || moe_dev.is_some());
         // Extract the remaining raw pointers (raw ptrs don't hold the borrow).
         let stream_raw: *const mk::MlxStream = &ctx.stream;
-        let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
-        let vmir = ctx.dev_v_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
+        let (kmir, vmir, kv_f16) = match unified {
+            Some(m) => m,
+            None => (
+                ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr(),
+                ctx.dev_v_mirror[layer_idx].as_mut().unwrap().as_mut_ptr(),
+                false,
+            ),
+        };
         // SAFETY: weight device pointers are live (cached on this ctx's stream);
         // the host slices (`hidden`/`h_norm2`/`k_buf`/`v_buf`/norms/`inv_freq`)
         // are sized to the dims (validated above); `kmir`/`vmir` are this ctx's
@@ -16673,7 +16729,10 @@ pub fn try_decode_attn_block_mlx_f32(
                 q_norm.map_or(std::ptr::null(), |w| w.as_ptr()),
                 k_norm.map_or(std::ptr::null(), |w| w.as_ptr()),
                 qkv_bias.map(|b| b.map_or(std::ptr::null(), |b| b.as_ptr())),
-                mk::GenExtras::default(),
+                mk::GenExtras {
+                    kv_f16,
+                    ..Default::default()
+                },
                 hidden.as_mut_ptr(),
                 h_norm2.as_mut_ptr(),
                 k_buf.as_mut_ptr(),
@@ -16698,8 +16757,9 @@ pub fn try_decode_attn_block_mlx_f32(
         match res {
             Ok((true, mut ffn, chained)) => {
                 // The device KV-write scattered mirror row [pos]; advance the
-                // valid range the same way the per-op decode path does.
-                if pos as u32 == valid {
+                // valid range the same way the per-op decode path does. (Unified: the row
+                // went into the host slab — this context's own mirror holds nothing new.)
+                if unified.is_none() && pos as u32 == valid {
                     ctx.kv_valid_len_f32[layer_idx] = pos as u32 + 1;
                 }
                 if let (true, false, Some(dev)) = (chained, ffn, moe_dev.as_ref()) {
@@ -16770,8 +16830,11 @@ pub fn try_decode_attn_block_mlx_f32(
     if ran && !chained {
         // Append this token's post-RoPE K / plain V (just written into k_buf/v_buf
         // by the block) into the host KV cache at `pos` (head-major), so the host
-        // cache stays coherent for a later CPU fallback / the next mirror seed.
-        host_kv.write_token(k_buf, v_buf, pos, n_kv_heads, head_dim, max_ctx);
+        // cache stays coherent for a later CPU fallback / the next mirror seed. (Unified:
+        // the block wrote the row into the host slab itself.)
+        if unified.is_none() {
+            host_kv.write_token(k_buf, v_buf, pos, n_kv_heads, head_dim, max_ctx);
+        }
         if DEV_ATTN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
             if ffn_ran {
                 tracing::info!(
@@ -17222,7 +17285,7 @@ fn mlx_chain_scatter_pending(ctx: &mut MlxAttnContext) {
                     k: std::slice::from_raw_parts_mut(k, n),
                     v: std::slice::from_raw_parts_mut(v, n),
                 },
-                HostKvRaw::Dev16 => continue,
+                HostKvRaw::Dev => continue,
             };
             rows.write_token(&k_row, &v_row, p.pos, p.n_kv_heads, p.head_dim, p.max_ctx);
         }
@@ -17356,20 +17419,25 @@ pub fn try_prefill_block_mlx_f32(
         head_dim: head_dim as u32,
         max_ctx: max_ctx as u32,
     };
-    // Mirror rows [valid, kv_len_base) from the host cache (a no-op once resident) —
+    // Unified memory ([`mlx_unified_kv`]): the host slabs ARE the mirror — the block writes
+    // the chunk's rows into them and attends over them; nothing is seeded or copied back.
+    let unified = host_kv.mlx_mirror();
+    // Else mirror rows [valid, kv_len_base) from the host cache (a no-op once resident) —
     // before borrowing the context: the seed borrows it itself.
-    let (k_src, v_src) = host_kv.src();
-    dev_attn::decode_seed_kv_rows::<dev_attn::MlxAttn>(
-        k_src,
-        v_src,
-        layer_idx,
-        kv_len_base as u32,
-        n_heads as u32,
-        n_kv_heads as u32,
-        head_dim as u32,
-        max_ctx as u32,
-        n_layers as u32,
-    );
+    if unified.is_none() {
+        let (k_src, v_src) = host_kv.src();
+        dev_attn::decode_seed_kv_rows::<dev_attn::MlxAttn>(
+            k_src,
+            v_src,
+            layer_idx,
+            kv_len_base as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            max_ctx as u32,
+            n_layers as u32,
+        );
+    }
     let mirror_bytes = n_kv_heads * max_ctx * head_dim * 4;
     let ran = MLX_ATTN.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -17391,15 +17459,17 @@ pub fn try_prefill_block_mlx_f32(
             ctx.kv_epoch_f32 = epoch;
         }
         // The attention reads mirror rows [0, kv_len_base + n_new): the history must be
-        // there (the seed fills it; a gap means it could not).
-        let valid = ctx.kv_valid_len_f32[layer_idx] as usize;
-        if kv_len_base > valid {
-            return false;
-        }
-        if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
-            || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
-        {
-            return false;
+        // there (the seed fills it; a gap means it could not). Unified: the host slab.
+        if unified.is_none() {
+            let valid = ctx.kv_valid_len_f32[layer_idx] as usize;
+            if kv_len_base > valid {
+                return false;
+            }
+            if !ensure_mlx_dev(&mut ctx.dev_k_mirror[layer_idx], &ctx.stream, mirror_bytes)
+                || !ensure_mlx_dev(&mut ctx.dev_v_mirror[layer_idx], &ctx.stream, mirror_bytes)
+            {
+                return false;
+            }
         }
         let mut res = |t: &Tensor, code: i32| {
             resolve_block_weight_mlx(ctx, t).map(|ptr| mk::PrefillWeight { ptr, code })
@@ -17456,8 +17526,14 @@ pub fn try_prefill_block_mlx_f32(
             softcap,
             rope_interleaved,
         };
-        let kmir = ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
-        let vmir = ctx.dev_v_mirror[layer_idx].as_mut().unwrap().as_mut_ptr();
+        let (kmir, vmir, kv_f16) = match unified {
+            Some(m) => m,
+            None => (
+                ctx.dev_k_mirror[layer_idx].as_mut().unwrap().as_mut_ptr(),
+                ctx.dev_v_mirror[layer_idx].as_mut().unwrap().as_mut_ptr(),
+                false,
+            ),
+        };
         // SAFETY: the weight pointers are the matvec cache's uploads of the validated
         // shapes; the norms / inv_freq / head norms / biases and `hidden` are host slices
         // sized above; the mirrors are this context's layer `layer_idx` f32 buffers
@@ -17468,7 +17544,10 @@ pub fn try_prefill_block_mlx_f32(
                 &ctx.stream,
                 &weights,
                 &norms,
-                mk::GenExtras::default(),
+                mk::GenExtras {
+                    kv_f16,
+                    ..Default::default()
+                },
                 hidden.as_mut_ptr(),
                 kmir,
                 vmir,
@@ -17478,6 +17557,7 @@ pub fn try_prefill_block_mlx_f32(
             )
         };
         match r {
+            Ok(true) if unified.is_some() => true,
             Ok(true) => {
                 let end = (kv_len_base + n_new) as u32;
                 if end > ctx.kv_valid_len_f32[layer_idx] {

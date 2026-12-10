@@ -4312,6 +4312,9 @@ impl DeltaNetSnapshot {
 pub enum KvBuf<T: Copy> {
     Host(Vec<T>),
     Usm(rustllama_kernels_sycl::SyclSharedBuffer<'static, T>),
+    /// Anonymous host pages a no-copy Metal buffer wraps ([`crate::accel::mlx_unified_kv`]):
+    /// the Metal decode / prefill blocks attend over the slab in place.
+    Mlx(rustllama_kernels_mlx::MlxHostBuf<T>),
 }
 
 // SAFETY: USM-shared memory on integrated GPU lives in host RAM and is
@@ -4328,6 +4331,7 @@ impl<T: Copy> std::fmt::Debug for KvBuf<T> {
         match self {
             KvBuf::Host(v) => write!(f, "KvBuf::Host(len={})", v.len()),
             KvBuf::Usm(b) => write!(f, "KvBuf::Usm(len={})", b.len()),
+            KvBuf::Mlx(b) => write!(f, "KvBuf::Mlx(len={})", b.len()),
         }
     }
 }
@@ -4360,6 +4364,7 @@ impl<T: Copy> KvBuf<T> {
         match self {
             KvBuf::Host(v) => v.len(),
             KvBuf::Usm(b) => b.len(),
+            KvBuf::Mlx(b) => b.len(),
         }
     }
 
@@ -4373,8 +4378,13 @@ impl<T: Copy> KvBuf<T> {
     pub fn usm_ptr(&self) -> Option<*const T> {
         match self {
             KvBuf::Usm(b) => Some(b.as_ptr()),
-            KvBuf::Host(_) => None,
+            KvBuf::Host(_) | KvBuf::Mlx(_) => None,
         }
+    }
+
+    /// The slab is a Metal-bindable host allocation ([`KvBuf::Mlx`]).
+    pub fn mlx_bound(&self) -> bool {
+        matches!(self, KvBuf::Mlx(_))
     }
 }
 
@@ -4384,6 +4394,7 @@ impl<T: Copy> std::ops::Deref for KvBuf<T> {
         match self {
             KvBuf::Host(v) => v.as_slice(),
             KvBuf::Usm(b) => b.as_slice(),
+            KvBuf::Mlx(b) => b.as_slice(),
         }
     }
 }
@@ -4393,6 +4404,7 @@ impl<T: Copy> std::ops::DerefMut for KvBuf<T> {
         match self {
             KvBuf::Host(v) => v.as_mut_slice(),
             KvBuf::Usm(b) => b.as_mut_slice(),
+            KvBuf::Mlx(b) => b.as_mut_slice(),
         }
     }
 }
@@ -4816,6 +4828,9 @@ unsafe impl Sync for KvCache {}
 /// (mock build, USM exhausted) falls back to host `Vec`. When
 /// `stream` is `None`, always returns host backing.
 fn alloc_kv_buf_f32(stream: Option<&rustllama_kernels_sycl::SyclStream>, len: usize) -> KvBuf<f32> {
+    if let Some(b) = mlx_kv_buf(len) {
+        return b;
+    }
     if let Some(s) = stream {
         match rustllama_kernels_sycl::SyclSharedBuffer::<f32>::alloc(s, len) {
             Ok(mut buf) => {
@@ -4866,6 +4881,9 @@ fn alloc_kv_buf_u8(stream: Option<&rustllama_kernels_sycl::SyclStream>, len: usi
     KvBuf::host_zeroed(len)
 }
 fn alloc_kv_buf_u16(stream: Option<&rustllama_kernels_sycl::SyclStream>, len: usize) -> KvBuf<u16> {
+    if let Some(b) = mlx_kv_buf(len) {
+        return b;
+    }
     if let Some(s) = stream {
         match rustllama_kernels_sycl::SyclSharedBuffer::<u16>::alloc(s, len) {
             Ok(mut buf) => {
@@ -4882,17 +4900,43 @@ fn alloc_kv_buf_u16(stream: Option<&rustllama_kernels_sycl::SyclStream>, len: us
     KvBuf::host_zeroed(len)
 }
 
+/// A K/V slab the Metal blocks can attend over in place ([`crate::accel::mlx_unified_kv`]):
+/// anonymous pages a no-copy Metal buffer wraps. Untouched pages are never made resident,
+/// as with `vec![0; n]`. `None` off Apple or where the device will not take it.
+fn mlx_kv_buf<T: Copy>(len: usize) -> Option<KvBuf<T>> {
+    if !crate::accel::mlx_unified_kv() {
+        return None;
+    }
+    rustllama_kernels_mlx::MlxHostBuf::alloc_zeroed(0, len).map(KvBuf::Mlx)
+}
+
 /// An f16 layer's slabs as the SYCL / Metal blocks take them: in place where they are the
-/// unified SYCL K/V ([`crate::accel::sycl_unified_kv`], shared USM), else as host rows the
-/// blocks seed their mirror from and write back to.
+/// unified SYCL K/V ([`crate::accel::sycl_unified_kv`], shared USM) or the unified Metal
+/// K/V ([`crate::accel::mlx_unified_kv`]), else as host rows the blocks seed their mirror
+/// from and write back to.
 fn half_host_kv_rows<'a>(
     k: &'a mut KvBuf<u16>,
     v: &'a mut KvBuf<u16>,
 ) -> crate::accel::HostKvRows<'a> {
-    if k.usm_ptr().is_some() && v.usm_ptr().is_some() && crate::accel::sycl_unified_kv() {
+    if (k.usm_ptr().is_some() && v.usm_ptr().is_some() && crate::accel::sycl_unified_kv())
+        || (k.mlx_bound() && v.mlx_bound() && crate::accel::mlx_unified_kv())
+    {
         crate::accel::HostKvRows::Dev16 { k, v }
     } else {
         crate::accel::HostKvRows::F16 { k, v }
+    }
+}
+
+/// An f32 layer's slabs as the device blocks take them: in place where they are the unified
+/// Metal K/V ([`crate::accel::mlx_unified_kv`]), else as host rows.
+fn f32_host_kv_rows<'a>(
+    k: &'a mut KvBuf<f32>,
+    v: &'a mut KvBuf<f32>,
+) -> crate::accel::HostKvRows<'a> {
+    if k.mlx_bound() && v.mlx_bound() && crate::accel::mlx_unified_kv() {
+        crate::accel::HostKvRows::Dev32 { k, v }
+    } else {
+        crate::accel::HostKvRows::F32 { k, v }
     }
 }
 
@@ -4903,6 +4947,9 @@ fn alloc_kv_buf_u16_unzeroed(
     stream: Option<&rustllama_kernels_sycl::SyclStream>,
     len: usize,
 ) -> KvBuf<u16> {
+    if let Some(b) = mlx_kv_buf(len) {
+        return b;
+    }
     if let Some(s) = stream {
         if let Ok(buf) = rustllama_kernels_sycl::SyclSharedBuffer::<u16>::alloc(s, len) {
             // SAFETY: as `alloc_kv_buf_u16` — `KvCache` drops its layers before the stream.
@@ -14717,7 +14764,7 @@ impl LlamaModel {
                 // f16 for the SYCL and Metal ones (the CUDA per-layer blocks are f32-only;
                 // f16 K/V on CUDA runs in the decode step graph).
                 let host_kv = match &mut kv.layers.host()[layer_idx] {
-                    KvLayer::F32 { k, v } => Some(crate::accel::HostKvRows::F32 { k, v }),
+                    KvLayer::F32 { k, v } => Some(f32_host_kv_rows(k, v)),
                     KvLayer::Half { bf16: false, k, v } => Some(half_host_kv_rows(k, v)),
                     _ => None,
                 };
@@ -19785,7 +19832,7 @@ impl LlamaModel {
                     break 'dev_moe false;
                 };
                 let host_kv = match &mut kv.layers.host()[layer_idx] {
-                    KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
+                    KvLayer::F32 { k, v } => f32_host_kv_rows(k, v),
                     KvLayer::Half { bf16: false, k, v } => half_host_kv_rows(k, v),
                     _ => break 'dev_moe false,
                 };
@@ -19919,7 +19966,7 @@ impl LlamaModel {
                     break 'sycl false;
                 };
                 let host_kv = match &mut kv.layers.host()[layer_idx] {
-                    KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
+                    KvLayer::F32 { k, v } => f32_host_kv_rows(k, v),
                     KvLayer::Half { bf16: false, k, v } => half_host_kv_rows(k, v),
                     _ => break 'sycl false,
                 };
@@ -19994,7 +20041,7 @@ impl LlamaModel {
                     break 'mlx false;
                 };
                 let host_kv = match &mut kv.layers.host()[layer_idx] {
-                    KvLayer::F32 { k, v } => crate::accel::HostKvRows::F32 { k, v },
+                    KvLayer::F32 { k, v } => f32_host_kv_rows(k, v),
                     KvLayer::Half { bf16: false, k, v } => half_host_kv_rows(k, v),
                     _ => break 'mlx false,
                 };
