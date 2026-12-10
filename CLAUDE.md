@@ -1767,11 +1767,37 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   GEMMs where their bit is on), the shared expert, and the combine into the resident
   residual. ONE driver serves both backends (`moe::moe_ffn_chunk_dev` / `moe_chunk_dev_ready`
   and `try_moe_ffn_dev_decode`, over `accel::DevMoe`): the routing and the sort are the
-  shared `route_chunk` / `sort_chunk_by_expert`. Graded vs the CPU reference over five
-  format pairs (`probe_moe_ffn_mlx` / `probe_moe_prefill_mlx`: top-4 / top-1 with a
-  shared expert, and 24 / 100 / 40 rows, on the base and fast kernels). Granite 3.1 3B-A800M
-  Q4_K_M on an M4: decode at depth 512 7.3 -> 56.3 tok/s (llama.cpp 122.8), pp512 1662 ->
-  518 ms (llama.cpp 330 ms, 1551 tok/s); greedy text the same device vs host.
+  shared `route_chunk` / `sort_chunk_by_expert` (`route_chunk` routes a chunk's tokens across
+  the rayon pool, 16 a task, and collects the picks in token order — the same assignments and
+  usage counts; on one core it was ~1.2 ms of idle GPU a 512-token Granite layer). GROUPED
+  (`RUSTLLAMA_MLX_MOE_GROUPED=0` = a launch per expert and matrix): where the routed experts
+  are stacked in one GGUF mapping (`mk::MoeStacked`, bound no-copy) and both GEMMs' fast
+  kernels are on, each expert's sorted rows are padded to a multiple of 8 (a pad row a copy of
+  a real one, its output never read; `perm` / `combine` re-expressed in the padded layout) and
+  cut into whole 64 x 8NJ tiles — its 64-token tiles and one of the rest's width
+  (`rsl_gemmv_body<F, NJ>`, the 64-token kernel's body with NJ token fragments a simdgroup:
+  NJ 4 ran as fast as 8, 3 / 5..7 at 2.6-2.9 TFLOPS) — so every expert's gate and up are one
+  launch per tile width (`rsl_mlxf_gemmg<NJ>_*`, reading the UNSORTED input's rows through the
+  padded perm: no gather pass), the downs likewise (`rsl_mlxf_gemmgs<NJ>_*`). The per-expert
+  launches had been 8-16 threadgroups each (0.4-0.8 TFLOPS) and cut a ~100-row expert as 64 +
+  32 + 32 rows, the tails on the 32-token kernel with most rows masked. Bit-identical to the
+  per-expert launches (`grouped_exact`). LOST: the down GEMM applying SiLU · up as it staged
+  its input (no activation pass) — each 64-row output tile re-reads that input, 24 times at
+  d_model 1536, and U doubled those reads (3.0 -> 3.5 ms a layer). The MoE command buffer is
+  committed and NOT waited (`pf_pending`, settled by the next block's own wait or a fetch —
+  where a GPU failure surfaces; `RUSTLLAMA_MLX_MOE_NOWAIT=0` waits). `RSL_MLX_PROF=12` splits
+  it into gate+up / act+down / combine. Graded vs the CPU reference over five format pairs
+  (`probe_moe_ffn_mlx` / `probe_moe_prefill_mlx`: top-4 / top-1 with a shared expert, and 24
+  / 100 / 300 / 40 rows, on the base and fast kernels, each grouped and per expert). Granite
+  3.1 3B-A800M Q4_K_M on an M4: decode at depth 512 7.3 -> 56.3 tok/s (llama.cpp 122.8),
+  pp512 1662 -> 518 -> 482 -> 384 ms (llama.cpp 330 ms, 1551 tok/s; a layer's GPU time:
+  attention block 2.9 ms, experts 9.2 -> 8.2 — gate+up 5.0, act+down 2.9, combine 0.3);
+  greedy text the same grouped / per expert and device / host (`RUSTLLAMA_MLX_MOE_PREFILL=0`)
+  under a fresh tuner cache. GOTCHA (measuring): `model bench` has no warmup run and the M4's
+  first runs after a load ran 25-70% slower, decode too — use `--repeats 6` and read the steady
+  runs. GOTCHA (comparing builds): binary-relative state means another checkout's binary runs
+  with ITS OWN tuner cache — a model's banked winners (K/V type, drafter) change the host
+  path's text at a near-tie; compare builds under the same (or a fresh) cache.
   `RUSTLLAMA_MLX_MOE_ROUTE=0|1` — the decode ROUTER on the device, off / forced (default: the
   `moe:dev_route_mlx` verdict; fail-closed). The host-routed decode above had one host round
   trip a layer: the attention block was committed and waited on before the host could route.
@@ -2584,7 +2610,14 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   3.00 with the whole-tile body's address math hoisted (no bounds left in it); pp512
   Qwen3-4B Q4_K_M 1637 -> 1482 -> 1438 ms, Qwen3.5-4B Q4_K_S 1617 -> 1481 -> 1438 (llama.cpp
   1215 / 1288). The M4's pure-MMA peak measured 3.83 TFLOPS (f32 fragments; f16 3.94), so the
-  kernel runs at ~78% of it. **GOTCHA (Metal compiler, M4):** of the 16-accumulator shapes
+  kernel runs at ~78% of it; with neither the dequant nor the activation reloads in its loop
+  (a timing bound, wrong output) it ran 3.34 — the staging, barriers and fragment loads
+  themselves. LOST against it (Q4_K 9216x2560 / 2560x9216 at 512 tokens, 3.02 / 2.95):
+  BK 32 with every thread dequantizing 2.91 / 2.82; double-buffered tiles, one barrier a step,
+  2.66 / 2.49; every thread dequantizing 8 weights a step 2.84 / 2.73 (two simdgroups free of
+  dequant overlap it); 8-simdgroup 128 x 64 / 64 x 128 tiles 2.88-2.95; half or bfloat tiles
+  only 3.16 / 3.05, lossy, not taken (activations stored as half in memory: no faster).
+  **GOTCHA (Metal compiler, M4):** of the 16-accumulator shapes
   only 2 x 8 a simdgroup ran well (4 x 4 ~0.55 TFLOPS, 2 x 16 ~0.25), and ANY edge path in
   its store — an 8 x 8 threadgroup scratch with simdgroup barriers, per-lane bounded stores
   through `thread_elements`, even a `continue` past M / N — took the main loop from 2.9 to

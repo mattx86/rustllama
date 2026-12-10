@@ -21394,7 +21394,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
     const D_FF_SHARED: usize = 1024;
     const N_EXP: usize = 6;
     const TOP_K: usize = 2;
-    const MAX_CTX: usize = 128;
+    const MAX_CTX: usize = 320;
     const EPS: f32 = 1e-5;
     let started = Instant::now();
     let Some(s) = mk::MlxStream::create(0) else {
@@ -21476,6 +21476,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
     let fast_gemm = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_gemm_bit(i));
     let (mut worst_cos, mut worst_rel, mut cases) = (1.0f64, 0.0f64, 0usize);
     let mut ok_all = true;
+    let mut grouped_exact = true;
     let mut fail: Option<(&'static str, String)> = None;
     'pairs: for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
         let (Some(cgu), Some(cd), Some(lgu), Some(ld)) = (
@@ -21530,54 +21531,21 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
             d_ff: D_FF_SHARED,
             weights: &[],
         };
+        // The routed experts again as STACKED tensors (each matrix kind one buffer, expert e at
+        // e x its bytes): the grouped path, one launch for every expert of a stage.
+        let cat = |m: &[Vec<u8>]| m[..N_EXP].concat();
+        let (Some(stk_g), Some(stk_u), Some(stk_d)) = (
+            mk::MlxDeviceBuffer::from_host(&s, &cat(&g)),
+            mk::MlxDeviceBuffer::from_host(&s, &cat(&u)),
+            mk::MlxDeviceBuffer::from_host(&s, &cat(&dn)),
+        ) else {
+            fail = Some(("KERNEL_ERR", "Metal buffer allocation failed".to_string()));
+            break;
+        };
         for mask in [0, fast_gemm] {
-            for (n_tok, with_shared) in [(24usize, true), (100, true), (40, false)] {
-                let mut hidden: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
-                mk::set_fast_mask(mask);
-                // SAFETY: the weights and mirrors are live buffers of `s` of the shapes
-                // above; the norms and `hidden` are host vectors of the documented lengths;
-                // the call waits before returning.
-                let r = unsafe {
-                    mk::prefill_block_f32(
-                        &s,
-                        &weights,
-                        &norms,
-                        mk::GenExtras::default(),
-                        hidden.as_mut_ptr(),
-                        kmir.as_mut_ptr(),
-                        vmir.as_mut_ptr(),
-                        shape(n_tok),
-                        false,
-                        true,
-                    )
-                };
-                match r {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        fail = Some(("SKIP", "attention-only-block-declined".to_string()));
-                        break 'pairs;
-                    }
-                    Err(e) => {
-                        fail = Some(("KERNEL_ERR", format!("attn-block {e:?}")));
-                        break 'pairs;
-                    }
-                }
-                let mut hn = vec![0f32; n_tok * D_MODEL];
-                let mut hidden_a = vec![0f32; n_tok * D_MODEL];
-                // SAFETY: `s` is this probe's stream; the slices are the chunk's size.
-                let fetched = unsafe {
-                    (
-                        mk::prefill_block_fetch_ffn_in(&s, &mut hn),
-                        mk::prefill_block_fetch(&s, &mut hidden_a),
-                    )
-                };
-                if fetched != (true, true) {
-                    fail = Some((
-                        "KERNEL_ERR",
-                        format!("fetch (ffn_in, hidden) = {fetched:?}"),
-                    ));
-                    break 'pairs;
-                }
+            // 300 tokens: 100 rows an expert, a whole 64-row tile and a tail each.
+            for (n_tok, with_shared) in [(24usize, true), (100, true), (40, false), (300, true)] {
+                let hidden0: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
                 // Picks: two distinct experts a token, weights in (0.1, 0.9).
                 let picks: Vec<[(usize, f32); TOP_K]> = (0..n_tok)
                     .map(|t| {
@@ -21612,6 +21580,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                 let gp: Vec<*const c_void> = ge.iter().map(|&e| ptr(0, e)).collect();
                 let up: Vec<*const c_void> = ge.iter().map(|&e| ptr(1, e)).collect();
                 let dp: Vec<*const c_void> = ge.iter().map(|&e| ptr(2, e)).collect();
+                let gexp: Vec<i32> = ge.iter().map(|&e| e as i32).collect();
                 let routed = mk::MoeSet {
                     gate: &gp,
                     up: &up,
@@ -21621,6 +21590,15 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                     d_ff: D_FF,
                     weights: &[],
                 };
+                let stacked = mk::MoeStacked {
+                    gate: stk_g.as_ptr(),
+                    up: stk_u.as_ptr(),
+                    down: stk_d.as_ptr(),
+                    stride_gu: g[0].len() as u64,
+                    stride_down: dn[0].len() as u64,
+                    n_exp: N_EXP,
+                    expert: &gexp,
+                };
                 let routing = mk::MoeChunkRouting {
                     perm: &perm,
                     combine: &combine,
@@ -21629,38 +21607,97 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                     rows: &rows,
                     top_k: TOP_K,
                 };
-                // SAFETY: every pointer is a live buffer of `s` holding the format and shape
-                // stated; the attention-only block above left the residual and the FFN input;
-                // the call waits before returning.
-                let r = unsafe {
-                    mk::moe_prefill_f32(
-                        &s,
-                        n_tok,
-                        D_MODEL,
-                        &routing,
-                        &routed,
-                        with_shared.then_some(&shared),
-                        with_shared.then_some(shared_scale.as_slice()),
-                        false,
-                    )
-                };
-                mk::set_fast_mask(saved_mask);
-                match r {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        fail = Some(("SKIP", format!("moe-prefill-declined {fgu}/{fd}")));
+                // The same chunk twice from the same input: a launch per expert, then grouped.
+                let mut runs: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = Vec::with_capacity(2);
+                for grouped in [false, true] {
+                    let mut hidden = hidden0.clone();
+                    mk::set_fast_mask(mask);
+                    // SAFETY: the weights and mirrors are live buffers of `s` of the shapes
+                    // above; the norms and `hidden` are host vectors of the documented
+                    // lengths; the call waits before returning.
+                    let r = unsafe {
+                        mk::prefill_block_f32(
+                            &s,
+                            &weights,
+                            &norms,
+                            mk::GenExtras::default(),
+                            hidden.as_mut_ptr(),
+                            kmir.as_mut_ptr(),
+                            vmir.as_mut_ptr(),
+                            shape(n_tok),
+                            false,
+                            true,
+                        )
+                    };
+                    match r {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            fail = Some(("SKIP", "attention-only-block-declined".to_string()));
+                            break 'pairs;
+                        }
+                        Err(e) => {
+                            fail = Some(("KERNEL_ERR", format!("attn-block {e:?}")));
+                            break 'pairs;
+                        }
+                    }
+                    let mut hn = vec![0f32; n_tok * D_MODEL];
+                    let mut hidden_a = vec![0f32; n_tok * D_MODEL];
+                    // SAFETY: `s` is this probe's stream; the slices are the chunk's size.
+                    let fetched = unsafe {
+                        (
+                            mk::prefill_block_fetch_ffn_in(&s, &mut hn),
+                            mk::prefill_block_fetch(&s, &mut hidden_a),
+                        )
+                    };
+                    if fetched != (true, true) {
+                        fail = Some((
+                            "KERNEL_ERR",
+                            format!("fetch (ffn_in, hidden) = {fetched:?}"),
+                        ));
                         break 'pairs;
                     }
-                    Err(e) => {
-                        fail = Some(("KERNEL_ERR", format!("moe-prefill {fgu}/{fd}: {e}")));
+                    // SAFETY: every pointer is a live buffer of `s` holding the format and
+                    // shape stated (the stacked ones N_EXP experts at the strides given); the
+                    // attention-only block above left the residual and the FFN input; the
+                    // call waits before returning.
+                    let r = unsafe {
+                        mk::moe_prefill_f32(
+                            &s,
+                            n_tok,
+                            D_MODEL,
+                            &routing,
+                            &routed,
+                            with_shared.then_some(&shared),
+                            with_shared.then_some(shared_scale.as_slice()),
+                            false,
+                            grouped.then_some(&stacked),
+                        )
+                    };
+                    mk::set_fast_mask(saved_mask);
+                    match r {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            fail = Some(("SKIP", format!("moe-prefill-declined {fgu}/{fd}")));
+                            break 'pairs;
+                        }
+                        Err(e) => {
+                            fail = Some(("KERNEL_ERR", format!("moe-prefill {fgu}/{fd}: {e}")));
+                            break 'pairs;
+                        }
+                    }
+                    let mut hidden_b = vec![0f32; n_tok * D_MODEL];
+                    // SAFETY: as above.
+                    if !unsafe { mk::prefill_block_fetch(&s, &mut hidden_b) } {
+                        fail = Some(("KERNEL_ERR", "fetch hidden after moe-prefill".to_string()));
                         break 'pairs;
                     }
+                    runs.push((hn, hidden_a, hidden_b));
                 }
-                let mut hidden_b = vec![0f32; n_tok * D_MODEL];
-                // SAFETY: as above.
-                if !unsafe { mk::prefill_block_fetch(&s, &mut hidden_b) } {
-                    fail = Some(("KERNEL_ERR", "fetch hidden after moe-prefill".to_string()));
-                    break 'pairs;
+                let (hn, hidden_a, hidden_b) = &runs[0];
+                // Grouped: the per-expert launches' bits (the same tiles, the same kernels).
+                if runs[1].2 != *hidden_b {
+                    grouped_exact = false;
+                    ok_all = false;
                 }
                 // CPU reference over the block's own FFN input, every token's picks + shared.
                 let mut delta_ref = vec![0f32; n_tok * D_MODEL];
@@ -21688,7 +21725,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                     fail = Some(("SKIP", "cpu-reference-nonfinite".to_string()));
                     break 'pairs;
                 }
-                let delta: Vec<f32> = hidden_b.iter().zip(&hidden_a).map(|(b, a)| b - a).collect();
+                let delta: Vec<f32> = hidden_b.iter().zip(hidden_a).map(|(b, a)| b - a).collect();
                 // Only the f32 summation order differs from the reference: scale-relative.
                 let (cos, _) = compare(&delta, &delta_ref);
                 let rel = scale_err(&delta, &delta_ref);
@@ -21708,9 +21745,10 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
     (
         if ok_all { "OK" } else { "MISCOMPUTE" },
         format!(
-            "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={cases} (q4_k/q6_k q4_k/q5_0 \
-             q8_0/q8_0 q4_0/q4_1 q5_k/iq4_xs; {N_EXP} experts top{TOP_K}, 24 + 100 tokens with \
-             a gated shared expert {D_FF_SHARED}, 40 without; base + fast GEMMs) ms={}",
+            "cos={worst_cos:.6} scale_err={worst_rel:.2e} grouped_exact={grouped_exact} \
+             cases={cases} (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 q4_0/q4_1 q5_k/iq4_xs; {N_EXP} experts \
+             top{TOP_K}, 24 + 100 + 300 tokens with a gated shared expert {D_FF_SHARED}, 40 \
+             without; base + fast GEMMs; each a launch per expert and grouped) ms={}",
             started.elapsed().as_millis()
         ),
     )

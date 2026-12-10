@@ -17812,6 +17812,35 @@ pub fn try_moe_prefill_mlx(
     };
     let first: Vec<i32> = groups.iter().map(|g| g.0 as i32).collect();
     let rows: Vec<i32> = groups.iter().map(|g| g.1 as i32).collect();
+    // The experts as their stacked tensors where they lie at one stride inside the mapped file
+    // (zero-copy): every expert's GEMM of a stage then runs as ONE launch. None = a launch per
+    // expert and matrix.
+    let expert: Vec<i32> = groups.iter().map(|g| g.2 as i32).collect();
+    let stacked_ptrs = (|| {
+        let (gs, stride_gu) = mlx_stacked_span(gate)?;
+        let (us, stride_u) = mlx_stacked_span(up)?;
+        let (ds, stride_down) = mlx_stacked_span(down)?;
+        if stride_u != stride_gu {
+            return None;
+        }
+        let mut cache = mlx_cache()?.lock().ok()?;
+        Some((
+            cache.mapped_device_ptr(gs)?,
+            cache.mapped_device_ptr(us)?,
+            cache.mapped_device_ptr(ds)?,
+            stride_gu,
+            stride_down,
+        ))
+    })();
+    let stacked = stacked_ptrs.map(|(g, u, d, stride_gu, stride_down)| mk::MoeStacked {
+        gate: g,
+        up: u,
+        down: d,
+        stride_gu,
+        stride_down,
+        n_exp: gate.len(),
+        expert: &expert,
+    });
     let ran = MLX_ATTN.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return false;
@@ -17880,10 +17909,13 @@ pub fn try_moe_prefill_mlx(
             rows: &rows,
             top_k,
         };
-        // SAFETY: the pointers are the matvec cache's uploads of the experts' weights, in
-        // the formats and shapes checked above, alive until the cache clears (a model
-        // unload); the stream is this thread's context's, whose attention-only block left
-        // the residual and the FFN input; the call waits before returning.
+        // SAFETY: the pointers are the matvec cache's uploads of the experts' weights (the
+        // stacked ones its no-copy wraps of the mapped expert tensors, `gate.len()` experts at
+        // the strides `mlx_stacked_span` measured), in the formats and shapes checked above,
+        // alive until the cache clears (a model unload); the stream is this thread's
+        // context's, whose attention-only block left the residual and the FFN input; the call
+        // copies the routing into its own buffer before returning, and the command buffer it
+        // leaves pending reads only device buffers (settled by the next block or fetch).
         match unsafe {
             mk::moe_prefill_f32(
                 &ctx.stream,
@@ -17894,6 +17926,7 @@ pub fn try_moe_prefill_mlx(
                 sset.as_ref(),
                 shared.and(shared_scale),
                 false,
+                stacked.as_ref(),
             )
         } {
             Ok(r) => r,

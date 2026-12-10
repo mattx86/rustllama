@@ -1528,27 +1528,46 @@ fn route_chunk(
     n_experts: usize,
     top_k: usize,
 ) -> ChunkAssignments {
-    let mut expert_logits = vec![0.0f32; n_experts];
-    let mut picks: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+    use rayon::prelude::*;
+    // Each token's routing is independent (the router matvec + gating + top-k, the
+    // same per-token call as the decode path), so a chunk's tokens are routed across
+    // the pool, a run of tokens a task; the picks are then collected in token order,
+    // so the assignments and the usage counts are what the serial loop produced. It
+    // ran on one core between device launches: a 512-token chunk of a 40-expert
+    // model ~1.2 ms a layer.
+    const ROUTE_RUN: usize = 16;
+    let all_picks: Vec<Vec<(usize, f32)>> = (0..n_tokens.div_ceil(ROUTE_RUN))
+        .into_par_iter()
+        .flat_map_iter(|c| {
+            let mut expert_logits = vec![0.0f32; n_experts];
+            let lo = c * ROUTE_RUN;
+            let hi = (lo + ROUTE_RUN).min(n_tokens);
+            (lo..hi)
+                .map(|t| {
+                    let mut picks: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+                    // D4+M4: per-arch routing policy + routed bias (DeepSeek-V3
+                    // `exp_probs_b`; hybrid GGUFs carry none).
+                    route_topk_into_spec(
+                        &hidden_rows[t * d_model..(t + 1) * d_model],
+                        router,
+                        n_experts,
+                        top_k,
+                        spec,
+                        routed_bias,
+                        &mut expert_logits,
+                        &mut picks,
+                    );
+                    picks
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let mut assignments: Vec<Vec<(usize, f32, usize)>> = vec![Vec::new(); n_experts];
     let mut max_group = 0usize;
     let mut full_picks = true;
-    for t in 0..n_tokens {
-        let hidden = &hidden_rows[t * d_model..(t + 1) * d_model];
-        // D4+M4: per-arch routing policy + routed bias (DeepSeek-V3
-        // `exp_probs_b`; hybrid GGUFs carry none).
-        route_topk_into_spec(
-            hidden,
-            router,
-            n_experts,
-            top_k,
-            spec,
-            routed_bias,
-            &mut expert_logits,
-            &mut picks,
-        );
+    for (t, picks) in all_picks.iter().enumerate() {
         // Same usage learning as the per-token path (tier sidecar ranking).
-        crate::accel::record_routed_usage(&picks);
+        crate::accel::record_routed_usage(picks);
         full_picks &= picks.len() == top_k;
         for (j, (e, w)) in picks.iter().enumerate() {
             assignments[*e].push((t, *w, j));

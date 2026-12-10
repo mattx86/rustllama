@@ -1337,6 +1337,13 @@ extern "C" {
         kd_s: c_int,
         shared_scale: *const f32,
         act: c_int,
+        wg_base: *const c_void,
+        wu_base: *const c_void,
+        wd_base: *const c_void,
+        stride_gu: u64,
+        stride_d: u64,
+        g_exp: *const i32,
+        n_exp: c_int,
     ) -> c_int;
 
     fn rsl_mlx_consume_error_count() -> c_int;
@@ -4335,6 +4342,21 @@ pub struct MoeChunkRouting<'a> {
     pub top_k: usize,
 }
 
+/// The routed experts of a [`moe_prefill_f32`] call as STACKED tensors: `n_exp` experts'
+/// gate / up matrices at `stride_gu` bytes from `gate` / `up` and their downs at
+/// `stride_down` from `down` (registered device pointers, the stacked expert tensors), and
+/// group `g`'s expert `expert[g]`. Given, every expert's GEMM of a stage runs as ONE launch
+/// over all of them; the per-expert pointers stay the fallback.
+pub struct MoeStacked<'a> {
+    pub gate: *const c_void,
+    pub up: *const c_void,
+    pub down: *const c_void,
+    pub stride_gu: u64,
+    pub stride_down: u64,
+    pub n_exp: usize,
+    pub expert: &'a [i32],
+}
+
 /// A MoE layer's routed + shared experts over an `n_tok`-row prefill chunk
 /// (`rsl_mlx_moe_prefill_f32`), after an attention-only [`prefill_block_f32`] call kept the
 /// residual and left the FFN input on the device: ONE command buffer — the rows gathered
@@ -4359,6 +4381,7 @@ pub unsafe fn moe_prefill_f32(
     shared: Option<&MoeSet<'_>>,
     shared_scale: Option<&[f32]>,
     gelu: bool,
+    stacked: Option<&MoeStacked<'_>>,
 ) -> Result<bool, MlxError> {
     let r_rows = n_tok * routing.top_k;
     let groups = routing.first.len();
@@ -4378,6 +4401,8 @@ pub unsafe fn moe_prefill_f32(
         return Ok(false);
     }
     let null = core::ptr::null::<c_void>();
+    // A stacked set that does not name every group's expert is ignored.
+    let stacked = stacked.filter(|st| st.expert.len() == groups && st.n_exp > 0);
     let (sh_ff, wg_s, wu_s, kgu_s, wd_s, kd_s) = match shared {
         Some(s) => (
             s.d_ff as c_int,
@@ -4414,6 +4439,13 @@ pub unsafe fn moe_prefill_f32(
         kd_s,
         shared_scale.map_or(core::ptr::null(), |s| s.as_ptr()),
         gelu as c_int,
+        stacked.map_or(null, |st| st.gate),
+        stacked.map_or(null, |st| st.up),
+        stacked.map_or(null, |st| st.down),
+        stacked.map_or(0, |st| st.stride_gu),
+        stacked.map_or(0, |st| st.stride_down),
+        stacked.map_or(core::ptr::null(), |st| st.expert.as_ptr()),
+        stacked.map_or(0, |st| st.n_exp as c_int),
     );
     // The latch is drained either way; a decline (0) ran nothing.
     let errs = consume_error_count();

@@ -968,44 +968,59 @@ RSL_MLXF_GEMM(rsl_mlxf_gemm_iq4_xs, RSL_MLXF_IQ4_XS)
 #define G6_LDW (G6_BK + 8)   // W tile [64][LDW]
 #define G6_LDX (G6_BN + 8)   // X tile [16][LDX], k-major
 
-template <int F>
-static inline void rsl_gemm64_body(
+// NJ token fragments a simdgroup: a 64-row x 8NJ-token tile (the MoE grouped GEMMs' tails;
+// NJ = 8 is the 64-token kernel). NJ 4 ran as fast as 8 (Q4_K 512x1536 / 1536x512 over 2560
+// tokens: 2.95 / 2.98 vs 2.88 / 2.91 TFLOPS), 3 / 5..7 at 2.6-2.9, 2 at ~2.4, 1 at ~1.5.
+// IDX: the activations are rows xidx[n] of x (the MoE gate / up over the unsorted input: no
+// gathered copy), else rows n0.. . (The MoE down took act(G) * U as it staged its input the
+// same way — no activation pass — and LOST: each 64-row output tile re-reads its input, 24
+// times at d_model 1536, and U doubled those reads; Granite 3.1's down 3.0 -> 3.5 ms a layer.)
+template <int F, int NJ, bool IDX = false>
+static inline void rsl_gemmv_body(
     device const uchar *w, device const float *x, device float *out,
-    int K, int M, int N, uint2 tgp, uint tid, uint sg,
-    threadgroup float *sW, threadgroup float *sX)
+    int K, int M, uint2 tgp, uint tid, uint sg,
+    threadgroup float *sW, threadgroup float *sX, device const int *xidx = nullptr)
 {
+    constexpr int BN = 8 * NJ;
+    constexpr int NX4 = 4 * BN;               // the step's activation float4s
+    constexpr int NC = (NX4 + 127) / 128;     // a thread's share of them
     const int m0 = (int)tgp.x * G6_BM;
-    const int n0 = (int)tgp.y * G6_BN;
+    const int n0 = (int)tgp.y * BN;
     const ulong rb = rsl_gemm_rb<F>(K);
 
-    simdgroup_float8x8 acc[2][8];
+    simdgroup_float8x8 acc[2][NJ];
     for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 8; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int j = 0; j < NJ; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    // Threads 0..63 dequantize row tid's 16 weights a step; every thread loads two of the
-    // step's 64 x 4 activation float4s (token e / 4, columns 4 (e % 4)..). Whole tiles only,
-    // so no row or token is clamped or masked (dropping those selects: +3%).
+    // Threads 0..63 dequantize row tid's 16 weights a step; the threads load the step's
+    // BN x 4 activation float4s (token e / 4, columns 4 (e % 4)..). Whole tiles only, so no
+    // row or token is clamped or masked (dropping those selects: +3%).
     const bool deq = tid < 64;
     device const uchar *wrow = w + (ulong)(m0 + (int)tid) * rb;
-    int xt[2], xp[2];
-    device const float *xrow[2];
-    for (int c = 0; c < 2; ++c) {
+    int xt[NC], xp[NC];
+    bool xa[NC];
+    device const float *xrow[NC];
+    for (int c = 0; c < NC; ++c) {
         const int e = (int)tid + 128 * c;
-        xt[c] = e >> 2;
-        xp[c] = (e & 3) * 4;
-        xrow[c] = x + (ulong)(n0 + xt[c]) * (ulong)K;
+        xa[c] = (NX4 % 128) == 0 || e < NX4;
+        const int ee = xa[c] ? e : 0;
+        xt[c] = ee >> 2;
+        xp[c] = (ee & 3) * 4;
+        const ulong row = IDX ? (ulong)xidx[n0 + xt[c]] : (ulong)(n0 + xt[c]);
+        xrow[c] = x + row * (ulong)K;
     }
     float wv[16];
-    float4 xv[2];
+    float4 xv[NC];
     if (deq) rsl_deq16<F>(wrow, 0, wv);
-    for (int c = 0; c < 2; ++c) xv[c] = *(device const float4 *)(xrow[c] + xp[c]);
+    for (int c = 0; c < NC; ++c) xv[c] = *(device const float4 *)(xrow[c] + xp[c]);
 
     for (int k0 = 0; k0 < K; k0 += G6_BK) {
         if (deq) {
             threadgroup float *dst = sW + (int)tid * G6_LDW;
             for (int j = 0; j < 16; ++j) dst[j] = wv[j];
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < NC; ++c) {
+            if (!xa[c]) continue;
             const float4 v = xv[c];
             threadgroup float *d = sX + xp[c] * G6_LDX + xt[c];
             d[0] = v.x;
@@ -1016,16 +1031,16 @@ static inline void rsl_gemm64_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (k0 + G6_BK < K) {
             if (deq) rsl_deq16<F>(wrow, k0 + G6_BK, wv);
-            for (int c = 0; c < 2; ++c)
+            for (int c = 0; c < NC; ++c)
                 xv[c] = *(device const float4 *)(xrow[c] + k0 + G6_BK + xp[c]);
         }
         for (int kk = 0; kk < G6_BK; kk += 8) {
-            simdgroup_float8x8 a[2], b[8];
+            simdgroup_float8x8 a[2], b[NJ];
             for (int i = 0; i < 2; ++i)
                 simdgroup_load(a[i], sW + ((int)sg * 16 + i * 8) * G6_LDW + kk, G6_LDW);
-            for (int j = 0; j < 8; ++j) simdgroup_load(b[j], sX + kk * G6_LDX + j * 8, G6_LDX);
+            for (int j = 0; j < NJ; ++j) simdgroup_load(b[j], sX + kk * G6_LDX + j * 8, G6_LDX);
             for (int i = 0; i < 2; ++i)
-                for (int j = 0; j < 8; ++j)
+                for (int j = 0; j < NJ; ++j)
                     simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1038,7 +1053,7 @@ static inline void rsl_gemm64_body(
     // M4 though it never ran. The MMA order matters as much: each a fragment over 8
     // consecutive MMAs (i outer) ran pure MMAs at 3.8 TFLOPS, the same 16 with j outer at 0.7.
     for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < NJ; ++j) {
             const int m = m0 + (int)sg * 16 + i * 8;
             const int n = n0 + j * 8;
             simdgroup_store(acc[i][j], out + (ulong)n * (ulong)M + (ulong)m, (ulong)M,
@@ -1060,7 +1075,7 @@ kernel void NAME(                                                               
 {                                                                                      \
     threadgroup float sW[G6_BM * G6_LDW];                                              \
     threadgroup float sX[G6_BK * G6_LDX];                                              \
-    rsl_gemm64_body<F>(w, x, out, K, M, N, tgp, tid, sg, sW, sX);                      \
+    rsl_gemmv_body<F, 8>(w, x, out, K, M, tgp, tid, sg, sW, sX);                       \
 }
 
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q4_k, RSL_MLXF_Q4_K)
@@ -1075,3 +1090,63 @@ RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q5_k, RSL_MLXF_Q5_K)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q3_k, RSL_MLXF_Q3_K)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q2_k, RSL_MLXF_Q2_K)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq4_xs, RSL_MLXF_IQ4_XS)
+
+// ---------------------------------------------------------------------------------
+// A MoE prefill's routed experts, every expert in a few dispatches (rsl_mlx_moe_prefill_f32's
+// grouped path). The chunk's (token, pick) rows are sorted by expert and each expert's run
+// padded to a multiple of 8 rows (a pad row a copy of a real one, its output never read);
+// tab[y] = (expert e, the tile's first padded row, 8NJ, 0) is one tile of them.
+// rsl_mlxf_gemmg<NJ>_*: 64 x 8NJ tiles — an expert's run is its whole 64-token tiles and one of
+// the rest's width, every tile whole. Expert e's matrix is w_z + e * stride (the stacked expert
+// tensor, bound once); grid z picks one of two matrices of one shape (gate, up).
+// rsl_mlxf_gemmg<NJ>_* (gate / up) read the UNSORTED input's rows idx[r] (the padded sort's
+// row -> token: no gathered copy); rsl_mlxf_gemmgs<NJ>_* (down) the sorted rows themselves.
+// Each expert's GEMM had been its own launch — at Granite 3.1's 512 x 1536, 8 or 16
+// threadgroups, never enough to fill the GPU (a 100-row expert ran at 0.4-0.8 TFLOPS alone) —
+// its tail on the 32-token kernel (2.5 TFLOPS) with up to 31 of its 32 tokens masked.
+// ---------------------------------------------------------------------------------
+#define RSL_MLXF_GEMMGV(NAME, F, NJ, IDX)                                              \
+kernel void NAME(                                                                      \
+    device const uchar *w0  [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *o0  [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    device const int4 *tab  [[buffer(5)]],                                             \
+    device const uchar *w1  [[buffer(6)]],                                             \
+    device       float *o1  [[buffer(7)]],                                             \
+    constant ulong &stride  [[buffer(8)]],                                             \
+    device const int *idx   [[buffer(9)]],                                             \
+    uint3 tgp               [[threadgroup_position_in_grid]],                          \
+    uint tid                [[thread_index_in_threadgroup]],                           \
+    uint sg                 [[simdgroup_index_in_threadgroup]])                        \
+{                                                                                      \
+    threadgroup float sW[G6_BM * G6_LDW];                                              \
+    threadgroup float sX[G6_BK * G6_LDX];                                              \
+    const int4 t = tab[tgp.y];                                                         \
+    device const uchar *w = (tgp.z != 0 ? w1 : w0) + (ulong)t.x * stride;              \
+    device float *o = (tgp.z != 0 ? o1 : o0) + (ulong)t.y * (ulong)M;                  \
+    rsl_gemmv_body<F, NJ, IDX>(w, IDX ? x : x + (ulong)t.y * (ulong)K, o, K, M,        \
+                               uint2(tgp.x, 0), tid, sg, sW, sX, idx + t.y);           \
+}
+#define RSL_MLXF_GEMMG_NJ(SUF, F, NJ)                                                  \
+    RSL_MLXF_GEMMGV(rsl_mlxf_gemmg##NJ##_##SUF, F, NJ, true)                           \
+    RSL_MLXF_GEMMGV(rsl_mlxf_gemmgs##NJ##_##SUF, F, NJ, false)
+#define RSL_MLXF_GEMMG_SET(SUF, F)                                                     \
+    RSL_MLXF_GEMMG_NJ(SUF, F, 1) RSL_MLXF_GEMMG_NJ(SUF, F, 2)                          \
+    RSL_MLXF_GEMMG_NJ(SUF, F, 3) RSL_MLXF_GEMMG_NJ(SUF, F, 4)                          \
+    RSL_MLXF_GEMMG_NJ(SUF, F, 5) RSL_MLXF_GEMMG_NJ(SUF, F, 6)                          \
+    RSL_MLXF_GEMMG_NJ(SUF, F, 7) RSL_MLXF_GEMMG_NJ(SUF, F, 8)
+
+RSL_MLXF_GEMMG_SET(q4_k, RSL_MLXF_Q4_K)
+RSL_MLXF_GEMMG_SET(q6_k, RSL_MLXF_Q6_K)
+RSL_MLXF_GEMMG_SET(q8_0, RSL_MLXF_Q8_0)
+RSL_MLXF_GEMMG_SET(q4_0, RSL_MLXF_Q4_0)
+RSL_MLXF_GEMMG_SET(q5_0, RSL_MLXF_Q5_0)
+RSL_MLXF_GEMMG_SET(q5_1, RSL_MLXF_Q5_1)
+RSL_MLXF_GEMMG_SET(q4_1, RSL_MLXF_Q4_1)
+RSL_MLXF_GEMMG_SET(iq4_nl, RSL_MLXF_IQ4_NL)
+RSL_MLXF_GEMMG_SET(q5_k, RSL_MLXF_Q5_K)
+RSL_MLXF_GEMMG_SET(q3_k, RSL_MLXF_Q3_K)
+RSL_MLXF_GEMMG_SET(q2_k, RSL_MLXF_Q2_K)
+RSL_MLXF_GEMMG_SET(iq4_xs, RSL_MLXF_IQ4_XS)

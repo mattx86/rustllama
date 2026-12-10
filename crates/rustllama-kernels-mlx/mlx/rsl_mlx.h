@@ -491,15 +491,22 @@ int rsl_mlx_prefill_block_fetch_ffn_in(rsl_mlx_stream *s, float *out, long n_ele
  * residual an attention-only prefill block kept: rows sorted by expert (perm: sorted row ->
  * token; group i = rows g_first[i] .. + g_rows[i] with weights wg[i] / wu[i] / wd[i];
  * combine[t * top_k + j] = token t's pick j's sorted row, wts its weight), the shared expert
- * (sh_d_ff > 0) gated per token by shared_scale (null = 1). One command buffer. 1 = ran,
- * 0 = declined (nothing run), -1 = the GPU failed (the residual is lost). */
+ * (sh_d_ff > 0) gated per token by shared_scale (null = 1). One command buffer. Where the
+ * routed experts are also given STACKED (wg_base / wu_base / wd_base: n_exp experts at
+ * stride_gu / stride_d bytes; g_exp[i] group i's expert; null = not stacked), every expert's
+ * GEMM of a stage runs as one launch per tile width. The command buffer is committed, not
+ * waited: the next prefill block or fetch on the stream settles it. 1 = committed, 0 =
+ * declined (nothing run), -1 = the GPU failed (the residual is lost). */
 int rsl_mlx_moe_prefill_f32(rsl_mlx_stream *s, int n_tok, int d_model, int d_ff, int top_k,
                             const int *perm, const int *combine, const float *wts,
                             int n_groups, const int *g_first, const int *g_rows,
                             const void *const *wg, const void *const *wu, int kgu,
                             const void *const *wd, int kd, int sh_d_ff, const void *wg_s,
                             const void *wu_s, int kgu_s, const void *wd_s, int kd_s,
-                            const float *shared_scale, int act);
+                            const float *shared_scale, int act, const void *wg_base,
+                            const void *wu_base, const void *wd_base,
+                            unsigned long long stride_gu, unsigned long long stride_d,
+                            const int *g_exp, int n_exp);
 
 /* Consume + reset this thread's kernel error latch (mirrors the CUDA/SYCL
  * crates' per-thread error tracking so the Rust wrapper can fall back to
