@@ -1,15 +1,20 @@
-//! Packed prefill GEMM for the K-quants, IQ4_XS and IQ3_S on aarch64 (`sdot`): the twin of the
-//! x86 [`pack`](self) module (`pack.rs`), for the same reason — the row kernels decode every
-//! weight block once per tile of [`NT_MAX`] tokens; here a row block is decoded ONCE per
-//! GEMM into a panel the token loop only loads from.
+//! Packed prefill GEMM for the K-quants, IQ4_XS, IQ3_S and the IQ grid formats (IQ3_XXS,
+//! IQ2_XXS / XS / S, IQ1_S / M) on aarch64 (`sdot`): the twin of the x86 [`pack`](self) module
+//! (`pack.rs`), for the same reason — the row kernels decode every weight block once per tile
+//! of [`NT_MAX`] tokens; here a row block is decoded ONCE per GEMM into a panel the token loop
+//! only loads from. The IQ grid formats' row kernels gathered four or eight grid entries and
+//! their sign vectors per 32 weights for every 4-token tile: Qwen3-4B IQ3_XXS's prefill on an
+//! M4 ran at half llama.cpp's. Their decode is the row kernels' (`neon::iq_grid_group` /
+//! `iq1_group`), signed codes with a per-16 (or per-32) scale, so they take the K-quant
+//! panels as they are.
 //!
 //! The panel is laid out for `sdot` BY ELEMENT (`sdot acc.4s, w.16b, x.4b[i]`): register k
 //! of a 16-code chunk holds codes 4k..4k+3 of rows 0, 1, 2, 3, so one instruction against a
 //! 4-code group of the activation adds a row's 4 products into its own int32 lane — four
 //! `sdot`s cover 16 codes of four rows, the activation load is shared by the rows, and each
 //! row's per-16 scale is one `mla` of the chunk's sums (`vmlaq_s32`). `sdot` is signed x
-//! signed, so Q3_K's −4, Q6_K's −32, the IQ4 codebook and IQ3_S's signed grid values go
-//! straight into the int8 codes;
+//! signed, so Q3_K's −4, Q6_K's −32, the IQ4 codebook and the IQ formats' signed grid values
+//! go straight into the int8 codes;
 //! only the minimums (Q2_K, Q4_K, Q5_K) remain a per-16 term against the activation's
 //! 16-code sums, in units of −dmin.
 //!
@@ -38,9 +43,10 @@
 //! `Q8Act::sp`). Qwen3-0.6B Q8_0's prefill on an M4 spent ~80% of its samples in the row
 //! kernel.
 
+use super::neon::{iq1_group, iq1_head, iq_grid_bb_fold, iq_grid_group};
 use super::{
     e8m0_half, iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, row_tile, Fmt, Q8Act,
-    L_MXG, L_NL, L_Q41, L_Q50, L_Q51, NT_MAX,
+    IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, L_MXG, L_NL, L_Q41, L_Q50, L_Q51, NT_MAX,
 };
 use std::arch::aarch64::*;
 use std::arch::asm;
@@ -89,7 +95,19 @@ fn pack_on() -> bool {
 pub(super) fn packs(fmt: Fmt) -> bool {
     (matches!(
         fmt,
-        Fmt::Q2K | Fmt::Q3K | Fmt::Q4K | Fmt::Q5K | Fmt::Q6K | Fmt::IQ4XS | Fmt::IQ3S
+        Fmt::Q2K
+            | Fmt::Q3K
+            | Fmt::Q4K
+            | Fmt::Q5K
+            | Fmt::Q6K
+            | Fmt::IQ4XS
+            | Fmt::IQ3S
+            | Fmt::IQ3XXS
+            | Fmt::IQ2XXS
+            | Fmt::IQ2XS
+            | Fmt::IQ2S
+            | Fmt::IQ1S
+            | Fmt::IQ1M
     ) || (l32(fmt) && i8mm()))
         && pack_on()
 }
@@ -409,6 +427,53 @@ unsafe fn decode(fmt: Fmt, blk: *const u8) -> Sb {
                     sc[2 * ib + 1] = s;
                 }
                 d = f16(blk);
+                dm = 0.0;
+            }
+            Fmt::IQ3XXS | Fmt::IQ2XXS | Fmt::IQ2XS | Fmt::IQ2S => {
+                // the row kernel's group decode (`neon::iq_grid_group`): signed grid values,
+                // each 16's scale 2·ls + 1 (IQ2_XXS / IQ3_XXS: one per 32); value d·s·w with
+                // d the f16 times 1/8 (IQ3_XXS 1/4) — no bias
+                let f = match fmt {
+                    Fmt::IQ3XXS => IQ_3XXS,
+                    Fmt::IQ2XXS => IQ_2XXS,
+                    Fmt::IQ2XS => IQ_2XS,
+                    _ => IQ_2S,
+                };
+                for ib in 0..8 {
+                    let (w0, w1, s0, s1) = match f {
+                        IQ_3XXS => iq_grid_group::<IQ_3XXS>(blk, ib),
+                        IQ_2XXS => iq_grid_group::<IQ_2XXS>(blk, ib),
+                        IQ_2XS => iq_grid_group::<IQ_2XS>(blk, ib),
+                        _ => iq_grid_group::<IQ_2S>(blk, ib),
+                    };
+                    u[2 * ib] = vreinterpretq_u8_s8(w0);
+                    u[2 * ib + 1] = vreinterpretq_u8_s8(w1);
+                    sc[2 * ib] = s0;
+                    sc[2 * ib + 1] = s1;
+                }
+                d = f16(blk) * iq_grid_bb_fold(f).1;
+                dm = 0.0;
+            }
+            Fmt::IQ1S | Fmt::IQ1M => {
+                // `neon::iq1_group`: each grid entry as 8g ± 1 (odd, |.| <= 9), the 1/8 in d
+                let m = fmt == Fmt::IQ1M;
+                let (dd, sw) = if m {
+                    iq1_head::<true>(blk)
+                } else {
+                    iq1_head::<false>(blk)
+                };
+                for ib in 0..8 {
+                    let (w0, w1, s0, s1) = if m {
+                        iq1_group::<true>(blk, ib, &sw)
+                    } else {
+                        iq1_group::<false>(blk, ib, &sw)
+                    };
+                    u[2 * ib] = vreinterpretq_u8_s8(w0);
+                    u[2 * ib + 1] = vreinterpretq_u8_s8(w1);
+                    sc[2 * ib] = s0;
+                    sc[2 * ib + 1] = s1;
+                }
+                d = dd;
                 dm = 0.0;
             }
             _ => unreachable!("packs() gates the formats"),

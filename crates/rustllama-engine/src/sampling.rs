@@ -26,7 +26,71 @@ pub fn argmax(logits: &[f32]) -> u32 {
             return unsafe { argmax_avx2(logits) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if logits.len() >= 16 {
+        return argmax_neon(logits);
+    }
     argmax_scalar(logits)
+}
+
+/// [`argmax_scalar`] in NEON (baseline on aarch64): four independent 4-lane (max, index)
+/// states, 16 values a step, then the 16 lanes reduced to the largest value at its lowest
+/// index — the scalar loop's first-seen tie-break exactly. Scalar it was ~1.8% of a CPU
+/// decode token on an M4 (Qwen3-0.6B, 151936 logits).
+#[cfg(target_arch = "aarch64")]
+fn argmax_neon(logits: &[f32]) -> u32 {
+    use std::arch::aarch64::*;
+    let n = logits.len();
+    let n16 = n & !15;
+    let ptr = logits.as_ptr();
+    // SAFETY: NEON is part of the aarch64 baseline; every load is inside `logits[..n16]`.
+    let (mut best_v, mut best_i) = unsafe {
+        let mut mv = [vdupq_n_f32(f32::NEG_INFINITY); 4];
+        let mut iv = [vdupq_n_u32(0); 4];
+        let lane: [u32; 4] = [0, 1, 2, 3];
+        let mut cnt = [vdupq_n_u32(0); 4];
+        for (j, c) in cnt.iter_mut().enumerate() {
+            *c = vaddq_u32(vld1q_u32(lane.as_ptr()), vdupq_n_u32(4 * j as u32));
+        }
+        let step = vdupq_n_u32(16);
+        let mut p = 0usize;
+        while p < n16 {
+            for j in 0..4 {
+                let v = vld1q_f32(ptr.add(p + 4 * j));
+                let m = vcgtq_f32(v, mv[j]);
+                mv[j] = vbslq_f32(m, v, mv[j]);
+                iv[j] = vbslq_u32(m, cnt[j], iv[j]);
+                cnt[j] = vaddq_u32(cnt[j], step);
+            }
+            p += 16;
+        }
+        let mut best_v = f32::NEG_INFINITY;
+        let mut best_i = u32::MAX;
+        for j in 0..4 {
+            let mut vs = [0f32; 4];
+            let mut is = [0u32; 4];
+            vst1q_f32(vs.as_mut_ptr(), mv[j]);
+            vst1q_u32(is.as_mut_ptr(), iv[j]);
+            for l in 0..4 {
+                if vs[l] > best_v || (vs[l] == best_v && is[l] < best_i) {
+                    best_v = vs[l];
+                    best_i = is[l];
+                }
+            }
+        }
+        (best_v, best_i)
+    };
+    if best_v == f32::NEG_INFINITY {
+        // nothing above -inf in the SIMD part: the scalar loop's answer there is index 0
+        best_i = 0;
+    }
+    for (i, &v) in logits.iter().enumerate().skip(n16) {
+        if v > best_v {
+            best_v = v;
+            best_i = i as u32;
+        }
+    }
+    best_i
 }
 
 fn argmax_scalar(logits: &[f32]) -> u32 {
@@ -76,8 +140,9 @@ unsafe fn argmax_avx2(logits: &[f32]) -> u32 {
     let mut best_v = f32::NEG_INFINITY;
     let mut best_i = 0i32;
     for lane in 0..8 {
-        // Strict `>` keeps the lowest-index tie behavior.
-        if max_arr[lane] > best_v {
+        // A lane keeps its first maximum; across lanes an equal value wins at a lower
+        // index (lane order is not index order: lane 5 may hold index 13, lane 3 index 803).
+        if max_arr[lane] > best_v || (max_arr[lane] == best_v && idx_arr[lane] < best_i) {
             best_v = max_arr[lane];
             best_i = idx_arr[lane];
         }
@@ -126,7 +191,7 @@ unsafe fn argmax_avx512f(logits: &[f32]) -> u32 {
     let mut best_v = f32::NEG_INFINITY;
     let mut best_i = 0i32;
     for lane in 0..16 {
-        if max_arr[lane] > best_v {
+        if max_arr[lane] > best_v || (max_arr[lane] == best_v && idx_arr[lane] < best_i) {
             best_v = max_arr[lane];
             best_i = idx_arr[lane];
         }
@@ -2195,6 +2260,15 @@ mod tests {
         // Explicit tie-break test: every value identical → idx 0.
         let flat = vec![1.5f32; 1024];
         assert_eq!(argmax(&flat), 0, "argmax tie-break must return idx 0");
+        // A tie between two SIMD lanes whose order is not their indices' order.
+        let mut t = vec![0.0f32; 1024];
+        t[803] = 2.0;
+        t[13] = 2.0;
+        assert_eq!(
+            argmax(&t),
+            13,
+            "argmax tie across lanes must return the lower index"
+        );
     }
 
     /// Serialize the GPU-kernel parity tests. The dev iGPU (Iris Xe) is

@@ -579,7 +579,7 @@ unsafe fn iq4xs_scales(blk: *const u8) -> [i16; 8] {
     }
 }
 
-/// The 32-weight formats [`x86::row_l32`] / `neon::row_l32` take (a const parameter).
+/// The 32-weight formats [`x86::row_l32`] / `neon::row_b32` take (a const parameter).
 const L_Q41: u8 = 0;
 const L_Q50: u8 = 1;
 const L_Q51: u8 = 2;
@@ -1751,6 +1751,151 @@ mod x86 {
         }
     }
 
+    /// Group `ib` (32 weights) of an IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS super-block at `blk`
+    /// ([`row_iq_grid`]'s layout notes): the grid entries' unsigned magnitudes in element
+    /// order (one gather) and the ±1 sign bytes (a gather of [`KSIGN_PM1`], or IQ2_S's sign
+    /// byte's bits compared). The row kernel moves the signs onto the activation, the packed
+    /// GEMM's decode (`pack`) onto the weights.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    pub(super) unsafe fn iq_grid_gs<const F: u8>(blk: *const u8, ib: usize) -> (__m256i, __m256i) {
+        unsafe {
+            let sgn = KSIGN_PM1.as_ptr() as *const i64;
+            let ssh = _mm_setr_epi32(0, 7, 14, 21);
+            let m7 = _mm_set1_epi32(127);
+            match F {
+                IQ_2XXS => {
+                    let q = blk.add(2 + 8 * ib);
+                    let aux = rd32(q.add(4));
+                    let gi = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(q) as i32));
+                    let si = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), ssh), m7);
+                    (
+                        _mm256_i32gather_epi64::<8>(
+                            rustllama_gguf::dequant::IQ2XXS_GRID.as_ptr() as *const i64,
+                            gi,
+                        ),
+                        _mm256_i32gather_epi64::<8>(sgn, si),
+                    )
+                }
+                IQ_2XS => {
+                    let q =
+                        _mm_cvtepu16_epi32(_mm_loadl_epi64(blk.add(2 + 8 * ib) as *const __m128i));
+                    (
+                        _mm256_i32gather_epi64::<8>(
+                            rustllama_gguf::dequant::IQ2XS_GRID.as_ptr() as *const i64,
+                            _mm_and_si128(q, _mm_set1_epi32(511)),
+                        ),
+                        _mm256_i32gather_epi64::<8>(sgn, _mm_srli_epi32::<9>(q)),
+                    )
+                }
+                IQ_2S => {
+                    let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(blk.add(2 + 4 * ib)) as i32));
+                    let qh = _mm_set1_epi32(*blk.add(66 + ib) as i32);
+                    let gi = _mm_or_si128(
+                        lo,
+                        _mm_and_si128(
+                            _mm_sllv_epi32(qh, _mm_setr_epi32(8, 6, 4, 2)),
+                            _mm_set1_epi32(0x300),
+                        ),
+                    );
+                    // byte i of the 32 takes sign byte i / 8 (each 128-bit lane holds all four),
+                    // bit i % 8
+                    let sshuf = _mm256_set_epi64x(
+                        0x0303_0303_0303_0303,
+                        0x0202_0202_0202_0202,
+                        0x0101_0101_0101_0101,
+                        0,
+                    );
+                    let sbit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                    let sw = _mm256_set1_epi32(rd32(blk.add(34 + 4 * ib)) as i32);
+                    let neg = _mm256_cmpeq_epi8(
+                        _mm256_and_si256(_mm256_shuffle_epi8(sw, sshuf), sbit),
+                        sbit,
+                    );
+                    (
+                        _mm256_i32gather_epi64::<8>(
+                            rustllama_gguf::dequant::IQ2S_GRID.as_ptr() as *const i64,
+                            gi,
+                        ),
+                        _mm256_or_si256(neg, _mm256_set1_epi8(1)),
+                    )
+                }
+                _ => {
+                    let gi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        blk.add(2 + 8 * ib) as *const __m128i
+                    ));
+                    let aux = rd32(blk.add(66 + 4 * ib));
+                    let si = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), ssh), m7);
+                    (
+                        _mm256_i32gather_epi32::<4>(
+                            rustllama_gguf::dequant::IQ3XXS_GRID.as_ptr() as *const i32,
+                            gi,
+                        ),
+                        _mm256_i32gather_epi64::<8>(sgn, si),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Group `ib` of an IQ1_S super-block (50 bytes, [`row_iq1_s`]'s notes) as signed
+    /// `8g ± 1` bytes in element order.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    pub(super) unsafe fn iq1s_w(blk: *const u8, ib: usize) -> __m256i {
+        unsafe {
+            let grid = rustllama_gguf::iq1_grid::IQ1S_GRID.as_ptr() as *const i64;
+            let qh = rd16(blk.add(34 + 2 * ib)) as u32;
+            let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(blk.add(2 + 4 * ib)) as i32));
+            let hb = _mm_and_si128(
+                _mm_srlv_epi32(_mm_set1_epi32(qh as i32), _mm_setr_epi32(0, 3, 6, 9)),
+                _mm_set1_epi32(7),
+            );
+            let g = _mm256_i32gather_epi64::<8>(grid, _mm_or_si128(lo, _mm_slli_epi32::<8>(hb)));
+            let dl = if qh & 0x8000 != 0 { -1i8 } else { 1 };
+            _mm256_add_epi8(
+                _mm256_sign_epi8(_mm256_set1_epi8(8), g),
+                _mm256_set1_epi8(dl),
+            )
+        }
+    }
+
+    /// Group `ib` of an IQ1_M super-block (56 bytes, [`row_iq1_m`]'s notes) as signed
+    /// `8g ± 1` bytes in element order (a delta per 8 weights).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    pub(super) unsafe fn iq1m_w(blk: *const u8, ib: usize) -> __m256i {
+        unsafe {
+            let grid = rustllama_gguf::iq1_grid::IQ1S_GRID.as_ptr() as *const i64;
+            // byte i (8-weight group l = i / 8) takes qh byte l / 2, its bit 3 + 4(l % 2)
+            let dshuf = _mm256_set_epi64x(0x0101_0101_0101_0101, 0x0101_0101_0101_0101, 0, 0);
+            let dbit = _mm256_set_epi64x(
+                0x8080_8080_8080_8080u64 as i64,
+                0x0808_0808_0808_0808,
+                0x8080_8080_8080_8080u64 as i64,
+                0x0808_0808_0808_0808,
+            );
+            let qh = rd16(blk.add(32 + 2 * ib)) as u32;
+            let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(blk.add(4 * ib)) as i32));
+            let hb = _mm_and_si128(
+                _mm_srlv_epi32(_mm_set1_epi32(qh as i32), _mm_setr_epi32(0, 4, 8, 12)),
+                _mm_set1_epi32(7),
+            );
+            let g = _mm256_i32gather_epi64::<8>(grid, _mm_or_si128(lo, _mm_slli_epi32::<8>(hb)));
+            let neg = _mm256_cmpeq_epi8(
+                _mm256_and_si256(
+                    _mm256_shuffle_epi8(_mm256_set1_epi16(qh as i16), dshuf),
+                    dbit,
+                ),
+                dbit,
+            );
+            _mm256_add_epi8(
+                _mm256_sign_epi8(_mm256_set1_epi8(8), g),
+                _mm256_or_si256(neg, _mm256_set1_epi8(1)),
+            )
+        }
+    }
+
     /// One row × NT tokens of a codebook format whose 32-weight groups are four 8-byte grid
     /// entries of unsigned magnitudes and a sign per weight — IQ2_XXS (66-byte super-blocks:
     /// f16 d, then per group a word of four 8-bit grid indices and a word of four 7-bit sign
@@ -1779,21 +1924,6 @@ mod x86 {
                 IQ_2S => (82, 0.125),
                 _ => (98, 0.25),
             };
-            let sgn = KSIGN_PM1.as_ptr() as *const i64;
-            let ssh = _mm_setr_epi32(0, 7, 14, 21);
-            let m7 = _mm_set1_epi32(127);
-            let m511 = _mm_set1_epi32(511);
-            let m300 = _mm_set1_epi32(0x300);
-            let hsh = _mm_setr_epi32(8, 6, 4, 2);
-            // byte i of the 32 takes sign byte i / 8 (each 128-bit lane holds all four), bit i % 8
-            let sshuf = _mm256_set_epi64x(
-                0x0303_0303_0303_0303,
-                0x0202_0202_0202_0202,
-                0x0101_0101_0101_0101,
-                0,
-            );
-            let sbit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-            let one = _mm256_set1_epi8(1);
             let mut acc = [_mm256_setzero_ps(); NT];
             for sb in 0..nsb {
                 let blk = row.add(sb * bb);
@@ -1805,71 +1935,15 @@ mod x86 {
                 };
                 let mut ai = [_mm256_setzero_si256(); NT];
                 for ib in 0..opaque::<NT>(8) {
-                    let (g, sg, scv) = match F {
+                    let (g, sg) = iq_grid_gs::<F>(blk, ib);
+                    let scv = match F {
                         IQ_2XXS => {
-                            let q = blk.add(2 + 8 * ib);
-                            let aux = rd32(q.add(4));
-                            let gi = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(q) as i32));
-                            let si =
-                                _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), ssh), m7);
-                            (
-                                _mm256_i32gather_epi64::<8>(
-                                    rustllama_gguf::dequant::IQ2XXS_GRID.as_ptr() as *const i64,
-                                    gi,
-                                ),
-                                _mm256_i32gather_epi64::<8>(sgn, si),
-                                _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16),
-                            )
+                            _mm256_set1_epi16((2 * (rd32(blk.add(6 + 8 * ib)) >> 28) + 1) as i16)
                         }
-                        IQ_2XS => {
-                            let q = _mm_cvtepu16_epi32(_mm_loadl_epi64(
-                                blk.add(2 + 8 * ib) as *const __m128i
-                            ));
-                            (
-                                _mm256_i32gather_epi64::<8>(
-                                    rustllama_gguf::dequant::IQ2XS_GRID.as_ptr() as *const i64,
-                                    _mm_and_si128(q, m511),
-                                ),
-                                _mm256_i32gather_epi64::<8>(sgn, _mm_srli_epi32::<9>(q)),
-                                scale_pair(eo, ib),
-                            )
+                        IQ_3XXS => {
+                            _mm256_set1_epi16((2 * (rd32(blk.add(66 + 4 * ib)) >> 28) + 1) as i16)
                         }
-                        IQ_2S => {
-                            let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(
-                                rd32(blk.add(2 + 4 * ib)) as i32,
-                            ));
-                            let qh = _mm_set1_epi32(*blk.add(66 + ib) as i32);
-                            let gi = _mm_or_si128(lo, _mm_and_si128(_mm_sllv_epi32(qh, hsh), m300));
-                            let sw = _mm256_set1_epi32(rd32(blk.add(34 + 4 * ib)) as i32);
-                            let neg = _mm256_cmpeq_epi8(
-                                _mm256_and_si256(_mm256_shuffle_epi8(sw, sshuf), sbit),
-                                sbit,
-                            );
-                            (
-                                _mm256_i32gather_epi64::<8>(
-                                    rustllama_gguf::dequant::IQ2S_GRID.as_ptr() as *const i64,
-                                    gi,
-                                ),
-                                _mm256_or_si256(neg, one),
-                                scale_pair(eo, ib),
-                            )
-                        }
-                        _ => {
-                            let gi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                                blk.add(2 + 8 * ib) as *const __m128i
-                            ));
-                            let aux = rd32(blk.add(66 + 4 * ib));
-                            let si =
-                                _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(aux as i32), ssh), m7);
-                            (
-                                _mm256_i32gather_epi32::<4>(
-                                    rustllama_gguf::dequant::IQ3XXS_GRID.as_ptr() as *const i32,
-                                    gi,
-                                ),
-                                _mm256_i32gather_epi64::<8>(sgn, si),
-                                _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16),
-                            )
-                        }
+                        _ => scale_pair(eo, ib),
                     };
                     for (t, at) in ai.iter_mut().enumerate() {
                         let ap = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * ib);
@@ -1906,10 +1980,6 @@ mod x86 {
         unsafe {
             let k = a.k;
             let nsb = k / 256;
-            let grid = rustllama_gguf::iq1_grid::IQ1S_GRID.as_ptr() as *const i64;
-            let hsh = _mm_setr_epi32(0, 3, 6, 9);
-            let m3b = _mm_set1_epi32(7);
-            let eight = _mm256_set1_epi8(8);
             let mut acc = [_mm256_setzero_ps(); NT];
             for sb in 0..nsb {
                 let blk = row.add(sb * 50);
@@ -1917,12 +1987,7 @@ mod x86 {
                 let mut ai = [_mm256_setzero_si256(); NT];
                 for ib in 0..opaque::<NT>(8) {
                     let qh = rd16(blk.add(34 + 2 * ib)) as u32;
-                    let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(blk.add(2 + 4 * ib)) as i32));
-                    let hb = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(qh as i32), hsh), m3b);
-                    let gi = _mm_or_si128(lo, _mm_slli_epi32::<8>(hb));
-                    let g = _mm256_i32gather_epi64::<8>(grid, gi);
-                    let dl = if qh & 0x8000 != 0 { -1i8 } else { 1 };
-                    let w = _mm256_add_epi8(_mm256_sign_epi8(eight, g), _mm256_set1_epi8(dl));
+                    let w = iq1s_w(blk, ib);
                     let uw = _mm256_abs_epi8(w);
                     let scv = _mm256_set1_epi16((2 * ((qh >> 12) & 7) + 1) as i16);
                     for (t, at) in ai.iter_mut().enumerate() {
@@ -1960,19 +2025,6 @@ mod x86 {
         unsafe {
             let k = a.k;
             let nsb = k / 256;
-            let grid = rustllama_gguf::iq1_grid::IQ1S_GRID.as_ptr() as *const i64;
-            let hsh = _mm_setr_epi32(0, 4, 8, 12);
-            let m3b = _mm_set1_epi32(7);
-            let eight = _mm256_set1_epi8(8);
-            let one = _mm256_set1_epi8(1);
-            // byte i (8-weight group l = i / 8) takes qh byte l / 2, its bit 3 + 4(l % 2)
-            let dshuf = _mm256_set_epi64x(0x0101_0101_0101_0101, 0x0101_0101_0101_0101, 0, 0);
-            let dbit = _mm256_set_epi64x(
-                0x8080_8080_8080_8080u64 as i64,
-                0x0808_0808_0808_0808,
-                0x8080_8080_8080_8080u64 as i64,
-                0x0808_0808_0808_0808,
-            );
             let mut acc = [_mm256_setzero_ps(); NT];
             for sb in 0..nsb {
                 let blk = row.add(sb * 56);
@@ -1994,21 +2046,7 @@ mod x86 {
                 let eo = scales_even_odd::<true>(_mm_loadu_si128(s8.as_ptr() as *const __m128i));
                 let mut ai = [_mm256_setzero_si256(); NT];
                 for ib in 0..opaque::<NT>(8) {
-                    let qh = rd16(blk.add(32 + 2 * ib)) as u32;
-                    let lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(rd32(blk.add(4 * ib)) as i32));
-                    let hb = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(qh as i32), hsh), m3b);
-                    let g = _mm256_i32gather_epi64::<8>(
-                        grid,
-                        _mm_or_si128(lo, _mm_slli_epi32::<8>(hb)),
-                    );
-                    let neg = _mm256_cmpeq_epi8(
-                        _mm256_and_si256(
-                            _mm256_shuffle_epi8(_mm256_set1_epi16(qh as i16), dshuf),
-                            dbit,
-                        ),
-                        dbit,
-                    );
-                    let w = _mm256_add_epi8(_mm256_sign_epi8(eight, g), _mm256_or_si256(neg, one));
+                    let w = iq1m_w(blk, ib);
                     let uw = _mm256_abs_epi8(w);
                     let scv = scale_pair(eo, ib);
                     for (t, at) in ai.iter_mut().enumerate() {
@@ -2505,7 +2543,7 @@ mod neon {
     use super::{
         e8m0_half, iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, Fmt, Q8Act,
         E4M3_F32, FP4_MX, FP4_NV, FP4_NVG, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1, L_MXG, L_NL,
-        L_Q41, L_Q50, L_Q51, QK,
+        L_Q40, L_Q41, L_Q50, L_Q51, L_Q80, QK,
     };
     use std::arch::aarch64::*;
     use std::arch::asm;
@@ -2602,76 +2640,162 @@ mod neon {
         }
     }
 
-    /// One row × NT tokens of Q8_0 (34-byte blocks: f16 d, 32 × i8).
-    #[target_feature(enable = "neon,dotprod")]
-    #[inline]
-    unsafe fn row_q8_0<const NT: usize>(row: *const u8, a: &Q8Act, t0: usize) -> [f32; NT] {
+    /// The 32 fifth bits of a Q5_0 / Q5_1 block (`qh`, bit j = element j) as two byte
+    /// vectors to `vtst` against `0x8040_2010_0804_0201`: bytes 0, 1 of `qh` each repeated 8
+    /// times (elements 0..15), then bytes 2, 3 (16..31). One move into a vector register and
+    /// two table lookups — four `dup`s from general registers cost Q5_0 ~15% a block.
+    #[inline(always)]
+    unsafe fn qh_spread(qh: u32) -> (uint8x16_t, uint8x16_t) {
+        const LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+        const HI: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
         unsafe {
-            let k = a.k;
-            let nb = k / QK;
-            let mut acc = [vdupq_n_f32(0.0); NT];
-            for b in 0..nb {
-                let blk = row.add(b * 34);
-                let dw = f16_bits(rd16(blk));
-                let w0 = vld1q_s8(blk.add(2) as *const i8);
-                let w1 = vld1q_s8(blk.add(18) as *const i8);
-                for t in 0..NT {
-                    let tt = t0 + t;
-                    let ap = a.qs.as_ptr().add(tt * k + b * QK);
-                    let p = sdot!(vdupq_n_s32(0), w0, vld1q_s8(ap));
-                    let p = sdot!(p, w1, vld1q_s8(ap.add(16)));
-                    let s = dw * *a.d.get_unchecked(tt * nb + b);
-                    acc[t] = vfmaq_n_f32(acc[t], vcvtq_f32_s32(p), s);
-                }
-            }
-            let mut r = [0f32; NT];
-            for t in 0..NT {
-                r[t] = vaddvq_f32(acc[t]);
-            }
-            r
+            let v = vreinterpretq_u8_u32(vdupq_n_u32(qh));
+            (
+                vqtbl1q_u8(v, vld1q_u8(LO.as_ptr())),
+                vqtbl1q_u8(v, vld1q_u8(HI.as_ptr())),
+            )
         }
     }
 
-    /// One row × NT tokens of Q4_0 (18-byte blocks: f16 d, 16 bytes of nibbles — low nibbles
-    /// elements 0..15, high 16..31; value = d·(q − 8)): the −8 goes into the signed codes.
-    #[target_feature(enable = "neon,dotprod")]
-    #[inline]
-    unsafe fn row_q4_0<const NT: usize>(row: *const u8, a: &Q8Act, t0: usize) -> [f32; NT] {
+    /// Four f16 bit patterns -> f32 (`fcvtl`: base Armv8 NEON, no FP16 extension).
+    #[inline(always)]
+    unsafe fn f16x4_f32(h: uint16x4_t) -> float32x4_t {
+        let r: float32x4_t;
         unsafe {
-            let k = a.k;
-            let nb = k / QK;
-            let m4 = vdupq_n_u8(0x0F);
-            let v8 = vdupq_n_s8(8);
-            let mut acc = [vdupq_n_f32(0.0); NT];
-            for b in 0..nb {
-                let blk = row.add(b * 18);
-                let dw = f16_bits(rd16(blk));
-                let q = vld1q_u8(blk.add(2));
-                let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m4)), v8);
-                let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)), v8);
-                for t in 0..NT {
-                    let tt = t0 + t;
-                    let ap = a.qs.as_ptr().add(tt * k + b * QK);
-                    let p = sdot!(vdupq_n_s32(0), lo, vld1q_s8(ap));
-                    let p = sdot!(p, hi, vld1q_s8(ap.add(16)));
-                    let s = dw * *a.d.get_unchecked(tt * nb + b);
-                    acc[t] = vfmaq_n_f32(acc[t], vcvtq_f32_s32(p), s);
-                }
-            }
-            let mut r = [0f32; NT];
-            for t in 0..NT {
-                r[t] = vaddvq_f32(acc[t]);
-            }
-            r
+            asm!(
+                "fcvtl {o:v}.4s, {i:v}.4h",
+                i = in(vreg) h,
+                o = lateout(vreg) r,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r
+    }
+
+    /// The f16 at byte `off` of each of the four blocks, as f32.
+    #[inline(always)]
+    unsafe fn f16_at4(p: &[*const u8; 4], off: usize) -> float32x4_t {
+        unsafe {
+            let mut h = vdup_n_u16(0);
+            h = vset_lane_u16::<0>(rd16(p[0].add(off)), h);
+            h = vset_lane_u16::<1>(rd16(p[1].add(off)), h);
+            h = vset_lane_u16::<2>(rd16(p[2].add(off)), h);
+            h = vset_lane_u16::<3>(rd16(p[3].add(off)), h);
+            f16x4_f32(h)
         }
     }
 
-    /// One row × NT tokens of Q4_1 / Q5_0 / Q5_1 / IQ4_NL / type-39 MXFP4 (the x86 kernel's
-    /// layout notes apply): the fifth bits tested out of qh (`cmtst`), Q5_0's −16 into the
-    /// signed codes, IQ4_NL's / MXFP4's codes through one table lookup, a minimum one scalar FMA a block and token.
+    /// The 32-weight formats' constant vectors (built once a call).
+    struct B32c {
+        m4: uint8x16_t,
+        m10: uint8x16_t,
+        v8: int8x16_t,
+        v16: int8x16_t,
+        bitm: uint8x16_t,
+        lut: int8x16_t,
+    }
+
+    #[inline(always)]
+    unsafe fn b32c<const F: u8>() -> B32c {
+        unsafe {
+            B32c {
+                m4: vdupq_n_u8(0x0F),
+                m10: vdupq_n_u8(0x10),
+                v8: vdupq_n_s8(8),
+                v16: vdupq_n_s8(16),
+                bitm: vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201)),
+                lut: vld1q_s8(if F == L_MXG {
+                    crate::mxfp::E2M1_X2_I8.as_ptr()
+                } else {
+                    crate::KVALUES_IQ4XS.as_ptr()
+                }),
+            }
+        }
+    }
+
+    /// One block's 32 signed codes of a 32-weight format (`F`, an `L_*` layout — the x86
+    /// kernels' layout notes apply): Q8_0's bytes as they are; the nibbles, the fifth bits
+    /// tested out of qh (`cmtst`), Q4_0's −8 / Q5_0's −16 into the codes, IQ4_NL's / MXFP4's
+    /// codebook one table lookup; Q4_1 / Q5_1 unsigned (their minimum is a term of its own).
+    #[inline(always)]
+    unsafe fn b32_codes<const F: u8>(blk: *const u8, c: &B32c) -> [int8x16_t; 2] {
+        unsafe {
+            if F == L_Q80 {
+                return [
+                    vld1q_s8(blk.add(2) as *const i8),
+                    vld1q_s8(blk.add(18) as *const i8),
+                ];
+            }
+            let qo = l32_layout(F).1;
+            let q = vld1q_u8(blk.add(qo));
+            let mut lo = vandq_u8(q, c.m4);
+            let mut hi = vshrq_n_u8::<4>(q);
+            if F == L_Q50 || F == L_Q51 {
+                let (hl, hh) = qh_spread(rd32(blk.add(qo - 4)));
+                lo = vorrq_u8(lo, vandq_u8(vtstq_u8(hl, c.bitm), c.m10));
+                hi = vorrq_u8(hi, vandq_u8(vtstq_u8(hh, c.bitm), c.m10));
+            }
+            if F == L_NL || F == L_MXG {
+                [vqtbl1q_s8(c.lut, lo), vqtbl1q_s8(c.lut, hi)]
+            } else if F == L_Q50 {
+                [
+                    vsubq_s8(vreinterpretq_s8_u8(lo), c.v16),
+                    vsubq_s8(vreinterpretq_s8_u8(hi), c.v16),
+                ]
+            } else if F == L_Q40 {
+                [
+                    vsubq_s8(vreinterpretq_s8_u8(lo), c.v8),
+                    vsubq_s8(vreinterpretq_s8_u8(hi), c.v8),
+                ]
+            } else {
+                [vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi)]
+            }
+        }
+    }
+
+    /// A block's weight scale (MXFP4: the E8M0 byte, halved for the doubled codebook).
+    #[inline(always)]
+    unsafe fn b32_scale<const F: u8>(blk: *const u8) -> f32 {
+        unsafe {
+            if F == L_MXG {
+                e8m0_half(*blk)
+            } else {
+                f16_bits(rd16(blk))
+            }
+        }
+    }
+
+    /// The scales of the blocks at `p` as one vector.
+    #[inline(always)]
+    unsafe fn b32_scale4<const F: u8>(p: &[*const u8; 4]) -> float32x4_t {
+        unsafe {
+            if F == L_MXG {
+                let e = [
+                    e8m0_half(*p[0]),
+                    e8m0_half(*p[1]),
+                    e8m0_half(*p[2]),
+                    e8m0_half(*p[3]),
+                ];
+                vld1q_f32(e.as_ptr())
+            } else {
+                f16_at4(p, 0)
+            }
+        }
+    }
+
+    /// One row × NT tokens of a 32-weight format (`F`: an `L_*` layout — Q8_0, Q4_0, Q4_1,
+    /// Q5_0, Q5_1, IQ4_NL, type-39 MXFP4), FOUR BLOCKS a step: their integer dots summed whole
+    /// (exact) into one vector by pairwise adds, the four weight scales loaded into one and
+    /// widened by one `fcvtl`, the activation's four scales one load — one int-to-float,
+    /// multiply and FMA a token for 128 weights (Q4_1 / Q5_1: one more for the minimums).
+    /// A block at a time that was, every 32 weights, a scalar scale load, its move into a
+    /// vector register and convert, an int-to-float and an FMA: one M4 P-core, 2560 x 2560
+    /// from cache, Q8_0 ran 15.6 G weights/s — 16.5 GB/s, compute-bound on every core in a
+    /// decode. The row stays one sequential stream (see [`rows4_ok`]). Blocks past the last
+    /// whole four go one at a time.
     #[target_feature(enable = "neon,dotprod")]
     #[inline]
-    unsafe fn row_l32<const NT: usize, const F: u8>(
+    unsafe fn row_b32<const NT: usize, const F: u8>(
         row: *const u8,
         a: &Q8Act,
         t0: usize,
@@ -2679,67 +2803,78 @@ mod neon {
         unsafe {
             let k = a.k;
             let nb = k / QK;
-            let (bb, qo) = l32_layout(F);
-            let five = F == L_Q50 || F == L_Q51;
+            let bb = l32_layout(F).0;
             let has_min = F == L_Q41 || F == L_Q51;
-            let m4 = vdupq_n_u8(0x0F);
-            let m10 = vdupq_n_u8(0x10);
-            let v16 = vdupq_n_s8(16);
-            let bitm = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-            let lut = vld1q_s8(if F == L_MXG {
-                crate::mxfp::E2M1_X2_I8.as_ptr()
-            } else {
-                crate::KVALUES_IQ4XS.as_ptr()
-            });
+            let c = b32c::<F>();
             let mut acc = [vdupq_n_f32(0.0); NT];
-            let mut accm = [0f32; NT];
-            for b in 0..nb {
-                let blk = row.add(b * bb);
-                let dw = if F == L_MXG {
-                    e8m0_half(*blk)
+            let mut accm = [vdupq_n_f32(0.0); NT];
+            let nb4 = nb / 4 * 4;
+            let mut b = 0;
+            while b < nb4 {
+                let p = [
+                    row.add(b * bb),
+                    row.add((b + 1) * bb),
+                    row.add((b + 2) * bb),
+                    row.add((b + 3) * bb),
+                ];
+                let dw = b32_scale4::<F>(&p);
+                let mn = if has_min {
+                    f16_at4(&p, 2)
                 } else {
-                    f16_bits(rd16(blk))
+                    vdupq_n_f32(0.0)
                 };
-                let q = vld1q_u8(blk.add(qo));
-                let mut lo = vandq_u8(q, m4);
-                let mut hi = vshrq_n_u8::<4>(q);
-                if five {
-                    let qh = rd32(blk.add(qo - 4));
-                    let hl = vcombine_u8(vdup_n_u8(qh as u8), vdup_n_u8((qh >> 8) as u8));
-                    let hh = vcombine_u8(vdup_n_u8((qh >> 16) as u8), vdup_n_u8((qh >> 24) as u8));
-                    lo = vorrq_u8(lo, vandq_u8(vtstq_u8(hl, bitm), m10));
-                    hi = vorrq_u8(hi, vandq_u8(vtstq_u8(hh, bitm), m10));
+                let w = [
+                    b32_codes::<F>(p[0], &c),
+                    b32_codes::<F>(p[1], &c),
+                    b32_codes::<F>(p[2], &c),
+                    b32_codes::<F>(p[3], &c),
+                ];
+                for t in 0..NT {
+                    let tt = t0 + t;
+                    let ap = a.qs.as_ptr().add(tt * k + b * QK);
+                    let mut s = [vdupq_n_s32(0); 4];
+                    for (j, (sj, wj)) in s.iter_mut().zip(&w).enumerate() {
+                        let x = ap.add(32 * j);
+                        *sj = sdot!(
+                            sdot!(vdupq_n_s32(0), wj[0], vld1q_s8(x)),
+                            wj[1],
+                            vld1q_s8(x.add(16))
+                        );
+                    }
+                    let tot = vpaddq_s32(vpaddq_s32(s[0], s[1]), vpaddq_s32(s[2], s[3]));
+                    let da = vld1q_f32(a.d.as_ptr().add(tt * nb + b));
+                    acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(tot), vmulq_f32(dw, da));
+                    if has_min {
+                        let ds = vld1q_f32(a.ds.as_ptr().add(tt * nb + b));
+                        accm[t] = vfmaq_f32(accm[t], mn, ds);
+                    }
                 }
-                let (wl, wh) = if F == L_NL || F == L_MXG {
-                    (vqtbl1q_s8(lut, lo), vqtbl1q_s8(lut, hi))
-                } else if F == L_Q50 {
-                    (
-                        vsubq_s8(vreinterpretq_s8_u8(lo), v16),
-                        vsubq_s8(vreinterpretq_s8_u8(hi), v16),
-                    )
-                } else {
-                    (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
-                };
+                b += 4;
+            }
+            let mut r = [0f32; NT];
+            for t in 0..NT {
+                r[t] = vaddvq_f32(vaddq_f32(acc[t], accm[t]));
+            }
+            while b < nb {
+                let blk = row.add(b * bb);
+                let dw = b32_scale::<F>(blk);
                 let mn = if has_min {
                     f16_bits(rd16(blk.add(2)))
                 } else {
                     0.0
                 };
+                let w = b32_codes::<F>(blk, &c);
                 for t in 0..NT {
                     let tt = t0 + t;
                     let ap = a.qs.as_ptr().add(tt * k + b * QK);
-                    let p = sdot!(vdupq_n_s32(0), wl, vld1q_s8(ap));
-                    let p = sdot!(p, wh, vld1q_s8(ap.add(16)));
-                    let s = dw * *a.d.get_unchecked(tt * nb + b);
-                    acc[t] = vfmaq_n_f32(acc[t], vcvtq_f32_s32(p), s);
+                    let p = sdot!(vdupq_n_s32(0), w[0], vld1q_s8(ap));
+                    let p = sdot!(p, w[1], vld1q_s8(ap.add(16)));
+                    r[t] += vaddvq_s32(p) as f32 * (dw * *a.d.get_unchecked(tt * nb + b));
                     if has_min {
-                        accm[t] += mn * *a.ds.get_unchecked(tt * nb + b);
+                        r[t] += mn * *a.ds.get_unchecked(tt * nb + b);
                     }
                 }
-            }
-            let mut r = [0f32; NT];
-            for t in 0..NT {
-                r[t] = vaddvq_f32(acc[t]) + accm[t];
+                b += 1;
             }
             r
         }
@@ -3033,10 +3168,106 @@ mod neon {
         }
     }
 
-    /// One row × NT tokens of IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS (the x86 `row_iq_grid`'s
-    /// layout notes apply): each 8-weight group's grid entry looked up, its signs applied as
-    /// ±1 bytes ([`KSIGN_PM1`], `mul`) or IQ2_S's sign byte's mask (`(w ^ m) − m`), two `sdot`s
-    /// a 32 — or one a 16 where the scale is per 16 — the scale times the sum in integer.
+    /// The super-block bytes of IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS ([`IQ_2XXS`]..) and the
+    /// float factor on its f16 `d` (the grid values' 1/8; IQ3_XXS 1/4).
+    #[inline(always)]
+    pub(super) fn iq_grid_bb_fold(f: u8) -> (usize, f32) {
+        match f {
+            IQ_2XXS => (66, 0.125),
+            IQ_2XS => (74, 0.125),
+            IQ_2S => (82, 0.125),
+            _ => (98, 0.25),
+        }
+    }
+
+    /// Group `ib` (32 weights) of an IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS super-block at `blk`,
+    /// signed (the x86 `row_iq_grid`'s layout notes apply): each 8-weight group's grid entry
+    /// looked up, its signs applied as ±1 bytes ([`KSIGN_PM1`], `mul`) or IQ2_S's sign
+    /// byte's mask (`(w ^ m) − m`); elements 0..15 and 16..31, and their scales `2·ls + 1`
+    /// (the same value twice where the format scales per 32). The row kernel and the packed
+    /// GEMM's decode (`pack_neon`) both read a group through it.
+    #[inline(always)]
+    pub(super) unsafe fn iq_grid_group<const F: u8>(
+        blk: *const u8,
+        ib: usize,
+    ) -> (int8x16_t, int8x16_t, i32, i32) {
+        unsafe {
+            let pm = |i: u32| vld1_s8(KSIGN_PM1.as_ptr().add(i as usize) as *const i8);
+            let (w, s0, s1) = match F {
+                IQ_2XXS | IQ_3XXS => {
+                    let (aux, gw) = if F == IQ_2XXS {
+                        let q = blk.add(2 + 8 * ib);
+                        let g = rustllama_gguf::dequant::IQ2XXS_GRID.as_ptr();
+                        let mut gw = [0u64; 4];
+                        for (l, v) in gw.iter_mut().enumerate() {
+                            *v = *g.add(*q.add(l) as usize);
+                        }
+                        (rd32(q.add(4)), gw)
+                    } else {
+                        let q = blk.add(2 + 8 * ib);
+                        let g = rustllama_gguf::dequant::IQ3XXS_GRID.as_ptr();
+                        let mut gw = [0u64; 4];
+                        for (l, v) in gw.iter_mut().enumerate() {
+                            *v = *g.add(*q.add(2 * l) as usize) as u64
+                                | (*g.add(*q.add(2 * l + 1) as usize) as u64) << 32;
+                        }
+                        (rd32(blk.add(66 + 4 * ib)), gw)
+                    };
+                    let mut w = [vdup_n_s8(0); 4];
+                    for (l, v) in w.iter_mut().enumerate() {
+                        *v = vmul_s8(
+                            vreinterpret_s8_u64(vcreate_u64(gw[l])),
+                            pm((aux >> (7 * l)) & 127),
+                        );
+                    }
+                    let s = 2 * (aux >> 28) as i32 + 1;
+                    (w, s, s)
+                }
+                IQ_2XS => {
+                    let q = blk.add(2 + 8 * ib);
+                    let g = rustllama_gguf::dequant::IQ2XS_GRID.as_ptr();
+                    let mut w = [vdup_n_s8(0); 4];
+                    for (l, v) in w.iter_mut().enumerate() {
+                        let c = rd16(q.add(2 * l)) as u32;
+                        *v = vmul_s8(
+                            vreinterpret_s8_u64(vcreate_u64(*g.add((c & 511) as usize))),
+                            pm(c >> 9),
+                        );
+                    }
+                    let sc = *blk.add(66 + ib) as i32;
+                    (w, 2 * (sc & 0xF) + 1, 2 * (sc >> 4) + 1)
+                }
+                _ => {
+                    let g = rustllama_gguf::dequant::IQ2S_GRID.as_ptr();
+                    let qh = *blk.add(66 + ib) as usize;
+                    // the four sign bytes spread by one table lookup each half (four `dup`s
+                    // from general registers before)
+                    let sbit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+                    let (hl, hh) = qh_spread(rd32(blk.add(34 + 4 * ib)));
+                    let (ml, mh) = (vtstq_u8(hl, sbit), vtstq_u8(hh, sbit));
+                    let mut w = [vdup_n_s8(0); 4];
+                    for (l, v) in w.iter_mut().enumerate() {
+                        let idx = *blk.add(2 + 4 * ib + l) as usize | ((qh << (8 - 2 * l)) & 0x300);
+                        let m = vreinterpret_s8_u8(match l {
+                            0 => vget_low_u8(ml),
+                            1 => vget_high_u8(ml),
+                            2 => vget_low_u8(mh),
+                            _ => vget_high_u8(mh),
+                        });
+                        let mag = vreinterpret_s8_u64(vcreate_u64(*g.add(idx)));
+                        *v = vsub_s8(veor_s8(mag, m), m);
+                    }
+                    let sc = *blk.add(74 + ib) as i32;
+                    (w, 2 * (sc & 0xF) + 1, 2 * (sc >> 4) + 1)
+                }
+            };
+            (vcombine_s8(w[0], w[1]), vcombine_s8(w[2], w[3]), s0, s1)
+        }
+    }
+
+    /// One row × NT tokens of IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS: each group through
+    /// [`iq_grid_group`], two `sdot`s a 32 — or one a 16 where the scale is per 16 — the
+    /// scale times the sum in integer.
     #[target_feature(enable = "neon,dotprod")]
     #[inline]
     unsafe fn row_iq_grid<const NT: usize, const F: u8>(
@@ -3047,87 +3278,14 @@ mod neon {
         unsafe {
             let k = a.k;
             let nsb = k / 256;
-            let (bb, fold) = match F {
-                IQ_2XXS => (66, 0.125f32),
-                IQ_2XS => (74, 0.125),
-                IQ_2S => (82, 0.125),
-                _ => (98, 0.25),
-            };
-            let sbit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-            let pm = |i: u32| vld1_s8(KSIGN_PM1.as_ptr().add(i as usize) as *const i8);
+            let (bb, fold) = iq_grid_bb_fold(F);
             let mut acc = [vdupq_n_f32(0.0); NT];
             for sb in 0..nsb {
                 let blk = row.add(sb * bb);
                 let d = f16_bits(rd16(blk)) * fold;
                 let mut ai = [vdupq_n_s32(0); NT];
                 for ib in 0..8 {
-                    // the group's four 8-weight pieces (signed), its scale(s): one for all 32,
-                    // or the first 16's and the last 16's
-                    let (w, s0, s1) = match F {
-                        IQ_2XXS | IQ_3XXS => {
-                            let (aux, gw) = if F == IQ_2XXS {
-                                let q = blk.add(2 + 8 * ib);
-                                let g = rustllama_gguf::dequant::IQ2XXS_GRID.as_ptr();
-                                let mut gw = [0u64; 4];
-                                for (l, v) in gw.iter_mut().enumerate() {
-                                    *v = *g.add(*q.add(l) as usize);
-                                }
-                                (rd32(q.add(4)), gw)
-                            } else {
-                                let q = blk.add(2 + 8 * ib);
-                                let g = rustllama_gguf::dequant::IQ3XXS_GRID.as_ptr();
-                                let mut gw = [0u64; 4];
-                                for (l, v) in gw.iter_mut().enumerate() {
-                                    *v = *g.add(*q.add(2 * l) as usize) as u64
-                                        | (*g.add(*q.add(2 * l + 1) as usize) as u64) << 32;
-                                }
-                                (rd32(blk.add(66 + 4 * ib)), gw)
-                            };
-                            let mut w = [vdup_n_s8(0); 4];
-                            for (l, v) in w.iter_mut().enumerate() {
-                                *v = vmul_s8(
-                                    vreinterpret_s8_u64(vcreate_u64(gw[l])),
-                                    pm((aux >> (7 * l)) & 127),
-                                );
-                            }
-                            let s = 2 * (aux >> 28) as i32 + 1;
-                            (w, s, s)
-                        }
-                        IQ_2XS => {
-                            let q = blk.add(2 + 8 * ib);
-                            let g = rustllama_gguf::dequant::IQ2XS_GRID.as_ptr();
-                            let mut w = [vdup_n_s8(0); 4];
-                            for (l, v) in w.iter_mut().enumerate() {
-                                let c = rd16(q.add(2 * l)) as u32;
-                                *v = vmul_s8(
-                                    vreinterpret_s8_u64(vcreate_u64(*g.add((c & 511) as usize))),
-                                    pm(c >> 9),
-                                );
-                            }
-                            let sc = *blk.add(66 + ib) as i32;
-                            (w, 2 * (sc & 0xF) + 1, 2 * (sc >> 4) + 1)
-                        }
-                        _ => {
-                            let g = rustllama_gguf::dequant::IQ2S_GRID.as_ptr();
-                            let qh = *blk.add(66 + ib) as usize;
-                            let sg = blk.add(34 + 4 * ib);
-                            let mut w = [vdup_n_s8(0); 4];
-                            for (l, v) in w.iter_mut().enumerate() {
-                                let idx = *blk.add(2 + 4 * ib + l) as usize
-                                    | ((qh << (8 - 2 * l)) & 0x300);
-                                let m = vreinterpret_s8_u8(vtst_u8(
-                                    vdup_n_u8(*sg.add(l)),
-                                    vget_low_u8(sbit),
-                                ));
-                                let mag = vreinterpret_s8_u64(vcreate_u64(*g.add(idx)));
-                                *v = vsub_s8(veor_s8(mag, m), m);
-                            }
-                            let sc = *blk.add(74 + ib) as i32;
-                            (w, 2 * (sc & 0xF) + 1, 2 * (sc >> 4) + 1)
-                        }
-                    };
-                    let w0 = vcombine_s8(w[0], w[1]);
-                    let w1 = vcombine_s8(w[2], w[3]);
+                    let (w0, w1, s0, s1) = iq_grid_group::<F>(blk, ib);
                     for (t, at) in ai.iter_mut().enumerate() {
                         let ap = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * ib);
                         if s0 == s1 {
@@ -3154,10 +3312,74 @@ mod neon {
         }
     }
 
-    /// One row × NT tokens of IQ1_S / IQ1_M (the x86 kernels' layout notes apply): each
-    /// 8-weight group's grid entry (−1 / 0 / +1) as `8g ± 1` (a shift and an add of its
-    /// delta), two `sdot`s a 32 (IQ1_M: one a 16, its per-16 scales), the 1/8 in the float
-    /// scale.
+    /// An IQ1_S (50 bytes) / IQ1_M (56, `M`) super-block's float scale — its f16 `d` (IQ1_M:
+    /// assembled from the top nibbles of its four scale words) times the codes' 1/8 — and
+    /// IQ1_M's scale words.
+    #[inline(always)]
+    pub(super) unsafe fn iq1_head<const M: bool>(blk: *const u8) -> (f32, [u16; 4]) {
+        unsafe {
+            if M {
+                let sw = [
+                    rd16(blk.add(48)),
+                    rd16(blk.add(50)),
+                    rd16(blk.add(52)),
+                    rd16(blk.add(54)),
+                ];
+                let d_bits = (sw[0] >> 12)
+                    | ((sw[1] >> 8) & 0x00F0)
+                    | ((sw[2] >> 4) & 0x0F00)
+                    | (sw[3] & 0xF000);
+                (f16_bits(d_bits) * 0.125, sw)
+            } else {
+                (f16_bits(rd16(blk)) * 0.125, [0u16; 4])
+            }
+        }
+    }
+
+    /// Group `ib` (32 weights) of an IQ1_S / IQ1_M super-block (the x86 kernels' layout notes
+    /// apply): each 8-weight group's grid entry (−1 / 0 / +1) as `8g ± 1` (a shift and an add
+    /// of its delta); elements 0..15 and 16..31, and their scales `2·s + 1` (IQ1_S: one per
+    /// 32). Shared by [`row_iq1`] and the packed GEMM's decode (`pack_neon`).
+    #[inline(always)]
+    pub(super) unsafe fn iq1_group<const M: bool>(
+        blk: *const u8,
+        ib: usize,
+        sw: &[u16; 4],
+    ) -> (int8x16_t, int8x16_t, i32, i32) {
+        unsafe {
+            let grid = rustllama_gguf::iq1_grid::IQ1S_GRID.as_ptr();
+            let mut w = [vdup_n_s8(0); 4];
+            let (s0, s1);
+            if M {
+                let qh = rd16(blk.add(32 + 2 * ib)) as u32;
+                for (l, v) in w.iter_mut().enumerate() {
+                    let h = (qh >> (4 * l)) & 0xF;
+                    let idx = *blk.add(4 * ib + l) as usize | ((h & 7) as usize) << 8;
+                    let g = vreinterpret_s8_u64(vcreate_u64(*grid.add(idx)));
+                    let dl = if h & 8 != 0 { -1 } else { 1 };
+                    *v = vadd_s8(vshl_n_s8::<3>(g), vdup_n_s8(dl));
+                }
+                let word = sw[ib / 2] as i32 >> (6 * (ib % 2));
+                s0 = 2 * (word & 7) + 1;
+                s1 = 2 * ((word >> 3) & 7) + 1;
+            } else {
+                let qh = rd16(blk.add(34 + 2 * ib)) as u32;
+                let dl = if qh & 0x8000 != 0 { -1 } else { 1 };
+                for (l, v) in w.iter_mut().enumerate() {
+                    let idx =
+                        *blk.add(2 + 4 * ib + l) as usize | (((qh >> (3 * l)) & 7) as usize) << 8;
+                    let g = vreinterpret_s8_u64(vcreate_u64(*grid.add(idx)));
+                    *v = vadd_s8(vshl_n_s8::<3>(g), vdup_n_s8(dl));
+                }
+                s0 = 2 * ((qh >> 12) & 7) as i32 + 1;
+                s1 = s0;
+            }
+            (vcombine_s8(w[0], w[1]), vcombine_s8(w[2], w[3]), s0, s1)
+        }
+    }
+
+    /// One row × NT tokens of IQ1_S / IQ1_M: each group through [`iq1_group`], two `sdot`s a
+    /// 32 (IQ1_M: one a 16, its per-16 scales), the 1/8 in the float scale.
     #[target_feature(enable = "neon,dotprod")]
     #[inline]
     unsafe fn row_iq1<const NT: usize, const M: bool>(
@@ -3168,57 +3390,14 @@ mod neon {
         unsafe {
             let k = a.k;
             let nsb = k / 256;
-            let grid = rustllama_gguf::iq1_grid::IQ1S_GRID.as_ptr();
+            let bb = if M { 56 } else { 50 };
             let mut acc = [vdupq_n_f32(0.0); NT];
             for sb in 0..nsb {
-                let (blk, d, sw) = if M {
-                    let blk = row.add(sb * 56);
-                    let sw = [
-                        rd16(blk.add(48)),
-                        rd16(blk.add(50)),
-                        rd16(blk.add(52)),
-                        rd16(blk.add(54)),
-                    ];
-                    let d_bits = (sw[0] >> 12)
-                        | ((sw[1] >> 8) & 0x00F0)
-                        | ((sw[2] >> 4) & 0x0F00)
-                        | (sw[3] & 0xF000);
-                    (blk, f16_bits(d_bits), sw)
-                } else {
-                    let blk = row.add(sb * 50);
-                    (blk, f16_bits(rd16(blk)), [0u16; 4])
-                };
-                let d = d * 0.125;
+                let blk = row.add(sb * bb);
+                let (d, sw) = iq1_head::<M>(blk);
                 let mut ai = [vdupq_n_s32(0); NT];
                 for ib in 0..8 {
-                    let mut w = [vdup_n_s8(0); 4];
-                    let (s0, s1);
-                    if M {
-                        let qh = rd16(blk.add(32 + 2 * ib)) as u32;
-                        for (l, v) in w.iter_mut().enumerate() {
-                            let h = (qh >> (4 * l)) & 0xF;
-                            let idx = *blk.add(4 * ib + l) as usize | ((h & 7) as usize) << 8;
-                            let g = vreinterpret_s8_u64(vcreate_u64(*grid.add(idx)));
-                            let dl = if h & 8 != 0 { -1 } else { 1 };
-                            *v = vadd_s8(vshl_n_s8::<3>(g), vdup_n_s8(dl));
-                        }
-                        let word = sw[ib / 2] as i32 >> (6 * (ib % 2));
-                        s0 = 2 * (word & 7) + 1;
-                        s1 = 2 * ((word >> 3) & 7) + 1;
-                    } else {
-                        let qh = rd16(blk.add(34 + 2 * ib)) as u32;
-                        let dl = if qh & 0x8000 != 0 { -1 } else { 1 };
-                        for (l, v) in w.iter_mut().enumerate() {
-                            let idx = *blk.add(2 + 4 * ib + l) as usize
-                                | (((qh >> (3 * l)) & 7) as usize) << 8;
-                            let g = vreinterpret_s8_u64(vcreate_u64(*grid.add(idx)));
-                            *v = vadd_s8(vshl_n_s8::<3>(g), vdup_n_s8(dl));
-                        }
-                        s0 = 2 * ((qh >> 12) & 7) as i32 + 1;
-                        s1 = s0;
-                    }
-                    let w0 = vcombine_s8(w[0], w[1]);
-                    let w1 = vcombine_s8(w[2], w[3]);
+                    let (w0, w1, s0, s1) = iq1_group::<M>(blk, ib, &sw);
                     for (t, at) in ai.iter_mut().enumerate() {
                         let ap = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * ib);
                         let p0 = sdot!(vdupq_n_s32(0), w0, vld1q_s8(ap));
@@ -3390,25 +3569,23 @@ mod neon {
                 for ib in 0..8 {
                     let qs = blk.add(2 + 8 * ib);
                     let qh = *blk.add(66 + ib) as usize;
-                    let mut gw = [0u32; 8];
-                    for (j, g) in gw.iter_mut().enumerate() {
-                        *g = *grid.add(*qs.add(j) as usize | ((qh << (8 - j)) & 0x100));
-                    }
-                    let sg = blk.add(74 + 4 * ib);
-                    let m0 = vtstq_u8(vcombine_u8(vdup_n_u8(*sg), vdup_n_u8(*sg.add(1))), sbit);
-                    let m1 = vtstq_u8(
-                        vcombine_u8(vdup_n_u8(*sg.add(2)), vdup_n_u8(*sg.add(3))),
-                        sbit,
-                    );
-                    let (m0, m1) = (vreinterpretq_s8_u8(m0), vreinterpretq_s8_u8(m1));
-                    let w0 = vsubq_s8(
-                        veorq_s8(vreinterpretq_s8_u32(vld1q_u32(gw.as_ptr())), m0),
-                        m0,
-                    );
-                    let w1 = vsubq_s8(
-                        veorq_s8(vreinterpretq_s8_u32(vld1q_u32(gw.as_ptr().add(4))), m1),
-                        m1,
-                    );
+                    // the eight grid words straight into vector lanes (`ld1 {v.s}[i]`): through
+                    // a stack array, eight scalar stores and two vector loads of them, every
+                    // 32 weights waited on store forwarding (cold, M4, 10 threads: 25.6 GB/s)
+                    let g = |j: usize| grid.add(*qs.add(j) as usize | ((qh << (8 - j)) & 0x100));
+                    let mut v0 = vld1q_dup_u32(g(0));
+                    v0 = vld1q_lane_u32::<1>(g(1), v0);
+                    v0 = vld1q_lane_u32::<2>(g(2), v0);
+                    v0 = vld1q_lane_u32::<3>(g(3), v0);
+                    let mut v1 = vld1q_dup_u32(g(4));
+                    v1 = vld1q_lane_u32::<1>(g(5), v1);
+                    v1 = vld1q_lane_u32::<2>(g(6), v1);
+                    v1 = vld1q_lane_u32::<3>(g(7), v1);
+                    let (hl, hh) = qh_spread(rd32(blk.add(74 + 4 * ib)));
+                    let m0 = vreinterpretq_s8_u8(vtstq_u8(hl, sbit));
+                    let m1 = vreinterpretq_s8_u8(vtstq_u8(hh, sbit));
+                    let w0 = vsubq_s8(veorq_s8(vreinterpretq_s8_u32(v0), m0), m0);
+                    let w1 = vsubq_s8(veorq_s8(vreinterpretq_s8_u32(v1), m1), m1);
                     let s = 1 + 2 * ((*blk.add(106 + ib / 2) >> (4 * (ib & 1))) & 0xF) as i32;
                     for (t, at) in ai.iter_mut().enumerate() {
                         let ap = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * ib);
@@ -3504,8 +3681,12 @@ mod neon {
         }
     }
 
-    /// No four-row kernels on aarch64: `sdot` accumulates straight into int32 lanes, so the
-    /// x86 kernels' int16-then-`madd` step has no counterpart to amortize.
+    /// No four-row kernels on aarch64. `sdot` leaves no int16 step to amortize, and the
+    /// per-block fold that is left [`row_b32`] amortizes over four consecutive blocks of ONE
+    /// row instead: four rows at a time read as four streams a row long where a row at a
+    /// time is one sequential stream the hardware prefetcher follows across rows — from
+    /// DRAM (M4, 10 threads, 4096 x 4096 cycled) Q4_0 102.5 GB/s a row at a time, 88.5 four
+    /// (a prefetch of the next four rows made it worse), and on four threads too.
     pub(super) fn rows4_ok(_fmt: Fmt) -> bool {
         false
     }
@@ -3529,15 +3710,15 @@ mod neon {
     ) -> [f32; NT] {
         unsafe {
             match fmt {
-                Fmt::Q8_0 => row_q8_0::<NT>(row, a, t0),
-                Fmt::Q4_0 => row_q4_0::<NT>(row, a, t0),
+                Fmt::Q8_0 => row_b32::<NT, L_Q80>(row, a, t0),
+                Fmt::Q4_0 => row_b32::<NT, L_Q40>(row, a, t0),
                 Fmt::Q4K => row_q4_k::<NT>(row, a, t0),
                 Fmt::Q5K => row_q5_k::<NT>(row, a, t0),
                 Fmt::Q6K => row_q6_k::<NT>(row, a, t0),
-                Fmt::Q4_1 => row_l32::<NT, L_Q41>(row, a, t0),
-                Fmt::Q5_0 => row_l32::<NT, L_Q50>(row, a, t0),
-                Fmt::Q5_1 => row_l32::<NT, L_Q51>(row, a, t0),
-                Fmt::IQ4NL => row_l32::<NT, L_NL>(row, a, t0),
+                Fmt::Q4_1 => row_b32::<NT, L_Q41>(row, a, t0),
+                Fmt::Q5_0 => row_b32::<NT, L_Q50>(row, a, t0),
+                Fmt::Q5_1 => row_b32::<NT, L_Q51>(row, a, t0),
+                Fmt::IQ4NL => row_b32::<NT, L_NL>(row, a, t0),
                 Fmt::IQ4XS => row_iq4_xs::<NT>(row, a, t0),
                 Fmt::Q3K => row_q3_k::<NT>(row, a, t0),
                 Fmt::Q2K => row_q2_k::<NT>(row, a, t0),
@@ -3551,7 +3732,7 @@ mod neon {
                 Fmt::Nvfp4 => row_e2m1::<NT, FP4_NV>(row, a, t0),
                 Fmt::Nvfp4G => row_e2m1::<NT, FP4_NVG>(row, a, t0),
                 Fmt::Mxfp4 => row_e2m1::<NT, FP4_MX>(row, a, t0),
-                Fmt::Mxfp4G => row_l32::<NT, L_MXG>(row, a, t0),
+                Fmt::Mxfp4G => row_b32::<NT, L_MXG>(row, a, t0),
                 Fmt::Q2_0 => row_q2_0::<NT>(row, a, t0),
             }
         }
@@ -4285,29 +4466,62 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(5.0);
-        let (m, k) = (2560usize, 2560usize);
-        let w = synth_weights(fmt, m, k, 3);
+        let env = |n: &str, d: usize| {
+            std::env::var(n)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let (m, k) = (env("RL_M", 2560), env("RL_K", 2560));
+        // RL_COLD=<MiB>: cycle copies of the weights totalling that much (each call reads
+        // DRAM, as a model's decode does); RL_PAR=1: one-token rows over the spin pool,
+        // cut into tasks as `run_w8a8` cuts them.
+        let cold_mib = env("RL_COLD", 0);
+        let par = env("RL_PAR", 0) != 0 && nt == 1;
+        let w1 = synth_weights(fmt, m, k, 3);
+        let copies = (cold_mib << 20).div_ceil(w1.len()).max(1);
+        let ws: Vec<Vec<u8>> = (0..copies).map(|_| w1.clone()).collect();
         let mut r = Rng(5);
         let xs: Vec<f32> = (0..k * nt).map(|_| r.f() * 4.0).collect();
         let act = Q8Act::quantize(fmt, &xs, k, nt);
         let mut out = vec![0f32; m * nt];
+        let threads = crate::spin_pool::threads().max(1);
+        let chunk = m.div_ceil(4 * threads).max(16).next_multiple_of(4).min(m);
+        let rb = fmt.row_bytes(k);
         let t = std::time::Instant::now();
         let mut calls = 0u64;
         while t.elapsed().as_secs_f64() < secs {
-            // SAFETY: cpu_ok; w holds m rows; out holds nt token rows of m (ldo = m).
-            if packed_gemm(fmt, nt) {
-                unsafe { pack::rows_tokens(fmt, &w, 0, m, &act, out.as_mut_ptr(), m) };
+            let w = &ws[calls as usize % copies];
+            if par {
+                let o = out.as_mut_ptr() as usize;
+                crate::spin_pool::par_for(m.div_ceil(chunk), |i| {
+                    let r0 = i * chunk;
+                    let nr = chunk.min(m - r0);
+                    // SAFETY: each task writes its own rows of out.
+                    unsafe {
+                        let o = (o as *mut f32).add(r0);
+                        let wi = &w[r0 * rb..(r0 + nr) * rb];
+                        rows_tokens(fmt, wi, 0, nr, &act, 0, 1, o, nr)
+                    };
+                });
                 calls += 1;
                 continue;
             }
-            unsafe { rows_tokens(fmt, &w, 0, m, &act, 0, nt, out.as_mut_ptr(), m) };
+            // SAFETY: cpu_ok; w holds m rows; out holds nt token rows of m (ldo = m).
+            if packed_gemm(fmt, nt) {
+                unsafe { pack::rows_tokens(fmt, w, 0, m, &act, out.as_mut_ptr(), m) };
+                calls += 1;
+                continue;
+            }
+            unsafe { rows_tokens(fmt, w, 0, m, &act, 0, nt, out.as_mut_ptr(), m) };
             calls += 1;
         }
         let s = t.elapsed().as_secs_f64();
         eprintln!(
-            "{name} nt={nt}: {:.1} us/call, {:.2} G weight-tokens/s (sum {})",
+            "{name} nt={nt}: {:.1} us/call, {:.2} G weight-tokens/s, {:.1} GB/s (sum {})",
             s / calls as f64 * 1e6,
             (m * k * nt) as f64 * calls as f64 / s / 1e9,
+            w1.len() as f64 * calls as f64 / s / 1e9,
             out.iter().sum::<f32>()
         );
     }

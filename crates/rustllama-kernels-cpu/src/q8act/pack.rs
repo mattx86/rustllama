@@ -1,5 +1,5 @@
-//! Packed prefill GEMM for the K-quants (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K) and IQ3_S (x86_64
-//! AVX2).
+//! Packed prefill GEMM for the K-quants (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K), IQ3_S and the IQ grid
+//! formats (IQ3_XXS, IQ2_XXS / XS / S, IQ1_S / M) (x86_64 AVX2).
 //!
 //! The row kernels decode a weight block for every tile of [`super::NT_MAX`] tokens, so a
 //! 512-token prefill unpacks each weight 128 times — shifts, masks, bit tests and scale
@@ -21,12 +21,23 @@
 //! scale-per-16 ones (Q2_K, Q3_K, Q6_K) two. IQ3_S gains the most: its row kernel gathers
 //! eight grid words a 32 weights for every 4-token tile, here once a GEMM.
 //!
+//! The IQ grid formats decode through their row kernels' group decoders (`x86::iq_grid_gs`,
+//! `iq1s_w` / `iq1m_w`), the signs moved onto the weights, and are stored as w + the largest
+//! magnitude: IQ1's 8g ± 1 as w + 9 (0..18, so IQ1_S takes the one-`madd` path and IQ1_M
+//! the per-16 one), IQ2's grid values (±8 / 25 / 43) as w + 43 (0..86) and IQ3_XXS's (±4..62)
+//! as w + 62 (0..124). Two `maddubs` of those would overflow int16 (2 · 2 · 124 · 127), so
+//! they take one `madd` a `maddubs` (`SPLIT`); one fits (2 · 124 · 127 < 2^15).
+//!
 //! The panel is per GEMM call and per thread (a few hundred KB, L2-sized blocks) — no
 //! persistent second copy of the weights. A (row, token) differs from the decode matvec's
 //! result in f32 summation order only (the lanes partition the elements differently), as the
 //! CUDA GEMMs differ from their MMVQ matvecs.
 
-use super::{q3k_scales, q4k_scales, rd16, rd32, row_tile, Fmt, Q8Act, NT_MAX};
+use super::x86::{iq1m_w, iq1s_w, iq_grid_gs};
+use super::{
+    q3k_scales, q4k_scales, rd16, rd32, row_tile, Fmt, Q8Act, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS,
+    NT_MAX,
+};
 use std::arch::x86_64::*;
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -51,7 +62,18 @@ pub(super) fn packs(fmt: Fmt) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     matches!(
         fmt,
-        Fmt::Q2K | Fmt::Q3K | Fmt::Q4K | Fmt::Q5K | Fmt::Q6K | Fmt::IQ3S
+        Fmt::Q2K
+            | Fmt::Q3K
+            | Fmt::Q4K
+            | Fmt::Q5K
+            | Fmt::Q6K
+            | Fmt::IQ3S
+            | Fmt::IQ3XXS
+            | Fmt::IQ2XXS
+            | Fmt::IQ2XS
+            | Fmt::IQ2S
+            | Fmt::IQ1S
+            | Fmt::IQ1M
     ) && *ON.get_or_init(|| std::env::var("RUSTLLAMA_CPU_PACK").map_or(true, |v| v != "0"))
 }
 
@@ -221,6 +243,76 @@ unsafe fn decode(fmt: Fmt, blk: *const u8) -> Sb {
                 d = f16(blk);
                 dm = 0.0;
             }
+            Fmt::IQ3XXS | Fmt::IQ2XXS | Fmt::IQ2XS | Fmt::IQ2S | Fmt::IQ1S | Fmt::IQ1M => {
+                // signed codes from the row kernels' group decode, stored as w + off (the
+                // largest magnitude) with −off a multiplier in units of d; scales 2·ls + 1 per
+                // 32 (IQ2_XXS, IQ3_XXS, IQ1_S) or per 16
+                let (off, fold) = match fmt {
+                    Fmt::IQ3XXS => (62i16, 0.25f32),
+                    Fmt::IQ1S | Fmt::IQ1M => (9, 0.125),
+                    _ => (43, 0.125),
+                };
+                let ov = _mm256_set1_epi8(off as i8);
+                let sw = if fmt == Fmt::IQ1M {
+                    [
+                        rd16(blk.add(48)),
+                        rd16(blk.add(50)),
+                        rd16(blk.add(52)),
+                        rd16(blk.add(54)),
+                    ]
+                } else {
+                    [0u16; 4]
+                };
+                for (g, cg) in codes.iter_mut().enumerate() {
+                    let sgn = |(m, sg): (__m256i, __m256i)| _mm256_sign_epi8(m, sg);
+                    let w = match fmt {
+                        Fmt::IQ3XXS => sgn(iq_grid_gs::<IQ_3XXS>(blk, g)),
+                        Fmt::IQ2XXS => sgn(iq_grid_gs::<IQ_2XXS>(blk, g)),
+                        Fmt::IQ2XS => sgn(iq_grid_gs::<IQ_2XS>(blk, g)),
+                        Fmt::IQ2S => sgn(iq_grid_gs::<IQ_2S>(blk, g)),
+                        Fmt::IQ1S => iq1s_w(blk, g),
+                        _ => iq1m_w(blk, g),
+                    };
+                    *cg = _mm256_add_epi8(w, ov);
+                    let ls = |v: u32| (2 * (v & 0xF) + 1) as i16;
+                    let (s0, s1) = match fmt {
+                        Fmt::IQ3XXS => {
+                            let s = ls(rd32(blk.add(66 + 4 * g)) >> 28);
+                            (s, s)
+                        }
+                        Fmt::IQ2XXS => {
+                            let s = ls(rd32(blk.add(6 + 8 * g)) >> 28);
+                            (s, s)
+                        }
+                        Fmt::IQ2XS | Fmt::IQ2S => {
+                            let b = *blk.add(if fmt == Fmt::IQ2XS { 66 } else { 74 } + g) as u32;
+                            (ls(b), ls(b >> 4))
+                        }
+                        Fmt::IQ1S => {
+                            let s = (2 * ((rd16(blk.add(34 + 2 * g)) >> 12) & 7) + 1) as i16;
+                            (s, s)
+                        }
+                        _ => {
+                            let s3 = |j: usize| (2 * ((sw[j / 4] >> (3 * (j % 4))) & 7) + 1) as i16;
+                            (s3(2 * g), s3(2 * g + 1))
+                        }
+                    };
+                    sc[2 * g] = s0;
+                    sc[2 * g + 1] = s1;
+                    mn[2 * g] = -off * s0;
+                    mn[2 * g + 1] = -off * s1;
+                }
+                d = if fmt == Fmt::IQ1M {
+                    let bits = (sw[0] >> 12)
+                        | ((sw[1] >> 8) & 0x00F0)
+                        | ((sw[2] >> 4) & 0x0F00)
+                        | (sw[3] & 0xF000);
+                    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32))) * fold
+                } else {
+                    f16(blk) * fold
+                };
+                dm = 0.0;
+            }
             _ => unreachable!("packs() gates the formats"),
         }
         Sb {
@@ -325,11 +417,12 @@ fn opaque<const NT: usize>(n: usize) -> usize {
 }
 
 /// Four rows (one panel run, `nsb` super-blocks) × NT tokens from `t0`. `SC32`: one scale a
-/// group (Q4_K / Q5_K / IQ3_S — four `maddubs` summed, one `madd`); else one a 16-half.
-/// `FOLD`: the offset multipliers are in units of d (Q3_K, Q6_K, IQ3_S) and join the integer
+/// group (Q4_K / Q5_K / IQ3_S / IQ1_S — four `maddubs` summed, one `madd`); else one a
+/// 16-half. `SPLIT` (IQ2, IQ3_XXS: codes past 63): one `madd` a `maddubs`. `FOLD`: the
+/// offset multipliers are in units of d (Q3_K, Q6_K, the IQ formats) and join the integer
 /// sum; else they have their own float scale (the minimums).
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn quad_tile<const NT: usize, const SC32: bool, const FOLD: bool>(
+unsafe fn quad_tile<const NT: usize, const SC32: bool, const SPLIT: bool, const FOLD: bool>(
     p: *const __m256i,
     nsb: usize,
     a: &Q8Act,
@@ -350,6 +443,17 @@ unsafe fn quad_tile<const NT: usize, const SC32: bool, const FOLD: bool>(
                 for t in 0..NT {
                     let xp = a.qs.as_ptr().add((t0 + t) * k + sb * 256 + 32 * g) as *const i64;
                     let x = |i: usize| _mm256_set1_epi64x(std::ptr::read_unaligned(xp.add(i)));
+                    if SPLIT {
+                        let m = |w: __m256i, i: usize, s: __m256i| {
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(w, x(i)), s)
+                        };
+                        let v = _mm256_add_epi32(
+                            _mm256_add_epi32(m(w0, 0, s0), m(w1, 1, s0)),
+                            _mm256_add_epi32(m(w2, 2, s1), m(w3, 3, s1)),
+                        );
+                        ai[t] = _mm256_add_epi32(ai[t], v);
+                        continue;
+                    }
                     let lo = _mm256_add_epi16(
                         _mm256_maddubs_epi16(w0, x(0)),
                         _mm256_maddubs_epi16(w1, x(1)),
@@ -428,10 +532,13 @@ unsafe fn tile<const NT: usize>(
 ) -> [[f32; 4]; NT] {
     unsafe {
         match fmt {
-            Fmt::Q4K | Fmt::Q5K => quad_tile::<NT, true, false>(p, nsb, a, t0),
-            Fmt::IQ3S => quad_tile::<NT, true, true>(p, nsb, a, t0),
-            Fmt::Q2K => quad_tile::<NT, false, false>(p, nsb, a, t0),
-            _ => quad_tile::<NT, false, true>(p, nsb, a, t0),
+            Fmt::Q4K | Fmt::Q5K => quad_tile::<NT, true, false, false>(p, nsb, a, t0),
+            Fmt::IQ3S | Fmt::IQ1S => quad_tile::<NT, true, false, true>(p, nsb, a, t0),
+            Fmt::Q2K => quad_tile::<NT, false, false, false>(p, nsb, a, t0),
+            Fmt::IQ3XXS | Fmt::IQ2XXS | Fmt::IQ2XS | Fmt::IQ2S => {
+                quad_tile::<NT, false, true, true>(p, nsb, a, t0)
+            }
+            _ => quad_tile::<NT, false, false, true>(p, nsb, a, t0),
         }
     }
 }

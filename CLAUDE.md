@@ -1515,7 +1515,22 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `matvec-cold` row), Broadwell: Q4_0 30.8 -> 35.6 GB/s, Q4_K 28.6 -> 35.3 (256 and 1024 bytes
   less); Qwen3-4B decode Q4_0 13.1 -> 14.4 tok/s (llama.cpp 14.2), Q4_K_M 14.1 -> 15.4; on a
   6P + 8E Raptor Lake laptop (three interleaved rounds, it throttles) Q4_K_M 5.0 / 6.0 / 6.8 ->
-  5.9 / 7.2 / 7.2 (llama.cpp CPU 4.0 / 5.5 / 5.6). On x86
+  5.9 / 7.2 / 7.2 (llama.cpp CPU 4.0 / 5.5 / 5.6). aarch64 has NO four-row form
+  (`neon::rows4_ok`): `sdot` leaves no int16 step to amortize, and on an M4 four rows a
+  thread are four short DRAM streams — Q4_0 over ten cores 102.5 GB/s a row at a time, 88.5
+  four (a prefetch of the next four rows made it worse, on four threads too). Its
+  32-weight-block row kernel (`neon::row_b32`, ONE body over Q8_0 / Q4_0 / Q4_1 / Q5_0 /
+  Q5_1 / IQ4_NL / type-39 MXFP4) amortizes the per-block fold over FOUR consecutive blocks
+  of one row instead: their scales one vector (`fcvtl` of four f16s), each block's two
+  `sdot`s pairwise-added into one int32x4, one `fmla` against the token's four activation
+  scales — it folded each block alone, with a scalar f16 convert. Q8_0 one M4 P-core 15.6 ->
+  62.4 G weights/s, from DRAM over ten cores 95.6 -> 105.7 GB/s; Qwen3-0.6B Q8_0 decode at
+  depth 8 128.5 -> 138.2 tok/s (llama.cpp CPU 126.5). Q5's fifth bits and IQ2_S's sign
+  bytes are spread by one `tbl` a 16 (`qh_spread`, four `dup`s from general registers
+  before), and IQ3_S's eight grid words load straight into lanes (`vld1q_lane_u32`; through
+  a stack array the vector load waited on store forwarding): IQ3_S +13%, IQ2_S +15% a
+  thread, Qwen3-4B IQ3_M decode at depth 512 16.8 -> 18.6 tok/s (llama.cpp 15.5). LOST:
+  Q2_K / Q3_K scales by an integer lane-`mla` (cold 71 -> 65 / 80.5 -> 62 GB/s). On x86
   IQ4_XS takes its activation in a PAIR16 layout (`Fmt::act_pair16`: each 64 codes'
   middle 16-byte groups swapped, so a 32-byte load lines up with the low / high nibbles of
   one 16-byte weight load — no shuffle a pair; the scales come pre-split even / odd), a
@@ -1533,9 +1548,9 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   IQ4_XS 13.3 / 10.8, Q4_K_M 12.1 / 12.0, Q4_0 12.5 / 13.6; 0.6B Q8_0 43.8 / 41.6 (before the
   row prefetch above; with it, a later session: Q4_0 14.4 / 14.2, Q4_K_M 15.4).
   PACKED PREFILL GEMM (`q8act/pack.rs` x86, `q8act/pack_neon.rs` aarch64;
-  `RUSTLLAMA_CPU_PACK=0` = the row kernels): from 8 tokens, the K-quant and IQ3_S GEMMs
-  (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ3_S, + IQ4_XS on aarch64) decode each L2-sized row
-  block's weights
+  `RUSTLLAMA_CPU_PACK=0` = the row kernels): from 8 tokens, the K-quant and IQ GEMMs
+  (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S /
+  IQ1_M, + IQ4_XS on aarch64) decode each L2-sized row block's weights
   ONCE per GEMM into a per-thread panel in the four-row kernel's register layout (no
   persistent copy) — the row kernels unpacked every weight again for each 4-token tile
   (128 times in a 512-token prefill), and on Broadwell the shifts / masks / bit tests share
@@ -1568,7 +1583,21 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   One thread, 128 tokens: IQ3_S 3.4x (9.8 -> 33.5 G
   weight-tokens/s), Q2_K / Q3_K / Q6_K ~1.9x, Q5_K 1.65x, Q4_K 1.3x. Qwen3-4B IQ3_M on the
   10-core Broadwell: pp128 4.1 -> 1.46 s, pp512 16.6 -> 5.64 s, decode at depth 128 10.2
-  tok/s (llama.cpp 2.55 s / 9.85 s / 6.06). The GEMM is no longer
+  tok/s (llama.cpp 2.55 s / 9.85 s / 6.06). The IQ grid formats (IQ3_XXS, IQ2_*, IQ1_*)
+  decode through their row kernels' own group decoders (`neon::iq_grid_group` /
+  `iq1_group`, `x86::iq_grid_gs` / `iq1s_w` / `iq1m_w` — one decode for both paths), the
+  signs on the weights: aarch64 takes the signed codes as they are; x86 stores w + the
+  largest magnitude, the offset a per-16 multiplier as IQ3_S's (IQ1's 8g ± 1 + 9, 0..18 —
+  IQ1_S one `madd` a 32; IQ2 + 43, 0..86, IQ3_XXS + 62, 0..124 — past 63 two `maddubs`
+  overflow int16, so one `madd` a `maddubs`, `SPLIT`). Their row kernels gathered the grid
+  entries and sign vectors of every 32 weights for each 4-token tile. One thread, 64
+  tokens, G weight-tokens/s, row -> packed: M4 IQ3_XXS 44.9 -> 144, IQ2_XXS 65 -> 151,
+  IQ2_XS 58 -> 150, IQ2_S 54 -> 149, IQ1_S 66 -> 150, IQ1_M 51 -> 144; Broadwell IQ3_XXS 9.3
+  -> 20.5, IQ2_XXS / XS / S ~10.3 -> ~20.9, IQ1_S 9.9 -> 26.6, IQ1_M 8.5 -> 24.4. Qwen3-4B
+  IQ3_XXS pp512 on the M4's CPU 7128 -> 2222 ms (llama.cpp CPU 3453 ms), greedy text the same
+  packed / row; the 10-core Broadwell, pp512 / decode at depth 512: IQ3_XXS 7.27 s / 9.4
+  tok/s (llama.cpp CPU 9.95 s / 7.2), IQ3_M 5.65 s / 10.5 (9.84 s / 5.9), Q2_K 6.13 s / 18.0
+  (10.97 s / 11.0). The GEMM is no longer
   bit-identical to the decode matvec (f32
   summation order — both are graded vs the fair W8A8 reference, as the CUDA GEMMs vs
   their MMVQ matvecs).
