@@ -2907,23 +2907,50 @@ static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const 
 // E2M1 codebook doubled to exact int8 through rsl_iq4_word<true>, the scale times 1/2; read
 // at any byte alignment (rsl_ld_u64_a1), so a row need not start on a word.
 #define RSL_GEN_MXFP4G 16
-#define RSL_GEN_NFMT 17
+// MLX affine weights re-laid at load (MA2..MA8, BlockFmt Ma2..Ma8): 64-weight blocks
+// { f16 s, f16 b, code planes }, w = s * q + b, q an unsigned b-bit code. MA4 is two Q4_1-
+// ordered 32-weight halves (N[32] @4: q(j) = N[j] & 15, q(16 + j) = N[j] >> 4, the second
+// half N[16..31]); MA2 a 2-bit plane P2[16] @4, q(j + 16t) = (P2[j] >> 2t) & 3; MA3 MA2 + bit 2
+// from H1[8] @20 (bit i of the LE u64 = bit 2 of q(i)); MA5 MA4 + bit 4 from H1 @36; MA6 MA4 +
+// bits 4..5 from a P2 plane @36; MA8 Q[64] @4. Every block size is a multiple of 4 (20 / 28 /
+// 36 / 44 / 52 / 68), so a block starts on a word wherever the row does. The family treats
+// each 32-weight HALF as a block (QK 32, BB = half the bytes: a row is still (K / 64) blocks),
+// its words read from the 64-block that holds it (rsl_ma_bb, half = b & 1). Folded as Q4_1:
+// s * Σ q x + b * Σ x.
+#define RSL_GEN_MA2 17
+#define RSL_GEN_MA3 18
+#define RSL_GEN_MA4 19
+#define RSL_GEN_MA5 20
+#define RSL_GEN_MA6 21
+#define RSL_GEN_MA8 22
+#define RSL_GEN_NFMT 23
+__host__ __device__ constexpr bool rsl_gen_ma(int f) { return f >= RSL_GEN_MA2 && f <= RSL_GEN_MA8; }
+// An MA format's 64-weight block bytes.
+__host__ __device__ constexpr int rsl_ma_bb(int f) {
+    return f == RSL_GEN_MA2   ? 20
+           : f == RSL_GEN_MA3 ? 28
+           : f == RSL_GEN_MA4 ? 36
+           : f == RSL_GEN_MA5 ? 44
+           : f == RSL_GEN_MA6 ? 52
+                              : 68;
+}
 // The 32-weight block formats (two threads a block in the f32 body).
 __host__ __device__ constexpr bool rsl_gen_b32(int f) {
-    return f <= RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G;
+    return f <= RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G || rsl_gen_ma(f);
 }
 // Whether a format has only the W8A8 body.
 __host__ __device__ constexpr bool rsl_gen_w8only(int f) {
     return f >= RSL_GEN_IQ3_XXS && f <= RSL_GEN_NVFP4G;
 }
 // Q5_K as a raw-block format of the int8 GEMMs' register-direct kernel only (RslW8Raw's K5;
-// rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format.
-#define RSL_W8_Q5K 20
+// rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format. (These internal codes sit
+// past the generic family's: only compared, never passed in from the dispatch.)
+#define RSL_W8_Q5K 32
 // Q8_0 and Q6_K as raw-block formats of the int8 GEMMs (register-direct + warp-specialized):
 // rsl_cuda_gemm_q8_0_w8a8_tc / rsl_cuda_gemm_q6_k_via_q8_0 pick them, so the prefill reads
 // the GGUF blocks and no repacked second copy of the weight is kept (RslW8Raw's Q80 / S16).
-#define RSL_W8_Q80 21
-#define RSL_W8_Q6K 22
+#define RSL_W8_Q80 33
+#define RSL_W8_Q6K 34
 #define RSL_MMVQ_KIND_GEN0 16 // + RSL_GEN_*: an all-one-format group (rsl_gen_multi)
 template <int FMT> struct RslGen {
     static constexpr int QK = rsl_gen_b32(FMT) ? 32 : 256;
@@ -2941,6 +2968,7 @@ template <int FMT> struct RslGen {
                               : FMT == RSL_GEN_IQ1_M                        ? 56
                               : FMT == RSL_GEN_NVFP4G                       ? 144
                               : FMT == RSL_GEN_MXFP4G                       ? 17
+                              : rsl_gen_ma(FMT)                             ? rsl_ma_bb(FMT) / 2
                                                                               : 84;
 };
 
@@ -3370,11 +3398,124 @@ __device__ __forceinline__ void rsl_gen_rows_iq3s(const unsigned char *wbase, si
     }
 }
 
+// The MA formats' f32 body: rsl_gen_rows32's map — two threads a 32-weight half `b` (64-block
+// b >> 1, half b & 1), thread h elements 8h + j and 16 + 8h + j — each thread's 16 codes as
+// four words of bytes (c[0]: elements 8h..8h+3, c[1] 8h+4.., c[2] 16+8h.., c[3] 16+8h+4..),
+// exact in f32 through rsl_u8_to_f32, folded s * dot + b * Σx. The planes: MA2 / MA6's 2-bit
+// plane holds a half's two 16-element groups at shifts 4 * half and 4 * half + 2 of the same
+// bytes (8h..8h+7, one word each four); MA3 / MA5's bit plane is a word a half; MA4 / MA5 /
+// MA6's nibbles are Q4_1's at byte 16 * half; MA8's codes are the bytes.
+__device__ __forceinline__ unsigned int rsl_ma_spread4(unsigned int nib) {
+    // bit k of a nibble -> bit 0 of byte k
+    return ((nib & 0xFu) * 0x00204081u) & 0x01010101u;
+}
+template <int FMT>
+__device__ __forceinline__ void rsl_ma_codes16(const unsigned char *blk, int hf, int h,
+                                               unsigned int (&c)[4]) {
+    const unsigned int *wp = reinterpret_cast<const unsigned int *>(blk);
+    if constexpr (FMT == RSL_GEN_MA8) {
+        c[0] = wp[1 + 8 * hf + 2 * h];
+        c[1] = wp[2 + 8 * hf + 2 * h];
+        c[2] = wp[5 + 8 * hf + 2 * h];
+        c[3] = wp[6 + 8 * hf + 2 * h];
+    } else if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+        const unsigned int w0 = wp[1 + 2 * h], w1 = wp[2 + 2 * h];
+        const int sh = 4 * hf;
+        c[0] = (w0 >> sh) & 0x03030303u;
+        c[1] = (w1 >> sh) & 0x03030303u;
+        c[2] = (w0 >> (sh + 2)) & 0x03030303u;
+        c[3] = (w1 >> (sh + 2)) & 0x03030303u;
+        if constexpr (FMT == RSL_GEN_MA3) {
+            const unsigned int hw = wp[5 + hf];
+            const unsigned int hb =
+                ((hw >> (8 * h)) & 0xFFu) | (((hw >> (16 + 8 * h)) & 0xFFu) << 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[i] |= rsl_ma_spread4(hb >> (4 * i)) << 2;
+        }
+    } else {
+        const unsigned int q0 = wp[1 + 4 * hf + 2 * h], q1 = wp[2 + 4 * hf + 2 * h];
+        c[0] = q0 & 0x0F0F0F0Fu;
+        c[1] = q1 & 0x0F0F0F0Fu;
+        c[2] = (q0 >> 4) & 0x0F0F0F0Fu;
+        c[3] = (q1 >> 4) & 0x0F0F0F0Fu;
+        if constexpr (FMT == RSL_GEN_MA5) {
+            const unsigned int hw = wp[9 + hf];
+            const unsigned int hb =
+                ((hw >> (8 * h)) & 0xFFu) | (((hw >> (16 + 8 * h)) & 0xFFu) << 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[i] |= rsl_ma_spread4(hb >> (4 * i)) << 4;
+        } else if constexpr (FMT == RSL_GEN_MA6) {
+            const unsigned int w0 = wp[9 + 2 * h], w1 = wp[10 + 2 * h];
+            const int sh = 4 * hf;
+            c[0] |= ((w0 >> sh) & 0x03030303u) << 4;
+            c[1] |= ((w1 >> sh) & 0x03030303u) << 4;
+            c[2] |= ((w0 >> (sh + 2)) & 0x03030303u) << 4;
+            c[3] |= ((w1 >> (sh + 2)) & 0x03030303u) << 4;
+        }
+    }
+}
+template <int FMT, int R>
+__device__ __forceinline__ void rsl_gen_rows_ma(const unsigned char *wbase, size_t rstride,
+                                                int nrows, const float *x, int bpr, int tid,
+                                                int step, float (&acc)[R]) {
+    constexpr int BB = rsl_ma_bb(FMT);
+    const int h = tid & 1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 1; b < bpr; b += step) {
+        const float *xb = x + b * 32 + h * 8;
+        const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+        const float4 a1 = *reinterpret_cast<const float4 *>(xb + 4);
+        const float4 a2 = *reinterpret_cast<const float4 *>(xb + 16);
+        const float4 a3 = *reinterpret_cast<const float4 *>(xb + 20);
+        const float xv[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                              a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+        float sx = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) sx += xv[k];
+        const int hf = b & 1;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = wbase + (size_t)rr * rstride + (size_t)(b >> 1) * BB;
+            const unsigned int hd = *reinterpret_cast<const unsigned int *>(blk);
+            unsigned int c[4];
+            rsl_ma_codes16<FMT>(blk, hf, h, c);
+            const float s = rsl_f16_bits_to_f32((unsigned short)(hd & 0xFFFFu));
+            const float bm = rsl_f16_bits_to_f32((unsigned short)(hd >> 16));
+            float dot = 0.0f;
+            if constexpr (FMT == RSL_GEN_MA8 || FMT == RSL_GEN_MA5) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        dot += rsl_u8_to_f32(c[i], k, 8388608.0f) * xv[i * 4 + k];
+                acc[r] += s * dot + bm * sx;
+            } else {
+                // Each code as 0.5 + q / 256 (one PRMT, rsl_b7_f32: codes below 128), so the dot
+                // is 0.5·Σx + Σqx / 256 and s·Σqx + b·Σx = 256s·dot + (b − 128s)·Σx — no FADD a
+                // weight for an integer float's bias; float rounding only. us at 9728x2560 /
+                // 2560x9728: MA4 37.0 / 36.0 -> 33.4 / 33.4, MA2 32.3 / 29.0 -> 31.6 / 28.1, MA3
+                // 33.9 / 31.4 -> 33.1 / 31.0. MA5 measured slower with it (39.2 -> 41.5 at
+                // 9728x2560) and MA8's codes pass 127.
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        dot = fmaf(rsl_b7_f32(c[i], k), xv[i * 4 + k], dot);
+                acc[r] += (256.0f * s) * dot + fmaf(-128.0f, s, bm) * sx;
+            }
+        }
+    }
+}
+
 template <int FMT, int R>
 __device__ __forceinline__ void rsl_gen_rows(const unsigned char *wbase, size_t rstride, int nrows,
                                              const float *x, int K, int tid, int nw, float (&acc)[R],
                                              const unsigned int *g3) {
-    if constexpr (RslGen<FMT>::QK == 32)
+    if constexpr (rsl_gen_ma(FMT))
+        rsl_gen_rows_ma<FMT, R>(wbase, rstride, nrows, x, K / 32, tid, 16 * nw, acc);
+    else if constexpr (RslGen<FMT>::QK == 32)
         rsl_gen_rows32<FMT, R>(wbase, rstride, nrows, x, K / 32, tid, 16 * nw, acc);
     else if constexpr (FMT == RSL_GEN_IQ4_XS)
         rsl_gen_rows_iq4xs<R>(wbase, rstride, nrows, x, K / 256, tid, 2 * nw, acc);
@@ -4397,6 +4538,12 @@ static bool rsl_gen_multi_fmt(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigne
     case RSL_GEN_IQ1_M: CALL(RSL_GEN_IQ1_M); break;                                        \
     case RSL_GEN_NVFP4G: CALL(RSL_GEN_NVFP4G); break;                                      \
     case RSL_GEN_MXFP4G: CALL(RSL_GEN_MXFP4G); break;                                      \
+    case RSL_GEN_MA2: CALL(RSL_GEN_MA2); break;                                            \
+    case RSL_GEN_MA3: CALL(RSL_GEN_MA3); break;                                            \
+    case RSL_GEN_MA4: CALL(RSL_GEN_MA4); break;                                            \
+    case RSL_GEN_MA5: CALL(RSL_GEN_MA5); break;                                            \
+    case RSL_GEN_MA6: CALL(RSL_GEN_MA6); break;                                            \
+    case RSL_GEN_MA8: CALL(RSL_GEN_MA8); break;                                            \
     default: CALL(RSL_GEN_Q2_K); break;                                                    \
     }
 // Launch where the kernels apply (true; *rc the launch check), else nothing (false).
@@ -12235,8 +12382,11 @@ template <int FMT> struct RslW8Raw {
     static constexpr bool S16 = FMT == RSL_W8_Q6K || FMT == RSL_GEN_IQ2_XS ||
                                 FMT == RSL_GEN_IQ2_S || FMT == RSL_GEN_IQ1_M;
     static constexpr bool Q80 = FMT == RSL_W8_Q80;
+    // MA2..MA8: a 32-weight half of a 64-weight MLX affine block is the item (QK 32, BB half
+    // the block's bytes); rsl_w8raw_load reads its words from the block that holds it.
+    static constexpr bool MA = rsl_gen_ma(FMT);
     static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5 || S16;
-    static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5;
+    static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5 || MA;
     static constexpr bool G3 = FMT == RSL_GEN_IQ3_S; // reads the IQ3_S grid (shared memory)
     // The IQ formats but IQ3_S: the decoders' tables (RslGenTab, shared memory)
     static constexpr bool GT = FMT == RSL_GEN_IQ2_XXS || FMT == RSL_GEN_IQ3_XXS ||
@@ -12259,8 +12409,15 @@ template <int FMT> struct RslW8Raw {
                               : FMT == RSL_GEN_Q5_0 ? 22
                               : FMT == RSL_GEN_Q4_1 ? 20
                               : FMT == RSL_GEN_MXFP4G ? 17
+                              : MA                  ? rsl_ma_bb(FMT) / 2
                                                     : 18;
-    static constexpr int NW = FMT == RSL_W8_Q6K ? 11
+    // MA: the header word, then the half's planes — MA2 / MA3 the four 2-bit words (both
+    // halves' bits) and MA3 its bit word; MA4 / MA5 / MA6 the half's four nibble words, MA5 its
+    // bit word, MA6 the four 2-bit words; MA8 the half's eight code words.
+    static constexpr int NW = MA ? ((FMT == RSL_GEN_MA6 || FMT == RSL_GEN_MA8) ? 9
+                                    : (FMT == RSL_GEN_MA3 || FMT == RSL_GEN_MA5) ? 6
+                                                                                 : 5)
+                              : FMT == RSL_W8_Q6K ? 11
                               : FMT == RSL_GEN_IQ2_XS ? 6
                               : FMT == RSL_GEN_IQ2_S ? 12
                               : FMT == RSL_GEN_IQ1_M ? 8
@@ -12279,10 +12436,10 @@ __host__ __device__ constexpr bool rsl_w8raw_fmt(int f) {
            f == RSL_GEN_Q3_K || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ3_S ||
            f == RSL_GEN_Q2_K || f == RSL_GEN_IQ2_XXS || f == RSL_GEN_IQ3_XXS || f == RSL_GEN_IQ1_S ||
            f == RSL_GEN_IQ2_XS || f == RSL_GEN_IQ2_S || f == RSL_GEN_IQ1_M ||
-           f == RSL_GEN_MXFP4G;
+           f == RSL_GEN_MXFP4G || rsl_gen_ma(f);
 }
 __host__ __device__ constexpr bool rsl_w8raw_aff(int f) {
-    return f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_1;
+    return f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_1 || rsl_gen_ma(f);
 }
 // The K a format's GEMM takes: whole 128-weight chunks, an even count of 32-weight blocks a
 // row (every row word-aligned), and for Q3_K's and IQ3_S's 110-byte super-blocks an even
@@ -12300,7 +12457,7 @@ __host__ __device__ constexpr int rsl_w8raw_kmod(int f) {
 // also a multiple of 256 (rsl_gemm_int8_raw). Gemma 3 1B's d_model 1152, Qwen2.5-0.5B's 896.
 __host__ __device__ constexpr int rsl_w8raw_kmod_ws(int f) {
     return (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 || f == RSL_GEN_Q5_1 ||
-            f == RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G || f == RSL_W8_Q80)
+            f == RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G || f == RSL_W8_Q80 || rsl_gen_ma(f))
                ? 128
                : rsl_w8raw_kmod(f);
 }
@@ -12352,13 +12509,18 @@ __host__ __device__ constexpr int rsl_w8raw_kmod_ws(int f) {
 // first MMAs (DPFC): 179.6 -> 167.9, CLA 175.8. NOT: four fragments (spills, 96-152 bytes:
 // Q4_1 249 -> 288), the others at three (Q4_0 188.3 -> 213.5), Q3_K / IQ3_S anywhere (the
 // 2560x4096 K-splits +15%: few steps, the first's wait exposed), IQ4_XS past one, Q5_K.
+// The MLX affine MA formats (64-weight blocks taken as two 32-weight halves), us at 9728x2560 /
+// 2560x9728, own loads -> CLA: one fragment MA2 44.5 / 47.8 -> 36.3 / 38.6, MA4 61.8 / 63.2 ->
+// 42.7 / 44.7, MA5 63.9 / 67.3 -> 48.2 / 51.1, MA8 82.4 / 91.4 -> 73.7 / 71.7; two MA4 63.9 /
+// 64.8 -> 56.1 / 56.9, MA6 67.1 / 76.7 -> 68.0 / 70.2 — not MA8 at two, 85.1 / 94.8 -> 99.6 /
+// 93.7.
 __host__ __device__ constexpr bool rsl_w8raw_cl(int f, int cf) {
     return cf == 1   ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
                       f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_IQ4_XS ||
-                      f == RSL_GEN_Q2_K || f == RSL_W8_Q80)
+                      f == RSL_GEN_Q2_K || f == RSL_W8_Q80 || rsl_gen_ma(f))
            : cf == 2 ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
                         f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K ||
-                        f == RSL_W8_Q80)
+                        f == RSL_W8_Q80 || (rsl_gen_ma(f) && f != RSL_GEN_MA8))
            : cf == 3 ? (f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K)
                      : false;
 }
@@ -12405,7 +12567,30 @@ __device__ __forceinline__ int rsl_ldx_s(const int *p) { return *p; }
 template <int FMT>
 __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
                                                unsigned int (&v)[RslW8Raw<FMT>::NW]) {
-    if constexpr (FMT == RSL_GEN_IQ2_XS) {
+    if constexpr (RslW8Raw<FMT>::MA) {
+        // Half hf = blk & 1 of 64-weight block blk >> 1 (every block on a word): its header
+        // word and its planes' words (RslW8Raw::NW).
+        const int hf = blk & 1;
+        const unsigned int *a =
+            reinterpret_cast<const unsigned int *>(rw + (size_t)(blk >> 1) * rsl_ma_bb(FMT));
+        v[0] = rsl_ldw(a);
+        if constexpr (FMT == RSL_GEN_MA8) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[1 + i] = rsl_ldw(a + (1 + 8 * hf + i));
+        } else if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[1 + i] = rsl_ldw(a + (1 + i));
+            if constexpr (FMT == RSL_GEN_MA3) v[5] = rsl_ldw(a + (5 + hf));
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[1 + i] = rsl_ldw(a + (1 + 4 * hf + i));
+            if constexpr (FMT == RSL_GEN_MA5) v[5] = rsl_ldw(a + (9 + hf));
+            if constexpr (FMT == RSL_GEN_MA6) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[5 + i] = rsl_ldw(a + (9 + i));
+            }
+        }
+    } else if constexpr (FMT == RSL_GEN_IQ2_XS) {
         // `blk` = chunk * 4 + entry p, chunk c half n = c & 1 of super-block c >> 1, from the
         // word at or before it (2 bytes before an odd one): d's word, the words of entry p's
         // u16 in each of sub-blocks 4n..4n+3 (2 + 8 (4n + jj) + 2p: one word every 8 bytes, the
@@ -12791,6 +12976,28 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
             }
         }
         return -rsl_f16_bits_to_f32((unsigned short)db);
+    } else if constexpr (RslW8Raw<FMT>::MA) {
+        // The half's codes as unsigned bytes (MA8: q - 128, its +128 s in rsl_w8raw_min);
+        // returns s. Word m holds elements 4m..4m+3 of the half: a 2-bit plane's word m & 3 at
+        // shift 4 * half + 2 * (m >> 2), a bit word's nibble m, a nibble word's (Q4_1 order).
+        const int hf = blk & 1;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            unsigned int w;
+            if constexpr (FMT == RSL_GEN_MA8) {
+                w = v[1 + m] ^ 0x80808080u;
+            } else if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+                w = (v[1 + (m & 3)] >> (4 * hf + 2 * (m >> 2))) & 0x03030303u;
+                if constexpr (FMT == RSL_GEN_MA3) w |= rsl_ma_spread4(v[5] >> (4 * m)) << 2;
+            } else {
+                w = (m < 4 ? v[1 + m] : (v[1 + m - 4] >> 4)) & 0x0F0F0F0Fu;
+                if constexpr (FMT == RSL_GEN_MA5) w |= rsl_ma_spread4(v[5] >> (4 * m)) << 4;
+                if constexpr (FMT == RSL_GEN_MA6)
+                    w |= ((v[5 + (m & 3)] >> (4 * hf + 2 * (m >> 2))) & 0x03030303u) << 4;
+            }
+            a[m] = w;
+        }
+        return rsl_f16_bits_to_f32((unsigned short)(v[0] & 0xFFFFu));
     } else if constexpr (RslW8Raw<FMT>::AFF) {
         // { d, m, [qh,] qs[16] } — 20 / 24 bytes, so every block starts on a word.
         constexpr int Q0 = FMT == RSL_GEN_Q5_1 ? 2 : 1;
@@ -12870,6 +13077,9 @@ __device__ __forceinline__ float rsl_w8raw_min(const unsigned int (&v)[RslW8Raw<
         return -rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16)) * (float)m;
     }
     if constexpr (RslW8Raw<FMT>::MM2) return -rsl_f16_bits_to_f32((unsigned short)(v[4] >> 16));
+    if constexpr (FMT == RSL_GEN_MA8) // its int8 is q - 128: b + 128 s
+        return fmaf(128.0f, rsl_f16_bits_to_f32((unsigned short)(v[0] & 0xFFFFu)),
+                    rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16)));
     return rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16));
 }
 // MM2 (Q2_K): the minimums (0..15) of the four 16-weight groups octet `blk & 3` of a chunk
@@ -16086,7 +16296,8 @@ static bool rsl_gemm_raw_on() {
     return on != 0;
 }
 // fmt: RSL_GEN_* (Q4_0 0, Q4_1 1, Q5_0 2, Q5_1 3, IQ4_NL 4, IQ4_XS 5, Q3_K 6, Q2_K 7, IQ3_S 8,
-// IQ3_XXS 9, IQ2_XXS 10, IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-39 MXFP4 16). 0 =
+// IQ3_XXS 9, IQ2_XXS 10, IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-39 MXFP4 16, the MLX affine MA2 17, MA3 18,
+// MA4 19, MA5 20, MA6 21, MA8 22). 0 =
 // done, 1 = not handled
 // here (pre-sm_80, K not a multiple of rsl_w8raw_kmod, another format, RUSTLLAMA_GEMM_RAW=0:
 // the caller's batched matvec),
@@ -16122,6 +16333,12 @@ extern "C" int rsl_cuda_gemm_raw_w8a8(rsl_cuda_stream *s, int fmt, const void *w
     case RSL_GEN_IQ2_S: rc = rsl_gemm_int8_raw<RSL_GEN_IQ2_S>(s, w, out, M, K, N); break;
     case RSL_GEN_IQ1_M: rc = rsl_gemm_int8_raw<RSL_GEN_IQ1_M>(s, w, out, M, K, N); break;
     case RSL_GEN_MXFP4G: rc = rsl_gemm_int8_raw<RSL_GEN_MXFP4G>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA2: rc = rsl_gemm_int8_raw<RSL_GEN_MA2>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA3: rc = rsl_gemm_int8_raw<RSL_GEN_MA3>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA4: rc = rsl_gemm_int8_raw<RSL_GEN_MA4>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA5: rc = rsl_gemm_int8_raw<RSL_GEN_MA5>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA6: rc = rsl_gemm_int8_raw<RSL_GEN_MA6>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA8: rc = rsl_gemm_int8_raw<RSL_GEN_MA8>(s, w, out, M, K, N); break;
     default: rc = rsl_gemm_int8_raw<RSL_GEN_IQ4_XS>(s, w, out, M, K, N); break;
     }
     if (rc != 0) return 1;
@@ -16286,6 +16503,12 @@ extern "C" int rsl_cuda_gemm_raw_swiglu(rsl_cuda_stream *s, int fmt, const void 
     case RSL_GEN_IQ2_S: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_IQ2_S>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     case RSL_GEN_IQ1_M: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_IQ1_M>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     case RSL_GEN_MXFP4G: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MXFP4G>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA2: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA2>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA3: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA3>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA4: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA4>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA5: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA5>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA6: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA6>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA8: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA8>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     default: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_IQ4_XS>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     }
     if (rc != 0) return 1;
@@ -17482,6 +17705,41 @@ __device__ __forceinline__ float mxfp4g_row_dot(const unsigned char *row, const 
     return acc;
 }
 
+// MLX affine MA2..MA8 (RSL_GEN_MA*): 64-weight blocks { f16 s, f16 b, code planes }, w = s q + b
+// (the layouts at RSL_GEN_MA2). The generic family's fallback where its kernels do not apply
+// (a misaligned weight or activation). K % 64 == 0.
+template <int FMT>
+__device__ __forceinline__ unsigned int rsl_ma_code(const unsigned char *blk, int i) {
+    if constexpr (FMT == RSL_GEN_MA8) return blk[4 + i];
+    unsigned int q;
+    if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+        q = (blk[4 + (i & 15)] >> (2 * (i >> 4))) & 3u;
+        if constexpr (FMT == RSL_GEN_MA3) q |= ((blk[20 + (i >> 3)] >> (i & 7)) & 1u) << 2;
+    } else {
+        const unsigned int by = blk[4 + 16 * (i >> 5) + (i & 15)];
+        q = (i & 16) ? (by >> 4) : (by & 15u);
+        if constexpr (FMT == RSL_GEN_MA5) q |= ((blk[36 + (i >> 3)] >> (i & 7)) & 1u) << 4;
+        if constexpr (FMT == RSL_GEN_MA6) q |= ((blk[36 + (i & 15)] >> (2 * (i >> 4))) & 3u) << 4;
+    }
+    return q;
+}
+template <int FMT>
+__device__ __forceinline__ float ma_row_dot(const unsigned char *row, const float *x, int bpr) {
+    float acc = 0.0f;
+    for (int b = 0; b < bpr; ++b) {
+        const unsigned char *blk = row + (size_t)b * rsl_ma_bb(FMT);
+        const float *xb = x + b * 64;
+        float dot = 0.0f, sx = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            dot += (float)rsl_ma_code<FMT>(blk, i) * xb[i];
+            sx += xb[i];
+        }
+        acc += rsl_f16_bits_to_f32((unsigned short)(blk[0] | (blk[1] << 8))) * dot +
+               rsl_f16_bits_to_f32((unsigned short)(blk[2] | (blk[3] << 8))) * sx;
+    }
+    return acc;
+}
+
 // MXFP6: 25 B / 32 wts. { qs:[u8;24] LE bitstream of 32 six-bit E3M2 codes,
 // scale:e8m0 (byte 24) }. Element j occupies bits [6j, 6j+6); a 6-bit code
 // can straddle a byte boundary, so read a 16-bit window
@@ -17614,6 +17872,18 @@ RSL_PACKED_MATVEC(matvec_nvfp4g_rowdot,     nvfp4g_row_dot,   64,  36,  64)
 RSL_GEN_PUBLIC(matvec_nvfp4g_packed_f32, matvec_nvfp4g_rowdot, RSL_GEN_NVFP4G)
 RSL_PACKED_MATVEC(matvec_mxfp4g_rowdot,     mxfp4g_row_dot,   32,  17,  32)
 RSL_GEN_PUBLIC(matvec_mxfp4g_packed_f32, matvec_mxfp4g_rowdot, RSL_GEN_MXFP4G)
+RSL_PACKED_MATVEC(matvec_ma2_rowdot,   ma_row_dot<RSL_GEN_MA2>,  64,  20,  64)
+RSL_GEN_PUBLIC(matvec_ma2_packed_f32, matvec_ma2_rowdot, RSL_GEN_MA2)
+RSL_PACKED_MATVEC(matvec_ma3_rowdot,   ma_row_dot<RSL_GEN_MA3>,  64,  28,  64)
+RSL_GEN_PUBLIC(matvec_ma3_packed_f32, matvec_ma3_rowdot, RSL_GEN_MA3)
+RSL_PACKED_MATVEC(matvec_ma4_rowdot,   ma_row_dot<RSL_GEN_MA4>,  64,  36,  64)
+RSL_GEN_PUBLIC(matvec_ma4_packed_f32, matvec_ma4_rowdot, RSL_GEN_MA4)
+RSL_PACKED_MATVEC(matvec_ma5_rowdot,   ma_row_dot<RSL_GEN_MA5>,  64,  44,  64)
+RSL_GEN_PUBLIC(matvec_ma5_packed_f32, matvec_ma5_rowdot, RSL_GEN_MA5)
+RSL_PACKED_MATVEC(matvec_ma6_rowdot,   ma_row_dot<RSL_GEN_MA6>,  64,  52,  64)
+RSL_GEN_PUBLIC(matvec_ma6_packed_f32, matvec_ma6_rowdot, RSL_GEN_MA6)
+RSL_PACKED_MATVEC(matvec_ma8_rowdot,   ma_row_dot<RSL_GEN_MA8>,  64,  68,  64)
+RSL_GEN_PUBLIC(matvec_ma8_packed_f32, matvec_ma8_rowdot, RSL_GEN_MA8)
 RSL_PACKED_MATVEC(matvec_nvfp4_packed_f32,  nvfp4_row_dot,   16,   9,  16)
 RSL_PACKED_MATVEC(matvec_mxfp4_packed_f32,  mxfp4_row_dot,   32,  17,  32)
 RSL_PACKED_MATVEC(matvec_mxfp6_packed_f32,  mxfp6_row_dot,   32,  25,  32)
