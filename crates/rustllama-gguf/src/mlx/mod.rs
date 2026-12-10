@@ -54,15 +54,6 @@ pub(crate) fn err_msg(msg: String) -> GgufError {
     }
 }
 
-/// Whether the MLX block formats (`GgmlType::Ma2..Ma8`) exist in this build. Until they
-/// do, 4- / 5-bit codes go to Q4_1 / Q5_1 (exact) and the other widths are dequantized
-/// to f16.
-const MA_FORMATS: bool = false;
-
-fn ma_type(_bits: u32) -> Option<GgmlType> {
-    None
-}
-
 /// `quant_method`s of other quantizers' safetensors checkpoints (AWQ, GPTQ, ...): their
 /// own loader reads those.
 const FOREIGN_QUANT: &[&str] = &[
@@ -350,10 +341,15 @@ fn float_ggml(t: StDtype) -> GgmlType {
     }
 }
 
-/// The block format an affine weight of `bits` / `group` becomes, and its GGUF type.
+/// The block format an affine weight of `bits` / `group` becomes, and its GGUF type: the
+/// MA formats (`crate::ma`, 64-weight blocks) for a group of 64 or a multiple of it — the
+/// same codes, the scale / bias as an f16 header, a group of 128 two blocks under one
+/// header — and for a group of 32, whose two headers a 64-block cannot hold, Q4_1 / Q5_1
+/// (4- / 5-bit: the same codes and headers in 32-weight blocks); any other shape is
+/// dequantized to f16.
 fn affine_target(bits: u32, group: usize, k: usize) -> (AffineTarget, GgmlType) {
-    if MA_FORMATS && group.is_multiple_of(64) && k.is_multiple_of(64) {
-        if let Some(t) = ma_type(bits) {
+    if group.is_multiple_of(crate::ma::BLOCK) && k.is_multiple_of(crate::ma::BLOCK) {
+        if let Some(t) = crate::ma::type_of(bits) {
             return (AffineTarget::Ma(bits), t);
         }
     }

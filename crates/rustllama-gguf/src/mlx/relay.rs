@@ -36,22 +36,9 @@ impl AffineTarget {
         match self {
             AffineTarget::Q4_1 => k / 32 * 20,
             AffineTarget::Q5_1 => k / 32 * 24,
-            AffineTarget::Ma(b) => k / 64 * ma_block_bytes(b),
+            AffineTarget::Ma(b) => k / 64 * crate::ma::block_bytes(b),
             AffineTarget::F16 => k * 2,
         }
-    }
-}
-
-/// Bytes of one MA<bits> block (64 weights).
-pub(crate) fn ma_block_bytes(bits: u32) -> usize {
-    match bits {
-        2 => 20,
-        3 => 28,
-        4 => 36,
-        5 => 44,
-        6 => 52,
-        8 => 68,
-        _ => 0,
     }
 }
 
@@ -107,14 +94,19 @@ impl Header<'_> {
     }
 }
 
-/// `v` as the f16 a block header stores, counting a rounding.
+/// `v` as the f16 a block header stores (round to nearest even), counting a rounding.
 #[inline]
-fn header_f16(v: f32, inexact: &mut u64) -> [u8; 2] {
+fn header_h(v: f32, inexact: &mut u64) -> f16 {
     let h = f16::from_f32(v);
     if h.to_f32() != v && !v.is_nan() {
         *inexact += 1;
     }
-    h.to_le_bytes()
+    h
+}
+
+#[inline]
+fn header_f16(v: f32, inexact: &mut u64) -> [u8; 2] {
+    header_h(v, inexact).to_le_bytes()
 }
 
 /// One row of an affine-quantized MLX weight.
@@ -161,18 +153,19 @@ pub(crate) fn relay_affine_row(target: AffineTarget, row: &AffineRow, out: &mut 
         }
         AffineTarget::Ma(bits) => {
             debug_assert_eq!(bits, row.bits);
-            let bb = ma_block_bytes(bits);
-            let code_bytes = 64 * bits as usize / 8;
+            // A group of 128 (or more) is two (or more) blocks under the same header.
+            let bb = crate::ma::block_bytes(bits);
+            let code_bytes = crate::ma::BLOCK * bits as usize / 8;
             for (c, blk) in out.chunks_exact_mut(bb).enumerate() {
                 unpack_codes(
                     &row.codes[c * code_bytes..(c + 1) * code_bytes],
                     bits,
                     &mut q,
                 );
-                let g = row.g0 + c * 64 / row.group;
-                blk[0..2].copy_from_slice(&header_f16(row.scales.get(g), &mut inexact));
-                blk[2..4].copy_from_slice(&header_f16(row.biases.get(g), &mut inexact));
-                write_ma_payload(bits, &q, &mut blk[4..]);
+                let g = row.g0 + c * crate::ma::BLOCK / row.group;
+                let s = header_h(row.scales.get(g), &mut inexact);
+                let b = header_h(row.biases.get(g), &mut inexact);
+                crate::ma::pack_block(bits, s, b, &q, blk);
             }
         }
         AffineTarget::F16 => {
@@ -193,81 +186,6 @@ pub(crate) fn relay_affine_row(target: AffineTarget, row: &AffineRow, out: &mut 
         }
     }
     inexact
-}
-
-/// The code planes of one MA<bits> block (everything after the 4-byte header).
-pub(crate) fn write_ma_payload(bits: u32, q: &[u8; 64], out: &mut [u8]) {
-    // Low 2 bits, four 16-element planes per byte (MA2 / MA3).
-    let p2 = |shift: u32, out: &mut [u8]| {
-        for j in 0..16 {
-            out[j] = (0..4).fold(0u8, |b, t| b | ((q[j + 16 * t] >> shift) & 3) << (2 * t));
-        }
-    };
-    // Low 4 bits, two Q4_1-ordered 32-halves (MA4 / MA5 / MA6).
-    let n4 = |out: &mut [u8]| {
-        for j in 0..16 {
-            out[j] = (q[j] & 15) | (q[j + 16] & 15) << 4;
-            out[16 + j] = (q[32 + j] & 15) | (q[48 + j] & 15) << 4;
-        }
-    };
-    // One bit of every code, a LE u64.
-    let h1 = |bit: u32, out: &mut [u8]| {
-        let h = (0..64).fold(0u64, |h, i| h | (((q[i] >> bit) & 1) as u64) << i);
-        out[..8].copy_from_slice(&h.to_le_bytes());
-    };
-    match bits {
-        2 => p2(0, &mut out[..16]),
-        3 => {
-            p2(0, &mut out[..16]);
-            h1(2, &mut out[16..24]);
-        }
-        4 => n4(&mut out[..32]),
-        5 => {
-            n4(&mut out[..32]);
-            h1(4, &mut out[32..40]);
-        }
-        6 => {
-            n4(&mut out[..32]);
-            p2(4, &mut out[32..48]);
-        }
-        8 => out[..64].copy_from_slice(q),
-        _ => unreachable!("MA{bits}"),
-    }
-}
-
-/// Reference decode of MA<bits> blocks (the spec, scalar): `w = s * q + b`.
-#[cfg(test)]
-pub(crate) fn dequant_ma_ref(bits: u32, bytes: &[u8], out: &mut [f32]) {
-    let bb = ma_block_bytes(bits);
-    for (blk, o) in bytes.chunks_exact(bb).zip(out.as_chunks_mut::<64>().0) {
-        let s = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-        let b = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
-        let p = &blk[4..];
-        let h1 =
-            |at: usize, i: usize| (u64::from_le_bytes(p[at..at + 8].try_into().unwrap()) >> i) & 1;
-        for (i, w) in o.iter_mut().enumerate() {
-            let (j, t) = (i % 16, i / 16);
-            let lo2 = || ((p[j] >> (2 * t)) & 3) as u64;
-            let n = || {
-                let byte = p[(i / 32) * 16 + i % 16];
-                (if (i / 16) % 2 == 0 {
-                    byte & 15
-                } else {
-                    byte >> 4
-                }) as u64
-            };
-            let q = match bits {
-                2 => lo2(),
-                3 => lo2() | h1(16, i) << 2,
-                4 => n(),
-                5 => n() | h1(32, i) << 4,
-                6 => n() | (((p[32 + j] >> (2 * t)) & 3) as u64) << 4,
-                8 => p[i] as u64,
-                _ => unreachable!(),
-            };
-            *w = s * q as f32 + b;
-        }
-    }
 }
 
 /// Micro-scaled MLX modes: codes + one scale byte per group, no bias.
@@ -411,7 +329,7 @@ mod tests {
             match target {
                 AffineTarget::Q4_1 => crate::dequant::dequant_q4_1(&out, &mut got),
                 AffineTarget::Q5_1 => crate::dequant::dequant_q5_1(&out, &mut got),
-                AffineTarget::Ma(b) => dequant_ma_ref(b, &out, &mut got),
+                AffineTarget::Ma(b) => crate::ma::dequant_ma(b, &out, &mut got),
                 AffineTarget::F16 => crate::dequant::dequant_f16(&out, &mut got),
             }
             for i in 0..k {

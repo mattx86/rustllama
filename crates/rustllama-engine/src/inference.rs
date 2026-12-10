@@ -11390,6 +11390,34 @@ impl ContiguousEngine {
             .as_ref()
             .ok_or_else(|| crate::EngineError::Unimplemented("generate/chat require a tokenizer"))?
             .clone();
+        // A `SeqModel` (the generic per-layer forward — every Gemma, GLM-4 —, Qwen4,
+        // DeepSeek V4, Inkling, Mamba) is not the `LlamaModel` `drive_generation` runs:
+        // that slot holds a shell whose logits are flat (`-ln V` for every token), so a
+        // chat / generate stream sampled token 0 to `max_tokens`. Those stream through
+        // the token-id path, which routes to the model's own forward.
+        if self.seq_model.is_some() {
+            let engine = self.fork_for_concurrent_use();
+            let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Token, String>>(4);
+            tokio::task::spawn_blocking(move || {
+                let ids = match tokenizer.encode(&prompt, tokenizer.add_bos_token()) {
+                    Ok(ids) => ids.into_iter().map(|v| v as i32).collect::<Vec<i32>>(),
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                if let Err(e) = engine.generate_token_ids_streaming(&ids, &sampling, None, &tx) {
+                    let _ = tx.blocking_send(Err(e.to_string()));
+                }
+            });
+            let stream = async_stream::stream! {
+                let mut rx = rx;
+                while let Some(item) = rx.recv().await {
+                    yield item.map_err(crate::EngineError::Engine);
+                }
+            };
+            return Ok(Box::pin(stream));
+        }
         let model = self.model.clone();
         let state = self.state.clone();
         let max_ctx = self.max_ctx;

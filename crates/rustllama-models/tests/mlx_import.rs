@@ -7,7 +7,9 @@
 //!   half-split) gives the same logits.
 //! - A directory reads as the GGUF file holding the same bytes: the virtual GGUF's
 //!   tensors and metadata, written to a file and loaded from it, give bit-identical
-//!   logits — MLX 4-bit (re-laid to Q4_1), 3-bit (to F16) and float weights alike.
+//!   logits — MLX affine weights (re-laid to MA2..MA8, or at a group of 32 to Q4_1 /
+//!   F16) and float weights alike.
+//! - MA weights run as the values they stand for (`scale * q + bias`).
 
 use std::path::{Path, PathBuf};
 
@@ -56,10 +58,9 @@ fn f32_t(name: &str, shape: &[u64], v: &[f32]) -> T {
     }
 }
 
-/// MLX's affine quantization of `w` (`[rows, k]`, groups along k): per group
-/// `scale = (max - min) / (2^bits - 1)`, `bias = min`, codes packed LSB-first into
-/// u32 words; scales / biases f16.
-fn mlx_affine(module: &str, w: &[f32], rows: usize, k: usize, bits: u32, group: usize) -> Vec<T> {
+/// MLX's affine quantization of `w` (groups of `group` along each row): per group
+/// `scale = (max - min) / (2^bits - 1)`, `bias = min` (both f16), and the codes.
+fn affine_codes(w: &[f32], bits: u32, group: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
     let levels = ((1u32 << bits) - 1) as f32;
     let mut codes = Vec::with_capacity(w.len());
     let (mut sc, mut bi) = (Vec::new(), Vec::new());
@@ -74,6 +75,23 @@ fn mlx_affine(module: &str, w: &[f32], rows: usize, k: usize, bits: u32, group: 
             codes.push(((x - b) / s).round().clamp(0.0, levels) as u32);
         }
     }
+    (codes, sc, bi)
+}
+
+/// The values MLX's affine weights stand for: `scale * q + bias`.
+fn affine_values(w: &[f32], bits: u32, group: usize) -> Vec<f32> {
+    let (codes, sc, bi) = affine_codes(w, bits, group);
+    codes
+        .iter()
+        .enumerate()
+        .map(|(i, &q)| sc[i / group] * q as f32 + bi[i / group])
+        .collect()
+}
+
+/// MLX's affine quantization of `w` (`[rows, k]`): the codes packed LSB-first into u32
+/// words, scales / biases f16.
+fn mlx_affine(module: &str, w: &[f32], rows: usize, k: usize, bits: u32, group: usize) -> Vec<T> {
+    let (codes, sc, bi) = affine_codes(w, bits, group);
     let mut words = vec![0u32; (codes.len() * bits as usize).div_ceil(32)];
     for (i, &c) in codes.iter().enumerate() {
         let bit = i * bits as usize;
@@ -111,20 +129,38 @@ fn mlx_affine(module: &str, w: &[f32], rows: usize, k: usize, bits: u32, group: 
     ]
 }
 
-/// A dense llama-shaped checkpoint (HF names, HF layouts); the linear layers as f32
-/// or MLX affine `bits`-bit.
-fn checkpoint(bits: Option<u32>, seed: u64) -> Vec<T> {
+/// How a checkpoint stores its linear layers.
+#[derive(Clone, Copy, PartialEq)]
+enum W {
+    F32,
+    /// MLX affine, `(bits, group)`.
+    Mlx(u32, usize),
+    /// f32 holding exactly the values `Mlx(bits, group)` stands for.
+    Values(u32, usize),
+}
+
+impl W {
+    fn quant(self) -> Option<(u32, usize)> {
+        match self {
+            W::Mlx(b, g) => Some((b, g)),
+            _ => None,
+        }
+    }
+}
+
+/// A dense llama-shaped checkpoint (HF names, HF layouts); the linear layers as `w`.
+fn checkpoint(w: W, seed: u64) -> Vec<T> {
     let mut r = Rng(seed);
     let mut out = Vec::new();
     let mut mat = |out: &mut Vec<T>, r: &mut Rng, name: &str, rows: usize, k: usize, a: f32| {
-        let w: Vec<f32> = (0..rows * k).map(|_| r.sym(a)).collect();
-        match bits {
-            Some(b) => out.extend(mlx_affine(name, &w, rows, k, b, 32)),
-            None => out.push(f32_t(
-                &format!("{name}.weight"),
-                &[rows as u64, k as u64],
-                &w,
-            )),
+        let v: Vec<f32> = (0..rows * k).map(|_| r.sym(a)).collect();
+        let dense = |v: &[f32]| f32_t(&format!("{name}.weight"), &[rows as u64, k as u64], v);
+        // As mlx-lm's quantizer: a layer whose input width is not a multiple of the group
+        // stays unquantized.
+        match w {
+            W::Mlx(b, g) if k.is_multiple_of(g) => out.extend(mlx_affine(name, &v, rows, k, b, g)),
+            W::Values(b, g) if k.is_multiple_of(g) => out.push(dense(&affine_values(&v, b, g))),
+            _ => out.push(dense(&v)),
         }
     };
     let norm = |r: &mut Rng| -> Vec<f32> { (0..D).map(|_| 1.0 + r.sym(0.1)).collect() };
@@ -235,7 +271,7 @@ fn tokenizer_json() -> serde_json::Value {
     })
 }
 
-fn write_dir(name: &str, model_type: &str, bits: Option<u32>, tensors: &[T]) -> PathBuf {
+fn write_dir(name: &str, model_type: &str, q: Option<(u32, usize)>, tensors: &[T]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "rustllama-mlx-import-{}-{name}",
         std::process::id()
@@ -256,8 +292,8 @@ fn write_dir(name: &str, model_type: &str, bits: Option<u32>, tensors: &[T]) -> 
         "max_position_embeddings": 256,
         "tie_word_embeddings": false,
     });
-    if let Some(b) = bits {
-        cfg["quantization"] = json!({"group_size": 32, "bits": b});
+    if let Some((b, g)) = q {
+        cfg["quantization"] = json!({"group_size": g, "bits": b});
     }
     std::fs::write(
         dir.join("config.json"),
@@ -305,10 +341,14 @@ fn max_rel_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
 
 #[test]
 fn interleaved_reorder_matches_half_split_rotation() {
-    for (bits, tag) in [(None, "f32"), (Some(4), "q4")] {
-        let ts = checkpoint(bits, 7);
-        let as_llama = write_dir(&format!("llama-{tag}"), "llama", bits, &ts);
-        let as_qwen2 = write_dir(&format!("qwen2-{tag}"), "qwen2", bits, &ts);
+    for (w, tag) in [
+        (W::F32, "f32"),
+        (W::Mlx(4, 32), "q4"),
+        (W::Mlx(4, 64), "ma4"),
+    ] {
+        let ts = checkpoint(w, 7);
+        let as_llama = write_dir(&format!("llama-{tag}"), "llama", w.quant(), &ts);
+        let as_qwen2 = write_dir(&format!("qwen2-{tag}"), "qwen2", w.quant(), &ts);
         let gl = Gguf::open(&as_llama).unwrap();
         let gq = Gguf::open(&as_qwen2).unwrap();
         assert_eq!(gl.architecture(), Some("llama"));
@@ -351,16 +391,18 @@ fn write_gguf(g: &Gguf, path: &Path) {
 
 #[test]
 fn directory_reads_as_the_gguf_file_of_its_bytes() {
-    for (bits, tag) in [(None, "f32"), (Some(4), "q4"), (Some(3), "q3")] {
-        let ts = checkpoint(bits, 11);
-        let dir = write_dir(&format!("file-{tag}"), "llama", bits, &ts);
+    use rustllama_gguf::GgmlType;
+    for (w, tag, ty) in [
+        (W::F32, "f32", GgmlType::F32),
+        (W::Mlx(4, 32), "q4", GgmlType::Q4_1),
+        (W::Mlx(3, 32), "q3", GgmlType::F16),
+        (W::Mlx(4, 64), "ma4", GgmlType::Ma4),
+        (W::Mlx(3, 64), "ma3", GgmlType::Ma3),
+    ] {
+        let ts = checkpoint(w, 11);
+        let dir = write_dir(&format!("file-{tag}"), "llama", w.quant(), &ts);
         let gv = Gguf::open(&dir).unwrap();
-        if bits == Some(4) {
-            assert_eq!(
-                gv.tensor("blk.0.ffn_up.weight").unwrap().dtype,
-                rustllama_gguf::GgmlType::Q4_1
-            );
-        }
+        assert_eq!(gv.tensor("blk.0.ffn_up.weight").unwrap().dtype, ty, "{tag}");
         let file = dir.join("exported.gguf");
         write_gguf(&gv, &file);
         let gf = Gguf::open(&file).unwrap();
@@ -369,5 +411,48 @@ fn directory_reads_as_the_gguf_file_of_its_bytes() {
         drop(gv);
         drop(gf);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// MLX affine weights re-laid as the MA block formats run as the values they stand for:
+/// the forward over a directory of MLX codes equals the forward over f32 weights holding
+/// `scale * q + bias` exactly, to float summation order — every code width, a group of
+/// 64 and of 128 (two blocks under one header).
+#[test]
+fn ma_weights_run_as_their_values() {
+    use rustllama_gguf::GgmlType;
+    for (bits, group, ty) in [
+        (2, 64, GgmlType::Ma2),
+        (3, 64, GgmlType::Ma3),
+        (4, 64, GgmlType::Ma4),
+        (5, 64, GgmlType::Ma5),
+        (6, 64, GgmlType::Ma6),
+        (8, 64, GgmlType::Ma8),
+        (4, 128, GgmlType::Ma4),
+    ] {
+        let tag = format!("ma{bits}g{group}");
+        let quant = write_dir(
+            &format!("q-{tag}"),
+            "qwen2",
+            Some((bits, group)),
+            &checkpoint(W::Mlx(bits, group), 13),
+        );
+        let dense = write_dir(
+            &format!("v-{tag}"),
+            "qwen2",
+            None,
+            &checkpoint(W::Values(bits, group), 13),
+        );
+        let (gq, gd) = (Gguf::open(&quant).unwrap(), Gguf::open(&dense).unwrap());
+        assert_eq!(gq.tensor("blk.1.ffn_down.weight").unwrap().dtype, ty);
+        let d = max_rel_diff(&run(&gq), &run(&gd));
+        assert!(
+            d < 1e-4,
+            "{tag}: MA vs its values differ by {d} of their scale"
+        );
+        drop(gq);
+        drop(gd);
+        let _ = std::fs::remove_dir_all(&quant);
+        let _ = std::fs::remove_dir_all(&dense);
     }
 }

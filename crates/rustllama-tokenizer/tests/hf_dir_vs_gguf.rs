@@ -18,6 +18,7 @@ const TEXTS: &[&str] = &[
     "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>",
     "   ",
     "a",
+    "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n\nfor i in range(10):\n    print(fib(i))\n",
 ];
 
 #[test]
@@ -55,20 +56,27 @@ fn directory_tokenizer_matches_the_gguf() {
                 content: "And 3 + 3?",
             },
         ];
+        // The two chat templates are whatever each file ships (a GGUF's converter may have
+        // carried another revision of it), so a different rendering is reported, not failed;
+        // each rendering must still tokenize the same under both tokenizers.
         let pd = td.render_chat(&msgs, true).unwrap();
         let pg = tg.render_chat(&msgs, true).unwrap();
         if pd != pg {
-            println!("{dir}: chat prompts differ:\n--- dir\n{pd}\n--- gguf\n{pg}");
+            println!("{dir}: chat templates render differently:\n--- dir\n{pd}\n--- gguf\n{pg}");
         }
-        let (a, b) = (td.encode(&pd, true).unwrap(), tg.encode(&pg, true).unwrap());
-        if a != b {
-            mismatches += 1;
-            println!("{dir}: chat prompt ids differ:\n  dir  {a:?}\n  gguf {b:?}");
+        let n_ids = td.encode(&pd, true).unwrap().len();
+        for p in [&pd, &pg] {
+            let a = td.encode(p, true).unwrap();
+            let b = tg.encode(p, true).unwrap();
+            if a != b {
+                mismatches += 1;
+                println!("{dir}: chat prompt ids differ:\n  dir  {a:?}\n  gguf {b:?}");
+            }
         }
         println!(
             "{dir}: {} texts x 2 + chat prompt ({} ids), {mismatches} mismatches; BOS {:?} / {:?}, EOS {:?} / {:?}, eog {:?} / {:?}",
             TEXTS.len(),
-            a.len(),
+            n_ids,
             td.bos_token_id(),
             tg.bos_token_id(),
             td.eos_token_id(),

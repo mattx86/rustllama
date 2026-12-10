@@ -170,6 +170,9 @@ fn decode(g: &Gguf, name: &str) -> Vec<f32> {
         GgmlType::Bf16 => crate::dequant::dequant_bf16(bytes, &mut out),
         GgmlType::Q4_1 => crate::dequant::dequant_q4_1(bytes, &mut out),
         GgmlType::Q5_1 => crate::dequant::dequant_q5_1(bytes, &mut out),
+        t if crate::ma::bits_of(t).is_some() => {
+            crate::ma::dequant_ma(crate::ma::bits_of(t).unwrap(), bytes, &mut out)
+        }
         t => panic!("decode {t:?}"),
     }
     out
@@ -253,9 +256,9 @@ fn qwen3_mlx_dir_opens_as_gguf() {
         "tied: no output tensor"
     );
     let ty = |n: &str| g.tensor(n).unwrap().dtype;
-    assert_eq!(ty("token_embd.weight"), GgmlType::Q4_1);
-    assert_eq!(ty("blk.0.ffn_up.weight"), GgmlType::Q5_1);
-    assert_eq!(ty("blk.0.ffn_down.weight"), GgmlType::F16);
+    assert_eq!(ty("token_embd.weight"), GgmlType::Ma4);
+    assert_eq!(ty("blk.0.ffn_up.weight"), GgmlType::Ma5);
+    assert_eq!(ty("blk.0.ffn_down.weight"), GgmlType::Ma3);
     // One-dimensional weights are f32, as a GGUF holds them.
     assert_eq!(ty("blk.0.attn_norm.weight"), GgmlType::F32);
     assert_eq!(
