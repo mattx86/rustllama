@@ -306,7 +306,8 @@ pub const VERDICT_GEMM_Q8_0_64X128_FASTER: &str = "gemm:q8_0_w8a8_tc_64x128_fast
 /// matvec. The decode twin of [`VERDICT_GEMM_Q4K_W8A8_TC`].
 pub const VERDICT_MATVEC_Q4K_W4A8: &str = "matvec:q4_k_w4a8";
 /// Generic-format W8A8 decode matvec, per format: `matvec:gen_w8a8:<fmt>` (`q3_k`,
-/// `q2_k`, `iq3_s`). The activation int8 with one scale a 128 elements (each lane's 16
+/// `q2_k`, `iq3_s`, the IQ grid formats, `nvfp4g`, the MLX affine `ma2` .. `ma8`). The
+/// activation int8 with one scale a 128 elements (each lane's 16
 /// weights of a super-block lie in one 128-half, so a row's super-block is ONE integer
 /// dot by DP4A); LOSSY — passes where it matches the fair per-128 W8A8 reference, its
 /// fused / accumulating / mixed launches are bit-identical to the separate ones, AND it

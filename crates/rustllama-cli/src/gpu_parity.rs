@@ -7874,16 +7874,18 @@ fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static 
         "iq1_s" => ck::CudaPackedKind::Iq1_S,
         "iq1_m" => ck::CudaPackedKind::Iq1_M,
         "nvfp4g" => ck::CudaPackedKind::Nvfp4Ggml,
+        "ma2" => ck::CudaPackedKind::Ma2,
+        "ma3" => ck::CudaPackedKind::Ma3,
+        "ma4" => ck::CudaPackedKind::Ma4,
+        "ma5" => ck::CudaPackedKind::Ma5,
+        "ma6" => ck::CudaPackedKind::Ma6,
+        "ma8" => ck::CudaPackedKind::Ma8,
         _ => ck::CudaPackedKind::Q2_K,
     };
     let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
         return ("SKIP", "no generic MMVQ format".into());
     };
-    let layout = if dt == "nvfp4g" {
-        &NVFP4G_LAYOUT
-    } else {
-        LAYOUTS.iter().find(|l| l.name == dt).expect("layout")
-    };
+    let layout = layout_find(dt).expect("layout");
     let q4k = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
     let w8 = |on: bool| ck::set_gen_w8a8_mask(if on { 1 << fmt_bit } else { 0 });
 
@@ -10588,8 +10590,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // Q3_K / Q2_K / IQ3_S decode matvecs over int8 activations, one scale a 128 (each lane's 16
     // weights of a super-block lie in one 128-half, so a row's super-block is one integer dot),
     // and the int8-only IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M ones (their row-dot
-    // kernels where off). Graded and timed per format with only its bit of the backend mask
-    // set (`gen_w8a8_probe`); the mask the dispatch pushed is restored after each.
+    // kernels where off), and the MLX affine MA2..MA8 (a 64-block's half one integer dot, the
+    // bias through the activation's integer sum). Graded and timed per format with only its
+    // bit of the backend mask set (`gen_w8a8_probe`); the mask the dispatch pushed is restored
+    // after each.
     {
         let saved_mask = ck::gen_w8a8_mask();
         for &(dt, fmt_bit) in &[
@@ -10603,6 +10607,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ("iq1_s", 13),
             ("iq1_m", 14),
             ("nvfp4g", 15),
+            ("ma2", 17),
+            ("ma3", 18),
+            ("ma4", 19),
+            ("ma5", 20),
+            ("ma6", 21),
+            ("ma8", 22),
         ] {
             let name = format!("{}{dt}", rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX);
             if !ck::gen_mmvq_on() || std::env::var_os("RUSTLLAMA_QX_W8A8").is_some() {
