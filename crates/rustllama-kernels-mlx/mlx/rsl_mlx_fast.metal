@@ -3,7 +3,9 @@
 // (Q5_0, Q5_1, Q4_1, IQ4_NL — what a Q4_K_M model stores its tensors of a K that is not a
 // multiple of 256 in: Gemma 3 1B's d_model 1152 puts q / k / v / gate / up in Q5_0), and
 // the other K-quants Q5_K, Q3_K, Q2_K, IQ4_XS (the bulk of Q4_K_S / Q5_K_M / Q3_K_M / Q2_K /
-// IQ4_XS models: Qwen3.5-4B Q4_K_S keeps every DeltaNet layer's ssm_out in Q5_K).
+// IQ4_XS models: Qwen3.5-4B Q4_K_S keeps every DeltaNet layer's ssm_out in Q5_K), and the IQ
+// grid formats IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M (IQ3_M / IQ3_XXS / IQ2
+// / IQ1 models; their tables are the generated iq_grids_metal.h every backend shares).
 //
 // Compiled into a metallib of its OWN (build.rs): these kernels were written without a
 // Mac, so a compile failure here must not take the base kernels in rsl_mlx.metal with
@@ -46,6 +48,17 @@ using namespace metal;
 #define RSL_MLXF_Q3_K 9
 #define RSL_MLXF_Q2_K 10
 #define RSL_MLXF_IQ4_XS 11
+#define RSL_MLXF_IQ3_S 12
+#define RSL_MLXF_IQ3_XXS 13
+#define RSL_MLXF_IQ2_XXS 14
+#define RSL_MLXF_IQ2_XS 15
+#define RSL_MLXF_IQ2_S 16
+#define RSL_MLXF_IQ1_S 17
+#define RSL_MLXF_IQ1_M 18
+
+// The IQ codebooks and their derived forms (IQ*_GRID_MLX, KSIGN_MASK_MLX, IQ1S_NIB_MLX), generated
+// by build.rs from rustllama-gguf's tables (rustllama-kernels-common's IqTables).
+#include "iq_grids_metal.h"
 
 #define MV_NSG 2   // simdgroups a decode threadgroup
 #define MV_R 4     // rows a simdgroup: each lane's activation loads serve all of them
@@ -625,6 +638,288 @@ static inline void rsl_mv_iq4_xs_body(device const uchar *w, device const float 
 RSL_MLXF_MV_PAIR(rsl_mlxf_mv_iq4_xs, rsl_mv_iq4_xs_body)
 
 // ---------------------------------------------------------------------------------
+// The IQ grid formats: 256-weight super-blocks (K % 256), 2-byte aligned, every word read
+// through rsl_u32_a2. Sub-block ib (0..7) is 32 weights = four 8-weight groups l:
+//   IQ2_XXS  66 = { f16 d; u32 q[16] }: q[2ib] four grid indices (a byte each), q[2ib + 1]
+//            four 7-bit sign indices at 7l and the scale s at 28: d (2s + 1) / 8.
+//   IQ2_XS   74 = { f16 d; u16 q[32]; u8 sc[8] }: q[4ib + l] = 9-bit grid index | 7-bit sign
+//            index << 9; scale nibble l / 2 of sc[ib] (per 16 weights).
+//   IQ2_S    82 = { f16 d; u8 qs[32]; u8 signs[32]; u8 qh[8]; u8 sc[8] }: grid index qs[4ib + l]
+//            | (qh[ib] >> 2l & 3) << 8, sign byte signs[4ib + l]; IQ2_XS's scales.
+//   IQ3_XXS  98 = { f16 d; u8 qs[64]; u32 sas[8] }: grid entries (4 weights) qs[8ib + 2l], + 1;
+//            sas[ib]'s 7-bit sign index at 7l, scale s at 28: d (2s + 1) / 4.
+//   IQ3_S   110 = { f16 d; u8 qs[64]; u8 qh[8]; u8 signs[32]; u8 sc[4] }: 9-bit grid indices
+//            (qh[ib] bit 2l / 2l + 1 the ninth), sign byte signs[4ib + l], d (2s + 1).
+//   IQ1_S    50 = { f16 d; u8 qs[32]; u16 qh[8] }: index qs[4ib + l] | (qh[ib] >> 3l & 7) << 8,
+//            d (2 (qh >> 12 & 7) + 1) (g + delta), delta -1/8 where qh bit 15 is set, else 1/8.
+//   IQ1_M    56 = { u8 qs[32]; u8 qh[16]; u16 sc[4] }: d's 16 bits the top nibbles of sc; a
+//            group's 3 high index bits and delta sign (bit 3) one nibble of qh[2ib..]; 3-bit
+//            scales per 16 weights in sc[ib / 2].
+// rsl_iq_dec gives a group's eight values as two words of int8 (the signs applied to the
+// packed grid bytes: byte mask m = 0xFF where negative, (g ^ m) + (m & 0x01010101) — no grid
+// value is 0, so no byte carries into the next), and its scale. IQ1 reads IQ1S_NIB (codes
+// g + 1 as nibbles — elements 0..3 the low nibbles of the word's bytes, 4..7 the high — 8 KB
+// where the u64 grid is 16) and gives the unsigned codes with off = delta - 1 (value = scale
+// (code + off)), which the decode matvec takes through the group's activation sum. One
+// decoder for the decode matvec (tables staged in threadgroup memory) and the GEMMs'
+// dequant (the constant tables).
+// ---------------------------------------------------------------------------------
+#define RSL_IQ_BYTES(F)                                                                \
+    ((F) == RSL_MLXF_IQ3_S ? 110 : (F) == RSL_MLXF_IQ3_XXS ? 98 : (F) == RSL_MLXF_IQ2_XXS ? 66 \
+     : (F) == RSL_MLXF_IQ2_XS ? 74 : (F) == RSL_MLXF_IQ2_S ? 82 : (F) == RSL_MLXF_IQ1_S ? 50 : 56)
+#define RSL_IQ_IS2(F) ((F) == RSL_MLXF_IQ2_XXS || (F) == RSL_MLXF_IQ2_XS || (F) == RSL_MLXF_IQ2_S)
+#define RSL_IQ_IS1(F) ((F) == RSL_MLXF_IQ1_S || (F) == RSL_MLXF_IQ1_M)
+// Entries of the IQ2 grids (the sign masks follow them in the decode's staged table).
+#define RSL_IQ2_NG(F) ((F) == RSL_MLXF_IQ2_XXS ? 256 : (F) == RSL_MLXF_IQ2_XS ? 512 : 1024)
+
+static inline uint rsl_iq_sgn(uint g, uint m) { return (g ^ m) + (m & 0x01010101u); }
+// Byte j = 0xFF where bit j of the nibble is set (the bits spread to the bytes' bit 0 by
+// one multiply with no carries, as rsl_spread4_b4).
+static inline uint rsl_iq_nmask(uint n) { return ((n * 0x00204081u) & 0x01010101u) * 0xFFu; }
+static inline float4 rsl_c4(uint u) { return float4(as_type<char4>(u)); }
+static inline float4 rsl_u4(uint u) { return float4(as_type<uchar4>(u)); }
+
+// Groups l0 .. l0 + NL - 1 of sub-block ib of block `blk`: q[i] their int8 words (IQ1: codes),
+// sc[i] their scales, off[i] the IQ1 offset (0 otherwise). grid / smask: the format's grid
+// (u64 for IQ2, u32 for IQ3, IQ1S_NIB for IQ1) and KSIGN_MASK, in any address space.
+template <int F, int NL, typename G, typename S>
+static inline void rsl_iq_dec(device const uchar *blk, int ib, int l0, G grid, S smask,
+                              thread uint2 *q, thread float *sc, thread float *off)
+{
+    if (F == RSL_MLXF_IQ2_XXS) {
+        const uint a0 = rsl_u32_a2(blk + 2 + 8 * ib), a1 = rsl_u32_a2(blk + 6 + 8 * ib);
+        const float s = rsl_f16_a2(blk) * (float)(2u * (a1 >> 28) + 1u) * 0.125f;
+        for (int i = 0; i < NL; ++i) {
+            const uint l = (uint)(l0 + i);
+            const ulong g = grid[(a0 >> (8u * l)) & 255u];
+            const ulong m = smask[(a1 >> (7u * l)) & 127u];
+            q[i] = uint2(rsl_iq_sgn((uint)g, (uint)m), rsl_iq_sgn((uint)(g >> 32), (uint)(m >> 32)));
+            sc[i] = s;
+            off[i] = 0.0f;
+        }
+    } else if (F == RSL_MLXF_IQ2_XS || F == RSL_MLXF_IQ2_S) {
+        const float d = rsl_f16_a2(blk) * 0.125f;
+        const uint scb = (uint)blk[(F == RSL_MLXF_IQ2_XS ? 66 : 74) + ib];
+        uint p0, p1, qh = 0;
+        if (F == RSL_MLXF_IQ2_XS) {
+            p0 = rsl_u32_a2(blk + 2 + 8 * ib);
+            p1 = rsl_u32_a2(blk + 6 + 8 * ib);
+        } else {
+            p0 = rsl_u32_a2(blk + 2 + 4 * ib);   // grid indices' low bytes
+            p1 = rsl_u32_a2(blk + 34 + 4 * ib);  // sign bytes
+            qh = (uint)blk[66 + ib];
+        }
+        for (int i = 0; i < NL; ++i) {
+            const uint l = (uint)(l0 + i);
+            ulong g;
+            uint mlo, mhi;
+            if (F == RSL_MLXF_IQ2_XS) {
+                const uint qv = ((l < 2u ? p0 : p1) >> (16u * (l & 1u))) & 0xFFFFu;
+                g = grid[qv & 511u];
+                const ulong m = smask[qv >> 9];
+                mlo = (uint)m;
+                mhi = (uint)(m >> 32);
+            } else {
+                g = grid[((p0 >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u)];
+                const uint sb = (p1 >> (8u * l)) & 255u;
+                mlo = rsl_iq_nmask(sb & 15u);
+                mhi = rsl_iq_nmask(sb >> 4);
+            }
+            q[i] = uint2(rsl_iq_sgn((uint)g, mlo), rsl_iq_sgn((uint)(g >> 32), mhi));
+            sc[i] = d * (float)(2u * ((scb >> (4u * (l >> 1))) & 15u) + 1u);
+            off[i] = 0.0f;
+        }
+    } else if (F == RSL_MLXF_IQ3_XXS || F == RSL_MLXF_IQ3_S) {
+        const uint qa = rsl_u32_a2(blk + 2 + 8 * ib), qb = rsl_u32_a2(blk + 6 + 8 * ib);
+        float s;
+        uint aux = 0, sg = 0, qh = 0;
+        if (F == RSL_MLXF_IQ3_XXS) {
+            aux = rsl_u32_a2(blk + 66 + 4 * ib);
+            s = rsl_f16_a2(blk) * (float)(2u * (aux >> 28) + 1u) * 0.25f;
+        } else {
+            qh = (uint)blk[66 + ib];
+            sg = rsl_u32_a2(blk + 74 + 4 * ib);
+            s = rsl_f16_a2(blk) * (float)(2u * (((uint)blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) + 1u);
+        }
+        for (int i = 0; i < NL; ++i) {
+            const uint l = (uint)(l0 + i);
+            const uint w = l < 2u ? qa : qb;
+            const uint sh = 16u * (l & 1u);
+            uint i1 = (w >> sh) & 255u, i2 = (w >> (sh + 8u)) & 255u, mlo, mhi;
+            if (F == RSL_MLXF_IQ3_XXS) {
+                const ulong m = smask[(aux >> (7u * l)) & 127u];
+                mlo = (uint)m;
+                mhi = (uint)(m >> 32);
+            } else {
+                i1 |= (qh << (8u - 2u * l)) & 256u;
+                i2 |= (qh << (7u - 2u * l)) & 256u;
+                const uint sb = (sg >> (8u * l)) & 255u;
+                mlo = rsl_iq_nmask(sb & 15u);
+                mhi = rsl_iq_nmask(sb >> 4);
+            }
+            q[i] = uint2(rsl_iq_sgn((uint)grid[i1], mlo), rsl_iq_sgn((uint)grid[i2], mhi));
+            sc[i] = s;
+            off[i] = 0.0f;
+        }
+    } else if (F == RSL_MLXF_IQ1_S) {
+        const uint qs = rsl_u32_a2(blk + 2 + 4 * ib);
+        const uint qh = (uint)*(device const ushort *)(blk + 34 + 2 * ib);
+        const float s = rsl_f16_a2(blk) * (float)(2u * ((qh >> 12) & 7u) + 1u);
+        const float o = ((qh & 0x8000u) ? -0.125f : 0.125f) - 1.0f;
+        for (int i = 0; i < NL; ++i) {
+            const uint l = (uint)(l0 + i);
+            const uint u = (uint)grid[((qs >> (8u * l)) & 255u) | (((qh >> (3u * l)) & 7u) << 8)];
+            q[i] = uint2(u & 0x0F0F0F0Fu, (u >> 4) & 0x0F0F0F0Fu);
+            sc[i] = s;
+            off[i] = o;
+        }
+    } else {  // IQ1_M
+        const uint qs = rsl_u32_a2(blk + 4 * ib);
+        const uint qh = (uint)*(device const ushort *)(blk + 32 + 2 * ib);
+        const uint s01 = rsl_u32_a2(blk + 48), s23 = rsl_u32_a2(blk + 52);
+        const uint db = ((s01 >> 12) & 0xFu) | ((s01 >> 24) & 0xF0u) | ((s23 >> 4) & 0xF00u)
+                        | ((s23 >> 16) & 0xF000u);
+        const float d = (float)as_type<half>((ushort)db);
+        const uint sw = ((ib >> 1) < 2 ? s01 : s23) >> (16u * (uint)((ib >> 1) & 1));
+        const uint sh0 = 6u * (uint)(ib & 1);
+        const float sa = d * (float)(2u * ((sw >> sh0) & 7u) + 1u);
+        const float sb = d * (float)(2u * ((sw >> (sh0 + 3u)) & 7u) + 1u);
+        for (int i = 0; i < NL; ++i) {
+            const uint l = (uint)(l0 + i);
+            const uint nib = (qh >> (4u * l)) & 15u;
+            const uint u = (uint)grid[((qs >> (8u * l)) & 255u) | ((nib & 7u) << 8)];
+            q[i] = uint2(u & 0x0F0F0F0Fu, (u >> 4) & 0x0F0F0F0Fu);
+            sc[i] = l < 2u ? sa : sb;
+            off[i] = ((nib & 8u) ? -0.125f : 0.125f) - 1.0f;
+        }
+    }
+}
+
+// The decode matvec: a lane a sub-block (8 lanes a super-block, 4 super-blocks a step), its 32
+// activations loaded once and used for its MV_R rows; the format's tables staged into
+// threadgroup memory by the kernel (t64: an IQ2 grid then KSIGN_MASK, or IQ3_XXS's KSIGN_MASK;
+// t32: an IQ3 grid or IQ1S_NIB) — a lane's grid lookups are random, one per 4 or 8 weights.
+template <int F>
+static inline void rsl_mv_iq_body(device const uchar *w, device const float *x,
+                                  device float *out, int K, int M, uint tg, uint sg, uint lane,
+                                  threadgroup const ulong *t64, threadgroup const uint *t32)
+{
+    const int nb = K / 256;
+    const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
+    const int ib = (int)(lane & 7);
+    float acc[MV_R];
+    for (int r = 0; r < MV_R; ++r) acc[r] = 0.0f;
+    for (int b = (int)(lane >> 3); b < nb; b += 4) {
+        device const float4 *xp = (device const float4 *)(x + b * 256 + ib * 32);
+        float4 xv[8];
+        for (int i = 0; i < 8; ++i) xv[i] = xp[i];
+        float xs[4];
+        for (int l = 0; l < 4; ++l)
+            xs[l] = RSL_IQ_IS1(F) ? rsl_sum4(xv[2 * l]) + rsl_sum4(xv[2 * l + 1]) : 0.0f;
+        for (int r = 0; r < MV_R; ++r) {
+            const int m = row0 + r;
+            if (m >= M) break;
+            device const uchar *blk =
+                w + ((ulong)m * (ulong)nb + (ulong)b) * (ulong)RSL_IQ_BYTES(F);
+            uint2 q[4];
+            float sc[4], off[4];
+            if (RSL_IQ_IS2(F))
+                rsl_iq_dec<F, 4>(blk, ib, 0, t64, t64 + RSL_IQ2_NG(F), q, sc, off);
+            else
+                rsl_iq_dec<F, 4>(blk, ib, 0, t32, t64, q, sc, off);
+            float s = 0.0f;
+            for (int l = 0; l < 4; ++l) {
+                float v;
+                if (RSL_IQ_IS1(F))
+                    v = dot(rsl_u4(q[l].x), xv[2 * l]) + dot(rsl_u4(q[l].y), xv[2 * l + 1])
+                        + off[l] * xs[l];
+                else
+                    v = dot(rsl_c4(q[l].x), xv[2 * l]) + dot(rsl_c4(q[l].y), xv[2 * l + 1]);
+                s += sc[l] * v;
+            }
+            acc[r] += s;
+        }
+    }
+    for (int r = 0; r < MV_R; ++r) {
+        const float v = simd_sum(acc[r]);
+        const int m = row0 + r;
+        if (lane == 0 && m < M) out[m] = v;
+    }
+}
+
+// Stage format F's tables (rsl_mv_iq_body's t64 / t32) with nt threads.
+template <int F>
+static inline void rsl_iq_stage(threadgroup ulong *t64, threadgroup uint *t32, uint t, uint nt) {
+    if (F == RSL_MLXF_IQ2_XXS) {
+        for (uint i = t; i < 256u; i += nt) t64[i] = IQ2XXS_GRID_MLX[i];
+    } else if (F == RSL_MLXF_IQ2_XS) {
+        for (uint i = t; i < 512u; i += nt) t64[i] = IQ2XS_GRID_MLX[i];
+    } else if (F == RSL_MLXF_IQ2_S) {
+        for (uint i = t; i < 1024u; i += nt) t64[i] = IQ2S_GRID_MLX[i];
+    } else if (F == RSL_MLXF_IQ3_XXS) {
+        for (uint i = t; i < 256u; i += nt) t32[i] = IQ3XXS_GRID_MLX[i];
+    } else if (F == RSL_MLXF_IQ3_S) {
+        for (uint i = t; i < 512u; i += nt) t32[i] = IQ3S_GRID_MLX[i];
+    } else {
+        for (uint i = t; i < 2048u; i += nt) t32[i] = IQ1S_NIB_MLX[i];
+    }
+    if (F == RSL_MLXF_IQ2_XXS || F == RSL_MLXF_IQ2_XS) {
+        for (uint i = t; i < 128u; i += nt) t64[RSL_IQ2_NG(F) + i] = KSIGN_MASK_MLX[i];
+    } else if (F == RSL_MLXF_IQ3_XXS) {
+        for (uint i = t; i < 128u; i += nt) t64[i] = KSIGN_MASK_MLX[i];
+    }
+}
+
+// RSL_MLXF_MV_PAIR's two kernels, the tables staged first: N64 / N32 the t64 / t32 entries.
+#define RSL_MLXF_MV_IQ(NAME, F, N64, N32)                                              \
+kernel void NAME(                                                                      \
+    device const uchar *w   [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *out [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    uint tg                 [[threadgroup_position_in_grid]],                          \
+    uint tid                [[thread_index_in_threadgroup]],                           \
+    uint sg                 [[simdgroup_index_in_threadgroup]],                        \
+    uint lane               [[thread_index_in_simdgroup]])                             \
+{                                                                                      \
+    threadgroup ulong t64[N64];                                                        \
+    threadgroup uint t32[N32];                                                         \
+    rsl_iq_stage<F>(t64, t32, tid, MV_NSG * 32);                                       \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                   \
+    rsl_mv_iq_body<F>(w, x, out, K, M, tg, sg, lane, t64, t32);                        \
+}                                                                                      \
+kernel void NAME##_id(                                                                 \
+    device const uchar *w   [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *out [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    device const int *ids   [[buffer(5)]],                                             \
+    constant RslMvId &a     [[buffer(6)]],                                             \
+    uint2 tg                [[threadgroup_position_in_grid]],                          \
+    uint tid                [[thread_index_in_threadgroup]],                           \
+    uint sg                 [[simdgroup_index_in_threadgroup]],                        \
+    uint lane               [[thread_index_in_simdgroup]])                             \
+{                                                                                      \
+    threadgroup ulong t64[N64];                                                        \
+    threadgroup uint t32[N32];                                                         \
+    rsl_iq_stage<F>(t64, t32, tid, MV_NSG * 32);                                       \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                   \
+    const uint s = tg.y;                                                               \
+    rsl_mv_iq_body<F>(w + (ulong)ids[s] * a.w_stride, x + (ulong)s * (ulong)a.x_stride, \
+                      out + (ulong)s * (ulong)a.o_stride, K, M, tg.x, sg, lane, t64, t32); \
+}
+
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq3_s, RSL_MLXF_IQ3_S, 1, 512)
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq3_xxs, RSL_MLXF_IQ3_XXS, 128, 256)
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq2_xxs, RSL_MLXF_IQ2_XXS, 384, 1)
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq2_xs, RSL_MLXF_IQ2_XS, 640, 1)
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq2_s, RSL_MLXF_IQ2_S, 1024, 1)
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq1_s, RSL_MLXF_IQ1_S, 1, 2048)
+RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq1_m, RSL_MLXF_IQ1_M, 1, 2048)
+
+// ---------------------------------------------------------------------------------
 // 16 consecutive weights of a row, from column k (a multiple of 16), dequantized.
 // ---------------------------------------------------------------------------------
 
@@ -808,6 +1103,43 @@ static inline void rsl_deq16_iq4_xs(device const uchar *row, int k, thread float
     }
 }
 
+// The IQ grid formats: 16 weights = groups 2h, 2h + 1 of sub-block k / 32 (h = k / 16 % 2),
+// through rsl_iq_dec over the constant tables.
+template <int F>
+static inline void rsl_deq16_iq(device const uchar *row, int k, thread float *v) {
+    const int kin = k & 255;
+    device const uchar *blk = row + (ulong)(k >> 8) * (ulong)RSL_IQ_BYTES(F);
+    const int ib = kin >> 5, l0 = ((kin >> 4) & 1) * 2;
+    uint2 q[2];
+    float sc[2], off[2];
+    if (F == RSL_MLXF_IQ2_XXS)
+        rsl_iq_dec<F, 2>(blk, ib, l0, IQ2XXS_GRID_MLX, KSIGN_MASK_MLX, q, sc, off);
+    else if (F == RSL_MLXF_IQ2_XS)
+        rsl_iq_dec<F, 2>(blk, ib, l0, IQ2XS_GRID_MLX, KSIGN_MASK_MLX, q, sc, off);
+    else if (F == RSL_MLXF_IQ2_S)
+        rsl_iq_dec<F, 2>(blk, ib, l0, IQ2S_GRID_MLX, KSIGN_MASK_MLX, q, sc, off);
+    else if (F == RSL_MLXF_IQ3_XXS)
+        rsl_iq_dec<F, 2>(blk, ib, l0, IQ3XXS_GRID_MLX, KSIGN_MASK_MLX, q, sc, off);
+    else if (F == RSL_MLXF_IQ3_S)
+        rsl_iq_dec<F, 2>(blk, ib, l0, IQ3S_GRID_MLX, KSIGN_MASK_MLX, q, sc, off);
+    else
+        rsl_iq_dec<F, 2>(blk, ib, l0, IQ1S_NIB_MLX, KSIGN_MASK_MLX, q, sc, off);
+    for (int i = 0; i < 2; ++i) {
+        float4 a, b;
+        if (RSL_IQ_IS1(F)) {
+            a = rsl_u4(q[i].x) + off[i];
+            b = rsl_u4(q[i].y) + off[i];
+        } else {
+            a = rsl_c4(q[i].x);
+            b = rsl_c4(q[i].y);
+        }
+        a *= sc[i];
+        b *= sc[i];
+        v[8 * i + 0] = a.x; v[8 * i + 1] = a.y; v[8 * i + 2] = a.z; v[8 * i + 3] = a.w;
+        v[8 * i + 4] = b.x; v[8 * i + 5] = b.y; v[8 * i + 6] = b.z; v[8 * i + 7] = b.w;
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Prefill GEMM: out[n*M + m] = sum_k W[m,k] x[n*K + k], n < N. Grid: (ceil(M/64),
 // ceil(N/32)) threadgroups of 128 threads (4 simdgroups). K % 32 == 0 (every format's
@@ -828,6 +1160,7 @@ static inline ulong rsl_gemm_rb(int K) {
     if (F == RSL_MLXF_Q3_K) return (ulong)(K / 256) * 110ul;
     if (F == RSL_MLXF_Q2_K) return (ulong)(K / 256) * 84ul;
     if (F == RSL_MLXF_IQ4_XS) return (ulong)(K / 256) * 136ul;
+    if (F >= RSL_MLXF_IQ3_S) return (ulong)(K / 256) * (ulong)RSL_IQ_BYTES(F);
     return (ulong)(K / 32) * (ulong)RSL_B32_BYTES(F);
 }
 
@@ -842,6 +1175,7 @@ static inline void rsl_deq16(device const uchar *row, int k, thread float *v) {
     else if (F == RSL_MLXF_Q3_K) rsl_deq16_q3_k(row, k, v);
     else if (F == RSL_MLXF_Q2_K) rsl_deq16_q2_k(row, k, v);
     else if (F == RSL_MLXF_IQ4_XS) rsl_deq16_iq4_xs(row, k, v);
+    else if (F >= RSL_MLXF_IQ3_S) rsl_deq16_iq<F>(row, k, v);
     else rsl_deq16_b32<F>(row, k, v);
 }
 
@@ -948,6 +1282,13 @@ RSL_MLXF_GEMM(rsl_mlxf_gemm_q5_k, RSL_MLXF_Q5_K)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q3_k, RSL_MLXF_Q3_K)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q2_k, RSL_MLXF_Q2_K)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_iq4_xs, RSL_MLXF_IQ4_XS)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq3_s, RSL_MLXF_IQ3_S)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq3_xxs, RSL_MLXF_IQ3_XXS)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq2_xxs, RSL_MLXF_IQ2_XXS)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq2_xs, RSL_MLXF_IQ2_XS)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq2_s, RSL_MLXF_IQ2_S)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq1_s, RSL_MLXF_IQ1_S)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq1_m, RSL_MLXF_IQ1_M)
 
 // ---------------------------------------------------------------------------------
 // The 64-token GEMM (the .mm runs it past 32 tokens): a 64-row x 64-token tile, BK 16, four
@@ -1093,6 +1434,13 @@ RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q5_k, RSL_MLXF_Q5_K)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q3_k, RSL_MLXF_Q3_K)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_q2_k, RSL_MLXF_Q2_K)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq4_xs, RSL_MLXF_IQ4_XS)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq3_s, RSL_MLXF_IQ3_S)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq3_xxs, RSL_MLXF_IQ3_XXS)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq2_xxs, RSL_MLXF_IQ2_XXS)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq2_xs, RSL_MLXF_IQ2_XS)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq2_s, RSL_MLXF_IQ2_S)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq1_s, RSL_MLXF_IQ1_S)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq1_m, RSL_MLXF_IQ1_M)
 
 // The 64-token GEMM over bf16 tiles (rsl_mlxf_gemm64b_*; LOSSY: the .mm runs format f's where
 // bit f of the bf16 mask is on — its `gemm:mlx_bf16:<fmt>` verdict, graded within bf16's
@@ -1100,6 +1448,12 @@ RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq4_xs, RSL_MLXF_IQ4_XS)
 // on an M4, pp512 Qwen3-0.6B Q8_0 184 -> 176 ms, Qwen3-4B Q4_K_M 1340 -> 1286 (llama.cpp 169 /
 // 1214); half tiles ran the same, error vs the output's scale 3e-4 (bf16: 2-3e-3), but half
 // overflows past 65504, which an FFN's input can reach, and bfloat keeps f32's range.
+// Where its time goes (Qwen3-4B pp512 1290 ms, the Q4_K tensors' GEMMs changed, timing-only
+// builds): without re-dequantizing the weights each step 1192, without reloading the
+// activations 1221, neither 1152, without the second barrier 1271, without the tile stores
+// too 1136. Yet amortizing those over a bigger tile of the same 16 x 64 simdgroups LOST: 64 x
+// 128 (8 simdgroups) 1323, 128 x 64 1320, 128 x 128 (16) 1591 ms; Llama-3.2-3B 998 -> 1032 /
+// 1031 / 1253 — fewer, larger threadgroups a core hide less.
 #define RSL_MLXF_GEMM64T(NAME, F, T)                                                   \
 kernel void NAME(                                                                      \
     device const uchar *w   [[buffer(0)]],                                             \
@@ -1129,6 +1483,13 @@ RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_q5_k, RSL_MLXF_Q5_K, bfloat)
 RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_q3_k, RSL_MLXF_Q3_K, bfloat)
 RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_q2_k, RSL_MLXF_Q2_K, bfloat)
 RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq4_xs, RSL_MLXF_IQ4_XS, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq3_s, RSL_MLXF_IQ3_S, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq3_xxs, RSL_MLXF_IQ3_XXS, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq2_xxs, RSL_MLXF_IQ2_XXS, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq2_xs, RSL_MLXF_IQ2_XS, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq2_s, RSL_MLXF_IQ2_S, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq1_s, RSL_MLXF_IQ1_S, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq1_m, RSL_MLXF_IQ1_M, bfloat)
 #endif
 
 // ---------------------------------------------------------------------------------
@@ -1190,6 +1551,13 @@ RSL_MLXF_GEMMG_SET(q5_k, RSL_MLXF_Q5_K)
 RSL_MLXF_GEMMG_SET(q3_k, RSL_MLXF_Q3_K)
 RSL_MLXF_GEMMG_SET(q2_k, RSL_MLXF_Q2_K)
 RSL_MLXF_GEMMG_SET(iq4_xs, RSL_MLXF_IQ4_XS)
+RSL_MLXF_GEMMG_SET(iq3_s, RSL_MLXF_IQ3_S)
+RSL_MLXF_GEMMG_SET(iq3_xxs, RSL_MLXF_IQ3_XXS)
+RSL_MLXF_GEMMG_SET(iq2_xxs, RSL_MLXF_IQ2_XXS)
+RSL_MLXF_GEMMG_SET(iq2_xs, RSL_MLXF_IQ2_XS)
+RSL_MLXF_GEMMG_SET(iq2_s, RSL_MLXF_IQ2_S)
+RSL_MLXF_GEMMG_SET(iq1_s, RSL_MLXF_IQ1_S)
+RSL_MLXF_GEMMG_SET(iq1_m, RSL_MLXF_IQ1_M)
 
 // The whole 64-row tiles over bf16 tiles (rsl_mlxf_gemmgb8_* / rsl_mlxf_gemmgsb8_*), where the
 // format's bf16 bit is on: the per-expert launches' 64-token tiles then run rsl_mlxf_gemm64b_*
@@ -1211,4 +1579,11 @@ RSL_MLXF_GEMMGB(q5_k, RSL_MLXF_Q5_K)
 RSL_MLXF_GEMMGB(q3_k, RSL_MLXF_Q3_K)
 RSL_MLXF_GEMMGB(q2_k, RSL_MLXF_Q2_K)
 RSL_MLXF_GEMMGB(iq4_xs, RSL_MLXF_IQ4_XS)
+RSL_MLXF_GEMMGB(iq3_s, RSL_MLXF_IQ3_S)
+RSL_MLXF_GEMMGB(iq3_xxs, RSL_MLXF_IQ3_XXS)
+RSL_MLXF_GEMMGB(iq2_xxs, RSL_MLXF_IQ2_XXS)
+RSL_MLXF_GEMMGB(iq2_xs, RSL_MLXF_IQ2_XS)
+RSL_MLXF_GEMMGB(iq2_s, RSL_MLXF_IQ2_S)
+RSL_MLXF_GEMMGB(iq1_s, RSL_MLXF_IQ1_S)
+RSL_MLXF_GEMMGB(iq1_m, RSL_MLXF_IQ1_M)
 #endif

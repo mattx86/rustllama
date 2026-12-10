@@ -2139,10 +2139,10 @@ extern "C" int rsl_mlx_fast_get_bf16_mask(void) { return g_mlxf_bf16_mask.load()
 // and a kernel whose pipeline does not build is simply not used — every caller then runs
 // the base kernel. Which fast kernels run is the mask (`rsl_mlx_fast_set_mask`, set by
 // the Rust side from the `matvec:mlx_fast:<fmt>` / `gemm:mlx_simd:<fmt>` verdicts): bit
-// f = the decode matvec of format f, bit 16 + f = the prefill GEMM. Formats: 0 Q4_K,
-// 1 Q6_K, 2 Q8_0, 3 Q4_0, 4 Q5_0, 5 Q5_1, 6 Q4_1, 7 IQ4_NL, 8 Q5_K, 9 Q3_K, 10 Q2_K,
-// 11 IQ4_XS. Nothing here latches an error for "not available": only a failed command
-// buffer does.
+// f = the decode matvec of format f, bit 32 + f = the prefill GEMM (a 64-bit mask). Formats:
+// 0 Q4_K, 1 Q6_K, 2 Q8_0, 3 Q4_0, 4 Q5_0, 5 Q5_1, 6 Q4_1, 7 IQ4_NL, 8 Q5_K, 9 Q3_K, 10 Q2_K,
+// 11 IQ4_XS, 12 IQ3_S, 13 IQ3_XXS, 14 IQ2_XXS, 15 IQ2_XS, 16 IQ2_S, 17 IQ1_S, 18 IQ1_M.
+// Nothing here latches an error for "not available": only a failed command buffer does.
 // An optional metallib of its own (the fast kernels; the hybrid forward's, rsl_mlx_hyb.metal):
 // build.rs compiles each TOLERANTLY, so its bytes may be empty or fail to load — then
 // `pipeline` returns nil and every caller runs without it. Pipelines are cached per device; a
@@ -2223,6 +2223,13 @@ static NSString *mlxf_name(int fmt, bool gemm) {
         case 9: return gemm ? @"rsl_mlxf_gemm_q3_k" : @"rsl_mlxf_mv_q3_k";
         case 10: return gemm ? @"rsl_mlxf_gemm_q2_k" : @"rsl_mlxf_mv_q2_k";
         case 11: return gemm ? @"rsl_mlxf_gemm_iq4_xs" : @"rsl_mlxf_mv_iq4_xs";
+        case 12: return gemm ? @"rsl_mlxf_gemm_iq3_s" : @"rsl_mlxf_mv_iq3_s";
+        case 13: return gemm ? @"rsl_mlxf_gemm_iq3_xxs" : @"rsl_mlxf_mv_iq3_xxs";
+        case 14: return gemm ? @"rsl_mlxf_gemm_iq2_xxs" : @"rsl_mlxf_mv_iq2_xxs";
+        case 15: return gemm ? @"rsl_mlxf_gemm_iq2_xs" : @"rsl_mlxf_mv_iq2_xs";
+        case 16: return gemm ? @"rsl_mlxf_gemm_iq2_s" : @"rsl_mlxf_mv_iq2_s";
+        case 17: return gemm ? @"rsl_mlxf_gemm_iq1_s" : @"rsl_mlxf_mv_iq1_s";
+        case 18: return gemm ? @"rsl_mlxf_gemm_iq1_m" : @"rsl_mlxf_mv_iq1_m";
         default: return nil;
     }
 }
@@ -2308,18 +2315,18 @@ static void mlxf_enc_gemm(id<MTLComputeCommandEncoder> enc, const MlxfGemmPlan &
 }
 // K multiple (super-block / block width) and weight-offset alignment the kernels load
 // with (Q4_K / Q5_K / Q2_K / IQ4_XS 4-byte words — their blocks are multiples of 4 bytes;
-// the other blocks are 2-byte aligned only).
+// the other blocks, the IQ grid formats' too, are 2-byte aligned only).
 static int mlxf_k_align(int fmt) {
-    return (fmt <= 1 || (fmt >= 8 && fmt <= 11)) ? 256 : 32;
+    return (fmt <= 1 || fmt >= 8) ? 256 : 32;
 }
 static size_t mlxf_w_align(int fmt) {
     return (fmt == 0 || fmt == 8 || fmt == 10 || fmt == 11) ? 4 : 2;
 }
-// The fast formats (rsl_mlx_fast.metal's RSL_MLXF_*; the mask's bit f / 16 + f) and the
+// The fast formats (rsl_mlx_fast.metal's RSL_MLXF_*; the mask's bit f / 32 + f) and the
 // block-format code (rsl_formats.h) each is.
-static constexpr int kMlxfFormats = 12;
-// The mask's first GEMM bit (decode bits 0..15, GEMM bits 16..31).
-static constexpr int kMlxfGemmBit = 16;
+static constexpr int kMlxfFormats = 19;
+// The mask's first GEMM bit (decode bits 0..31, GEMM bits 32..63).
+static constexpr int kMlxfGemmBit = 32;
 static int mlxf_fmt_of(int code) {
     switch (code) {
         case RSL_FMT_Q4_K: return 0;
@@ -2334,6 +2341,13 @@ static int mlxf_fmt_of(int code) {
         case RSL_FMT_Q3_K: return 9;
         case RSL_FMT_Q2_K: return 10;
         case RSL_FMT_IQ4_XS: return 11;
+        case RSL_FMT_IQ3_S: return 12;
+        case RSL_FMT_IQ3_XXS: return 13;
+        case RSL_FMT_IQ2_XXS: return 14;
+        case RSL_FMT_IQ2_XS: return 15;
+        case RSL_FMT_IQ2_S: return 16;
+        case RSL_FMT_IQ1_S: return 17;
+        case RSL_FMT_IQ1_M: return 18;
         default: return -1;
     }
 }
@@ -2341,22 +2355,22 @@ static int mlxf_fmt_of(int code) {
 static constexpr int kMlxfMvRows = 8;
 #endif
 
-static std::atomic<int> g_mlxf_mask{0};
+static std::atomic<long long> g_mlxf_mask{0};
 
-extern "C" void rsl_mlx_fast_set_mask(int mask) { g_mlxf_mask.store(mask); }
-extern "C" int rsl_mlx_fast_get_mask(void) { return g_mlxf_mask.load(); }
+extern "C" void rsl_mlx_fast_set_mask(long long mask) { g_mlxf_mask.store(mask); }
+extern "C" long long rsl_mlx_fast_get_mask(void) { return g_mlxf_mask.load(); }
 
-// Which fast pipelines build on `s`'s device (bit f the decode matvec of format f, 16 + f its
+// Which fast pipelines build on `s`'s device (bit f the decode matvec of format f, 32 + f its
 // GEMM; 0 where the library is empty, failed to load, or off Apple Silicon).
-extern "C" int rsl_mlx_fast_available(rsl_mlx_stream *s) {
+extern "C" long long rsl_mlx_fast_available(rsl_mlx_stream *s) {
 #if RSL_MLX_HAVE_METAL
     if (s == nullptr) return 0;
-    int bits = 0;
+    long long bits = 0;
     @autoreleasepool {
         for (int f = 0; f < kMlxfFormats; ++f)
             for (int g = 0; g < 2; ++g)
                 if (mlxf_pipeline(s->device, mlxf_name(f, g != 0)) != nil)
-                    bits |= 1 << (f + kMlxfGemmBit * g);
+                    bits |= 1LL << (f + kMlxfGemmBit * g);
     }
     return bits;
 #else
@@ -4827,7 +4841,7 @@ static bool mlx_moe_grouped_plan(id<MTLDevice> dev, int kgu, int kd, int d_model
         return false;
     }
     const int fgu = mlxf_fmt_of(kgu), fd = mlxf_fmt_of(kd);
-    const int mask = g_mlxf_mask.load();
+    const long long mask = g_mlxf_mask.load();
     auto gemm_on = [&](int f) { return f >= 0 && ((mask >> (kMlxfGemmBit + f)) & 1) != 0; };
     if (!gemm_on(fgu) || !gemm_on(fd) || (d_model % mlxf_k_align(fgu)) != 0
         || (d_ff % mlxf_k_align(fd)) != 0) {
@@ -5258,7 +5272,7 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
     }
     id<MTLDevice> dev = s->device;
     const int fgu = mlxf_fmt_of(kgu), fd = mlxf_fmt_of(kd);
-    const int mask = g_mlxf_mask.load();
+    const long long mask = g_mlxf_mask.load();
     auto gemm_on = [&](int f) { return f >= 0 && ((mask >> (kMlxfGemmBit + f)) & 1) != 0; };
     if (!gemm_on(fgu) || !gemm_on(fd) || (d_model % mlxf_k_align(fgu)) != 0
         || (d_ff % mlxf_k_align(fd)) != 0) {

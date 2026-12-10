@@ -35,7 +35,7 @@
 //! optimization is localized to `MlxDeviceBuffer` / the `.mm` allocator.
 
 use std::collections::HashMap;
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int, c_longlong, c_void};
 
 /// T4: FNV-1a-64 hash (hex) of this crate's kernel sources, computed by
 /// `build.rs` and injected via `cargo:rustc-env=RSL_MLX_KERNEL_HASH`. Folded
@@ -1385,9 +1385,9 @@ extern "C" {
     fn rsl_mlx_consume_error_count() -> c_int;
 
     // Fast kernels (mlx/rsl_mlx_fast.metal). See `set_fast_mask`.
-    fn rsl_mlx_fast_set_mask(mask: c_int);
-    fn rsl_mlx_fast_get_mask() -> c_int;
-    fn rsl_mlx_fast_available(s: *mut RslMlxStreamRaw) -> c_int;
+    fn rsl_mlx_fast_set_mask(mask: c_longlong);
+    fn rsl_mlx_fast_get_mask() -> c_longlong;
+    fn rsl_mlx_fast_available(s: *mut RslMlxStreamRaw) -> c_longlong;
     fn rsl_mlx_fast_set_bf16_mask(mask: c_int);
     fn rsl_mlx_fast_get_bf16_mask() -> c_int;
     fn rsl_mlx_fast_bf16_available(s: *mut RslMlxStreamRaw) -> c_int;
@@ -2239,9 +2239,9 @@ pub fn consume_error_count() -> i32 {
 }
 
 /// The formats with fast kernels (`mlx/rsl_mlx_fast.metal`), in their mask order: format
-/// `i` is bit `i` of the mask (its decode matvec) and bit `16 + i` (its prefill GEMM).
+/// `i` is bit `i` of the mask (its decode matvec) and bit `32 + i` (its prefill GEMM).
 /// The names are the parity probes' (`matvec:mlx_fast:<name>`, `gemm:mlx_simd:<name>`).
-pub const FAST_FORMATS: [(&str, MlxPackedKind); 12] = [
+pub const FAST_FORMATS: [(&str, MlxPackedKind); 19] = [
     ("q4_k", MlxPackedKind::Q4_K),
     ("q6_k", MlxPackedKind::Q6_K),
     ("q8_0", MlxPackedKind::Q8_0),
@@ -2254,6 +2254,13 @@ pub const FAST_FORMATS: [(&str, MlxPackedKind); 12] = [
     ("q3_k", MlxPackedKind::Q3_K),
     ("q2_k", MlxPackedKind::Q2_K),
     ("iq4_xs", MlxPackedKind::Iq4_Xs),
+    ("iq3_s", MlxPackedKind::Iq3_S),
+    ("iq3_xxs", MlxPackedKind::Iq3_Xxs),
+    ("iq2_xxs", MlxPackedKind::Iq2_Xxs),
+    ("iq2_xs", MlxPackedKind::Iq2_Xs),
+    ("iq2_s", MlxPackedKind::Iq2_S),
+    ("iq1_s", MlxPackedKind::Iq1_S),
+    ("iq1_m", MlxPackedKind::Iq1_M),
 ];
 
 /// The fast-kernel format index of `kind` (see [`FAST_FORMATS`]), `None` without one.
@@ -2278,32 +2285,39 @@ pub fn fast_block_code(i: usize) -> i32 {
         B::Q3K,
         B::Q2K,
         B::Iq4Xs,
+        B::Iq3S,
+        B::Iq3Xxs,
+        B::Iq2Xxs,
+        B::Iq2Xs,
+        B::Iq2S,
+        B::Iq1S,
+        B::Iq1M,
     ][i] as i32
 }
 
 /// Mask bit of format `i`'s decode matvec.
-pub const fn fast_decode_bit(i: usize) -> u32 {
+pub const fn fast_decode_bit(i: usize) -> u64 {
     1 << i
 }
 
 /// Mask bit of format `i`'s prefill GEMM.
-pub const fn fast_gemm_bit(i: usize) -> u32 {
-    1 << (16 + i)
+pub const fn fast_gemm_bit(i: usize) -> u64 {
+    1 << (32 + i)
 }
 
 /// Which fast kernels run (process-wide; read by every matvec dispatch and the decode
 /// block). Off by default: the forward pass sets it from the on-device verdicts, the
 /// parity probes set it per kernel. A kernel whose pipeline is unavailable never runs,
 /// whatever the mask.
-pub fn set_fast_mask(mask: u32) {
-    // SAFETY: FFI; stores an int.
-    unsafe { rsl_mlx_fast_set_mask(mask as c_int) }
+pub fn set_fast_mask(mask: u64) {
+    // SAFETY: FFI; stores a 64-bit int.
+    unsafe { rsl_mlx_fast_set_mask(mask as c_longlong) }
 }
 
 /// The current fast-kernel mask (see [`set_fast_mask`]).
-pub fn fast_mask() -> u32 {
-    // SAFETY: FFI; loads an int.
-    unsafe { rsl_mlx_fast_get_mask() as u32 }
+pub fn fast_mask() -> u64 {
+    // SAFETY: FFI; loads a 64-bit int.
+    unsafe { rsl_mlx_fast_get_mask() as u64 }
 }
 
 /// Which formats' 64-token prefill GEMMs run over bf16 tiles (bit `i` = format `i` of
@@ -4885,11 +4899,11 @@ impl MlxMatvecCache {
 
     /// Bytes of cached weights currently resident on the device.
     /// Which fast pipelines build on this device, in the mask's layout (bit `i` format
-    /// `i`'s decode matvec, bit `16 + i` its GEMM): 0 where `rsl_mlx_fast.metal` did not
+    /// `i`'s decode matvec, bit `32 + i` its GEMM): 0 where `rsl_mlx_fast.metal` did not
     /// compile or the library did not load.
-    pub fn fast_available(&self) -> u32 {
+    pub fn fast_available(&self) -> u64 {
         // SAFETY: FFI on the cache's live stream.
-        unsafe { rsl_mlx_fast_available(self.stream.raw()) as u32 }
+        unsafe { rsl_mlx_fast_available(self.stream.raw()) as u64 }
     }
 
     /// Which bf16-tile 64-token GEMMs build on this device (bit `i` format `i`; see

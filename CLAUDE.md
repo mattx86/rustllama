@@ -2764,7 +2764,22 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   ms) — they had run the base kernels, and a Q4_K_S / Q4_K_M model's Q5_K tensors with them
   (Qwen3.5-4B Q4_K_S: every ssm_out, attn_v and some ffn_down). A Q4_K_M model keeps the
   tensors whose K is not a multiple of 256 in Q5_0 (Gemma 3 1B's 1152: q / k / v / gate /
-  up), which had run the base GEMM — a thread a row, every weight read once a token. TRIED AND REMOVED: a
+  up), which had run the base GEMM — a thread a row, every weight read once a token. The IQ
+  grid formats IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M are fast formats 12..18
+  (the mask is 64 bits now: decode bits 0..31, GEMM bits 32..63; `FAST_FORMATS`): the decode
+  lane a 32-weight sub-block (`rsl_mv_iq_body<F>` over `rsl_iq_dec<F>`), its grid / sign /
+  IQ1 tables staged in threadgroup memory once a threadgroup (`rsl_iq_stage`; the GEMMs'
+  dequant `rsl_deq16_iq<F>` reads the constant tables) — the tables rustllama-kernels-common
+  derives for the CUDA / SYCL int8 decoders (`iq_grids_metal.h`): signs applied to four grid
+  bytes at once as `(g ^ m) + (m & 0x01010101)` (no grid value is 0, so no carry), IQ1's `g ±
+  1/8` as `sc · (code + off)`, the offset folded through each group's activation sum; every
+  GEMM form takes them (32- / 64-token, bf16 tiles, the grouped MoE GEMMs). GPU time vs the
+  base kernels: decode 4.1-8.0x (six shapes, IQ1_S 4.06x .. IQ2_XXS 8.03x), GEMMs 20.8-27.7x
+  (2048x2048 at 128 tokens 432-447 us, as every other format's — the GEMM body, not the
+  dequant, bounds it). Qwen3-4B on the M4 (`--no-head`, pp512 / decode at depth 512, llama.cpp
+  in brackets): IQ3_M 19.3 s / 22.4 -> 1291 ms / 41.2 tok/s (~1213 / 39.2), IQ3_XXS 23.0 s /
+  22.8 -> 1272 / 44.4 (~1195 / 42.6); Q2_K 1321 / 38.8 (~1235 / 38.7). Greedy text fast =
+  base kernels on both IQ models. TRIED AND REMOVED: a
   64-token GEMM tile as 2 x 2 simdgroups of 32 rows x 32 tokens (16 MMAs for 8 fragment
   loads) — ~550 GFLOPS whether its weight tile was f32, half widened to f32 fragments
   (`thread_elements`), or half times f32 fragments (mixed-type MMA); half weight tiles in

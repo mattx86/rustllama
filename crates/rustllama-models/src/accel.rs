@@ -1842,20 +1842,20 @@ fn mlx_host_mapping(ptr: *const u8, len: usize) -> Option<mk::HostMapping> {
 }
 
 /// Which of the fast Metal kernels (`mlx/rsl_mlx_fast.metal`: the MMVQ-layout decode
-/// matvecs and the `simdgroup_float8x8` prefill GEMMs of Q4_K / Q6_K / Q8_0 / Q4_0 / Q5_0 /
-/// Q5_1 / Q4_1 / IQ4_NL) the
-/// forward pass runs: per format and kernel, its on-device verdict
+/// matvecs and the `simdgroup_float8x8` prefill GEMMs of every format in
+/// `mk::FAST_FORMATS` — the K-quants, the 32-weight-block formats, IQ4_XS and the IQ grid
+/// formats) the forward pass runs: per format and kernel, its on-device verdict
 /// (`matvec:mlx_fast:<fmt>` / `gemm:mlx_simd:<fmt>`, `doctor --metal-parity` /
 /// `tune --validate-kernels`: matched the CPU reference AND measured faster than the base
 /// kernel; fail-closed). `RUSTLLAMA_MLX_FAST=0|1` turns every one off / on (on still only
 /// where its pipeline built).
-fn mlx_fast_mask() -> u32 {
+fn mlx_fast_mask() -> u64 {
     let force = match std::env::var("RUSTLLAMA_MLX_FAST").ok().as_deref() {
         Some("0") => Some(false),
         Some("1") => Some(true),
         _ => None,
     };
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for (i, (name, _)) in mk::FAST_FORMATS.iter().enumerate() {
         if force.unwrap_or_else(|| kernel_verdict(&format!("matvec:mlx_fast:{name}"))) {
             mask |= mk::fast_decode_bit(i);

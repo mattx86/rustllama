@@ -20754,7 +20754,7 @@ fn probe_metal_fast(
                 let x = gen_x(n * k, 0x7173 ^ si as u32);
                 let w = gen_quant_bytes(layout, m, k, 0x7174 ^ si as u32);
                 let wk = key();
-                let mut time = |mask: u32| -> Option<f64> {
+                let mut time = |mask: u64| -> Option<f64> {
                     mk::set_fast_mask(mask);
                     let r = cache.bench_mm(code, wk, &w, &x, m, k, n, iters);
                     mk::set_fast_mask(saved);
@@ -21750,7 +21750,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
         // Base kernels, the fast GEMMs, and the fast GEMMs with every format's bf16 tiles on
         // (the whole 64-row tiles: LOSSY, graded at bf16's tolerance; grouped must still be
         // the per-expert launches' bits).
-        for (mask, bf16) in [(0, 0u32), (fast_gemm, 0), (fast_gemm, 0xFFF)] {
+        for (mask, bf16) in [(0, 0u32), (fast_gemm, 0), (fast_gemm, u32::MAX)] {
             // 300 tokens: 100 rows an expert, a whole 64-row tile and a tail each.
             for (n_tok, with_shared) in [(24usize, true), (100, true), (40, false), (300, true)] {
                 let hidden0: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
@@ -24411,7 +24411,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         break;
                     };
                     let runs = [
-                        (false, 0u32),
+                        (false, 0u64),
                         (false, fast_decode),
                         (true, 0),
                         (true, fast_decode),
@@ -24996,7 +24996,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     break;
                 };
                 for (kvh, mask) in [
-                    (false, 0u32),
+                    (false, 0u64),
                     (false, fast_gemm),
                     (true, 0),
                     (true, fast_gemm),

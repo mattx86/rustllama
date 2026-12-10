@@ -535,16 +535,17 @@ int rsl_mlx_moe_prefill_routed_f32(
  * CPU on a kernel failure). Returns the count since the last consume. */
 int rsl_mlx_consume_error_count(void);
 
-/* Fast kernels (mlx/rsl_mlx_fast.metal, an optional metallib of their own). The mask
- * picks which run: bit f = the decode matvec of format f, bit 16 + f = the prefill GEMM;
+/* Fast kernels (mlx/rsl_mlx_fast.metal, an optional metallib of their own). The mask (64
+ * bits) picks which run: bit f = the decode matvec of format f, bit 32 + f = the prefill GEMM;
  * formats 0 Q4_K, 1 Q6_K, 2 Q8_0, 3 Q4_0, 4 Q5_0, 5 Q5_1, 6 Q4_1, 7 IQ4_NL, 8 Q5_K, 9 Q3_K,
- * 10 Q2_K, 11 IQ4_XS. `available` = the pipelines that build on the
+ * 10 Q2_K, 11 IQ4_XS, 12 IQ3_S, 13 IQ3_XXS, 14 IQ2_XXS, 15 IQ2_XS, 16 IQ2_S, 17 IQ1_S,
+ * 18 IQ1_M. `available` = the pipelines that build on the
  * stream's device, as a mask in the same layout. `matvec`: out[N, M] = W . x^T (N == 1 the decode
  * kernel, N > 1 the simdgroup GEMM); 0 = ran, 1 = not taken (run the base kernel),
  * -1 = GPU failure (latched). */
-void rsl_mlx_fast_set_mask(int mask);
-int rsl_mlx_fast_get_mask(void);
-int rsl_mlx_fast_available(rsl_mlx_stream *s);
+void rsl_mlx_fast_set_mask(long long mask);
+long long rsl_mlx_fast_get_mask(void);
+long long rsl_mlx_fast_available(rsl_mlx_stream *s);
 /* The bf16-tile 64-token GEMMs (LOSSY): bit f runs format f's over bf16 tiles where its GEMM
  * bit is on too; `available` the ones that built. */
 void rsl_mlx_fast_set_bf16_mask(int mask);
