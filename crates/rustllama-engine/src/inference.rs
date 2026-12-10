@@ -7563,7 +7563,8 @@ fn cacheblend_get_or_build_snapshot(
 /// CUDA prefill block amortizes the prefill GEMM's weight re-reads over the chunk, so
 /// a larger chunk is faster there (~1.13x pp2048 measured on Ampere sm_86). When
 /// `batch_size` is AUTO we size up to the measured sweet spot (2048) subject to a
-/// free-VRAM budget; on the host (non-device-resident) path the dense DEFAULT (512)
+/// free-VRAM budget (the Metal prefill block likewise, against free unified memory);
+/// on the host (non-device-resident) path the dense DEFAULT (512)
 /// is kept. The device-resident prefill GEMM's OOM fallback is the final safety net,
 /// so this errs toward the win. A non-zero `configured` is honored as-is (an explicit
 /// `[inference].batch_size` or the autotuner's banked batch-size winner).
@@ -7572,25 +7573,44 @@ fn resolve_prefill_chunk(model: &LlamaModel, state: &EngineState, configured: us
         return configured;
     }
     const SWEET: usize = 2048;
-    let device_resident = !model.weights.is_hybrid()
-        && matches!(state.kv_backend, KvBackend::Contiguous(_))
+    let dense_contiguous =
+        !model.weights.is_hybrid() && matches!(state.kv_backend, KvBackend::Contiguous(_));
+    let kv_dtype = state.kv_backend.kv_dtype();
+    let cuda_resident = dense_contiguous
         // Any host K/V type the device prefill block runs behind (f32, f16, packed
         // 8-/4-bit): the chunk feeds the device GEMMs, whatever the rows are stored as.
-        && rustllama_models::llama_arch::kv_dtype_is_device_host(state.kv_backend.kv_dtype())
+        && rustllama_models::llama_arch::kv_dtype_is_device_host(kv_dtype)
         && rustllama_models::accel::dev_prefill_enabled()
         && rustllama_models::accel::cuda_active();
-    if !device_resident {
+    // The Metal prefill block (f32 / f16 host K/V): a chunk is a command buffer a layer,
+    // and a larger one spreads that and the attention's per-call cost over more rows —
+    // Granite 3.1 3B-A800M on an M4 at a 2048-token prompt, chunk 512 / 1024 / 2048: 1490
+    // / 1442 / 1424 ms (a MoE layer's experts get more rows a GEMM); a dense model's GEMMs
+    // are as fast at 512 (Qwen3-4B 5581 / 5598 / 5586 ms). Its activations come out of the
+    // unified host memory.
+    let mlx_resident = !cuda_resident
+        && dense_contiguous
+        && matches!(kv_dtype, KvDtype::F32 | KvDtype::F16)
+        && rustllama_models::accel::mlx_active()
+        && rustllama_models::accel::mlx_prefill_block_enabled();
+    if !cuda_resident && !mlx_resident {
         return DEFAULT_PREFILL_CHUNK;
     }
     // Per-token device-resident prefill scratch ~ (d_model + d_ff) f32 activations
-    // with a safety factor; keep a 512 MiB margin and clamp to [DEFAULT, SWEET]. A
-    // failed free-VRAM query trusts the GEMM OOM fallback and uses the sweet spot.
+    // with a safety factor; keep a margin (512 MiB of VRAM, 1 GiB of a unified memory
+    // the host shares) and clamp to [DEFAULT, SWEET]. A failed free-memory query trusts
+    // the GEMM OOM fallback and uses the sweet spot.
     let per_tok = (model.cfg.d_model + model.cfg.d_ff) as u64 * 4 * 4;
-    const MARGIN: u64 = 512 << 20;
-    match rustllama_kernels_cuda::device_free_bytes(0) {
-        Some(free) if free > MARGIN => {
-            let by_vram = ((free - MARGIN) / per_tok.max(1)) as usize;
-            SWEET.min(by_vram.max(DEFAULT_PREFILL_CHUNK))
+    let (free, margin) = if cuda_resident {
+        (rustllama_kernels_cuda::device_free_bytes(0), 512u64 << 20)
+    } else {
+        let a = rustllama_models::accel::available_ram_bytes();
+        ((a != u64::MAX).then_some(a), 1u64 << 30)
+    };
+    match free {
+        Some(free) if free > margin => {
+            let by_mem = ((free - margin) / per_tok.max(1)) as usize;
+            SWEET.min(by_mem.max(DEFAULT_PREFILL_CHUNK))
         }
         Some(_) => DEFAULT_PREFILL_CHUNK,
         None => SWEET,

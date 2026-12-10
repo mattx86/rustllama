@@ -2125,6 +2125,13 @@ static NSString *mlx_block_matvec_kernel(int code, int *k_align) {
 }
 #endif
 
+// Bit f: format f's 64-token prefill GEMM runs over bf16 tiles (rsl_mlxf_gemm64b_*, LOSSY;
+// the forward pass sets it from the `gemm:mlx_bf16:<fmt>` verdicts) — where its f32 GEMM's bit
+// is on too and the bf16 pipeline built.
+static std::atomic<int> g_mlxf_bf16_mask{0};
+extern "C" void rsl_mlx_fast_set_bf16_mask(int mask) { g_mlxf_bf16_mask.store(mask); }
+extern "C" int rsl_mlx_fast_get_bf16_mask(void) { return g_mlxf_bf16_mask.load(); }
+
 #if RSL_MLX_HAVE_METAL
 // ---- Fast kernels (mlx/rsl_mlx_fast.metal, their own metallib) ----------------------
 //
@@ -2252,7 +2259,12 @@ static bool mlxf_gemm_plan(id<MTLDevice> dev, int fmt, int M, int N, MlxfGemmPla
         NSString *n64 = n32 == nil ? nil
                                    : [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
                                                                     withString:@"rsl_mlxf_gemm64_"];
-        id<MTLComputePipelineState> p = n64 == nil ? nil : mlxf_pipeline(dev, n64);
+        // The bf16-tile kernel where its bit is on and it built, else the f32 one.
+        id<MTLComputePipelineState> p = nil;
+        if (n32 != nil && ((g_mlxf_bf16_mask.load() >> fmt) & 1) != 0)
+            p = mlxf_pipeline(dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
+                                                                  withString:@"rsl_mlxf_gemm64b_"]);
+        if (p == nil && n64 != nil) p = mlxf_pipeline(dev, n64);
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) {
             plan->p64 = p;
             plan->n64 = (N / 64) * 64;
@@ -2345,6 +2357,29 @@ extern "C" int rsl_mlx_fast_available(rsl_mlx_stream *s) {
             for (int g = 0; g < 2; ++g)
                 if (mlxf_pipeline(s->device, mlxf_name(f, g != 0)) != nil)
                     bits |= 1 << (f + kMlxfGemmBit * g);
+    }
+    return bits;
+#else
+    (void)s;
+    return 0;
+#endif
+}
+
+// Which bf16-tile 64-token GEMMs build on `s`'s device (bit f format f; 0 where the Metal
+// toolchain had no bfloat, or off Apple Silicon).
+extern "C" int rsl_mlx_fast_bf16_available(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr) return 0;
+    int bits = 0;
+    @autoreleasepool {
+        for (int f = 0; f < kMlxfFormats; ++f) {
+            NSString *n = mlxf_name(f, true);
+            if (n == nil) continue;
+            id<MTLComputePipelineState> p = mlxf_pipeline(
+                s->device, [n stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
+                                                        withString:@"rsl_mlxf_gemm64b_"]);
+            if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) bits |= 1 << f;
+        }
     }
     return bits;
 #else
@@ -2606,7 +2641,27 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
         if (pso == nil || comb == nil) return false;
         const int t_lo = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
         const int len = kv_len - t_lo;
-        int n_splits = (len + 63) / 64;
+        // Splits of at least RUSTLLAMA_MLX_DECODE_SPLIT_POS keys (a multiple of 32, default
+        // 64), and at most RUSTLLAMA_MLX_DECODE_SPLIT_TG threadgroups (kv heads x splits,
+        // default 32) a call. On an M4 (10 cores) 32 to 64 of them decoded fastest at every
+        // depth measured, 512 to 8192, with one kv head or eight. Uncapped, eight kv heads at
+        // depth 2048 ran 128 (splits of 128 keys) or 256 (of 64) threadgroups: Granite 3.1
+        // 3B-A800M 104.9 -> 108.9 tok/s, Qwen3-0.6B 98.5 -> 103.2 (from 128), Llama-3.2-3B
+        // 41.7 -> 42.6 (from 256); at depth 8192 128 and 256 ran slower than 64 (0.6B 59.4 /
+        // 57.7 vs 61.0). One kv head (Gemma 3 1B) still gets its 64 keys a split.
+        static const int split_pos = [] {
+            const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT_POS");
+            const int n = e ? std::atoi(e) : 0;
+            return n > 0 ? (n + 31) / 32 * 32 : 64;
+        }();
+        static const int split_tg = [] {
+            const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT_TG");
+            const int n = e ? std::atoi(e) : 0;
+            return n > 0 ? n : 32;
+        }();
+        int n_splits = (len + split_pos - 1) / split_pos;
+        const int tg_cap = (split_tg + n_kv_heads - 1) / n_kv_heads;
+        if (n_splits > tg_cap) n_splits = tg_cap;
         n_splits = n_splits < 1 ? 1 : n_splits > kMlxFdMaxSplits ? kMlxFdMaxSplits : n_splits;
         int chunk = (len + n_splits - 1) / n_splits;
         chunk = (chunk + 31) / 32 * 32;
@@ -3792,6 +3847,17 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
         || pso_route.maxTotalThreadsPerThreadgroup < 256) {
         return 0;
     }
+    // The router's logits over many threadgroups, then the picks (the prefill router's pick
+    // kernel at one token): RUSTLLAMA_MLX_MOE_ROUTE_WIDE=0 = the one-threadgroup kernel.
+    static const bool route_wide = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_MOE_ROUTE_WIDE");
+        return !(e && *e == '0');
+    }();
+    id<MTLComputePipelineState> pso_rwl =
+        route_wide ? mlx_pipeline(dev, @"rsl_mlx_moe_route_wide_logits_kernel") : nil;
+    id<MTLComputePipelineState> pso_rpk =
+        route_wide ? mlx_pipeline(dev, @"rsl_mlx_moe_route_pick_rows_kernel") : nil;
+    const bool wide = pso_rwl != nil && pso_rpk != nil && pso_rwl.maxTotalThreadsPerThreadgroup >= 128;
     size_t ogu = 0, ou = 0, od = 0, orr = 0, osh = 0;
     id<MTLBuffer> bg = mlx_resolve(wg, &ogu);
     id<MTLBuffer> bu = mlx_resolve(wu, &ou);
@@ -3833,7 +3899,8 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
         const size_t off_u = r4(off_g + ff_all);
         const size_t off_a = r4(off_u + ff_all);
         const size_t off_d = r4(off_a + ff_all);
-        const size_t elems = off_d + (size_t)n_tot * (size_t)d_model;
+        const size_t off_l = r4(off_d + (size_t)n_tot * (size_t)d_model);  // wide router's logits
+        const size_t elems = off_l + (size_t)n_exp + 1;
         id<MTLBuffer> slab = mlx_moe_slab(s, s->chain_n, (NSUInteger)(elems * sizeof(float)));
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
         float *sb = (float *)[slab contents];
@@ -3859,17 +3926,43 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
             RslMoeRouteHost rp = {d_model, n_exp, top_k, gating_sigmoid ? 1 : 0,
                                   norm_topk ? 1 : 0, sel_bias ? 1 : 0, router_f16 ? 1 : 0,
                                   w_shgate ? 1 : 0, shgate_f16 ? 1 : 0, w_scale};
-            [enc setComputePipelineState:pso_route];
-            [enc setBuffer:xb offset:xo atIndex:0];
-            [enc setBuffer:br offset:orr atIndex:1];
-            [enc setBuffer:slab offset:B(off_b) atIndex:2];
-            [enc setBuffer:(bsh != nil ? bsh : br) offset:(bsh != nil ? osh : orr) atIndex:3];
-            [enc setBuffer:slab offset:B(off_id) atIndex:4];
-            [enc setBuffer:slab offset:B(off_w) atIndex:5];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:6];
-            const NSUInteger tpg = std::min<NSUInteger>(1024, pso_route.maxTotalThreadsPerThreadgroup) & ~(NSUInteger)31;
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+            if (wide) {
+                // A simdgroup a router row (the shared expert's gate the last), then the picks.
+                const int nr = n_exp + (w_shgate ? 1 : 0);
+                [enc setComputePipelineState:pso_rwl];
+                [enc setBuffer:xb offset:xo atIndex:0];
+                [enc setBuffer:br offset:orr atIndex:1];
+                [enc setBuffer:(bsh != nil ? bsh : br) offset:(bsh != nil ? osh : orr) atIndex:2];
+                [enc setBuffer:slab offset:B(off_l) atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nr + 3) / 4), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar();
+                const int nt = 1;
+                [enc setComputePipelineState:pso_rpk];
+                [enc setBuffer:slab offset:B(off_l) atIndex:0];
+                [enc setBuffer:slab offset:B(off_b) atIndex:1];
+                [enc setBuffer:slab offset:B(off_id) atIndex:2];
+                [enc setBuffer:slab offset:B(off_w) atIndex:3];
+                [enc setBuffer:slab offset:B(off_w + (size_t)top_k) atIndex:4];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+                [enc setBytes:&nt length:sizeof(int) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_route];
+                [enc setBuffer:xb offset:xo atIndex:0];
+                [enc setBuffer:br offset:orr atIndex:1];
+                [enc setBuffer:slab offset:B(off_b) atIndex:2];
+                [enc setBuffer:(bsh != nil ? bsh : br) offset:(bsh != nil ? osh : orr) atIndex:3];
+                [enc setBuffer:slab offset:B(off_id) atIndex:4];
+                [enc setBuffer:slab offset:B(off_w) atIndex:5];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                const NSUInteger tpg =
+                    std::min<NSUInteger>(1024, pso_route.maxTotalThreadsPerThreadgroup) & ~(NSUInteger)31;
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+            }
         }
         // The shared expert's gate / up need only x: alongside the router.
         if (shared) {
@@ -4696,14 +4789,27 @@ static bool mlx_moe_grouped_on() {
 }
 // A grouped expert GEMM of fast format `f`: `kind` "gemmg" (gate / up, rows through the
 // padded perm) or "gemmgs" (down, the sorted rows), NJ 8-token fragments a simdgroup. nil
-// where it did not build.
+// where it did not build. The whole 64-row tiles (nj 8) take the bf16-tile kernel where the
+// format's bf16 bit is on and it built — as mlxf_gemm_plan does for the per-expert launches'
+// 64-token tiles, so grouped stays their bits.
 static id<MTLComputePipelineState> mlxf_grouped_pso(id<MTLDevice> dev, int f, const char *kind,
                                                      int nj) {
-    NSString *n = [mlxf_name(f, true)
-        stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
-                                  withString:[NSString stringWithFormat:@"rsl_mlxf_%s%d_", kind,
-                                                                        nj]];
-    id<MTLComputePipelineState> p = mlxf_pipeline(dev, n);
+    NSString *n32 = mlxf_name(f, true);
+    if (n32 == nil) return nil;
+    id<MTLComputePipelineState> p = nil;
+    if (nj == 8 && ((g_mlxf_bf16_mask.load() >> f) & 1) != 0) {
+        p = mlxf_pipeline(
+            dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
+                                                withString:[NSString stringWithFormat:
+                                                                @"rsl_mlxf_%sb8_", kind]]);
+        if (p != nil && p.maxTotalThreadsPerThreadgroup < 128) p = nil;
+    }
+    if (p == nil) {
+        p = mlxf_pipeline(
+            dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
+                                                withString:[NSString stringWithFormat:
+                                                                @"rsl_mlxf_%s%d_", kind, nj]]);
+    }
     return (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) ? p : nil;
 }
 // false = run a launch per expert (no stacked weights, a fast GEMM off or not built, a row

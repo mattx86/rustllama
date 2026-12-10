@@ -14,10 +14,12 @@
 //! and a decode step chains every layer with one wait.
 //!
 //! K/V: each slot has a mirror of every position on the device (head-major, in the
-//! backend's per-thread context — f16 on SYCL, f32 on Metal); the host `KvStore` (f16)
-//! stays the source of truth. Every block's rows are copied into it, and rows the mirror
-//! lacks (a host decode, another thread, a cut-back sequence) are seeded from it, so the
-//! host forward can take over at any layer and the device again at the next call.
+//! backend's per-thread context — f16 on both); the host `KvStore` (f16) stays the source
+//! of truth. Every call's rows are copied into it once the call's layers are done (Metal's
+//! prefill blocks chain: each is committed without a wait), and rows the mirror lacks (a
+//! host decode, another thread, a cut-back sequence) are seeded from it, so the host
+//! forward can take over at any layer and the device again at the next call. A decode
+//! step that ran every layer may take the output norm and LM head into the chain too.
 //!
 //! Scope: Gemma 1 / 2 / 3, GLM-4 dense and the `RUSTLLAMA_GEN_FORWARD` dense models —
 //! layers with their own K / V projections, RoPE, a dense FFN, head widths to 256; no
@@ -68,8 +70,9 @@ trait GenBlocks {
         end: usize,
         seed: &mut dyn FnMut(usize, usize, &mut GenRowSink<'_>),
     ) -> bool;
-    /// One layer over `n` rows at `pos0`, waiting; the residual kept on the device
-    /// (`resident`: the previous call kept it).
+    /// One layer over `n` rows at `pos0`; the residual kept on the device (`resident`: the
+    /// previous call kept it). May return before the GPU is done (Metal chains): the K/V
+    /// it writes is read only after [`GenBlocks::prefill_fetch`] or [`GenBlocks::settle`].
     fn prefill(
         l: &GenBlockLayer,
         slot: usize,
@@ -78,8 +81,10 @@ trait GenBlocks {
         h: &mut [f32],
         resident: bool,
     ) -> bool;
-    /// The kept residual into `h`.
+    /// The kept residual into `h` (waits for every layer).
     fn prefill_fetch(h: &mut [f32]) -> bool;
+    /// Wait for the layers [`GenBlocks::prefill`] left running (none on SYCL).
+    fn settle() {}
     /// One layer of a decode step (`step` of `n_steps`), CHAINED: nothing is waited for
     /// until [`GenBlocks::decode_drain`]. A decline leaves the chain for the drain.
     #[allow(clippy::too_many_arguments)]
@@ -94,6 +99,19 @@ trait GenBlocks {
     ) -> bool;
     /// Complete the chained layers, the residual into `h`.
     fn decode_drain(h: &mut [f32]) -> bool;
+    /// [`GenBlocks::decode_drain`] with the output norm and LM head in the chain:
+    /// `Some(Ok(true))` = `h` and `logits` written, `Some(Ok(false))` = drained without
+    /// logits, `Some(Err(()))` = the GPU failed (`h` stale), `None` = nothing done (drain as
+    /// usual).
+    fn decode_drain_head(
+        _h: &mut [f32],
+        _norm: &[f32],
+        _eps: f32,
+        _head: &rustllama_tensor::Tensor,
+        _logits: &mut [f32],
+    ) -> Option<Result<bool, ()>> {
+        None
+    }
     /// Slot `slot`'s mirror rows `[pos0, pos0 + n)` as f16 bits, a (position, kv head) a call.
     fn read_rows(slot: usize, pos0: usize, n: usize, sink: &mut GenRowSink<'_>) -> bool;
 }
@@ -187,6 +205,9 @@ impl GenBlocks for Mlx {
     fn prefill_fetch(h: &mut [f32]) -> bool {
         accel::mlx_gen_prefill_fetch(h)
     }
+    fn settle() {
+        accel::mlx_gen_prefill_settle();
+    }
     fn decode(
         l: &GenBlockLayer,
         slot: usize,
@@ -201,6 +222,15 @@ impl GenBlocks for Mlx {
     }
     fn decode_drain(h: &mut [f32]) -> bool {
         accel::mlx_gen_decode_drain(h)
+    }
+    fn decode_drain_head(
+        h: &mut [f32],
+        norm: &[f32],
+        eps: f32,
+        head: &rustllama_tensor::Tensor,
+        logits: &mut [f32],
+    ) -> Option<Result<bool, ()>> {
+        accel::mlx_gen_decode_drain_head(h, norm, eps, head, logits)
     }
     fn read_rows(slot: usize, pos0: usize, n: usize, sink: &mut GenRowSink<'_>) -> bool {
         accel::mlx_gen_read_rows(slot, pos0, n, sink)
@@ -299,23 +329,26 @@ impl GenModel {
 
     /// Run the leading layers of a chunk (`n` rows at `pos0`, the embedded residual in
     /// `h`) on a backend's device blocks — Metal where its gate is on, else SYCL:
-    /// `Some(i)` = steps `[0, i)` ran and `h` is the residual after them (the host takes
-    /// over at step `i`); `None` = nothing ran, `h` is as it was.
+    /// `Some((i, head))` = steps `[0, i)` ran and `h` is the residual after them (the host
+    /// takes over at step `i`), and where `head` the output norm and LM head ran too, into
+    /// `logits` (the last row's, before any final soft-cap) — offered only for a one-row
+    /// step that ran every layer; `None` = nothing ran, `h` is as it was.
     pub(super) fn block_rows(
         &self,
         st: &mut GenState,
         h: &mut [f32],
         n: usize,
         pos0: usize,
-    ) -> Option<usize> {
+        logits: Option<&mut [f32]>,
+    ) -> Option<(usize, bool)> {
         if super::trace_on() || super::mm_check().is_some() {
             return None;
         }
         let decode = n == 1;
         if Mlx::enabled(decode) {
-            self.rows_on::<Mlx>(st, h, n, pos0)
+            self.rows_on::<Mlx>(st, h, n, pos0, logits)
         } else if Sycl::enabled(decode) {
-            self.rows_on::<Sycl>(st, h, n, pos0)
+            self.rows_on::<Sycl>(st, h, n, pos0, logits)
         } else {
             None
         }
@@ -327,7 +360,8 @@ impl GenModel {
         h: &mut [f32],
         n: usize,
         pos0: usize,
-    ) -> Option<usize> {
+        logits: Option<&mut [f32]>,
+    ) -> Option<(usize, bool)> {
         let decode = n == 1;
         let plan = self
             .blocks
@@ -368,29 +402,42 @@ impl GenModel {
                 break;
             }
             done = i + 1;
-            if !decode {
-                // The block waited: its rows go to the host store now.
-                copy_rows_out::<B>(&mut st.kv[kv], kv, pos0, n);
-            }
         }
         if done == 0 {
-            // (A first layer that declines leaves nothing open.)
+            // (A first layer that declines leaves nothing open; a GPU failure inside it may
+            // have left earlier work to wait for.)
+            B::settle();
             return None;
         }
+        // The output norm and LM head in the decode chain, where every layer ran.
+        let mut head = false;
         let fetched = if decode {
-            B::decode_drain(h)
+            let in_chain = match logits {
+                Some(lg) if done == n_steps => {
+                    B::decode_drain_head(h, &self.output_norm, self.eps, &self.output, lg)
+                }
+                _ => None,
+            };
+            match in_chain {
+                Some(Ok(l)) => {
+                    head = l;
+                    true
+                }
+                Some(Err(())) => false,
+                None => B::decode_drain(h),
+            }
         } else {
             B::prefill_fetch(h)
         };
         if !fetched {
             // `h` is still the input; the host reruns the chunk from the first layer.
+            B::settle();
             return None;
         }
-        if decode {
-            for s in &self.steps[..done] {
-                if let Step::Layer { kv, .. } = *s {
-                    copy_rows_out::<B>(&mut st.kv[kv], kv, pos0, 1);
-                }
+        // Every layer's rows go to the host store now that the GPU is done with them.
+        for s in &self.steps[..done] {
+            if let Step::Layer { kv, .. } = *s {
+                copy_rows_out::<B>(&mut st.kv[kv], kv, pos0, n);
             }
         }
         if done == n_steps {
@@ -403,7 +450,7 @@ impl GenModel {
                 B::NAME
             );
         }
-        Some(done)
+        Some((done, head))
     }
 }
 

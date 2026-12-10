@@ -165,6 +165,9 @@ EXPORTS
     rsl_mlx_fast_set_mask
     rsl_mlx_fast_get_mask
     rsl_mlx_fast_available
+    rsl_mlx_fast_set_bf16_mask
+    rsl_mlx_fast_get_bf16_mask
+    rsl_mlx_fast_bf16_available
     rsl_mlx_fast_matvec
     rsl_mlx_bench_mm
 

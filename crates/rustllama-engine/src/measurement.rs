@@ -5566,8 +5566,8 @@ pub struct CacheblendMeasurement {
     /// coherent (mean cosine ≥ the bar) vs a full prefill. `0.0` = none cleared
     /// the bar (or the model is hybrid / unsupported) → CacheBlend off.
     pub chosen_ratio: f32,
-    /// `(ratio, mean cosine vs full prefill)` for every candidate — for the
-    /// CLI to print.
+    /// `(ratio, mean cosine vs full prefill)` for every candidate measured (ascending,
+    /// through the chosen one) — for the CLI to print.
     pub per_ratio_cos: Vec<(f32, f32)>,
 }
 
@@ -5580,8 +5580,12 @@ pub struct CacheblendMeasurement {
 /// candidate (CacheBlend stays off). Hybrid models are unsupported → `0.0`.
 ///
 /// Mirrors the KV-dtype coherence gate: the forward is run on a forced
-/// contiguous F32-KV load (CacheBlend's requirement); `candidates` should be
-/// ascending.
+/// contiguous F32-KV load (CacheBlend's requirement). The candidates are tried in
+/// ascending order and the sweep stops at the first coherent one — the smallest wins
+/// anyway — and every cache is sized to the 84-token synthetic contexts (256 positions),
+/// not the model's window: each candidate had been a host forward over a fresh F32 cache
+/// of the whole window (Granite 3.1 3B at ctx 16896: 1.1 GB a cache), all five run every
+/// time — 48 s of an M4's 182 s `tune --all`.
 pub fn measure_cacheblend_ratio(
     model_path: &Path,
     ctx_size: usize,
@@ -5607,6 +5611,13 @@ pub fn measure_cacheblend_ratio(
     if candidates.is_empty() {
         return Err("measure_cacheblend_ratio: empty candidate list".into());
     }
+
+    const N_CHUNKS: usize = 3;
+    const CHUNK_LEN: usize = 24;
+    const SUFFIX_LEN: usize = 12;
+    const N_CONTEXTS: usize = 2;
+    // Every cache below holds one synthetic context (84 tokens), so 256 positions do.
+    let ctx_size = ctx_size.min(256);
 
     // CacheBlend requires contiguous F32 KV — force it for the measurement
     // regardless of the model's tuned serve-time KV dtype.
@@ -5639,13 +5650,10 @@ pub fn measure_cacheblend_ratio(
         (1 + (h % (vocab - 1))) as i32
     };
 
-    const N_CHUNKS: usize = 3;
-    const CHUNK_LEN: usize = 24;
-    const SUFFIX_LEN: usize = 12;
-    const N_CONTEXTS: usize = 2;
-
-    let mut sums = vec![0f32; candidates.len()];
-    let mut counted = 0usize;
+    // Each context: the assembled tokens, where the suffix starts, the full prefill's
+    // logits and the chunks' isolated snapshots.
+    type Ctx = (Vec<i32>, usize, Vec<f32>, Vec<ChunkPlacement>);
+    let mut contexts: Vec<Ctx> = Vec::with_capacity(N_CONTEXTS);
     for ctx_i in 0..N_CONTEXTS {
         let base = (ctx_i as u64 + 1).wrapping_mul(1_000_003);
         let mut chunks: Vec<Vec<i32>> = Vec::with_capacity(N_CHUNKS);
@@ -5689,45 +5697,41 @@ pub fn measure_cacheblend_ratio(
             });
             off += c.len();
         }
+        contexts.push((assembled, suffix_start, ref_logits, placements));
+    }
 
-        for (ri, &ratio) in candidates.iter().enumerate() {
+    // Ascending; the first ratio whose mean cosine clears the bar is the smallest that does.
+    let mut ratios = candidates.to_vec();
+    ratios.sort_by(f32::total_cmp);
+    let mut per_ratio_cos: Vec<(f32, f32)> = Vec::with_capacity(ratios.len());
+    let mut chosen_ratio = 0.0;
+    for &ratio in &ratios {
+        let mut sum = 0f32;
+        for (assembled, suffix_start, ref_logits, placements) in &contexts {
             let mut kv_cb = KvCache::new_with_dtype_no_ring(&model.cfg, ctx_size, KvDtype::F32);
             let cb_logits = model.forward_prefill_cacheblend(
-                &assembled,
-                &placements,
-                suffix_start,
+                assembled,
+                placements,
+                *suffix_start,
                 CacheBlendConfig {
                     recompute_ratio: ratio,
                     selection_layer: 1,
                 },
                 &mut kv_cb,
             );
-            sums[ri] += cosine(&cb_logits, &ref_logits);
+            sum += cosine(&cb_logits, ref_logits);
         }
-        counted += 1;
+        let mean = if contexts.is_empty() {
+            0.0
+        } else {
+            sum / contexts.len() as f32
+        };
+        per_ratio_cos.push((ratio, mean));
+        if !contexts.is_empty() && mean >= coherence_min_cos {
+            chosen_ratio = ratio;
+            break;
+        }
     }
-
-    let per_ratio_cos: Vec<(f32, f32)> = candidates
-        .iter()
-        .enumerate()
-        .map(|(ri, &r)| {
-            (
-                r,
-                if counted > 0 {
-                    sums[ri] / counted as f32
-                } else {
-                    0.0
-                },
-            )
-        })
-        .collect();
-    // Smallest ratio that cleared the coherence bar.
-    let chosen = per_ratio_cos
-        .iter()
-        .filter(|(_, c)| *c >= coherence_min_cos)
-        .map(|(r, _)| *r)
-        .fold(f32::INFINITY, f32::min);
-    let chosen_ratio = if chosen.is_finite() { chosen } else { 0.0 };
     Ok(CacheblendMeasurement {
         chosen_ratio,
         per_ratio_cos,

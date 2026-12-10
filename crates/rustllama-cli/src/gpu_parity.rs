@@ -20604,13 +20604,21 @@ fn mlx_kind_for(name: &str) -> Option<mk::MlxPackedKind> {
 /// off the 32-token tile), then timed against the base kernel on a model-sized shape — OK
 /// (the verdict that turns it on) only where correct AND faster, SLOW otherwise. SKIP where
 /// the fast library is absent (`rsl_mlx_fast.metal` did not compile on this toolchain) or
-/// the kernel's pipeline did not build. The caller's mask is restored after.
+/// the kernel's pipeline did not build. Then the bf16-tile 64-token GEMM
+/// (`gemm:mlx_bf16:<fmt>`): within bf16's rounding AND faster than the f32 tiles. The
+/// caller's masks are restored after.
 fn probe_metal_fast(
     cache: &mut mk::MlxMatvecCache,
     counts: &mut std::collections::BTreeMap<&'static str, usize>,
 ) {
     let saved = mk::fast_mask();
     let avail = cache.fast_available();
+    // The f32-tile probes run with the bf16 tiles off (a verdict banked earlier in this
+    // process would otherwise put the 64-token GEMM shapes on them); the bf16 probe below
+    // turns its own bit on.
+    let saved_bf16 = mk::fast_bf16_mask();
+    mk::set_fast_bf16_mask(0);
+    let bf16_avail = cache.fast_bf16_available();
     let mut emit = |name: &str, status: &'static str, detail: String| {
         cu_emit(name, status, &detail);
         *counts.entry(status).or_default() += 1;
@@ -20788,8 +20796,123 @@ fn probe_metal_fast(
                 ),
             );
         }
+        // The bf16-tile 64-token GEMM (`gemm:mlx_bf16:<fmt>`, LOSSY: the staged weights and
+        // activations rounded to bf16, f32 accumulation): graded within bf16's rounding of the
+        // CPU reference on shapes with whole 64 x 64 tiles (the tokens past them run on the
+        // f32 32-token kernel), then timed against the f32-tile GEMM it replaces. The plan
+        // takes it only where the format's f32 GEMM bit is on, so it needs that pipeline too.
+        let name = format!("gemm:mlx_bf16:{fname}");
+        let gbit = mk::fast_gemm_bit(fi);
+        let bbit = 1u32 << fi;
+        if avail & gbit == 0 || bf16_avail & bbit == 0 {
+            emit(&name, "SKIP", "bf16-tile pipeline did not build".into());
+            continue;
+        }
+        let mut worst = (1.0f64, 0.0f64);
+        let mut failed: Option<(&'static str, String)> = None;
+        for (si, &(m, k, n)) in [
+            (64usize, 512usize, 70usize),
+            (256, 1024, 100),
+            (192, 512, 128),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = gen_x(n * k, 0x5EED_B000 ^ si as u32);
+            let Some((w, _)) = coh_gen_finite(layout, cpu, m, k, &x[..k], 0xBF16 + si as u32)
+            else {
+                failed = Some(("SKIP", "no-finite-reference".into()));
+                break;
+            };
+            let mut refv = vec![0f32; n * m];
+            for t in 0..n {
+                cpu(
+                    &w,
+                    &x[t * k..(t + 1) * k],
+                    &mut refv[t * m..(t + 1) * m],
+                    m,
+                    k,
+                );
+            }
+            if !refv.iter().all(|v| v.is_finite()) {
+                failed = Some(("SKIP", "no-finite-reference".into()));
+                break;
+            }
+            let mut out = vec![0f32; n * m];
+            mk::set_fast_mask(gbit);
+            mk::set_fast_bf16_mask(bbit);
+            let ok = cache.matvec_packed_batched(kind, key(), &w, &x, &mut out, m, k, n);
+            mk::set_fast_bf16_mask(0);
+            mk::set_fast_mask(saved);
+            if !ok {
+                failed = Some(("KERNEL_ERR", format!("m={m} k={k} n={n}: dispatch failed")));
+                break;
+            }
+            let (cos, _) = compare(&out, &refv);
+            let serr = scale_err(&out, &refv);
+            worst = (worst.0.min(cos), worst.1.max(serr));
+            // bf16 keeps 8 mantissa bits: each product is off by ~2^-8 relative, a K-long dot
+            // by about that times its own scale — 1e-3-ish of the output's largest element.
+            if !(cos > 0.9999 && serr < 8e-3) {
+                failed = Some((
+                    "MISCOMPUTE",
+                    format!("m={m} k={k} n={n}: cos={cos:.6} scale_err={serr:.2e}"),
+                ));
+                break;
+            }
+        }
+        if let Some((st, d)) = failed {
+            emit(&name, st, d);
+            continue;
+        }
+        let code = mk::fast_block_code(fi);
+        let (mut f32_us, mut bf_us) = (0f64, 0f64);
+        let mut timed = true;
+        for (si, &(m, k, n, iters)) in [
+            (2048usize, 2048usize, 512usize, 5usize),
+            (1024, 4096, 256, 5),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = gen_x(n * k, 0x7175 ^ si as u32);
+            let w = gen_quant_bytes(layout, m, k, 0x7176 ^ si as u32);
+            let wk = key();
+            let mut time = |bf: u32| -> Option<f64> {
+                mk::set_fast_mask(gbit);
+                mk::set_fast_bf16_mask(bf);
+                let r = cache.bench_mm(code, wk, &w, &x, m, k, n, iters);
+                mk::set_fast_bf16_mask(0);
+                mk::set_fast_mask(saved);
+                r
+            };
+            let (Some(a), Some(b)) = (time(0), time(bbit)) else {
+                timed = false;
+                break;
+            };
+            f32_us += a;
+            bf_us += b;
+        }
+        if !timed {
+            emit(&name, "KERNEL_ERR", "timing dispatch failed".into());
+            continue;
+        }
+        let faster = bf_us < f32_us;
+        emit(
+            &name,
+            if faster { "OK" } else { "SLOW" },
+            format!(
+                "cos>={:.6} scale_err<={:.2e}; 2048x2048 n=512 + 1024x4096 n=256: bf16 \
+                 {bf_us:.0} us vs f32 tiles {f32_us:.0} us ({:.3}x, GPU time){}",
+                worst.0,
+                worst.1,
+                f32_us / bf_us.max(1e-9),
+                if faster { "" } else { "  -> stays off" },
+            ),
+        );
     }
     mk::set_fast_mask(saved);
+    mk::set_fast_bf16_mask(saved_bf16);
 }
 
 /// `moe:dev_ffn_mlx` — the Metal MoE decode FFN (`mk::moe_ffn_f32`): `top_k` routed experts
@@ -21022,7 +21145,19 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
     let router: Vec<f32> = (0..N_EXP * D_MODEL).map(|_| rng.f32_pm(0.25)).collect();
     let sh_gate: Vec<f32> = (0..D_MODEL).map(|_| rng.f32_pm(0.1)).collect();
     let bias: Vec<f32> = (0..N_EXP).map(|_| rng.f32_pm(0.05)).collect();
+    // The in-chain LM head (rsl_mlx_decode_chain_head) that adds the deferred expert combine
+    // through its norm's launch: a small Q8_0 head and its norm weights.
+    const HEAD_ROWS: usize = 64;
+    let head_norm: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng.f32_pm(0.2)).collect();
+    let (Some(q80), Some(c80)) = (layout_find("q8_0"), sycl_block_code("q8_0")) else {
+        return ("KERNEL_ERR", "no q8_0 layout / code".to_string());
+    };
+    let head_w = gen_quant_bytes(q80, HEAD_ROWS, D_MODEL, 0x3505);
+    let mv_head = cpu_matvec_for("q8_0");
     let zeros = vec![0f32; N_KV * MAX_CTX * HEAD_DIM];
+    let Some(bhead) = mk::MlxDeviceBuffer::from_host(&s, &head_w) else {
+        return ("SKIP", "device-alloc-failed".to_string());
+    };
     let (
         Some(bq),
         Some(bk),
@@ -21114,6 +21249,7 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
     let (mut worst_cos, mut worst_rel, mut min_margin, mut n_cases) =
         (1.0f64, 0.0f64, f32::INFINITY, 0usize);
     let (mut ok_all, mut fetch_exact) = (true, true);
+    let (mut head_hid_rel, mut head_cos, mut head_rel) = (0.0f64, 1.0f64, 0.0f64);
     let mut first_bad = String::new();
     let mut fail: Option<(&'static str, String)> = None;
     'masks: for mask in [0, fast_mv] {
@@ -21356,6 +21492,71 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
                         );
                     }
                 }
+                // Again, finished by the in-chain head: where the MoE call left its combine
+                // pending, the head's norm launch adds it (the deferred-combine add + RMSNorm
+                // kernel). The residual must be the drained one's (float order only) and the
+                // logits the CPU head's over it.
+                mk::decode_block_next_moe(&s);
+                let (mut hid, mut hn) = (hidden0.clone(), vec![0f32; D_MODEL]);
+                if !matches!(run_block(true, &mut hid, &mut hn), Ok((true, false, true))) {
+                    fail = Some((
+                        "MISCOMPUTE",
+                        "attention-only block did not chain (head pass)".to_string(),
+                    ));
+                    break 'masks;
+                }
+                // SAFETY: as above; the chain the block left is open on `s`, the head a live
+                // Q8_0 buffer of HEAD_ROWS x D_MODEL.
+                let r = unsafe { mk::moe_ffn_routed_f32(&s, &dev, sel_bias, false) };
+                let mut hid_h = vec![0f32; D_MODEL];
+                let mut logits = vec![0f32; HEAD_ROWS];
+                // SAFETY: as above.
+                let h = unsafe {
+                    mk::decode_chain_head(
+                        &s,
+                        &mut hid_h,
+                        &head_norm,
+                        EPS,
+                        c80.code(),
+                        bhead.as_ptr(),
+                        &mut logits,
+                    )
+                };
+                match (r, h) {
+                    (Ok(true), Ok(mk::ChainHead::Logits)) => {}
+                    (r, h) => {
+                        fail = Some((
+                            "KERNEL_ERR",
+                            format!("routed ffn + head {fgu}/{fd}: {r:?} / head {h:?}"),
+                        ));
+                        break 'masks;
+                    }
+                }
+                let hd: Vec<f32> = hid_h.iter().zip(&hidden_attn).map(|(h, a)| h - a).collect();
+                let hrel = scale_err(&hd, &delta);
+                let ss: f64 = hid_h.iter().map(|v| *v as f64 * *v as f64).sum();
+                let sc = (1.0 / (ss / D_MODEL as f64 + EPS as f64).sqrt()) as f32;
+                let y: Vec<f32> = hid_h
+                    .iter()
+                    .zip(&head_norm)
+                    .map(|(h, w)| h * sc * w)
+                    .collect();
+                let mut lref = vec![0f32; HEAD_ROWS];
+                mv_head(&head_w, &y, &mut lref, HEAD_ROWS, D_MODEL);
+                let (lcos, _) = compare(&logits, &lref);
+                let lrel = scale_err(&logits, &lref);
+                head_hid_rel = head_hid_rel.max(hrel);
+                head_cos = head_cos.min(lcos);
+                head_rel = head_rel.max(lrel);
+                if !(hrel < 1e-5 && lcos > 0.99999 && lrel < 1e-4) {
+                    ok_all = false;
+                    if first_bad.is_empty() {
+                        first_bad = format!(
+                            " first_bad_head={fgu}/{fd}:top{top_k}:shared={shared}:\
+                             mask={mask:#x}:hid_rel={hrel:.2e}:cos={lcos:.6}:rel={lrel:.2e}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -21371,9 +21572,11 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
         },
         format!(
             "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={n_cases}{first_bad} \
+             head: hid_rel={head_hid_rel:.2e} cos={head_cos:.6} rel={head_rel:.2e} \
              min_route_margin={min_margin:.2e} fetch_exact={fetch_exact} (q4_k/q6_k q8_0/q4_0 \
              q5_0/q4_1 iq4_nl/q5_1; {N_EXP} experts: softmax top8 + gated shared, sigmoid + \
-             bias x2.5 top6 + shared, softmax unnormalized top4; base + fast matvecs) ms={}",
+             bias x2.5 top6 + shared, softmax unnormalized top4; base + fast matvecs; drained \
+             and through the in-chain head) ms={}",
             started.elapsed().as_millis()
         ),
     )
@@ -21473,8 +21676,10 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
         ("q5_k", "iq4_xs"),
     ];
     let saved_mask = mk::fast_mask();
+    let saved_bf16 = mk::fast_bf16_mask();
     let fast_gemm = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_gemm_bit(i));
     let (mut worst_cos, mut worst_rel, mut cases) = (1.0f64, 0.0f64, 0usize);
+    let mut bf_worst = (1.0f64, 0.0f64);
     let mut ok_all = true;
     let mut grouped_exact = true;
     let mut fail: Option<(&'static str, String)> = None;
@@ -21542,7 +21747,10 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
             fail = Some(("KERNEL_ERR", "Metal buffer allocation failed".to_string()));
             break;
         };
-        for mask in [0, fast_gemm] {
+        // Base kernels, the fast GEMMs, and the fast GEMMs with every format's bf16 tiles on
+        // (the whole 64-row tiles: LOSSY, graded at bf16's tolerance; grouped must still be
+        // the per-expert launches' bits).
+        for (mask, bf16) in [(0, 0u32), (fast_gemm, 0), (fast_gemm, 0xFFF)] {
             // 300 tokens: 100 rows an expert, a whole 64-row tile and a tail each.
             for (n_tok, with_shared) in [(24usize, true), (100, true), (40, false), (300, true)] {
                 let hidden0: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
@@ -21612,6 +21820,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                 for grouped in [false, true] {
                     let mut hidden = hidden0.clone();
                     mk::set_fast_mask(mask);
+                    mk::set_fast_bf16_mask(bf16);
                     // SAFETY: the weights and mirrors are live buffers of `s` of the shapes
                     // above; the norms and `hidden` are host vectors of the documented
                     // lengths; the call waits before returning.
@@ -21674,6 +21883,7 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                         )
                     };
                     mk::set_fast_mask(saved_mask);
+                    mk::set_fast_bf16_mask(saved_bf16);
                     match r {
                         Ok(true) => {}
                         Ok(false) => {
@@ -21730,25 +21940,36 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
                 let (cos, _) = compare(&delta, &delta_ref);
                 let rel = scale_err(&delta, &delta_ref);
                 cases += 1;
-                worst_cos = worst_cos.min(cos);
-                worst_rel = worst_rel.max(rel);
-                if !(cos > 0.99999 && rel < 1e-3) {
-                    ok_all = false;
+                if bf16 == 0 {
+                    worst_cos = worst_cos.min(cos);
+                    worst_rel = worst_rel.max(rel);
+                    if !(cos > 0.99999 && rel < 1e-3) {
+                        ok_all = false;
+                    }
+                } else {
+                    bf_worst = (bf_worst.0.min(cos), bf_worst.1.max(rel));
+                    if !(cos > 0.9999 && rel < 8e-3) {
+                        ok_all = false;
+                    }
                 }
             }
         }
     }
     mk::set_fast_mask(saved_mask);
+    mk::set_fast_bf16_mask(saved_bf16);
     if let Some(f) = fail {
         return f;
     }
     (
         if ok_all { "OK" } else { "MISCOMPUTE" },
         format!(
-            "cos={worst_cos:.6} scale_err={worst_rel:.2e} grouped_exact={grouped_exact} \
-             cases={cases} (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 q4_0/q4_1 q5_k/iq4_xs; {N_EXP} experts \
-             top{TOP_K}, 24 + 100 + 300 tokens with a gated shared expert {D_FF_SHARED}, 40 \
-             without; base + fast GEMMs; each a launch per expert and grouped) ms={}",
+            "cos={worst_cos:.6} scale_err={worst_rel:.2e} (bf16 tiles: cos={:.6} \
+             scale_err={:.2e}) grouped_exact={grouped_exact} cases={cases} (q4_k/q6_k \
+             q4_k/q5_0 q8_0/q8_0 q4_0/q4_1 q5_k/iq4_xs; {N_EXP} experts top{TOP_K}, 24 + 100 + \
+             300 tokens with a gated shared expert {D_FF_SHARED}, 40 without; base + fast GEMMs \
+             + fast with bf16 tiles; each a launch per expert and grouped) ms={}",
+            bf_worst.0,
+            bf_worst.1,
             started.elapsed().as_millis()
         ),
     )
@@ -22210,6 +22431,10 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
         println!("\nsummary: SKIP (no cache)");
         return Ok(());
     };
+    // Every probe runs the f32-tile GEMMs (the bf16 tiles' own probe turns its bit on): a
+    // `tune` that opened the dispatch first has its banked bf16 verdicts in the mask.
+    let saved_bf16 = mk::fast_bf16_mask();
+    mk::set_fast_bf16_mask(0);
     println!();
     let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
 
@@ -25075,6 +25300,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
         cu_emit(name, key, &detail);
         *counts.entry(key).or_default() += 1;
     }
+    mk::set_fast_bf16_mask(saved_bf16);
 
     println!();
     let summary: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();

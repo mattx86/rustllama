@@ -1388,6 +1388,9 @@ extern "C" {
     fn rsl_mlx_fast_set_mask(mask: c_int);
     fn rsl_mlx_fast_get_mask() -> c_int;
     fn rsl_mlx_fast_available(s: *mut RslMlxStreamRaw) -> c_int;
+    fn rsl_mlx_fast_set_bf16_mask(mask: c_int);
+    fn rsl_mlx_fast_get_bf16_mask() -> c_int;
+    fn rsl_mlx_fast_bf16_available(s: *mut RslMlxStreamRaw) -> c_int;
     fn rsl_mlx_fast_matvec(
         s: *mut RslMlxStreamRaw,
         fmt: c_int,
@@ -2301,6 +2304,21 @@ pub fn set_fast_mask(mask: u32) {
 pub fn fast_mask() -> u32 {
     // SAFETY: FFI; loads an int.
     unsafe { rsl_mlx_fast_get_mask() as u32 }
+}
+
+/// Which formats' 64-token prefill GEMMs run over bf16 tiles (bit `i` = format `i` of
+/// [`FAST_FORMATS`]; LOSSY — the weights and activations rounded to bf16, f32 accumulation):
+/// only where the format's GEMM bit of [`set_fast_mask`] is on too and the bf16 pipeline
+/// built. Off by default: the forward pass sets it from the `gemm:mlx_bf16:<fmt>` verdicts.
+pub fn set_fast_bf16_mask(mask: u32) {
+    // SAFETY: FFI; stores an int.
+    unsafe { rsl_mlx_fast_set_bf16_mask(mask as c_int) }
+}
+
+/// The current bf16-tile GEMM mask (see [`set_fast_bf16_mask`]).
+pub fn fast_bf16_mask() -> u32 {
+    // SAFETY: FFI; loads an int.
+    unsafe { rsl_mlx_fast_get_bf16_mask() as u32 }
 }
 
 /// PTQ1_0 packed matvec on device pointers: `out[M] = W(M,K) @ x[K]`.
@@ -4872,6 +4890,13 @@ impl MlxMatvecCache {
     pub fn fast_available(&self) -> u32 {
         // SAFETY: FFI on the cache's live stream.
         unsafe { rsl_mlx_fast_available(self.stream.raw()) as u32 }
+    }
+
+    /// Which bf16-tile 64-token GEMMs build on this device (bit `i` format `i`; see
+    /// [`set_fast_bf16_mask`]).
+    pub fn fast_bf16_available(&self) -> u32 {
+        // SAFETY: FFI on the cache's live stream.
+        unsafe { rsl_mlx_fast_bf16_available(self.stream.raw()) as u32 }
     }
 
     /// `out[N, M] = W . x^T` on the fast kernel of `kind` (N == 1 the decode matvec, else

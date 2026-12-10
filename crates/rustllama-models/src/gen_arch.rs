@@ -1319,7 +1319,7 @@ impl GenModel {
         crate::accel::set_n_gpu_layers(prev);
     }
 
-    fn run_rows(&self, ids: &[i32], st: &mut GenState, logits: Option<&mut [f32]>) {
+    fn run_rows(&self, ids: &[i32], st: &mut GenState, mut logits: Option<&mut [f32]>) {
         let n_all = ids.len();
         let mut n = n_all;
         let d = self.d_model;
@@ -1338,11 +1338,18 @@ impl GenModel {
         // the streams' average coming out.
         let mut streams = self.altup.as_ref().map(|a| self.altup_expand(a, &h, n));
         // The SYCL / Metal device blocks take the leading layers where they apply
-        // ([`blocks`]); the host goes on from the first one they did not run.
-        let start = if streams.is_none() && ple_in.is_none() {
-            self.block_rows(st, &mut h, n, pos0).unwrap_or(0)
+        // ([`blocks`]); the host goes on from the first one they did not run. A one-row
+        // step whose head runs on the GPU offers it the output norm and LM head too
+        // (`head_done`: the logits written, before the final soft-cap).
+        let (start, head_done) = if streams.is_none() && ple_in.is_none() {
+            let head = logits
+                .as_deref_mut()
+                .filter(|_| n == 1 && self.head_on_gpu && !crate::accel::head_skipped())
+                .map(|l| &mut l[..self.vocab]);
+            self.block_rows(st, &mut h, n, pos0, head)
+                .unwrap_or((0, false))
         } else {
-            0
+            (0, false)
         };
         let mut rope = RopeRows::new(&self.rope_tables, pos0, n);
         for (i, s) in self.steps.iter().enumerate().skip(start) {
@@ -1400,18 +1407,20 @@ impl GenModel {
         let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
             return;
         };
-        if let (Some(a), Some(sv)) = (self.altup.as_ref(), streams.as_ref()) {
-            self.altup_collapse(a, sv, &mut h, n);
-        }
-        let mut x = vec![0f32; d];
-        k::rmsnorm_f32(&h[(n - 1) * d..], &self.output_norm, &mut x, self.eps);
-        crate::accel::set_current_layer_idx(0);
-        crate::accel::set_n_gpu_layers(if self.head_on_gpu { u32::MAX } else { 0 });
-        matvec_tensor_dispatch(&self.output, &x, &mut logits[..self.vocab], self.vocab, d);
-        crate::accel::set_n_gpu_layers(self.gpu_layers);
-        if tr {
-            trace("final norm", &x);
-            trace("logits", &logits[..self.vocab]);
+        if !head_done {
+            if let (Some(a), Some(sv)) = (self.altup.as_ref(), streams.as_ref()) {
+                self.altup_collapse(a, sv, &mut h, n);
+            }
+            let mut x = vec![0f32; d];
+            k::rmsnorm_f32(&h[(n - 1) * d..], &self.output_norm, &mut x, self.eps);
+            crate::accel::set_current_layer_idx(0);
+            crate::accel::set_n_gpu_layers(if self.head_on_gpu { u32::MAX } else { 0 });
+            matvec_tensor_dispatch(&self.output, &x, &mut logits[..self.vocab], self.vocab, d);
+            crate::accel::set_n_gpu_layers(self.gpu_layers);
+            if tr {
+                trace("final norm", &x);
+                trace("logits", &logits[..self.vocab]);
+            }
         }
         if let Some(c) = self.final_softcap {
             logits[..self.vocab]

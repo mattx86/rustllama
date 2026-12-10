@@ -720,19 +720,27 @@ commands in the chat REPL/TUI mirror this verb set):
   (the residual kept between layers) take the same extras (`mk::GenExtras`: the sandwich
   norms as ONE launch with the residual add and the next norm,
   `rsl_mlx_norm_add_rmsnorm_v4_f32_kernel`; GeGLU's `rsl_mlx_gelu_mul_f32_kernel`; `act`
-  bit 1 makes a block decline rather than leave the FFN to the host). Its mirrors are f32,
-  head-major, one per K/V slot in a thread-local context of their own (`MlxGenCtx`, its own
-  stream; capacity grown by doubling), seeded from / read back into the f16 host store.
+  bit 1 makes a block decline rather than leave the FFN to the host). Its mirrors are f16
+  (`RUSTLLAMA_GEN_MLX_F16=0`: f32), head-major, one per K/V slot in a thread-local context of
+  their own (`MlxGenCtx`, its own stream; capacity grown by doubling): the host store's own
+  bits, seeded and read back as they are, half the bytes each attention reads (the blocks'
+  K/V kernels take either type, `GenExtras::kv_f16`). The prefill blocks CHAIN (committed, not
+  waited; `RUSTLLAMA_MLX_PREFILL_CHAIN=0` waits): the call's K/V rows are copied into the host
+  store once its last layer is fetched, not after each layer, and any decline or failure
+  settles what is still running first (`GenBlocks::settle`). A decode step that ran every
+  layer takes the output norm and LM head into the chain's last command buffer
+  (`GenBlocks::decode_drain_head` → `mk::decode_chain_head`, as the llama forward does;
+  `RUSTLLAMA_MLX_CHAIN_HEAD=0`): the head (Gemma 3's 262144 x 1152 Q8_0, ~3 ms of an ~11 ms
+  token) had its own command buffer after the drain's wait, its norm on the host.
   Gate: `RUSTLLAMA_GEN_MLX=0|1`, default the Metal prefill block's verdict (decode also the
   decode block's); `doctor --metal-parity`'s block probes run a gen variant (sandwich +
-  GeGLU). Gemma 3 1B Q4_K_M on an M4, pp512 / decode at depth 512 (llama.cpp 251 ms — 2037
-  tok/s — / 100.8; tg64 102.0):
+  GeGLU, f32 and f16 mirrors). Gemma 3 1B Q4_K_M on an M4, pp512 / decode at depth 512
+  (llama.cpp 251 ms — 2037 tok/s — / 100.8; tg64 102.0):
   host forward 2520 ms / ~15 tok/s -> 381 ms / 89.8 (with the Q5_0 GEMM below; the blocks
   alone, Q5_0 on the base kernel, 2520 ms / 81.5) -> 284 ms / 92.1 (the quad-split flash
-  prefill for its 256-wide heads; 348 ms on the per-(row, head) kernel). Greedy text
-  identical device vs host.
-  What is left of decode: the 262144-row Q8_0 LM head, ~3 ms of the ~11 ms token, in its
-  own command buffer after the chain.
+  prefill for its 256-wide heads; 348 ms on the per-(row, head) kernel) -> 273.6 ms / 100.5
+  (f16 mirrors: decode 97.9 with f32; the in-chain head: 98.0 without it; the chained
+  prefill: 281.6 ms without it). Greedy text identical device (f16 or f32) vs host.
 - **Qwen3-Next (`qwen3next`: Qwen3-Next-80B-A3B, Qwen3-Coder-Next)** runs on the Qwen3.5
   hybrid forward. Its GGUFs keep HF's layout: each DeltaNet layer's q / k / v / z fused in
   `ssm_in` (per key head q | k | v | z) and b / a in `ssm_ba` (per key head b | a), the
@@ -1310,6 +1318,18 @@ the batch-size sweep (6) leaves `batch_size` AUTO there (the device chunk is siz
 VRAM; its short-prompt pick, inside the noise, had cost pp16384 2-4% against AUTO). Each A/B
 loaded the model twice. The decode-graph A/Bs (1d, 1e-c) stay measured: the whole-step graph
 LOST on an sm_120 MIG slice. 97 -> 70 s.
+On Apple Silicon the same three rules read the Metal blocks' verdicts (`mlx_rules`): the K/V
+type stage banks f16 (the blocks attend over the host K/V in place, f32 or f16 alike, and the
+packed types fall to the host attention path — Granite 3.1 3B-A800M on an M4: f32 128.2 / f16
+127.5 / q8_0 17.7 / q4_0 12.1 tok/s, f16 100% top-1), the batch-size sweep leaves AUTO (the
+Metal prefill block's chunk is sized up to 2048 under free unified memory: Granite pp2048 at
+chunk 512 / 1024 / 2048 1490 / 1442 / 1424 ms, dense Qwen3-4B flat), and a model the decode
+chain runs whole (`mlx_chain_decodes_whole_model`) skips the drafter sweep (no drafter 126.6
+tok/s, n-gram 67.7, lookahead 62.7) and the host matvec crossovers. Placement budgets a Mac's
+GPU by Metal's `recommendedMaxWorkingSetSize` (`detect_dispatch_gpu_vram_mb`; 12124 MiB of the
+M4's 16 GB): it had priced every model against a nominal 4 GiB, and Llama-3.2-3B's 32K f16
+K/V alone is 3.5 GiB — a handful of GPU layers banked, the rest decoded on the CPU. Cold
+`tune --all`, Granite on the M4: 112 -> 36 s.
 
 The sweep's `--validate-kernels` stage runs the GPU kernel parity probes and
 caches a pass/fail **verdict** per kernel (`TuningResult.kernel_verdicts`); the
@@ -1457,7 +1477,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
 - `RUSTLLAMA_CPU_W8A8=0|1` — CPU int8-activation (W8A8) matvecs + prefill GEMMs off / on
   for every format they cover (default: per format from the `cpu:w8a8:<fmt>` verdict — the
   `tune --validate-kernels` probe grades each against the fair W8A8 reference and enables it
-  only where it is also >=3% faster than the f32-activation kernel; LOSSY, fail-closed).
+  only where it is also >=3% faster than the f32-activation kernel; LOSSY, fail-closed). The
+  matvec half is timed as decode runs it: over the spin pool, cycling >= 64 MiB of weight
+  copies so each call reads DRAM — one thread on a cache-resident matrix had timed Q8_0 on an
+  M4 at 1.02-1.11x (its f32 kernel, ~16 G weights/s alone, is not what bounds decode) and left
+  it off; the pool from DRAM 1.24x, Qwen3-0.6B Q8_0 decode 99.6 -> 124.6 tok/s.
   `rustllama-kernels-cpu/src/q8act.rs`, x86 AVX2 (`maddubs`) and aarch64 dotprod (`sdot`,
   inline asm — the intrinsic is past the MSRV). Q8_0 / Q4_0 take a per-32 activation scale,
   Q4_K / Q6_K a per-256 one with the sub-block scales inside the integer dot (int32 across
@@ -1531,8 +1555,16 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   interleaved eight codes at a time (`Q8Act::qp`, built once per GEMM input where that
   GEMM runs); a 16-code chunk of four rows x two tokens is four `smmla` + two scale `mla`s
   (`sdot`: eight + two), and Q2_K / Q3_K take the chunk scale INTO the int8 codes (sc·q <=
-  45; −sc·(q − 4) in [−128, 124] with d negated) — four `smmla`, nothing else. Graded under
-  QEMU (`-cpu max`) against the fair reference, every format; never timed on hardware.
+  45; −sc·(q − 4) in [−128, 124] with d negated) — four `smmla`, nothing else. Graded
+  against the fair reference, every format (QEMU `-cpu max`, then an Apple M4). With `i8mm`
+  the 32-weight formats pack too (Q8_0 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / type-39 MXFP4,
+  `pack_quad32`: a block of four rows as rows (0, 1) / (2, 3) x 8 codes with their f32
+  scales beside it, each token pair's activation scales and `d · Σq` as `[t0 t1 t0 t1]`,
+  `Q8Act::dp` / `sp`): a 32-code block of four rows x two tokens is eight `smmla` and one f32
+  fold a row pair, where the row kernels folded each (row, token) — one M4 P-core, 64 tokens,
+  G weight-tokens/s: Q8_0 88 -> 181, Q4_0 81 -> 182, Q5_0 54 -> 170, Q4_1 62 -> 163, IQ4_NL
+  80 -> 180; Qwen3-0.6B Q8_0 pp512 on the M4's ten cores 621 -> 373 ms (llama.cpp CPU 473),
+  greedy text the same. (No `sdot` form: those row kernels have nothing left to unpack.)
   One thread, 128 tokens: IQ3_S 3.4x (9.8 -> 33.5 G
   weight-tokens/s), Q2_K / Q3_K / Q6_K ~1.9x, Q5_K 1.65x, Q4_K 1.3x. Qwen3-4B IQ3_M on the
   10-core Broadwell: pp128 4.1 -> 1.46 s, pp512 16.6 -> 5.64 s, decode at depth 128 10.2
@@ -1551,7 +1583,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   LITTLE from each core's MIDR (X-series > A7x / Neoverse > A5x — so a DGX Spark's 10
   X925 + 10 A725 decode on the X925s) or `cpu_capacity`. A one-token matvec ends with its
   slowest task: 6P + 8E laptop, Qwen3-0.6B decode 33.4 tok/s on six threads, 29.4 on all
-  twenty. Prefill's GEMMs stay on rayon, every core.
+  twenty. Not on Apple Silicon (macOS takes every core): its efficiency cores share the
+  memory fabric at a far smaller speed gap, and the tasks are taken dynamically (four a
+  thread) — an M4 (4P + 6E) at 4 / 8 / 10 threads, Qwen3-0.6B Q8_0 79.7 / 90.8 / 102.8
+  tok/s, Qwen3-4B Q4_K_M 28.1 / 40.8 / 38.7 (llama.cpp CPU, 10 threads: 128 / 35.6).
+  Prefill's GEMMs stay on rayon, every core.
 - `RUSTLLAMA_CPU_ATTN_TILED=0` — CPU GQA attention back on the per-head flash kernels
   (default where head_dim % 32 == 0: `attn_tiled.rs` — the KV group's query rows share each
   64-key tile, two rows a pass, scores / softmax / P·V in registers; decode splits the window
@@ -1782,7 +1818,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   padded perm: no gather pass), the downs likewise (`rsl_mlxf_gemmgs<NJ>_*`). The per-expert
   launches had been 8-16 threadgroups each (0.4-0.8 TFLOPS) and cut a ~100-row expert as 64 +
   32 + 32 rows, the tails on the 32-token kernel with most rows masked. Bit-identical to the
-  per-expert launches (`grouped_exact`). LOST: the down GEMM applying SiLU · up as it staged
+  per-expert launches (`grouped_exact`; with the bf16 tiles of `RUSTLLAMA_MLX_GEMM_BF16` too —
+  the whole 64-row tiles on them in both, the tails f32). LOST: the down GEMM applying SiLU · up as it staged
   its input (no activation pass) — each 64-row output tile re-reads that input, 24 times at
   d_model 1536, and U doubled those reads (3.0 -> 3.5 ms a layer). The MoE command buffer is
   committed and NOT waited (`pf_pending`, settled by the next block's own wait or a fetch —
@@ -1803,10 +1840,15 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   `moe:dev_route_mlx` verdict; fail-closed). The host-routed decode above had one host round
   trip a layer: the attention block was committed and waited on before the host could route.
   Here the attention-only block CHAINS (`mk::decode_block_next_moe` before it: the FFN input
-  stays in its slab) and `rsl_mlx_moe_ffn_routed_f32` encodes into the same open chain: one
-  threadgroup routes (`rsl_mlx_moe_route_kernel`: the logits from f32 / f16 router rows, softmax
-  or sigmoid, top-k by score + selection bias with ties to the lower index, renormalized and
-  scaled — the CPU router's semantics, and the shared expert's sigmoid gate), every picked
+  stays in its slab) and `rsl_mlx_moe_ffn_routed_f32` encodes into the same open chain: the
+  router's logits spread over the GPU (`rsl_mlx_moe_route_wide_logits_kernel`: a simdgroup a
+  router row, f32 / f16, float4 loads), then the picks at one token through the prefill
+  router's `rsl_mlx_moe_route_pick_rows_kernel` (softmax or sigmoid, top-k by score + selection
+  bias with ties to the lower index, renormalized and scaled — the CPU router's semantics, and
+  the shared expert's sigmoid gate). It had been ONE threadgroup (`rsl_mlx_moe_route_kernel`,
+  `RUSTLLAMA_MLX_MOE_ROUTE_WIDE=0`) reading the whole router — Granite's 40 x 1536 f32, 245 KB
+  a layer — on one GPU core: ~18 us a layer (timed by running it twice: 121.0 -> 113.0 tok/s).
+  Granite decode at depth 8, f16 K/V: 121.0 -> 130.8 tok/s (llama.cpp 127.6). Then every picked
   expert's gate and up as ONE expert-indexed dispatch each (the fast matvecs' `NAME_id` forms in
   `rsl_mlx_fast.metal`, `RSL_MLXF_MV_PAIR`: threadgroup row y = the pick, its expert read off
   the ids buffer; every expert of a stacked tensor at one stride), one SiLU / GeGLU pass, the
@@ -1819,9 +1861,16 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   chained drains it, reads the FFN input back (`rsl_mlx_decode_block_fetch_ffn_in`) and runs
   the host-routed path. Graded by `probe_moe_route_mlx` (four format pairs x softmax top-8 +
   gated shared / sigmoid + bias x 2.5 top-6 + shared / unnormalized top-4, base and fast
-  kernels, residual vs the CPU reference; the decline's fetch bit-exact). Granite 3.1
-  3B-A800M on the M4, decode at depth 512: 59.0 -> 99.1 tok/s (llama.cpp 122.7), greedy text
-  identical device- vs host-routed.
+  kernels, residual vs the CPU reference; the decline's fetch bit-exact; and each case again
+  through the in-chain LM head after the routed layer, `decode_chain_head`). Granite 3.1
+  3B-A800M on the M4, decode at depth 512: 59.0 -> 99.1 tok/s, then 122.0-122.4 with the wide
+  router and the f16 K/V split rule (llama.cpp tg64 @ d512 122.2), greedy text identical
+  device- vs host-routed. TRIED AND REMOVED (each one launch and one barrier a layer
+  less, Granite decode at depth 8): the experts' gate, up and SiLU · up as ONE expert-indexed
+  dispatch (each simdgroup its rows of both, then the product) — 117.7 -> 115.4 tok/s, gate
+  and up no longer side by side, the dense blocks' finding again; the expert combine left
+  PENDING for the next layer's first norm to add, as a dense layer's FFN output is — within
+  the noise. Barrier count is not what bounds this decode.
   `RUSTLLAMA_MLX_MOE_PREFILL_ROUTE=0|1` — the PREFILL's router and sort on the device, off /
   forced (default: the `moe:dev_prefill_route_mlx` verdict and the device MoE prefill's own
   gate; fail-closed; the decode router's conditions — no host picks, plain top-k — and not
@@ -2636,8 +2685,26 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   themselves. LOST against it (Q4_K 9216x2560 / 2560x9216 at 512 tokens, 3.02 / 2.95):
   BK 32 with every thread dequantizing 2.91 / 2.82; double-buffered tiles, one barrier a step,
   2.66 / 2.49; every thread dequantizing 8 weights a step 2.84 / 2.73 (two simdgroups free of
-  dequant overlap it); 8-simdgroup 128 x 64 / 64 x 128 tiles 2.88-2.95; half or bfloat tiles
-  only 3.16 / 3.05, lossy, not taken (activations stored as half in memory: no faster).
+  dequant overlap it); 8-simdgroup 128 x 64 / 64 x 128 tiles 2.88-2.95; half tiles (the same
+  speed as bfloat, but an LLM's outlier activations pass half's range); activations stored as
+  half in memory (no faster). BF16 TILES (`rsl_mlxf_gemm64b_*`: `rsl_gemmv_body`'s tile type
+  T = bfloat — weights and activations rounded to bf16 as they are staged, bf16 fragments, f32
+  accumulators; LOSSY): 3.16 / 3.05 TFLOPS. Per format by the `gemm:mlx_bf16:<fmt>` verdict
+  (`doctor --metal-parity`: cos > 0.9999 and max error under 8e-3 of the output's scale — every
+  format measured cos >= 0.999997, 2.4-2.9e-3 — AND faster than the f32 tiles by GPU time,
+  1.02-1.05x; fail-closed), only where the format's f32 GEMM bit is on;
+  `RUSTLLAMA_MLX_GEMM_BF16=0|1` turns every format off / on (`mk::set_fast_bf16_mask`). The
+  grouped MoE GEMMs' whole 64-row tiles take it too (`rsl_mlxf_gemmgb8_*` / `gemmgsb8_*`, by
+  the same bits; their tails stay f32, as the per-expert launches' 32-token tails do, so
+  grouped is still their bits — `probe_moe_prefill_mlx` runs a bf16 pass). The 32-token
+  kernel stays f32. pp512 (`--no-head`, M4), f32 -> bf16 tiles: Qwen3-0.6B Q8_0 184.8 ->
+  176.9 ms, Qwen3-4B Q4_K_M 1340.5 -> 1290.3, Llama-3.2-3B 1038.5 -> 999.1, Qwen3.5-4B Q4_K_S
+  1344.3 -> 1299.8, Gemma 3 1B 273.7 -> 263.9, Granite 3.1 3B-A800M 348.6 -> 336.4 (llama.cpp
+  169 / 1214 / 924 / 1288 / 251 / 330); greedy text the same on each, a 567-token prompt
+  included. LOST: a BK 32 step in the bf16 kernel (half-size tiles let it fit in the f32
+  kernel's threadgroup memory, so half the barriers a MMA; simdgroups 0-1 dequantizing a row's
+  32 weights, 2-3 staging the activations) — pp512 Qwen3-4B 1290 -> 1505 ms, Qwen3-0.6B 177.6
+  -> 199.6.
   **GOTCHA (Metal compiler, M4):** of the 16-accumulator shapes
   only 2 x 8 a simdgroup ran well (4 x 4 ~0.55 TFLOPS, 2 x 16 ~0.25), and ANY edge path in
   its store — an 8 x 8 threadgroup scratch with simdgroup barriers, per-lane bounded stores
@@ -2704,8 +2771,14 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   prints the chain's wall / encode / GPU time (encoding all 28 layers ~0.27 ms). Within a
   block the stages run on a CONCURRENT encoder with buffer-scope
   memory barriers between dependent stages (`RUSTLLAMA_MLX_CONCURRENT=0` = serial encoders).
-  Decode attention is split-KV (~64 positions a split, a combine pass; head widths 64 / 128 /
-  256, group <= 8; `RUSTLLAMA_MLX_DECODE_SPLIT=0` the one-pass kernel). Prefill attention runs
+  Decode attention is split-KV (a combine pass; head widths 64 / 128 / 256, group <= 8;
+  `RUSTLLAMA_MLX_DECODE_SPLIT=0` the one-pass kernel): splits of at least 64 positions
+  (`RUSTLLAMA_MLX_DECODE_SPLIT_POS`) and at most 32 threadgroups a call, kv heads x splits
+  (`RUSTLLAMA_MLX_DECODE_SPLIT_TG`). On the M4, 32-64 threadgroups decoded fastest at every
+  depth 512..8192: uncapped, 8 kv heads ran 128-256 at depth 2048 — Granite 3.1 3B-A800M 104.9
+  -> 108.9 tok/s, Qwen3-0.6B 98.5 -> 103.2, Llama-3.2-3B 41.7 -> 42.6; one kv head (Gemma 3
+  1B) keeps its 64 positions a split. At depth 8192 (f16 K/V), vs llama.cpp: Qwen3-0.6B 60.9
+  (55.2), Qwen3-4B 25.8 (25.9), Granite 76.0. Prefill attention runs
   TILED (`mlx_flash_prefill_pso`; one kv head's GQA group shares each K/V tile): at width 64
   the 128-thread kernel (`rsl_mlx_flash_prefill_tiled_*`), at 128 a PAIR-SPLIT one
   (`rsl_mlx_flash_prefill_pair_*`: 256 threads, 32-key tiles, the simdgroups in pairs — each
@@ -2747,8 +2820,15 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   forward's drop guard, `accel::settle_prefill_mlx`, on any exit) or the stream's destroy, and a
   failed one fails the settle. `RUSTLLAMA_MLX_PREFILL_CHAIN=0` waits every layer. Bit-identical
   (the kept-residual probe runs four layers chained). Qwen3-0.6B Q8_0 pp512 193 -> 184.7 ms,
-  Qwen3-4B 1352 -> 1339. The generic forward's Metal path (Gemma) still reads each layer's K/V
-  rows back and does not chain.
+  Qwen3-4B 1352 -> 1339. The generic forward's Metal prefill (Gemma) chains too (see the SYCL /
+  Metal generic forward). TRIED AND REMOVED: the FFN activation as the up GEMM's epilogue —
+  the gate GEMM first, then the up GEMM (the 64- and 32-token fast kernels, a GLU form of each)
+  storing act(gate) · (W x) straight from the gate's output: one pass, one barrier and the up
+  buffer's write and read less a layer, in the prefill block and the hybrid forward. Every
+  model's prefill took 1.37-1.54x as long, pp512 ms: Gemma 3 1B 272.5 -> 420.0, Qwen3-0.6B 182.6 -> 250.8,
+  Qwen3-4B 1331 -> 1952, Qwen3.5-4B 1339 -> 1870. Far more than gate and up no longer running
+  side by side could cost; most likely the 64-token kernel's store GOTCHA under
+  `RUSTLLAMA_MLX_FAST` (any change to its store slowed its main loop), not isolated.
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
   on a CUDA box automatically promotes its hottest experts (usage-ranked from the
   per-model sidecar) into the GPU's device (managed) memory at load so they run

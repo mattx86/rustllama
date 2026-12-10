@@ -28,8 +28,20 @@
 //! with d negated — the CUDA raw-block GEMMs' absorption), so their chunks are four `smmla`
 //! straight into the super-block's sums. Same int32 headroom; again f32 summation order
 //! only.
+//!
+//! The 32-weight formats (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL, type-39 MXFP4) pack on
+//! `i8mm` alone ([`l32`]): their row kernels already take one `sdot` per 16 codes with
+//! nothing to unpack (Q8_0) or little, but a block's two `sdot`s, its float fold and its
+//! activation loads are per (row, token) — here a 32-code block of four rows x two tokens is
+//! eight `smmla` and one float fold per row pair (the f32 scales [`B_DV`] times the token
+//! pair's activation scales, `Q8Act::dp`; Q4_1 / Q5_1's minimum one more FMA against
+//! `Q8Act::sp`). Qwen3-0.6B Q8_0's prefill on an M4 spent ~80% of its samples in the row
+//! kernel.
 
-use super::{iq4xs_scales, q3k_scales, q4k_scales, rd16, row_tile, Fmt, Q8Act, NT_MAX};
+use super::{
+    e8m0_half, iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, row_tile, Fmt, Q8Act,
+    L_MXG, L_NL, L_Q41, L_Q50, L_Q51, NT_MAX,
+};
 use std::arch::aarch64::*;
 use std::arch::asm;
 use std::cell::RefCell;
@@ -52,6 +64,12 @@ const M_DV: usize = 104;
 const M_DMV: usize = 105;
 const M_PANEL: usize = 106;
 
+/// `i8mm` panel slots of one four-row 32-code block ([`l32`] formats).
+const B_CODES: usize = 0; // rows 0/1 codes 8g..8g + 8 (g = 0..3), then rows 2/3 ditto
+const B_DV: usize = 8; // f32x4 [d0 d0 d1 d1], [d2 d2 d3 d3]
+const B_MV: usize = 10; // the minimums the same (Q4_1 / Q5_1)
+const B_PANEL: usize = 12;
+
 /// Token pairs an `smmla` tile takes at once.
 const NP_MAX: usize = 4;
 
@@ -69,10 +87,24 @@ fn pack_on() -> bool {
 
 /// Whether `fmt`'s GEMM packs.
 pub(super) fn packs(fmt: Fmt) -> bool {
-    matches!(
+    (matches!(
         fmt,
         Fmt::Q2K | Fmt::Q3K | Fmt::Q4K | Fmt::Q5K | Fmt::Q6K | Fmt::IQ4XS | Fmt::IQ3S
-    ) && pack_on()
+    ) || (l32(fmt) && i8mm()))
+        && pack_on()
+}
+
+/// The 32-weight formats whose GEMM packs on `smmla` (none on `sdot`: see the module doc).
+fn l32(fmt: Fmt) -> bool {
+    matches!(
+        fmt,
+        Fmt::Q8_0 | Fmt::Q4_0 | Fmt::Q4_1 | Fmt::Q5_0 | Fmt::Q5_1 | Fmt::IQ4NL | Fmt::Mxfp4G
+    )
+}
+
+/// The [`l32`] formats with a minimum (`d·q + m`).
+fn l32_mins(fmt: Fmt) -> bool {
+    matches!(fmt, Fmt::Q4_1 | Fmt::Q5_1)
 }
 
 /// Whether the packed GEMM runs on `smmla` (the CPU has `i8mm`). `RUSTLLAMA_CPU_I8MM=0`
@@ -87,13 +119,41 @@ pub(super) fn i8mm() -> bool {
 }
 
 /// Whether activations of `n` tokens in `blk`-code blocks feed the `smmla` GEMM, so
-/// [`build_pairs`] lays them out for it (every packing format is a 256-code one).
+/// [`build_pairs`] lays them out for it (a 32-code [`Q8Act`] may serve any format of its
+/// slot, so it is laid out whenever one of them could pack).
 pub(super) fn wants_pairs(blk: usize, n: usize) -> bool {
-    blk == 256 && n >= MIN_N && pack_on() && i8mm()
+    (blk == 256 || blk == 32) && n >= MIN_N && pack_on() && i8mm()
 }
 
-/// Fill `a.qp`: each token pair's codes interleaved eight at a time (see `Q8Act::qp`).
+/// Fill `a.qp`: each token pair's codes interleaved eight at a time (see `Q8Act::qp`); for
+/// 32-code blocks also `a.dp` / `a.sp`, each (pair, block)'s activation scales and `d·Σq`
+/// as `[t0 t1 t0 t1]` (0 for a pad token).
 pub(super) fn build_pairs(a: &mut Q8Act) {
+    build_codes(a);
+    let (k, n) = (a.k, a.n);
+    a.dp.clear();
+    a.sp.clear();
+    if a.blk != 32 {
+        return;
+    }
+    let nb = k / 32;
+    let np = n.div_ceil(2);
+    a.dp.resize(np * nb * 4, 0.0);
+    a.sp.resize(np * nb * 4, 0.0);
+    for p in 0..np {
+        for b in 0..nb {
+            let (t0, t1) = (2 * p, 2 * p + 1);
+            let at = |v: &[f32], t: usize| if t < n { v[t * nb + b] } else { 0.0 };
+            let (d0, d1) = (at(&a.d, t0), at(&a.d, t1));
+            let (s0, s1) = (at(&a.ds, t0), at(&a.ds, t1));
+            let o = (p * nb + b) * 4;
+            a.dp[o..o + 4].copy_from_slice(&[d0, d1, d0, d1]);
+            a.sp[o..o + 4].copy_from_slice(&[s0, s1, s0, s1]);
+        }
+    }
+}
+
+fn build_codes(a: &mut Q8Act) {
     let (k, n) = (a.k, a.n);
     let mut qp = std::mem::take(&mut a.qp);
     qp.clear();
@@ -103,7 +163,7 @@ pub(super) fn build_pairs(a: &mut Q8Act) {
         for h in 0..2 {
             let t = 2 * p + h;
             if t < n {
-                for (g, src) in qs[t * k..(t + 1) * k].chunks_exact(8).enumerate() {
+                for (g, src) in qs[t * k..(t + 1) * k].as_chunks::<8>().0.iter().enumerate() {
                     dst[16 * g + 8 * h..16 * g + 8 * h + 8].copy_from_slice(src);
                 }
             }
@@ -653,6 +713,177 @@ unsafe fn tile_mm<const NP: usize>(
     }
 }
 
+/// One [`l32`] block decoded: elements 0..15 and 16..31 as int8 codes, d and the minimum
+/// (the row kernels' `row_q8_0` / `row_q4_0` / `row_l32` arithmetic).
+#[target_feature(enable = "neon")]
+unsafe fn decode32(fmt: Fmt, blk: *const u8) -> (int8x16_t, int8x16_t, f32, f32) {
+    unsafe {
+        let m4 = vdupq_n_u8(0x0F);
+        match fmt {
+            Fmt::Q8_0 => (
+                vld1q_s8(blk.add(2) as *const i8),
+                vld1q_s8(blk.add(18) as *const i8),
+                f16(blk),
+                0.0,
+            ),
+            Fmt::Q4_0 => {
+                let q = vld1q_u8(blk.add(2));
+                let v8 = vdupq_n_s8(8);
+                (
+                    vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, m4)), v8),
+                    vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)), v8),
+                    f16(blk),
+                    0.0,
+                )
+            }
+            _ => {
+                let kind = match fmt {
+                    Fmt::Q4_1 => L_Q41,
+                    Fmt::Q5_0 => L_Q50,
+                    Fmt::Q5_1 => L_Q51,
+                    Fmt::IQ4NL => L_NL,
+                    _ => L_MXG,
+                };
+                let (_, qo) = l32_layout(kind);
+                let q = vld1q_u8(blk.add(qo));
+                let mut lo = vandq_u8(q, m4);
+                let mut hi = vshrq_n_u8::<4>(q);
+                if kind == L_Q50 || kind == L_Q51 {
+                    let qh = rd32(blk.add(qo - 4));
+                    let bitm = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+                    let m10 = vdupq_n_u8(0x10);
+                    let hl = vcombine_u8(vdup_n_u8(qh as u8), vdup_n_u8((qh >> 8) as u8));
+                    let hh = vcombine_u8(vdup_n_u8((qh >> 16) as u8), vdup_n_u8((qh >> 24) as u8));
+                    lo = vorrq_u8(lo, vandq_u8(vtstq_u8(hl, bitm), m10));
+                    hi = vorrq_u8(hi, vandq_u8(vtstq_u8(hh, bitm), m10));
+                }
+                let (wl, wh) = if kind == L_NL || kind == L_MXG {
+                    let lut = vld1q_s8(if kind == L_MXG {
+                        crate::mxfp::E2M1_X2_I8.as_ptr()
+                    } else {
+                        crate::KVALUES_IQ4XS.as_ptr()
+                    });
+                    (vqtbl1q_s8(lut, lo), vqtbl1q_s8(lut, hi))
+                } else if kind == L_Q50 {
+                    let v16 = vdupq_n_s8(16);
+                    (
+                        vsubq_s8(vreinterpretq_s8_u8(lo), v16),
+                        vsubq_s8(vreinterpretq_s8_u8(hi), v16),
+                    )
+                } else {
+                    (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
+                };
+                let d = if kind == L_MXG {
+                    e8m0_half(*blk)
+                } else {
+                    f16(blk)
+                };
+                let mn = if kind == L_Q41 || kind == L_Q51 {
+                    f16(blk.add(2))
+                } else {
+                    0.0
+                };
+                (wl, wh, d, mn)
+            }
+        }
+    }
+}
+
+/// Pack rows `rows[0..4]` (each `nb` [`l32`] blocks of `bb` bytes) into `out` (`nb` panels
+/// of [`B_PANEL`]).
+#[target_feature(enable = "neon")]
+unsafe fn pack_quad32(fmt: Fmt, rows: [*const u8; 4], nb: usize, bb: usize, out: *mut int8x16_t) {
+    unsafe {
+        for b in 0..nb {
+            let s = [
+                decode32(fmt, rows[0].add(b * bb)),
+                decode32(fmt, rows[1].add(b * bb)),
+                decode32(fmt, rows[2].add(b * bb)),
+                decode32(fmt, rows[3].add(b * bb)),
+            ];
+            let o = out.add(b * B_PANEL);
+            for (h, (i, j)) in [(0usize, 1usize), (2, 3)].into_iter().enumerate() {
+                let u = |v: int8x16_t| vreinterpretq_u64_s8(v);
+                let w = o.add(B_CODES + 4 * h);
+                *w = vreinterpretq_s8_u64(vzip1q_u64(u(s[i].0), u(s[j].0)));
+                *w.add(1) = vreinterpretq_s8_u64(vzip2q_u64(u(s[i].0), u(s[j].0)));
+                *w.add(2) = vreinterpretq_s8_u64(vzip1q_u64(u(s[i].1), u(s[j].1)));
+                *w.add(3) = vreinterpretq_s8_u64(vzip2q_u64(u(s[i].1), u(s[j].1)));
+                let dv = [s[i].2, s[i].2, s[j].2, s[j].2];
+                let mv = [s[i].3, s[i].3, s[j].3, s[j].3];
+                *o.add(B_DV + h) = vreinterpretq_s8_f32(vld1q_f32(dv.as_ptr()));
+                *o.add(B_MV + h) = vreinterpretq_s8_f32(vld1q_f32(mv.as_ptr()));
+            }
+        }
+    }
+}
+
+/// Four rows (one [`pack_quad32`] run, `nb` blocks) x NP token pairs from pair `p0`, laid
+/// out as [`quad_tile_mm`]'s. `MN`: the format has a minimum.
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn quad_tile32<const NP: usize, const MN: bool>(
+    p: *const int8x16_t,
+    nb: usize,
+    a: &Q8Act,
+    p0: usize,
+) -> [[[f32; 4]; 2]; NP] {
+    unsafe {
+        let k = a.k;
+        let (qp, dp, sp) = (a.qp.as_ptr(), a.dp.as_ptr(), a.sp.as_ptr());
+        let mut acc = [[vdupq_n_f32(0.0); 2]; NP];
+        for b in 0..nb {
+            let o = p.add(b * B_PANEL);
+            let w: [int8x16_t; 8] = std::array::from_fn(|i| *o.add(B_CODES + i));
+            let dv = [
+                vreinterpretq_f32_s8(*o.add(B_DV)),
+                vreinterpretq_f32_s8(*o.add(B_DV + 1)),
+            ];
+            for (q, aq) in acc.iter_mut().enumerate() {
+                let x = qp.add(((p0 + q) * (k / 8) + 4 * b) * 16);
+                let xs: [int8x16_t; 4] = std::array::from_fn(|g| vld1q_s8(x.add(16 * g)));
+                let sa = (p0 + q) * nb + b;
+                let da = vld1q_f32(dp.add(4 * sa));
+                for (h, ah) in aq.iter_mut().enumerate() {
+                    let mut s = smmla!(vdupq_n_s32(0), w[4 * h], xs[0]);
+                    s = smmla!(s, w[4 * h + 1], xs[1]);
+                    s = smmla!(s, w[4 * h + 2], xs[2]);
+                    s = smmla!(s, w[4 * h + 3], xs[3]);
+                    *ah = vfmaq_f32(*ah, vcvtq_f32_s32(s), vmulq_f32(dv[h], da));
+                    if MN {
+                        let mv = vreinterpretq_f32_s8(*o.add(B_MV + h));
+                        *ah = vfmaq_f32(*ah, mv, vld1q_f32(sp.add(4 * sa)));
+                    }
+                }
+            }
+        }
+        let mut r = [[[0f32; 4]; 2]; NP];
+        for q in 0..NP {
+            // token j of the pair: rows (0, 1) are lanes j / 2 + j of acc[q][0], (2, 3) of [1]
+            vst1q_f32(r[q][0].as_mut_ptr(), vuzp1q_f32(acc[q][0], acc[q][1]));
+            vst1q_f32(r[q][1].as_mut_ptr(), vuzp2q_f32(acc[q][0], acc[q][1]));
+        }
+        r
+    }
+}
+
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+unsafe fn tile32<const NP: usize>(
+    fmt: Fmt,
+    p: *const int8x16_t,
+    nb: usize,
+    a: &Q8Act,
+    p0: usize,
+) -> [[[f32; 4]; 2]; NP] {
+    unsafe {
+        if l32_mins(fmt) {
+            quad_tile32::<NP, true>(p, nb, a, p0)
+        } else {
+            quad_tile32::<NP, false>(p, nb, a, p0)
+        }
+    }
+}
+
 thread_local! {
     static BUF: RefCell<Vec<int8x16_t>> = const { RefCell::new(Vec::new()) };
 }
@@ -687,6 +918,18 @@ pub(super) unsafe fn rows_tokens(
     let rb = fmt.row_bytes(k);
     let n = a.n;
     let nq = nr / 4;
+    if l32(fmt) {
+        // SAFETY: as this function's (`a.qp` / `a.dp` are only built where `i8mm` runs; an
+        // input laid out without them takes the row kernels).
+        unsafe {
+            if a.dp.is_empty() {
+                super::rows_tokens(fmt, w, r0, nr, a, 0, n, out, ldo);
+            } else {
+                rows_tokens_mm32(fmt, w, r0, nr, a, out, ldo);
+            }
+        }
+        return;
+    }
     if !a.qp.is_empty() {
         // SAFETY: as this function's (`a.qp` is only built where `i8mm` runs).
         unsafe { rows_tokens_mm(fmt, w, r0, nr, a, out, ldo) };
@@ -809,6 +1052,86 @@ unsafe fn rows_tokens_mm(
                         pp,
                         q,
                         &tile_mm::<1>(fmt, p.add(q * nsb * M_PANEL), nsb, a, pp)[0],
+                    );
+                }
+                pp += 1;
+            }
+            for r in 4 * nq..nr {
+                let row = w.as_ptr().add((r0 + r) * rb);
+                for t in 0..n {
+                    *out.add(t * ldo + r) = row_tile::<1>(fmt, row, a, t)[0];
+                }
+            }
+        }
+    });
+}
+
+/// [`rows_tokens`] for the [`l32`] formats on `smmla` (`a.qp` and `a.dp` built).
+///
+/// # Safety
+/// As [`rows_tokens`], and the CPU has `i8mm`.
+unsafe fn rows_tokens_mm32(
+    fmt: Fmt,
+    w: &[u8],
+    r0: usize,
+    nr: usize,
+    a: &Q8Act,
+    out: *mut f32,
+    ldo: usize,
+) {
+    let k = a.k;
+    let nb = k / 32;
+    let bb = fmt.block_bytes();
+    let rb = fmt.row_bytes(k);
+    let n = a.n;
+    let np = n.div_ceil(2);
+    let nq = nr / 4;
+    BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        let need = nq * nb * B_PANEL;
+        if buf.len() < need {
+            // SAFETY: NEON is baseline on aarch64
+            buf.resize(need, unsafe { vdupq_n_s8(0) });
+        }
+        let p = buf.as_mut_ptr();
+        unsafe {
+            for q in 0..nq {
+                let base = w.as_ptr().add((r0 + 4 * q) * rb);
+                pack_quad32(
+                    fmt,
+                    [base, base.add(rb), base.add(2 * rb), base.add(3 * rb)],
+                    nb,
+                    bb,
+                    p.add(q * nb * B_PANEL),
+                );
+            }
+            let put = |pp: usize, q: usize, v: &[[f32; 4]; 2]| {
+                for (j, vj) in v.iter().enumerate() {
+                    let t = 2 * pp + j;
+                    if t < n {
+                        let o = out.add(t * ldo + 4 * q);
+                        for (i, &x) in vj.iter().enumerate() {
+                            *o.add(i) = x;
+                        }
+                    }
+                }
+            };
+            let mut pp = 0;
+            while pp + NP_MAX <= np {
+                for q in 0..nq {
+                    let v = tile32::<NP_MAX>(fmt, p.add(q * nb * B_PANEL), nb, a, pp);
+                    for (i, vi) in v.iter().enumerate() {
+                        put(pp + i, q, vi);
+                    }
+                }
+                pp += NP_MAX;
+            }
+            while pp < np {
+                for q in 0..nq {
+                    put(
+                        pp,
+                        q,
+                        &tile32::<1>(fmt, p.add(q * nb * B_PANEL), nb, a, pp)[0],
                     );
                 }
                 pp += 1;

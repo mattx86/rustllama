@@ -114,6 +114,10 @@ fn shared() -> Option<&'static Shared> {
 /// hybrid CPU at most its performance cores. A one-token matvec is memory-bound and a call
 /// ends with its slowest task: on a 6P + 8E-core laptop, six threads decoded Qwen3-0.6B at
 /// 33.4 tok/s and all twenty at 29.4. (Prefill's GEMMs, on rayon, still take every core.)
+/// Not on Apple Silicon: its efficiency cores sit on the same memory fabric at a much
+/// smaller speed gap, and the tasks are taken dynamically (four a thread), so they add
+/// bandwidth rather than a straggler — an M4 (4P + 6E), 4 / 8 / 10 threads: Qwen3-0.6B Q8_0
+/// 79.7 / 90.8 / 102.8 tok/s, Qwen3-4B Q4_K_M 28.1 / 40.8 / 38.7.
 fn pool_size() -> usize {
     if let Some(n) = std::env::var("RUSTLLAMA_CPU_SPIN_THREADS")
         .ok()
@@ -123,6 +127,9 @@ fn pool_size() -> usize {
         return n;
     }
     let r = rayon::current_num_threads();
+    if cfg!(target_os = "macos") {
+        return r;
+    }
     match crate::hostinfo::detect().performance {
         Some(p) if p >= 2 => r.min(p),
         _ => r,

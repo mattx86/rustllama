@@ -341,6 +341,14 @@ pub struct Q8Act {
     /// whole. Built only where that GEMM runs (`pack::wants_pairs`), else empty.
     #[cfg(target_arch = "aarch64")]
     qp: Vec<i8>,
+    /// aarch64 `i8mm`, 32-code blocks: each (token pair, block)'s activation scales `[d(t0)
+    /// d(t1) d(t0) d(t1)]` (0 past the last token) — the factor of the 32-weight formats'
+    /// packed `smmla` tile — and `sp` the same of `d · Σcodes` (their minimum term). Built
+    /// with `qp`, else empty.
+    #[cfg(target_arch = "aarch64")]
+    dp: Vec<f32>,
+    #[cfg(target_arch = "aarch64")]
+    sp: Vec<f32>,
 }
 
 impl Q8Act {
@@ -404,6 +412,8 @@ impl Q8Act {
         #[cfg(target_arch = "aarch64")]
         {
             self.qp.clear();
+            self.dp.clear();
+            self.sp.clear();
             if pack::wants_pairs(blk, n) {
                 pack::build_pairs(self);
             }
@@ -3777,7 +3787,8 @@ pub fn gemm_multi(parts: &mut [GemmPart<'_>], a: &Q8Act) {
 }
 
 /// Whether an `n`-token GEMM of `fmt` runs on the packed panels ([`pack`]: the K-quants and
-/// IQ3_S, and IQ4_XS on aarch64, from [`pack::MIN_N`] tokens).
+/// IQ3_S, and IQ4_XS on aarch64 — with `i8mm` the 32-weight formats too — from
+/// [`pack::MIN_N`] tokens).
 fn packed_gemm(fmt: Fmt, n: usize) -> bool {
     pack::packs(fmt) && n >= pack::MIN_N
 }
@@ -3935,7 +3946,8 @@ pub struct Verdict {
     /// Matches the fair W8A8 reference (f32 kernel over the dequantized int8 activations)
     /// within 2e-5 of the largest output, the matvec bit-identical to the GEMM.
     pub correct: bool,
-    /// One decode-shaped matvec (quantization included), best of several, µs.
+    /// One decode-shaped matvec (quantization included) over the spin pool with its weights
+    /// from DRAM, best of several, µs.
     pub w8a8_us: f64,
     /// The f32-activation kernel on the same matvec, µs.
     pub f32_us: f64,
@@ -3958,9 +3970,9 @@ impl Verdict {
 
 /// The `cpu:w8a8:<fmt>` / `cpu:w8a8_gemm:<fmt>` probe (`tune --validate-kernels`,
 /// `doctor --cpu-parity`): correctness against the fair reference over GEMM + matvec
-/// shapes, then a serial 2560 × 2560 matvec and a serial 256-row x 16-token GEMM, each
-/// timed both ways (the int8 side pays its activation quantization). `None` where the
-/// kernels cannot run on this CPU.
+/// shapes, then a 2560 × 2560 matvec as decode runs it (every pool thread, weights from
+/// DRAM) and a serial 256-row x 16-token GEMM, each timed both ways (the int8 side pays its
+/// activation quantization). `None` where the kernels cannot run on this CPU.
 pub fn validate(fmt: Fmt) -> Option<Verdict> {
     if !cpu_ok() {
         return None;
@@ -3988,7 +4000,7 @@ pub fn validate(fmt: Fmt) -> Option<Verdict> {
     let mut act = Q8Act::default();
     let time = |f: &mut dyn FnMut()| {
         f();
-        (0..7)
+        (0..5)
             .map(|_| {
                 let t = std::time::Instant::now();
                 f();
@@ -3996,11 +4008,48 @@ pub fn validate(fmt: Fmt) -> Option<Verdict> {
             })
             .fold(f64::INFINITY, f64::min)
     };
-    let w8a8_us = time(&mut || {
-        act.quantize_into(fmt, &x, k, 1);
-        matvec_rows(fmt, &w, &act, 0, &mut out, m);
-    });
-    let f32_us = time(&mut || f32_kernel(fmt, &w, &x, &mut out, m, k));
+    // The matvec as a model's decode runs it: its rows over the spin pool, cut as `run_w8a8`
+    // cuts them, and its weights from DRAM — copies cycled past the caches (>= 64 MiB), the
+    // time a call the sweep's over the copies. Timed serially on one cache-resident matrix,
+    // an M4 measured Q8_0's int8 matvec 1.02-1.11x the f32 one, 15.6 G weights/s against
+    // Q4_0's 43, run to run either side of the 3% bar — while int8 decoded Qwen3-0.6B Q8_0
+    // at 124.6 tok/s against 99.6.
+    let copies = (64usize << 20).div_ceil(w.len()).max(1);
+    let big = w.repeat(copies);
+    let rb = fmt.row_bytes(k);
+    let threads = crate::spin_pool::threads().max(1);
+    let chunk = m.div_ceil(4 * threads).max(16).next_multiple_of(4).min(m);
+    let tasks = m.div_ceil(chunk);
+    let op = SendPtr(out.as_mut_ptr());
+    let rows = |t: usize| (t * chunk, chunk.min(m - t * chunk));
+    // SAFETY (both sweeps): each task writes only its own rows r0..r0 + nr of `out`.
+    let sweep_w8a8 = |act: &mut Q8Act| {
+        for wc in big.chunks_exact(w.len()) {
+            act.quantize_into(fmt, &x, k, 1);
+            let a = &*act;
+            crate::spin_pool::par_for(tasks, |t| {
+                let (r0, nr) = rows(t);
+                let o = unsafe { std::slice::from_raw_parts_mut({ op }.0.add(r0), nr) };
+                matvec_rows(fmt, &wc[r0 * rb..(r0 + nr) * rb], a, 0, o, nr);
+            });
+        }
+    };
+    let sweep_f32 = || {
+        for wc in big.chunks_exact(w.len()) {
+            crate::spin_pool::par_for(tasks, |t| {
+                let (r0, nr) = rows(t);
+                let o = unsafe { std::slice::from_raw_parts_mut({ op }.0.add(r0), nr) };
+                f32_kernel(fmt, &wc[r0 * rb..(r0 + nr) * rb], &x, o, nr, k);
+            });
+        }
+    };
+    // the two kernels' timings interleaved, so a clock or core change hits both
+    let (mut w8a8_us, mut f32_us) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..3 {
+        w8a8_us = w8a8_us.min(time(&mut || sweep_w8a8(&mut act)) / copies as f64);
+        f32_us = f32_us.min(time(&mut || sweep_f32()) / copies as f64);
+    }
+    drop(big);
     // the GEMM on the first 256 rows: serial, so it grades the kernel, not the pool
     let (gm, gn) = (256usize, 16usize);
     let gw = &w[..gm * fmt.row_bytes(k)];

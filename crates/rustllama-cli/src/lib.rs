@@ -3622,6 +3622,67 @@ fn cuda_step_decodes_whole_model(
     n_gpu.is_some_and(|n| n >= blocks)
 }
 
+/// The Metal device blocks' verdicts as Stage 1c banked them (all false off Apple Silicon,
+/// where nothing banks them): the decode block, the prefill block, the MoE decode FFN.
+#[derive(Clone, Copy, Default)]
+struct MlxRules {
+    decode_block: bool,
+    prefill_block: bool,
+    moe_ffn: bool,
+}
+
+/// Read [`MlxRules`] off the tuner cache. `tune --all` banks by rule from them what its
+/// Metal sweeps could only confirm (`--thorough` measures): on Apple Silicon the blocks
+/// attend over the host K/V IN PLACE (`RUSTLLAMA_MLX_UNIFIED_KV`), f32 or f16 — the packed
+/// types fall to the host attention path (Granite 3.1 3B-A800M on an M4: f32 128.2 / f16
+/// 127.5 / q8_0 17.7 / q4_0 12.1 tok/s, f16 100% top-1 vs f32) — so the K/V sweep (36 s) can
+/// only pick f16, llama.cpp's default; the prefill block's AUTO chunk is sized to free
+/// memory (the sweep's own pick, 2048 — `resolve_prefill_chunk`); and a model the decode
+/// chain runs whole leaves a drafter nothing to win (no drafter 126.6 tok/s, n-gram 67.7,
+/// lookahead 62.7) and runs no host matvec to cross over.
+fn mlx_rules(cache_dir: Option<&std::path::Path>, cache_key: &str) -> MlxRules {
+    let Some(t) = cache_dir.and_then(|d| rustllama_tuner::load_cache(d, cache_key).ok().flatten())
+    else {
+        return MlxRules::default();
+    };
+    let v = |k: &str| t.kernel_verdicts.get(k).copied().unwrap_or(false);
+    MlxRules {
+        decode_block: v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_MLX),
+        prefill_block: v(rustllama_tuner::VERDICT_ATTN_DEV_PREFILL_BLOCK_MLX),
+        moe_ffn: v(rustllama_tuner::VERDICT_MOE_DEV_FFN_MLX),
+    }
+}
+
+/// Whether this model decodes WHOLE in the Metal decode chain: the decode block's verdict
+/// (and, for a MoE model, the device MoE FFN's), not MLA (its attention is not a block),
+/// and the placement this tune banked (or the config's pin) puts every layer on the GPU.
+fn mlx_chain_decodes_whole_model(
+    rules: MlxRules,
+    cache_dir: Option<&std::path::Path>,
+    cache_key: &str,
+    model_path: Option<&std::path::Path>,
+    model_key: Option<&str>,
+    pinned_gpu_layers: Option<u32>,
+    moe: bool,
+) -> bool {
+    let (Some(path), Some(key)) = (model_path, model_key) else {
+        return false;
+    };
+    if !rules.decode_block || (moe && !rules.moe_ffn) || gguf_is_mla(path) {
+        return false;
+    }
+    let Some(blocks) = gguf_block_count(path) else {
+        return false;
+    };
+    let banked = cache_dir
+        .and_then(|d| rustllama_tuner::load_cache(d, cache_key).ok().flatten())
+        .and_then(|t| t.placement.get(key).map(|p| p.n_gpu_layers as usize));
+    pinned_gpu_layers
+        .map(|n| n as usize)
+        .or(banked)
+        .is_some_and(|n| n >= blocks)
+}
+
 fn gguf_supports_mtp(model_path: &std::path::Path) -> bool {
     if !gguf_is_hybrid(model_path) {
         return false;
@@ -4100,9 +4161,18 @@ fn log_backend_selection() {
     };
 
     // ---- Effective backend summary ----
-    if intel_count + nvidia_count == 0 {
+    // Apple Metal: inert (0) off Apple. A Mac had logged "compute backend = CPU" here.
+    let metal_count = rustllama_kernels_mlx::device_count();
+    if intel_count + nvidia_count == 0 && metal_count > 0 {
         tracing::info!(
-            "compute backend = CPU: no usable GPU detected (no SYCL/CUDA GPU, \
+            metal_gpus = metal_count,
+            "compute backend = Metal (Apple GPU, unified memory). Validate its kernels with \
+             `doctor --metal-parity`; per-model CPU/GPU placement is chosen by the \
+             memory-fit planner / tuner."
+        );
+    } else if intel_count + nvidia_count == 0 {
+        tracing::info!(
+            "compute backend = CPU: no usable GPU detected (no SYCL/CUDA/Metal GPU, \
              or the GPU runtime failed to load); all inference runs on CPU"
         );
     } else {
@@ -6836,6 +6906,18 @@ fn detect_dispatch_gpu_vram_mb() -> Option<u64> {
         let mb = info.vram_mb();
         if mb > 0 {
             return Some(mb);
+        }
+    }
+    // Apple Metal: the unified pool the GPU may keep resident
+    // (`recommendedMaxWorkingSetSize`). Without it a Mac priced every model against the
+    // 4 GiB nominal budget below — Llama-3.2-3B's 32K f16 K/V alone is 3.5 GiB, so it
+    // banked a handful of GPU layers and decoded the rest on the CPU.
+    if rustllama_kernels_mlx::device_count() > 0 {
+        if let Ok(info) = rustllama_kernels_mlx::device_info(0) {
+            let mb = info.total_mem_bytes / (1024 * 1024);
+            if mb > 0 {
+                return Some(mb);
+            }
         }
     }
     None
@@ -10532,6 +10614,15 @@ fn cmd_tune_all(
     let cap_seq = model_caps.is_some_and(|c| c.3);
     const SEQ_SKIP: &str =
         "(skipped: per-layer forward (gen_arch SeqModel) — it does not read this stage's knob)";
+    // The device-block A/Bs of Stage 1d..1e-g measure CUDA (1e-c..1e-g) or CUDA / SYCL (1d,
+    // 1e) paths. Where no such GPU enumerates (a Mac: Metal's blocks are verdict rules) each
+    // spawned a subprocess only to report "not measured"; skipped here instead. The parent
+    // already enumerated both backends for the system fingerprint.
+    let cuda_gpu = rustllama_kernels_cuda::device_count() > 0;
+    let cuda_or_sycl_gpu = cuda_gpu || rustllama_kernels_sycl::device_count().is_ok_and(|n| n > 0);
+    const NO_CUDA_SKIP: &str = "(skipped: no NVIDIA GPU — this A/B measures a CUDA path)";
+    const NO_DEV_SKIP: &str =
+        "(skipped: no CUDA or SYCL GPU — this A/B measures their device blocks)";
     let has_placement = match (cached.as_ref(), tune_model_key.as_ref()) {
         (Some(t), Some(k)) => t.placement.contains_key(k),
         _ => false,
@@ -10782,6 +10873,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_or_sycl_gpu {
+        println!("{NO_DEV_SKIP}");
     } else if skip(has_dev_attn) {
         println!("(skipped: dev-attn verdict already cached for this build)");
     } else {
@@ -10804,6 +10897,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_or_sycl_gpu {
+        println!("{NO_DEV_SKIP}");
     } else if skip(has_dev_prefill) {
         println!("(skipped: dev-prefill verdict already cached for this build)");
     } else if cuda_rules.is_some() {
@@ -10834,6 +10929,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_gpu {
+        println!("{NO_CUDA_SKIP}");
     } else if skip(has_prefill_step_graph) {
         println!("(skipped: prefill-step-graph verdict already cached for this build)");
     } else {
@@ -10858,6 +10955,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_gpu {
+        println!("{NO_CUDA_SKIP}");
     } else if skip(has_kv_mirror_f16) {
         println!("(skipped: kv-mirror-f16 verdict already cached for this build)");
     } else if let Some(parity) = cuda_rules {
@@ -10901,6 +11000,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_gpu {
+        println!("{NO_CUDA_SKIP}");
     } else if f16_mirror {
         println!("{F16_MIRROR_SKIP}");
     } else if skip(has_decode_pipeline) {
@@ -10930,6 +11031,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_gpu {
+        println!("{NO_CUDA_SKIP}");
     } else if f16_mirror {
         println!("{F16_MIRROR_SKIP}");
     } else if skip(has_decode_split_fused) {
@@ -10959,6 +11062,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_gpu {
+        println!("{NO_CUDA_SKIP}");
     } else if f16_mirror {
         println!("{F16_MIRROR_SKIP}");
     } else if skip(has_decode_flash_pipe4) {
@@ -10988,6 +11093,8 @@ fn cmd_tune_all(
     println!("--------");
     if cap_seq {
         println!("{SEQ_SKIP}");
+    } else if !cuda_gpu {
+        println!("{NO_CUDA_SKIP}");
     } else if skip(has_q4k_direct) {
         println!("(skipped: q4k-direct verdict already cached for this build)");
     } else if cuda_rules.is_some() {
@@ -11086,7 +11193,12 @@ fn cmd_tune_all(
     // q4_0 73% top-1 agreement), so the 58 s sweep can only pick f16 — banked here, as
     // llama.cpp defaults to f16 K/V. Not for MLA (its latent cache) or a hybrid (its
     // coherence guardrail); `--thorough` or an explicit grid still sweeps.
-    let kv_f16_by_rule = f16_mirror
+    // On Apple Silicon (`mlx_rules`) the Metal blocks attend over the host K/V in place,
+    // f32 or f16 alike, and the packed types run on the host: f16, banked the same way.
+    let mlx = mlx_rules(cache_dir.as_deref(), &cache_key);
+    let mlx_kv_f16 =
+        mlx.decode_block && std::env::var("RUSTLLAMA_MLX_UNIFIED_KV").map_or(true, |v| v != "0");
+    let kv_f16_by_rule = (f16_mirror || mlx_kv_f16)
         && !thorough
         && kv_dtype_candidates == KV_DTYPE_FULL_GRID
         && !cap_ssm
@@ -11096,9 +11208,15 @@ fn cmd_tune_all(
     } else if skip(has_kv_dtype) {
         println!("(skipped: kv_dtype winner already cached)");
     } else if kv_f16_by_rule {
-        println!(
-            "(skipped: this model attends over the f16 K/V mirror — an f16 host K/V is its exact bits; kv_dtype = f16 banked, --thorough sweeps)"
-        );
+        if f16_mirror {
+            println!(
+                "(skipped: this model attends over the f16 K/V mirror — an f16 host K/V is its exact bits; kv_dtype = f16 banked, --thorough sweeps)"
+            );
+        } else {
+            println!(
+                "(rule, Metal: the blocks attend over the host K/V in place, f16 on the GPU and the packed types on the host; kv_dtype = f16 banked, --thorough sweeps)"
+            );
+        }
         if let Err(e) = persist_kv_dtype_winner("f16") {
             tracing::warn!(error = %e, "failed to persist kv_dtype winner (f16)");
         }
@@ -11374,6 +11492,14 @@ fn cmd_tune_all(
         println!(
             "(rule, CUDA: batch_size stays AUTO — the device prefill chunk is sized to free VRAM; --thorough measures it)"
         );
+    } else if !thorough && mlx.prefill_block {
+        // The Metal prefill block's AUTO chunk is sized the same way, to free unified
+        // memory (`resolve_prefill_chunk`): the sweep's pick on an M4 was its largest
+        // candidate, 2048, as AUTO's (Granite 3.1 3B-A800M pp2048 at chunk 512 / 1024 /
+        // 2048: 1490 / 1442 / 1424 ms; Qwen3-4B, dense, flat: 5581 / 5598 / 5586).
+        println!(
+            "(rule, Metal: batch_size stays AUTO — the prefill block's chunk is sized to free memory; --thorough measures it)"
+        );
     } else {
         // `batch_candidates` / `batch_repeats` are already the effective
         // (quick/thorough-resolved) values; the child re-applies the same
@@ -11443,22 +11569,35 @@ fn cmd_tune_all(
     }
 
     // A dense model that decodes whole on the CUDA step graph (by the placement Stage 5
-    // banked): the drafters and the host matvec crossovers below have nothing to win
-    // there (`cuda_step_decodes_whole_model`), so they are left at their defaults.
-    let whole_step = !thorough && !cap_moe && {
+    // banked), or any model the Metal decode chain runs whole: the drafters and the host
+    // matvec crossovers below have nothing to win there (`cuda_step_decodes_whole_model`,
+    // `mlx_chain_decodes_whole_model`), so they are left at their defaults.
+    let whole_step = !thorough && {
         let cfg = rustllama_config::load(config_path).unwrap_or_default();
+        let pinned = cfg.inference.n_gpu_layers_override();
         cfg.model.eagle_head.is_none()
             && cfg.inference.speculative_draft_path.is_none()
-            && cuda_step_decodes_whole_model(
-                cache_dir.as_deref(),
-                &cache_key,
-                tune_model_path.as_deref(),
-                tune_model_key.as_deref(),
-                cfg.inference.n_gpu_layers_override(),
-            )
+            && ((!cap_moe
+                && cuda_step_decodes_whole_model(
+                    cache_dir.as_deref(),
+                    &cache_key,
+                    tune_model_path.as_deref(),
+                    tune_model_key.as_deref(),
+                    pinned,
+                ))
+                || (!cap_ssm
+                    && mlx_chain_decodes_whole_model(
+                        mlx,
+                        cache_dir.as_deref(),
+                        &cache_key,
+                        tune_model_path.as_deref(),
+                        tune_model_key.as_deref(),
+                        pinned,
+                        cap_moe,
+                    )))
     };
     const WHOLE_STEP_SKIP: &str =
-        "(skipped: the model decodes whole on the CUDA step graph — left at its default; --thorough measures)";
+        "(skipped: the model decodes whole on the GPU — the CUDA step graph / the Metal decode chain — left at its default; --thorough measures)";
 
     println!();
     println!("Stage 9b/10: best drafter (per-strategy decode tok/s)");

@@ -545,6 +545,11 @@ int rsl_mlx_consume_error_count(void);
 void rsl_mlx_fast_set_mask(int mask);
 int rsl_mlx_fast_get_mask(void);
 int rsl_mlx_fast_available(rsl_mlx_stream *s);
+/* The bf16-tile 64-token GEMMs (LOSSY): bit f runs format f's over bf16 tiles where its GEMM
+ * bit is on too; `available` the ones that built. */
+void rsl_mlx_fast_set_bf16_mask(int mask);
+int rsl_mlx_fast_get_bf16_mask(void);
+int rsl_mlx_fast_bf16_available(rsl_mlx_stream *s);
 int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, const float *x,
                         float *out, int M, int K, int N);
 /* GPU nanoseconds of `iters` back-to-back y[N][M] = W x dispatches of block format `code`

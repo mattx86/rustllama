@@ -699,6 +699,51 @@ kernel void rsl_mlx_moe_route_kernel(
     rsl_route_pick(sc, sel, bias, p, lane, ids, wts, wts + p.top_k);
 }
 
+// The decode router's logits spread over the GPU (RUSTLLAMA_MLX_MOE_ROUTE_WIDE): a simdgroup a
+// router row (e < n_exp; e == n_exp the shared gate's), float4 / half4 loads, two partial sums;
+// lg[e] for rsl_mlx_moe_route_pick_rows_kernel at one token. The one-threadgroup kernel above
+// read every row on ONE GPU core (Granite: 40 x 1536 f32, 245 KB a layer). d % 4 == 0.
+kernel void rsl_mlx_moe_route_wide_logits_kernel(
+    device const float *x       [[buffer(0)]],
+    device const uchar *wr      [[buffer(1)]],
+    device const uchar *wsh     [[buffer(2)]],
+    device       float *lg      [[buffer(3)]],
+    constant RslMoeRoute &p     [[buffer(4)]],
+    uint tgp                    [[threadgroup_position_in_grid]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]],
+    uint nsg                    [[simdgroups_per_threadgroup]])
+{
+    const int e = (int)(tgp * nsg + sg);
+    if (e >= p.n_exp + p.has_sh) return;
+    const bool sh = e >= p.n_exp;
+    const int f16 = sh ? p.sh_f16 : p.router_f16;
+    const ulong rb = (ulong)p.d * (p.router_f16 != 0 ? 2ul : 4ul);
+    device const uchar *row = sh ? wsh : wr + (ulong)e * rb;
+    device const float4 *x4 = (device const float4 *)x;
+    const int d4 = p.d / 4;
+    float a0 = 0.0f, a1 = 0.0f;
+    if (f16 != 0) {
+        device const half4 *r = (device const half4 *)row;
+        int k = (int)lane;
+        for (; k + 32 < d4; k += 64) {
+            a0 += dot(float4(r[k]), x4[k]);
+            a1 += dot(float4(r[k + 32]), x4[k + 32]);
+        }
+        if (k < d4) a0 += dot(float4(r[k]), x4[k]);
+    } else {
+        device const float4 *r = (device const float4 *)row;
+        int k = (int)lane;
+        for (; k + 32 < d4; k += 64) {
+            a0 += dot(r[k], x4[k]);
+            a1 += dot(r[k + 32], x4[k + 32]);
+        }
+        if (k < d4) a0 += dot(r[k], x4[k]);
+    }
+    const float v = simd_sum(a0 + a1);
+    if (lane == 0) lg[e] = v;
+}
+
 // ---------------------------------------------------------------------------------
 // The device-routed MoE PREFILL (rsl_mlx_moe_prefill_routed_f32): the chunk's routing and its
 // sort by expert on the GPU, so the layer never waits for the host (the host-routed form read
@@ -1153,9 +1198,26 @@ kernel void rsl_mlx_flash_decode_split(
         for (int j = 0; j < DPL; ++j) acc[j] *= resc;
         const int nk = min(32, hi - t0);
         device const KT *vr = vb + (long)t0 * D + (int)lane;
-        for (int jj = 0; jj < nk; ++jj) {
-            const float pj = simd_shuffle(p, (ushort)jj);
-            for (int j = 0; j < DPL; ++j) acc[j] += pj * float(vr[jj * D + j * 32]);
+        if (nk == 32) {
+            // A whole tile: U keys' V reads issued together, then their FMAs in key order
+            // (the same sums). The loop over the runtime count below issued one key's reads
+            // at a time, each waiting on memory: at 512 positions ~64 such waits a
+            // simdgroup, most of a deep decode's attention time.
+            constexpr int U = DPL >= 8 ? 4 : 8;
+            for (int j0 = 0; j0 < 32; j0 += U) {
+                float vv[U][DPL];
+                for (int u = 0; u < U; ++u)
+                    for (int j = 0; j < DPL; ++j) vv[u][j] = float(vr[(j0 + u) * D + j * 32]);
+                for (int u = 0; u < U; ++u) {
+                    const float pj = simd_shuffle(p, (ushort)(j0 + u));
+                    for (int j = 0; j < DPL; ++j) acc[j] += pj * vv[u][j];
+                }
+            }
+        } else {
+            for (int jj = 0; jj < nk; ++jj) {
+                const float pj = simd_shuffle(p, (ushort)jj);
+                for (int j = 0; j < DPL; ++j) acc[j] += pj * float(vr[jj * D + j * 32]);
+            }
         }
         m = m_new;
     }
