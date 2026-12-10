@@ -12385,6 +12385,14 @@ template <int FMT> struct RslW8Raw {
     // MA2..MA8: a 32-weight half of a 64-weight MLX affine block is the item (QK 32, BB half
     // the block's bytes); rsl_w8raw_load reads its words from the block that holds it.
     static constexpr bool MA = rsl_gen_ma(FMT);
+    // MA1: in the warp-specialized kernel a K-tile half's two sub-blocks are one block's two
+    // halves, so their bias terms (b * the half's activation sum) share b: the producers sum
+    // the two and the consumers fold once a block, not once a half. 9728x2560 / 2560x9728,
+    // us, before -> after: MA2 at 128 tokens 157.3 / 172.8 -> 151.2 / 166.1, at 512 528 / 554
+    // -> 495 / 534; MA6 175.1 / 197.6 -> 167.7 / 186.1, 543 / 575 -> 529 / 554; MA8 180.6 /
+    // 190.9 -> 166.1 / 184.9, 554 / 565 -> 523 / 533. Not MA4: 160.7 / 171.6 -> 163.8 / 178.0
+    // at 128 tokens (codegen; its 512-token time unchanged).
+    static constexpr bool MA1 = MA && FMT != RSL_GEN_MA4;
     static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5 || S16;
     static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5 || MA;
     static constexpr bool G3 = FMT == RSL_GEN_IQ3_S; // reads the IQ3_S grid (shared memory)
@@ -15587,9 +15595,15 @@ __global__ void __launch_bounds__(12 * 32, 1)
 #pragma unroll
                     for (int j = 0; j < BN / 64; ++j) {
                         const int e = pt + 128 * j, xtl = e / BN, xtok = e % BN;
+                        // MA1: the K-tile half's two sub-blocks are one 64-weight block's halves,
+                        // one bias: their two terms summed here, the consumers adding it once.
                         *reinterpret_cast<float2 *>(buf + LW + LB + LX +
                                                     ((xtl * BN + xtok) * 2) * 4) =
-                            make_float2(xsv[j].x * (float)xmv[j].x, xsv[j].y * (float)xmv[j].y);
+                            RW::MA1 ? make_float2(fmaf(xsv[j].y, (float)xmv[j].y,
+                                                      xsv[j].x * (float)xmv[j].x),
+                                                 0.0f)
+                                   : make_float2(xsv[j].x * (float)xmv[j].x,
+                                                 xsv[j].y * (float)xmv[j].y);
                     }
                 }
                 // ...and the next round's words go out.
@@ -15638,6 +15652,8 @@ __global__ void __launch_bounds__(12 * 32, 1)
             const float *dws =
                 reinterpret_cast<const float *>(buf + LW + LB + LX + LH);
             constexpr bool AFF = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::AFF;
+            // MA1: the bias term once a 64-weight block (sub 0 carries both halves' sums).
+            constexpr bool MA1 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MA1;
             // MM2 (Q2_K): the second MMA a sub-block — A the rows' 16-weight group minimums
             // (the producers' [row][half] words), folded with -dmin (dmn, as AFF's minimums).
             constexpr bool MM2 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MM2;
@@ -15784,10 +15800,12 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                     cacc[rf][cf][e] += xscl_t * mn_g * (float)d2[rf][cf][e];
                                 }
                                 if constexpr (AFF) {
-                                    const float mw_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
-                                    const float xf_t = tsel ? (sub ? xf4[cf].w : xf4[cf].z)
-                                                            : (sub ? xf4[cf].y : xf4[cf].x);
-                                    cacc[rf][cf][e] += xf_t * mw_g;
+                                    if (!MA1 || sub == 0) {
+                                        const float mw_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
+                                        const float xf_t = tsel ? (sub ? xf4[cf].w : xf4[cf].z)
+                                                                : (sub ? xf4[cf].y : xf4[cf].x);
+                                        cacc[rf][cf][e] += xf_t * mw_g;
+                                    }
                                 }
                             }
                         });
