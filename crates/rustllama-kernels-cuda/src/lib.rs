@@ -4558,7 +4558,13 @@ pub unsafe fn launch_packed_matvec(
             CudaPackedKind::Q3_K => matvec_q3_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Pq2_0 => matvec_pq2_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             // type 42 is re-laid into Q4_0 wherever CUDA runs (llama_arch's load rule)
-            CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
+            CudaPackedKind::Q2_0
+            | CudaPackedKind::Ma2
+            | CudaPackedKind::Ma3
+            | CudaPackedKind::Ma4
+            | CudaPackedKind::Ma5
+            | CudaPackedKind::Ma6
+            | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
         }
     }
 }
@@ -4669,7 +4675,13 @@ pub unsafe fn launch_packed_matvec_batched(
                 matvec_pq2_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
             }
             // type 42 is re-laid into Q4_0 wherever CUDA runs (llama_arch's load rule)
-            CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
+            CudaPackedKind::Q2_0
+            | CudaPackedKind::Ma2
+            | CudaPackedKind::Ma3
+            | CudaPackedKind::Ma4
+            | CudaPackedKind::Ma5
+            | CudaPackedKind::Ma6
+            | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
         }
     }
 }
@@ -13170,7 +13182,13 @@ impl CudaMatvecCache {
                 CudaPackedKind::Pq2_0 => {
                     matvec_pq2_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
-                CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
+                CudaPackedKind::Q2_0
+                | CudaPackedKind::Ma2
+                | CudaPackedKind::Ma3
+                | CudaPackedKind::Ma4
+                | CudaPackedKind::Ma5
+                | CudaPackedKind::Ma6
+                | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
             }
         };
         if res.is_err() || consume_error_count() != 0 {
@@ -13599,7 +13617,13 @@ impl CudaMatvecCache {
                 CudaPackedKind::Pq2_0 => {
                     matvec_pq2_0_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
                 }
-                CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
+                CudaPackedKind::Q2_0
+                | CudaPackedKind::Ma2
+                | CudaPackedKind::Ma3
+                | CudaPackedKind::Ma4
+                | CudaPackedKind::Ma5
+                | CudaPackedKind::Ma6
+                | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
             }
         };
         res.is_ok() && consume_error_count() == 0

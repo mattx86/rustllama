@@ -317,6 +317,15 @@ pub enum Dtype {
     /// in byte `j / 4` at bits `2 (j % 4)`, the weight `d (code - 1)`. 2.25 bpw. Where a GPU
     /// would take the tensor, the loader re-lays it as [`Self::Q4_0Raw`] instead.
     Q2_0Raw,
+    /// Apple MLX affine weights re-laid at load (`rustllama_gguf::ma`, GGUF ids 1040..1045):
+    /// blocks of 64 weights of one row, an f16 scale `s` and bias `b`, then the 2 / 3 / 4 / 5
+    /// / 6 / 8-bit codes `q` (weight `s q + b`); 20 / 28 / 36 / 44 / 52 / 68 bytes a block.
+    Ma2Raw,
+    Ma3Raw,
+    Ma4Raw,
+    Ma5Raw,
+    Ma6Raw,
+    Ma8Raw,
     /// PQ2_0 (PrismML Bonsai) with raw GGUF block bytes preserved.
     /// 34 bytes per 128 weights (2.125 bpw): f16 scale + 32 bytes of
     /// little-endian 2-bit codes, `d * (code - 1)` with the `11`→+2d
@@ -450,6 +459,12 @@ impl Dtype {
                 | Self::Nvfp4Raw
                 | Self::Nvfp4GgmlRaw
                 | Self::Q2_0Raw
+                | Self::Ma2Raw
+                | Self::Ma3Raw
+                | Self::Ma4Raw
+                | Self::Ma5Raw
+                | Self::Ma6Raw
+                | Self::Ma8Raw
                 | Self::PQ2_0Raw
                 | Self::PTQ1_0Raw
                 | Self::Mxfp4Raw
@@ -518,6 +533,12 @@ impl Dtype {
             Self::PQ2_0Raw => blocks(n_elements, 128) * 34,
             Self::Nvfp4GgmlRaw => blocks(n_elements, 64) * 36,
             Self::Q2_0Raw => blocks(n_elements, 64) * 18,
+            Self::Ma2Raw => blocks(n_elements, 64) * 20,
+            Self::Ma3Raw => blocks(n_elements, 64) * 28,
+            Self::Ma4Raw => blocks(n_elements, 64) * 36,
+            Self::Ma5Raw => blocks(n_elements, 64) * 44,
+            Self::Ma6Raw => blocks(n_elements, 64) * 52,
+            Self::Ma8Raw => blocks(n_elements, 64) * 68,
             Self::PTQ1_0Raw => blocks(n_elements, 128) * 28,
             // OCP Microscaling: 32 elems/block + 1 E8M0 scale byte.
             // MXFP4 = 16 nibble bytes + 1 = 17; MXFP6(E3M2) = 24 + 1 =
@@ -1516,6 +1537,12 @@ pub fn raw_passthrough_source(target: Dtype) -> Option<GgmlType> {
         Dtype::PTQ1_0Raw => GgmlType::PTQ1_0,
         Dtype::Nvfp4GgmlRaw => GgmlType::Nvfp4Ggml,
         Dtype::Q2_0Raw => GgmlType::Q2_0,
+        Dtype::Ma2Raw => GgmlType::Ma2,
+        Dtype::Ma3Raw => GgmlType::Ma3,
+        Dtype::Ma4Raw => GgmlType::Ma4,
+        Dtype::Ma5Raw => GgmlType::Ma5,
+        Dtype::Ma6Raw => GgmlType::Ma6,
+        Dtype::Ma8Raw => GgmlType::Ma8,
         Dtype::Mxfp4Raw => GgmlType::Mxfp4,
         Dtype::Mxfp4GgmlRaw => GgmlType::Mxfp4Ggml,
         Dtype::Mxfp6Raw => GgmlType::Mxfp6,
@@ -1717,6 +1744,18 @@ fn load_tensor_bytes(
         GgmlType::PQ2_0 => {
             let mut out = vec![0f32; n_elements];
             dequant::dequant_pq2_0(src, &mut out);
+            out
+        }
+        // MLX affine: wherever a caller asks for something other than its own raw dtype.
+        GgmlType::Ma2
+        | GgmlType::Ma3
+        | GgmlType::Ma4
+        | GgmlType::Ma5
+        | GgmlType::Ma6
+        | GgmlType::Ma8 => {
+            let mut out = vec![0f32; n_elements];
+            let bits = rustllama_gguf::ma::bits_of(info.dtype).expect("an MA type");
+            rustllama_gguf::ma::dequant_ma(bits, src, &mut out);
             out
         }
         // Type 42: small tensors only — big ones take the lossless re-lay into Q4_0 above.
@@ -2018,6 +2057,20 @@ fn load_tensor_bytes(
                 info.dtype,
                 GgmlType::Q2_0,
                 "Dtype::Q2_0Raw requires source dtype Q2_0, got {:?}",
+                info.dtype
+            );
+            src.to_vec()
+        }
+        Dtype::Ma2Raw
+        | Dtype::Ma3Raw
+        | Dtype::Ma4Raw
+        | Dtype::Ma5Raw
+        | Dtype::Ma6Raw
+        | Dtype::Ma8Raw => {
+            assert_eq!(
+                raw_passthrough_source(target),
+                Some(info.dtype),
+                "Dtype::{target:?} requires its own MA source dtype, got {:?}",
                 info.dtype
             );
             src.to_vec()
