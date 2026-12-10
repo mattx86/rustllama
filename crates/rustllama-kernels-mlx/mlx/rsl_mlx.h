@@ -461,8 +461,10 @@ int rsl_mlx_moe_ffn_routed_f32(
  * (as the decode block's); norms / inv_freq / head norms / biases HOST f32 (null = absent).
  * `hidden` [n_new][d_model] HOST f32: read unless hidden_resident (the previous call kept
  * the residual with keep_hidden), written unless keep_hidden. The chunk's K / V rows are
- * written into the f32 mirrors at kv_len_base.. . 1 = ran, 0 = declined (nothing ran),
- * -1 = a GPU error (the residual is lost). */
+ * written into the f32 mirrors at kv_len_base.. . `act`: bit 0 GeGLU, bit 1 the FFN must
+ * run, bit 2 f16 K/V, bit 3 CHAIN (with keep_hidden: committed, not waited — settled by a
+ * fetch, rsl_mlx_prefill_settle or a block that copies a residual in). 1 = ran (chained:
+ * committed), 0 = declined (nothing ran), -1 = a GPU error (the residual is lost). */
 int rsl_mlx_prefill_block_f32(rsl_mlx_stream *s,
                               const void *wq_dev, int kq, const void *wk_dev, int kk,
                               const void *wv_dev, int kv_kind, const void *wo_dev, int ko,
@@ -486,6 +488,10 @@ int rsl_mlx_prefill_block_fetch(rsl_mlx_stream *s, float *hidden, long n_elems);
 /* Copy the FFN input an attention-only prefill block (d_ff 0) left — the chunk's
  * post-attention norm — into `out` (n_elems floats). 1 = copied, 0 = none of that size. */
 int rsl_mlx_prefill_block_fetch_ffn_in(rsl_mlx_stream *s, float *out, long n_elems);
+
+/* Wait for every prefill command buffer committed and not waited (chained blocks — act
+ * bit 3 — and the MoE prefill). 1 = none pending or all ran, 0 = one failed. */
+int rsl_mlx_prefill_settle(rsl_mlx_stream *s);
 
 /* A MoE layer's routed + shared experts over an n_tok-row prefill chunk, adding into the
  * residual an attention-only prefill block kept: rows sorted by expert (perm: sorted row ->

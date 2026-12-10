@@ -15776,6 +15776,7 @@ impl GenBlockLayer<'_> {
             gelu: self.gelu,
             need_ffn: true,
             kv_f16: false,
+            chain: false,
         }
     }
 }
@@ -17399,6 +17400,9 @@ pub fn mlx_prefill_block_enabled() -> bool {
 /// F32 or f16 host K/V, no tree. `dense_ffn` `None` runs the layer's ATTENTION alone (a MoE
 /// layer, whose experts [`try_moe_prefill_mlx`] runs): its last stage is the residual add +
 /// post-attention norm, whose output stays on the device ([`fetch_prefill_ffn_in_mlx`]).
+/// Over the unified host K/V with `keep_hidden` the block CHAINS: committed, not waited (the
+/// GPU runs it while the host encodes the next layer); the K / V rows land in the host slabs
+/// by the next fetch or [`settle_prefill_mlx`] — read them only after one.
 #[allow(clippy::too_many_arguments)]
 pub fn try_prefill_block_mlx_f32(
     w_q: &Tensor,
@@ -17602,11 +17606,17 @@ pub fn try_prefill_block_mlx_f32(
                 false,
             ),
         };
+        // CHAIN where nothing is copied out after the call: the K / V are the host's own
+        // unified slabs and the residual stays on the device — the block commits and
+        // returns, the GPU runs it while the host encodes the next layer, and the fetch
+        // after the last layer (or `settle_prefill_mlx`) waits for them all.
+        let chain = unified.is_some() && keep_hidden;
         // SAFETY: the weight pointers are the matvec cache's uploads of the validated
         // shapes; the norms / inv_freq / head norms / biases and `hidden` are host slices
-        // sized above; the mirrors are this context's layer `layer_idx` f32 buffers
-        // (n_kv_heads x max_ctx x head_dim), seeded through `kv_len_base`. The call waits
-        // before returning.
+        // sized above (copied in before the call returns); the mirrors are this context's
+        // layer `layer_idx` f32 buffers (n_kv_heads x max_ctx x head_dim), seeded through
+        // `kv_len_base`, or the host's unified slabs, which outlive the prefill (the forward
+        // settles before it returns). Unchained, the call waits before returning.
         let r = unsafe {
             mk::prefill_block_f32(
                 &ctx.stream,
@@ -17614,6 +17624,7 @@ pub fn try_prefill_block_mlx_f32(
                 &norms,
                 mk::GenExtras {
                     kv_f16,
+                    chain,
                     ..Default::default()
                 },
                 hidden.as_mut_ptr(),
@@ -17666,6 +17677,22 @@ pub fn try_prefill_block_mlx_f32(
         );
     }
     ran
+}
+
+/// Wait for this thread's chained Metal prefill blocks / MoE prefill calls (committed, not
+/// waited) — before anything on the host reads or frees the K / V they write. A no-op where
+/// none are pending (or no context exists). `false` = one failed (latched).
+pub fn settle_prefill_mlx() -> bool {
+    MLX_ATTN.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return true;
+        };
+        let Some(ctx) = slot.as_ref() else {
+            return true;
+        };
+        // SAFETY: this thread's context's stream.
+        unsafe { mk::prefill_settle(&ctx.stream) }
+    })
 }
 
 /// Read back the residual [`try_prefill_block_mlx_f32`] kept on the device

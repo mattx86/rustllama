@@ -2716,7 +2716,18 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   GPU time; `RSL_MLX_PROF=12` commits and waits at every stage boundary and sums each stage's
   GPU time (timing only — it never chains). Qwen3-0.6B Q8_0 on the M4 (`--no-head`): pp512 456 ms (per-op) -> 354 (tiled
   attention) -> 246 (prefill block; llama.cpp ~169); the block is GPU-bound (8.5 of ~8.9 ms a
-  layer), its f32 simdgroup GEMMs at ~2.1 TFLOPS.
+  layer), its f32 simdgroup GEMMs at ~2.1 TFLOPS. Under the unified K/V with the residual kept,
+  the prefill blocks CHAIN (`GenExtras::chain`, act bit 3): each layer's command buffer is
+  committed and not waited — the K/V rows are already in the host slabs, the residual in the
+  stream's buffer — so the GPU runs layer l while the host encodes l + 1. The norm / bias /
+  RoPE copies a block writes go to a 3-slot ring of small buffers (`pf_sm`), a slot reused only
+  once the command buffer that last read it is done; every outstanding buffer (`pf_out`) is
+  settled by a fetch, the MoE call, a non-resident block, `rsl_mlx_prefill_settle` (the
+  forward's drop guard, `accel::settle_prefill_mlx`, on any exit) or the stream's destroy, and a
+  failed one fails the settle. `RUSTLLAMA_MLX_PREFILL_CHAIN=0` waits every layer. Bit-identical
+  (the kept-residual probe runs four layers chained). Qwen3-0.6B Q8_0 pp512 193 -> 184.7 ms,
+  Qwen3-4B 1352 -> 1339. The generic forward's Metal path (Gemma) still reads each layer's K/V
+  rows back and does not chain.
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model
   on a CUDA box automatically promotes its hottest experts (usage-ranked from the
   per-model sidecar) into the GPU's device (managed) memory at load so they run

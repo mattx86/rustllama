@@ -19524,6 +19524,18 @@ impl LlamaModel {
         let mut hidden_on_sycl = false;
         // And the Metal prefill block's, left in its stream's residual buffer.
         let mut hidden_on_mlx = false;
+        // Chained Metal prefill blocks (unified K/V) write the K / V slabs after their call
+        // has returned: the fetch after the loop waits for them, and so does this guard on
+        // any other way out of the forward, before the caller reads or frees the cache.
+        struct MlxPrefillSettle(bool);
+        impl Drop for MlxPrefillSettle {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::accel::settle_prefill_mlx();
+                }
+            }
+        }
+        let _mlx_settle = MlxPrefillSettle(crate::accel::mlx_active());
 
         // T-prefill-graph — WHOLE-PREFILL-STEP CUDA graph: for a PURE-DENSE model on
         // the FIRST chunk (kv_len_base==0) with all preconditions met and the

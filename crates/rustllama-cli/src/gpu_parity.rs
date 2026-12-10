@@ -23609,6 +23609,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         gelu: true,
                         need_ffn: true,
                         kv_f16: false,
+                        chain: false,
                     }
                 } else {
                     mk::GenExtras::default()
@@ -24180,6 +24181,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         gelu: true,
                         need_ffn: true,
                         kv_f16: false,
+                        chain: false,
                     }
                 } else {
                     mk::GenExtras::default()
@@ -24488,20 +24490,24 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                             .min(compare(&gather(&vm), &v_ref).0);
                     }
                 }
-                // Kept residual: two layers with `keep_hidden` / `hidden_resident` must be the
-                // bits of the same two with the residual copied out and back in.
+                // Kept residual: four layers with `keep_hidden` / `hidden_resident` must be
+                // the bits of the same four with the residual copied out and back in — and so
+                // must four CHAINED ones (committed, not waited; their small tensors cycle
+                // the three-slot ring), read back by one fetch.
                 let run = |h: &mut Vec<f32>,
                            resident: bool,
                            keep: bool,
+                           chain: bool,
                            km: *mut std::ffi::c_void,
                            vm: *mut std::ffi::c_void| {
-                    // SAFETY: as the graded runs above.
+                    // SAFETY: as the graded runs above; a chained call's buffers are settled
+                    // by the fetch below, before anything here reads the mirrors again.
                     unsafe {
                         mk::prefill_block_f32(
                             &fs,
                             &weights,
                             &norms,
-                            gen_x,
+                            mk::GenExtras { chain, ..gen_x },
                             h.as_mut_ptr(),
                             km,
                             vm,
@@ -24511,31 +24517,42 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         )
                     }
                 };
+                const KEEP_LAYERS: usize = 4;
                 let (kp, vp) = (kmir.as_mut_ptr(), vmir.as_mut_ptr());
                 let mut h_a = hidden0.clone();
-                let r1 = run(&mut h_a, false, false, kp, vp);
-                let r2 = run(&mut h_a, false, false, kp, vp);
-                let mut h_b = hidden0.clone();
-                let r3 = run(&mut h_b, false, true, kp, vp);
-                let r4 = run(&mut h_b, true, true, kp, vp);
-                // SAFETY: `fs` is this probe's own stream.
-                let fetched = unsafe { mk::prefill_block_fetch(&fs, &mut h_b) };
-                let took = [&r1, &r2, &r3, &r4].iter().all(|r| matches!(r, Ok(true))) && fetched;
+                let mut rs = Vec::new();
+                for _ in 0..KEEP_LAYERS {
+                    rs.push(run(&mut h_a, false, false, false, kp, vp));
+                }
+                let mut kept = Vec::new();
+                for chain in [false, true] {
+                    let mut h = hidden0.clone();
+                    for l in 0..KEEP_LAYERS {
+                        rs.push(run(&mut h, l > 0, true, chain, kp, vp));
+                    }
+                    // SAFETY: `fs` is this probe's own stream.
+                    let fetched = unsafe { mk::prefill_block_fetch(&fs, &mut h) };
+                    kept.push((h, fetched));
+                }
+                let took = rs.iter().all(|r| matches!(r, Ok(true))) && kept.iter().all(|(_, f)| *f);
                 if !took {
+                    let fetched: Vec<bool> = kept.iter().map(|(_, f)| *f).collect();
                     early = Some((
                         "MISCOMPUTE",
-                        format!("kept-residual-not-taken {r1:?} {r2:?} {r3:?} {r4:?} {fetched}"),
+                        format!("kept-residual-not-taken {rs:?} {fetched:?}"),
                     ));
                     break;
                 }
-                if !h_a
-                    .iter()
-                    .zip(&h_b)
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-                {
+                let same = |h: &[f32]| h_a.iter().zip(h).all(|(x, y)| x.to_bits() == y.to_bits());
+                if !same(&kept[0].0) || !same(&kept[1].0) {
                     early = Some((
                         "MISCOMPUTE",
-                        "kept residual not bit-identical to host round trips".to_string(),
+                        format!(
+                            "kept residual not bit-identical to host round trips \
+                             (kept {}, chained {})",
+                            same(&kept[0].0),
+                            same(&kept[1].0)
+                        ),
                     ));
                     break;
                 }
@@ -24553,7 +24570,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         "cos={worst_cos:.6} scale_err={worst_rel:.1e} kv_cos={worst_kv:.6} \
                          ({N} rows after {BASE}; pass+swa{WIN}+cap50 x llama (interleaved) / \
                          qwen / gen (sandwich + GeGLU) variants, base + fast GEMMs, f32 + f16 \
-                         mirrors; kept residual bit-identical)"
+                         mirrors; kept and chained residual bit-identical)"
                     ),
                 ),
             };

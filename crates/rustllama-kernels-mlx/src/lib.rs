@@ -1311,6 +1311,8 @@ extern "C" {
         n_elems: core::ffi::c_long,
     ) -> c_int;
 
+    fn rsl_mlx_prefill_settle(s: *mut RslMlxStreamRaw) -> c_int;
+
     #[allow(clippy::too_many_arguments)]
     fn rsl_mlx_moe_prefill_f32(
         s: *mut RslMlxStreamRaw,
@@ -4143,12 +4145,21 @@ pub struct GenExtras {
     /// The K / V mirrors passed are f16, not f32: the host cache's own f16 slabs
     /// ([`MlxHostBuf`]), which the block attends over in place on unified memory.
     pub kv_f16: bool,
+    /// [`prefill_block_f32`] only, with `keep_hidden`: CHAIN — commit and return without
+    /// waiting, so the GPU runs this layer while the host encodes the next. The caller
+    /// must not read the K / V it passed (or free it) before a fetch or
+    /// [`prefill_settle`]. `RUSTLLAMA_MLX_PREFILL_CHAIN=0` waits anyway.
+    pub chain: bool,
 }
 
 impl GenExtras {
-    /// The C side's `act` flags: bit 0 GeGLU, bit 1 the FFN must run, bit 2 f16 K/V.
+    /// The C side's `act` flags: bit 0 GeGLU, bit 1 the FFN must run, bit 2 f16 K/V, bit 3
+    /// chain (the prefill block).
     fn act(&self) -> c_int {
-        self.gelu as c_int | (self.need_ffn as c_int) << 1 | (self.kv_f16 as c_int) << 2
+        self.gelu as c_int
+            | (self.need_ffn as c_int) << 1
+            | (self.kv_f16 as c_int) << 2
+            | (self.chain as c_int) << 3
     }
 }
 
@@ -4160,6 +4171,7 @@ impl Default for GenExtras {
             gelu: false,
             need_ffn: false,
             kv_f16: false,
+            chain: false,
         }
     }
 }
@@ -4327,6 +4339,18 @@ pub unsafe fn prefill_block_fetch_ffn_in(stream: &MlxStream, out: &mut [f32]) ->
         out.as_mut_ptr(),
         out.len() as core::ffi::c_long,
     ) == 1
+}
+
+/// Wait for every prefill command buffer committed and not waited on `stream` — CHAINED
+/// [`prefill_block_f32`] calls ([`GenExtras::chain`]), the MoE prefill — before the host
+/// reads or frees what they write (the K / V a chained block was handed). `false` = one
+/// failed (latched; a kept residual is lost).
+///
+/// # Safety
+///
+/// No other thread uses `stream`.
+pub unsafe fn prefill_settle(stream: &MlxStream) -> bool {
+    rsl_mlx_prefill_settle(stream.raw()) == 1
 }
 
 /// A prefill chunk's MoE routing for [`moe_prefill_f32`]: the chunk's `n_tok · top_k`

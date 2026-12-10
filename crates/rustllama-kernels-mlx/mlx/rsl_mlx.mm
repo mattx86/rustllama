@@ -153,13 +153,23 @@ struct rsl_mlx_stream {
     size_t pf_ffn_off;
     size_t pf_ffn_elems;
     id<MTLBuffer> pf_moe;  // strong
-    // rsl_mlx_moe_prefill_f32's command buffer, COMMITTED, NOT WAITED (nil = none): the next
-    // layer's prefill block is queued behind it, so the GPU goes from the experts straight
-    // into the next attention. It reads `pf_slab` floats [pf_pend_lo, pf_pend_hi) and writes
-    // `pf_hid` / `pf_moe`; anything that touches those from the host first settles it
-    // (mlx_pf_settle), which is also where its failure surfaces.
-    id<MTLCommandBuffer> pf_pending;  // strong
-    size_t pf_pend_lo, pf_pend_hi;
+    // Prefill command buffers COMMITTED, NOT WAITED, oldest first (NSMutableArray of
+    // id<MTLCommandBuffer>; empty = none): rsl_mlx_moe_prefill_f32's, and a CHAINED prefill
+    // block's (`act` bit 3). The next layer's block is queued behind them, so the GPU goes
+    // from one layer straight into the next while the host encodes. They read `pf_slab` /
+    // `pf_sm` and write `pf_hid` / `pf_slab` / `pf_moe` (and the K/V the caller passed);
+    // anything that touches those from the host first settles them (mlx_pf_settle), which
+    // is also where a failure surfaces. `pf_failed`: one dropped from the list as finished
+    // (mlx_pf_defer) had failed — the next settle reports it.
+    NSMutableArray *pf_out;  // strong
+    int pf_failed;
+    // The prefill block's small tensors (norms, inv_freq, head norms, biases): a ring of
+    // three buffers, slot `pf_sm_i` next. A chained block's command buffer reads its slot
+    // after the call returns, so a slot is rewritten only once the buffer that last read it
+    // (`pf_sm_cb`) is done — three layers back, long finished in practice.
+    id<MTLBuffer> pf_sm[3];             // strong
+    id<MTLCommandBuffer> pf_sm_cb[3];   // strong
+    int pf_sm_i;
     // The device-routed MoE decode (rsl_mlx_moe_ffn_routed_f32): `chain_moe_next` (set by
     // rsl_mlx_decode_block_next_moe, consumed by the next decode block) lets an
     // attention-only block chain; it then leaves its FFN input — the post-attention norm,
@@ -859,7 +869,13 @@ extern "C" rsl_mlx_stream *rsl_mlx_stream_create(int device_index) {
 
 extern "C" void rsl_mlx_stream_destroy(rsl_mlx_stream *s) {
 #if RSL_MLX_HAVE_METAL
-    if (s) delete s;  // dtor ARC-releases device + queue
+    if (s == nullptr) return;
+    // Prefill buffers committed and not waited may still write memory the caller is about
+    // to free (the K / V slabs a chained block was handed): let them finish first.
+    if (s->pf_out != nil) {
+        for (id<MTLCommandBuffer> cb in s->pf_out) [cb waitUntilCompleted];
+    }
+    delete s;  // dtor ARC-releases device + queue
 #else
     (void)s;
 #endif
@@ -4122,19 +4138,54 @@ static bool mlx_grow_shared(id<MTLDevice> dev, id<MTLBuffer> __strong *buf, size
     return *buf != nil;
 }
 
-// Wait for the MoE prefill's pending command buffer (`pf_pending`), if any. 0 = none or it
-// ran; -1 = it failed (latched; the kept residual is lost).
+// Wait for the prefill command buffers committed and not waited (`pf_out`), if any. 0 =
+// none or they all ran; -1 = one failed (latched; the kept residual and FFN input are lost).
 static int mlx_pf_settle(rsl_mlx_stream *s) {
-    if (s->pf_pending == nil) return 0;
-    id<MTLCommandBuffer> cb = s->pf_pending;
-    s->pf_pending = nil;
-    [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusError) {
+    bool failed = s->pf_failed != 0;
+    s->pf_failed = 0;
+    if (s->pf_out != nil) {
+        for (id<MTLCommandBuffer> cb in s->pf_out) {
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) failed = true;
+        }
+        [s->pf_out removeAllObjects];
+    }
+    if (failed) {
         g_rsl_mlx_errors++;
         s->pf_hid_elems = 0;
+        s->pf_ffn_elems = 0;
         return -1;
     }
     return 0;
+}
+
+static bool mlx_pf_pending(const rsl_mlx_stream *s) {
+    return s->pf_out != nil && s->pf_out.count > 0;
+}
+
+// Record a committed prefill command buffer that is not waited here: the next settle waits
+// for it. Buffers already finished are dropped from the front first (a failure among them
+// kept in `pf_failed`), so a long chunk does not hold every layer's.
+static void mlx_pf_defer(rsl_mlx_stream *s, id<MTLCommandBuffer> cb) {
+    if (s->pf_out == nil) s->pf_out = [NSMutableArray array];
+    while (s->pf_out.count > 0) {
+        id<MTLCommandBuffer> f = s->pf_out[0];
+        const MTLCommandBufferStatus st = f.status;
+        if (st < MTLCommandBufferStatusCompleted) break;
+        if (st == MTLCommandBufferStatusError) s->pf_failed = 1;
+        [s->pf_out removeObjectAtIndex:0];
+    }
+    [s->pf_out addObject:cb];
+}
+
+// RUSTLLAMA_MLX_PREFILL_CHAIN=0: a prefill block asked to chain (`act` bit 3) waits for its
+// command buffer as before.
+static bool mlx_pf_chain_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_CHAIN");
+        return !(e && *e == '0');
+    }();
+    return on;
 }
 
 // RUSTLLAMA_MLX_MOE_NOWAIT=0: rsl_mlx_moe_prefill_f32 waits for its command buffer again.
@@ -4206,8 +4257,8 @@ extern "C" int rsl_mlx_prefill_block_f32(
     auto r4 = [](size_t x) { return (x + 3) & ~(size_t)3; };
     // Slab (floats; every region 16-byte aligned): region A holds hnorm | q | k | v | attn
     // through the attention, then gate | up (dead by then: the o GEMM has read attn); then
-    // o (the o projection, later the down projection), hnorm2, and the layer's small
-    // tensors.
+    // o (the o projection, later the down projection), hnorm2. The layer's small tensors
+    // (offsets from off_an) go into a ring slot of their own, `pf_sm`.
     const size_t off_hnorm = 0;
     const size_t off_q = off_hnorm + r4(n * d);
     const size_t off_k = off_q + r4(n * d_q);
@@ -4229,7 +4280,15 @@ extern "C" int rsl_mlx_prefill_block_f32(
     const size_t off_bv = off_bk + (bk ? r4(d_kv) : 0);
     const size_t off_pan = off_bv + (bv ? r4(d_kv) : 0);
     const size_t off_pfn = off_pan + (post_attn_norm ? r4(d) : 0);
-    const size_t slab_elems = off_pfn + (post_ffn_norm ? r4(d) : 0);
+    const size_t sm_end = off_pfn + (post_ffn_norm ? r4(d) : 0);
+    const size_t slab_elems = off_an;
+    // `act` bit 3: CHAIN — commit and return without waiting (the caller copies nothing out
+    // of the K / V it passed, and keeps the residual on the device); settled by the next
+    // fetch, a block that copies a residual in, or the MoE prefill. Not while profiling.
+    const char *pe = std::getenv("RSL_MLX_PROF");
+    const bool psplit = pe != nullptr && pe[0] == '1' && pe[1] == '2';
+    const bool chain =
+        (act & 8) != 0 && keep_hidden && mlx_pf_chain_on() && !psplit && !mlx_prof_on();
     const double t_start = mlx_prof_on() ? mlx_now_s() : 0.0;
     @autoreleasepool {
         id<MTLDevice> dev = s->device;
@@ -4269,17 +4328,21 @@ extern "C" int rsl_mlx_prefill_block_f32(
             || pso_add == nil || pso_flash == nil) {
             return 0;  // error already latched
         }
-        // The slab is rewritten below: an FFN input kept in it is gone. A pending MoE call
-        // is settled first where the host is about to write what it reads or writes: the
-        // residual (copied in) or its FFN-input rows (the small tensors' region below).
+        // The slab is rewritten below: an FFN input kept in it is gone. Pending command
+        // buffers (a MoE call's, chained blocks') are settled first where the host is about
+        // to write what they touch: the residual, copied in. The slab itself is only
+        // written by the GPU, in queue order; a grown slab is a new buffer (theirs is
+        // retained by them).
         s->pf_ffn_elems = 0;
-        if (s->pf_pending != nil
-            && (!hidden_resident
-                || (s->pf_slab != nil && s->pf_slab.length >= slab_elems * sizeof(float)
-                    && off_an < s->pf_pend_hi && slab_elems > s->pf_pend_lo))) {
-            if (mlx_pf_settle(s) < 0 && hidden_resident) return -1;
+        if (mlx_pf_pending(s) && !hidden_resident) mlx_pf_settle(s);
+        // The small tensors' ring slot: free once the buffer that last read it is done.
+        const int si = s->pf_sm_i;
+        if (s->pf_sm_cb[si] != nil) {
+            [s->pf_sm_cb[si] waitUntilCompleted];  // a failure surfaces through pf_out
+            s->pf_sm_cb[si] = nil;
         }
-        if (!mlx_grow_shared(dev, &s->pf_slab, slab_elems * sizeof(float))) {
+        if (!mlx_grow_shared(dev, &s->pf_slab, slab_elems * sizeof(float))
+            || !mlx_grow_shared(dev, &s->pf_sm[si], (sm_end - off_an) * sizeof(float))) {
             g_rsl_mlx_errors++;
             return 0;
         }
@@ -4293,7 +4356,8 @@ extern "C" int rsl_mlx_prefill_block_f32(
         }
         id<MTLBuffer> slab = s->pf_slab;
         id<MTLBuffer> hb = s->pf_hid;
-        float *sb = (float *)[slab contents];
+        id<MTLBuffer> smb = s->pf_sm[si];
+        float *sb = (float *)[smb contents] - off_an;  // indexed by the layout's offsets
         std::memcpy(sb + off_an, attn_norm, d * sizeof(float));
         std::memcpy(sb + off_fn, ffn_norm, d * sizeof(float));
         std::memcpy(sb + off_if, inv_freq, half * sizeof(float));
@@ -4318,8 +4382,6 @@ extern "C" int rsl_mlx_prefill_block_f32(
         // time (timing only — as the decode block's RSL_MLX_PROF=12).
         static double pst[8] = {0};
         static long pst_n = 0;
-        const char *pe = std::getenv("RSL_MLX_PROF");
-        const bool psplit = pe != nullptr && pe[0] == '1' && pe[1] == '2';
         auto psp = [&](int st) {
             if (!psplit) return;
             [enc endEncoding];
@@ -4337,6 +4399,8 @@ extern "C" int rsl_mlx_prefill_block_f32(
             return 0;
         };
         auto B = [](size_t off) { return off * sizeof(float); };
+        // A small tensor's byte offset in its ring slot.
+        auto S = [&](size_t off) { return (off - off_an) * sizeof(float); };
         const int dm = d_model;
         const float eps = rms_eps;
         auto norm_tpg = [&](id<MTLComputePipelineState> p) -> NSUInteger {
@@ -4355,7 +4419,7 @@ extern "C" int rsl_mlx_prefill_block_f32(
         // 1. hnorm = rmsnorm(hidden) * attn_norm, a threadgroup a row.
         [enc setComputePipelineState:pso_rms4];
         [enc setBuffer:hb offset:0 atIndex:0];
-        [enc setBuffer:slab offset:B(off_an) atIndex:1];
+        [enc setBuffer:smb offset:S(off_an) atIndex:1];
         [enc setBuffer:slab offset:B(off_hnorm) atIndex:2];
         [enc setBytes:&dm length:sizeof(int) atIndex:3];
         [enc setBytes:&eps length:sizeof(float) atIndex:4];
@@ -4384,13 +4448,13 @@ extern "C" int rsl_mlx_prefill_block_f32(
             [enc setBuffer:slab offset:B(off_v) atIndex:2];
             [enc setBuffer:bkm offset:okm atIndex:3];
             [enc setBuffer:bvm offset:ovm atIndex:4];
-            // An absent tensor binds the slab (never read: its has_* flag is 0).
-            [enc setBuffer:slab offset:B(bq ? off_bq : 0) atIndex:5];
-            [enc setBuffer:slab offset:B(bk ? off_bk : 0) atIndex:6];
-            [enc setBuffer:slab offset:B(bv ? off_bv : 0) atIndex:7];
-            [enc setBuffer:slab offset:B(q_norm ? off_qn : 0) atIndex:8];
-            [enc setBuffer:slab offset:B(k_norm ? off_kn : 0) atIndex:9];
-            [enc setBuffer:slab offset:B(off_if) atIndex:10];
+            // An absent tensor binds the slot's start (never read: its has_* flag is 0).
+            [enc setBuffer:smb offset:S(bq ? off_bq : off_an) atIndex:5];
+            [enc setBuffer:smb offset:S(bk ? off_bk : off_an) atIndex:6];
+            [enc setBuffer:smb offset:S(bv ? off_bv : off_an) atIndex:7];
+            [enc setBuffer:smb offset:S(q_norm ? off_qn : off_an) atIndex:8];
+            [enc setBuffer:smb offset:S(k_norm ? off_kn : off_an) atIndex:9];
+            [enc setBuffer:smb offset:S(off_if) atIndex:10];
             [enc setBytes:&pp length:sizeof(pp) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n_heads + 2 * n_kv_heads), n, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -4415,8 +4479,8 @@ extern "C" int rsl_mlx_prefill_block_f32(
             [enc setComputePipelineState:pso_nadd];
             [enc setBuffer:hb offset:0 atIndex:0];
             [enc setBuffer:slab offset:B(off_o) atIndex:1];
-            [enc setBuffer:slab offset:B(w1) atIndex:2];
-            [enc setBuffer:slab offset:B(w2) atIndex:3];
+            [enc setBuffer:smb offset:S(w1) atIndex:2];
+            [enc setBuffer:smb offset:S(w2) atIndex:3];
             [enc setBuffer:slab offset:B(y) atIndex:4];
             [enc setBytes:&dm length:sizeof(int) atIndex:5];
             [enc setBytes:&eps length:sizeof(float) atIndex:6];
@@ -4430,7 +4494,7 @@ extern "C" int rsl_mlx_prefill_block_f32(
             [enc setComputePipelineState:pso_add4];
             [enc setBuffer:hb offset:0 atIndex:0];
             [enc setBuffer:slab offset:B(off_o) atIndex:1];
-            [enc setBuffer:slab offset:B(off_fn) atIndex:2];
+            [enc setBuffer:smb offset:S(off_fn) atIndex:2];
             [enc setBuffer:slab offset:B(off_hn2) atIndex:3];
             [enc setBytes:&dm length:sizeof(int) atIndex:4];
             [enc setBytes:&eps length:sizeof(float) atIndex:5];
@@ -4482,14 +4546,27 @@ extern "C" int rsl_mlx_prefill_block_f32(
         [enc endEncoding];
         const double t_enc = mlx_prof_on() ? mlx_now_s() : 0.0;
         [cb commit];
+        if (chain) {
+            // Not waited: the next layer encodes while this one runs. Its slot is read until
+            // the buffer is done; a failure surfaces at the next settle.
+            mlx_pf_defer(s, cb);
+            s->pf_sm_cb[si] = cb;
+            s->pf_sm_i = (si + 1) % 3;
+            s->pf_hid_elems = hid_elems;
+            if (attn_only) {
+                s->pf_ffn_off = off_hn2;
+                s->pf_ffn_elems = hid_elems;
+            }
+            return 1;
+        }
         [cb waitUntilCompleted];
         if (cb.status == MTLCommandBufferStatusError) {
             g_rsl_mlx_errors++;
+            mlx_pf_settle(s);
             s->pf_hid_elems = 0;
-            s->pf_pending = nil;
             return -1;
         }
-        // A pending MoE call ran before this buffer (one queue): it is done; a failure of it
+        // Pending buffers ran before this one (one queue): they are done; a failure of one
         // means this layer read a lost residual.
         if (mlx_pf_settle(s) < 0) return -1;
         if (psplit) {
@@ -4544,6 +4621,20 @@ extern "C" int rsl_mlx_prefill_block_fetch(rsl_mlx_stream *s, float *hidden, lon
 #endif
 }
 
+// Wait for every prefill command buffer committed and not waited on this stream (chained
+// blocks, the MoE prefill): before the host reads or frees what they write — the K / V
+// slabs a chained block wrote, the memory it read. 1 = none pending or all ran; 0 = one
+// failed (latched; the kept residual is lost).
+extern "C" int rsl_mlx_prefill_settle(rsl_mlx_stream *s) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr) return 1;
+    return mlx_pf_settle(s) < 0 ? 0 : 1;
+#else
+    (void)s;
+    return 1;
+#endif
+}
+
 // Copy the FFN input an attention-only rsl_mlx_prefill_block_f32 call (d_ff 0) left — the
 // chunk's post-attention norm, n_new x d_model — into `out` (`n_elems` floats), for the
 // router. 1 = copied; 0 = none of that size.
@@ -4574,7 +4665,7 @@ extern "C" int rsl_mlx_prefill_block_fetch_ffn_in(rsl_mlx_stream *s, float *out,
 // picks (`combine[t * top_k + j]`: the sorted row of token t's pick j, `wts` its weight) and
 // its shared expert (times shared_scale[t]; null = 1) into the residual, which stays resident
 // for the next layer's block. The host path ran every expert's three GEMMs as their own
-// command buffer and wait. The buffer is committed and NOT waited (`pf_pending`, settled by
+// command buffer and wait. The buffer is committed and NOT waited (`pf_out`, settled by
 // the next call that touches its memory from the host — the next block's own wait, a fetch):
 // waited here, the GPU sat idle while the host woke and encoded the next layer's attention.
 // 1 = committed (a GPU failure surfaces at the settle, as that call's -1 / 0); 0 = declined,
@@ -4977,12 +5068,10 @@ extern "C" int rsl_mlx_moe_prefill_f32(
                              1e6 * pst[1] / pst_n, 1e6 * pst[2] / pst_n);
             }
         }
-        // Not waited (pf_pending): the next layer's block follows it on the queue. Profiling
+        // Not waited (pf_out): the next layer's block follows it on the queue. Profiling
         // waits, for the GPU time.
         if (mlx_moe_nowait() && !mlx_prof_on()) {
-            s->pf_pending = cb;
-            s->pf_pend_lo = off_in;
-            s->pf_pend_hi = off_in + hid_elems;
+            mlx_pf_defer(s, cb);
             return 1;
         }
         [cb waitUntilCompleted];
