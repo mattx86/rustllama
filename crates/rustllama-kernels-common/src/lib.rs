@@ -62,6 +62,14 @@ pub enum PackedKind {
     // GGUF type 42: 18-byte blocks of 64 (an f16 d, then 2-bit codes four a byte;
     // weight d·(code − 1))
     Q2_0,
+    // Apple MLX affine, re-laid at load (`rustllama_gguf::ma`): blocks of 64 weights of one
+    // row, an f16 scale and bias, then the codes (w = s·q + b). 2 / 3 / 4 / 5 / 6 / 8 bits.
+    Ma2,
+    Ma3,
+    Ma4,
+    Ma5,
+    Ma6,
+    Ma8,
 }
 
 impl PackedKind {
@@ -70,7 +78,7 @@ impl PackedKind {
         use PackedKind::*;
         match self {
             Nvfp4 => 16,
-            Nvfp4Ggml | Q2_0 => 64,
+            Nvfp4Ggml | Q2_0 | Ma2 | Ma3 | Ma4 | Ma5 | Ma6 | Ma8 => 64,
             Q8_0 | Q4_0 | Q5_0 | Q4_1 | Q5_1 | Iq4_Nl | Mxfp4 | Mxfp4Ggml | Mxfp6 | Mxfp8 => 32,
             Ptq1_0 | Pq2_0 => 128,
             Q4_K | Q6_K | Q5_K | Q2_K | Q8_K | Q3_K | Iq4_Xs | Iq2_Xxs | Iq2_Xs | Iq2_S
@@ -110,6 +118,12 @@ impl PackedKind {
             Q3_K => (k / 256) * 110,
             Pq2_0 => (k / 128) * 34,
             Q2_0 => (k / 64) * 18,
+            Ma2 => (k / 64) * 20,
+            Ma3 => (k / 64) * 28,
+            Ma4 => (k / 64) * 36,
+            Ma5 => (k / 64) * 44,
+            Ma6 => (k / 64) * 52,
+            Ma8 => (k / 64) * 68,
         }
     }
 }
@@ -146,11 +160,19 @@ pub enum BlockFmt {
     Nvfp4G = 20,
     /// GGUF type 42 Q2_0.
     Q2_0 = 21,
+    /// Apple MLX affine (`rustllama_gguf::ma`; GGUF ids 1040..1045): 64 weights a block, an
+    /// f16 scale + bias, then 2 / 3 / 4 / 5 / 6 / 8-bit codes.
+    Ma2 = 22,
+    Ma3 = 23,
+    Ma4 = 24,
+    Ma5 = 25,
+    Ma6 = 26,
+    Ma8 = 27,
 }
 
 impl BlockFmt {
     /// Every format, in code order (`ALL[c].code() == c`).
-    pub const ALL: [BlockFmt; 22] = [
+    pub const ALL: [BlockFmt; 28] = [
         BlockFmt::Q4K,
         BlockFmt::Q8_0,
         BlockFmt::Q6K,
@@ -173,6 +195,12 @@ impl BlockFmt {
         BlockFmt::Mxfp4G,
         BlockFmt::Nvfp4G,
         BlockFmt::Q2_0,
+        BlockFmt::Ma2,
+        BlockFmt::Ma3,
+        BlockFmt::Ma4,
+        BlockFmt::Ma5,
+        BlockFmt::Ma6,
+        BlockFmt::Ma8,
     ];
 
     /// Every code's bit (`1 << code`): the code masks the FFIs carry (the blocks' int8
@@ -216,6 +244,12 @@ impl BlockFmt {
             BlockFmt::Mxfp4G => PackedKind::Mxfp4Ggml,
             BlockFmt::Nvfp4G => PackedKind::Nvfp4Ggml,
             BlockFmt::Q2_0 => PackedKind::Q2_0,
+            BlockFmt::Ma2 => PackedKind::Ma2,
+            BlockFmt::Ma3 => PackedKind::Ma3,
+            BlockFmt::Ma4 => PackedKind::Ma4,
+            BlockFmt::Ma5 => PackedKind::Ma5,
+            BlockFmt::Ma6 => PackedKind::Ma6,
+            BlockFmt::Ma8 => PackedKind::Ma8,
         }
     }
 
@@ -255,6 +289,12 @@ impl BlockFmt {
             BlockFmt::Mxfp4G => "mxfp4g",
             BlockFmt::Nvfp4G => "nvfp4g",
             BlockFmt::Q2_0 => "q2_0",
+            BlockFmt::Ma2 => "ma2",
+            BlockFmt::Ma3 => "ma3",
+            BlockFmt::Ma4 => "ma4",
+            BlockFmt::Ma5 => "ma5",
+            BlockFmt::Ma6 => "ma6",
+            BlockFmt::Ma8 => "ma8",
         }
     }
 }
@@ -303,8 +343,10 @@ mod tests {
         assert!(h.contains("#define RSL_FMT_IQ1_M 18\n"));
         assert!(h.contains("#define RSL_FMT_NVFP4G 20\n"));
         assert!(h.contains("#define RSL_FMT_Q2_0 21\n"));
-        assert!(h.contains("#define RSL_FMT_COUNT 22\n"));
-        assert_eq!(BlockFmt::MASK, 0x3F_FFFF);
+        assert!(h.contains("#define RSL_FMT_MA2 22\n"));
+        assert!(h.contains("#define RSL_FMT_MA8 27\n"));
+        assert!(h.contains("#define RSL_FMT_COUNT 28\n"));
+        assert_eq!(BlockFmt::MASK, 0x0FFF_FFFF);
     }
 
     #[test]
@@ -315,5 +357,8 @@ mod tests {
         assert_eq!(PackedKind::Q2_0.row_bytes(128), 36);
         assert_eq!(BlockFmt::Q2_0.block_len(), 64);
         assert_eq!(BlockFmt::Mxfp4G.packed_kind().row_bytes(64), 34);
+        assert_eq!(PackedKind::Ma4.row_bytes(128), 72);
+        assert_eq!(BlockFmt::Ma3.block_len(), 64);
+        assert_eq!(BlockFmt::Ma8.packed_kind().row_bytes(64), 68);
     }
 }

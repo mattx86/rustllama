@@ -265,6 +265,23 @@ pub enum GgmlType {
     /// (`<tensor>.fp8_scale` / a general scale key), NOT in the weight
     /// bytes. 8 bpw of element data.
     Fp8 = 1028,
+    /// MA2 .. MA8 (rustllama extension): Apple MLX AFFINE weights (`mlx.core.quantize`,
+    /// mode "affine") re-laid LOSSLESSLY into blocks of 64 weights of one row: an f16 scale
+    /// `s`, an f16 bias `b`, then the codes in planes; weight `i` is `s * q(i) + b`, `q(i)`
+    /// the unsigned b-bit code. The layouts (`crate::ma`): MA2 20 bytes — `P2[16]`,
+    /// `q(j + 16t) = (P2[j] >> 2t) & 3`; MA3 28 — `P2` as MA2 for bits 0..1, then 8 bytes whose
+    /// LE u64 bit `i` is bit 2 of `q(i)`; MA4 36 — `N[32]`, two Q4_1-ordered halves
+    /// (`q(j) = N[j] & 15`, `q(j + 16) = N[j] >> 4`, `q(32 + j) = N[16 + j] & 15`,
+    /// `q(48 + j) = N[16 + j] >> 4`); MA5 44 — `N` as MA4 for bits 0..3, then the bit-4 plane
+    /// as MA3's; MA6 52 — `N` as MA4, then bits 4..5 in a `P2` plane as MA2's; MA8 68 —
+    /// `Q[64]`, `q(i) = Q[i]`. Every block size is a multiple of 4. IDs 1040-1045 continue the
+    /// extension range; pinned.
+    Ma2 = 1040,
+    Ma3 = 1041,
+    Ma4 = 1042,
+    Ma5 = 1043,
+    Ma6 = 1044,
+    Ma8 = 1045,
 }
 
 impl GgmlType {
@@ -314,6 +331,12 @@ impl GgmlType {
             1026 => Self::Mxfp6,
             1027 => Self::Mxfp8,
             1028 => Self::Fp8,
+            1040 => Self::Ma2,
+            1041 => Self::Ma3,
+            1042 => Self::Ma4,
+            1043 => Self::Ma5,
+            1044 => Self::Ma6,
+            1045 => Self::Ma8,
             other => return Err(GgufError::UnknownGgmlType(other)),
         })
     }
@@ -366,6 +389,12 @@ impl GgmlType {
             Self::Mxfp6 => "MXFP6",
             Self::Mxfp8 | Self::Mxfp8Lead => "MXFP8",
             Self::Fp8 => "FP8",
+            Self::Ma2 => "MA2",
+            Self::Ma3 => "MA3",
+            Self::Ma4 => "MA4",
+            Self::Ma5 => "MA5",
+            Self::Ma6 => "MA6",
+            Self::Ma8 => "MA8",
         }
     }
 
@@ -412,6 +441,12 @@ impl GgmlType {
                 | Self::Mxfp8
                 | Self::Mxfp8Lead
                 | Self::Fp8
+                | Self::Ma2
+                | Self::Ma3
+                | Self::Ma4
+                | Self::Ma5
+                | Self::Ma6
+                | Self::Ma8
         )
     }
 
@@ -461,6 +496,12 @@ impl GgmlType {
             Self::Mxfp8 | Self::Mxfp8Lead => blocks(n_elements, 32) * 33,
             // FP8 (E4M3, per-tensor scale in metadata): 1 byte/element.
             Self::Fp8 => n_elements,
+            Self::Ma2 => blocks(n_elements, 64) * 20,
+            Self::Ma3 => blocks(n_elements, 64) * 28,
+            Self::Ma4 => blocks(n_elements, 64) * 36,
+            Self::Ma5 => blocks(n_elements, 64) * 44,
+            Self::Ma6 => blocks(n_elements, 64) * 52,
+            Self::Ma8 => blocks(n_elements, 64) * 68,
         }
     }
 }

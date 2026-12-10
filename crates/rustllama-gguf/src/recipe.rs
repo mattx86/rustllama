@@ -215,6 +215,14 @@ pub fn parse_dtype_name(name: &str) -> Option<GgmlType> {
         "mxfp4g" | "mxfp4_ggml" => Some(GgmlType::Mxfp4Ggml),
         // GGUF type 42: 2-bit, a scale per 64 (levels -d, 0, d, 2d).
         "q2_0" => Some(GgmlType::Q2_0),
+        // Apple MLX affine (group 64, f16 scale + bias), the formats an MLX model is re-laid
+        // into at load (`crate::ma`).
+        "ma2" => Some(GgmlType::Ma2),
+        "ma3" => Some(GgmlType::Ma3),
+        "ma4" => Some(GgmlType::Ma4),
+        "ma5" => Some(GgmlType::Ma5),
+        "ma6" => Some(GgmlType::Ma6),
+        "ma8" => Some(GgmlType::Ma8),
         "mxfp6" => Some(GgmlType::Mxfp6),
         "mxfp8" => Some(GgmlType::Mxfp8),
         "fp8" => Some(GgmlType::Fp8),
