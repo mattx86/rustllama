@@ -1668,6 +1668,27 @@ rsl_mlx_flash_prefill_tiled<128, half>(device const float *, device const half *
 // arithmetic as the kernel above (S summed over d in order, the same softmax and diagonal
 // rescale; same bits in the microbench). 512 tokens, 32 q / 8 kv heads: 3.67 -> 1.23 ms; at
 // 512 tokens after 512, 9.99 -> 3.19 ms. At D = 64 the kernel above stays (0.55 vs 0.63 ms).
+// Over f16 caches the K / V tiles are f16 too (the caches' own values; the MMAs take them as
+// f16 x f32 operands) and the V tile's loads are issued before S, stored after it: 1.22 ->
+// 1.12 ms, 3.17 -> 2.92 ms, the same bits. (Issuing the next K tile's loads before P V too
+// LOST, 1.12 -> 1.24: their registers, live across the P V MMAs.)
+template <int D, int NC, int NT, typename KT>
+inline void rsl_pf_ld(device const KT *base, int t0, int nk, int tid, thread vec<KT, 4> *dst) {
+    for (int c = 0; c < NC; ++c) {
+        const int e = tid + NT * c;
+        const int r = e / (D / 4);
+        dst[c] = r < nk ? ((device const vec<KT, 4> *)(base + (long)(t0 + r) * D))[e % (D / 4)]
+                        : vec<KT, 4>(0);
+    }
+}
+template <int D, int KS, int NC, int NT, typename KT>
+inline void rsl_pf_st(threadgroup KT *t, int tid, thread const vec<KT, 4> *src) {
+    for (int c = 0; c < NC; ++c) {
+        const int e = tid + NT * c;
+        *(threadgroup vec<KT, 4> *)(t + (e / (D / 4)) * KS + (e % (D / 4)) * 4) = src[c];
+    }
+}
+
 template <int D, typename KT>
 kernel void rsl_mlx_flash_prefill_pair(
     device const float *q     [[buffer(0)]],
@@ -1692,13 +1713,17 @@ kernel void rsl_mlx_flash_prefill_pair(
     constexpr int ND = D / 8;
     constexpr int NH = ND / 2;      // O dim blocks a simdgroup holds
     constexpr int DS = D + 4;
+    constexpr int KS = sizeof(KT) == 2 ? D + 8 : D + 4;  // a K / V tile's stride (KT)
+    constexpr bool PFV = sizeof(KT) == 2;                // V's loads issued before S
     constexpr int D4 = D / 4;
     constexpr int NT = 256;
-    threadgroup float tile[BK * DS];  // Q, then each K / V tile, then O
+    constexpr int NC = BK * D4 / NT;  // a thread's 4-element pieces of a tile
+    threadgroup float tile[BK * DS];  // Q, then each K / V tile (as KT), then O
     threadgroup float sp[4][8 * BK];  // a pair's S, then P (each member its 4 rows, in place)
     threadgroup float dg[4][64];      // a pair's diagonal (rescale, then 1 / l)
     threadgroup int fl[4][2];         // a member's rows moved their max this tile
     threadgroup float4 *tile4 = (threadgroup float4 *)tile;
+    threadgroup KT *kvt = (threadgroup KT *)tile;
     const int tid = (int)tid_u;
     const int sr = (int)sg & 3;       // the pair: rows [8 sr, 8 sr + 8)
     const int sh = (int)sg >> 2;      // the member: S keys, softmax rows, O dims of half sh
@@ -1753,22 +1778,23 @@ kernel void rsl_mlx_flash_prefill_pair(
     for (int t0 = t_lo; t0 < t_end; t0 += BK) {
         const int nk = min(BK, t_end - t0);
         threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous tile's V / P are read
-        for (int i = tid; i < BK * D4; i += NT) {
-            const int r = i / D4;
-            const int c4 = i % D4;
-            tile4[r * (DS / 4) + c4] =
-                r < nk ? rsl_kv4(kb + (long)(t0 + r) * D, c4) : float4(0.0f);
+        {
+            vec<KT, 4> kp[NC];
+            rsl_pf_ld<D, NC, NT>(kb, t0, nk, tid, kp);
+            rsl_pf_st<D, KS, NC, NT>(kvt, tid, kp);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        vec<KT, 4> vp[NC];
+        if (PFV) rsl_pf_ld<D, NC, NT>(vb, t0, nk, tid, vp);
         // Does any row of this pair see a key of the tile? (The same for both members.)
         const bool sg_on = sg_live && t0 <= sg_pmax && t0 + nk - 1 >= sg_tmin;
         if (sg_on) {
             simdgroup_float8x8 sf0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 sf1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (int d = 0; d < ND; ++d) {
-                simdgroup_float8x8 k0, k1;
-                simdgroup_load(k0, tile + (sh * 2) * 8 * DS + d * 8, DS, ulong2(0, 0), true);
-                simdgroup_load(k1, tile + (sh * 2 + 1) * 8 * DS + d * 8, DS, ulong2(0, 0), true);
+                simdgroup_matrix<KT, 8, 8> k0, k1;
+                simdgroup_load(k0, kvt + (sh * 2) * 8 * KS + d * 8, KS, ulong2(0, 0), true);
+                simdgroup_load(k1, kvt + (sh * 2 + 1) * 8 * KS + d * 8, KS, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(sf0, qf[d], k0, sf0);
                 simdgroup_multiply_accumulate(sf1, qf[d], k1, sf1);
             }
@@ -1776,12 +1802,8 @@ kernel void rsl_mlx_flash_prefill_pair(
             simdgroup_store(sf1, sp[sr] + (sh * 2 + 1) * 8, BK);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);  // K is read, the pairs' S written
-        for (int i = tid; i < BK * D4; i += NT) {
-            const int r = i / D4;
-            const int c4 = i % D4;
-            tile4[r * (DS / 4) + c4] =
-                r < nk ? rsl_kv4(vb + (long)(t0 + r) * D, c4) : float4(0.0f);
-        }
+        if (!PFV) rsl_pf_ld<D, NC, NT>(vb, t0, nk, tid, vp);
+        rsl_pf_st<D, KS, NC, NT>(kvt, tid, vp);
         if (sg_on) {
             float sv[4];
             float mx = -INFINITY;
@@ -1833,8 +1855,8 @@ kernel void rsl_mlx_flash_prefill_pair(
                 simdgroup_float8x8 pf;
                 simdgroup_load(pf, sp[sr] + j * 8, BK);
                 for (int d = 0; d < NH; ++d) {
-                    simdgroup_float8x8 vf;
-                    simdgroup_load(vf, tile + j * 8 * DS + (sh * NH + d) * 8, DS);
+                    simdgroup_matrix<KT, 8, 8> vf;
+                    simdgroup_load(vf, kvt + j * 8 * KS + (sh * NH + d) * 8, KS);
                     simdgroup_multiply_accumulate(of[d], pf, vf, of[d]);
                 }
             }
@@ -1866,6 +1888,226 @@ rsl_mlx_flash_prefill_pair<128, float>(device const float *, device const float 
     uint2, uint2, uint, uint, uint);
 template [[host_name("rsl_mlx_flash_prefill_pair_h_d128")]] kernel void
 rsl_mlx_flash_prefill_pair<128, half>(device const float *, device const half *,
+    device const half *, device float *, constant int &, constant int &, constant int &,
+    constant int &, constant int &, constant int &, constant float &, constant int &,
+    uint2, uint2, uint, uint, uint);
+
+// The flash prefill at head_dim 128 over f16 caches, 64 ROWS a threadgroup: 8 simdgroups,
+// each holding 8 rows WHOLE — its Q (16 f32 fragments) and O (16) in registers, its S over
+// all of a tile's 32 keys, its softmax (4 lanes a row, 8 keys a lane) and its P (in place over
+// S) — so between the S, softmax and P V steps it waits on simdgroup barriers only; the
+// threadgroup barriers are the K / V staging's (both tiles at once, f16). Each staged tile
+// serves 64 rows, twice the pair kernel's. Q and O go through the tiles' space 32 rows at a
+// time. The pair kernel's split was for the register cliff of an f32 Q and O of a 128-wide
+// head; written this way, without per-element access to the O fragments (a rescale through
+// thread_elements ran 1.27 -> 1.97 ms: the O rescale and 1 / l stay diagonal MMAs), the full
+// rows run below it. Float order differs from the pair kernel (a row's softmax sums over 4
+// lanes, not 8): 1.8e-7 of the output's scale. Microbench, 32 q / 8 kv heads (Qwen3-4B), us,
+// pair -> this: 512 tokens 1218 -> 994, 512 after 512 3167 -> 2558, 2048 16270 -> 12980;
+// MLX's fused attention (bf16) at the first two: 720 / 1987. Fewer, larger threadgroups lose
+// below ~96 rows a head (64 tokens: 40 -> 45 us), so the .mm takes it from 96 tokens, or 32
+// after 512 positions (32 after 1024: 609 -> 303 us).
+template <int D>
+kernel void rsl_mlx_flash_prefill_r64(
+    device const float *q     [[buffer(0)]],
+    device const half  *k     [[buffer(1)]],
+    device const half  *v     [[buffer(2)]],
+    device       float *out   [[buffer(3)]],
+    constant int &n_heads     [[buffer(4)]],
+    constant int &n_kv_heads  [[buffer(5)]],
+    constant int &max_ctx     [[buffer(6)]],
+    constant int &kv_len_base [[buffer(7)]],
+    constant int &n_new       [[buffer(8)]],
+    constant int &window      [[buffer(9)]],
+    constant float &softcap   [[buffer(10)]],
+    constant int &hb          [[buffer(11)]],
+    uint2 tg                  [[threadgroup_position_in_grid]],
+    uint2 ntg                 [[threadgroups_per_grid]],
+    uint tid_u                [[thread_index_in_threadgroup]],
+    uint sg                   [[simdgroup_index_in_threadgroup]],
+    uint lane                 [[thread_index_in_simdgroup]])
+{
+    constexpr int NSG = 8;
+    constexpr int R = 8 * NSG;        // rows a threadgroup
+    constexpr int BK = 32;            // keys a tile
+    constexpr int ND = D / 8;
+    constexpr int FS = D + 4;         // Q / O staging stride (f32)
+    constexpr int KS = D + 8;         // K / V tile stride (f16)
+    constexpr int D4 = D / 4;
+    constexpr int NT = 32 * NSG;
+    constexpr int NC = BK * D4 / NT;
+    threadgroup half kv[2 * BK * KS]; // K | V; Q and O staged over them, 32 rows at a time
+    threadgroup float sp[NSG][8 * BK];  // a simdgroup's S, then its P in place
+    threadgroup float dg[NSG][64];      // its diagonal (rescale, then 1 / l)
+    threadgroup half *kt = kv;
+    threadgroup half *vt = kv + BK * KS;
+    threadgroup float *stg = (threadgroup float *)kv;
+    const int tid = (int)tid_u;
+    const int n_gqa = n_heads / n_kv_heads;
+    const int n_hg = n_gqa / hb;
+    const int kv_h = (int)tg.x / n_hg;
+    const int h0 = kv_h * n_gqa + ((int)tg.x % n_hg) * hb;
+    const int P = R / hb;
+    const int q0 = (int)(ntg.y - 1 - tg.y) * P;
+    const int pv = min(P, n_new - q0);
+    const int rows = pv * hb;
+    const float scale = 1.0f / sqrt((float)D);
+    const int p_lo = kv_len_base + q0;
+    const int t_lo = (window > 0 && p_lo - window + 1 > 0) ? (p_lo - window + 1) : 0;
+    const int t_end = kv_len_base + q0 + pv;
+    device const half *kb = k + (long)kv_h * max_ctx * D;
+    device const half *vb = v + (long)kv_h * max_ctx * D;
+
+    simdgroup_float8x8 qf[ND];
+    for (int b = 0; b < NSG / 4; ++b) {
+        for (int i = tid; i < 32 * D4; i += NT) {
+            const int r = 32 * b + i / D4;
+            const int c4 = i % D4;
+            float4 val = float4(0.0f);
+            if (r < rows) {
+                const long row = (long)(q0 + r / hb) * n_heads + h0 + r % hb;
+                val = ((device const float4 *)(q + row * D))[c4] * scale;
+            }
+            *(threadgroup float4 *)(stg + (r - 32 * b) * FS + c4 * 4) = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((int)sg / 4 == b)
+            for (int d = 0; d < ND; ++d)
+                simdgroup_load(qf[d], stg + ((int)sg % 4) * 8 * FS + d * 8, FS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = (int)lane; i < 64; i += 32) dg[sg][i] = 0.0f;
+    simdgroup_float8x8 of[ND];
+    for (int d = 0; d < ND; ++d) of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    // This lane's softmax row (of the simdgroup's 8) and its 8 keys of a tile.
+    const int my_row = (int)lane >> 2;
+    const int my_c = ((int)lane & 3) * 8;
+    const int my_r = (int)sg * 8 + my_row;
+    const bool my_live = my_r < rows;
+    const int my_p = kv_len_base + q0 + my_r / hb;
+    const int my_ts = (window > 0 && my_p - window + 1 > 0) ? (my_p - window + 1) : 0;
+    // The simdgroup's rows span positions [sg_pmin, sg_pmax].
+    const int sg_r0 = (int)sg * 8;
+    const bool sg_live = sg_r0 < rows;
+    const int sg_pmin = kv_len_base + q0 + sg_r0 / hb;
+    const int sg_pmax = kv_len_base + q0 + min(sg_r0 + 7, rows - 1) / hb;
+    const int sg_tmin = (window > 0 && sg_pmin - window + 1 > 0) ? (sg_pmin - window + 1) : 0;
+    threadgroup float *srow = sp[sg] + my_row * BK + my_c;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (int t0 = t_lo; t0 < t_end; t0 += BK) {
+        const int nk = min(BK, t_end - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous tiles are read
+        {
+            half4 kp[NC], vp[NC];
+            rsl_pf_ld<D, NC, NT>(kb, t0, nk, tid, kp);
+            rsl_pf_ld<D, NC, NT>(vb, t0, nk, tid, vp);
+            rsl_pf_st<D, KS, NC, NT>(kt, tid, kp);
+            rsl_pf_st<D, KS, NC, NT>(vt, tid, vp);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!(sg_live && t0 <= sg_pmax && t0 + nk - 1 >= sg_tmin)) continue;
+        simdgroup_float8x8 sf0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 sf1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 sf2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 sf3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int d = 0; d < ND; ++d) {
+            simdgroup_half8x8 k0, k1, k2, k3;
+            simdgroup_load(k0, kt + d * 8, KS, ulong2(0, 0), true);
+            simdgroup_load(k1, kt + 8 * KS + d * 8, KS, ulong2(0, 0), true);
+            simdgroup_load(k2, kt + 16 * KS + d * 8, KS, ulong2(0, 0), true);
+            simdgroup_load(k3, kt + 24 * KS + d * 8, KS, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(sf0, qf[d], k0, sf0);
+            simdgroup_multiply_accumulate(sf1, qf[d], k1, sf1);
+            simdgroup_multiply_accumulate(sf2, qf[d], k2, sf2);
+            simdgroup_multiply_accumulate(sf3, qf[d], k3, sf3);
+        }
+        simdgroup_store(sf0, sp[sg], BK);
+        simdgroup_store(sf1, sp[sg] + 8, BK);
+        simdgroup_store(sf2, sp[sg] + 16, BK);
+        simdgroup_store(sf3, sp[sg] + 24, BK);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float sv[8];
+        float mx = -INFINITY;
+        for (int c = 0; c < 8; ++c) {
+            const int t = t0 + my_c + c;
+            float s = srow[c];
+            if (softcap > 0.0f) s = softcap * tanh(s / softcap);
+            const bool vis = my_live && t < t0 + nk && t <= my_p && t >= my_ts;
+            sv[c] = vis ? s : -INFINITY;
+            mx = fmax(mx, sv[c]);
+        }
+        mx = fmax(mx, simd_shuffle_xor(mx, (ushort)1));
+        mx = fmax(mx, simd_shuffle_xor(mx, (ushort)2));
+        const float m_new = fmax(m, mx);
+        float resc = 1.0f;
+        float ps = 0.0f;
+        if (m_new != -INFINITY) {
+            resc = exp(m - m_new);  // m = -inf: 0 (O and l are still 0)
+            for (int c = 0; c < 8; ++c) {
+                sv[c] = exp(sv[c] - m_new);  // masked: exp(-inf) = 0
+                ps += sv[c];
+            }
+        } else {
+            for (int c = 0; c < 8; ++c) sv[c] = 0.0f;
+        }
+        ps += simd_shuffle_xor(ps, (ushort)1);
+        ps += simd_shuffle_xor(ps, (ushort)2);
+        l = l * resc + ps;
+        m = m_new;
+        for (int c = 0; c < 8; ++c) srow[c] = sv[c];
+        if (((int)lane & 3) == 0) dg[sg][my_row * 9] = resc;
+        const bool any_resc = simd_any(resc != 1.0f);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (any_resc) {
+            simdgroup_float8x8 df;
+            simdgroup_load(df, dg[sg], 8);
+            for (int d = 0; d < ND; ++d) {
+                simdgroup_float8x8 t;
+                simdgroup_multiply(t, df, of[d]);
+                of[d] = t;
+            }
+        }
+        for (int j = 0; j < BK / 8; ++j) {
+            simdgroup_float8x8 pf;
+            simdgroup_load(pf, sp[sg] + j * 8, BK);
+            for (int d = 0; d < ND; ++d) {
+                simdgroup_half8x8 vf;
+                simdgroup_load(vf, vt + j * 8 * KS + d * 8, KS);
+                simdgroup_multiply_accumulate(of[d], pf, vf, of[d]);
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);  // the last rescale is read
+    if (((int)lane & 3) == 0) dg[sg][my_row * 9] = l > 0.0f ? 1.0f / l : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        simdgroup_float8x8 df;
+        simdgroup_load(df, dg[sg], 8);
+        for (int d = 0; d < ND; ++d) {
+            simdgroup_float8x8 t;
+            simdgroup_multiply(t, df, of[d]);
+            of[d] = t;
+        }
+    }
+    for (int b = 0; b < NSG / 4; ++b) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the tiles / last batch are read
+        if ((int)sg / 4 == b)
+            for (int d = 0; d < ND; ++d)
+                simdgroup_store(of[d], stg + ((int)sg % 4) * 8 * FS + d * 8, FS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < 32 * D4; i += NT) {
+            const int r = 32 * b + i / D4;
+            if (r >= rows) continue;
+            const int c4 = i % D4;
+            const long row = (long)(q0 + r / hb) * n_heads + h0 + r % hb;
+            ((device float4 *)(out + row * D))[c4] =
+                *(threadgroup float4 *)(stg + (r - 32 * b) * FS + c4 * 4);
+        }
+    }
+}
+template [[host_name("rsl_mlx_flash_prefill_r64_h_d128")]] kernel void
+rsl_mlx_flash_prefill_r64<128>(device const float *, device const half *,
     device const half *, device float *, constant int &, constant int &, constant int &,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint, uint, uint);

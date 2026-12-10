@@ -267,6 +267,12 @@ int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
                                    int n_heads, int n_kv_heads, int head_dim,
                                    int max_ctx, int kv_len_base, int n_new,
                                   int window, float softcap);
+/* The same over f16 K / V caches (IEEE halves, the unified f16 host slabs). */
+int rsl_mlx_flash_attn_prefill_f16kv(rsl_mlx_stream *s, const float *q,
+                                     const void *k, const void *v, float *out,
+                                     int n_heads, int n_kv_heads, int head_dim,
+                                     int max_ctx, int kv_len_base, int n_new,
+                                     int window, float softcap);
 
 /* Quantized-KV FlashAttention: F32 Q / F32 out, packed K/V dequantized on
  * the fly (byte-exact ports of the CPU reference kernels). Same shapes as

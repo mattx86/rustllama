@@ -1712,15 +1712,26 @@ static float mlx_h2f(uint16_t h) {
     return f;
 }
 
+// A tiled flash prefill launch: its threads (0 = not tiled) and rows (head x position) a
+// threadgroup.
+struct MlxFlashTile {
+    int threads = 0;
+    int rows = 0;
+};
+
 // The causal flash prefill's pipeline: a tiled kernel (16-byte-aligned operands;
-// RUSTLLAMA_MLX_PREFILL_TILED=0 off) where it builds and takes its threads (`*tiled`, the
-// thread count) — head width 64 rsl_mlx_flash_prefill_tiled_* (128 threads), 128 the
-// pair-split rsl_mlx_flash_prefill_pair_* (256; RUSTLLAMA_MLX_PREFILL_PAIR=0 the 128-thread
-// tiled one), 256 the quad-split rsl_mlx_flash_prefill_quad_* (256) — else the
-// simdgroup-a-(head, query) kernel. `kvh`: the K / V caches are f16.
+// RUSTLLAMA_MLX_PREFILL_TILED=0 off) where it builds and takes its threads (`*tiled`) — head
+// width 64 rsl_mlx_flash_prefill_tiled_* (128 threads, 32 rows), 128 the pair-split
+// rsl_mlx_flash_prefill_pair_* (256, 32; RUSTLLAMA_MLX_PREFILL_PAIR=0 the 128-thread tiled
+// one), 256 the quad-split rsl_mlx_flash_prefill_quad_* (256, 16) — else the
+// simdgroup-a-(head, query) kernel. `kvh`: the K / V caches are f16. Over f16 caches at width
+// 128 a call of at least 96 new rows a head — or 32 after 512 positions, where every row's
+// keys are many — takes the 64-row rsl_mlx_flash_prefill_r64_h_d128 (256 threads;
+// RUSTLLAMA_MLX_PREFILL_ROWS64=0 the pair kernel): below that its fewer threadgroups lose.
 static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int head_dim,
-                                                         bool aligned, int *tiled,
-                                                         bool kvh = false) {
+                                                         bool aligned, MlxFlashTile *tiled,
+                                                         bool kvh = false, int n_new = 0,
+                                                         int kv_len_base = 0) {
     static const bool tiled_off = [] {
         const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_TILED");
         return e != nullptr && e[0] == '0';
@@ -1729,14 +1740,26 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
         const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_PAIR");
         return e != nullptr && e[0] == '0';
     }();
-    *tiled = 0;
+    static const bool r64_off = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_ROWS64");
+        return e != nullptr && e[0] == '0';
+    }();
+    *tiled = MlxFlashTile{};
+    if (!tiled_off && !r64_off && aligned && kvh && head_dim == 128
+        && (n_new >= 96 || (n_new >= 32 && kv_len_base >= 512))) {
+        id<MTLComputePipelineState> p = mlx_pipeline(dev, @"rsl_mlx_flash_prefill_r64_h_d128");
+        if (p != nil && p.maxTotalThreadsPerThreadgroup >= 256) {
+            *tiled = MlxFlashTile{256, 64};
+            return p;
+        }
+    }
     if (!tiled_off && aligned && ((head_dim == 128 && !pair_off) || head_dim == 256)) {
         id<MTLComputePipelineState> p = mlx_pipeline(
             dev, mlx_kvn(head_dim == 128 ? @"rsl_mlx_flash_prefill_pair_f32_d128"
                                          : @"rsl_mlx_flash_prefill_quad_f32_d256",
                          kvh));
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 256) {
-            *tiled = 256;
+            *tiled = MlxFlashTile{256, head_dim == 256 ? 16 : 32};
             return p;
         }
     }
@@ -1746,7 +1769,7 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
                                         : @"rsl_mlx_flash_prefill_tiled_f32_d128",
                          kvh));
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) {
-            *tiled = 128;
+            *tiled = MlxFlashTile{128, 32};
             return p;
         }
     }
@@ -1754,14 +1777,14 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
 }
 
 // Encode the causal flash prefill of `pso` (from mlx_flash_prefill_pso): q / out [n_new]
-// [n_heads][head_dim], K / V the f32 caches [n_kv][max_ctx][head_dim]. A tiled threadgroup
-// (`tiled` its thread count, 0 = not tiled) is 32 rows (16 at head width 256) = hb heads of
-// one kv group x rows / hb positions (hb = the group size up to 8, else 1).
+// [n_heads][head_dim], K / V the caches [n_kv][max_ctx][head_dim]. A tiled threadgroup is
+// `tiled.rows` rows = hb heads of one kv group x rows / hb positions (hb = the group size up
+// to 8, else 1).
 static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
-    id<MTLComputePipelineState> pso, int tiled, id<MTLBuffer> bq, size_t oq, id<MTLBuffer> bk,
-    size_t ok, id<MTLBuffer> bv, size_t ov, id<MTLBuffer> bo, size_t oo, int n_heads,
-    int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new, int window,
-    float softcap) {
+    id<MTLComputePipelineState> pso, MlxFlashTile tiled, id<MTLBuffer> bq, size_t oq,
+    id<MTLBuffer> bk, size_t ok, id<MTLBuffer> bv, size_t ov, id<MTLBuffer> bo, size_t oo,
+    int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new,
+    int window, float softcap) {
     const int nh = n_heads, nkv = n_kv_heads, hd = head_dim, mc = max_ctx, kb = kv_len_base;
     const int nn = n_new, win = window;
     const float sc = softcap;
@@ -1772,10 +1795,10 @@ static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:bo offset:oo atIndex:3];
     [enc setBytes:&nh length:sizeof(int) atIndex:4];
     [enc setBytes:&nkv length:sizeof(int) atIndex:5];
-    if (tiled) {
+    if (tiled.threads) {
         const int gqa = n_heads / n_kv_heads;
         const int hbv = gqa <= 8 ? gqa : 1;
-        const int per = (head_dim == 256 ? 16 : 32) / hbv;
+        const int per = tiled.rows / hbv;
         [enc setBytes:&mc length:sizeof(int) atIndex:6];
         [enc setBytes:&kb length:sizeof(int) atIndex:7];
         [enc setBytes:&nn length:sizeof(int) atIndex:8];
@@ -1784,7 +1807,7 @@ static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
         [enc setBytes:&hbv length:sizeof(int) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n_kv_heads * (gqa / hbv)),
                                               (NSUInteger)((n_new + per - 1) / per), 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)tiled, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)tiled.threads, 1, 1)];
         return;
     }
     [enc setBytes:&hd length:sizeof(int) atIndex:6];
@@ -1798,11 +1821,11 @@ static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
 }
 #endif
 
-// `window` / `softcap` as above; see the CPU `gqa_attention_flash_prefill_capped_windowed`.
-extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
-    const float *k, const float *v, float *out, int n_heads, int n_kv_heads,
-    int head_dim, int max_ctx, int kv_len_base, int n_new, int window, float softcap) {
 #if RSL_MLX_HAVE_METAL
+// The standalone flash prefill over f32 (`kvh` false) or f16 K / V caches.
+static int mlx_flash_attn_prefill_call(rsl_mlx_stream *s, const float *q, const void *k,
+    const void *v, float *out, int n_heads, int n_kv_heads, int head_dim, int max_ctx,
+    int kv_len_base, int n_new, int window, float softcap, bool kvh) {
     if (!s || !q || !k || !v || !out) return -1;
     if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0 || n_new <= 0) return -1;
     if ((n_heads % n_kv_heads) != 0 || head_dim > 256) return -1;
@@ -1814,9 +1837,10 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
     id<MTLBuffer> bo = mlx_resolve(out, &oo);
     if (bq == nil || bk == nil || bv == nil || bo == nil) { g_rsl_mlx_errors++; return -1; }
     @autoreleasepool {
-        int tiled = 0;
+        MlxFlashTile tiled;
         id<MTLComputePipelineState> pso =
-            mlx_flash_prefill_pso(s->device, head_dim, ((oq | ok | ov | oo) & 15) == 0, &tiled);
+            mlx_flash_prefill_pso(s->device, head_dim, ((oq | ok | ov | oo) & 15) == 0, &tiled,
+                                  kvh, n_new, kv_len_base);
         if (pso == nil) return -1;  // error already latched
         id<MTLCommandBuffer> cb = [s->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1829,6 +1853,28 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
         if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return -1; }
         return 0;
     }
+}
+#endif
+
+// The same over f16 K / V caches (the unified f16 host slabs: `k` / `v` IEEE halves).
+extern "C" int rsl_mlx_flash_attn_prefill_f16kv(rsl_mlx_stream *s, const float *q,
+    const void *k, const void *v, float *out, int n_heads, int n_kv_heads,
+    int head_dim, int max_ctx, int kv_len_base, int n_new, int window, float softcap) {
+#if RSL_MLX_HAVE_METAL
+    return mlx_flash_attn_prefill_call(s, q, k, v, out, n_heads, n_kv_heads, head_dim, max_ctx,
+                                       kv_len_base, n_new, window, softcap, true);
+#else
+    (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new;(void)window;(void)softcap; RSL_MLX_STUB_KERNEL
+#endif
+}
+
+// `window` / `softcap` as above; see the CPU `gqa_attention_flash_prefill_capped_windowed`.
+extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
+    const float *k, const float *v, float *out, int n_heads, int n_kv_heads,
+    int head_dim, int max_ctx, int kv_len_base, int n_new, int window, float softcap) {
+#if RSL_MLX_HAVE_METAL
+    return mlx_flash_attn_prefill_call(s, q, k, v, out, n_heads, n_kv_heads, head_dim, max_ctx,
+                                       kv_len_base, n_new, window, softcap, false);
 #else
     (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new;(void)window;(void)softcap; RSL_MLX_STUB_KERNEL
 #endif
@@ -4534,9 +4580,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
         id<MTLComputePipelineState> pso_nadd =
             sandwich ? mlx_pipeline(dev, @"rsl_mlx_norm_add_rmsnorm_v4_f32_kernel") : nil;
         id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel");
-        int tiled = 0;
+        MlxFlashTile tiled;
         id<MTLComputePipelineState> pso_flash = mlx_flash_prefill_pso(
-            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled, kvh);
+            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled, kvh,
+            n_new, kv_len_base);
         if (pso_rms4 == nil || pso_add4 == nil || pso_post == nil || pso_silu == nil
             || (sandwich && pso_nadd == nil)
             || pso_add == nil || pso_flash == nil) {
@@ -6222,10 +6269,11 @@ extern "C" int rsl_mlx_hyb_attn(rsl_mlx_stream *s, const float *q, const unsigne
         // widths 64 / 128 / 256). The kernel below, a lane a key, ran a 512-row layer of
         // Qwen3.5-4B (width 256, 16 q / 4 kv heads) in 9.4 ms; the quad-split kernel 1.4.
         if (n > 1 && s->hyb_enc != nil && (hd == 64 || hd == 128 || hd == 256)) {
-            int tiled = 0;
+            MlxFlashTile tiled;
             const bool al = ((bq_o | bo_o) % 16) == 0 && ((bkm_o | bvm_o) % 8) == 0;
-            id<MTLComputePipelineState> pso = mlx_flash_prefill_pso(s->device, hd, al, &tiled, true);
-            if (pso != nil && tiled > 0) {
+            id<MTLComputePipelineState> pso =
+                mlx_flash_prefill_pso(s->device, hd, al, &tiled, true, n, pos0);
+            if (pso != nil && tiled.threads > 0) {
                 mlxh_bar(s);
                 mlx_encode_flash_prefill_f32(s->hyb_enc, pso, tiled, bq, bq_o, bkm, bkm_o, bvm,
                                              bvm_o, bo, bo_o, nh, nkv, hd, cap, pos0, n, 0,
