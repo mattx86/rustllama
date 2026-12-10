@@ -869,10 +869,38 @@ pub fn mlx_routed_args(
     d_ff: usize,
     top_k: usize,
 ) -> Option<crate::accel::DevMoeRouted<'_>> {
+    if !crate::accel::mlx_moe_route_enabled() {
+        return None;
+    }
+    routed_args(block, d_model, d_ff, top_k)
+}
+
+/// A MoE layer's PREFILL routed and sorted on the Metal device
+/// ([`crate::accel::try_moe_prefill_routed_mlx`]), on the same conditions as the decode's
+/// ([`mlx_routed_args`]) under its own verdict, and not with the shared expert switched off
+/// for debugging (the device would still run it). `None`: the host routes the chunk.
+pub fn mlx_prefill_routed_args(
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+) -> Option<crate::accel::DevMoeRouted<'_>> {
+    if !crate::accel::mlx_moe_prefill_route_enabled() || no_shared_expert() {
+        return None;
+    }
+    routed_args(block, d_model, d_ff, top_k)
+}
+
+/// [`mlx_routed_args`] / [`mlx_prefill_routed_args`] past their gates.
+fn routed_args(
+    block: &LlamaMoeBlockWeights,
+    d_model: usize,
+    d_ff: usize,
+    top_k: usize,
+) -> Option<crate::accel::DevMoeRouted<'_>> {
     let spec = &block.router_spec;
     let grouped = spec.n_group > 1 && spec.topk_group >= 1 && spec.topk_group < spec.n_group;
-    if !crate::accel::mlx_moe_route_enabled()
-        || grouped
+    if grouped
         || crate::accel::multi_gpu_mode_is_expert()
         || crate::accel::moe_spill_enabled()
         || crate::accel::moe_host_picks_needed()

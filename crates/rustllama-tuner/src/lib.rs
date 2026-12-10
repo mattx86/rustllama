@@ -465,6 +465,14 @@ pub const VERDICT_MOE_DEV_ROUTE_MLX: &str = "moe:dev_route_mlx";
 /// of the same name. `accel::mlx_moe_prefill_enabled` reads it (fail-closed).
 pub const VERDICT_MOE_DEV_PREFILL_MLX: &str = "moe:dev_prefill_mlx";
 
+/// The Metal MoE PREFILL ROUTED ON THE DEVICE (`rsl_mlx_moe_prefill_routed_f32`: the
+/// router's logits, picks and weights for every token, the sort by expert into the grouped
+/// GEMMs' padded runs and tile records, the indirect grouped expert GEMMs, the shared expert
+/// and the combine — no host round trip a layer) — CORRECTNESS, banked by `tune
+/// --validate-kernels` from the `doctor --metal-parity` probe of the same name.
+/// `accel::mlx_moe_prefill_route_enabled` reads it (fail-closed).
+pub const VERDICT_MOE_DEV_PREFILL_ROUTE_MLX: &str = "moe:dev_prefill_route_mlx";
+
 /// The same block's PERF verdict: `tune --dev-prefill` on a SYCL GPU, set where the
 /// block's prefill beat the host prefill path by the clear-win margin. The dispatch
 /// (`accel::sycl_prefill_block_enabled`) needs both.

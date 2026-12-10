@@ -17047,9 +17047,27 @@ fn mlx_routed_resolve(
     m: &DevMoeRouted<'_>,
     d_model: usize,
 ) -> Option<mk::MoeRoutedDev> {
+    if !mlx_moe_route_enabled() {
+        return None;
+    }
+    let dev = mlx_routed_dev(m, d_model)?;
+    // SAFETY: a dry run — checks only, nothing encoded; every pointer is a live device
+    // buffer (the cache's uploads, or wraps of the mapped file) in the format and shape the
+    // checks in `mlx_routed_dev` established.
+    matches!(
+        unsafe { mk::moe_ffn_routed_f32(stream, &dev, m.sel_bias, true) },
+        Ok(true)
+    )
+    .then_some(dev)
+}
+
+/// A MoE layer's device pointers for the device-routed Metal paths (decode:
+/// [`mlx_routed_resolve`]; prefill: [`try_moe_prefill_routed_mlx`]) — the stacked experts
+/// bound in place in their mapped file, the router / shared expert through the matvec cache.
+/// `None` = a format, shape or layout they do not take.
+fn mlx_routed_dev(m: &DevMoeRouted<'_>, d_model: usize) -> Option<mk::MoeRoutedDev> {
     let n = m.gate.len();
-    if !mlx_moe_route_enabled()
-        || n == 0
+    if n == 0
         || n > mk::MOE_ROUTE_MAX_EXPERTS
         || m.up.len() != n
         || m.down.len() != n
@@ -17144,14 +17162,7 @@ fn mlx_routed_resolve(
         shared_gate_f16,
         gelu: false,
     };
-    // SAFETY: a dry run — checks only, nothing encoded; every pointer is a live device
-    // buffer (the cache's uploads, or wraps of the mapped file) in the format and shape the
-    // checks above established.
-    matches!(
-        unsafe { mk::moe_ffn_routed_f32(stream, &dev, m.sel_bias, true) },
-        Ok(true)
-    )
-    .then_some(dev)
+    Some(dev)
 }
 
 /// The block format codes of a set of experts' gate / up and down where the Metal MoE FFN
@@ -17973,6 +17984,89 @@ pub fn try_moe_prefill_mlx(
                  sorted by expert in one command buffer after the attention-only prefill \
                  block, the residual kept on the device (verdict moe:dev_prefill_mlx) (logged \
                  once)"
+            );
+        });
+    }
+    ran
+}
+
+/// Whether a MoE layer's prefill may be ROUTED AND SORTED on the Metal device
+/// ([`try_moe_prefill_routed_mlx`]): the `moe:dev_prefill_route_mlx` parity verdict
+/// (fail-closed), `RUSTLLAMA_MLX_MOE_PREFILL_ROUTE=0|1` overriding — and only where the device
+/// MoE prefill itself runs ([`mlx_moe_prefill_enabled`]).
+pub fn mlx_moe_prefill_route_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        verdict_gate(
+            "RUSTLLAMA_MLX_MOE_PREFILL_ROUTE",
+            rustllama_tuner::VERDICT_MOE_DEV_PREFILL_ROUTE_MLX,
+        )
+    }) && mlx_moe_prefill_enabled()
+}
+
+/// A MoE layer's FFN over an `n_tok`-token prefill chunk ROUTED ON THE METAL DEVICE, after an
+/// attention-only [`try_prefill_block_mlx_f32`] call kept the residual and the FFN input
+/// there: the router, the sort by expert and the tile table are GPU kernels, so the layer
+/// needs nothing from the host — no FFN-input read-back (a wait for the attention), no CPU
+/// routing or sort, no table upload — and its command buffer is deferred like the chained
+/// prefill blocks'. The experts run as [`try_moe_prefill_mlx`]'s grouped path runs them.
+/// `m`: [`crate::moe::mlx_routed_args`]'s layer (no host picks needed, plain top-k). `false`
+/// = nothing ran (the residual and the FFN input intact) — unless the GPU failed (logged),
+/// which loses the residual.
+pub fn try_moe_prefill_routed_mlx(m: &DevMoeRouted<'_>, d_model: usize, n_tok: usize) -> bool {
+    if n_tok == 0 || !mlx_moe_prefill_route_enabled() || !mlx_active() {
+        return false;
+    }
+    let Some(dev) = mlx_routed_dev(m, d_model) else {
+        return false;
+    };
+    let bias = match m.sel_bias {
+        Some(b) => {
+            let Some(mut cache) = mlx_cache().and_then(|c| c.lock().ok()) else {
+                return false;
+            };
+            // SAFETY: an f32 slice viewed as its bytes (no padding; u8 has no alignment).
+            let bytes = unsafe {
+                std::slice::from_raw_parts(b.as_ptr() as *const u8, std::mem::size_of_val(b))
+            };
+            match cache.weight_device_ptr(b.as_ptr() as usize, bytes) {
+                Some(p) => p,
+                None => return false,
+            }
+        }
+        None => std::ptr::null(),
+    };
+    let ran = MLX_ATTN.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(ctx) = slot.as_ref() else {
+            return false;
+        };
+        // SAFETY: the pointers are the matvec cache's uploads (router, bias, shared expert)
+        // and its no-copy wraps of the mapped stacked expert tensors (`m.gate.len()` experts
+        // at the strides `mlx_stacked_span` measured), in the formats and shapes
+        // `mlx_routed_dev` checked, alive until the cache clears (a model unload); the
+        // stream is this thread's context's, whose attention-only block left the residual
+        // and the FFN input; the command buffer reads only device buffers.
+        match unsafe { mk::moe_prefill_routed_f32(&ctx.stream, &dev, bias, n_tok, false) } {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(
+                    "Metal routed MoE prefill failed ({e}); the layer's residual on the device \
+                     is lost"
+                );
+                false
+            }
+        }
+    });
+    if ran {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "Metal MoE PREFILL ROUTED ON THE DEVICE — a MoE layer's router, sort by expert \
+                 and experts run on the GPU with no host round trip (verdict \
+                 moe:dev_prefill_route_mlx) (logged once)"
             );
         });
     }

@@ -156,6 +156,7 @@ EXPORTS
     rsl_mlx_prefill_settle
     rsl_mlx_moe_ffn_f32
     rsl_mlx_moe_prefill_f32
+    rsl_mlx_moe_prefill_routed_f32
     rsl_mlx_decode_block_next_moe
     rsl_mlx_decode_block_fetch_ffn_in
     rsl_mlx_moe_ffn_routed_f32

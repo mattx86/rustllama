@@ -1821,6 +1821,26 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   kernels, residual vs the CPU reference; the decline's fetch bit-exact). Granite 3.1
   3B-A800M on the M4, decode at depth 512: 59.0 -> 99.1 tok/s (llama.cpp 122.7), greedy text
   identical device- vs host-routed.
+  `RUSTLLAMA_MLX_MOE_PREFILL_ROUTE=0|1` — the PREFILL's router and sort on the device, off /
+  forced (default: the `moe:dev_prefill_route_mlx` verdict and the device MoE prefill's own
+  gate; fail-closed; the decode router's conditions — no host picks, plain top-k — and not
+  under the no-shared-expert debug knob). The host-routed prefill read the attention-only
+  block's FFN input back (a wait for the attention), routed and sorted the chunk on the CPU and
+  copied the tables in, the GPU idle, every layer. `rsl_mlx_moe_prefill_routed_f32` runs it all
+  as GPU kernels: the router logits (`rsl_mlx_moe_route_logits_kernel`: 8 tokens a
+  threadgroup, their rows staged 256 columns at a time, each router row read once for the 8),
+  the picks (`rsl_mlx_moe_route_pick_rows_kernel`, a simdgroup a token through
+  `rsl_route_pick` — the decode router's selection code, shared), the sort's plan (one
+  threadgroup: counts, padded starts, the tile records of each width in a fixed region, the
+  INDIRECT dispatch arguments) and scatter (a simdgroup an expert, its picks in order by
+  prefix sums, its pads a copy of its last row), then the grouped GEMMs as
+  `dispatchThreadgroupsWithIndirectBuffer` — the grid read off the GPU's own table — the
+  shared expert, the activation and the combine. No host write, so no wait: the command buffer
+  is deferred like the chained prefill blocks'. Graded by `probe_moe_prefill_route_mlx` (40
+  experts, softmax / sigmoid + bias / unnormalized, f16 routers, 24 / 100 / 300 tokens; vs an
+  f64 CPU routing, near-ties left out; with and without the FFN input read back first,
+  bit-identical). Granite 3.1 3B-A800M on the M4, pp512 385 -> 349 ms (llama.cpp 330); greedy
+  text the same on and off, a 647-token prompt included.
 - `RUSTLLAMA_MLX_NOCOPY=0` — copy every weight into a Metal buffer of its own again (default:
   a weight inside a GGUF mapping is WRAPPED, `newBufferWithBytesNoCopy` over the page-aligned
   span of the mapping that holds it — `rsl_mlx_wrap_host`, `rustllama_gguf::mapping_containing`

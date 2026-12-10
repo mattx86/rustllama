@@ -514,6 +514,22 @@ int rsl_mlx_moe_prefill_f32(rsl_mlx_stream *s, int n_tok, int d_model, int d_ff,
                             unsigned long long stride_gu, unsigned long long stride_d,
                             const int *g_exp, int n_exp);
 
+/* A MoE layer's prefill FFN with the ROUTER AND THE SORT ON THE DEVICE, after an
+ * attention-only prefill block kept the residual and the FFN input: the router logits, picks
+ * and weights (the decode router's semantics), the rows sorted by expert into padded runs
+ * and the grouped GEMMs' tile records (indirect dispatches), the experts, the shared expert
+ * (gated by sigmoid(w_shgate . x) where given), one combine into the residual. No host write,
+ * no wait: committed and deferred. Router rows / sel_bias / weights: DEVICE pointers; the
+ * routed experts STACKED (expert e at wg + e * stride_gu, ...). dry_run: check only. 1 =
+ * committed / ok, 0 = declined (nothing encoded), -1 = the GPU failed. */
+int rsl_mlx_moe_prefill_routed_f32(
+    rsl_mlx_stream *s, int n_tok, int d_model, int n_exp, int top_k, const void *w_router,
+    int router_f16, const void *sel_bias, int gating_sigmoid, int norm_topk, float w_scale,
+    int d_ff, const void *wg, const void *wu, int kgu, unsigned long long stride_gu,
+    const void *wd, int kd, unsigned long long stride_d, int sh_d_ff, const void *wg_s,
+    const void *wu_s, int kgu_s, const void *wd_s, int kd_s, const void *w_shgate,
+    int shgate_f16, int act, int dry_run);
+
 /* Consume + reset this thread's kernel error latch (mirrors the CUDA/SYCL
  * crates' per-thread error tracking so the Rust wrapper can fall back to
  * CPU on a kernel failure). Returns the count since the last consume. */

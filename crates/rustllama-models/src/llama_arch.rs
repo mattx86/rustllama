@@ -19918,6 +19918,21 @@ impl LlamaModel {
                     DevMoe::Sycl => hidden_on_sycl = true,
                     DevMoe::Mlx => hidden_on_mlx = true,
                 }
+                // Metal: the router and the sort on the device too where nothing needs the
+                // picks on the host — no FFN-input read-back (a wait for the attention), no
+                // host routing; the layer's command buffers follow each other on the queue.
+                if matches!(dev, DevMoe::Mlx) {
+                    if let Some(m) = crate::moe::mlx_prefill_routed_args(
+                        mb,
+                        d,
+                        d_ff,
+                        moe.n_experts_used as usize,
+                    ) {
+                        if crate::accel::try_moe_prefill_routed_mlx(&m, d, n_new) {
+                            break 'dev_moe true;
+                        }
+                    }
+                }
                 h_norm.resize(n_new * d, 0.0);
                 let have_in = match dev {
                     DevMoe::Sycl => crate::accel::fetch_prefill_ffn_in_sycl(&mut h_norm),

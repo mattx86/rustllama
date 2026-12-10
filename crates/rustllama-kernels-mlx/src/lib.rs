@@ -1251,6 +1251,40 @@ extern "C" {
         dry_run: c_int,
     ) -> c_int;
 
+    // The device-routed MoE prefill FFN (see `moe_prefill_routed_f32`).
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_moe_prefill_routed_f32(
+        s: *mut RslMlxStreamRaw,
+        n_tok: c_int,
+        d_model: c_int,
+        n_exp: c_int,
+        top_k: c_int,
+        w_router: *const c_void,
+        router_f16: c_int,
+        sel_bias: *const c_void,
+        gating_sigmoid: c_int,
+        norm_topk: c_int,
+        w_scale: f32,
+        d_ff: c_int,
+        wg: *const c_void,
+        wu: *const c_void,
+        kgu: c_int,
+        stride_gu: u64,
+        wd: *const c_void,
+        kd: c_int,
+        stride_d: u64,
+        sh_d_ff: c_int,
+        wg_s: *const c_void,
+        wu_s: *const c_void,
+        kgu_s: c_int,
+        wd_s: *const c_void,
+        kd_s: c_int,
+        w_shgate: *const c_void,
+        shgate_f16: c_int,
+        act: c_int,
+        dry_run: c_int,
+    ) -> c_int;
+
     // The device-resident PREFILL block (see `prefill_block_f32`).
     #[allow(clippy::too_many_arguments)]
     fn rsl_mlx_prefill_block_f32(
@@ -4126,6 +4160,85 @@ pub unsafe fn moe_ffn_routed_f32(
     }
     if errs != 0 {
         return Err(MlxError::Kernel(errs));
+    }
+    Ok(false)
+}
+
+/// A MoE layer's PREFILL FFN ROUTED AND SORTED ON THE DEVICE, after an attention-only
+/// [`prefill_block_f32`] call (`d_ff` 0) kept the chunk's residual and FFN input on `stream`:
+/// the router's logits, picks and weights for every token (the decode router's semantics,
+/// [`moe_ffn_routed_f32`]), the rows sorted by expert on the GPU into the grouped GEMMs'
+/// padded runs and tile records, the experts (indirect grouped launches), the shared expert
+/// and one combine into the residual. Nothing waits: the command buffer is deferred like the
+/// chained prefill blocks' ([`prefill_settle`]). `sel_bias`: a DEVICE f32 vector of `n_exp`
+/// (null = none). `dry_run`: check formats, shapes, pointers and pipelines only. `Ok(true)` =
+/// committed / ok, `Ok(false)` = declined (nothing encoded: the residual intact), `Err` = a
+/// GPU failure (the residual is lost) or a decline on an error.
+///
+/// # Safety
+///
+/// No other thread may use `stream`; every pointer in `m` (and `sel_bias`) is a live device
+/// buffer of this stream's device holding the format and shape it claims (all `n_exp`
+/// experts at their strides).
+pub unsafe fn moe_prefill_routed_f32(
+    stream: &MlxStream,
+    m: &MoeRoutedDev,
+    sel_bias: *const c_void,
+    n_tok: usize,
+    dry_run: bool,
+) -> Result<bool, MlxError> {
+    if m.n_exp > MOE_ROUTE_MAX_EXPERTS || m.top_k > MOE_ROUTE_MAX_TOPK || n_tok == 0 {
+        return Ok(false);
+    }
+    let null = core::ptr::null();
+    let (sff, sg, su, skgu, sd, skd) = match m.shared {
+        Some(s) => (
+            s.d_ff as c_int,
+            s.gate,
+            s.up,
+            s.code_gu,
+            s.down,
+            s.code_down,
+        ),
+        None => (0, null, null, 0, null, 0),
+    };
+    let r = rsl_mlx_moe_prefill_routed_f32(
+        stream.raw(),
+        n_tok as c_int,
+        m.d_model as c_int,
+        m.n_exp as c_int,
+        m.top_k as c_int,
+        m.router,
+        m.router_f16 as c_int,
+        sel_bias,
+        m.sigmoid as c_int,
+        m.norm_topk as c_int,
+        m.scale,
+        m.d_ff as c_int,
+        m.gate,
+        m.up,
+        m.code_gu,
+        m.stride_gu,
+        m.down,
+        m.code_down,
+        m.stride_down,
+        sff,
+        sg,
+        su,
+        skgu,
+        sd,
+        skd,
+        m.shared_gate,
+        m.shared_gate_f16 as c_int,
+        m.gelu as c_int,
+        dry_run as c_int,
+    );
+    let errs = rsl_mlx_consume_error_count();
+    if r == 1 {
+        return Ok(true);
+    }
+    if r < 0 || errs != 0 {
+        return Err(MlxError::Kernel(errs.max(1)));
     }
     Ok(false)
 }
