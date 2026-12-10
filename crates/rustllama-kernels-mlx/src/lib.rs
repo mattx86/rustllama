@@ -985,6 +985,22 @@ extern "C" {
         window: c_int,
         softcap: f32,
     ) -> c_int;
+    fn rsl_mlx_flash_decode_split(
+        s: *mut RslMlxStreamRaw,
+        q: *const f32,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        kv_len: c_int,
+        window: c_int,
+        softcap: f32,
+        kvh: c_int,
+        sets: c_int,
+    ) -> c_int;
 
     // Quantized-KV flash attention (F32 Q/out, packed K/V dequantized on the
     // fly). K/V are packed-byte device pointers.
@@ -3267,6 +3283,54 @@ pub unsafe fn flash_attn_prefill_f16kv(
         n_new as c_int,
         window as c_int,
         softcap,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(MlxError::Kernel(rc))
+    }
+}
+
+/// The decode blocks' attention as one call: the split-KV flash decode (+ its combine) over
+/// `k` / `v` `[n_kv_heads][max_ctx][head_dim]`, f32 or (`kv_f16`) IEEE halves. `sets`:
+/// `Some(false)` the one-set kernel, `Some(true)` the sets kernel (where its 16-byte loads
+/// are aligned), `None` the default. The parity probe's entry.
+///
+/// SAFETY: `q` / `out` device f32 `[n_heads * head_dim]`, `k` / `v` device buffers of
+/// `n_kv_heads * max_ctx * head_dim` elements on `stream`.
+#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_decode_split(
+    stream: &MlxStream,
+    q: *const f32,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len: usize,
+    window: i32,
+    softcap: f32,
+    kv_f16: bool,
+    sets: Option<bool>,
+) -> Result<(), MlxError> {
+    let rc = rsl_mlx_flash_decode_split(
+        stream.raw(),
+        q,
+        k,
+        v,
+        out,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        kv_len as c_int,
+        window as c_int,
+        softcap,
+        kv_f16 as c_int,
+        sets.map_or(-1, |b| b as c_int),
     );
     if rc == 0 {
         Ok(())

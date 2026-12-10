@@ -1264,6 +1264,215 @@ rsl_mlx_flash_decode_split<8, half>(device const float *, device const half *,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint, uint);
 
+// The same attention with SETS (rsl_mlx_flash_decode_sets_*): a threadgroup is P sets of the
+// group's n_gqa simdgroups (P = threads / (32 n_gqa), the host's pick: up to 8, up to 1024
+// threads), set p taking the split's 32-key tiles p, p + P, ...; at the end the sets' (m, l,
+// acc) are merged in set order through threadgroup memory. The kernel above keeps a
+// simdgroup on one tile at a time, each tile a dependent chain (K loads, scores, max / sum,
+// V loads): with few simdgroups on the GPU, latency bound — and more splits to fill it cost
+// partials and the combine. Here the sets give a threadgroup P tiles in flight, so ~8
+// threadgroups fill an M4 (the host splits a kv head only up to that): eight kv heads need
+// one split and no combine. A key's K row is read 16 bytes a load, a lane's V dims are
+// contiguous (DPL * lane ..: a V row one coalesced read) — the scores are the kernel
+// above's bits, the merge only reorders the sums. M4, 8 kv heads x 128 wide, f16, K / V
+// cycled through 24 layers' copies (cold), split + combine: 16 q heads at 528 keys 33.3 ->
+// 27.8 us, 2048 89.0 -> 79.3, 8192 327 -> 307; 32 q heads 33.9 -> 28.9, 101.3 -> 80.7,
+// 372 -> 313; 16 q / 2 kv heads at 2048 57.9 -> 39.6; 4 q / 1 kv 47.2 -> 24.2.
+template <int DPL, typename KT>
+inline float rsl_fd_kdot(threadgroup const float4 *q4, device const KT *kr);
+template <>
+inline float rsl_fd_kdot<2, half>(threadgroup const float4 *q4, device const half *kr) {
+    float d = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const uint4 w = ((device const uint4 *)kr)[i];
+        d += dot(q4[2 * i], float4(as_type<half4>(w.xy)));
+        d += dot(q4[2 * i + 1], float4(as_type<half4>(w.zw)));
+    }
+    return d;
+}
+template <>
+inline float rsl_fd_kdot<4, half>(threadgroup const float4 *q4, device const half *kr) {
+    float d = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const uint4 w = ((device const uint4 *)kr)[i];
+        d += dot(q4[2 * i], float4(as_type<half4>(w.xy)));
+        d += dot(q4[2 * i + 1], float4(as_type<half4>(w.zw)));
+    }
+    return d;
+}
+template <>
+inline float rsl_fd_kdot<8, half>(threadgroup const float4 *q4, device const half *kr) {
+    float d = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const uint4 w = ((device const uint4 *)kr)[i];
+        d += dot(q4[2 * i], float4(as_type<half4>(w.xy)));
+        d += dot(q4[2 * i + 1], float4(as_type<half4>(w.zw)));
+    }
+    return d;
+}
+template <int DPL>
+inline float rsl_fd_kdot_f(threadgroup const float4 *q4, device const float *kr) {
+    float d = 0.0f;
+    for (int i = 0; i < 8 * DPL; ++i) d += dot(q4[i], ((device const float4 *)kr)[i]);
+    return d;
+}
+template <>
+inline float rsl_fd_kdot<2, float>(threadgroup const float4 *q4, device const float *kr) {
+    return rsl_fd_kdot_f<2>(q4, kr);
+}
+template <>
+inline float rsl_fd_kdot<4, float>(threadgroup const float4 *q4, device const float *kr) {
+    return rsl_fd_kdot_f<4>(q4, kr);
+}
+template <>
+inline float rsl_fd_kdot<8, float>(threadgroup const float4 *q4, device const float *kr) {
+    return rsl_fd_kdot_f<8>(q4, kr);
+}
+// A lane's DPL contiguous V elements (p = the row + DPL * lane).
+template <int DPL, typename KT>
+inline void rsl_fd_vload(device const KT *p, thread float *o) {
+    if (DPL == 2) {
+        const float2 a = float2(*(device const vec<KT, 2> *)p);
+        o[0] = a.x; o[1] = a.y;
+    } else {
+        for (int h = 0; h < DPL / 4; ++h) {
+            const float4 a = float4(((device const vec<KT, 4> *)p)[h]);
+            o[4 * h] = a.x; o[4 * h + 1] = a.y; o[4 * h + 2] = a.z; o[4 * h + 3] = a.w;
+        }
+    }
+}
+
+template <int DPL, typename KT>
+kernel void rsl_mlx_flash_decode_sets(
+    device const float *q    [[buffer(0)]],
+    device const KT    *k    [[buffer(1)]],
+    device const KT    *v    [[buffer(2)]],
+    device       float *out  [[buffer(3)]],
+    device       float *part [[buffer(4)]],
+    constant int &n_heads    [[buffer(5)]],
+    constant int &n_kv_heads [[buffer(6)]],
+    constant int &max_ctx    [[buffer(7)]],
+    constant int &kv_len     [[buffer(8)]],
+    constant int &window     [[buffer(9)]],
+    constant float &softcap  [[buffer(10)]],
+    constant int &chunk      [[buffer(11)]],
+    uint2 tg                 [[threadgroup_position_in_grid]],
+    uint2 ntg                [[threadgroups_per_grid]],
+    uint sg                  [[simdgroup_index_in_threadgroup]],
+    uint nsg                 [[simdgroups_per_threadgroup]],
+    uint lane                [[thread_index_in_simdgroup]])
+{
+    constexpr int D = DPL * 32;
+    // Simdgroups a threadgroup may hold: the merge's (m, l, acc) for each (<= 32 KB in all).
+    constexpr int MAXSG = DPL >= 8 ? 16 : 32;
+    threadgroup float4 qs[8 * D / 4];
+    threadgroup float mg[MAXSG * (D + 2)];
+    const int n_gqa = n_heads / n_kv_heads;
+    const int P = (int)nsg / n_gqa;
+    const int hs = (int)sg % n_gqa;
+    const int set = (int)sg / n_gqa;
+    const int kv_h = (int)tg.x;
+    const int split = (int)tg.y;
+    const int n_splits = (int)ntg.y;
+    const int head = kv_h * n_gqa + hs;
+    const float scale = 1.0f / sqrt((float)D);
+    const int t_lo = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
+    const int lo = t_lo + split * chunk;
+    const int hi = min(kv_len, lo + chunk);
+    threadgroup float *qh = (threadgroup float *)(qs + hs * (D / 4));
+    if (set == 0)
+        for (int i = (int)lane; i < D; i += 32) qh[i] = q[head * D + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float4 *q4 = qs + hs * (D / 4);
+    device const KT *kb = k + (long)kv_h * max_ctx * D;
+    device const KT *vb = v + (long)kv_h * max_ctx * D;
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc[DPL];
+    for (int j = 0; j < DPL; ++j) acc[j] = 0.0f;
+    for (int t0 = lo + 32 * set; t0 < hi; t0 += 32 * P) {
+        const int t = t0 + (int)lane;
+        const bool live = t < hi;
+        float s = -INFINITY;
+        if (live) {
+            s = rsl_fd_kdot<DPL, KT>(q4, kb + (long)t * D) * scale;
+            // Gemma2 attention-logit soft-cap (no-op at softcap == 0).
+            if (softcap > 0.0f) s = softcap * tanh(s / softcap);
+        }
+        // Lane 0's key is always live (t0 < hi), so the tile max is finite.
+        const float m_new = fmax(m, simd_max(s));
+        const float resc = isfinite(m) ? exp(m - m_new) : 0.0f;
+        const float p = live ? exp(s - m_new) : 0.0f;
+        l = l * resc + simd_sum(p);
+        for (int j = 0; j < DPL; ++j) acc[j] *= resc;
+        const int nk = min(32, hi - t0);
+        device const KT *vr = vb + (long)t0 * D + DPL * (int)lane;
+        if (nk == 32) {
+            // U keys' V reads issued together, then their FMAs in key order.
+            constexpr int U = DPL >= 8 ? 4 : 8;
+            for (int j0 = 0; j0 < 32; j0 += U) {
+                float vv[U][DPL];
+                for (int u = 0; u < U; ++u) rsl_fd_vload<DPL, KT>(vr + (j0 + u) * D, vv[u]);
+                for (int u = 0; u < U; ++u) {
+                    const float pj = simd_shuffle(p, (ushort)(j0 + u));
+                    for (int j = 0; j < DPL; ++j) acc[j] += pj * vv[u][j];
+                }
+            }
+        } else {
+            for (int jj = 0; jj < nk; ++jj) {
+                const float pj = simd_shuffle(p, (ushort)jj);
+                float vv[DPL];
+                rsl_fd_vload<DPL, KT>(vr + jj * D, vv);
+                for (int j = 0; j < DPL; ++j) acc[j] += pj * vv[j];
+            }
+        }
+        m = m_new;
+    }
+    if (P > 1) {
+        // Every set's (m, l, acc) to threadgroup memory; set 0 merges them in set order.
+        threadgroup float *me = mg + (int)sg * (D + 2);
+        if (lane == 0) { me[0] = m; me[1] = l; }
+        for (int j = 0; j < DPL; ++j) me[2 + DPL * (int)lane + j] = acc[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (set != 0) return;
+        float M = -INFINITY;
+        for (int s2 = 0; s2 < P; ++s2) M = fmax(M, mg[(s2 * n_gqa + hs) * (D + 2)]);
+        float L = 0.0f;
+        for (int j = 0; j < DPL; ++j) acc[j] = 0.0f;
+        for (int s2 = 0; s2 < P; ++s2) {
+            threadgroup const float *e = mg + (s2 * n_gqa + hs) * (D + 2);
+            const float ms = e[0];
+            const float w = isfinite(ms) ? exp(ms - M) : 0.0f;
+            L += e[1] * w;
+            for (int j = 0; j < DPL; ++j) acc[j] += e[2 + DPL * (int)lane + j] * w;
+        }
+        m = M;
+        l = L;
+    }
+    if (n_splits == 1) {
+        const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
+        for (int j = 0; j < DPL; ++j) out[head * D + DPL * (int)lane + j] = acc[j] * inv_l;
+    } else {
+        device float *pp = part + ((long)head * n_splits + split) * (D + 2);
+        if (lane == 0) {
+            pp[0] = m;
+            pp[1] = l;
+        }
+        for (int j = 0; j < DPL; ++j) pp[2 + DPL * (int)lane + j] = acc[j];
+    }
+}
+#define RSL_FD_SETS(NAME, DPL, KT)                                                       \
+template [[host_name(NAME)]] kernel void rsl_mlx_flash_decode_sets<DPL, KT>(            \
+    device const float *, device const KT *, device const KT *, device float *,         \
+    device float *, constant int &, constant int &, constant int &, constant int &,      \
+    constant int &, constant float &, constant int &, uint2, uint2, uint, uint, uint);
+RSL_FD_SETS("rsl_mlx_flash_decode_sets_f32_d64", 2, float)
+RSL_FD_SETS("rsl_mlx_flash_decode_sets_f32_d128", 4, float)
+RSL_FD_SETS("rsl_mlx_flash_decode_sets_f32_d256", 8, float)
+RSL_FD_SETS("rsl_mlx_flash_decode_sets_h_d64", 2, half)
+RSL_FD_SETS("rsl_mlx_flash_decode_sets_h_d128", 4, half)
+RSL_FD_SETS("rsl_mlx_flash_decode_sets_h_d256", 8, half)
+
 // Merge the splits' (m, l, acc) of each head: out = sum_s acc_s e^(m_s - M) / sum_s l_s
 // e^(m_s - M), M the largest m_s (an empty split has m = -inf: weight 0). Splits in order.
 kernel void rsl_mlx_flash_decode_combine_f32_kernel(

@@ -273,6 +273,12 @@ int rsl_mlx_flash_attn_prefill_f16kv(rsl_mlx_stream *s, const float *q,
                                      int n_heads, int n_kv_heads, int head_dim,
                                      int max_ctx, int kv_len_base, int n_new,
                                      int window, float softcap);
+/* The decode blocks' split-KV flash decode (+ combine) as one call; kvh: f16 K / V;
+ * sets: 0 the one-set kernel, 1 the sets kernel, -1 the default. */
+int rsl_mlx_flash_decode_split(rsl_mlx_stream *s, const float *q, const void *k,
+                               const void *v, float *out, int n_heads, int n_kv_heads,
+                               int head_dim, int max_ctx, int kv_len, int window,
+                               float softcap, int kvh, int sets);
 
 /* Quantized-KV FlashAttention: F32 Q / F32 out, packed K/V dequantized on
  * the fly (byte-exact ports of the CPU reference kernels). Same shapes as

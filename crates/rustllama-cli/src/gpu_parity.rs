@@ -22521,10 +22521,16 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
     let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
 
     // ---- Packed matvecs the MLX backend implements ----
+    // Each probe's weight is keyed by its host address, and the cache serves an entry of the
+    // same byte length as is: a format's freed `w` whose address the allocator hands to the
+    // next format of equal row bytes (Q4_0 / IQ4_NL, MXFP4 / type-39 MXFP4) ran the new kernel
+    // over the OLD bytes — an MXFP4 scale byte read off a code byte, 0xFF = NaN (an
+    // intermittent MISCOMPUTE). Each probe starts from an empty cache.
     for layout in LAYOUTS {
         let Some(kind) = mlx_kind_for(layout.name) else {
             continue;
         };
+        cache.clear();
         let name = format!("matvec:{}", layout.name);
         let x = gen_x(MV_K, 42);
         let Some((w, cpu_out)) = finite_ref(layout, cpu_matvec_for(layout.name), &x) else {
@@ -22550,6 +22556,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
         let Some(kind) = mlx_kind_for(layout.name) else {
             continue;
         };
+        cache.clear(); // (as the matvec probes above)
         let name = format!("matvecb:{}", layout.name);
         let cpu = cpu_matvec_for(layout.name);
         let x = gen_x(MV_N * MV_K, 42);
@@ -23599,6 +23606,131 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                             "f32 cos={worst_cos:.6} max_rel={worst_rel:.4} f16 \
                              cos={worst_cos16:.6} max_rel={worst_rel16:.4} (gqa3/4/16/mha/w64/\
                              w256, rows64, long prefix x pass+swa20+cap30)"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // attn:decode_split — the decode blocks' attention (the split-KV flash decode and its
+        // combine, as mlx_encode_flash_decode_f32 picks them), the sets kernel and the one-set
+        // kernel each: groups of 1 / 2 / 3 / 4 / 8, widths 64 / 128 / 256, f32 and f16 caches,
+        // one split (8 kv heads) and several (1-2 kv heads), ragged last tiles, a one-tile
+        // window, each with no window, a window and a soft-cap. The f16 reference attends over
+        // the f16-rounded caches.
+        {
+            // (n_heads, n_kv_heads, head_dim, max_ctx, kv_len, f16 caches)
+            let shapes: [(usize, usize, usize, usize, usize, bool); 8] = [
+                (16, 8, 128, 640, 600, true),
+                (32, 8, 128, 640, 529, true),
+                (16, 2, 128, 640, 600, true),
+                (4, 1, 256, 640, 333, true),
+                (16, 8, 128, 64, 20, true),
+                (8, 8, 64, 640, 77, false),
+                (6, 2, 128, 256, 200, false),
+                (8, 2, 256, 300, 290, false),
+            ];
+            let cases: [(u32, f32); 3] = [(0, 0.0), (100, 0.0), (0, 30.0)];
+            // [one-set, sets] x (cos, max_rel)
+            let mut worst = [(1.0f64, 0.0f64); 2];
+            let mut err: Option<String> = None;
+            'dshapes: for (si, &(n_heads, n_kv_heads, head_dim, max_ctx, kv_len, f16kv)) in
+                shapes.iter().enumerate()
+            {
+                let seed = 301 + si as u32 * 10;
+                let qd = gen_x(n_heads * head_dim, seed);
+                let mut kc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 1);
+                let mut vc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 2);
+                let (kb, vb) = if f16kv {
+                    let to16 = |c: &mut Vec<f32>| -> Vec<u8> {
+                        let mut b = Vec::with_capacity(c.len() * 2);
+                        for x in c.iter_mut() {
+                            let h = half::f16::from_f32(*x);
+                            *x = h.to_f32();
+                            b.extend_from_slice(&h.to_le_bytes());
+                        }
+                        b
+                    };
+                    (
+                        mk::MlxDeviceBuffer::from_host(&fs, &to16(&mut kc)),
+                        mk::MlxDeviceBuffer::from_host(&fs, &to16(&mut vc)),
+                    )
+                } else {
+                    (mk_upload_f32(&fs, &kc), mk_upload_f32(&fs, &vc))
+                };
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    mk_upload_f32(&fs, &qd),
+                    kb,
+                    vb,
+                    mk::MlxDeviceBuffer::alloc(&fs, n_heads * head_dim * 4),
+                ) else {
+                    err = Some("alloc".into());
+                    break;
+                };
+                for (window, softcap) in cases {
+                    let mut cpu = vec![0f32; n_heads * head_dim];
+                    k::gqa_attention_flash_decode_capped_windowed(
+                        &qd,
+                        &kc,
+                        &vc,
+                        &mut cpu,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len,
+                        window as usize,
+                        softcap,
+                    );
+                    for (wi, sets) in [false, true].into_iter().enumerate() {
+                        // SAFETY: q / out [n_heads * head_dim] device f32, k / v caches of
+                        // n_kv_heads * max_ctx * head_dim f32 / f16 elements on `fs`.
+                        let res = unsafe {
+                            mk::flash_decode_split(
+                                &fs,
+                                qb.as_ptr() as *const f32,
+                                kb.as_ptr() as *const std::ffi::c_void,
+                                vb.as_ptr() as *const std::ffi::c_void,
+                                ob.as_mut_ptr() as *mut f32,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                max_ctx,
+                                kv_len,
+                                window as i32,
+                                softcap,
+                                f16kv,
+                                Some(sets),
+                            )
+                        };
+                        if let Err(e) = res {
+                            err = Some(format!("{e:?}"));
+                            break 'dshapes;
+                        }
+                        let (cos, max_rel) =
+                            compare(&mk_download_f32(&ob, n_heads * head_dim), &cpu);
+                        worst[wi].0 = worst[wi].0.min(cos);
+                        worst[wi].1 = worst[wi].1.max(max_rel);
+                    }
+                }
+            }
+            match err {
+                Some(e) => {
+                    cu_emit("attn:decode_split", "KERNEL_ERR", &e);
+                    *counts.entry("KERNEL_ERR").or_default() += 1;
+                }
+                None => {
+                    let ok = worst.iter().all(|&(c, r)| c > 0.999 && r < 0.02);
+                    let key: &'static str = if ok { "OK" } else { "MISCOMPUTE" };
+                    *counts.entry(key).or_default() += 1;
+                    cu_emit(
+                        "attn:decode_split",
+                        key,
+                        &format!(
+                            "one-set cos={:.6} max_rel={:.4} sets cos={:.6} max_rel={:.4} \
+                             (gqa1/2/3/4/8, w64/128/256, f32+f16, 1 and 4-8 splits x \
+                             pass+swa100+cap30)",
+                            worst[0].0, worst[0].1, worst[1].0, worst[1].1
                         ),
                     );
                 }

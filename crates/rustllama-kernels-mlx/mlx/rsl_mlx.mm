@@ -81,6 +81,7 @@
 #include <vector>
 #include <unistd.h>  // getpagesize: the no-copy wraps' page alignment
 #include <sys/mman.h>  // rsl_mlx_host_alloc: anonymous pages for the unified K/V
+#include <mach/mach_time.h>  // mlx_host_s: the GPU timestamps' host clock (profiler)
 // The Metal shader library: build.rs compiles rsl_mlx.metal → a .metallib and
 // bin2c's it into this generated header as `static const unsigned char
 // rsl_mlx_metallib[]` + `rsl_mlx_metallib_len`. We EMBED the metallib (rather
@@ -2688,6 +2689,20 @@ static void mlx_prof_add(MlxProf &p, const char *what, double host_s, double enc
 static double mlx_now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+// The host clock of a command buffer's GPUStartTime / GPUEndTime (mach_absolute_time, in
+// seconds), for the profiler's idle breakdown.
+static double mlx_host_s() {
+#if RSL_MLX_HAVE_METAL
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t;
+        mach_timebase_info(&t);
+        return t;
+    }();
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
+#else
+    return mlx_now_s();
+#endif
+}
 
 // Layers a decode chain's command buffer holds before it is committed (the first layer is
 // always committed alone, so the GPU starts at once): RUSTLLAMA_MLX_CHAIN_COMMIT=<n>,
@@ -2754,6 +2769,18 @@ static bool mlx_nobar() {
     }();
     return on;
 }
+// RSL_MLX_NOBAR_MASK=<n>: skip the decode block's barrier sites whose bit is set (bit i = the
+// layer's i-th barrier) — WRONG results; timing only (what each site costs). On an M4, Qwen3
+// 0.6B at depth 512, each of the ten sites a dense layer has was worth ~3.5 us a layer
+// (decode 199 -> 201-205 tok/s with any one dropped); none stood out. Resource-scoped barriers
+// over the buffers the block writes, and untracked slabs, measured the same as buffer-scope.
+static unsigned long mlx_nobar_mask() {
+    static const unsigned long m = [] {
+        const char *e = std::getenv("RSL_MLX_NOBAR_MASK");
+        return e ? std::strtoul(e, nullptr, 0) : 0ul;
+    }();
+    return m;
+}
 // hidden += the chain's pending FFN output, encoded into `enc` (a barrier first); false
 // where the pipeline is missing.
 static bool mlx_apply_pending_add(rsl_mlx_stream *s, id<MTLComputeCommandEncoder> enc) {
@@ -2790,12 +2817,21 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
                                         id<MTLBuffer> bo, size_t oo, id<MTLBuffer> bp,
                                         size_t op, int n_heads, int n_kv_heads, int head_dim,
                                         int max_ctx, int kv_len, int window, float softcap,
-                                        bool concurrent, bool kvh = false) {
+                                        bool concurrent, bool kvh = false, int sets_mode = -1) {
     const int n_gqa = n_heads / n_kv_heads;
+    // The sets kernel (rsl_mlx.metal) where its 16-byte K loads are aligned;
+    // RUSTLLAMA_MLX_DECODE_SETS=0 the one-set kernel and its split counts.
+    static const bool sets_off = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SETS");
+        return e && *e == '0';
+    }();
+    const bool sets = (sets_mode < 0 ? !sets_off : sets_mode != 0) && ok % 16 == 0 && ov % 16 == 0;
     NSString *name = head_dim == 64    ? @"rsl_mlx_flash_decode_split_f32_d64"
                      : head_dim == 128 ? @"rsl_mlx_flash_decode_split_f32_d128"
                      : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
                                        : nil;
+    if (name != nil && sets)
+        name = [name stringByReplacingOccurrencesOfString:@"_split_" withString:@"_sets_"];
     if (name != nil) name = mlx_kvn(name, kvh);
     static const bool split_off = [] {
         const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT");
@@ -2809,23 +2845,34 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
         const int t_lo = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
         const int len = kv_len - t_lo;
         // Splits of at least RUSTLLAMA_MLX_DECODE_SPLIT_POS keys (a multiple of 32, default
-        // 64), and at most RUSTLLAMA_MLX_DECODE_SPLIT_TG threadgroups (kv heads x splits,
-        // default 32) a call. On an M4 (10 cores) 32 to 64 of them decoded fastest at every
-        // depth measured, 512 to 8192, with one kv head or eight. Uncapped, eight kv heads at
-        // depth 2048 ran 128 (splits of 128 keys) or 256 (of 64) threadgroups: Granite 3.1
-        // 3B-A800M 104.9 -> 108.9 tok/s, Qwen3-0.6B 98.5 -> 103.2 (from 128), Llama-3.2-3B
-        // 41.7 -> 42.6 (from 256); at depth 8192 128 and 256 ran slower than 64 (0.6B 59.4 /
-        // 57.7 vs 61.0). One kv head (Gemma 3 1B) still gets its 64 keys a split.
+        // 64), and at most RUSTLLAMA_MLX_DECODE_SPLIT_TG threadgroups (kv heads x splits) a
+        // call: default 8 for the sets kernel (each threadgroup up to 8 tiles in flight;
+        // on an M4 8 of them ran fastest for 1, 2 and 8 kv heads alike, 10-16 a little
+        // slower), 32 for the one-set kernel. That one on an M4 (10 cores): 32 to 64
+        // threadgroups decoded fastest at every depth measured, 512 to 8192, with one kv head
+        // or eight. Uncapped, eight kv heads at depth 2048 ran 128 (splits of 128 keys) or
+        // 256 (of 64) threadgroups: Granite 3.1 3B-A800M 104.9 -> 108.9 tok/s, Qwen3-0.6B
+        // 98.5 -> 103.2 (from 128), Llama-3.2-3B 41.7 -> 42.6 (from 256); at depth 8192 128
+        // and 256 ran slower than 64 (0.6B 59.4 / 57.7 vs 61.0).
         static const int split_pos = [] {
             const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT_POS");
             const int n = e ? std::atoi(e) : 0;
             return n > 0 ? (n + 31) / 32 * 32 : 64;
         }();
-        static const int split_tg = [] {
+        static const int split_tg_env = [] {
             const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT_TG");
             const int n = e ? std::atoi(e) : 0;
-            return n > 0 ? n : 32;
+            return n > 0 ? n : 0;
         }();
+        const int split_tg = split_tg_env > 0 ? split_tg_env : sets ? 8 : 32;
+        // Sets: up to 8 of the group's simdgroups (the merge's threadgroup memory holds 32,
+        // 16 at width 256), within the pipeline's thread limit.
+        int n_sets = 1;
+        if (sets) {
+            const int max_sg = std::min<int>(head_dim == 256 ? 16 : 32,
+                                             (int)(pso.maxTotalThreadsPerThreadgroup / 32));
+            n_sets = std::max(1, std::min(8, max_sg / n_gqa));
+        }
         int n_splits = (len + split_pos - 1) / split_pos;
         const int tg_cap = (split_tg + n_kv_heads - 1) / n_kv_heads;
         if (n_splits > tg_cap) n_splits = tg_cap;
@@ -2847,7 +2894,7 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
         [enc setBytes:&softcap length:sizeof(float) atIndex:10];
         [enc setBytes:&chunk length:sizeof(int) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_kv_heads, (NSUInteger)n_splits, 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * n_gqa), 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * n_gqa * n_sets), 1, 1)];
         if (n_splits > 1) {
             // A concurrent encoder orders nothing by itself: the combine reads the partials.
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2891,7 +2938,9 @@ static bool mlx_fd_prepare(id<MTLDevice> dev, int head_dim, bool kvh = false) {
                      : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
                                        : nil;
     if (name == nil) return true;
+    NSString *sets = [name stringByReplacingOccurrencesOfString:@"_split_" withString:@"_sets_"];
     return mlx_pipeline(dev, mlx_kvn(name, kvh)) != nil
+           && mlx_pipeline(dev, mlx_kvn(sets, kvh)) != nil
            && mlx_pipeline(dev, @"rsl_mlx_flash_decode_combine_f32_kernel") != nil;
 }
 
@@ -2961,6 +3010,48 @@ extern "C" long long rsl_mlx_bench_mm(rsl_mlx_stream *s, int code, const void *w
     }
 #else
     (void)s; (void)code; (void)w; (void)x; (void)y; (void)M; (void)K; (void)N; (void)iters;
+    return -1;
+#endif
+}
+
+// The decode blocks' attention (mlx_encode_flash_decode_f32: the split-KV kernels and their
+// combine) as one call — the parity probe's entry. k / v f32, or (kvh) IEEE halves, laid out
+// [n_kv_heads][max_ctx][head_dim]; sets: 0 the one-set kernel, 1 the sets kernel (where its
+// alignment holds), -1 the default.
+extern "C" int rsl_mlx_flash_decode_split(rsl_mlx_stream *s, const float *q, const void *k,
+    const void *v, float *out, int n_heads, int n_kv_heads, int head_dim, int max_ctx,
+    int kv_len, int window, float softcap, int kvh, int sets) {
+#if RSL_MLX_HAVE_METAL
+    if (!s || !q || !k || !v || !out) return -1;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0 || kv_len <= 0
+        || kv_len > max_ctx || (n_heads % n_kv_heads) != 0 || head_dim > 256)
+        return -1;
+    size_t oq = 0, ok = 0, ov = 0, oo = 0;
+    id<MTLBuffer> bq = mlx_resolve(q, &oq);
+    id<MTLBuffer> bk = mlx_resolve(k, &ok);
+    id<MTLBuffer> bv = mlx_resolve(v, &ov);
+    id<MTLBuffer> bo = mlx_resolve(out, &oo);
+    if (bq == nil || bk == nil || bv == nil || bo == nil) { g_rsl_mlx_errors++; return -1; }
+    @autoreleasepool {
+        if (!mlx_fd_prepare(s->device, head_dim, kvh != 0)) return -1;
+        id<MTLBuffer> bp = [s->device
+            newBufferWithLength:(NSUInteger)(mlx_fd_part_elems(n_heads, head_dim) * sizeof(float))
+                        options:MTLResourceStorageModeShared];
+        if (bp == nil) { g_rsl_mlx_errors++; return -1; }
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        const bool ok_enc = mlx_encode_flash_decode_f32(
+            enc, s->device, bq, oq, bk, ok, bv, ov, bo, oo, bp, 0, n_heads, n_kv_heads,
+            head_dim, max_ctx, kv_len, window, softcap, false, kvh != 0, sets);
+        [enc endEncoding];
+        if (!ok_enc) return -1;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return -1; }
+        return 0;
+    }
+#else
+    (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len;(void)window;(void)softcap;(void)kvh;(void)sets;
     return -1;
 #endif
 }
@@ -3279,8 +3370,12 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         id<MTLComputeCommandEncoder> enc = chain_in ? s->chain_enc : new_enc(cb);
         if (cb == nil || enc == nil) { g_rsl_mlx_errors++; return 0; }
         const bool nobar = mlx_nobar();
+        const unsigned long nobar_mask = mlx_nobar_mask();
+        int bar_i = 0;
         auto bar = [&]() {
-            if (!serial_enc && !nobar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            const int i = bar_i++;
+            if (serial_enc || nobar || ((nobar_mask >> i) & 1ul)) return;
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         };
         // A continued chain: the previous layer's last dispatch wrote the residual.
         if (chain_in) bar();
@@ -3765,6 +3860,41 @@ static int mlx_chain_finish(rsl_mlx_stream *s, float *hidden, int d_model,
                 static MlxProf prof;
                 mlx_prof_add(prof, "decode chain", mlx_now_s() - s->chain_t0,
                              t_drain - s->chain_t0, gpu);
+                // Where the GPU sat idle (host clock = the GPU timestamps' domain): from the
+                // chain's open to its first buffer's start (layer 0's encode + the commit's
+                // latency), between consecutive buffers, from the last buffer's end to the
+                // drain's return, and from the previous chain's drain to this chain's open
+                // (the host's sampling + embedding between tokens; a gap over 20 ms — a
+                // prefill, the next request — is left out).
+                {
+                    NSMutableArray *all = [NSMutableArray arrayWithArray:(sent_all ?: @[])];
+                    if (cb != nil) [all addObject:cb];
+                    const double now_h = mlx_host_s();
+                    const double t0_h = now_h - (mlx_now_s() - s->chain_t0);
+                    static double idle[4] = {0}, prev_end_h = 0.0;
+                    static long idle_n = 0, host_n = 0;
+                    if (all.count > 0) {
+                        id<MTLCommandBuffer> c0 = all[0], cl = all[all.count - 1];
+                        idle[0] += c0.GPUStartTime - t0_h;
+                        for (NSUInteger i = 1; i < all.count; ++i) {
+                            const double g = ((id<MTLCommandBuffer>)all[i]).GPUStartTime
+                                             - ((id<MTLCommandBuffer>)all[i - 1]).GPUEndTime;
+                            if (g > 0) idle[1] += g;
+                        }
+                        idle[2] += now_h - cl.GPUEndTime;
+                        if (prev_end_h > 0 && t0_h - prev_end_h < 0.02) {
+                            idle[3] += t0_h - prev_end_h;
+                            host_n++;
+                        }
+                        prev_end_h = now_h;
+                        if (++idle_n % 256 == 0)
+                            std::fprintf(stderr, "[mlx-prof] decode chain idle us/token: start %.1f | between buffers %.1f | drain wake %.1f | host between chains %.1f (%lu buffers)\n",
+                                         1e6 * idle[0] / idle_n, 1e6 * idle[1] / idle_n,
+                                         1e6 * idle[2] / idle_n,
+                                         host_n > 0 ? 1e6 * idle[3] / host_n : 0.0,
+                                         (unsigned long)all.count);
+                    }
+                }
             }
             s->chain_n = 0;
         }

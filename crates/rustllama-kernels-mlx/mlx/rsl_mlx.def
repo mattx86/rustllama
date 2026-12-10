@@ -137,6 +137,7 @@ EXPORTS
     rsl_mlx_flash_attn_decode_paged_f32
     rsl_mlx_flash_attn_prefill_f32
     rsl_mlx_flash_attn_prefill_f16kv
+    rsl_mlx_flash_decode_split
 
     ; Quantized-KV flash attention (F32 Q/out, packed K/V dequant on the fly)
     rsl_mlx_flash_attn_decode_q4_0
