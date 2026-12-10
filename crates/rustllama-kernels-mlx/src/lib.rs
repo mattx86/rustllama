@@ -1131,6 +1131,9 @@ extern "C" {
         bq: *const f32,
         bk: *const f32,
         bv: *const f32,
+        post_attn_norm: *const f32,
+        post_ffn_norm: *const f32,
+        act: c_int,
         hidden: *mut f32,
         h_norm2: *mut f32,
         k_row: *mut f32,
@@ -1190,6 +1193,9 @@ extern "C" {
         bq: *const f32,
         bk: *const f32,
         bv: *const f32,
+        post_attn_norm: *const f32,
+        post_ffn_norm: *const f32,
+        act: c_int,
         hidden: *mut f32,
         k_mirror: *mut c_void,
         v_mirror: *mut c_void,
@@ -2006,11 +2012,15 @@ pub fn consume_error_count() -> i32 {
 /// The formats with fast kernels (`mlx/rsl_mlx_fast.metal`), in their mask order: format
 /// `i` is bit `i` of the mask (its decode matvec) and bit `8 + i` (its prefill GEMM).
 /// The names are the parity probes' (`matvec:mlx_fast:<name>`, `gemm:mlx_simd:<name>`).
-pub const FAST_FORMATS: [(&str, MlxPackedKind); 4] = [
+pub const FAST_FORMATS: [(&str, MlxPackedKind); 8] = [
     ("q4_k", MlxPackedKind::Q4_K),
     ("q6_k", MlxPackedKind::Q6_K),
     ("q8_0", MlxPackedKind::Q8_0),
     ("q4_0", MlxPackedKind::Q4_0),
+    ("q5_0", MlxPackedKind::Q5_0),
+    ("q5_1", MlxPackedKind::Q5_1),
+    ("q4_1", MlxPackedKind::Q4_1),
+    ("iq4_nl", MlxPackedKind::Iq4_Nl),
 ];
 
 /// The fast-kernel format index of `kind` (see [`FAST_FORMATS`]), `None` without one.
@@ -2022,7 +2032,16 @@ pub fn fast_format(kind: MlxPackedKind) -> Option<usize> {
 /// [`MlxMatvecCache::bench_mm`] take) of fast format `i`.
 pub fn fast_block_code(i: usize) -> i32 {
     use rustllama_kernels_common::BlockFmt as B;
-    [B::Q4K, B::Q6K, B::Q8_0, B::Q4_0][i] as i32
+    [
+        B::Q4K,
+        B::Q6K,
+        B::Q8_0,
+        B::Q4_0,
+        B::Q5_0,
+        B::Q5_1,
+        B::Q4_1,
+        B::Iq4Nl,
+    ][i] as i32
 }
 
 /// Mask bit of format `i`'s decode matvec.
@@ -3496,6 +3515,8 @@ pub unsafe fn decode_attn_block_f32(
     q_norm: *const f32,
     k_norm: *const f32,
     qkv_bias: [*const f32; 3],
+    // The generic forward's extras (sandwich norms, GeGLU); `GenExtras::default()` = none.
+    gen: GenExtras,
     hidden: *mut f32,
     h_norm2: *mut f32,
     k_row: *mut f32,
@@ -3564,6 +3585,9 @@ pub unsafe fn decode_attn_block_f32(
         qkv_bias[0],
         qkv_bias[1],
         qkv_bias[2],
+        gen.post_attn_norm,
+        gen.post_ffn_norm,
+        gen.act(),
         hidden,
         h_norm2,
         k_row,
@@ -3618,6 +3642,38 @@ pub unsafe fn decode_block_drain(
         Ok(())
     } else {
         Err(MlxError::Kernel(0))
+    }
+}
+
+/// The generic per-layer forward's extras both Metal blocks take (`GenModel`: Gemma 2 / 3,
+/// GLM-4): the SANDWICH norms (HOST f32, `d_model` each; null = absent) — the attention
+/// output normed by `post_attn_norm` before its residual add, the FFN output by
+/// `post_ffn_norm` — and `gelu` (GeGLU: gelu-tanh where SwiGLU has SiLU). Any of them, or
+/// `need_ffn`, needs the block's FFN: a block that would leave the FFN to the host (a weight
+/// format it has no kernel for) declines instead.
+#[derive(Clone, Copy, Debug)]
+pub struct GenExtras {
+    pub post_attn_norm: *const f32,
+    pub post_ffn_norm: *const f32,
+    pub gelu: bool,
+    pub need_ffn: bool,
+}
+
+impl GenExtras {
+    /// The C side's `act` flags: bit 0 GeGLU, bit 1 the FFN must run.
+    fn act(&self) -> c_int {
+        self.gelu as c_int | (self.need_ffn as c_int) << 1
+    }
+}
+
+impl Default for GenExtras {
+    fn default() -> Self {
+        Self {
+            post_attn_norm: core::ptr::null(),
+            post_ffn_norm: core::ptr::null(),
+            gelu: false,
+            need_ffn: false,
+        }
     }
 }
 
@@ -3694,6 +3750,7 @@ pub unsafe fn prefill_block_f32(
     stream: &MlxStream,
     w: &PrefillWeights,
     norms: &PrefillNorms,
+    gen: GenExtras,
     hidden: *mut f32,
     k_mirror: *mut c_void,
     v_mirror: *mut c_void,
@@ -3726,6 +3783,9 @@ pub unsafe fn prefill_block_f32(
         norms.bias[0],
         norms.bias[1],
         norms.bias[2],
+        gen.post_attn_norm,
+        gen.post_ffn_norm,
+        gen.act(),
         hidden,
         k_mirror,
         v_mirror,

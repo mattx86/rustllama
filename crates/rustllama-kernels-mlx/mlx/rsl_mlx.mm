@@ -1998,6 +1998,10 @@ static NSString *mlxf_name(int fmt, bool gemm) {
         case 1: return gemm ? @"rsl_mlxf_gemm_q6_k" : @"rsl_mlxf_mv_q6_k";
         case 2: return gemm ? @"rsl_mlxf_gemm_q8_0" : @"rsl_mlxf_mv_q8_0";
         case 3: return gemm ? @"rsl_mlxf_gemm_q4_0" : @"rsl_mlxf_mv_q4_0";
+        case 4: return gemm ? @"rsl_mlxf_gemm_q5_0" : @"rsl_mlxf_mv_q5_0";
+        case 5: return gemm ? @"rsl_mlxf_gemm_q5_1" : @"rsl_mlxf_mv_q5_1";
+        case 6: return gemm ? @"rsl_mlxf_gemm_q4_1" : @"rsl_mlxf_mv_q4_1";
+        case 7: return gemm ? @"rsl_mlxf_gemm_iq4_nl" : @"rsl_mlxf_mv_iq4_nl";
         default: return nil;
     }
 }
@@ -2008,9 +2012,25 @@ static id<MTLComputePipelineState> mlxf_gemm_pso(id<MTLDevice> dev, int fmt) {
     return (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) ? p : nil;
 }
 // K multiple (super-block / block width) and weight-offset alignment the kernels load
-// with (Q4_K 4-byte words; the 210- / 34- / 18-byte blocks are 2-byte aligned only).
+// with (Q4_K 4-byte words; the other blocks are 2-byte aligned only).
 static int mlxf_k_align(int fmt) { return fmt <= 1 ? 256 : 32; }
 static size_t mlxf_w_align(int fmt) { return fmt == 0 ? 4 : 2; }
+// The fast formats (rsl_mlx_fast.metal's RSL_MLXF_*; the mask's bit f / 8 + f) and the
+// block-format code (rsl_formats.h) each is.
+static constexpr int kMlxfFormats = 8;
+static int mlxf_fmt_of(int code) {
+    switch (code) {
+        case RSL_FMT_Q4_K: return 0;
+        case RSL_FMT_Q6_K: return 1;
+        case RSL_FMT_Q8_0: return 2;
+        case RSL_FMT_Q4_0: return 3;
+        case RSL_FMT_Q5_0: return 4;
+        case RSL_FMT_Q5_1: return 5;
+        case RSL_FMT_Q4_1: return 6;
+        case RSL_FMT_IQ4_NL: return 7;
+        default: return -1;
+    }
+}
 // Rows a fast decode-matvec threadgroup covers (rsl_mlx_fast.metal's MV_NSG * MV_R).
 static constexpr int kMlxfMvRows = 8;
 #endif
@@ -2020,14 +2040,14 @@ static std::atomic<int> g_mlxf_mask{0};
 extern "C" void rsl_mlx_fast_set_mask(int mask) { g_mlxf_mask.store(mask); }
 extern "C" int rsl_mlx_fast_get_mask(void) { return g_mlxf_mask.load(); }
 
-// How many of the 8 fast pipelines build on `s`'s device (0 where the library is empty,
-// failed to load, or off Apple Silicon).
+// Which fast pipelines build on `s`'s device (bit f the decode matvec of format f, 8 + f its
+// GEMM; 0 where the library is empty, failed to load, or off Apple Silicon).
 extern "C" int rsl_mlx_fast_available(rsl_mlx_stream *s) {
 #if RSL_MLX_HAVE_METAL
     if (s == nullptr) return 0;
     int bits = 0;
     @autoreleasepool {
-        for (int f = 0; f < 4; ++f)
+        for (int f = 0; f < kMlxfFormats; ++f)
             for (int g = 0; g < 2; ++g)
                 if (mlxf_pipeline(s->device, mlxf_name(f, g != 0)) != nil)
                     bits |= 1 << (f + 8 * g);
@@ -2046,7 +2066,7 @@ extern "C" int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, co
                                    float *out, int M, int K, int N) {
 #if RSL_MLX_HAVE_METAL
     if (s == nullptr || w == nullptr || x == nullptr || out == nullptr) return 1;
-    if (fmt < 0 || fmt > 3 || M <= 0 || K <= 0 || N <= 0) return 1;
+    if (fmt < 0 || fmt >= kMlxfFormats || M <= 0 || K <= 0 || N <= 0) return 1;
     const bool gemm = N > 1;
     if (((g_mlxf_mask.load() >> (gemm ? 8 + fmt : fmt)) & 1) == 0) return 1;
     if ((K % mlxf_k_align(fmt)) != 0) return 1;
@@ -2087,13 +2107,11 @@ extern "C" int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, co
 }
 
 #if RSL_MLX_HAVE_METAL
-// The decode block's matvecs: the fast decode kernel where the format has one (block
-// codes Q4_K, Q8_0, Q6_K, Q4_0 -> fast formats 0, 2, 1, 3), its mask bit is on,
-// its pipeline built and the weight / activation offsets suit its loads, else the base
-// kernel.
+// The decode block's matvecs: the fast decode kernel where the format has one
+// (`mlxf_fmt_of`), its mask bit is on, its pipeline built and the weight / activation
+// offsets suit its loads, else the base kernel.
 static id<MTLComputePipelineState> mlx_block_fast_pso(id<MTLDevice> dev, int code, size_t ow) {
-    const int fmt = code == RSL_FMT_Q4_K ? 0 : code == RSL_FMT_Q8_0 ? 2 : code == RSL_FMT_Q6_K ? 1
-                  : code == RSL_FMT_Q4_0 ? 3 : -1;
+    const int fmt = mlxf_fmt_of(code);
     if (fmt < 0 || ((g_mlxf_mask.load() >> fmt) & 1) == 0 || (ow % mlxf_w_align(fmt)) != 0)
         return nil;
     id<MTLComputePipelineState> pso = mlxf_pipeline(dev, mlxf_name(fmt, false));
@@ -2113,8 +2131,7 @@ static bool mlx_enc_mm(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev, int 
     int align = 0;
     NSString *base = mlx_block_matvec_kernel(code, &align);
     if (base == nil || align <= 0 || (K % align) != 0) return false;
-    const int fmt = code == RSL_FMT_Q4_K ? 0 : code == RSL_FMT_Q6_K ? 1
-                  : code == RSL_FMT_Q8_0 ? 2 : code == RSL_FMT_Q4_0 ? 3 : -1;
+    const int fmt = mlxf_fmt_of(code);
     id<MTLComputePipelineState> pso = nil;
     MTLSize grid = MTLSizeMake((NSUInteger)M, (NSUInteger)N, 1);
     NSUInteger tpg = 32;
@@ -2448,6 +2465,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     // the host forward does: bias, then head norm, then RoPE.
     const float *q_norm, const float *k_norm,
     const float *bq, const float *bk, const float *bv,
+    // Optional (nullable) HOST f32 SANDWICH norms, d_model each (Gemma 2 / 3, GLM-4): the o
+    // projection normed by `post_attn_norm` before its residual add, the FFN's down
+    // projection by `post_ffn_norm`. `act` bit 0: GeGLU (gelu-tanh) for SwiGLU's SiLU; bit
+    // 1: the FFN must run here. Any of them set and the FFN not runnable: the block declines.
+    const float *post_attn_norm, const float *post_ffn_norm, int act,
     // hidden: HOST f32, in (pre-attn residual) AND out (post-attn [+ FFN]
     // residual).
     float *hidden,
@@ -2595,7 +2617,8 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
             pso_mvg  = mlx_pipeline(dev, mvg_name);
             pso_mvu  = mlx_pipeline(dev, mvu_name);
             pso_mvd  = mlx_pipeline(dev, mvd_name);
-            pso_silu = mlx_pipeline(dev, @"rsl_mlx_silu_mul_f32_kernel");
+            pso_silu = mlx_pipeline(dev, (act & 1) ? @"rsl_mlx_gelu_mul_f32_kernel"
+                                                  : @"rsl_mlx_silu_mul_f32_kernel");
             fst_g = mlx_block_fast_pso(dev, kg, owg);
             fst_u = mlx_block_fast_pso(dev, ku, owu);
             fst_d = mlx_block_fast_pso(dev, kd, owd);
@@ -2607,6 +2630,13 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
                 do_ffn = false;
             }
         }
+        // The generic forward's extras (sandwich norms, GeGLU) need the whole layer here:
+        // the host FFN an attention-only block leaves would apply neither.
+        const bool sandwich = post_attn_norm != nullptr || post_ffn_norm != nullptr;
+        if ((sandwich || act != 0) && !do_ffn) return 0;
+        id<MTLComputePipelineState> pso_nadd =
+            sandwich ? mlx_pipeline(dev, @"rsl_mlx_norm_add_rmsnorm_v4_f32_kernel") : nil;
+        if (sandwich && pso_nadd == nil) return 0;  // error already latched
         // ONE slab for every intermediate activation + the tiny norm/inv_freq
         // host copies. StorageModeShared ⇒ `.contents` is host-addressable, so
         // host inputs stage in and host outputs read back with plain memcpy (no
@@ -2638,7 +2668,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         const size_t off_bv     = off_bk     + (bk ? (size_t)d_kv : 0);
         // Split-KV flash decode partials.
         const size_t off_part   = off_bv     + (bv ? (size_t)d_kv : 0);
-        const size_t slab_elems = off_part   + mlx_fd_part_elems(n_heads, head_dim);
+        // The sandwich norms (16-byte aligned: the float4 kernel reads them).
+        auto r4 = [](size_t x) { return (x + 3) & ~(size_t)3; };
+        const size_t off_pan    = r4(off_part + mlx_fd_part_elems(n_heads, head_dim));
+        const size_t off_pfn    = off_pan    + (post_attn_norm ? r4((size_t)d_model) : 0);
+        const size_t slab_elems = off_pfn    + (post_ffn_norm ? (size_t)d_model : 0);
         id<MTLBuffer> slab = mlx_block_slab(s, chain_in ? s->chain_n : 0,
                                             (NSUInteger)(slab_elems * sizeof(float)));
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
@@ -2673,6 +2707,10 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         if (bq) std::memcpy(sb + off_bq, bq, (size_t)d_q  * sizeof(float));
         if (bk) std::memcpy(sb + off_bk, bk, (size_t)d_kv * sizeof(float));
         if (bv) std::memcpy(sb + off_bv, bv, (size_t)d_kv * sizeof(float));
+        if (post_attn_norm)
+            std::memcpy(sb + off_pan, post_attn_norm, (size_t)d_model * sizeof(float));
+        if (post_ffn_norm)
+            std::memcpy(sb + off_pfn, post_ffn_norm, (size_t)d_model * sizeof(float));
 
         // Scalar args (setBytes copies immediately, so locals may be reused /
         // reassigned after each call). Byte offsets into the slab are element
@@ -2737,6 +2775,11 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
             if (cap > 1024) cap = 1024;
             return t < 32 ? 32 : t > cap ? cap : t;
         };
+        // The sandwich kernel is float4 only. (Only a barrier is encoded yet.)
+        if (sandwich && !norm_v4) {
+            if (!chain_in) [enc endEncoding];
+            return 0;
+        }
         // --- 1. h_norm = rmsnorm(hidden) * attn_norm ---
         // In a chain the previous layer may have left its FFN output pending: added here, by
         // the add + RMSNorm kernel (the float4 one: the same sum and the same norm as the
@@ -2908,15 +2951,30 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         bar();
 
         // --- 7. hidden += o ; h_norm2 = rmsnorm(hidden) * ffn_norm ---
-        [enc setComputePipelineState:(norm_v4 ? pso_add4 : pso_add)];
-        [enc setBuffer:hb offset:hoff atIndex:0];
-        [enc setBuffer:slab offset:off_o      * sizeof(float) atIndex:1];
-        [enc setBuffer:slab offset:off_fn     * sizeof(float) atIndex:2];
-        [enc setBuffer:slab offset:off_hnorm2 * sizeof(float) atIndex:3];
-        [enc setBytes:&dm length:sizeof(int) atIndex:4];
-        [enc setBytes:&eps length:sizeof(float) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(norm_v4 ? norm_tpg(pso_add4) : 32, 1, 1)];
+        //     (sandwich: hidden += rmsnorm(o) * post_attn_norm, the same launch.)
+        if (post_attn_norm) {
+            [enc setComputePipelineState:pso_nadd];
+            [enc setBuffer:hb offset:hoff atIndex:0];
+            [enc setBuffer:slab offset:off_o      * sizeof(float) atIndex:1];
+            [enc setBuffer:slab offset:off_pan    * sizeof(float) atIndex:2];
+            [enc setBuffer:slab offset:off_fn     * sizeof(float) atIndex:3];
+            [enc setBuffer:slab offset:off_hnorm2 * sizeof(float) atIndex:4];
+            [enc setBytes:&dm length:sizeof(int) atIndex:5];
+            [enc setBytes:&eps length:sizeof(float) atIndex:6];
+            [enc setBytes:&one length:sizeof(int) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_nadd), 1, 1)];
+        } else {
+            [enc setComputePipelineState:(norm_v4 ? pso_add4 : pso_add)];
+            [enc setBuffer:hb offset:hoff atIndex:0];
+            [enc setBuffer:slab offset:off_o      * sizeof(float) atIndex:1];
+            [enc setBuffer:slab offset:off_fn     * sizeof(float) atIndex:2];
+            [enc setBuffer:slab offset:off_hnorm2 * sizeof(float) atIndex:3];
+            [enc setBytes:&dm length:sizeof(int) atIndex:4];
+            [enc setBytes:&eps length:sizeof(float) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(norm_v4 ? norm_tpg(pso_add4) : 32, 1, 1)];
+        }
         bar();
 
         split(3);
@@ -2952,7 +3010,22 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
             bar();
             // hidden += o (flat grid over d_model elements) — or, in a chain, left pending
             // for the next layer's first norm (or the drain) to add.
-            if (chain_o && norm_v4 && mlx_defer_add()) {
+            if (post_ffn_norm) {
+                // hidden += rmsnorm(down) * post_ffn_norm — the sandwich's second half (not
+                // deferred: the next layer's add + RMSNorm takes a plain branch).
+                const int zero = 0;
+                [enc setComputePipelineState:pso_nadd];
+                [enc setBuffer:hb offset:hoff atIndex:0];
+                [enc setBuffer:slab offset:off_o   * sizeof(float) atIndex:1];
+                [enc setBuffer:slab offset:off_pfn * sizeof(float) atIndex:2];
+                [enc setBuffer:slab offset:off_pfn * sizeof(float) atIndex:3];
+                [enc setBuffer:slab offset:off_o   * sizeof(float) atIndex:4];  // unwritten
+                [enc setBytes:&dm length:sizeof(int) atIndex:5];
+                [enc setBytes:&eps length:sizeof(float) atIndex:6];
+                [enc setBytes:&zero length:sizeof(int) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_nadd), 1, 1)];
+            } else if (chain_o && norm_v4 && mlx_defer_add()) {
                 s->chain_pend = slab;
                 s->chain_pend_off = off_o * sizeof(float);
                 s->chain_pend_n = d_model;
@@ -3068,6 +3141,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
     (void)head_dim; (void)d_model; (void)pos; (void)max_ctx; (void)kv_len;
     (void)rms_eps; (void)window; (void)softcap; (void)rope_il;
     (void)q_norm; (void)k_norm; (void)bq; (void)bk; (void)bv;
+    (void)post_attn_norm; (void)post_ffn_norm; (void)act;
     (void)chain_in; (void)chain_out;
     if (ffn_ran) *ffn_ran = 0;
     if (chained) *chained = 0;
@@ -3188,8 +3262,9 @@ extern "C" int rsl_mlx_prefill_block_f32(
     const void *wv_dev, int kv_kind, const void *wo_dev, int ko, const void *wg_dev, int kg,
     const void *wu_dev, int ku, const void *wd_dev, int kd, int d_ff, const float *attn_norm,
     const float *ffn_norm, const float *inv_freq, const float *q_norm, const float *k_norm,
-    const float *bq, const float *bk, const float *bv, float *hidden, void *k_mirror,
-    void *v_mirror, int n_heads, int n_kv_heads, int head_dim, int d_model, int kv_len_base,
+    const float *bq, const float *bk, const float *bv, const float *post_attn_norm,
+    const float *post_ffn_norm, int act, float *hidden, void *k_mirror, void *v_mirror,
+    int n_heads, int n_kv_heads, int head_dim, int d_model, int kv_len_base,
     int n_new, int max_ctx, float rms_eps, int window, float softcap, int rope_il,
     int hidden_resident, int keep_hidden) {
 #if RSL_MLX_HAVE_METAL
@@ -3239,7 +3314,9 @@ extern "C" int rsl_mlx_prefill_block_f32(
     const size_t off_bq = off_kn + (k_norm ? r4((size_t)head_dim) : 0);
     const size_t off_bk = off_bq + (bq ? r4(d_q) : 0);
     const size_t off_bv = off_bk + (bk ? r4(d_kv) : 0);
-    const size_t slab_elems = off_bv + (bv ? r4(d_kv) : 0);
+    const size_t off_pan = off_bv + (bv ? r4(d_kv) : 0);
+    const size_t off_pfn = off_pan + (post_attn_norm ? r4(d) : 0);
+    const size_t slab_elems = off_pfn + (post_ffn_norm ? r4(d) : 0);
     const double t_start = mlx_prof_on() ? mlx_now_s() : 0.0;
     @autoreleasepool {
         id<MTLDevice> dev = s->device;
@@ -3260,12 +3337,18 @@ extern "C" int rsl_mlx_prefill_block_f32(
         id<MTLComputePipelineState> pso_rms4 = mlx_pipeline(dev, @"rsl_mlx_rmsnorm_v4_f32_kernel");
         id<MTLComputePipelineState> pso_add4 = mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel");
         id<MTLComputePipelineState> pso_post = mlx_pipeline(dev, @"rsl_mlx_prefill_qkv_post_f32");
-        id<MTLComputePipelineState> pso_silu = mlx_pipeline(dev, @"rsl_mlx_silu_mul_f32_kernel");
+        id<MTLComputePipelineState> pso_silu = mlx_pipeline(
+            dev, (act & 1) ? @"rsl_mlx_gelu_mul_f32_kernel" : @"rsl_mlx_silu_mul_f32_kernel");
+        // The generic forward's sandwich norms (Gemma 2 / 3, GLM-4).
+        const bool sandwich = post_attn_norm != nullptr || post_ffn_norm != nullptr;
+        id<MTLComputePipelineState> pso_nadd =
+            sandwich ? mlx_pipeline(dev, @"rsl_mlx_norm_add_rmsnorm_v4_f32_kernel") : nil;
         id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel");
         bool tiled = false;
         id<MTLComputePipelineState> pso_flash = mlx_flash_prefill_pso(
             dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled);
         if (pso_rms4 == nil || pso_add4 == nil || pso_post == nil || pso_silu == nil
+            || (sandwich && pso_nadd == nil)
             || pso_add == nil || pso_flash == nil) {
             return 0;  // error already latched
         }
@@ -3292,6 +3375,8 @@ extern "C" int rsl_mlx_prefill_block_f32(
         if (bq) std::memcpy(sb + off_bq, bq, d_q * sizeof(float));
         if (bk) std::memcpy(sb + off_bk, bk, d_kv * sizeof(float));
         if (bv) std::memcpy(sb + off_bv, bv, d_kv * sizeof(float));
+        if (post_attn_norm) std::memcpy(sb + off_pan, post_attn_norm, d * sizeof(float));
+        if (post_ffn_norm) std::memcpy(sb + off_pfn, post_ffn_norm, d * sizeof(float));
 
         const bool serial = mlx_serial_enc();
         id<MTLCommandBuffer> cb = [s->queue commandBuffer];
@@ -3378,16 +3463,34 @@ extern "C" int rsl_mlx_prefill_block_f32(
             return decline();
         }
         bar();
-        // 6. hidden += o; hnorm2 = rmsnorm(hidden) * ffn_norm.
-        [enc setComputePipelineState:pso_add4];
-        [enc setBuffer:hb offset:0 atIndex:0];
-        [enc setBuffer:slab offset:B(off_o) atIndex:1];
-        [enc setBuffer:slab offset:B(off_fn) atIndex:2];
-        [enc setBuffer:slab offset:B(off_hn2) atIndex:3];
-        [enc setBytes:&dm length:sizeof(int) atIndex:4];
-        [enc setBytes:&eps length:sizeof(float) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_add4), 1, 1)];
+        // 6. hidden += o; hnorm2 = rmsnorm(hidden) * ffn_norm. (Sandwich: hidden +=
+        //    rmsnorm(o) * post_attn_norm, the same launch.)
+        auto norm_add = [&](size_t w1, size_t w2, size_t y, int has2) {
+            [enc setComputePipelineState:pso_nadd];
+            [enc setBuffer:hb offset:0 atIndex:0];
+            [enc setBuffer:slab offset:B(off_o) atIndex:1];
+            [enc setBuffer:slab offset:B(w1) atIndex:2];
+            [enc setBuffer:slab offset:B(w2) atIndex:3];
+            [enc setBuffer:slab offset:B(y) atIndex:4];
+            [enc setBytes:&dm length:sizeof(int) atIndex:5];
+            [enc setBytes:&eps length:sizeof(float) atIndex:6];
+            [enc setBytes:&has2 length:sizeof(int) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_nadd), 1, 1)];
+        };
+        if (post_attn_norm) {
+            norm_add(off_pan, off_fn, off_hn2, 1);
+        } else {
+            [enc setComputePipelineState:pso_add4];
+            [enc setBuffer:hb offset:0 atIndex:0];
+            [enc setBuffer:slab offset:B(off_o) atIndex:1];
+            [enc setBuffer:slab offset:B(off_fn) atIndex:2];
+            [enc setBuffer:slab offset:B(off_hn2) atIndex:3];
+            [enc setBytes:&dm length:sizeof(int) atIndex:4];
+            [enc setBytes:&eps length:sizeof(float) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_add4), 1, 1)];
+        }
         bar();
         // 7. gate / up = W hnorm2 (over the attention's dead region).
         if (!mlx_enc_mm(enc, dev, kg, bwg, owg, slab, B(off_hn2), slab, B(off_gate), d_ff,
@@ -3397,7 +3500,7 @@ extern "C" int rsl_mlx_prefill_block_f32(
             return decline();
         }
         bar();
-        // 8. gate = silu(gate) * up, in place.
+        // 8. gate = silu(gate) * up (GeGLU: gelu_tanh), in place.
         {
             const int cnt = (int)(n * dff);
             [enc setComputePipelineState:pso_silu];
@@ -3414,8 +3517,10 @@ extern "C" int rsl_mlx_prefill_block_f32(
             return decline();
         }
         bar();
-        // 10. hidden += o.
-        {
+        // 10. hidden += o (sandwich: rmsnorm(o) * post_ffn_norm).
+        if (post_ffn_norm) {
+            norm_add(off_pfn, off_pfn, off_o, 0);
+        } else {
             const int cnt = (int)(n * d);
             [enc setComputePipelineState:pso_add];
             [enc setBuffer:hb offset:0 atIndex:0];
@@ -3446,6 +3551,7 @@ extern "C" int rsl_mlx_prefill_block_f32(
     (void)wo_dev; (void)ko; (void)wg_dev; (void)kg; (void)wu_dev; (void)ku; (void)wd_dev;
     (void)kd; (void)d_ff; (void)attn_norm; (void)ffn_norm; (void)inv_freq; (void)q_norm;
     (void)k_norm; (void)bq; (void)bk; (void)bv; (void)hidden; (void)k_mirror; (void)v_mirror;
+    (void)post_attn_norm; (void)post_ffn_norm; (void)act;
     (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)d_model; (void)kv_len_base;
     (void)n_new; (void)max_ctx; (void)rms_eps; (void)window; (void)softcap; (void)rope_il;
     (void)hidden_resident; (void)keep_hidden;

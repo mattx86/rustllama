@@ -670,7 +670,12 @@ commands in the chat REPL/TUI mirror this verb set):
   (28.7 / 322.1), Gemma 2 2B 45.3 / 211.8 (52.6 / 214.2), Gemma 1.1 2B 42.4 / 260.4 (45.4 /
   264.1), Gemma 3n E2B 60.5 / 174.5 (107.4 / 171.0), Gemma 4 E2B 19.0 / 215.4 (27.9 / 208.9),
   Qwen3.5-4B 93.2 / 146.1 (91.8 / 145.2).
-- **SYCL generic forward** (`gen_arch/sycl.rs`, the accel helpers `sycl_gen_*`): a
+- **SYCL / Metal generic forward** (`gen_arch/blocks.rs`, the accel helpers `sycl_gen_*` /
+  `mlx_gen_*`): ONE driver over both backends' device blocks — a backend provides the calls
+  of the `GenBlocks` trait (prepare the mirrors, a prefill layer, fetch the kept residual, a
+  chained decode layer, drain, read rows back), the driver the plan, the layer walk, the
+  fall-back to the host and the K/V traffic (rows cross as f16 bits through `GenRowSink`).
+  Metal where its gate is on, else SYCL. SYCL: a
   `GenModel` whose layers are all plain (no per-layer inputs, AltUp, K/V sharing, shared
   tail, sinks; a q-scale other than 1/√head_dim only through a q head norm, which takes it)
   runs every layer through the llama SYCL blocks — the prefill block over a chunk, the
@@ -690,7 +695,20 @@ commands in the chat REPL/TUI mirror this verb set):
   (default: the prefill block's gate; decode also the decode block's).
   `doctor --sycl-parity`'s block probes run a gen layer (sandwich norms + GeGLU; the
   prefill one with no host K/V, its mirror rows graded): `gen_cos` / `gen_err` /
-  `gen_kv_cos`.
+  `gen_kv_cos`. METAL: the decode block (chained, one wait a token) and the prefill block
+  (the residual kept between layers) take the same extras (`mk::GenExtras`: the sandwich
+  norms as ONE launch with the residual add and the next norm,
+  `rsl_mlx_norm_add_rmsnorm_v4_f32_kernel`; GeGLU's `rsl_mlx_gelu_mul_f32_kernel`; `act`
+  bit 1 makes a block decline rather than leave the FFN to the host). Its mirrors are f32,
+  head-major, one per K/V slot in a thread-local context of their own (`MlxGenCtx`, its own
+  stream; capacity grown by doubling), seeded from / read back into the f16 host store.
+  Gate: `RUSTLLAMA_GEN_MLX=0|1`, default the Metal prefill block's verdict (decode also the
+  decode block's); `doctor --metal-parity`'s block probes run a gen variant (sandwich +
+  GeGLU). Gemma 3 1B Q4_K_M on an M4, pp512 / decode at depth 512 (llama.cpp 2037 / 100.8):
+  host forward 2520 ms / ~15 tok/s -> 381 ms / 89.8 (with the Q5_0 GEMM below; the blocks
+  alone, Q5_0 on the base kernel, 2520 ms / 81.5). Greedy text identical device vs host.
+  What is left of decode: the 262144-row Q8_0 LM head, ~3 ms of the ~11 ms token, in its
+  own command buffer after the chain.
 - **Qwen3-Next (`qwen3next`: Qwen3-Next-80B-A3B, Qwen3-Coder-Next)** runs on the Qwen3.5
   hybrid forward. Its GGUFs keep HF's layout: each DeltaNet layer's q / k / v / z fused in
   `ssm_in` (per key head q | k | v | z) and b / a in `ssm_ba` (per key head b | a), the
@@ -2449,7 +2467,10 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   grade each vs the CPU reference over ragged shapes AND time it against the base kernel;
   on only where correct AND faster; fail-closed). `mlx/rsl_mlx_fast.metal`, a metallib of
   its own (`build.rs` compiles it tolerantly: if this toolchain rejects it, the base
-  library still ships and every fast probe SKIPs). Q4_K / Q6_K / Q8_0 / Q4_0: the DECODE
+  library still ships and every fast probe SKIPs). Q4_K / Q6_K / Q8_0 / Q4_0 and the other
+  32-weight-block formats Q5_0 / Q5_1 / Q4_1 / IQ4_NL (one templated lane and dequant,
+  `rsl_mv_b32<F>` / `rsl_deq16_b32<F>`; the fifth bits spread into each byte by one
+  multiply, IQ4_NL's codebook a constant table): the DECODE
   matvec in the CUDA MMVQ layout (two simdgroups x two rows a 64-thread threadgroup; K-quants
   8 lanes a super-block, 32 weights a lane; Q8_0 / Q4_0 4 lanes a block; the offset /
   minimum terms through the activation sums; `simd_sum` a row) — the base kernels were a
@@ -2469,7 +2490,11 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   on an Apple M4 (10 cores, 16 GB): every Metal kernel family passes `doctor
   --metal-parity`. GPU time there: Q4_K / Q6_K fast matvecs 4.6x / 5.8x the base kernel,
   the GEMMs 7-27x (2.0-2.3 TFLOPS at 2048x4096x512); the base Q8_0 / Q4_0 matvecs already
-  stream ~105 GB/s (of ~120), their fast ones 0.97x / 0.88x and off. TRIED AND REMOVED: a
+  stream ~105 GB/s (of ~120), their fast ones 0.97x / 0.88x and off. The 32-weight formats'
+  GEMMs 8.8-10.7x the base kernel (2048x2048 at 128 tokens ~0.44 ms each); their decode
+  matvecs Q5_0 1.08x, Q5_1 1.07x, IQ4_NL 1.45x, Q4_1 0.89x (off). A Q4_K_M model keeps the
+  tensors whose K is not a multiple of 256 in Q5_0 (Gemma 3 1B's 1152: q / k / v / gate /
+  up), which had run the base GEMM — a thread a row, every weight read once a token. TRIED AND REMOVED: a
   64-token GEMM tile — 4 simdgroups as 2 x 2 of 32 rows x 32 tokens, 16 MMAs for 8 fragment
   loads — at ~550 GFLOPS whether its weight tile was f32, half widened to f32 fragments
   (`thread_elements`), or half times f32 fragments (mixed-type MMA), against 2.2 TFLOPS of

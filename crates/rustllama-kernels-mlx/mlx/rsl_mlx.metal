@@ -216,6 +216,50 @@ kernel void rsl_mlx_add_rmsnorm_v4_f32_kernel(
     for (int i = (int)tid; i < n4; i += (int)tpg) y_norm[i] = hidden[i] * scale * w[i];
 }
 
+// The SANDWICH norm's residual add (Gemma 2 / 3, GLM-4: a block's output is normed before
+// it joins the residual): hidden[row] += rmsnorm(branch[row]) * w1; then, where `has2`,
+// y_norm[row] = rmsnorm(hidden[row]) * w2 (the next norm, as the add + RMSNorm kernel
+// above). A threadgroup a row, float4 a thread. The products in the host's order
+// (x * scale, then * w), so each step is the separate kernels' arithmetic.
+kernel void rsl_mlx_norm_add_rmsnorm_v4_f32_kernel(
+    device       float4 *hidden [[buffer(0)]],
+    device const float4 *branch [[buffer(1)]],
+    device const float4 *w1     [[buffer(2)]],
+    device const float4 *w2     [[buffer(3)]],
+    device       float4 *y_norm [[buffer(4)]],
+    constant int   &d           [[buffer(5)]],
+    constant float &eps         [[buffer(6)]],
+    constant int   &has2        [[buffer(7)]],
+    uint row                    [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_position_in_threadgroup]],
+    uint tpg                    [[threads_per_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[32];
+    const int n4 = d / 4;
+    hidden += (ulong)row * (ulong)n4;
+    branch += (ulong)row * (ulong)n4;
+    y_norm += (ulong)row * (ulong)n4;
+    float ss = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 b = branch[i];
+        ss += dot(b, b);
+    }
+    const float s1 = rsqrt(rsl_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
+    // `part` is read by every simdgroup above before the second sum writes it again.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss2 = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 h = hidden[i] + branch[i] * s1 * w1[i];
+        hidden[i] = h;  // read back below by this same thread only
+        ss2 += dot(h, h);
+    }
+    if (has2 == 0) return;  // uniform: every thread returns
+    const float s2 = rsqrt(rsl_tg_sum(ss2, part, sg, lane, tpg) / (float)d + eps);
+    for (int i = (int)tid; i < n4; i += (int)tpg) y_norm[i] = hidden[i] * s2 * w2[i];
+}
+
 // NEOX split-half RoPE: rotate the (j, j+head_dim/2) pair of each head by
 // angle = pos * inv_freq[j]. Flat grid over n_heads*(head_dim/2). Ports
 // rsl_rope_usm. `il` != 0: the pairs are INTERLEAVED, (2j, 2j+1) — the llama
@@ -374,6 +418,22 @@ kernel void rsl_mlx_silu_mul_f32_kernel(
     const float xv = x[i];
     const float silu = xv / (1.0f + exp(-xv));
     out[i] = silu * y[i];
+}
+
+// out[i] = gelu_tanh(x[i]) * y[i] — GeGLU (Gemma). The CPU kernels' form: 0.5 x (1 + tanh u)
+// = x / (1 + exp(-2u)), u = sqrt(2 / pi) (x + 0.044715 x^3).
+kernel void rsl_mlx_gelu_mul_f32_kernel(
+    device const float *x   [[buffer(0)]],
+    device const float *y   [[buffer(1)]],
+    device       float *out [[buffer(2)]],
+    constant int &n         [[buffer(3)]],
+    uint gid                [[thread_position_in_grid]])
+{
+    const int i = (int)gid;
+    if (i >= n) return;
+    const float xv = x[i];
+    const float u2 = 1.5957692f * (xv + 0.044715f * xv * xv * xv);
+    out[i] = xv / (1.0f + exp(-u2)) * y[i];
 }
 
 // P6-fusions (write-blind mirror of the SYCL rsl_rmsnorm_matvec_f32_usm):

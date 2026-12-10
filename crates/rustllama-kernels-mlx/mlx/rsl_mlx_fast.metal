@@ -1,5 +1,7 @@
 // rsl_mlx_fast.metal — the Metal backend's fast decode matvecs and prefill GEMMs for the
-// four most common weight formats (Q4_K, Q6_K, Q8_0, Q4_0).
+// common weight formats: Q4_K, Q6_K, Q8_0, Q4_0, and the other 32-weight-block formats
+// (Q5_0, Q5_1, Q4_1, IQ4_NL — what a Q4_K_M model stores its tensors of a K that is not a
+// multiple of 256 in: Gemma 3 1B's d_model 1152 puts q / k / v / gate / up in Q5_0).
 //
 // Compiled into a metallib of its OWN (build.rs): these kernels were written without a
 // Mac, so a compile failure here must not take the base kernels in rsl_mlx.metal with
@@ -34,6 +36,10 @@ using namespace metal;
 #define RSL_MLXF_Q6_K 1
 #define RSL_MLXF_Q8_0 2
 #define RSL_MLXF_Q4_0 3
+#define RSL_MLXF_Q5_0 4
+#define RSL_MLXF_Q5_1 5
+#define RSL_MLXF_Q4_1 6
+#define RSL_MLXF_IQ4_NL 7
 
 #define MV_NSG 2   // simdgroups a decode threadgroup
 #define MV_R 4     // rows a simdgroup: each lane's activation loads serve all of them
@@ -290,6 +296,104 @@ kernel void rsl_mlxf_mv_q4_0(
     }
 }
 
+// The other 32-weight-block formats, as Q4_0's lanes: slot il (0..3) of a block is qs
+// bytes [4il, +4) — weights 4il.. (low nibbles) and 16 + 4il.. (high) — 8 blocks a step,
+// 2-byte loads (the blocks are 2-byte aligned only). Layouts (the GGUF blocks):
+//   Q5_0   22 bytes: { f16 d; u32 qh; u8 qs[16] }        d * (q - 16), q = nibble | bit << 4
+//   Q5_1   24 bytes: { f16 d; f16 m; u32 qh; u8 qs[16] } d * q + m
+//   Q4_1   20 bytes: { f16 d; f16 m; u8 qs[16] }         d * nibble + m
+//   IQ4_NL 18 bytes: { f16 d; u8 qs[16] }                d * KV[nibble]
+// qh bit j is weight j's fifth bit. The offsets (Q5_0's -16, the minimum m) fold as a scale
+// times the lane's activation sum.
+constant float RSL_IQ4NL_KV[16] = {-127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f,
+                                   -10.0f, 1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f,
+                                   113.0f};
+
+// Block bytes, qs offset and qh offset (-1: none) of format F (constants after folding).
+#define RSL_B32_BYTES(F) ((F) == RSL_MLXF_Q5_0 ? 22 : (F) == RSL_MLXF_Q5_1 ? 24 : (F) == RSL_MLXF_Q4_1 ? 20 : 18)
+#define RSL_B32_QS(F) ((F) == RSL_MLXF_Q5_0 ? 6 : (F) == RSL_MLXF_Q5_1 ? 8 : (F) == RSL_MLXF_Q4_1 ? 4 : 2)
+#define RSL_B32_QH(F) ((F) == RSL_MLXF_Q5_0 ? 2 : (F) == RSL_MLXF_Q5_1 ? 4 : -1)
+
+// Four bits b0..b3 to bit 4 of bytes 0..3 (b_i * 2^(7i) lands at bit 8i for i = j and at a
+// bit the mask drops otherwise; the terms' bits are all distinct, so nothing carries).
+static inline uint rsl_spread4_b4(uint b) { return ((b * 0x00204081u) & 0x01010101u) << 4; }
+static inline float4 rsl_bytes_f4(uint u) {
+    return float4((float)(u & 0xFFu), (float)((u >> 8) & 0xFFu), (float)((u >> 16) & 0xFFu),
+                  (float)(u >> 24));
+}
+static inline uint rsl_u32_a2(device const uchar *p) {
+    device const ushort *h = (device const ushort *)p;
+    return (uint)h[0] | ((uint)h[1] << 16);
+}
+
+// Lane il's dot of its 8 weights of block `blk` with (xl, xh); xs = their activations' sum.
+template <int F>
+static inline float rsl_b32_lane(device const uchar *blk, int il, float4 xl, float4 xh, float xs) {
+    const float d = rsl_f16_a2(blk);
+    const uint u = rsl_u32_a2(blk + RSL_B32_QS(F) + 4 * il);
+    if (F == RSL_MLXF_IQ4_NL) {
+        const float4 lo = float4(RSL_IQ4NL_KV[u & 15u], RSL_IQ4NL_KV[(u >> 8) & 15u],
+                                 RSL_IQ4NL_KV[(u >> 16) & 15u], RSL_IQ4NL_KV[(u >> 24) & 15u]);
+        const float4 hi = float4(RSL_IQ4NL_KV[(u >> 4) & 15u], RSL_IQ4NL_KV[(u >> 12) & 15u],
+                                 RSL_IQ4NL_KV[(u >> 20) & 15u], RSL_IQ4NL_KV[u >> 28]);
+        return d * (dot(lo, xl) + dot(hi, xh));
+    }
+    uint lo = u & 0x0F0F0F0Fu, hi = (u >> 4) & 0x0F0F0F0Fu;
+    if (RSL_B32_QH(F) >= 0) {
+        const uint qh = rsl_u32_a2(blk + RSL_B32_QH(F));
+        lo |= rsl_spread4_b4((qh >> (4 * il)) & 15u);
+        hi |= rsl_spread4_b4((qh >> (16 + 4 * il)) & 15u);
+    }
+    const float s = dot(rsl_bytes_f4(lo), xl) + dot(rsl_bytes_f4(hi), xh);
+    if (F == RSL_MLXF_Q5_0) return d * (s - 16.0f * xs);
+    return d * s + rsl_f16_a2(blk + 2) * xs;   // Q5_1 / Q4_1: + m
+}
+
+template <int F>
+static inline void rsl_mv_b32(device const uchar *w, device const float *x, device float *out,
+                              int K, int M, uint tg, uint sg, uint lane) {
+    const int nb = K / 32;
+    const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
+    const int il = (int)(lane & 3);
+    float acc[MV_R];
+    for (int r = 0; r < MV_R; ++r) acc[r] = 0.0f;
+    for (int b = (int)(lane >> 2); b < nb; b += 8) {
+        const float4 xl = *(device const float4 *)(x + b * 32 + il * 4);
+        const float4 xh = *(device const float4 *)(x + b * 32 + 16 + il * 4);
+        const float xs = rsl_sum4(xl) + rsl_sum4(xh);
+        for (int r = 0; r < MV_R; ++r) {
+            const int m = row0 + r;
+            if (m >= M) break;
+            device const uchar *blk = w + ((ulong)m * (ulong)nb + (ulong)b) * (ulong)RSL_B32_BYTES(F);
+            acc[r] += rsl_b32_lane<F>(blk, il, xl, xh, xs);
+        }
+    }
+    for (int r = 0; r < MV_R; ++r) {
+        const float v = simd_sum(acc[r]);
+        const int m = row0 + r;
+        if (lane == 0 && m < M) out[m] = v;
+    }
+}
+
+#define RSL_MLXF_MV32(NAME, F)                                                         \
+kernel void NAME(                                                                      \
+    device const uchar *w   [[buffer(0)]],                                             \
+    device const float *x   [[buffer(1)]],                                             \
+    device       float *out [[buffer(2)]],                                             \
+    constant int &K         [[buffer(3)]],                                             \
+    constant int &M         [[buffer(4)]],                                             \
+    uint tg                 [[threadgroup_position_in_grid]],                          \
+    uint sg                 [[simdgroup_index_in_threadgroup]],                        \
+    uint lane               [[thread_index_in_simdgroup]])                             \
+{                                                                                      \
+    rsl_mv_b32<F>(w, x, out, K, M, tg, sg, lane);                                      \
+}
+
+RSL_MLXF_MV32(rsl_mlxf_mv_q5_0, RSL_MLXF_Q5_0)
+RSL_MLXF_MV32(rsl_mlxf_mv_q5_1, RSL_MLXF_Q5_1)
+RSL_MLXF_MV32(rsl_mlxf_mv_q4_1, RSL_MLXF_Q4_1)
+RSL_MLXF_MV32(rsl_mlxf_mv_iq4_nl, RSL_MLXF_IQ4_NL)
+
 // ---------------------------------------------------------------------------------
 // 16 consecutive weights of a row, from column k (a multiple of 16), dequantized.
 // ---------------------------------------------------------------------------------
@@ -365,6 +469,34 @@ static inline void rsl_deq16_q4_0(device const uchar *row, int k, thread float *
     }
 }
 
+template <int F>
+static inline void rsl_deq16_b32(device const uchar *row, int k, thread float *v) {
+    device const uchar *blk = row + (ulong)(k >> 5) * (ulong)RSL_B32_BYTES(F);
+    const float d = rsl_f16_a2(blk);
+    const int hi = (k & 31) >> 4;     // 0: low nibbles (weights 0..15), 1: high (16..31)
+    const uint sh = (uint)hi * 4u;
+    device const ushort *q = (device const ushort *)(blk + RSL_B32_QS(F));
+    if (F == RSL_MLXF_IQ4_NL) {
+        for (int i = 0; i < 8; ++i) {
+            const uint u = (uint)q[i] >> sh;
+            v[2 * i + 0] = d * RSL_IQ4NL_KV[u & 15u];
+            v[2 * i + 1] = d * RSL_IQ4NL_KV[(u >> 8) & 15u];
+        }
+        return;
+    }
+    uint hb = 0;
+    if (RSL_B32_QH(F) >= 0) hb = rsl_u32_a2(blk + RSL_B32_QH(F)) >> (16u * (uint)hi);
+    const float off = F == RSL_MLXF_Q5_0 ? -16.0f * d : (F == RSL_MLXF_Q5_1 || F == RSL_MLXF_Q4_1)
+                                                            ? rsl_f16_a2(blk + 2) : 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const uint u = (uint)q[i] >> sh;
+        const uint q0 = (u & 15u) | (((hb >> (2 * i)) & 1u) << 4);
+        const uint q1 = ((u >> 8) & 15u) | (((hb >> (2 * i + 1)) & 1u) << 4);
+        v[2 * i + 0] = d * (float)q0 + off;
+        v[2 * i + 1] = d * (float)q1 + off;
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Prefill GEMM: out[n*M + m] = sum_k W[m,k] x[n*K + k], n < N. Grid: (ceil(M/64),
 // ceil(N/32)) threadgroups of 128 threads (4 simdgroups). K % 32 == 0 (every format's
@@ -386,7 +518,8 @@ static inline void rsl_gemm_body(
     if (F == RSL_MLXF_Q4_K) rb = (ulong)(K / 256) * 144ul;
     else if (F == RSL_MLXF_Q6_K) rb = (ulong)(K / 256) * 210ul;
     else if (F == RSL_MLXF_Q8_0) rb = (ulong)(K / 32) * 34ul;
-    else rb = (ulong)(K / 32) * 18ul;
+    else if (F == RSL_MLXF_Q4_0) rb = (ulong)(K / 32) * 18ul;
+    else rb = (ulong)(K / 32) * (ulong)RSL_B32_BYTES(F);
 
     simdgroup_float8x8 acc[2][4];
     for (int i = 0; i < 2; ++i)
@@ -408,7 +541,8 @@ static inline void rsl_gemm_body(
             if (F == RSL_MLXF_Q4_K) rsl_deq16_q4_k(wrow, k0 + wh, v);
             else if (F == RSL_MLXF_Q6_K) rsl_deq16_q6_k(wrow, k0 + wh, v);
             else if (F == RSL_MLXF_Q8_0) rsl_deq16_q8_0(wrow, k0 + wh, v);
-            else rsl_deq16_q4_0(wrow, k0 + wh, v);
+            else if (F == RSL_MLXF_Q4_0) rsl_deq16_q4_0(wrow, k0 + wh, v);
+            else rsl_deq16_b32<F>(wrow, k0 + wh, v);
             // Rows past M read row M-1 (in bounds) and store zeros — a select, not a
             // multiply by 0, which would keep a NaN.
             threadgroup float *dst = sW + wr * GM_LD + wh;
@@ -476,3 +610,7 @@ RSL_MLXF_GEMM(rsl_mlxf_gemm_q4_k, RSL_MLXF_Q4_K)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q6_k, RSL_MLXF_Q6_K)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q8_0, RSL_MLXF_Q8_0)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_q4_0, RSL_MLXF_Q4_0)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_q5_0, RSL_MLXF_Q5_0)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_q5_1, RSL_MLXF_Q5_1)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_q4_1, RSL_MLXF_Q4_1)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_iq4_nl, RSL_MLXF_IQ4_NL)

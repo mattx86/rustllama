@@ -1825,7 +1825,8 @@ fn mlx_cache() -> Option<&'static Mutex<mk::MlxMatvecCache>> {
 }
 
 /// Which of the fast Metal kernels (`mlx/rsl_mlx_fast.metal`: the MMVQ-layout decode
-/// matvecs and the `simdgroup_float8x8` prefill GEMMs of Q4_K / Q6_K / Q8_0 / Q4_0) the
+/// matvecs and the `simdgroup_float8x8` prefill GEMMs of Q4_K / Q6_K / Q8_0 / Q4_0 / Q5_0 /
+/// Q5_1 / Q4_1 / IQ4_NL) the
 /// forward pass runs: per format and kernel, its on-device verdict
 /// (`matvec:mlx_fast:<fmt>` / `gemm:mlx_simd:<fmt>`, `doctor --metal-parity` /
 /// `tune --validate-kernels`: matched the CPU reference AND measured faster than the base
@@ -15023,20 +15024,25 @@ fn with_gen_ctx<R>(f: impl FnOnce(&mut UsmAttnContext) -> Option<R>) -> Option<R
     })
 }
 
+/// A sink for K/V rows of a `GenModel` slot: `(position, kv head, K row, V row)`, each row
+/// `hd` f16 bits — how the shared block driver (`gen_arch/blocks.rs`) seeds a backend's
+/// mirrors from the host store and reads the rows a block wrote back into it.
+pub(crate) type GenRowSink<'a> = dyn FnMut(usize, usize, &[u16], &[u16]) + 'a;
+
 /// Get the thread's gen mirrors ready for a call writing positions `[pos0, end)` of the
 /// sequence `tag` with slot geometry `geo` (`(n_kv, hd)` per K/V slot): room for `end`
 /// positions (a grown allocation starts empty), and every slot's rows `[0, pos0)` valid —
 /// the rows it holds for `tag` stay (at most `prefix_ok`: the sequence may have been cut
-/// back and rewritten since), the rest `seed(slot, from, k, v, cap)` copies in from the
-/// host K/V (rows `[from, pos0)`, head-major f16 bits; a windowed slot needs only its
-/// window). False = no SYCL context, or an allocation failed.
+/// back and rewritten since), the rest `seed(slot, from, sink)` hands in from the host K/V
+/// (the rows of `[from, pos0)` it has; a windowed slot needs only its window). False = no
+/// SYCL context, or an allocation failed.
 pub(crate) fn sycl_gen_prepare(
     tag: u64,
     geo: &[(usize, usize)],
     prefix_ok: usize,
     pos0: usize,
     end: usize,
-    mut seed: impl FnMut(usize, usize, &mut [u16], &mut [u16], usize),
+    seed: &mut dyn FnMut(usize, usize, &mut GenRowSink<'_>),
 ) -> bool {
     with_gen_ctx(|ctx| {
         let fits = ctx
@@ -15081,10 +15087,17 @@ pub(crate) fn sycl_gen_prepare(
             g.tag = tag;
             g.valid.iter_mut().for_each(|v| *v = 0);
         }
+        let cap = g.cap;
         for s in 0..geo.len() {
             let have = g.valid[s].min(prefix_ok);
             if have < pos0 {
-                seed(s, have, g.k[s].as_mut_slice(), g.v[s].as_mut_slice(), g.cap);
+                let hd = geo[s].1;
+                let (k, v) = (g.k[s].as_mut_slice(), g.v[s].as_mut_slice());
+                seed(s, have, &mut |p, hh, kr, vr| {
+                    let at = (hh * cap + p) * hd;
+                    k[at..at + hd].copy_from_slice(kr);
+                    v[at..at + hd].copy_from_slice(vr);
+                });
             }
             g.valid[s] = pos0;
         }
@@ -15093,23 +15106,34 @@ pub(crate) fn sycl_gen_prepare(
     .is_some()
 }
 
-/// `f(k, v, cap)` over K/V slot `slot`'s gen mirrors (head-major f16 bits), read after the
-/// blocks that wrote them synced. `None` where there are none.
-pub(crate) fn sycl_gen_mirror<R>(
+/// Hand K/V slot `slot`'s gen mirror rows `[pos0, pos0 + n)` to `sink` (read after the
+/// blocks that wrote them synced). False where there are none.
+pub(crate) fn sycl_gen_read_rows(
     slot: usize,
-    f: impl FnOnce(&[u16], &[u16], usize) -> R,
-) -> Option<R> {
-    USM_ATTN.with(|cell| {
-        let mut slot_ref = cell.try_borrow_mut().ok()?;
-        let g = slot_ref.as_mut()?.gen_kv.as_mut()?;
-        let (k, v) = (g.k.get(slot)?, g.v.get(slot)?);
-        Some(f(k.as_slice(), v.as_slice(), g.cap))
-    })
+    pos0: usize,
+    n: usize,
+    sink: &mut GenRowSink<'_>,
+) -> bool {
+    USM_ATTN
+        .with(|cell| {
+            let mut slot_ref = cell.try_borrow_mut().ok()?;
+            let g = slot_ref.as_mut()?.gen_kv.as_mut()?;
+            let (nkv, hd) = *g.geo.get(slot)?;
+            let (k, v) = (g.k.get(slot)?.as_slice(), g.v.get(slot)?.as_slice());
+            for p in pos0..pos0 + n {
+                for hh in 0..nkv {
+                    let at = (hh * g.cap + p) * hd;
+                    sink(p, hh, k.get(at..at + hd)?, v.get(at..at + hd)?);
+                }
+            }
+            Some(())
+        })
+        .is_some()
 }
 
-/// One `GenModel` layer as the SYCL blocks take it (dense FFN; head norms, biases,
-/// sandwich norms optional).
-pub(crate) struct SyclGenLayer<'a> {
+/// One `GenModel` layer as the SYCL and Metal blocks take it (dense FFN; head norms,
+/// biases, sandwich norms optional).
+pub(crate) struct GenBlockLayer<'a> {
     pub wq: &'a Tensor,
     pub wk: &'a Tensor,
     pub wv: &'a Tensor,
@@ -15137,7 +15161,7 @@ pub(crate) struct SyclGenLayer<'a> {
     pub gelu: bool,
 }
 
-impl SyclGenLayer<'_> {
+impl GenBlockLayer<'_> {
     fn extras(&self) -> sk::DecodeBlockExtras {
         let p = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
         sk::DecodeBlockExtras {
@@ -15179,10 +15203,10 @@ impl SyclGenLayer<'_> {
 /// slot `slot`'s gen mirror (rows `[0, pos0)` there: [`sycl_gen_prepare`]). The residual
 /// stays on the device ([`fetch_resident_prefill_hidden_sycl_f32`]); `resident`: the
 /// previous call left it there and `hidden` is not read. Waits before returning, so the
-/// chunk's K/V rows can be read out ([`sycl_gen_mirror`]). False = declined, nothing
+/// chunk's K/V rows can be read out ([`sycl_gen_read_rows`]). False = declined, nothing
 /// changed (with `resident`, the residual is still the previous layer's).
 pub(crate) fn sycl_gen_prefill(
-    l: &SyclGenLayer,
+    l: &GenBlockLayer,
     slot: usize,
     pos0: usize,
     n: usize,
@@ -15301,7 +15325,7 @@ pub(crate) fn sycl_gen_prefill(
 /// slot in the token's chain. False = declined, nothing queued.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sycl_gen_decode(
-    l: &SyclGenLayer,
+    l: &GenBlockLayer,
     slot: usize,
     step: usize,
     n_steps: usize,
@@ -15432,6 +15456,442 @@ pub(crate) fn sycl_gen_decode_drain(hidden: &mut [f32]) -> bool {
         note_sycl_failure();
     }
     ok
+}
+
+// ---- `GenModel` layers on the Metal blocks ----
+// The Metal twin of the SYCL path above (`gen_arch/blocks.rs` drives both): the decode block
+// CHAINED across a token's layers (one wait, at the drain) and the prefill block a layer a
+// call with the residual kept on the device, each with the generic forward's extras
+// (`mk::GenExtras`: sandwich norms, GeGLU). The host forward ran Gemma on an M4 one
+// projection at a time, each a command buffer and a wait, and attended on the CPU: Gemma 3
+// 1B decoded 15 tok/s (llama.cpp 101). Each K/V slot has an f32 mirror of every position
+// (head-major; the blocks attend over f32 mirrors) in a context of its own, with its own
+// stream — the llama path's `MLX_ATTN` context is shaped by one layer geometry. The host
+// `KvStore` (f16) stays the source of truth, as on SYCL.
+
+/// The thread's Metal gen context: per K/V slot, head-major `[n_kv][cap][hd]` f32 K and V
+/// mirrors (shared memory: the host reads and writes them in place between commands).
+/// `valid[s]`: rows `< valid[s]` of slot `s` hold the sequence `tag`'s K/V.
+struct MlxGenCtx {
+    k: Vec<mk::MlxDeviceBuffer<'static>>,
+    v: Vec<mk::MlxDeviceBuffer<'static>>,
+    geo: Vec<(usize, usize)>,
+    cap: usize,
+    tag: u64,
+    valid: Vec<usize>,
+    /// The last decode layer left the stream's chain open (its residual on the device).
+    chained: bool,
+    /// LAST: every buffer above borrows it (the `'static` is this context's lie), so they
+    /// drop first.
+    stream: mk::MlxStream,
+}
+
+thread_local! {
+    static MLX_GEN: std::cell::RefCell<Option<MlxGenCtx>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `GenModel` layers run on the Metal device blocks: `RUSTLLAMA_GEN_MLX=0|1` off /
+/// forced, else where the Metal prefill block's verdict is on (its probe grades the
+/// generic forward's layer too) and no CUDA GPU is active.
+pub fn mlx_gen_enabled() -> bool {
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    let forced = *ON.get_or_init(
+        || match std::env::var("RUSTLLAMA_GEN_MLX").ok().as_deref() {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        },
+    );
+    !cuda_active() && mlx_active() && forced.unwrap_or_else(mlx_prefill_block_enabled)
+}
+
+/// Whether a `GenModel` decode step runs on the Metal decode block (the llama path's
+/// decode-block verdict too; `RUSTLLAMA_GEN_MLX=0` off).
+pub fn mlx_gen_decode_enabled() -> bool {
+    mlx_gen_enabled() && dev_attn_mlx_enabled()
+}
+
+/// [`sycl_gen_prepare`] on the Metal gen context (created here on first use).
+pub(crate) fn mlx_gen_prepare(
+    tag: u64,
+    geo: &[(usize, usize)],
+    prefix_ok: usize,
+    pos0: usize,
+    end: usize,
+    seed: &mut dyn FnMut(usize, usize, &mut GenRowSink<'_>),
+) -> bool {
+    MLX_GEN
+        .with(|cell| {
+            let mut slot = cell.try_borrow_mut().ok()?;
+            if slot.is_none() {
+                *slot = Some(MlxGenCtx {
+                    k: Vec::new(),
+                    v: Vec::new(),
+                    geo: Vec::new(),
+                    cap: 0,
+                    tag: 0,
+                    valid: Vec::new(),
+                    chained: false,
+                    stream: mk::MlxStream::create(mlx_device_index())?,
+                });
+            }
+            let ctx = slot.as_mut()?;
+            if ctx.chained {
+                // (The driver drains every chain it opens; a leftover is abandoned.)
+                ctx.chained = false;
+                // SAFETY: this thread's own stream; no residual is wanted.
+                let _ = unsafe { mk::decode_block_drain(&ctx.stream, None) };
+            }
+            if !(ctx.geo == geo && ctx.cap >= end) {
+                let old_cap = ctx.cap;
+                // Free the old mirrors first (unified memory: they are the host's RAM).
+                ctx.k.clear();
+                ctx.v.clear();
+                ctx.geo.clear();
+                ctx.cap = 0;
+                let cap = end.max(old_cap * 2).max(1024).next_multiple_of(256);
+                for &(nkv, hd) in geo {
+                    let bytes = (nkv * hd * cap * 4).max(4);
+                    use dev_attn::AttnDev;
+                    // SAFETY: the buffers live in `ctx` beside the stream they borrow, which
+                    // drops after them (field order).
+                    let (kb, vb) = unsafe {
+                        (
+                            dev_attn::MlxAttn::alloc_static(&ctx.stream, bytes)?,
+                            dev_attn::MlxAttn::alloc_static(&ctx.stream, bytes)?,
+                        )
+                    };
+                    ctx.k.push(kb);
+                    ctx.v.push(vb);
+                }
+                ctx.geo = geo.to_vec();
+                ctx.cap = cap;
+                ctx.valid = vec![0; geo.len()];
+            }
+            if ctx.tag != tag {
+                ctx.tag = tag;
+                ctx.valid.iter_mut().for_each(|v| *v = 0);
+            }
+            let cap = ctx.cap;
+            for s in 0..geo.len() {
+                let have = ctx.valid[s].min(prefix_ok);
+                if have < pos0 {
+                    let (nkv, hd) = geo[s];
+                    let n = nkv * cap * hd;
+                    // SAFETY: shared memory of `n` f32 (allocated above); no command buffer
+                    // is using it (no chain is open and the prefill block waits).
+                    let (k, v) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(ctx.k[s].as_mut_ptr() as *mut f32, n),
+                            std::slice::from_raw_parts_mut(ctx.v[s].as_mut_ptr() as *mut f32, n),
+                        )
+                    };
+                    seed(s, have, &mut |p, hh, kr, vr| {
+                        let at = (hh * cap + p) * hd;
+                        for (d, x) in k[at..at + hd].iter_mut().zip(kr) {
+                            *d = half::f16::from_bits(*x).to_f32();
+                        }
+                        for (d, x) in v[at..at + hd].iter_mut().zip(vr) {
+                            *d = half::f16::from_bits(*x).to_f32();
+                        }
+                    });
+                }
+                ctx.valid[s] = pos0;
+            }
+            Some(())
+        })
+        .is_some()
+}
+
+/// [`sycl_gen_read_rows`] on the Metal gen mirrors (their f32 rows to f16 bits, as the host
+/// store holds them).
+pub(crate) fn mlx_gen_read_rows(
+    slot: usize,
+    pos0: usize,
+    n: usize,
+    sink: &mut GenRowSink<'_>,
+) -> bool {
+    MLX_GEN
+        .with(|cell| {
+            let r = cell.try_borrow().ok()?;
+            let ctx = r.as_ref()?;
+            let (nkv, hd) = *ctx.geo.get(slot)?;
+            if pos0 + n > ctx.cap {
+                return None;
+            }
+            let len = nkv * ctx.cap * hd;
+            // SAFETY: shared memory of `len` f32 the finished command buffers wrote.
+            let (k, v) = unsafe {
+                (
+                    std::slice::from_raw_parts(ctx.k.get(slot)?.as_ptr() as *const f32, len),
+                    std::slice::from_raw_parts(ctx.v.get(slot)?.as_ptr() as *const f32, len),
+                )
+            };
+            let (mut kh, mut vh) = (vec![0u16; hd], vec![0u16; hd]);
+            for p in pos0..pos0 + n {
+                for hh in 0..nkv {
+                    let at = (hh * ctx.cap + p) * hd;
+                    for (d, x) in kh.iter_mut().zip(&k[at..at + hd]) {
+                        *d = half::f16::from_f32(*x).to_bits();
+                    }
+                    for (d, x) in vh.iter_mut().zip(&v[at..at + hd]) {
+                        *d = half::f16::from_f32(*x).to_bits();
+                    }
+                    sink(p, hh, &kh, &vh);
+                }
+            }
+            Some(())
+        })
+        .is_some()
+}
+
+impl GenBlockLayer<'_> {
+    /// The Metal blocks' format codes of q, k, v, o, gate, up, down, each K-aligned
+    /// (`mlx_block_weight_kind`), and their device pointers in the matvec cache.
+    fn mlx_weights(&self) -> Option<[mk::PrefillWeight; 7]> {
+        let d = self.d_model;
+        let ts = [
+            self.wq, self.wk, self.wv, self.wo, self.gate, self.up, self.down,
+        ];
+        let ks = [d, d, d, self.n_heads * self.hd, d, d, self.d_ff];
+        let mut w = [mk::PrefillWeight {
+            ptr: std::ptr::null(),
+            code: 0,
+        }; 7];
+        let mut cache = mlx_cache()?.lock().ok()?;
+        for i in 0..7 {
+            let (code, align) = mlx_block_weight_kind(ts[i].dtype)?;
+            if ks[i] % align != 0 {
+                return None;
+            }
+            let wb = as_bytes(ts[i]);
+            w[i] = mk::PrefillWeight {
+                ptr: cache.weight_device_ptr(wb.as_ptr() as usize, wb)?,
+                code,
+            };
+        }
+        Some(w)
+    }
+
+    fn mlx_extras(&self) -> mk::GenExtras {
+        let p = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+        mk::GenExtras {
+            post_attn_norm: p(self.post_attn_norm),
+            post_ffn_norm: p(self.post_ffn_norm),
+            gelu: self.gelu,
+            need_ffn: true,
+        }
+    }
+}
+
+/// [`sycl_gen_prefill`] on the Metal prefill block: layer `l` over the `n` rows at `pos0..`,
+/// K/V into slot `slot`'s gen mirror, the residual kept on the device
+/// ([`mlx_gen_prefill_fetch`]; `resident`: the previous call kept it). Waits.
+pub(crate) fn mlx_gen_prefill(
+    l: &GenBlockLayer,
+    slot: usize,
+    pos0: usize,
+    n: usize,
+    hidden: &mut [f32],
+    resident: bool,
+) -> bool {
+    if n == 0 || !l.shapes_ok() || (!resident && hidden.len() != n * l.d_model) {
+        return false;
+    }
+    let Some(w) = l.mlx_weights() else {
+        return false;
+    };
+    MLX_GEN
+        .with(|cell| {
+            let mut r = cell.try_borrow_mut().ok()?;
+            let ctx = r.as_mut()?;
+            let (cap, valid) = (ctx.cap, *ctx.valid.get(slot)?);
+            if ctx.chained || valid < pos0 || pos0 + n > cap {
+                return None;
+            }
+            let weights = mk::PrefillWeights {
+                q: w[0],
+                k: w[1],
+                v: w[2],
+                o: w[3],
+                gate: w[4],
+                up: w[5],
+                down: w[6],
+                d_ff: l.d_ff as u32,
+            };
+            let p = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+            let norms = mk::PrefillNorms {
+                attn_norm: l.attn_norm.as_ptr(),
+                ffn_norm: l.ffn_norm.as_ptr(),
+                inv_freq: l.inv_freq.as_ptr(),
+                q_norm: p(l.q_norm),
+                k_norm: p(l.k_norm),
+                bias: [p(l.bias.0), p(l.bias.1), p(l.bias.2)],
+            };
+            let shape = mk::PrefillShape {
+                n_heads: l.n_heads as u32,
+                n_kv_heads: l.n_kv as u32,
+                head_dim: l.hd as u32,
+                d_model: l.d_model as u32,
+                kv_len_base: pos0 as u32,
+                n_new: n as u32,
+                max_ctx: cap as u32,
+                rms_eps: l.eps,
+                window: l.window,
+                softcap: l.softcap,
+                rope_interleaved: false,
+            };
+            let (kmir, vmir) = (ctx.k[slot].as_mut_ptr(), ctx.v[slot].as_mut_ptr());
+            // SAFETY: the weights are the matvec cache's uploads of the validated formats and
+            // shapes; the norms / inv_freq / extras are host slices of the checked lengths;
+            // `hidden` holds `n · d_model` floats (unread when resident); the mirrors are
+            // slot `slot`'s `[n_kv][cap][hd]` f32 buffers on this stream, valid through
+            // `pos0`. The call waits before returning.
+            let r = unsafe {
+                mk::prefill_block_f32(
+                    &ctx.stream,
+                    &weights,
+                    &norms,
+                    l.mlx_extras(),
+                    hidden.as_mut_ptr(),
+                    kmir,
+                    vmir,
+                    shape,
+                    resident,
+                    true,
+                )
+            };
+            match r {
+                Ok(true) => {
+                    ctx.valid[slot] = pos0 + n;
+                    Some(true)
+                }
+                _ => Some(false),
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// The residual [`mlx_gen_prefill`] kept on the device, into `hidden`.
+pub(crate) fn mlx_gen_prefill_fetch(hidden: &mut [f32]) -> bool {
+    MLX_GEN
+        .with(|cell| {
+            let r = cell.try_borrow().ok()?;
+            let ctx = r.as_ref()?;
+            // SAFETY: this thread's own stream; `hidden` is the kept chunk's size.
+            unsafe { mk::prefill_block_fetch(&ctx.stream, hidden) }.then_some(())
+        })
+        .is_some()
+}
+
+/// [`sycl_gen_decode`] on the Metal decode block: layer `l` over the one row at `pos`,
+/// CHAINED into the stream's open command buffer (the residual stays on the device until
+/// [`mlx_gen_decode_drain`]). K/V into slot `slot`'s gen mirror (valid through `pos`). False
+/// = declined, nothing encoded (an open chain stays for the drain).
+pub(crate) fn mlx_gen_decode(
+    l: &GenBlockLayer,
+    slot: usize,
+    pos: usize,
+    hidden: &mut [f32],
+) -> bool {
+    let d = l.d_model;
+    if !l.shapes_ok() || hidden.len() != d {
+        return false;
+    }
+    let Some(w) = l.mlx_weights() else {
+        return false;
+    };
+    let mut h_norm2 = vec![0f32; d];
+    let mut k_row = vec![0f32; l.n_kv * l.hd];
+    let mut v_row = vec![0f32; l.n_kv * l.hd];
+    MLX_GEN
+        .with(|cell| {
+            let mut r = cell.try_borrow_mut().ok()?;
+            let ctx = r.as_mut()?;
+            let (cap, valid) = (ctx.cap, *ctx.valid.get(slot)?);
+            if valid < pos || pos >= cap {
+                return None;
+            }
+            let p = |v: Option<&[f32]>| v.map_or(std::ptr::null(), |v| v.as_ptr());
+            let (kmir, vmir) = (ctx.k[slot].as_mut_ptr(), ctx.v[slot].as_mut_ptr());
+            // SAFETY: as `mlx_gen_prefill`; `hidden` / `h_norm2` / `k_row` / `v_row` are
+            // sized to the dims (written only where the layer does not chain). `chain_in`
+            // continues the chain the previous layer left open on this stream.
+            let res = unsafe {
+                mk::decode_attn_block_f32(
+                    &ctx.stream,
+                    w[0].ptr,
+                    w[0].code,
+                    w[1].ptr,
+                    w[1].code,
+                    w[2].ptr,
+                    w[2].code,
+                    w[3].ptr,
+                    w[3].code,
+                    Some((
+                        w[4].ptr,
+                        w[4].code,
+                        w[5].ptr,
+                        w[5].code,
+                        w[6].ptr,
+                        w[6].code,
+                        l.d_ff as u32,
+                    )),
+                    l.attn_norm.as_ptr(),
+                    l.ffn_norm.as_ptr(),
+                    l.inv_freq.as_ptr(),
+                    p(l.q_norm),
+                    p(l.k_norm),
+                    [p(l.bias.0), p(l.bias.1), p(l.bias.2)],
+                    l.mlx_extras(),
+                    hidden.as_mut_ptr(),
+                    h_norm2.as_mut_ptr(),
+                    k_row.as_mut_ptr(),
+                    v_row.as_mut_ptr(),
+                    kmir,
+                    vmir,
+                    l.n_heads as u32,
+                    l.n_kv as u32,
+                    l.hd as u32,
+                    d as u32,
+                    pos as u32,
+                    cap as u32,
+                    pos as u32 + 1,
+                    l.eps,
+                    l.window as i32,
+                    l.softcap,
+                    false,
+                    ctx.chained,
+                    true,
+                )
+            };
+            match res {
+                Ok((true, true, chained)) => {
+                    // (Unchained, the block wrote `hidden` and this row into the mirror.)
+                    ctx.chained = chained;
+                    ctx.valid[slot] = pos + 1;
+                    Some(true)
+                }
+                _ => Some(false),
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Complete the layers [`mlx_gen_decode`] chained: wait, and copy the residual into `hidden`
+/// (already there where the last layer did not chain). False = the GPU failed.
+pub(crate) fn mlx_gen_decode_drain(hidden: &mut [f32]) -> bool {
+    MLX_GEN
+        .with(|cell| {
+            let mut r = cell.try_borrow_mut().ok()?;
+            let ctx = r.as_mut()?;
+            if !std::mem::take(&mut ctx.chained) {
+                return Some(());
+            }
+            // SAFETY: this thread's own stream; `hidden` is the model's width.
+            unsafe { mk::decode_block_drain(&ctx.stream, Some(hidden)) }.ok()
+        })
+        .is_some()
 }
 
 /// Whether the hybrid (qwen35) forward runs device-resident on the SYCL GPU
@@ -16142,6 +16602,7 @@ pub fn try_decode_attn_block_mlx_f32(
                 q_norm.map_or(std::ptr::null(), |w| w.as_ptr()),
                 k_norm.map_or(std::ptr::null(), |w| w.as_ptr()),
                 qkv_bias.map(|b| b.map_or(std::ptr::null(), |b| b.as_ptr())),
+                mk::GenExtras::default(),
                 hidden.as_mut_ptr(),
                 h_norm2.as_mut_ptr(),
                 k_buf.as_mut_ptr(),
@@ -16549,6 +17010,7 @@ pub fn try_prefill_block_mlx_f32(
                 &ctx.stream,
                 &weights,
                 &norms,
+                mk::GenExtras::default(),
                 hidden.as_mut_ptr(),
                 kmir,
                 vmir,

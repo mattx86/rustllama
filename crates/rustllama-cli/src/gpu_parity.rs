@@ -22544,11 +22544,14 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             // q / k / v biases (Qwen1.5 / 2), and the formats a Q4_K_M / legacy model
             // mixes in (k Q4_0, v and down Q6_K, up Q8_0), each through the block's
             // format-code table (`mlx_block_matvec_kernel`).
-            for variant in 0..2u32 {
+            // 2 = the generic forward's layer (Gemma 2 / 3, GLM-4): Qwen-style plus the
+            // sandwich norms on the attention and FFN outputs and GeGLU (`mk::GenExtras`).
+            for variant in 0..3u32 {
                 if early.is_some() {
                     break;
                 }
-                let qwen = variant == 1;
+                let qwen = variant >= 1;
+                let gen = variant == 2;
                 // (format, block code) of q, k, v, o, gate, up, down — the same synthesis +
                 // CPU matvec the matvec probes use, so the per-row dequant matches the kernel.
                 // Wq [d_q x D_MODEL], Wk/Wv [d_kv x D_MODEL], Wo [D_MODEL x d_q],
@@ -22608,6 +22611,24 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         }
                     }
                 }
+                // The sandwich norms (their own stream: the draws above stay as they were).
+                let mut rng2 = XorShift(0x5A4D_1C4E);
+                let pan: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng2.f32_pm(0.2)).collect();
+                let pfn: Vec<f32> = (0..D_MODEL).map(|_| 0.5 + rng2.f32_pm(0.2)).collect();
+                let gen_x = if gen {
+                    mk::GenExtras {
+                        post_attn_norm: pan.as_ptr(),
+                        post_ffn_norm: pfn.as_ptr(),
+                        gelu: true,
+                        need_ffn: true,
+                    }
+                } else {
+                    mk::GenExtras::default()
+                };
+                let renorm = |x: &mut Vec<f32>, w: &[f32]| {
+                    let src = x.clone();
+                    k::rmsnorm_f32_row(&src, w, x, EPS);
+                };
                 // ---- CPU reference (identical op sequence, all f32) ----
                 let rope = |qk: &mut [f32], nh: usize| {
                     for hh in 0..nh {
@@ -22743,6 +22764,9 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         );
                         let mut o_ref = vec![0f32; D_MODEL];
                         mv(3)(&wo, &attn_ref, &mut o_ref, D_MODEL, d_q);
+                        if gen {
+                            renorm(&mut o_ref, &pan);
+                        }
                         let mut hidden_ref = hidden0.clone();
                         for i in 0..D_MODEL {
                             hidden_ref[i] += o_ref[i];
@@ -22754,9 +22778,18 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         mv(4)(&wgate, &hnorm2_ref, &mut gate_ref, D_FF, D_MODEL);
                         mv(5)(&wup, &hnorm2_ref, &mut up_ref, D_FF, D_MODEL);
                         let mut act_ref = vec![0f32; D_FF];
-                        k::silu_mul_f32(&gate_ref, &up_ref, &mut act_ref);
+                        if gen {
+                            for ((a, g), u) in act_ref.iter_mut().zip(&gate_ref).zip(&up_ref) {
+                                *a = gelu_tanh(*g) * u;
+                            }
+                        } else {
+                            k::silu_mul_f32(&gate_ref, &up_ref, &mut act_ref);
+                        }
                         let mut ffn_out_ref = vec![0f32; D_MODEL];
                         mv(6)(&wdown, &act_ref, &mut ffn_out_ref, D_MODEL, D_FF);
+                        if gen {
+                            renorm(&mut ffn_out_ref, &pfn);
+                        }
                         for i in 0..D_MODEL {
                             hidden_ref[i] += ffn_out_ref[i];
                         }
@@ -22812,6 +22845,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 } else {
                                     [std::ptr::null(); 3]
                                 },
+                                gen_x,
                                 hidden_dev.as_mut_ptr(),
                                 hnorm2_dev.as_mut_ptr(),
                                 k_row_dev.as_mut_ptr(),
@@ -22919,6 +22953,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                     } else {
                                         [std::ptr::null(); 3]
                                     },
+                                    gen_x,
                                     h.as_mut_ptr(),
                                     hn2.as_mut_ptr(),
                                     kr.as_mut_ptr(),
@@ -23011,7 +23046,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         key,
                         &format!(
                             "cos={worst_cos:.6} max_rel={worst_rel:.4} \
-                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen variants, base + \
+                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen / gen (sandwich + GeGLU) variants, base + \
                                  fast matvecs; chain_exact)"
                         ),
                     );
@@ -23050,8 +23085,10 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             let mut early: Option<(&'static str, String)> = None;
             let saved_mask = mk::fast_mask();
             let fast_gemm = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_gemm_bit(i));
-            'variants: for variant in 0..2u32 {
-                let qwen = variant == 1;
+            // 2 = the generic forward's layer: Qwen-style + sandwich norms + GeGLU.
+            'variants: for variant in 0..3u32 {
+                let qwen = variant >= 1;
+                let gen = variant == 2;
                 let fmts: [(&str, i32); 7] = if qwen {
                     [
                         ("q4_k", 0),
@@ -23104,6 +23141,19 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         }
                     }
                 }
+                let mut rng2 = XorShift(0x5A4D_1C4E ^ variant);
+                let pan: Vec<f32> = (0..DM).map(|_| 0.5 + rng2.f32_pm(0.2)).collect();
+                let pfn: Vec<f32> = (0..DM).map(|_| 0.5 + rng2.f32_pm(0.2)).collect();
+                let gen_x = if gen {
+                    mk::GenExtras {
+                        post_attn_norm: pan.as_ptr(),
+                        post_ffn_norm: pfn.as_ptr(),
+                        gelu: true,
+                        need_ffn: true,
+                    }
+                } else {
+                    mk::GenExtras::default()
+                };
                 // ---- CPU reference up to the attention (case-independent) ----
                 let mut q_all = vec![0f32; N * d_q];
                 let mut kcache = k_hist.clone();
@@ -23259,6 +23309,10 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                             let h = &mut hidden_ref[r * DM..(r + 1) * DM];
                             let mut o = vec![0f32; DM];
                             mv(3)(&wo, &attn[r * d_q..(r + 1) * d_q], &mut o, DM, d_q);
+                            if gen {
+                                let src = o.clone();
+                                k::rmsnorm_f32_row(&src, &pan, &mut o, EPS);
+                            }
                             for (x, y) in h.iter_mut().zip(&o) {
                                 *x += y;
                             }
@@ -23269,9 +23323,19 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                             mv(4)(&wgate, &hn2, &mut g, DFF, DM);
                             mv(5)(&wup, &hn2, &mut u, DFF, DM);
                             let mut act = vec![0f32; DFF];
-                            k::silu_mul_f32(&g, &u, &mut act);
+                            if gen {
+                                for ((a, gg), uu) in act.iter_mut().zip(&g).zip(&u) {
+                                    *a = gelu_tanh(*gg) * uu;
+                                }
+                            } else {
+                                k::silu_mul_f32(&g, &u, &mut act);
+                            }
                             let mut dn = vec![0f32; DM];
                             mv(6)(&wdown, &act, &mut dn, DM, DFF);
+                            if gen {
+                                let src = dn.clone();
+                                k::rmsnorm_f32_row(&src, &pfn, &mut dn, EPS);
+                            }
                             for (x, y) in h.iter_mut().zip(&dn) {
                                 *x += y;
                             }
@@ -23286,6 +23350,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                                 &fs,
                                 &weights,
                                 &norms,
+                                gen_x,
                                 hidden_dev.as_mut_ptr(),
                                 kmir.as_mut_ptr(),
                                 vmir.as_mut_ptr(),
@@ -23349,6 +23414,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                             &fs,
                             &weights,
                             &norms,
+                            gen_x,
                             h.as_mut_ptr(),
                             km,
                             vm,
@@ -23399,7 +23465,8 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     format!(
                         "cos={worst_cos:.6} scale_err={worst_rel:.1e} kv_cos={worst_kv:.6} \
                          ({N} rows after {BASE}; pass+swa{WIN}+cap50 x llama (interleaved) / \
-                         qwen variants, base + fast GEMMs; kept residual bit-identical)"
+                         qwen / gen (sandwich + GeGLU) variants, base + fast GEMMs; kept residual \
+                         bit-identical)"
                     ),
                 ),
             };

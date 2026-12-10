@@ -57,9 +57,9 @@ use crate::llama_arch::{
 };
 use crate::llama_config::ConfigError;
 
+mod blocks;
 /// The CUDA device-resident form of [`GenModel`]'s forward.
 mod dev;
-mod sycl;
 
 /// A sequence model that brings its own forward + per-request state, driven by the
 /// engine's generation loop in place of the transformer backend (its `LlamaModel` slot
@@ -306,9 +306,9 @@ pub struct GenModel {
     /// The CUDA device-resident forward's weights and scratch ([`dev`]), decided at the
     /// first forward: `None` where it does not apply.
     dev: std::sync::OnceLock<Option<dev::GenDev>>,
-    /// What the SYCL device-block path needs ([`sycl`]), decided at its first use: `None`
+    /// What the device-block path needs ([`blocks`]), decided at its first use: `None`
     /// where a layer is outside its scope.
-    sycl: std::sync::OnceLock<Option<sycl::SyclPlan>>,
+    blocks: std::sync::OnceLock<Option<blocks::BlockPlan>>,
     /// A BIDIRECTIONAL encoder (EmbeddingGemma, `gemma-embedding`): run only through
     /// [`Self::encode`], every query attending to the keys on both sides — a sliding
     /// layer's within its window, a full layer's all of them.
@@ -411,11 +411,11 @@ pub struct GenState {
     /// The K/V on the CUDA device where the device-resident forward runs this request
     /// (`kv` stays empty then); `None` on the host path.
     dev: Option<crate::dev_seq::DevKv>,
-    /// This sequence's identity for the SYCL path's K/V mirrors ([`sycl`]), and how many
+    /// This sequence's identity for the device blocks' K/V mirrors ([`blocks`]), and how many
     /// leading positions those may hold for it: lowered by a truncation (the host may
     /// rewrite what follows), raised only when the device wrote every layer's rows.
-    sycl_tag: u64,
-    sycl_ok: usize,
+    blk_tag: u64,
+    blk_ok: usize,
 }
 
 impl GenState {
@@ -433,7 +433,7 @@ impl GenState {
             return false;
         }
         self.len = len;
-        self.sycl_ok = self.sycl_ok.min(len);
+        self.blk_ok = self.blk_ok.min(len);
         true
     }
 }
@@ -1130,7 +1130,7 @@ impl GenModel {
             gpu_layers: 0,
             head_on_gpu: false,
             dev: std::sync::OnceLock::new(),
-            sycl: std::sync::OnceLock::new(),
+            blocks: std::sync::OnceLock::new(),
             encoder,
         };
         m.plan_gpu();
@@ -1230,8 +1230,8 @@ impl GenModel {
             kv,
             len: 0,
             dev: None,
-            sycl_tag: sycl::next_tag(),
-            sycl_ok: 0,
+            blk_tag: blocks::next_tag(),
+            blk_ok: 0,
         }
     }
 
@@ -1337,10 +1337,10 @@ impl GenModel {
         // Gemma 3n: the layers run over the AltUp streams; `h` is stream 0 going in and
         // the streams' average coming out.
         let mut streams = self.altup.as_ref().map(|a| self.altup_expand(a, &h, n));
-        // The SYCL device blocks take the leading layers where they apply ([`sycl`]); the
-        // host goes on from the first one they did not run.
+        // The SYCL / Metal device blocks take the leading layers where they apply
+        // ([`blocks`]); the host goes on from the first one they did not run.
         let start = if streams.is_none() && ple_in.is_none() {
-            self.sycl_rows(st, &mut h, n, pos0).unwrap_or(0)
+            self.block_rows(st, &mut h, n, pos0).unwrap_or(0)
         } else {
             0
         };
