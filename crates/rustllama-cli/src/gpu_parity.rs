@@ -85,6 +85,95 @@ const Q2_0_LAYOUT: QuantLayout = QuantLayout {
     f16_scales: &[0],
 };
 
+/// The MLX affine formats (rustllama ids 1040..1045, block formats 22..27): 64 weights a
+/// block, an f16 scale s and bias b, then `bits` 8-byte code planes; w = s q + b. Not in
+/// [`LAYOUTS`]: the SYCL probes have no kernel for them.
+const MA_LAYOUTS: [QuantLayout; 6] = [
+    QuantLayout {
+        name: "ma2",
+        block_elems: 64,
+        block_bytes: 20,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma3",
+        block_elems: 64,
+        block_bytes: 28,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma4",
+        block_elems: 64,
+        block_bytes: 36,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma5",
+        block_elems: 64,
+        block_bytes: 44,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma6",
+        block_elems: 64,
+        block_bytes: 52,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma8",
+        block_elems: 64,
+        block_bytes: 68,
+        f16_scales: &[0, 2],
+    },
+];
+
+/// Code `i` (0..64) of an MA block of `bits` bits, read off the layout's definition: MA2 a
+/// 16-byte plane P2 (q(j + 16t) = (P2[j] >> 2t) & 3); MA4 16-byte nibble halves N
+/// (q(32h + j) = N[16h + j] & 15, q(32h + 16 + j) = N[16h + j] >> 4); MA3 = MA2 + bit 2
+/// from the LE u64 after it; MA5 = MA4 + bit 4 from the LE u64 after it; MA6 = MA4 + bits
+/// 4..5 from a P2 plane after it; MA8 a byte each.
+fn ma_ref_code(blk: &[u8], bits: u32, i: usize) -> u32 {
+    let p2 = |at: usize| ((blk[at + i % 16] >> (2 * (i / 16))) & 3) as u32;
+    let nib = |at: usize| {
+        let (h, r) = (i / 32, i % 32);
+        let b = blk[at + 16 * h + r % 16];
+        (if r < 16 { b & 15 } else { b >> 4 }) as u32
+    };
+    let h1 = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&blk[at..at + 8]);
+        ((u64::from_le_bytes(w) >> i) & 1) as u32
+    };
+    match bits {
+        2 => p2(4),
+        3 => p2(4) | (h1(20) << 2),
+        4 => nib(4),
+        5 => nib(4) | (h1(36) << 4),
+        6 => nib(4) | (p2(36) << 4),
+        8 => blk[4 + i] as u32,
+        _ => unreachable!("MA bits {bits}"),
+    }
+}
+
+/// The CPU reference matvec of an MA format (f64 sums of the decoded weights).
+fn ma_ref_matvec<const BITS: u32>(w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    let bb = 4 + 8 * BITS as usize;
+    let nb = k / 64;
+    for (r, o) in out.iter_mut().enumerate().take(m) {
+        let mut acc = 0f64;
+        for b in 0..nb {
+            let blk = &w[(r * nb + b) * bb..(r * nb + b + 1) * bb];
+            let s = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32() as f64;
+            let bias = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32() as f64;
+            for i in 0..64 {
+                let q = ma_ref_code(blk, BITS, i) as f64;
+                acc += (s * q + bias) * x[b * 64 + i] as f64;
+            }
+        }
+        *o = acc as f32;
+    }
+}
+
 /// The GGUF layouts SYCL runs AS STORED past [`LAYOUTS`] (its generic block formats 19..21):
 /// its block-format probes run these too.
 const SYCL_GGUF_LAYOUTS: [&QuantLayout; 3] = [&MXFP4G_LAYOUT, &NVFP4G_LAYOUT, &Q2_0_LAYOUT];
@@ -100,6 +189,7 @@ fn layout_find(name: &str) -> Option<&'static QuantLayout> {
         "nvfp4g" => Some(&NVFP4G_LAYOUT),
         "mxfp4g" => Some(&MXFP4G_LAYOUT),
         "q2_0" => Some(&Q2_0_LAYOUT),
+        "ma2" | "ma3" | "ma4" | "ma5" | "ma6" | "ma8" => MA_LAYOUTS.iter().find(|l| l.name == name),
         _ => LAYOUTS.iter().find(|l| l.name == name),
     }
 }
@@ -339,6 +429,12 @@ fn cpu_matvec_for(name: &str) -> CpuMatvec {
         "nvfp4g" => k::nvfp4::matvec_nvfp4_ggml_w_f32_a,
         "mxfp4g" => k::mxfp::matvec_mxfp4_ggml_w_f32_a,
         "q2_0" => k::matvec_q2_0_w_f32_a,
+        "ma2" => ma_ref_matvec::<2>,
+        "ma3" => ma_ref_matvec::<3>,
+        "ma4" => ma_ref_matvec::<4>,
+        "ma5" => ma_ref_matvec::<5>,
+        "ma6" => ma_ref_matvec::<6>,
+        "ma8" => ma_ref_matvec::<8>,
         _ => unreachable!("unknown dtype {name}"),
     }
 }
@@ -10160,7 +10256,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // block); K = 2560 and, for the 32-weight blocks, 1408 (44 blocks a row, not a multiple
     // of 256; every other Q4_0 / Q5_0 block starts 2 bytes off a word), 9728 / 4096 for some
     // super-block formats (several passes of a block's warps over a row). Type-39 MXFP4 also
-    // at 2880 (gpt-oss's width: 90 blocks a row, every other row 2 bytes off a word).
+    // at 2880 (gpt-oss's width: 90 blocks a row, every other row 2 bytes off a word). The MLX
+    // affine MA2..MA8 (64-weight blocks) at 2560, MA4 / MA8 also at 1408 (22 blocks a row) and
+    // MA4 at 9728 (an FFN down's width).
     for &(dt, fk) in &[
         ("q4_0", 2560usize),
         ("q4_0", 1408),
@@ -10178,6 +10276,15 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         ("iq3_s", 4096),
         ("mxfp4g", 2560),
         ("mxfp4g", 2880),
+        ("ma2", 2560),
+        ("ma3", 2560),
+        ("ma4", 2560),
+        ("ma4", 1408),
+        ("ma4", 9728),
+        ("ma5", 2560),
+        ("ma6", 2560),
+        ("ma8", 2560),
+        ("ma8", 1408),
     ] {
         let name = format!("matvec:gen_mmvq_multi:{dt}@{fk}");
         let name = name.as_str();
@@ -10191,6 +10298,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             "q3_k" => ck::CudaPackedKind::Q3_K,
             "iq3_s" => ck::CudaPackedKind::Iq3_S,
             "mxfp4g" => ck::CudaPackedKind::Mxfp4Ggml,
+            "ma2" => ck::CudaPackedKind::Ma2,
+            "ma3" => ck::CudaPackedKind::Ma3,
+            "ma4" => ck::CudaPackedKind::Ma4,
+            "ma5" => ck::CudaPackedKind::Ma5,
+            "ma6" => ck::CudaPackedKind::Ma6,
+            "ma8" => ck::CudaPackedKind::Ma8,
             _ => ck::CudaPackedKind::Q2_K,
         };
         let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
@@ -10276,7 +10389,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         ck::CudaPackedKind::Mxfp4Ggml => {
                             ck::matvec_mxfp4g_packed_f32(&stream, wp, xp, op, m, fk)
                         }
-                        _ => ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk),
+                        ck::CudaPackedKind::Q2_K => {
+                            ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        // MA2..MA8: each format's public entry
+                        _ => ck::launch_packed_matvec(&stream, kind, wp, xp, op, m, fk),
                     };
                 }
                 off += m;
@@ -12935,18 +13052,30 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         const TK: usize = 4;
         // (gate/up, down, d_ff, sigmoid, norm_topk, weights_scale, sel_bias, shared)
         #[allow(clippy::type_complexity)]
-        let cases: [(&str, &str, usize, bool, bool, f32, bool, bool); 5] = [
+        // The MLX affine formats (an mlx-community MoE's experts: one bit width throughout,
+        // or a mixed recipe's) at d_ff 1408 / 1536 (22 / 24 blocks of 64).
+        let cases: [(&str, &str, usize, bool, bool, f32, bool, bool); 9] = [
             ("q4_k", "q5_0", 1408, false, false, 1.0, false, true), // Qwen1.5-MoE
             ("q4_k", "q8_0", 1408, false, true, 1.0, false, false),
             ("q8_0", "q4_0", 1408, true, true, 2.5, true, false), // DeepSeek-style
             ("q6_k", "q6_k", 1536, false, true, 1.0, false, true),
             ("q4_0", "q4_k", 1536, true, false, 1.0, true, true),
+            ("ma4", "ma4", 1408, false, true, 1.0, false, true),
+            ("ma3", "ma6", 1536, true, true, 2.5, true, false),
+            ("ma8", "ma5", 1536, false, false, 1.0, false, true),
+            ("ma2", "ma8", 1408, false, true, 1.0, false, false),
         ];
         let kind_of = |n: &str| match n {
             "q4_k" => ck::CudaPackedKind::Q4_K,
             "q8_0" => ck::CudaPackedKind::Q8_0,
             "q6_k" => ck::CudaPackedKind::Q6_K,
             "q5_0" => ck::CudaPackedKind::Q5_0,
+            "ma2" => ck::CudaPackedKind::Ma2,
+            "ma3" => ck::CudaPackedKind::Ma3,
+            "ma4" => ck::CudaPackedKind::Ma4,
+            "ma5" => ck::CudaPackedKind::Ma5,
+            "ma6" => ck::CudaPackedKind::Ma6,
+            "ma8" => ck::CudaPackedKind::Ma8,
             _ => ck::CudaPackedKind::Q4_0,
         };
         let mut detail: Vec<String> = Vec::new();
@@ -12955,8 +13084,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             cases.iter().enumerate()
         {
             let tag = format!("{gk}/{dk}");
-            let lg = LAYOUTS.iter().find(|l| l.name == gk).expect("layout");
-            let ld = LAYOUTS.iter().find(|l| l.name == dk).expect("layout");
+            let lg = layout_find(gk).expect("layout");
+            let ld = layout_find(dk).expect("layout");
             let seed = 0x5E00 + 16 * ci as u32;
             let gate = gen_quant_bytes(lg, NE * ff, D, seed);
             let up = gen_quant_bytes(lg, NE * ff, D, seed + 1);
@@ -13620,9 +13749,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
     // ---- raw-block int8 tensor-core GEMM (verdict: gemm:raw_w8a8_tc, W8A8 LOSSY) ----
     // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K / IQ3_XXS / IQ2_XXS /
-    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M / type-39 MXFP4 prefill straight off the GGUF blocks
-    // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
-    // add their block minimum times the activation sum in the fold). Per format: (1) every
+    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M / type-39 MXFP4 / MLX affine MA2..MA8 prefill straight off
+    // the blocks (each kernel decodes them into its int8 slab as it stages; no repacked copy;
+    // Q4_1 / Q5_1 / MA add their block minimum / bias times the activation sum in the fold).
+    // Per format: (1) every
     // batch-size class — the register-direct kernel's one, two and three token fragments and
     // its 16- / 24-token chunks and its stream-K form (forced; Q3_K / Q2_K / IQ3_S), the
     // warp-specialized kernel with partial and full token tiles, forced onto the short batches
@@ -13645,7 +13775,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             usize,
             usize,
         ) -> Result<(), ck::CudaError>;
-        let fmts: [(&str, ck::CudaPackedKind, Bmv); 16] = [
+        let fmts: [(&str, ck::CudaPackedKind, Bmv); 22] = [
             (
                 "q4_0",
                 ck::CudaPackedKind::Q4_0,
@@ -13726,6 +13856,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 ck::CudaPackedKind::Mxfp4Ggml,
                 ck::matvec_mxfp4g_packed_f32_batched,
             ),
+            ("ma2", ck::CudaPackedKind::Ma2, ck::matvec_ma2_packed_f32_batched),
+            ("ma3", ck::CudaPackedKind::Ma3, ck::matvec_ma3_packed_f32_batched),
+            ("ma4", ck::CudaPackedKind::Ma4, ck::matvec_ma4_packed_f32_batched),
+            ("ma5", ck::CudaPackedKind::Ma5, ck::matvec_ma5_packed_f32_batched),
+            ("ma6", ck::CudaPackedKind::Ma6, ck::matvec_ma6_packed_f32_batched),
+            ("ma8", ck::CudaPackedKind::Ma8, ck::matvec_ma8_packed_f32_batched),
         ];
         let mut failed: Option<(&str, String)> = None;
         let mut worst_cos = 1.0f64;
@@ -13966,6 +14102,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 ("q5_0", ck::CudaPackedKind::Q5_0, 1152),
                 ("q4_1", ck::CudaPackedKind::Q4_1, 1152),
                 ("mxfp4g", ck::CudaPackedKind::Mxfp4Ggml, 1152),
+                ("ma4", ck::CudaPackedKind::Ma4, 2560),
+                ("ma3", ck::CudaPackedKind::Ma3, 2560),
+                ("ma8", ck::CudaPackedKind::Ma8, 1152),
             ] {
                 let lay = layout_of(tag);
                 let ld = LAYOUTS.iter().find(|l| l.name == "q4_0").expect("layout");
@@ -14060,7 +14199,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ck::set_gemm_ws_sk(None);
             if failed.is_none() {
                 gdetail =
-                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m; k%128 q5_0, q4_1, mxfp4g); ".into();
+                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m, ma4, ma3; k%128 q5_0, q4_1, mxfp4g, ma8); ".into();
             }
         }
         // (5) Q8_0 / Q5_0 / Q4_0 / IQ4_NL / MXFP4 rows of 128-weight multiples that are not

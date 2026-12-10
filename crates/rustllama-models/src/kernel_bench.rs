@@ -66,6 +66,12 @@ const FORMATS: &[(&str, G, Dtype)] = &[
     ("mxfp4g", G::Mxfp4Ggml, Dtype::Mxfp4GgmlRaw),
     ("nvfp4", G::Nvfp4, Dtype::Nvfp4Raw),
     ("nvfp4g", G::Nvfp4Ggml, Dtype::Nvfp4GgmlRaw),
+    ("ma2", G::Ma2, Dtype::Ma2Raw),
+    ("ma3", G::Ma3, Dtype::Ma3Raw),
+    ("ma4", G::Ma4, Dtype::Ma4Raw),
+    ("ma5", G::Ma5, Dtype::Ma5Raw),
+    ("ma6", G::Ma6, Dtype::Ma6Raw),
+    ("ma8", G::Ma8, Dtype::Ma8Raw),
 ];
 
 /// Names [`run`] accepts in its format filter.

@@ -18126,6 +18126,26 @@ __device__ __forceinline__ float q4_0_row_dot_warp(const unsigned char *row,
     return acc;
 }
 
+// One warp's partial dot of an MLX affine MA2..MA8 row (64-weight blocks, w = s q + b):
+// lane l takes weights l and l + 32 of every block, its bias term b (x_l + x_{l+32}).
+// The MoE step's expert form (not the MMVQ layout: no MA MoE model fits this box to tune
+// one in-model); graded by `step:moe`.
+template <int FMT>
+__device__ __forceinline__ float ma_row_dot_warp(const unsigned char *row, const float *x,
+                                                 int bpr, int lane) {
+    float acc = 0.0f;
+    for (int b = 0; b < bpr; ++b) {
+        const unsigned char *blk = row + (size_t)b * rsl_ma_bb(FMT);
+        const float s = rsl_f16_bits_to_f32((unsigned short)(blk[0] | (blk[1] << 8)));
+        const float bb = rsl_f16_bits_to_f32((unsigned short)(blk[2] | (blk[3] << 8)));
+        const float x0 = x[b * 64 + lane], x1 = x[b * 64 + 32 + lane];
+        acc += s * ((float)rsl_ma_code<FMT>(blk, lane) * x0 +
+                    (float)rsl_ma_code<FMT>(blk, lane + 32) * x1) +
+               bb * (x0 + x1);
+    }
+    return acc;
+}
+
 // Kind codes of the MoE step kernels (mirrored by `MoeStepKind` in lib.rs).
 template <int KIND> struct rsl_moe_kind;
 template <> struct rsl_moe_kind<0> { // Q4_K
@@ -18158,11 +18178,25 @@ template <> struct rsl_moe_kind<4> { // Q4_0
         return q4_0_row_dot_warp(r, x, bpr, l);
     }
 };
+// 5..10: MA2, MA3, MA4, MA5, MA6, MA8 (the generic family's order).
+template <int FMT> struct rsl_moe_kind_ma {
+    static constexpr int BPB = rsl_ma_bb(FMT), EPB = 64;
+    __device__ static float dot(const unsigned char *r, const float *x, int bpr, int l) {
+        return ma_row_dot_warp<FMT>(r, x, bpr, l);
+    }
+};
+template <> struct rsl_moe_kind<5> : rsl_moe_kind_ma<RSL_GEN_MA2> {};
+template <> struct rsl_moe_kind<6> : rsl_moe_kind_ma<RSL_GEN_MA3> {};
+template <> struct rsl_moe_kind<7> : rsl_moe_kind_ma<RSL_GEN_MA4> {};
+template <> struct rsl_moe_kind<8> : rsl_moe_kind_ma<RSL_GEN_MA5> {};
+template <> struct rsl_moe_kind<9> : rsl_moe_kind_ma<RSL_GEN_MA6> {};
+template <> struct rsl_moe_kind<10> : rsl_moe_kind_ma<RSL_GEN_MA8> {};
 
 static int rsl_moe_kind_epb(int kind) {
     switch (kind) {
     case 0: case 2: return 256;
     case 1: case 3: case 4: return 32;
+    case 5: case 6: case 7: case 8: case 9: case 10: return 64;
     default: return 0;
     }
 }
@@ -18964,6 +18998,10 @@ extern "C" int rsl_cuda_moe_step_gate_up(rsl_cuda_stream *s, int kind, const voi
     case 2: moe_step_gate_up_kernel<2><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
     case 3: moe_step_gate_up_kernel<3><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
     case 4: moe_step_gate_up_kernel<4><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
+#define RSL_MOE_GU_MA(K) \
+    case K: moe_step_gate_up_kernel<K><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
+    RSL_MOE_GU_MA(5) RSL_MOE_GU_MA(6) RSL_MOE_GU_MA(7) RSL_MOE_GU_MA(8) RSL_MOE_GU_MA(9) RSL_MOE_GU_MA(10)
+#undef RSL_MOE_GU_MA
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_gate_up");
@@ -18993,6 +19031,10 @@ extern "C" int rsl_cuda_moe_step_down(rsl_cuda_stream *s, int kind, const void *
     case 2: moe_step_down_kernel<2><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
     case 3: moe_step_down_q32_kernel<3, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
     case 4: moe_step_down_q32_kernel<4, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+#define RSL_MOE_DN_MA(K) \
+    case K: moe_step_down_kernel<K><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+    RSL_MOE_DN_MA(5) RSL_MOE_DN_MA(6) RSL_MOE_DN_MA(7) RSL_MOE_DN_MA(8) RSL_MOE_DN_MA(9) RSL_MOE_DN_MA(10)
+#undef RSL_MOE_DN_MA
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_down");

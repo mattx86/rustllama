@@ -302,6 +302,12 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
         Dtype::Mxfp4Raw => Some(q8act::Fmt::Mxfp4),
         Dtype::Mxfp4GgmlRaw => Some(q8act::Fmt::Mxfp4G),
         Dtype::Q2_0Raw => Some(q8act::Fmt::Q2_0),
+        Dtype::Ma2Raw => Some(q8act::Fmt::Ma2),
+        Dtype::Ma3Raw => Some(q8act::Fmt::Ma3),
+        Dtype::Ma4Raw => Some(q8act::Fmt::Ma4),
+        Dtype::Ma5Raw => Some(q8act::Fmt::Ma5),
+        Dtype::Ma6Raw => Some(q8act::Fmt::Ma6),
+        Dtype::Ma8Raw => Some(q8act::Fmt::Ma8),
         _ => None,
     }
 }
