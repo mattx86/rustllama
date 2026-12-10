@@ -1,37 +1,13 @@
 @echo off
-setlocal ENABLEEXTENSIONS
-REM Build / test rustllama for Linux with BOTH GPU backends (Intel SYCL +
-REM NVIDIA CUDA, always compiled in) inside the dedicated Rocky Linux 10
-REM GPU image (CUDA nvcc + Intel oneAPI icx), from Windows. Passes its
-REM arguments straight to scripts/build.sh, e.g.:
+REM Build / test rustllama for Linux x86_64 with BOTH GPU backends (Intel SYCL +
+REM NVIDIA CUDA, always compiled in) inside the Rocky Linux 10 GPU image (CUDA
+REM nvcc + Intel oneAPI icx), from Windows. Passes its arguments straight to
+REM scripts/build.sh, e.g.:
 REM
-REM   scripts\build-linux-gpu-docker.bat            headless, SYCL + CUDA
-REM   scripts\build-linux-gpu-docker.bat --gui      + native egui desktop GUI
+REM   scripts\build-linux-gpu-docker.bat              GUI (native egui) + CLI + server
+REM   scripts\build-linux-gpu-docker.bat --headless   server-only
+REM   scripts\build-linux-gpu-docker.bat test         the test suites
 REM
-REM NOTE: this COMPILES both GPU backends; running them needs the physical
-REM GPU (an NVIDIA driver for CUDA, an Intel GPU + Level Zero for SYCL),
-REM which a Docker container on a non-GPU host does not have. Source is
-REM mounted read-write and the GPU build artifacts use their own /target
-REM volume, separate from the CPU build's.
-
-set "BASE=rustllama-build-linux"
-set "IMG=rustllama-build-gpu"
-for %%I in ("%~dp0..") do set "REPO=%%~fI"
-
-echo ^>^> ensuring base Rocky 10 image (%BASE%)...
-docker image inspect %BASE% >nul 2>&1 || docker build -t %BASE% -f "%~dp0Dockerfile.linux" "%~dp0."
-if errorlevel 1 ( echo ERROR: base image build failed & exit /b 1 )
-
-echo ^>^> building GPU image (%IMG%: + CUDA nvcc + Intel oneAPI icx)...
-docker build -t %IMG% -f "%~dp0Dockerfile.linux-gpu" "%~dp0."
-if errorlevel 1 ( echo ERROR: GPU image build failed & exit /b 1 )
-
-echo ^>^> running scripts/build.sh in the GPU image...
-docker run --rm ^
-  -v "%REPO%:/work" ^
-  -v rustllama_gpu_target:/target ^
-  -v rustllama_cargo_reg:/usr/local/cargo/registry ^
-  -e CARGO_TARGET_DIR=/target ^
-  -w /work ^
-  %IMG% bash scripts/build.sh %*
+REM The images, volumes and mounts are scripts\_docker_linux.bat's.
+call "%~dp0_docker_linux.bat" x86_64 bash scripts/build.sh %*
 exit /b %ERRORLEVEL%

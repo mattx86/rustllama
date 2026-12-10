@@ -75,8 +75,9 @@ mangles long batch strings):
 
 | Goal | Command |
 |------|---------|
-| GUI release artifact (native egui) | `scripts\_build.bat` |
-| Headless server/CLI build | `scripts\_build_headless.bat` |
+| GUI release artifact (native egui) | `scripts\build.bat` |
+| Headless server/CLI build | `scripts\build.bat --headless` |
+| Linux x86_64 / aarch64 build in Docker | `scripts\build-linux-gpu-docker.bat` / `scripts\build-linux-arm64-gpu-docker.bat` |
 | Arbitrary cargo cmd with the full toolchain env | `scripts\build-env.bat build --release …` |
 | Check a **toolchain-free** crate (no env needed) | `cargo check -p rustllama-runtime` |
 
@@ -93,7 +94,7 @@ truth: `.github/workflows/ci.yml`.
 
 **Reading build results:** PowerShell `... | Tee-Object | Select-Object` masks
 cargo's exit code — don't trust `$LASTEXITCODE` through a pipe. Redirect to a
-log (`cmd /c "scripts\_build.bat > build.log 2>&1"`) and scan for `error[`. The
+log (`cmd /c "scripts\build.bat > build.log 2>&1"`) and scan for `error[`. The
 8-line vcvars `'M' is not recognized` noise from `build-env.bat` is **benign**,
 not a failure.
 

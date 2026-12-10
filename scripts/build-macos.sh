@@ -11,9 +11,10 @@
 #
 # The macOS compute stack — WHY this wrapper has no oneAPI/CUDA setup:
 #   * CPU (real): AVX2 on Intel Macs, NEON on Apple Silicon — always compiled.
-#   * MLX / Metal (real, Apple Silicon only): the GPU tier, crates/
-#     rustllama-kernels-mlx. Phase 0 is an inert stub; a live backend lands in
-#     Phase 1 (set MLX_LIB_DIR / MLX_INCLUDE_DIR then — see below).
+#   * Metal (real, Apple Silicon only): the GPU tier, crates/
+#     rustllama-kernels-mlx — Metal kernels compiled by `xcrun metal` into
+#     embedded metallibs + an ObjC++ shim, linking only the system Metal and
+#     Foundation frameworks. On an Intel Mac it builds an inert stub.
 #   * SYCL and CUDA: STUBBED on every Mac. Intel oneAPI (icx/icpx) never
 #     targeted macOS, and NVIDIA dropped macOS CUDA ~2019 and never shipped it
 #     for Apple Silicon — so those kernel crates compile to inert no-op shims
@@ -29,13 +30,6 @@ set -euo pipefail
 # macOS ships bash 3.2, where `set -u` calls an EMPTY array unbound: every array
 # below expands as ${a[@]+"${a[@]}"} (nothing when empty).
 cd "$(dirname "$0")/.."
-
-# Phase-1 MLX link passthrough: if the caller exports MLX_LIB_DIR /
-# MLX_INCLUDE_DIR (the Apple mlx-c SDK), let them reach the kernels-mlx
-# build.rs. Harmless in Phase 0 (the shim doesn't reference libmlx yet); we
-# simply re-export whatever is already set so `cargo` inherits it.
-export MLX_LIB_DIR="${MLX_LIB_DIR:-}"
-export MLX_INCLUDE_DIR="${MLX_INCLUDE_DIR:-}"
 
 cmd="build"; profile="release"; gui=1; arch=""; extra=()
 while [ $# -gt 0 ]; do

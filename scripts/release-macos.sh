@@ -17,9 +17,9 @@
 #     lib/             bundled non-system dylibs, referenced via @rpath and an
 #                      @loader_path/../lib rpath (the Mach-O analogue of the
 #                      Linux $ORIGIN RPATH). On macOS this is just rustllama's
-#                      own librsl_*.dylib backend shims (+ Apple's libmlx in
-#                      Phase 1); the egui GL/windowing + rfd dialogs are macOS
-#                      system frameworks, left on the host.
+#                      own librsl_*.dylib backend shims; Metal, the egui
+#                      GL/windowing + rfd dialogs are macOS system frameworks,
+#                      left on the host.
 #     licenses/THIRD-PARTY-NOTICES.txt  README.md  LICENSE-MIT  LICENSE-APACHE  docs/
 #
 # then `release/rustllama-<version>-macos-<arch>.tar.gz`.
@@ -110,7 +110,7 @@ bundle_macho() {
     if is_system_dylib "$dep"; then continue; fi
     case "$dep" in
       @rpath/*|@loader_path/*|@executable_path/*)
-        # rustllama's own inert backend shim(s): built with an @rpath install
+        # rustllama's own backend shim(s): built with an @rpath install
         # name and copied BESIDE the binary by each kernel crate's build.rs.
         # Resolve from the binary's own dir; the reference is already @rpath so
         # nothing to rewrite — it just needs to land in ./lib + the rpath below.
@@ -126,8 +126,8 @@ bundle_macho() {
         fi
         ;;
       /*)
-        # Absolute path to a non-system dylib (e.g. Apple's libmlx in Phase 1,
-        # or a Homebrew lib). Bundle it, give it an @rpath id, and rewrite THIS
+        # Absolute path to a non-system dylib (e.g. a Homebrew lib). Bundle
+        # it, give it an @rpath id, and rewrite THIS
         # file's reference to the bundled copy.
         if is_system_dylib "$dep"; then continue; fi
         if [ ! -e "$STAGE/lib/$base" ]; then
@@ -180,12 +180,11 @@ else
 fi
 
 # ---- Third-party bundled-library NOTICES ----------------------------------
-# On macOS the dylibs in ./lib are rustllama's OWN inert backend shims
+# On macOS the dylibs in ./lib are rustllama's OWN backend shims
 # (librsl_*.dylib — MIT OR Apache-2.0, same license as the binary); the egui
 # GL/windowing stack + rfd file dialogs are macOS SYSTEM frameworks, provided
-# by the OS and NOT bundled, so they need no notice. In Phase 1 Apple's MLX
-# (libmlx, MIT) is bundled and is the one genuine third-party entry. Classify
-# by basename: librsl_* = ours, anything else = third-party.
+# by the OS and NOT bundled, so they need no notice. Classify by basename:
+# librsl_* = ours, anything else = third-party.
 mkdir -p "$STAGE/licenses"
 NOTICES="$STAGE/licenses/THIRD-PARTY-NOTICES.txt"
 {
@@ -205,8 +204,7 @@ NOTICES="$STAGE/licenses/THIRD-PARTY-NOTICES.txt"
       [ -e "$so" ] || continue
       b="$(basename "$so")"
       case "$b" in
-        librsl_*) printf '%-32s %s\n' "$b" "rustllama (MIT OR Apache-2.0) — inert backend shim" ;;
-        libmlx*)  printf '%-32s %s\n' "$b" "Apple MLX (MIT) — see upstream ml-explore/mlx"; third_party=1 ;;
+        librsl_*) printf '%-32s %s\n' "$b" "rustllama (MIT OR Apache-2.0) — backend shim" ;;
         *)        printf '%-32s %s\n' "$b" "third-party — see upstream for license"; third_party=1 ;;
       esac
     done
@@ -214,7 +212,7 @@ NOTICES="$STAGE/licenses/THIRD-PARTY-NOTICES.txt"
   echo
   if [ "$third_party" = "0" ]; then
     echo "No third-party shared libraries are bundled: every ./lib dylib is"
-    echo "rustllama's own inert backend shim."
+    echo "rustllama's own backend shim."
   fi
 } > "$NOTICES"
 echo ">> wrote licenses/THIRD-PARTY-NOTICES.txt"

@@ -9,7 +9,8 @@ REM                  tables (~3-6 MB .text). `rustllama quantize`
 REM                  reports the feature as unavailable.
 REM     history      bundled sqlite conversation store (~10.9 MB
 REM                  static). /api/conversations 501s; `rustllama
-REM                  conv` reports unavailable.
+REM                  chat show|export|delete <numeric id>` report
+REM                  it unavailable (saved sessions by name work).
 REM     tree-sitter  code-aware RAG chunking grammars (rust+python).
 REM                  RAG still works with the plain-text chunker.
 REM   `gui` is never built here — the native egui GUI deps are skipped.

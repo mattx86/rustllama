@@ -1,37 +1,20 @@
 @echo off
-setlocal ENABLEEXTENSIONS
-REM Fast Linux CPU-core test inside the plain Rocky Linux 10 image (no GPU
-REM toolchains), from Windows via Docker Desktop. Mirrors the CI job: it
-REM `cargo test`s only the crates that have NO Intel-oneAPI / CUDA-toolkit
-REM dependency, so it runs without icx/nvcc.
+REM Fast Linux test of the toolchain-free crates inside the plain Rocky Linux 10
+REM image (no GPU toolchains), from Windows via Docker Desktop. The same crates
+REM and test targets as CI's cargo-check job (.github/workflows/ci.yml,
+REM FREE_CRATES): the ones with NO Intel-oneAPI / CUDA-toolkit dependency, so
+REM they build without icx/nvcc. Extra arguments go to cargo test.
 REM
 REM   scripts\build-linux-docker.bat
 REM
-REM This is NOT a full build: because the compute kernels are real-only,
-REM the GPU-dependent crates (models, engine, server, cli, app) require
-REM Intel oneAPI (icx/icpx) + the CUDA Toolkit (nvcc). For a full Linux
-REM build or test — including the GUI artifact and all three backends —
-REM use scripts\build-linux-gpu-docker.bat (the GPU image has both).
-REM
-REM Source is bind-mounted; the Linux target dir + crate registry live in
-REM named volumes so they never mix with the Windows target/.
-
-set "IMG=rustllama-build-linux"
-for %%I in ("%~dp0..") do set "REPO=%%~fI"
-
-echo ^>^> ensuring plain Rocky Linux 10 image (%IMG%)...
-docker image inspect %IMG% >nul 2>&1 || docker build -t %IMG% -f "%~dp0Dockerfile.linux" "%~dp0."
-if errorlevel 1 ( echo ERROR: docker image build failed & exit /b 1 )
-
-echo ^>^> testing the toolchain-free CPU-core crates in the plain image...
-docker run --rm ^
-  -v "%REPO%:/work:ro" ^
-  -v rustllama_rocky10_target:/target ^
-  -v rustllama_cargo_reg:/usr/local/cargo/registry ^
-  -e CARGO_TARGET_DIR=/target ^
-  -w /work ^
-  %IMG% cargo test ^
+REM This is NOT a full build: because the compute kernels are real-only, the
+REM GPU-dependent crates (models, engine, server, cli, app) require Intel oneAPI
+REM (icx/icpx) + the CUDA Toolkit (nvcc). For a full Linux build or test use
+REM scripts\build-linux-gpu-docker.bat (the GPU image has both).
+REM The image, volumes and mounts are scripts\_docker_linux.bat's.
+call "%~dp0_docker_linux.bat" cpu cargo test --tests --lib ^
     -p rustllama-config -p rustllama-tensor -p rustllama-tokenizer ^
     -p rustllama-gguf -p rustllama-kernels-cpu -p rustllama-l0-sys ^
-    -p rustllama-runtime -p rustllama-hub %*
+    -p rustllama-runtime -p rustllama-hub -p rustllama-npu ^
+    -p rustllama-kernels-common %*
 exit /b %ERRORLEVEL%

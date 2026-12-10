@@ -1,5 +1,5 @@
 @echo off
-setlocal ENABLEEXTENSIONS ENABLEDELAYEDEXPANSION
+setlocal ENABLEEXTENSIONS
 REM Standardized rustllama build/test for Windows — the counterpart to
 REM scripts/build.sh on Linux. All THREE compute backends (Intel SYCL +
 REM NVIDIA CUDA + CPU) are always compiled into the binary; there are no
