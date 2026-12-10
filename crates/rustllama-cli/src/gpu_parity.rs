@@ -127,34 +127,6 @@ const MA_LAYOUTS: [QuantLayout; 6] = [
     },
 ];
 
-/// Code `i` (0..64) of an MA block of `bits` bits, read off the layout's definition: MA2 a
-/// 16-byte plane P2 (q(j + 16t) = (P2[j] >> 2t) & 3); MA4 16-byte nibble halves N
-/// (q(32h + j) = N[16h + j] & 15, q(32h + 16 + j) = N[16h + j] >> 4); MA3 = MA2 + bit 2
-/// from the LE u64 after it; MA5 = MA4 + bit 4 from the LE u64 after it; MA6 = MA4 + bits
-/// 4..5 from a P2 plane after it; MA8 a byte each.
-fn ma_ref_code(blk: &[u8], bits: u32, i: usize) -> u32 {
-    let p2 = |at: usize| ((blk[at + i % 16] >> (2 * (i / 16))) & 3) as u32;
-    let nib = |at: usize| {
-        let (h, r) = (i / 32, i % 32);
-        let b = blk[at + 16 * h + r % 16];
-        (if r < 16 { b & 15 } else { b >> 4 }) as u32
-    };
-    let h1 = |at: usize| {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&blk[at..at + 8]);
-        ((u64::from_le_bytes(w) >> i) & 1) as u32
-    };
-    match bits {
-        2 => p2(4),
-        3 => p2(4) | (h1(20) << 2),
-        4 => nib(4),
-        5 => nib(4) | (h1(36) << 4),
-        6 => nib(4) | (p2(36) << 4),
-        8 => blk[4 + i] as u32,
-        _ => unreachable!("MA bits {bits}"),
-    }
-}
-
 /// The Metal block probes' MLX-affine layer: (format, block code) of q, k, v, o, gate, up,
 /// down — every MA format once.
 const MA_BLOCK_FMTS: [(&str, i32); 7] = [
@@ -167,19 +139,21 @@ const MA_BLOCK_FMTS: [(&str, i32); 7] = [
     ("ma8", 27),
 ];
 
-/// The CPU reference matvec of an MA format (f64 sums of the decoded weights).
+/// The CPU reference matvec of an MA format: f64 sums of the weights decoded by the layout's
+/// one definition (`rustllama_gguf::ma`: `header` + `unpack_codes`).
 fn ma_ref_matvec<const BITS: u32>(w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
-    let bb = 4 + 8 * BITS as usize;
-    let nb = k / 64;
+    use rustllama_gguf::ma;
+    let bb = ma::block_bytes(BITS);
+    let nb = k / ma::BLOCK;
     for (r, o) in out.iter_mut().enumerate().take(m) {
         let mut acc = 0f64;
         for b in 0..nb {
             let blk = &w[(r * nb + b) * bb..(r * nb + b + 1) * bb];
-            let s = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32() as f64;
-            let bias = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32() as f64;
-            for i in 0..64 {
-                let q = ma_ref_code(blk, BITS, i) as f64;
-                acc += (s * q + bias) * x[b * 64 + i] as f64;
+            let (s, bias) = ma::header(blk);
+            let mut q = [0u8; ma::BLOCK];
+            ma::unpack_codes(BITS, &blk[4..], &mut q);
+            for (i, &c) in q.iter().enumerate() {
+                acc += (s as f64 * c as f64 + bias as f64) * x[b * ma::BLOCK + i] as f64;
             }
         }
         *o = acc as f32;
@@ -23479,28 +23453,61 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
         // pair-split and quad-split kernels) at shapes the small probe above never reaches:
         // several key tiles and row blocks, a GQA group of 3 (pad rows), MHA, a group of 16
         // (one head a block), each with no window, a window that cuts through tiles, and a
-        // soft-cap.
+        // soft-cap. Over f32 caches and over f16 ones (the unified f16 host slabs the device
+        // blocks attend over: every kernel's f16 form, and at width 128 the 64-row kernel the
+        // .mm takes from 96 new rows, or 32 after 512 positions — a group of 4 / 3 / 16 /
+        // MHA, a 64-position block that is ragged, and a long prefix); the f16 reference
+        // attends over the f16-rounded caches.
         {
-            let shapes: [(usize, usize, usize); 5] = [
-                (6, 2, 128),
-                (4, 4, 64),
-                (16, 1, 128),
-                (8, 2, 256),
-                (6, 2, 256),
+            // (n_heads, n_kv_heads, head_dim, max_ctx, kv_base, n_new, f16 caches)
+            let shapes: [(usize, usize, usize, usize, usize, usize, bool); 14] = [
+                (6, 2, 128, 192, 37, 75, false),
+                (4, 4, 64, 192, 37, 75, false),
+                (16, 1, 128, 192, 37, 75, false),
+                (8, 2, 256, 192, 37, 75, false),
+                (6, 2, 256, 192, 37, 75, false),
+                (6, 2, 128, 192, 37, 75, true),
+                (4, 4, 64, 192, 37, 75, true),
+                (8, 2, 256, 192, 37, 75, true),
+                (8, 2, 128, 256, 21, 150, true),
+                (6, 2, 128, 256, 37, 130, true),
+                (16, 1, 128, 256, 5, 100, true),
+                (4, 4, 128, 256, 0, 97, true),
+                (8, 2, 128, 640, 540, 40, true),
+                (6, 2, 128, 640, 530, 100, true),
             ];
-            let (max_ctx, kv_base, n_new) = (192usize, 37usize, 75usize);
             let cases: [(u32, f32); 3] = [(0, 0.0), (20, 0.0), (0, 30.0)];
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let (mut worst_cos16, mut worst_rel16) = (1.0f64, 0.0f64);
             let mut err: Option<String> = None;
-            'shapes: for (si, &(n_heads, n_kv_heads, head_dim)) in shapes.iter().enumerate() {
+            'shapes: for (si, &(n_heads, n_kv_heads, head_dim, max_ctx, kv_base, n_new, f16kv)) in
+                shapes.iter().enumerate()
+            {
                 let seed = 101 + si as u32 * 10;
                 let qp = gen_x(n_new * n_heads * head_dim, seed);
-                let kc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 1);
-                let vc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 2);
+                let mut kc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 1);
+                let mut vc = gen_x(n_kv_heads * max_ctx * head_dim, seed + 2);
+                let (kb, vb) = if f16kv {
+                    let to16 = |c: &mut Vec<f32>| -> Vec<u8> {
+                        let mut b = Vec::with_capacity(c.len() * 2);
+                        for x in c.iter_mut() {
+                            let h = half::f16::from_f32(*x);
+                            *x = h.to_f32();
+                            b.extend_from_slice(&h.to_le_bytes());
+                        }
+                        b
+                    };
+                    (
+                        mk::MlxDeviceBuffer::from_host(&fs, &to16(&mut kc)),
+                        mk::MlxDeviceBuffer::from_host(&fs, &to16(&mut vc)),
+                    )
+                } else {
+                    (mk_upload_f32(&fs, &kc), mk_upload_f32(&fs, &vc))
+                };
                 let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
                     mk_upload_f32(&fs, &qp),
-                    mk_upload_f32(&fs, &kc),
-                    mk_upload_f32(&fs, &vc),
+                    kb,
+                    vb,
                     mk::MlxDeviceBuffer::alloc(&fs, n_new * n_heads * head_dim * 4),
                 ) else {
                     err = Some("alloc".into());
@@ -23522,23 +23529,41 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         window as usize,
                         softcap,
                     );
-                    // SAFETY: q/out [n_new*n_heads*head_dim], k/v caches device f32.
+                    // SAFETY: q/out [n_new*n_heads*head_dim], k/v caches device f32 / f16.
                     let res = unsafe {
-                        mk::flash_attn_prefill_f32(
-                            &fs,
-                            qb.as_ptr() as *const f32,
-                            kb.as_ptr() as *const f32,
-                            vb.as_ptr() as *const f32,
-                            ob.as_mut_ptr() as *mut f32,
-                            n_heads,
-                            n_kv_heads,
-                            head_dim,
-                            max_ctx,
-                            kv_base,
-                            n_new,
-                            window as i32,
-                            softcap,
-                        )
+                        if f16kv {
+                            mk::flash_attn_prefill_f16kv(
+                                &fs,
+                                qb.as_ptr() as *const f32,
+                                kb.as_ptr() as *const u16,
+                                vb.as_ptr() as *const u16,
+                                ob.as_mut_ptr() as *mut f32,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                max_ctx,
+                                kv_base,
+                                n_new,
+                                window as i32,
+                                softcap,
+                            )
+                        } else {
+                            mk::flash_attn_prefill_f32(
+                                &fs,
+                                qb.as_ptr() as *const f32,
+                                kb.as_ptr() as *const f32,
+                                vb.as_ptr() as *const f32,
+                                ob.as_mut_ptr() as *mut f32,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                max_ctx,
+                                kv_base,
+                                n_new,
+                                window as i32,
+                                softcap,
+                            )
+                        }
                     };
                     if let Err(e) = res {
                         err = Some(format!("{e:?}"));
@@ -23546,8 +23571,13 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     }
                     let (cos, max_rel) =
                         compare(&mk_download_f32(&ob, n_new * n_heads * head_dim), &cpu_p);
-                    worst_cos = worst_cos.min(cos);
-                    worst_rel = worst_rel.max(max_rel);
+                    if f16kv {
+                        worst_cos16 = worst_cos16.min(cos);
+                        worst_rel16 = worst_rel16.max(max_rel);
+                    } else {
+                        worst_cos = worst_cos.min(cos);
+                        worst_rel = worst_rel.max(max_rel);
+                    }
                 }
             }
             match err {
@@ -23556,18 +23586,19 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     *counts.entry("KERNEL_ERR").or_default() += 1;
                 }
                 None => {
-                    let key: &'static str = if worst_cos > 0.999 && worst_rel < 0.02 {
-                        "OK"
-                    } else {
-                        "MISCOMPUTE"
-                    };
+                    let ok = worst_cos > 0.999
+                        && worst_rel < 0.02
+                        && worst_cos16 > 0.999
+                        && worst_rel16 < 0.02;
+                    let key: &'static str = if ok { "OK" } else { "MISCOMPUTE" };
                     *counts.entry(key).or_default() += 1;
                     cu_emit(
                         "attn:prefill_tiled",
                         key,
                         &format!(
-                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa3/mha/gqa16/w256 x \
-                             pass+swa20+cap30)"
+                            "f32 cos={worst_cos:.6} max_rel={worst_rel:.4} f16 \
+                             cos={worst_cos16:.6} max_rel={worst_rel16:.4} (gqa3/4/16/mha/w64/\
+                             w256, rows64, long prefix x pass+swa20+cap30)"
                         ),
                     );
                 }

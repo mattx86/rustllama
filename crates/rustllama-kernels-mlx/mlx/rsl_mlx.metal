@@ -2112,22 +2112,6 @@ rsl_mlx_flash_prefill_r64<128>(device const float *, device const half *,
     constant int &, constant int &, constant int &, constant float &, constant int &,
     uint2, uint2, uint, uint, uint);
 
-// K / V tile staging and fragment loads for the quad kernel below, f32 or f16 caches (an f16
-// tile is the cache's own values: the fragments are widened as they are loaded).
-inline float4 rsl_qd_ld4(device const float *p) { return *(device const float4 *)p; }
-inline half4 rsl_qd_ld4(device const half *p) { return *(device const half4 *)p; }
-inline void rsl_qd_st4(threadgroup float *p, float4 v) { *(threadgroup float4 *)p = v; }
-inline void rsl_qd_st4(threadgroup half *p, half4 v) { *(threadgroup half4 *)p = v; }
-inline void rsl_qd_frag(thread simdgroup_float8x8 &m, threadgroup const float *p, int s, bool tr) {
-    simdgroup_load(m, p, s, ulong2(0, 0), tr);
-}
-inline void rsl_qd_frag(thread simdgroup_float8x8 &m, threadgroup const half *p, int s, bool tr) {
-    simdgroup_half8x8 h;
-    simdgroup_load(h, p, s, ulong2(0, 0), tr);
-    m.thread_elements()[0] = (float)h.thread_elements()[0];
-    m.thread_elements()[1] = (float)h.thread_elements()[1];
-}
-
 // The tiled flash prefill at head_dim 256, QUAD-SPLIT (the pair kernel's idea one step on: a
 // simdgroup's Q alone would be 32 fragments a lane at this width). A threadgroup is 16 rows =
 // two row groups of 8, and 8 simdgroups: simdgroup (g = sg & 1, c = sg >> 1) holds dims
@@ -2140,7 +2124,10 @@ inline void rsl_qd_frag(thread simdgroup_float8x8 &m, threadgroup const half *p,
 // (512 tokens, 16 q / 4 kv heads — Qwen3.5-4B's attention layers): 1.39 ms over f16 caches,
 // 1.43 over f32; what it replaces: the per-(row, head) kernel at 10.07 ms (the dense prefill
 // block's head width 256, Gemma) and the hybrid forward's a-lane-a-key kernel at 9.38 ms
-// (rsl_mlxh_attn_f16); 512 tokens after 512: 3.71 vs 30.5 / 28.7 ms.
+// (rsl_mlxh_attn_f16); 512 tokens after 512: 3.71 vs 30.5 / 28.7 ms. Over f16 caches the K / V
+// fragments are f16 in float x half MMAs (as the pair kernel's; they were widened to float
+// element by element, which breaks the fragments' register allocation) and the V tile's
+// loads are issued before S, as the pair kernel's — the same bits.
 template <int D, typename KT>
 kernel void rsl_mlx_flash_prefill_quad(
     device const float *q     [[buffer(0)]],
@@ -2229,25 +2216,28 @@ kernel void rsl_mlx_flash_prefill_quad(
     const int so = my_row * BK + my_c;
     float m = -INFINITY;
     float l = 0.0f;
+    constexpr int NC = BK * D4 / NT;  // vec4s a thread stages a tile
+    constexpr bool PFV = sizeof(KT) == 2;
     for (int t0 = t_lo; t0 < t_end; t0 += BK) {
         const int nk = min(BK, t_end - t0);
         threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous tile's V / P are read
-        for (int i = tid; i < BK * D4; i += NT) {
-            const int r = i / D4;
-            const int c4 = i % D4;
-            rsl_qd_st4(tk + r * DK + c4 * 4,
-                       r < nk ? rsl_qd_ld4(kb + (long)(t0 + r) * D + c4 * 4) : (vec<KT, 4>)(0));
+        {
+            vec<KT, 4> kp[NC];
+            rsl_pf_ld<D, NC, NT>(kb, t0, nk, tid, kp);
+            rsl_pf_st<D, DK, NC, NT>(tk, tid, kp);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        vec<KT, 4> vp[NC];
+        if (PFV) rsl_pf_ld<D, NC, NT>(vb, t0, nk, tid, vp);
         // Does any row of this group see a key of the tile? (The same for its 4 simdgroups.)
         const bool g_on = g_live && t0 <= g_pmax && t0 + nk - 1 >= g_tmin;
         if (g_on) {
             simdgroup_float8x8 sf0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 sf1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (int d = 0; d < NQD; ++d) {
-                simdgroup_float8x8 k0, k1;
-                rsl_qd_frag(k0, tk + (c * NQD + d) * 8, DK, true);
-                rsl_qd_frag(k1, tk + 8 * DK + (c * NQD + d) * 8, DK, true);
+                simdgroup_matrix<KT, 8, 8> k0, k1;
+                simdgroup_load(k0, tk + (c * NQD + d) * 8, DK, ulong2(0, 0), true);
+                simdgroup_load(k1, tk + 8 * DK + (c * NQD + d) * 8, DK, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(sf0, qf[d], k0, sf0);
                 simdgroup_multiply_accumulate(sf1, qf[d], k1, sf1);
             }
@@ -2255,12 +2245,8 @@ kernel void rsl_mlx_flash_prefill_quad(
             simdgroup_store(sf1, spart[g][c] + 8, BK);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);  // K is read, the partials written
-        for (int i = tid; i < BK * D4; i += NT) {
-            const int r = i / D4;
-            const int c4 = i % D4;
-            rsl_qd_st4(tk + r * DK + c4 * 4,
-                       r < nk ? rsl_qd_ld4(vb + (long)(t0 + r) * D + c4 * 4) : (vec<KT, 4>)(0));
-        }
+        if (!PFV) rsl_pf_ld<D, NC, NT>(vb, t0, nk, tid, vp);
+        rsl_pf_st<D, DK, NC, NT>(tk, tid, vp);
         if (g_on) {
             const int t = t0 + my_c;
             float s = ((spart[g][0][so] + spart[g][1][so]) + spart[g][2][so]) + spart[g][3][so];
@@ -2306,8 +2292,8 @@ kernel void rsl_mlx_flash_prefill_quad(
                 simdgroup_float8x8 pf;
                 simdgroup_load(pf, spart[g][0] + j * 8, BK);
                 for (int d = 0; d < NQD; ++d) {
-                    simdgroup_float8x8 vf;
-                    rsl_qd_frag(vf, tk + j * 8 * DK + (c * NQD + d) * 8, DK, false);
+                    simdgroup_matrix<KT, 8, 8> vf;
+                    simdgroup_load(vf, tk + j * 8 * DK + (c * NQD + d) * 8, DK);
                     simdgroup_multiply_accumulate(of[d], pf, vf, of[d]);
                 }
             }
