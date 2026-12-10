@@ -2775,6 +2775,9 @@ fn hyb_kernel_check<D: HybProbeDev>(dev: &D) -> Result<(f64, f64, String), Strin
         // A decode row past one split (Metal: the split-KV kernel's partials + combine).
         (1, 300, 16, 4, 256, 531),
         (37, 0, 4, 4, 128, 521),
+        // Many key tiles and a ragged last block (Metal: the quad-split / tiled kernels).
+        (70, 50, 16, 4, 256, 541),
+        (40, 17, 6, 2, 64, 551),
     ] {
         let cap = (pos0 + n).max(64);
         let q = gen_x(n * nh * hd, seed);
@@ -22673,12 +22676,19 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             }
         }
 
-        // attn:prefill_tiled — the tiled flash prefill (head widths 64 / 128) at shapes the
-        // small probe above never reaches: several 32-key tiles and 32-row blocks, a GQA
-        // group of 3 (pad rows), MHA, and a group of 16 (one head a block), each with no
-        // window, a window that cuts through tiles, and a soft-cap.
+        // attn:prefill_tiled — the tiled flash prefill (head widths 64 / 128 / 256: the tiled,
+        // pair-split and quad-split kernels) at shapes the small probe above never reaches:
+        // several key tiles and row blocks, a GQA group of 3 (pad rows), MHA, a group of 16
+        // (one head a block), each with no window, a window that cuts through tiles, and a
+        // soft-cap.
         {
-            let shapes: [(usize, usize, usize); 3] = [(6, 2, 128), (4, 4, 64), (16, 1, 128)];
+            let shapes: [(usize, usize, usize); 5] = [
+                (6, 2, 128),
+                (4, 4, 64),
+                (16, 1, 128),
+                (8, 2, 256),
+                (6, 2, 256),
+            ];
             let (max_ctx, kv_base, n_new) = (192usize, 37usize, 75usize);
             let cases: [(u32, f32); 3] = [(0, 0.0), (20, 0.0), (0, 30.0)];
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
@@ -22757,7 +22767,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         "attn:prefill_tiled",
                         key,
                         &format!(
-                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa3/mha/gqa16 x \
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa3/mha/gqa16/w256 x \
                              pass+swa20+cap30)"
                         ),
                     );

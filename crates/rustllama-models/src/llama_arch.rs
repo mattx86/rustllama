@@ -16356,13 +16356,32 @@ impl LlamaModel {
         // PP-2b: under a pipeline split the last layer is always a stage boundary,
         // so it already downloaded `hidden` (`hidden_dev_resident == false` here) —
         // this drain is reached only on the single-device path (device 0).
+        let lm_head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        // The Metal chain can take the output norm + LM head into its last command buffer
+        // (`mlx_decode_chain_head`); `head_in_chain` = `logits_out` already written.
+        let mut head_in_chain = false;
         if hidden_dev_resident {
             if hidden_on_sycl {
                 // The SYCL chain: ONE host sync for the token's chained layers.
                 crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
             } else if hidden_on_mlx {
                 // The Metal chain: ONE commit + wait for the token's chained layers.
-                crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
+                match crate::accel::mlx_decode_chain_head(
+                    &mut hidden,
+                    &self.weights.output_norm,
+                    cfg.rms_eps,
+                    lm_head,
+                    &mut logits_out[..cfg.vocab_size],
+                ) {
+                    Some(done) => head_in_chain = done,
+                    None => {
+                        crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
+                    }
+                }
             } else {
                 crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, 0);
             }
@@ -16373,11 +16392,6 @@ impl LlamaModel {
         // `final_norm` is already pre-sized + zeroed from the
         // ForwardScratch take at the top of this function; we
         // overwrite it fully in the rmsnorm call below.
-        let lm_head = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.token_embd);
         // P6-fusions: fold the final RMSNorm into the LM-head matvec in one USM
         // dispatch (f32 LM-head weight only; fail-closed via the
         // `fused:rmsnorm_matvec` verdict). On success `logits_out` holds
@@ -16385,7 +16399,8 @@ impl LlamaModel {
         // separate rmsnorm ladder + the matvec are skipped — BYTE-IDENTICAL
         // fallback to those two ops when the verdict is off/absent (or the
         // LM-head weight is not f32, the common quantized case).
-        let rmsnorm_matvec_fused = lm_head.dtype == Dtype::F32
+        let rmsnorm_matvec_fused = !head_in_chain
+            && lm_head.dtype == Dtype::F32
             && self.weights.output_norm.len() >= d
             && crate::accel::try_rmsnorm_matvec_usm_f32(
                 &hidden,
@@ -16397,7 +16412,7 @@ impl LlamaModel {
                 cfg.vocab_size,
                 cfg.rms_eps,
             );
-        if !rmsnorm_matvec_fused {
+        if !head_in_chain && !rmsnorm_matvec_fused {
             // USM → host-pointer SYCL → CPU dispatch ladder.
             if !crate::accel::try_rmsnorm_usm_f32(
                 &hidden,

@@ -1177,6 +1177,19 @@ extern "C" {
         d_model: c_int,
     ) -> c_int;
 
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_decode_chain_head(
+        s: *mut RslMlxStreamRaw,
+        hidden: *mut f32,
+        d_model: c_int,
+        norm_w: *const f32,
+        eps: f32,
+        code: c_int,
+        head_w: *const c_void,
+        vocab: c_int,
+        logits: *mut f32,
+    ) -> c_int;
+
     // A MoE layer's decode FFN opening a decode chain (see `moe_ffn_f32`).
     #[allow(clippy::too_many_arguments)]
     fn rsl_mlx_moe_ffn_f32(
@@ -1391,6 +1404,7 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    fn rsl_mlx_hyb_group(s: *mut RslMlxStreamRaw, on: c_int);
     fn rsl_mlx_hyb_conv_silu(
         s: *mut RslMlxStreamRaw,
         x: *const f32,
@@ -1565,6 +1579,13 @@ pub mod hyb {
         n: usize,
     ) -> bool {
         rsl_mlx_hyb_mm(s.raw(), w, code, x, y, i(m), i(k), i(n)) == 0
+    }
+
+    /// Open (`on`) / close a group: the dispatches inside read only what came before it
+    /// and write apart, so the concurrent encoder puts no barrier between them.
+    pub fn group(s: &MlxStream, on: bool) {
+        // SAFETY: FFI on a live stream (a flag on it).
+        unsafe { rsl_mlx_hyb_group(s.raw(), c_int::from(on)) }
     }
 
     /// The causal depthwise conv + SiLU over `n` rows of `c` channels, `k` (2..=5) taps.
@@ -3812,6 +3833,56 @@ pub unsafe fn decode_block_drain(
         Ok(())
     } else {
         Err(MlxError::Kernel(0))
+    }
+}
+
+/// What [`decode_chain_head`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainHead {
+    /// Nothing: no chain was open, or the head could not be encoded — drain as usual.
+    NotTaken,
+    /// Drained; `hidden` and the logits written.
+    Logits,
+    /// Drained, `hidden` written, no logits: the caller computes the head.
+    Drained,
+}
+
+/// [`decode_block_drain`] with the model's output RMSNorm (`norm_w`, `eps`) and LM head
+/// (`head_w`: block format `code`, `[logits.len()][hidden.len()]`, a device pointer this
+/// stream's registry resolves) encoded into the chain's last command buffer, so the head
+/// runs as the last layer ends — no buffer of its own, no host norm, no second wait.
+/// `Err` = the chained layers failed (the residual is lost, as the drain's error).
+///
+/// # Safety
+/// `head_w` must be a live device pointer from this backend's registry; `norm_w` holds
+/// `hidden.len()` floats.
+pub unsafe fn decode_chain_head(
+    stream: &MlxStream,
+    hidden: &mut [f32],
+    norm_w: &[f32],
+    eps: f32,
+    code: i32,
+    head_w: *const c_void,
+    logits: &mut [f32],
+) -> Result<ChainHead, MlxError> {
+    if norm_w.len() < hidden.len() {
+        return Ok(ChainHead::NotTaken);
+    }
+    match rsl_mlx_decode_chain_head(
+        stream.raw(),
+        hidden.as_mut_ptr(),
+        hidden.len() as c_int,
+        norm_w.as_ptr(),
+        eps,
+        code,
+        head_w,
+        logits.len() as c_int,
+        logits.as_mut_ptr(),
+    ) {
+        1 => Ok(ChainHead::Logits),
+        2 => Ok(ChainHead::Drained),
+        0 => Ok(ChainHead::NotTaken),
+        _ => Err(MlxError::Kernel(0)),
     }
 }
 

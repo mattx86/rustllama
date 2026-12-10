@@ -211,7 +211,11 @@ impl HybOps for MlxOps<'_, '_> {
         k: usize,
         n: usize,
     ) -> bool {
-        mats.iter().all(|&(w, y, m)| self.mm1(w, x, y, m, k, n))
+        // One input, outputs apart: no barrier between them on the concurrent encoder.
+        mk::hyb::group(self.s(), true);
+        let ok = mats.iter().all(|&(w, y, m)| self.mm1(w, x, y, m, k, n));
+        mk::hyb::group(self.s(), false);
+        ok
     }
 
     fn swiglu_ffn(
@@ -226,10 +230,12 @@ impl HybOps for MlxOps<'_, '_> {
         d: usize,
         n: usize,
     ) -> bool {
-        // Serial encoder: the down projection overwrites `x` after gate / up have read it.
-        self.mm1(gate, x, g, ff, d, n)
-            && self.mm1(up, x, u, ff, d, n)
-            && unsafe { mk::hyb::silu_mul(self.s(), g, u, g, n * ff) }
+        // Gate and up as a group; the SiLU product and the down projection (which
+        // overwrites `x` after gate / up have read it) each after a barrier.
+        mk::hyb::group(self.s(), true);
+        let gu = self.mm1(gate, x, g, ff, d, n) && self.mm1(up, x, u, ff, d, n);
+        mk::hyb::group(self.s(), false);
+        gu && unsafe { mk::hyb::silu_mul(self.s(), g, u, g, n * ff) }
             && self.mm1(down, g, x, d, ff, n)
     }
 

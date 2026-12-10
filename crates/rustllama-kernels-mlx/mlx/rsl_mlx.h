@@ -415,6 +415,14 @@ int rsl_mlx_decode_attn_block_f32(rsl_mlx_stream *s,
  * 1 = done (also with nothing chained), 0 = a GPU error (the residual is lost). */
 int rsl_mlx_decode_block_drain(rsl_mlx_stream *s, float *hidden, int d_model);
 
+/* rsl_mlx_decode_block_drain with the output RMSNorm (`norm_w`, d_model floats, HOST) and the
+ * LM head (block format `code`, [vocab][d_model], a device pointer) encoded into the chain's
+ * last command buffer; `logits` (HOST, vocab floats). 1 = drained + logits written; 0 = not
+ * taken, nothing done (drain as usual); 2 = drained, no logits; -1 = the chain failed. */
+int rsl_mlx_decode_chain_head(rsl_mlx_stream *s, float *hidden, int d_model,
+                              const float *norm_w, float eps, int code,
+                              const void *head_w, int vocab, float *logits);
+
 /* A MoE layer's decode FFN after an attention-only decode block: the picked experts' gate /
  * up, SiLU (act bit 0: GeGLU) · up, downs and a weighted combine into the residual `hidden`
  * (HOST, post-attention), opening a decode chain left open for the next block (drained by
@@ -532,6 +540,8 @@ int rsl_mlx_hyb_silu_mul(rsl_mlx_stream *s, const float *g, const float *u, floa
                          int len);
 int rsl_mlx_hyb_mm(rsl_mlx_stream *s, const void *w, int code, const float *x, float *y,
                    int M, int K, int N);
+/* Open (on != 0) / close a group of independent dispatches: no barrier between them. */
+void rsl_mlx_hyb_group(rsl_mlx_stream *s, int on);
 int rsl_mlx_hyb_conv_silu(rsl_mlx_stream *s, const float *x, const float *w, float *state,
                           float *out, int n, int C, int K);
 int rsl_mlx_hyb_delta_rule(rsl_mlx_stream *s, const float *qkv, const float *alpha,

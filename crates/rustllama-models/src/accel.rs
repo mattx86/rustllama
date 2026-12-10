@@ -16913,6 +16913,74 @@ pub fn mlx_decode_chain_drain(hidden: Option<&mut [f32]>) -> bool {
     })
 }
 
+/// [`mlx_decode_chain_drain`] with the model's output RMSNorm and LM head encoded into the
+/// chain's last command buffer (`mk::decode_chain_head`): the head starts as the last layer
+/// ends — it had a command buffer of its own after the drain's wait, its norm on the host
+/// (Qwen3-4B decode on an M4: the 151936-row Q6_K head ~3 ms of a ~27 ms token). Taken where
+/// the per-op dispatch would have run the head on Metal (the same gates as
+/// `try_matvec_tensor_usm_f32`'s Metal arm) and no hook wants it (imatrix, a LoRA on the
+/// head). `Some(true)` = `hidden` and `logits` written; `Some(false)` = the chain drained
+/// (`hidden` written, or stale after a GPU error, as the drain) but no logits — compute the
+/// head as usual; `None` = nothing done — drain as usual. `RUSTLLAMA_MLX_CHAIN_HEAD=0`
+/// turns it off.
+pub fn mlx_decode_chain_head(
+    hidden: &mut [f32],
+    output_norm: &[f32],
+    eps: f32,
+    lm_head: &Tensor,
+    logits: &mut [f32],
+) -> Option<bool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("RUSTLLAMA_MLX_CHAIN_HEAD").map_or(true, |v| v != "0")) {
+        return None;
+    }
+    if MLX_CHAIN_PENDING.with(|p| p.borrow().is_empty()) && !MLX_CHAIN_OPEN.get() {
+        return None;
+    }
+    let d = hidden.len();
+    if !mlx_active()
+        || weight_forced_to_cpu(lm_head)
+        || current_layer_idx() >= n_gpu_layers()
+        || crate::imatrix_collect::is_collecting()
+        || crate::lora::lora_adapts(&lm_head.name)
+        || crate::lora::row_lora_adapts(&lm_head.name)
+        || d == 0
+        || logits.is_empty()
+        || output_norm.len() < d
+        || lm_head.element_count() as usize != logits.len() * d
+    {
+        return None;
+    }
+    let (code, _) = mlx_block_weight_kind(lm_head.dtype)?;
+    MLX_ATTN.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let ctx = slot.as_mut()?;
+        let w = resolve_block_weight_mlx(ctx, lm_head)?;
+        // SAFETY: the stream is this thread's context's; `w` is the cache's registered
+        // device pointer for the head; `output_norm` holds `d` floats.
+        let r = unsafe {
+            mk::decode_chain_head(&ctx.stream, hidden, &output_norm[..d], eps, code, w, logits)
+        };
+        match r {
+            Ok(mk::ChainHead::NotTaken) => None,
+            Ok(h) => {
+                MLX_CHAIN_OPEN.set(false);
+                mlx_chain_scatter_pending(ctx);
+                Some(h == mk::ChainHead::Logits)
+            }
+            Err(_) => {
+                MLX_CHAIN_OPEN.set(false);
+                let n = MLX_CHAIN_PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()).len());
+                tracing::warn!(
+                    "Metal decode chain drain failed: {n} layers' K/V rows did not reach the \
+                     host cache"
+                );
+                Some(false)
+            }
+        }
+    })
+}
+
 /// Whether a MoE layer's decode FFN runs on the Metal device after the decode block ran its
 /// attention alone ([`try_moe_ffn_mlx`]): the `moe:dev_ffn_mlx` parity verdict (fail-closed),
 /// `RUSTLLAMA_MLX_MOE_FFN=0|1` overriding.

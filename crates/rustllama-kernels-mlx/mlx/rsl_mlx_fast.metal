@@ -119,6 +119,25 @@ static inline void rsl_q4k_sm(device const uchar *sb, int j, thread float &sc, t
 
 static inline float rsl_sum4(float4 v) { return v.x + v.y + v.z + v.w; }
 
+// The 6-bit scales / minimums of sub-blocks 2g and 2g + 1 (g 0..3) from the 12 packed bytes
+// read as three words (4-byte aligned), branch-free: the four low ones are the words' low six
+// bits, the four high ones a nibble of the third word with two bits of the first / second.
+// rsl_q4k_sm's per-lane branch split a decode simdgroup's lanes (g < 2, g >= 2) into two passes
+// over byte loads: the Q4_K matvec 3-7% slower (4096x4096 93.4 -> 90.3 us, 9728x2560 146.8 ->
+// 136.9 on an M4).
+static inline void rsl_q4k_sm2(device const uint *sb, int g, thread float &sc0, thread float &mn0,
+                               thread float &sc1, thread float &mn1) {
+    const uint u0 = sb[0], u1 = sb[1], u2 = sb[2];
+    const bool hq = g >= 2;
+    const uint scw = hq ? ((u2 & 0x0f0f0f0fu) | ((u0 >> 2) & 0x30303030u)) : (u0 & 0x3f3f3f3fu);
+    const uint mnw = hq ? (((u2 >> 4) & 0x0f0f0f0fu) | ((u1 >> 2) & 0x30303030u)) : (u1 & 0x3f3f3f3fu);
+    const uint s0 = (uint)((2 * g) & 3) * 8u;
+    sc0 = (float)((scw >> s0) & 63u);
+    sc1 = (float)((scw >> (s0 + 8u)) & 63u);
+    mn0 = (float)((mnw >> s0) & 63u);
+    mn1 = (float)((mnw >> (s0 + 8u)) & 63u);
+}
+
 // ---------------------------------------------------------------------------------
 // Decode matvecs: out[m] = sum_k W[m,k] x[k]. Grid: ceil(M / (MV_NSG*MV_R))
 // threadgroups of 32*MV_NSG threads. x 16-byte aligned (the .mm checks).
@@ -157,8 +176,7 @@ static inline void rsl_mv_q4_k_body(device const uchar *w, device const float *x
             const float d = rsl_f16_a2(blk);
             const float dmin = rsl_f16_a2(blk + 2);
             float sc0, mn0, sc1, mn1;
-            rsl_q4k_sm(blk + 4, 2 * g, sc0, mn0);
-            rsl_q4k_sm(blk + 4, 2 * g + 1, sc1, mn1);
+            rsl_q4k_sm2((device const uint *)(blk + 4), g, sc0, mn0, sc1, mn1);
             device const uint *q = (device const uint *)(blk + 16 + g * 32 + hf * 16);
             float dl = 0.0f, dh = 0.0f;
             for (int i = 0; i < 4; ++i) {
@@ -449,8 +467,7 @@ static inline void rsl_mv_q5_k_body(device const uchar *w, device const float *x
             const float d = rsl_f16_a2(blk);
             const float dmin = rsl_f16_a2(blk + 2);
             float sc0, mn0, sc1, mn1;
-            rsl_q4k_sm(blk + 4, 2 * g, sc0, mn0);
-            rsl_q4k_sm(blk + 4, 2 * g + 1, sc1, mn1);
+            rsl_q4k_sm2((device const uint *)(blk + 4), g, sc0, mn0, sc1, mn1);
             device const uint *q = (device const uint *)(blk + 48 + g * 32 + hf * 16);
             device const uint *qh = (device const uint *)(blk + 16 + hf * 16);
             float dl = 0.0f, dh = 0.0f;
@@ -966,20 +983,17 @@ static inline void rsl_gemm64_body(
         for (int j = 0; j < 8; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     // Threads 0..63 dequantize row tid's 16 weights a step; every thread loads two of the
-    // step's 64 x 4 activation float4s (token e / 4, columns 4 (e % 4)..).
+    // step's 64 x 4 activation float4s (token e / 4, columns 4 (e % 4)..). Whole tiles only,
+    // so no row or token is clamped or masked (dropping those selects: +3%).
     const bool deq = tid < 64;
-    const int wm = m0 + (int)tid;
-    device const uchar *wrow = w + (ulong)min(wm, M - 1) * rb;
-    const bool wkeep = wm < M;
+    device const uchar *wrow = w + (ulong)(m0 + (int)tid) * rb;
     int xt[2], xp[2];
-    bool xkeep[2];
     device const float *xrow[2];
     for (int c = 0; c < 2; ++c) {
         const int e = (int)tid + 128 * c;
         xt[c] = e >> 2;
         xp[c] = (e & 3) * 4;
-        xkeep[c] = n0 + xt[c] < N;
-        xrow[c] = x + (ulong)min(n0 + xt[c], N - 1) * (ulong)K;
+        xrow[c] = x + (ulong)(n0 + xt[c]) * (ulong)K;
     }
     float wv[16];
     float4 xv[2];
@@ -988,12 +1002,11 @@ static inline void rsl_gemm64_body(
 
     for (int k0 = 0; k0 < K; k0 += G6_BK) {
         if (deq) {
-            // Rows past M read row M-1 and store zeros (a select: a multiply would keep a NaN).
             threadgroup float *dst = sW + (int)tid * G6_LDW;
-            for (int j = 0; j < 16; ++j) dst[j] = wkeep ? wv[j] : 0.0f;
+            for (int j = 0; j < 16; ++j) dst[j] = wv[j];
         }
         for (int c = 0; c < 2; ++c) {
-            const float4 v = xkeep[c] ? xv[c] : float4(0.0f);
+            const float4 v = xv[c];
             threadgroup float *d = sX + xp[c] * G6_LDX + xt[c];
             d[0] = v.x;
             d[G6_LDX] = v.y;
@@ -1022,14 +1035,14 @@ static inline void rsl_gemm64_body(
     // whole 64 x 64 tiles and the 32-token kernel over the rest. Any edge path here (an
     // 8 x 8 threadgroup scratch, a per-lane bounded store through thread_elements, even a
     // `continue` for blocks past M / N) dropped the main loop from 2.9 to ~2.1 TFLOPS on an
-    // M4 though it never ran: the compiler stops keeping the 16 accumulators in registers.
+    // M4 though it never ran. The MMA order matters as much: each a fragment over 8
+    // consecutive MMAs (i outer) ran pure MMAs at 3.8 TFLOPS, the same 16 with j outer at 0.7.
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 8; ++j) {
             const int m = m0 + (int)sg * 16 + i * 8;
             const int n = n0 + j * 8;
-            if (m + 8 <= M && n + 8 <= N)
-                simdgroup_store(acc[i][j], out + (ulong)n * (ulong)M + (ulong)m, (ulong)M,
-                                ulong2(0, 0), true);
+            simdgroup_store(acc[i][j], out + (ulong)n * (ulong)M + (ulong)m, (ulong)M,
+                            ulong2(0, 0), true);
         }
 }
 

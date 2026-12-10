@@ -659,10 +659,17 @@ commands in the chat REPL/TUI mirror this verb set):
   too); `RUSTLLAMA_HYBRID_DEVICE=0|1`. A decode row's attention runs the split-KV flash
   decode of the dense blocks (`mlx_encode_flash_decode_f32`, ~64 positions a split, its f16
   form; head widths 64 / 128 / 256, group <= 8) — the per-(row, head) kernel a lane a key
-  slowed with depth. Qwen3.5-4B Q4_K_S on an Apple M4 (`--no-head`): pp512 3098 ms (the
-  base GEMMs for its Q5_K tensors) -> 1481 (llama.cpp 1288); decode at depth 512 24.3 ->
-  29.9 tok/s, flat with depth (llama.cpp 32.7; 33.05 at tg64); greedy text = the host
-  forward's.
+  slowed with depth. The ops run on a CONCURRENT encoder, a buffer-scope barrier only before
+  an op that reads what an earlier one wrote (`mlxh_bar`), and independent matvecs of one
+  input — the in-projection's, gate and up — are grouped with none between them
+  (`rsl_mlx_hyb_group`); on a serial encoder (`RUSTLLAMA_MLX_CONCURRENT=0`) the GPU drained
+  between every two dispatches touching one buffer, so the in-projection's four matvecs (two
+  of them 32 rows) ran one after another. Its RMSNorms read float4s. Prefill attention (two
+  rows or more) runs the dense blocks' flash prefill — at width 256 the quad-split kernel
+  below: a 512-row layer 9.4 -> 1.4 ms. Qwen3.5-4B Q4_K_S on an Apple M4 (`--no-head`):
+  pp512 3098 ms (the base GEMMs for its Q5_K tensors) -> 1481 -> 1343 (llama.cpp 1288);
+  decode at depth 512 24.3 -> 29.9 -> 34.8 tok/s (llama.cpp 32.7), at depth 8 35.2 (tg64
+  33.05); greedy text = the host forward's.
   A `SeqModel` request continues the last request's live state where its tokens are a
   prefix of the prompt, or cuts it back to the common prefix where the model can drop
   positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
@@ -718,9 +725,11 @@ commands in the chat REPL/TUI mirror this verb set):
   Gate: `RUSTLLAMA_GEN_MLX=0|1`, default the Metal prefill block's verdict (decode also the
   decode block's); `doctor --metal-parity`'s block probes run a gen variant (sandwich +
   GeGLU). Gemma 3 1B Q4_K_M on an M4, pp512 / decode at depth 512 (llama.cpp 251 ms — 2037
-  tok/s — / 100.8):
+  tok/s — / 100.8; tg64 102.0):
   host forward 2520 ms / ~15 tok/s -> 381 ms / 89.8 (with the Q5_0 GEMM below; the blocks
-  alone, Q5_0 on the base kernel, 2520 ms / 81.5). Greedy text identical device vs host.
+  alone, Q5_0 on the base kernel, 2520 ms / 81.5) -> 284 ms / 92.1 (the quad-split flash
+  prefill for its 256-wide heads; 348 ms on the per-(row, head) kernel). Greedy text
+  identical device vs host.
   What is left of decode: the 262144-row Q8_0 LM head, ~3 ms of the ~11 ms token, in its
   own command buffer after the chain.
 - **Qwen3-Next (`qwen3next`: Qwen3-Next-80B-A3B, Qwen3-Coder-Next)** runs on the Qwen3.5
@@ -2571,13 +2580,20 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   MMAs — each weight dequantized once per 64 tokens. It takes WHOLE tiles only (M % 64 ==
   0): the tokens past the last whole 64 run on the 32-token kernel as a GEMM of their own,
   x and out advanced (`mlxf_gemm_plan` / `mlxf_enc_gemm`); `RUSTLLAMA_MLX_GEMM64=0` the
-  32-token kernel alone. Same arithmetic. Q4_K 9216x2560 at 256 tokens 2.61 -> 2.87 TFLOPS;
-  pp512 Qwen3-4B Q4_K_M 1637 -> 1482 ms, Qwen3.5-4B Q4_K_S 1617 -> 1481 (llama.cpp 1215 /
-  1288). **GOTCHA (Metal compiler, M4):** of the 16-accumulator shapes only 2 x 8 a
-  simdgroup ran well (4 x 4 ~0.55 TFLOPS, 2 x 16 ~0.25), and ANY edge path in its store — an
-  8 x 8 threadgroup scratch with simdgroup barriers, per-lane bounded stores through
-  `thread_elements`, even a `continue` past M / N — took the main loop from 2.9 to ~2.1
-  TFLOPS though it never ran; hence the whole tiles. The decode block (`rsl_mlx_decode_attn_block_f32`) takes them too
+  32-token kernel alone. Same arithmetic. Q4_K 9216x2560 at 256 tokens 2.61 -> 2.87 TFLOPS,
+  3.00 with the whole-tile body's address math hoisted (no bounds left in it); pp512
+  Qwen3-4B Q4_K_M 1637 -> 1482 -> 1438 ms, Qwen3.5-4B Q4_K_S 1617 -> 1481 -> 1438 (llama.cpp
+  1215 / 1288). The M4's pure-MMA peak measured 3.83 TFLOPS (f32 fragments; f16 3.94), so the
+  kernel runs at ~78% of it. **GOTCHA (Metal compiler, M4):** of the 16-accumulator shapes
+  only 2 x 8 a simdgroup ran well (4 x 4 ~0.55 TFLOPS, 2 x 16 ~0.25), and ANY edge path in
+  its store — an 8 x 8 threadgroup scratch with simdgroup barriers, per-lane bounded stores
+  through `thread_elements`, even a `continue` past M / N — took the main loop from 2.9 to
+  ~2.1 TFLOPS though it never ran; hence the whole tiles. The MMA ORDER matters as much: each
+  a fragment over 8 consecutive MMAs (i outer) ran pure MMAs at 3.8 TFLOPS, the same 16 with j
+  outer at 0.7. The Q4_K / Q5_K decode lanes take their sub-blocks' 6-bit scales branch-free
+  from the 12 bytes as three words (`rsl_q4k_sm2`): the byte form's per-lane branch (g < 2 vs
+  g >= 2) split each simdgroup into two passes — 4096x4096 93.4 -> 90.3 us, 9728x2560 146.8 ->
+  136.9; Qwen3-4B decode 34.8 -> 36.0 tok/s. The decode block (`rsl_mlx_decode_attn_block_f32`) takes them too
   (`mlx_block_mv`); its probe runs every case on both. Weight offsets must be 4- (Q4_K) or
   2-byte aligned, x 16-byte; else the base kernel runs. The decode block takes every GGUF
   block format the base matvec library has (codes 0..18, `mlx_block_weight_kind`), q/k/v
@@ -2618,7 +2634,16 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   launch, the prefill block's post at one row (`RUSTLLAMA_MLX_DECODE_POST=0`: up to nine
   launches and three barriers), and a chained layer's FFN output is added into the residual
   by the NEXT layer's first norm (add + RMSNorm, one launch; the drain adds the last;
-  `RUSTLLAMA_MLX_DEFER_ADD=0`). Qwen3-0.6B Q8_0 on the M4, decode at depth 512: ~100 ->
+  `RUSTLLAMA_MLX_DEFER_ADD=0`). The model's output RMSNorm and LM head are encoded into the
+  chain's LAST command buffer (`rsl_mlx_decode_chain_head`, `accel::mlx_decode_chain_head`:
+  the last layer's pending add folded into the norm's launch, the head through `mlx_enc_mm`
+  — the fast matvec where its verdict is on; taken where the per-op dispatch would have run
+  the head on Metal and no imatrix / LoRA hook wants it; `RUSTLLAMA_MLX_CHAIN_HEAD=0` = the
+  drain, a host norm and the head in a command buffer of its own): Qwen3-4B Q4_K_M decode
+  37.06 -> 37.6 tok/s (llama.cpp tg64 37.74). TRIED AND REMOVED: gate, up and silu(gate) *
+  up as ONE dispatch (each simdgroup its rows of both matrices, then the product): one
+  barrier and one launch less a layer, but gate and up no longer ran side by side — 37.5 ->
+  37.4 tok/s, and the same loss in the hybrid forward. Qwen3-0.6B Q8_0 on the M4, decode at depth 512: ~100 ->
   105.6 (slab pool) -> 109.5 tok/s (commits); at depth ~16: 119.7 -> 121.1 (post + deferred
   add; llama.cpp tg64 129.6). Without any barrier (`RSL_MLX_NOBAR=1`, WRONG output, a timing
   probe) it ran 134: the eleven barriers a layer cost ~0.8 ms a token; `RSL_MLX_PROF=1`
@@ -2627,9 +2652,21 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   memory barriers between dependent stages (`RUSTLLAMA_MLX_CONCURRENT=0` = serial encoders).
   Decode attention is split-KV (~64 positions a split, a combine pass; head widths 64 / 128 /
   256, group <= 8; `RUSTLLAMA_MLX_DECODE_SPLIT=0` the one-pass kernel). Prefill attention runs
-  TILED at head widths 64 / 128 (`rsl_mlx_flash_prefill_tiled_f32_d*`: a 128-thread
-  threadgroup over one kv head's GQA group shares each K/V tile; graded by
-  `attn:prefill_tiled`; `RUSTLLAMA_MLX_PREFILL_TILED=0` the per-(row, head) kernel). The
+  TILED (`mlx_flash_prefill_pso`; one kv head's GQA group shares each K/V tile): at width 64
+  the 128-thread kernel (`rsl_mlx_flash_prefill_tiled_*`), at 128 a PAIR-SPLIT one
+  (`rsl_mlx_flash_prefill_pair_*`: 256 threads, 32-key tiles, the simdgroups in pairs — each
+  half of a pair scores half the tile's keys and multiplies P·V into half the head's dims;
+  `RUSTLLAMA_MLX_PREFILL_PAIR=0` the 128-thread kernel), at 256 a QUAD-SPLIT one
+  (`rsl_mlx_flash_prefill_quad_*`: 16 rows a threadgroup, each simdgroup of a quad a quarter
+  of the dims; the four partial scores summed in a fixed order through threadgroup memory).
+  **GOTCHA (M4 registers):** past ~24 simdgroup fragments live a lane — Q and O of a 128-wide
+  head in one simdgroup — the kernel fell off a cliff (1.9 -> 0.6-0.8 TFLOPS); splitting the
+  dims keeps each simdgroup under it. 512 rows, one layer of Qwen3-4B: 3.67 -> 1.23 ms (9.99
+  -> 3.19 at depth 512); at width 256 (Gemma 3, Qwen3.5's attention) 10.07 ms on the
+  per-(row, head) kernel -> 1.39. Graded by `attn:prefill_tiled` (widths 64 / 128 / 256, GQA
+  1..16) and `hyb_kernel_check`'s ragged many-tile cases; `RUSTLLAMA_MLX_PREFILL_TILED=0` the
+  per-(row, head) kernel. Qwen3-4B Q4_K_M pp512 1438 -> 1353 ms (llama.cpp 1214); what is
+  left is GEMM time. The
   PREFILL BLOCK (`rsl_mlx_prefill_block_f32`, `accel::try_prefill_block_mlx_f32`) runs one
   dense layer over the chunk as ONE command buffer: RMSNorm, q / k / v GEMMs, a fused post
   (bias, head norm, RoPE — interleaved or half-split — q in place, K / V into the f32
@@ -2643,7 +2680,8 @@ ID can replace `-` later). Packaging helpers: `_release_package.ps1` (bsdtar),
   window / soft-cap cases, base and fast kernels; residual graded by worst |err| / max |ref|,
   the mirror rows by cosine, a kept residual bit-identical to an unkept one) — a rule, not a
   perf A/B; `RUSTLLAMA_MLX_PREFILL_BLOCK=0|1`. `RSL_MLX_PROF=1` prints each block's encode and
-  GPU time. Qwen3-0.6B Q8_0 on the M4 (`--no-head`): pp512 456 ms (per-op) -> 354 (tiled
+  GPU time; `RSL_MLX_PROF=12` commits and waits at every stage boundary and sums each stage's
+  GPU time (timing only — it never chains). Qwen3-0.6B Q8_0 on the M4 (`--no-head`): pp512 456 ms (per-op) -> 354 (tiled
   attention) -> 246 (prefill block; llama.cpp ~169); the block is GPU-bound (8.5 of ~8.9 ms a
   layer), its f32 simdgroup GEMMs at ~2.1 TFLOPS.
 - (No env var) **MoE tiered-expert engine — AUTO on CUDA, no knob.** A MoE model

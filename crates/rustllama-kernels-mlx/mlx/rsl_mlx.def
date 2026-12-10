@@ -147,6 +147,7 @@ EXPORTS
     ; Feature 1c: device-resident DECODE attention block (one command buffer)
     rsl_mlx_decode_attn_block_f32
     rsl_mlx_decode_block_drain
+    rsl_mlx_decode_chain_head
 
     ; Device-resident PREFILL block (one command buffer a layer)
     rsl_mlx_prefill_block_f32
@@ -173,6 +174,7 @@ EXPORTS
     rsl_mlx_hyb_add
     rsl_mlx_hyb_silu_mul
     rsl_mlx_hyb_mm
+    rsl_mlx_hyb_group
     rsl_mlx_hyb_conv_silu
     rsl_mlx_hyb_delta_rule
     rsl_mlx_hyb_gated_rmsnorm
