@@ -16578,9 +16578,13 @@ fn dev_attn_mlx_enabled() -> bool {
 /// per-op MLX/CPU ladder runs). `mlx_block_matvec_kernel` in rsl_mlx.mm maps each code to
 /// its base packed matvec; every base packed matvec shares the block's bindings.
 fn mlx_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
-    // codes past IQ1_M are GGUF layouts Metal re-lays at load (types 39 / 40 / 42)
+    // codes 19..21 are GGUF layouts Metal re-lays at load (types 39 / 40 / 42); the MLX
+    // affine formats (MA2..MA8) run as stored
     block_fmt(dtype)
-        .filter(|f| f.code() <= BlockFmt::Iq1M.code())
+        .filter(|f| {
+            f.code() <= BlockFmt::Iq1M.code()
+                || (BlockFmt::Ma2.code()..=BlockFmt::Ma8.code()).contains(&f.code())
+        })
         .map(|f| (f.code(), f.block_len()))
 }
 

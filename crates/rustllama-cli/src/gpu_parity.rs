@@ -85,6 +85,107 @@ const Q2_0_LAYOUT: QuantLayout = QuantLayout {
     f16_scales: &[0],
 };
 
+/// The MLX affine formats (rustllama ids 1040..1045, block formats 22..27): 64 weights a
+/// block, an f16 scale s and bias b, then `bits` 8-byte code planes; w = s q + b. Not in
+/// [`LAYOUTS`]: the SYCL probes have no kernel for them.
+const MA_LAYOUTS: [QuantLayout; 6] = [
+    QuantLayout {
+        name: "ma2",
+        block_elems: 64,
+        block_bytes: 20,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma3",
+        block_elems: 64,
+        block_bytes: 28,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma4",
+        block_elems: 64,
+        block_bytes: 36,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma5",
+        block_elems: 64,
+        block_bytes: 44,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma6",
+        block_elems: 64,
+        block_bytes: 52,
+        f16_scales: &[0, 2],
+    },
+    QuantLayout {
+        name: "ma8",
+        block_elems: 64,
+        block_bytes: 68,
+        f16_scales: &[0, 2],
+    },
+];
+
+/// Code `i` (0..64) of an MA block of `bits` bits, read off the layout's definition: MA2 a
+/// 16-byte plane P2 (q(j + 16t) = (P2[j] >> 2t) & 3); MA4 16-byte nibble halves N
+/// (q(32h + j) = N[16h + j] & 15, q(32h + 16 + j) = N[16h + j] >> 4); MA3 = MA2 + bit 2
+/// from the LE u64 after it; MA5 = MA4 + bit 4 from the LE u64 after it; MA6 = MA4 + bits
+/// 4..5 from a P2 plane after it; MA8 a byte each.
+fn ma_ref_code(blk: &[u8], bits: u32, i: usize) -> u32 {
+    let p2 = |at: usize| ((blk[at + i % 16] >> (2 * (i / 16))) & 3) as u32;
+    let nib = |at: usize| {
+        let (h, r) = (i / 32, i % 32);
+        let b = blk[at + 16 * h + r % 16];
+        (if r < 16 { b & 15 } else { b >> 4 }) as u32
+    };
+    let h1 = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&blk[at..at + 8]);
+        ((u64::from_le_bytes(w) >> i) & 1) as u32
+    };
+    match bits {
+        2 => p2(4),
+        3 => p2(4) | (h1(20) << 2),
+        4 => nib(4),
+        5 => nib(4) | (h1(36) << 4),
+        6 => nib(4) | (p2(36) << 4),
+        8 => blk[4 + i] as u32,
+        _ => unreachable!("MA bits {bits}"),
+    }
+}
+
+/// The Metal block probes' MLX-affine layer: (format, block code) of q, k, v, o, gate, up,
+/// down — every MA format once.
+const MA_BLOCK_FMTS: [(&str, i32); 7] = [
+    ("ma4", 24),
+    ("ma3", 23),
+    ("ma6", 26),
+    ("ma4", 24),
+    ("ma2", 22),
+    ("ma5", 25),
+    ("ma8", 27),
+];
+
+/// The CPU reference matvec of an MA format (f64 sums of the decoded weights).
+fn ma_ref_matvec<const BITS: u32>(w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    let bb = 4 + 8 * BITS as usize;
+    let nb = k / 64;
+    for (r, o) in out.iter_mut().enumerate().take(m) {
+        let mut acc = 0f64;
+        for b in 0..nb {
+            let blk = &w[(r * nb + b) * bb..(r * nb + b + 1) * bb];
+            let s = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32() as f64;
+            let bias = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32() as f64;
+            for i in 0..64 {
+                let q = ma_ref_code(blk, BITS, i) as f64;
+                acc += (s * q + bias) * x[b * 64 + i] as f64;
+            }
+        }
+        *o = acc as f32;
+    }
+}
+
 /// The GGUF layouts SYCL runs AS STORED past [`LAYOUTS`] (its generic block formats 19..21):
 /// its block-format probes run these too.
 const SYCL_GGUF_LAYOUTS: [&QuantLayout; 3] = [&MXFP4G_LAYOUT, &NVFP4G_LAYOUT, &Q2_0_LAYOUT];
@@ -100,6 +201,7 @@ fn layout_find(name: &str) -> Option<&'static QuantLayout> {
         "nvfp4g" => Some(&NVFP4G_LAYOUT),
         "mxfp4g" => Some(&MXFP4G_LAYOUT),
         "q2_0" => Some(&Q2_0_LAYOUT),
+        "ma2" | "ma3" | "ma4" | "ma5" | "ma6" | "ma8" => MA_LAYOUTS.iter().find(|l| l.name == name),
         _ => LAYOUTS.iter().find(|l| l.name == name),
     }
 }
@@ -339,6 +441,12 @@ fn cpu_matvec_for(name: &str) -> CpuMatvec {
         "nvfp4g" => k::nvfp4::matvec_nvfp4_ggml_w_f32_a,
         "mxfp4g" => k::mxfp::matvec_mxfp4_ggml_w_f32_a,
         "q2_0" => k::matvec_q2_0_w_f32_a,
+        "ma2" => ma_ref_matvec::<2>,
+        "ma3" => ma_ref_matvec::<3>,
+        "ma4" => ma_ref_matvec::<4>,
+        "ma5" => ma_ref_matvec::<5>,
+        "ma6" => ma_ref_matvec::<6>,
+        "ma8" => ma_ref_matvec::<8>,
         _ => unreachable!("unknown dtype {name}"),
     }
 }
@@ -20631,7 +20739,7 @@ fn probe_metal_fast(
         next_key
     };
     for (fi, &(fname, kind)) in mk::FAST_FORMATS.iter().enumerate() {
-        let Some(layout) = LAYOUTS.iter().find(|l| l.name == fname) else {
+        let Some(layout) = layout_find(fname) else {
             continue;
         };
         let cpu = cpu_matvec_for(fname);
@@ -24186,7 +24294,8 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             // format-code table (`mlx_block_matvec_kernel`).
             // 2 = the generic forward's layer (Gemma 2 / 3, GLM-4): Qwen-style plus the
             // sandwich norms on the attention and FFN outputs and GeGLU (`mk::GenExtras`).
-            for variant in 0..3u32 {
+            // 3 = Qwen-style over the MLX affine formats (block codes 22..27), each of them.
+            for variant in 0..4u32 {
                 if early.is_some() {
                     break;
                 }
@@ -24196,7 +24305,9 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                 // CPU matvec the matvec probes use, so the per-row dequant matches the kernel.
                 // Wq [d_q x D_MODEL], Wk/Wv [d_kv x D_MODEL], Wo [D_MODEL x d_q],
                 // Wgate/Wup [D_FF x D_MODEL], Wdown [D_MODEL x D_FF].
-                let fmts: [(&str, i32); 7] = if qwen {
+                let fmts: [(&str, i32); 7] = if variant == 3 {
+                    MA_BLOCK_FMTS
+                } else if qwen {
                     [
                         ("q4_k", 0),
                         ("q4_0", 3),
@@ -24209,12 +24320,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                 } else {
                     [("q4_k", 0); 7]
                 };
-                let lay = |i: usize| {
-                    LAYOUTS
-                        .iter()
-                        .find(|l| l.name == fmts[i].0)
-                        .expect("block probe layout")
-                };
+                let lay = |i: usize| layout_find(fmts[i].0).expect("block probe layout");
                 let mv = |i: usize| cpu_matvec_for(fmts[i].0);
                 let sd = variant << 16;
                 let wq = gen_quant_bytes(lay(0), d_q, D_MODEL, 0x1111 ^ sd);
@@ -24729,7 +24835,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                         key,
                         &format!(
                             "cos={worst_cos:.6} max_rel={worst_rel:.4} \
-                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen / gen (sandwich + GeGLU) variants, base + \
+                                 (pass+swa{MLX_DEV_WINDOW}+cap50 x llama (interleaved RoPE) / qwen / gen (sandwich + GeGLU) / MLX-affine variants, base + \
                                  fast matvecs, f32 + f16 mirrors; chain_exact)"
                         ),
                     );
@@ -24769,10 +24875,13 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
             let saved_mask = mk::fast_mask();
             let fast_gemm = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_gemm_bit(i));
             // 2 = the generic forward's layer: Qwen-style + sandwich norms + GeGLU.
-            'variants: for variant in 0..3u32 {
+            // 3 = Qwen-style over the MLX affine formats (block codes 22..27).
+            'variants: for variant in 0..4u32 {
                 let qwen = variant >= 1;
                 let gen = variant == 2;
-                let fmts: [(&str, i32); 7] = if qwen {
+                let fmts: [(&str, i32); 7] = if variant == 3 {
+                    MA_BLOCK_FMTS
+                } else if qwen {
                     [
                         ("q4_k", 0),
                         ("q4_0", 3),
@@ -24785,12 +24894,7 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                 } else {
                     [("q4_k", 0); 7]
                 };
-                let lay = |i: usize| {
-                    LAYOUTS
-                        .iter()
-                        .find(|l| l.name == fmts[i].0)
-                        .expect("prefill block probe layout")
-                };
+                let lay = |i: usize| layout_find(fmts[i].0).expect("prefill block probe layout");
                 let mv = |i: usize| cpu_matvec_for(fmts[i].0);
                 let sd = 0x5000_0000u32 ^ (variant << 16);
                 let wq = gen_quant_bytes(lay(0), d_q, DM, 0x1111 ^ sd);
@@ -25209,6 +25313,66 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     ));
                     break;
                 }
+                // BX: a 72-row chunk (64 tokens on the bf16-tile GEMM, an 8-row tail on the
+                // 32-token kernel) with every format's bf16 tiles on — its GEMM inputs
+                // written as bf16 by the norm / activation launches that produce them vs
+                // rounded by the GEMM as it stages the f32 rows: the same bits.
+                {
+                    const NB: usize = 72;
+                    let mut rngb = XorShift(0xB1F0_5EED ^ variant);
+                    let hb0: Vec<f32> = (0..NB * DM).map(|_| rngb.f32_pm(0.6)).collect();
+                    let shape_b = mk::PrefillShape {
+                        kv_len_base: 0,
+                        n_new: NB as u32,
+                        ..shape(0, 0.0)
+                    };
+                    let (saved_bx, cur_bf16) = (mk::fast_bx(), mk::fast_bf16_mask());
+                    let mut outs = Vec::with_capacity(2);
+                    for bx in [false, true] {
+                        let mut h = hb0.clone();
+                        mk::set_fast_mask(fast_gemm);
+                        mk::set_fast_bf16_mask((1u32 << mk::FAST_FORMATS.len()) - 1);
+                        mk::set_fast_bx(bx);
+                        // SAFETY: as the graded runs above (72 rows from position 0 fit the
+                        // mirrors' 96); the call waits before returning.
+                        let r = unsafe {
+                            mk::prefill_block_f32(
+                                &fs,
+                                &weights,
+                                &norms,
+                                mk::GenExtras {
+                                    chain: false,
+                                    ..gen_x
+                                },
+                                h.as_mut_ptr(),
+                                kp,
+                                vp,
+                                shape_b,
+                                false,
+                                false,
+                            )
+                        };
+                        mk::set_fast_mask(saved_mask);
+                        mk::set_fast_bf16_mask(cur_bf16);
+                        mk::set_fast_bx(saved_bx);
+                        outs.push((r, h));
+                    }
+                    let ran = outs.iter().all(|(r, _)| matches!(r, Ok(true)));
+                    let bits = |h: &[f32]| h.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                    if !ran || bits(&outs[0].1) != bits(&outs[1].1) {
+                        let runs: Vec<String> =
+                            outs.iter().map(|(r, _)| format!("{r:?}")).collect();
+                        early = Some((
+                            "MISCOMPUTE",
+                            format!(
+                                "bf16 GEMM input (BX) not bit-identical to the converted one \
+                                 (variant {variant}, runs {})",
+                                runs.join(" / ")
+                            ),
+                        ));
+                        break;
+                    }
+                }
             }
             mk::set_fast_mask(saved_mask);
             let (key, detail): (&'static str, String) = match early {
@@ -25222,8 +25386,9 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
                     format!(
                         "cos={worst_cos:.6} scale_err={worst_rel:.1e} kv_cos={worst_kv:.6} \
                          ({N} rows after {BASE}; pass+swa{WIN}+cap50 x llama (interleaved) / \
-                         qwen / gen (sandwich + GeGLU) variants, base + fast GEMMs, f32 + f16 \
-                         mirrors; kept and chained residual bit-identical)"
+                         qwen / gen (sandwich + GeGLU) / MLX-affine variants, base + fast GEMMs, \
+                         f32 + f16 \
+                         mirrors; kept and chained residual and BX (72 rows) bit-identical)"
                     ),
                 ),
             };

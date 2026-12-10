@@ -3515,6 +3515,73 @@ kernel void rsl_mlx_matvec_iq1_m_packed_f32_kernel(
     if (lane == 0) out[(ulong)col * (ulong)M + (ulong)m] = acc;
 }
 
+// MLX affine formats MA2..MA8 (group 64): a block = { f16 s; f16 b; code planes },
+// w(i) = s q(i) + b, q unsigned BITS-bit. Planes (bytes from offset 4):
+//   BITS 2: P2[16] — q(j + 16t) = P2[j] >> 2t & 3; 3: P2 + H1[8] @20 (bit i of the LE
+//   u64 = bit 2 of q(i)); 4: N[32] — q(32h + j) = N[16h + j] & 15, q(32h + 16 + j) =
+//   N[16h + j] >> 4; 5: N + H1 @36 (bit 4); 6: N + P2 @36 (bits 4..5 of q(j + 16t) =
+//   P2[j] >> 2t & 3); 8: Q[64]. A scalar decode straight off that spec.
+template <int BITS>
+static inline uint rsl_mlx_ma_code(device const uchar *blk, int i) {
+    if (BITS == 8) return blk[4 + i];
+    uint q;
+    if (BITS == 2 || BITS == 3) {
+        q = (blk[4 + (i & 15)] >> (2 * (i >> 4))) & 3u;
+        if (BITS == 3) q |= ((blk[20 + (i >> 3)] >> (i & 7)) & 1u) << 2;
+    } else {
+        const int h = i >> 5, r = i & 31;
+        q = (blk[4 + 16 * h + (r & 15)] >> (4 * (r >> 4))) & 15u;
+        if (BITS == 5) q |= ((blk[36 + (i >> 3)] >> (i & 7)) & 1u) << 4;
+        if (BITS == 6) q |= ((blk[36 + (i & 15)] >> (2 * (i >> 4))) & 3u) << 4;
+    }
+    return q;
+}
+
+template <int BITS>
+kernel void rsl_mlx_matvec_ma_packed_f32_kernel(
+    device const uchar *w   [[buffer(0)]],
+    device const float *x   [[buffer(1)]],
+    device       float *out [[buffer(2)]],
+    constant int &K [[buffer(3)]], constant int &M [[buffer(4)]], constant int &N [[buffer(5)]],
+    uint2 tgpos [[threadgroup_position_in_grid]],
+    uint2 lane_v [[thread_position_in_threadgroup]], uint2 lane_count_v [[threads_per_threadgroup]])
+{
+    const uint lane = lane_v.x;
+    const uint lane_count = lane_count_v.x;
+    const int m = (int)tgpos.x; const int col = (int)tgpos.y;
+    if (m >= M || col >= N) return;
+    const ulong bb = (ulong)(BITS == 8 ? 68 : 4 + 8 * BITS);
+    const int blocks_per_row = K / 64;
+    device const uchar *row = w + (ulong)m * (ulong)blocks_per_row * bb;
+    device const float *xc = x + (ulong)col * (ulong)K;
+    float acc = 0.0f;
+    for (int b = (int)lane; b < blocks_per_row; b += (int)lane_count) {
+        device const uchar *blk = row + (ulong)b * bb;
+        const float s = (float)as_type<half>((ushort)(blk[0] | ((ushort)blk[1] << 8)));
+        const float bias = (float)as_type<half>((ushort)(blk[2] | ((ushort)blk[3] << 8)));
+        float dq = 0.0f, xs = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            const float xv = xc[b * 64 + i];
+            dq += (float)rsl_mlx_ma_code<BITS>(blk, i) * xv;
+            xs += xv;
+        }
+        acc += s * dq + bias * xs;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) out[(ulong)col * (ulong)M + (ulong)m] = acc;
+}
+#define RSL_MLX_MA_BASE(B)                                                              \
+    template [[host_name("rsl_mlx_matvec_ma" #B "_packed_f32_kernel")]] kernel void      \
+    rsl_mlx_matvec_ma_packed_f32_kernel<B>(                                             \
+        device const uchar *, device const float *, device float *, constant int &,     \
+        constant int &, constant int &, uint2, uint2, uint2);
+RSL_MLX_MA_BASE(2)
+RSL_MLX_MA_BASE(3)
+RSL_MLX_MA_BASE(4)
+RSL_MLX_MA_BASE(5)
+RSL_MLX_MA_BASE(6)
+RSL_MLX_MA_BASE(8)
+
 // ======================================================================
 // Fused gate+up matvec (decode). Each kernel computes BOTH FFN projections
 // for one x column at once: gout[m] = gate_w[m,:]·x and uout[m] = up_w[m,:]·x.

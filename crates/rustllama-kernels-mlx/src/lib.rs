@@ -513,6 +513,108 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    fn rsl_mlx_matvec_ma2_packed_f32(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma2_packed_f32_batched(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma3_packed_f32(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma3_packed_f32_batched(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma4_packed_f32(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma4_packed_f32_batched(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma5_packed_f32(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma5_packed_f32_batched(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma6_packed_f32(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma6_packed_f32_batched(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma8_packed_f32(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_mlx_matvec_ma8_packed_f32_batched(
+        s: *mut RslMlxStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     fn rsl_mlx_matvec_nvfp4_packed_f32(
         s: *mut RslMlxStreamRaw,
         w: *const c_void,
@@ -1390,6 +1492,8 @@ extern "C" {
     fn rsl_mlx_fast_available(s: *mut RslMlxStreamRaw) -> c_longlong;
     fn rsl_mlx_fast_set_bf16_mask(mask: c_int);
     fn rsl_mlx_fast_get_bf16_mask() -> c_int;
+    fn rsl_mlx_fast_set_bx(on: c_int);
+    fn rsl_mlx_fast_get_bx() -> c_int;
     fn rsl_mlx_fast_bf16_available(s: *mut RslMlxStreamRaw) -> c_int;
     fn rsl_mlx_fast_matvec(
         s: *mut RslMlxStreamRaw,
@@ -2241,7 +2345,7 @@ pub fn consume_error_count() -> i32 {
 /// The formats with fast kernels (`mlx/rsl_mlx_fast.metal`), in their mask order: format
 /// `i` is bit `i` of the mask (its decode matvec) and bit `32 + i` (its prefill GEMM).
 /// The names are the parity probes' (`matvec:mlx_fast:<name>`, `gemm:mlx_simd:<name>`).
-pub const FAST_FORMATS: [(&str, MlxPackedKind); 19] = [
+pub const FAST_FORMATS: [(&str, MlxPackedKind); 25] = [
     ("q4_k", MlxPackedKind::Q4_K),
     ("q6_k", MlxPackedKind::Q6_K),
     ("q8_0", MlxPackedKind::Q8_0),
@@ -2261,6 +2365,12 @@ pub const FAST_FORMATS: [(&str, MlxPackedKind); 19] = [
     ("iq2_s", MlxPackedKind::Iq2_S),
     ("iq1_s", MlxPackedKind::Iq1_S),
     ("iq1_m", MlxPackedKind::Iq1_M),
+    ("ma2", MlxPackedKind::Ma2),
+    ("ma3", MlxPackedKind::Ma3),
+    ("ma4", MlxPackedKind::Ma4),
+    ("ma5", MlxPackedKind::Ma5),
+    ("ma6", MlxPackedKind::Ma6),
+    ("ma8", MlxPackedKind::Ma8),
 ];
 
 /// The fast-kernel format index of `kind` (see [`FAST_FORMATS`]), `None` without one.
@@ -2292,6 +2402,12 @@ pub fn fast_block_code(i: usize) -> i32 {
         B::Iq2S,
         B::Iq1S,
         B::Iq1M,
+        B::Ma2,
+        B::Ma3,
+        B::Ma4,
+        B::Ma5,
+        B::Ma6,
+        B::Ma8,
     ][i] as i32
 }
 
@@ -2333,6 +2449,22 @@ pub fn set_fast_bf16_mask(mask: u32) {
 pub fn fast_bf16_mask() -> u32 {
     // SAFETY: FFI; loads an int.
     unsafe { rsl_mlx_fast_get_bf16_mask() as u32 }
+}
+
+/// BX: where a bf16-tile 64-token GEMM's input comes from a prefill block's own norm or
+/// activation launch, that launch also writes the input as bf16 and the GEMM reads it — the
+/// value it would have rounded as it staged the f32 rows, so the same bits, without the
+/// conversion in the GEMM's staging. Default on (`RUSTLLAMA_MLX_GEMM_BX=0` off); the parity
+/// probe flips it to compare the two.
+pub fn set_fast_bx(on: bool) {
+    // SAFETY: FFI; stores an int.
+    unsafe { rsl_mlx_fast_set_bx(on as c_int) }
+}
+
+/// Whether BX is on (see [`set_fast_bx`]).
+pub fn fast_bx() -> bool {
+    // SAFETY: FFI; loads an int.
+    unsafe { rsl_mlx_fast_get_bx() != 0 }
 }
 
 /// PTQ1_0 packed matvec on device pointers: `out[M] = W(M,K) @ x[K]`.
@@ -2673,6 +2805,42 @@ mlx_packed_matvec!(
     matvec_iq1_m_packed_f32_batched,
     rsl_mlx_matvec_iq1_m_packed_f32,
     rsl_mlx_matvec_iq1_m_packed_f32_batched
+);
+mlx_packed_matvec!(
+    matvec_ma2_packed_f32,
+    matvec_ma2_packed_f32_batched,
+    rsl_mlx_matvec_ma2_packed_f32,
+    rsl_mlx_matvec_ma2_packed_f32_batched
+);
+mlx_packed_matvec!(
+    matvec_ma3_packed_f32,
+    matvec_ma3_packed_f32_batched,
+    rsl_mlx_matvec_ma3_packed_f32,
+    rsl_mlx_matvec_ma3_packed_f32_batched
+);
+mlx_packed_matvec!(
+    matvec_ma4_packed_f32,
+    matvec_ma4_packed_f32_batched,
+    rsl_mlx_matvec_ma4_packed_f32,
+    rsl_mlx_matvec_ma4_packed_f32_batched
+);
+mlx_packed_matvec!(
+    matvec_ma5_packed_f32,
+    matvec_ma5_packed_f32_batched,
+    rsl_mlx_matvec_ma5_packed_f32,
+    rsl_mlx_matvec_ma5_packed_f32_batched
+);
+mlx_packed_matvec!(
+    matvec_ma6_packed_f32,
+    matvec_ma6_packed_f32_batched,
+    rsl_mlx_matvec_ma6_packed_f32,
+    rsl_mlx_matvec_ma6_packed_f32_batched
+);
+mlx_packed_matvec!(
+    matvec_ma8_packed_f32,
+    matvec_ma8_packed_f32_batched,
+    rsl_mlx_matvec_ma8_packed_f32,
+    rsl_mlx_matvec_ma8_packed_f32_batched
 );
 mlx_packed_matvec!(
     matvec_nvfp4_packed_f32,
@@ -5681,6 +5849,24 @@ impl MlxMatvecCache {
                 MlxPackedKind::Iq1_M => {
                     matvec_iq1_m_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
+                MlxPackedKind::Ma2 => {
+                    matvec_ma2_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
+                MlxPackedKind::Ma3 => {
+                    matvec_ma3_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
+                MlxPackedKind::Ma4 => {
+                    matvec_ma4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
+                MlxPackedKind::Ma5 => {
+                    matvec_ma5_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
+                MlxPackedKind::Ma6 => {
+                    matvec_ma6_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
+                MlxPackedKind::Ma8 => {
+                    matvec_ma8_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
+                }
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
@@ -6029,6 +6215,24 @@ impl MlxMatvecCache {
                 }
                 MlxPackedKind::Iq1_M => {
                     matvec_iq1_m_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
+                }
+                MlxPackedKind::Ma2 => {
+                    matvec_ma2_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
+                }
+                MlxPackedKind::Ma3 => {
+                    matvec_ma3_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
+                }
+                MlxPackedKind::Ma4 => {
+                    matvec_ma4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
+                }
+                MlxPackedKind::Ma5 => {
+                    matvec_ma5_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
+                }
+                MlxPackedKind::Ma6 => {
+                    matvec_ma6_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
+                }
+                MlxPackedKind::Ma8 => {
+                    matvec_ma8_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)
                 }
                 MlxPackedKind::Nvfp4 => {
                     matvec_nvfp4_packed_f32_batched(&self.stream, w_ptr, x_ptr, out_ptr, m, k, n)

@@ -85,6 +85,18 @@ EXPORTS
     rsl_mlx_matvec_iq1_s_packed_f32_batched
     rsl_mlx_matvec_iq1_m_packed_f32
     rsl_mlx_matvec_iq1_m_packed_f32_batched
+    rsl_mlx_matvec_ma2_packed_f32
+    rsl_mlx_matvec_ma2_packed_f32_batched
+    rsl_mlx_matvec_ma3_packed_f32
+    rsl_mlx_matvec_ma3_packed_f32_batched
+    rsl_mlx_matvec_ma4_packed_f32
+    rsl_mlx_matvec_ma4_packed_f32_batched
+    rsl_mlx_matvec_ma5_packed_f32
+    rsl_mlx_matvec_ma5_packed_f32_batched
+    rsl_mlx_matvec_ma6_packed_f32
+    rsl_mlx_matvec_ma6_packed_f32_batched
+    rsl_mlx_matvec_ma8_packed_f32
+    rsl_mlx_matvec_ma8_packed_f32_batched
     rsl_mlx_matvec_nvfp4_packed_f32
     rsl_mlx_matvec_nvfp4_packed_f32_batched
     rsl_mlx_matvec_mxfp4_packed_f32
@@ -167,6 +179,8 @@ EXPORTS
     rsl_mlx_fast_available
     rsl_mlx_fast_set_bf16_mask
     rsl_mlx_fast_get_bf16_mask
+    rsl_mlx_fast_set_bx
+    rsl_mlx_fast_get_bx
     rsl_mlx_fast_bf16_available
     rsl_mlx_fast_matvec
     rsl_mlx_bench_mm
