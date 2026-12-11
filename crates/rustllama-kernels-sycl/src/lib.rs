@@ -374,10 +374,11 @@ mod imp {
             b_k: *const f32,
             b_v: *const f32,
             // chaining: K/V + staging slot, slot count, flags (bit 0 = residual
-            // already in the slab, bit 1 = defer the sync + copy-out)
+            // already in the slab, bit 1 = defer the sync + copy-out; bit 8 + c = code c
+            // on int8 activations — 64 bits: 28 codes reach bit 35)
             slot: c_int,
             n_slots: c_int,
-            flags: c_int,
+            flags: i64,
             // the generic forward's extras (`RslGenExt`), null = none
             gx: *const super::RslGenExt,
         ) -> c_int;
@@ -451,7 +452,7 @@ mod imp {
             rms_eps: f32,
             window: c_int,
             softcap: f32,
-            flags: c_int,
+            flags: i64,
             gx: *const super::RslGenExt,
         ) -> c_int;
 
@@ -495,7 +496,7 @@ mod imp {
             ksd: c_int,
             d_ff_sh: c_int,
             sscale: *const f32,
-            flags: c_int,
+            flags: i64,
         ) -> c_int;
 
         // Generic block-format matvec / GEMM (see `block_mv_usm_raw` / `block_mm_usm_raw`).
@@ -4946,10 +4947,10 @@ pub unsafe fn decode_attn_block_usm_raw(
         extras.b_v,
         chain.slot as std::os::raw::c_int,
         chain.n_slots as std::os::raw::c_int,
-        (chain.hidden_resident as std::os::raw::c_int)
-            | ((chain.defer as std::os::raw::c_int) << 1)
-            | ((extras.rope_interleaved as std::os::raw::c_int) << 2)
-            | (((extras.w8a8_codes & BlockFmt::MASK) as std::os::raw::c_int) << 8),
+        (chain.hidden_resident as i64)
+            | ((chain.defer as i64) << 1)
+            | ((extras.rope_interleaved as i64) << 2)
+            | (((extras.w8a8_codes & BlockFmt::MASK) as i64) << 8),
         extras
             .gen_ext()
             .as_ref()
@@ -5208,12 +5209,12 @@ pub unsafe fn prefill_block_usm_raw(
         shape.rms_eps,
         shape.window as c_int,
         shape.softcap,
-        (hidden_resident as c_int)
-            | ((keep_hidden as c_int) << 1)
-            | ((host_f16 as c_int) << 2)
-            | (((w.d_ff == 0) as c_int) << 3)
-            | ((extras.rope_interleaved as c_int) << 4)
-            | (((w8a8_codes & BlockFmt::MASK) as c_int) << 8),
+        (hidden_resident as i64)
+            | ((keep_hidden as i64) << 1)
+            | ((host_f16 as i64) << 2)
+            | (((w.d_ff == 0) as i64) << 3)
+            | ((extras.rope_interleaved as i64) << 4)
+            | (((w8a8_codes & BlockFmt::MASK) as i64) << 8),
         gen.as_ref()
             .map_or(std::ptr::null(), |g| g as *const RslGenExt),
     );
@@ -5569,7 +5570,7 @@ pub unsafe fn moe_prefill_usm(
         shared
             .and_then(|s| s.scale)
             .map_or(std::ptr::null(), |v| v.as_ptr()),
-        ((w8a8_codes & BlockFmt::MASK) as c_int) << 8,
+        ((w8a8_codes & BlockFmt::MASK) as i64) << 8,
     );
     imp::consume_error()?;
     Ok(ok == 1)

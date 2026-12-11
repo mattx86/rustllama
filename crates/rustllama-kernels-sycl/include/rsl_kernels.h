@@ -1028,9 +1028,11 @@ int rsl_decode_attn_block_usm(rsl_stream* s,
                               /* chaining: the layer's K/V + staging slot, the
                                  slot count, flags (bit 0 = residual already in
                                  the slab, bit 1 = defer the sync + copy-out,
-                                 bit 2 = interleaved RoPE pairs). `gx`: the
-                                 generic forward's extras, null = none. */
-                              int slot, int n_slots, int flags, const RslGenExt* gx);
+                                 bit 2 = interleaved RoPE pairs, bit 8 + c = weight
+                                 code c on int8 activations — 64 bits wide for the
+                                 code mask). `gx`: the generic forward's extras,
+                                 null = none. */
+                              int slot, int n_slots, long long flags, const RslGenExt* gx);
 
 /* Complete every chained decode-block layer: sync, copy the residual into
  * `hidden` (non-null), return the per-layer K/V slots (layer l's K row at
@@ -1041,10 +1043,10 @@ int rsl_decode_block_drain(rsl_stream* s, float* hidden, int d_model,
 /* Device-resident PREFILL layer block: one dense layer (attention + SwiGLU FFN) over
  * an n_new-token chunk on the in-order queue, one wait. Weights USM packed bytes with
  * format codes (0 Q4_K, 1 Q8_0, 2 Q6_K, 3 Q4_0, 4 Q4_1, 5 Q5_0, 6 Q5_1, 7 IQ4_NL,
- * 8 IQ4_XS, 9 Q5_K, 10 Q3_K, 11 Q2_K, 12 IQ3_S); flags bit 8 + c = code c's GEMMs on int8
- * activations; norms / inv_freq / q/k norms / biases
- * host f32 (null = absent for the last five); hidden host [n_new*d_model] (in unless
- * flags bit 0, out unless flags bit 1); k_cache / v_cache the host head-major f32
+ * 8 IQ4_XS, 9 Q5_K, 10 Q3_K, 11 Q2_K, 12 IQ3_S, .. — rsl_formats.h); flags bit 8 + c = code
+ * c's GEMMs on int8 activations (flags 64 bits wide: the code mask reaches past bit 31);
+ * norms / inv_freq / q/k norms / biases host f32 (null = absent for the last five);
+ * hidden host [n_new*d_model] (in unless flags bit 0, out unless flags bit 1); k_cache / v_cache the host head-major f32
  * caches the chunk's rows are written into at kv_len_base; k_mirror / v_mirror the
  * f16 USM mirrors (rows [0, kv_len_base) seeded). Returns 1, 0 = declined. */
 int rsl_prefill_block_usm(rsl_stream* s,
@@ -1059,7 +1061,7 @@ int rsl_prefill_block_usm(rsl_stream* s,
                           float* v_cache, uint16_t* k_mirror, uint16_t* v_mirror,
                           int n_heads, int n_kv_heads, int head_dim, int d_model,
                           int kv_len_base, int n_new, int max_ctx, float rms_eps,
-                          int window, float softcap, int flags, const RslGenExt* gx);
+                          int window, float softcap, long long flags, const RslGenExt* gx);
 
 /* Copy the residual the last prefill block kept on the device (n_elems floats) into
  * `hidden`. 1 = done, 0 = no such residual. */

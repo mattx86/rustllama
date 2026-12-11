@@ -4814,6 +4814,196 @@ struct RslDeqQ20 {
     }
 };
 
+// ============================================================
+// MLX affine (block codes 22..27, MA2 .. MA8): mlx-community models' affine weights re-laid
+// losslessly at load — 64 weights of one row a block: an f16 scale s, an f16 bias b, then the
+// codes; weight s·q + b, q an unsigned b-bit code. The code planes, by byte offset in the
+// block (every block a multiple of 4 bytes, so every word load below is aligned):
+//   MA2 (20 B): P2[16] @4 — q(j + 16t) = (P2[j] >> 2t) & 3 (j 0..15, t 0..3)
+//   MA3 (28 B): MA2's planes + H1[8] @20 — bit i of the LE u64 is bit 2 of q(i)
+//   MA4 (36 B): N[32] @4 — each 32-half in Q4_1's order: q(32h + j) = N[16h + j] & 15,
+//               q(32h + 16 + j) = N[16h + j] >> 4 (j 0..15)
+//   MA5 (44 B): MA4's nibbles + H1[8] @36 — bit 4 of q(i)
+//   MA6 (52 B): MA4's nibbles + P2[16] @36 — bits 4..5 of q(j + 16t) = (P2[j] >> 2t) & 3
+//   MA8 (68 B): Q[64] @4 — q(i) = Q[i]
+// The bias is an offset through the lane's activation sum, as Q4_1 / Q5_1 fold their
+// minimum (one multiply-add a lane, not a weight). The lanes: 16 weights each, a block 4
+// lanes (`RslMmvqGen` SLOTS = 4, as Q2_0 / NVFP4G), lane t taking elements 16p + 4t + e
+// (p, e 0..3) in every format — word t of each 16-byte code run: MA2 / MA3 one P2 word
+// through its four planes, MA4 .. MA6 nibble word t of each half (MA6's high bits a P2
+// word as MA2's), MA8 four code words. So each load instruction's four lanes of a block
+// read 16 contiguous bytes and the activations come in 4-float runs: a lane reading its
+// own contiguous 8 or 16 bytes (MA4 .. MA6 two nibble words 8 bytes apart, MA8 16 bytes)
+// ran 1.3x (MA4, MA5) to 1.9x (MA6) slower in a standalone bench of these lanes.
+// ============================================================
+
+// The header: the scale (low half) and bias (high half) as f32.
+inline void rsl_ma_hdr(const uint8_t* blk, float& s, float& b) {
+    const uint32_t h = *reinterpret_cast<const uint32_t*>(blk);
+    s = bits_to_f32(static_cast<uint16_t>(h & 0xFFFFu));
+    b = bits_to_f32(static_cast<uint16_t>(h >> 16));
+}
+// The aligned word at byte `off` of a block.
+inline uint32_t rsl_ma_w(const uint8_t* blk, int off) {
+    return *reinterpret_cast<const uint32_t*>(blk + off);
+}
+// Bits 0..3 of n to bit 2 of bytes 0..3 (rsl_spread4's multiply, MA3's third bit).
+inline uint32_t rsl_spread4_b2(uint32_t n) { return ((n * 0x00204081u) & 0x01010101u) << 2; }
+
+// MA2: lane t takes P2 word t — elements 16p + 4t + e of plane p.
+struct RslDeqMA2 {
+    static constexpr int QK = 64, BYTES = 20, LE = 16, NG = 1;
+    static constexpr bool HAS_M = true;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 6) * 20;
+        const int l = k0 & 63, sh = 2 * (l >> 4);
+        float s, b;
+        rsl_ma_hdr(blk, s, b);
+        const uint32_t a = rsl_ma_w(blk, 4 + (l & 15)), c = rsl_ma_w(blk, 8 + (l & 15));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = s * static_cast<float>((a >> (8 * e + sh)) & 3u) + b;
+            w[4 + e] = s * static_cast<float>((c >> (8 * e + sh)) & 3u) + b;
+        }
+    }
+    static inline int xi(int t, int k) { return 16 * (k >> 2) + 4 * t + (k & 3); }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        const uint32_t w = rsl_ma_w(blk, 4 + 4 * t);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) rsl_u8x4_f((w >> (2 * p)) & 0x03030303u, q + 4 * p);
+        rsl_ma_hdr(blk, sc[0], mo[0]);
+    }
+};
+
+// MA3: MA2's lanes, each plane's third bits a nibble of H1 (bits 16p + 4t..).
+struct RslDeqMA3 {
+    static constexpr int QK = 64, BYTES = 28, LE = 16, NG = 1;
+    static constexpr bool HAS_M = true;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 6) * 28;
+        const int l = k0 & 63, sh = 2 * (l >> 4);
+        float s, b;
+        rsl_ma_hdr(blk, s, b);
+        const uint32_t a = rsl_ma_w(blk, 4 + (l & 15)), c = rsl_ma_w(blk, 8 + (l & 15));
+        const uint32_t hb = blk[20 + (l >> 3)];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t qa = ((a >> (8 * e + sh)) & 3u) | (((hb >> e) & 1u) << 2);
+            const uint32_t qc = ((c >> (8 * e + sh)) & 3u) | (((hb >> (4 + e)) & 1u) << 2);
+            w[e] = s * static_cast<float>(qa) + b;
+            w[4 + e] = s * static_cast<float>(qc) + b;
+        }
+    }
+    static inline int xi(int t, int k) { return RslDeqMA2::xi(t, k); }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        const uint32_t w = rsl_ma_w(blk, 4 + 4 * t);
+        const uint32_t h0 = rsl_ma_w(blk, 20), h1 = rsl_ma_w(blk, 24);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t hn = (((p < 2) ? h0 : h1) >> (16 * (p & 1) + 4 * t)) & 0xFu;
+            rsl_u8x4_f(((w >> (2 * p)) & 0x03030303u) | rsl_spread4_b2(hn), q + 4 * p);
+        }
+        rsl_ma_hdr(blk, sc[0], mo[0]);
+    }
+};
+
+// MA4 .. MA6's nibbles. `RslDeqMaNib<HI>`: HI 0 = MA4, 1 = MA5 (+ H1's fifth bits), 2 = MA6
+// (+ P2's fifth and sixth bits).
+template <int HI>
+struct RslDeqMaNib {
+    static constexpr int QK = 64, BYTES = HI == 0 ? 36 : (HI == 1 ? 44 : 52), LE = 16, NG = 1;
+    static constexpr bool HAS_M = true;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 6) * BYTES;
+        const int l = k0 & 63, lh = l & 31;
+        const int sh = (lh >= 16) ? 4 : 0;
+        float s, b;
+        rsl_ma_hdr(blk, s, b);
+        const int nb = 4 + 16 * (l >> 5) + (lh & 15);
+        const uint32_t a = rsl_ma_w(blk, nb), c = rsl_ma_w(blk, nb + 4);
+        uint32_t qa[4], qc[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            qa[e] = (a >> (8 * e + sh)) & 0xFu;
+            qc[e] = (c >> (8 * e + sh)) & 0xFu;
+        }
+        if constexpr (HI == 1) {
+            // elements l .. l + 7: H1 byte l / 8
+            const uint32_t hb = blk[36 + (l >> 3)];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                qa[e] |= ((hb >> e) & 1u) << 4;
+                qc[e] |= ((hb >> (4 + e)) & 1u) << 4;
+            }
+        } else if constexpr (HI == 2) {
+            // element i: P2 byte i % 16, plane i / 16 (one plane for all 8)
+            const int ps = 2 * (l >> 4);
+            const uint32_t pa = rsl_ma_w(blk, 36 + (l & 15)), pc = rsl_ma_w(blk, 40 + (l & 15));
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                qa[e] |= ((pa >> (8 * e + ps)) & 3u) << 4;
+                qc[e] |= ((pc >> (8 * e + ps)) & 3u) << 4;
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = s * static_cast<float>(qa[e]) + b;
+            w[4 + e] = s * static_cast<float>(qc[e]) + b;
+        }
+    }
+    // lane t: elements 16p + 4t + e (MA2's map) — nibble word t of each half: its low
+    // nibbles are plane 2h, its high ones plane 2h + 1
+    static inline int xi(int t, int k) { return RslDeqMA2::xi(t, k); }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+        const uint32_t n0 = rsl_ma_w(blk, 4 + 4 * t), n1 = rsl_ma_w(blk, 20 + 4 * t);
+        uint32_t c[4] = {n0 & 0x0F0F0F0Fu, (n0 >> 4) & 0x0F0F0F0Fu, n1 & 0x0F0F0F0Fu,
+                         (n1 >> 4) & 0x0F0F0F0Fu};
+        if constexpr (HI == 1) {
+            // plane p's fifth bits: H1 bits 16p + 4t .. (MA3's third bits, at bit 4)
+            const uint32_t h0 = rsl_ma_w(blk, 36), h1 = rsl_ma_w(blk, 40);
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                c[p] |= rsl_spread4((((p < 2) ? h0 : h1) >> (16 * (p & 1) + 4 * t)) & 0xFu);
+        } else if constexpr (HI == 2) {
+            // plane p's fifth and sixth bits: P2 word t, bits 2p.. of each byte (MA2's codes)
+            const uint32_t pw = rsl_ma_w(blk, 36 + 4 * t);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) c[p] |= ((pw >> (2 * p)) & 0x03030303u) << 4;
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) rsl_u8x4_f(c[p], q + 4 * p);
+        rsl_ma_hdr(blk, sc[0], mo[0]);
+    }
+};
+using RslDeqMA4 = RslDeqMaNib<0>;
+using RslDeqMA5 = RslDeqMaNib<1>;
+using RslDeqMA6 = RslDeqMaNib<2>;
+
+// MA8: the code bytes in order; lane t takes word t of each 16-byte run (MA2's map).
+struct RslDeqMA8 {
+    static constexpr int QK = 64, BYTES = 68, LE = 16, NG = 1;
+    static constexpr bool HAS_M = true;
+    static inline void deq8(const uint8_t* row, int k0, float* w) {
+        const uint8_t* blk = row + (k0 >> 6) * 68;
+        const int l = k0 & 63;
+        float s, b;
+        rsl_ma_hdr(blk, s, b);
+        const uint32_t a = rsl_ma_w(blk, 4 + l), c = rsl_ma_w(blk, 8 + l);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            w[e] = s * static_cast<float>((a >> (8 * e)) & 0xFFu) + b;
+            w[4 + e] = s * static_cast<float>((c >> (8 * e)) & 0xFFu) + b;
+        }
+    }
+    // lane t: code word t of each 16-byte run (elements 16i + 4t + e, MA2's map)
+    static inline int xi(int t, int k) { return RslDeqMA2::xi(t, k); }
+    static inline void lane_q(const uint8_t* blk, int t, float* q, float* sc, float* mo) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) rsl_u8x4_f(rsl_ma_w(blk, 4 + 4 * t + 16 * i), q + 4 * i);
+        rsl_ma_hdr(blk, sc[0], mo[0]);
+    }
+};
+
 template <typename D>
 struct RslMmvqGen {
     static constexpr int QK = D::QK, BYTES = D::BYTES;
@@ -10127,7 +10317,7 @@ static inline sycl::event rsl_add_f32_nowait(
 // The decode / prefill blocks' weight formats, by the code the Rust side passes
 // (`sycl_block_weight_kind`): the `RSL_FMT_*` codes of rsl_formats.h (generated from
 // rustllama-kernels-common's BlockFmt — one numbering for every backend), Q4_K .. Q2_0
-// here. `f(RslTag<T>{})` with the format's
+// and the MLX affine MA2 .. MA8 here. `f(RslTag<T>{})` with the format's
 // sub-group matvec (`_mmvq`) or GEMM dequant (`_deq`); false for an unknown code.
 template <typename T> struct RslTag { using type = T; };
 // Every code's bit: the code masks the FFIs carry (BlockFmt::MASK on the Rust side).
@@ -10157,6 +10347,12 @@ static inline bool rsl_block_kind_mmvq(int kind, Fn&& f) {
         case RSL_FMT_MXFP4G: f(RslTag<RslMmvqGen<RslDeqMXFP4G>>{}); return true;
         case RSL_FMT_NVFP4G: f(RslTag<RslMmvqGen<RslDeqNVFP4G>>{}); return true;
         case RSL_FMT_Q2_0: f(RslTag<RslMmvqGen<RslDeqQ20>>{}); return true;
+        case RSL_FMT_MA2: f(RslTag<RslMmvqGen<RslDeqMA2>>{}); return true;
+        case RSL_FMT_MA3: f(RslTag<RslMmvqGen<RslDeqMA3>>{}); return true;
+        case RSL_FMT_MA4: f(RslTag<RslMmvqGen<RslDeqMA4>>{}); return true;
+        case RSL_FMT_MA5: f(RslTag<RslMmvqGen<RslDeqMA5>>{}); return true;
+        case RSL_FMT_MA6: f(RslTag<RslMmvqGen<RslDeqMA6>>{}); return true;
+        case RSL_FMT_MA8: f(RslTag<RslMmvqGen<RslDeqMA8>>{}); return true;
         default: return false;
     }
 }
@@ -10185,6 +10381,12 @@ static inline bool rsl_block_kind_deq(int kind, Fn&& f) {
         case RSL_FMT_MXFP4G: f(RslTag<RslDeqMXFP4G>{}); return true;
         case RSL_FMT_NVFP4G: f(RslTag<RslDeqNVFP4G>{}); return true;
         case RSL_FMT_Q2_0: f(RslTag<RslDeqQ20>{}); return true;
+        case RSL_FMT_MA2: f(RslTag<RslDeqMA2>{}); return true;
+        case RSL_FMT_MA3: f(RslTag<RslDeqMA3>{}); return true;
+        case RSL_FMT_MA4: f(RslTag<RslDeqMA4>{}); return true;
+        case RSL_FMT_MA5: f(RslTag<RslDeqMA5>{}); return true;
+        case RSL_FMT_MA6: f(RslTag<RslDeqMA6>{}); return true;
+        case RSL_FMT_MA8: f(RslTag<RslDeqMA8>{}); return true;
         default: return false;
     }
 }
@@ -10585,6 +10787,90 @@ struct RslW8Q20 {
         b[0] = 0.0f;
     }
 };
+// MLX affine (MA2 .. MA8, the planes as `RslDeqMA2`'s comment): the unsigned codes as
+// int8 (MA8's 0..255 as q − 128), a = s, and the bias b as the minimum term (Q4_1's fold:
+// b times the group's activation sum; MA8 b + 128·s). Group g = (k0 % 64) / 32 of a block;
+// word wd = elements 32g + 4wd .. + 3.
+template <int BYTES>
+inline void rsl_w8_ma_scales(const uint8_t* row, int k0, float* a, float* b) {
+    float s, bb;
+    rsl_ma_hdr(row + (k0 >> 6) * BYTES, s, bb);
+    a[0] = a[1] = s;
+    b[0] = bb;
+}
+// MA2 / MA6's two-bit planes at byte `off`: elements j + 16t from P2 byte j bits 2t.
+inline uint32_t rsl_w8_ma_p2(const uint8_t* blk, int off, int k0, int wd) {
+    const int g = (k0 & 63) >> 5;
+    return (rsl_ma_w(blk, off + 4 * (wd & 3)) >> (2 * (2 * g + (wd >> 2)))) & 0x03030303u;
+}
+struct RslW8MA2 {
+    static constexpr bool G16 = false, MIN = true, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        return static_cast<int32_t>(rsl_w8_ma_p2(row + (k0 >> 6) * 20, 4, k0, wd));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        rsl_w8_ma_scales<20>(row, k0, a, b);
+    }
+};
+struct RslW8MA3 {
+    static constexpr bool G16 = false, MIN = true, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 28;
+        const uint32_t h = (rsl_ma_w(blk, 20 + 4 * ((k0 & 63) >> 5)) >> (4 * wd)) & 0xFu;
+        return static_cast<int32_t>(rsl_w8_ma_p2(blk, 4, k0, wd) | rsl_spread4_b2(h));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        rsl_w8_ma_scales<28>(row, k0, a, b);
+    }
+};
+// MA4 .. MA6's nibbles: half g's N bytes 16g + 4(wd % 4) .., low nibbles for wd < 4.
+inline uint32_t rsl_w8_ma_nib(const uint8_t* blk, int k0, int wd) {
+    const int g = (k0 & 63) >> 5;
+    return (rsl_ma_w(blk, 4 + 16 * g + 4 * (wd & 3)) >> (4 * (wd >> 2))) & 0x0F0F0F0Fu;
+}
+struct RslW8MA4 {
+    static constexpr bool G16 = false, MIN = true, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        return static_cast<int32_t>(rsl_w8_ma_nib(row + (k0 >> 6) * 36, k0, wd));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        rsl_w8_ma_scales<36>(row, k0, a, b);
+    }
+};
+struct RslW8MA5 {
+    static constexpr bool G16 = false, MIN = true, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 44;
+        const uint32_t h = (rsl_ma_w(blk, 36 + 4 * ((k0 & 63) >> 5)) >> (4 * wd)) & 0xFu;
+        return static_cast<int32_t>(rsl_w8_ma_nib(blk, k0, wd) | rsl_spread4(h));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        rsl_w8_ma_scales<44>(row, k0, a, b);
+    }
+};
+struct RslW8MA6 {
+    static constexpr bool G16 = false, MIN = true, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 52;
+        return static_cast<int32_t>(rsl_w8_ma_nib(blk, k0, wd) | (rsl_w8_ma_p2(blk, 36, k0, wd) << 4));
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        rsl_w8_ma_scales<52>(row, k0, a, b);
+    }
+};
+struct RslW8MA8 {
+    static constexpr bool G16 = false, MIN = true, MIN16 = false;
+    static inline int32_t word(const uint8_t* row, int k0, int wd) {
+        const uint8_t* blk = row + (k0 >> 6) * 68;
+        return static_cast<int32_t>(rsl_ma_w(blk, 4 + 32 * ((k0 & 63) >> 5) + 4 * wd) ^ 0x80808080u);
+    }
+    static inline void scales(const uint8_t* row, int k0, float* a, float* b) {
+        float s, bb;
+        rsl_ma_hdr(row + (k0 >> 6) * 68, s, bb);
+        a[0] = a[1] = s;
+        b[0] = bb + 128.0f * s;
+    }
+};
 // Q5_K: codes 0..31 (Q4_K's nibbles + bit j of qh), a = d·sc, b = −dmin·m.
 struct RslW8Q5K {
     static constexpr bool G16 = false, MIN = true, MIN16 = false;
@@ -10758,6 +11044,12 @@ static inline bool rsl_block_kind_w8(int kind, Fn&& f) {
         case RSL_FMT_MXFP4G: f(RslTag<RslW8MXFP4G>{}, RslTag<RslDeqMXFP4G>{}); return true;
         case RSL_FMT_NVFP4G: f(RslTag<RslW8NVFP4G>{}, RslTag<RslDeqNVFP4G>{}); return true;
         case RSL_FMT_Q2_0: f(RslTag<RslW8Q20>{}, RslTag<RslDeqQ20>{}); return true;
+        case RSL_FMT_MA2: f(RslTag<RslW8MA2>{}, RslTag<RslDeqMA2>{}); return true;
+        case RSL_FMT_MA3: f(RslTag<RslW8MA3>{}, RslTag<RslDeqMA3>{}); return true;
+        case RSL_FMT_MA4: f(RslTag<RslW8MA4>{}, RslTag<RslDeqMA4>{}); return true;
+        case RSL_FMT_MA5: f(RslTag<RslW8MA5>{}, RslTag<RslDeqMA5>{}); return true;
+        case RSL_FMT_MA6: f(RslTag<RslW8MA6>{}, RslTag<RslDeqMA6>{}); return true;
+        case RSL_FMT_MA8: f(RslTag<RslW8MA8>{}, RslTag<RslDeqMA8>{}); return true;
         default: return false;
     }
 }
@@ -11427,7 +11719,7 @@ int rsl_decode_attn_block_usm(
     // Without bit 1 the block syncs (which also completes every layer chained before
     // it) and copies out as described above. Bit 2 = q / k are stored with INTERLEAVED
     // rotation pairs (2j, 2j + 1; the llama family's GGUF layout) — RoPE turns those.
-    int slot, int n_slots, int flags,
+    int slot, int n_slots, long long flags,
     // Optional generic-forward extras (sandwich norms, GeGLU; `RslGenExt`), null = none.
     const RslGenExt* gx)
     RSL_FFI_BODY_RET("rsl_decode_attn_block_usm", 0, {
@@ -11453,9 +11745,10 @@ int rsl_decode_attn_block_usm(
     const float* pan_h = gx != nullptr ? gx->post_attn_norm : nullptr;
     const float* pfn_h = gx != nullptr ? gx->post_ffn_norm : nullptr;
     const int glu = (gx != nullptr && gx->gelu != 0) ? 2 : 1;
-    // Bits 8..26: the block codes whose matvecs run on int8 activations (W8A8,
-    // `rsl_block_mv_nowait`): each input is quantized once into records in the slab.
-    const unsigned w8m = (static_cast<unsigned>(flags) >> 8) & RSL_FMT_MASK;
+    // Bits 8 + c (flags is 64 bits wide: 28 codes reach bit 35): the block codes whose
+    // matvecs run on int8 activations (W8A8, `rsl_block_mv_nowait`): each input is
+    // quantized once into records in the slab.
+    const unsigned w8m = static_cast<unsigned>(flags >> 8) & RSL_FMT_MASK;
     const auto w8 = [w8m](int k) { return k >= 0 && k < RSL_FMT_COUNT && ((w8m >> k) & 1u) != 0; };
     // Everything that could decline is checked BEFORE anything is staged or
     // submitted: with the residual chained in the slab, a block that gave up halfway
@@ -11866,7 +12159,7 @@ int rsl_prefill_block_usm(
     uint16_t* k_mirror, uint16_t* v_mirror,
     int n_heads, int n_kv_heads, int head_dim, int d_model,
     int kv_len_base, int n_new, int max_ctx, float rms_eps,
-    int window, float softcap, int flags,
+    int window, float softcap, long long flags,
     // Optional generic-forward extras (sandwich norms, GeGLU, no host K/V; `RslGenExt`),
     // null = none.
     const RslGenExt* gx)
@@ -11942,9 +12235,9 @@ int rsl_prefill_block_usm(
     const size_t off_bq = off_kn + head_dim;
     const size_t off_bk = off_bq + d_q;
     const size_t off_bv = off_bk + d_kv;
-    // W8A8 (flags bits 8..26, one a weight code): one GEMM input quantized at a time —
+    // W8A8 (flags bits 8 + c, one a weight code c): one GEMM input quantized at a time —
     // int8 codes (N·K_max bytes, in float slots), per-32 scales and scaled sums.
-    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & RSL_FMT_MASK;
+    const unsigned w8_codes = static_cast<unsigned>(flags >> 8) & RSL_FMT_MASK;
     const bool w8a8 = w8_codes != 0;
     const int k_max_i = d_ff > d_q ? (d_ff > d_model ? d_ff : d_model) : (d_q > d_model ? d_q : d_model);
     const size_t k_max = static_cast<size_t>(k_max_i);
@@ -12133,7 +12426,7 @@ int rsl_prefill_block_fetch_ffn_in(rsl_stream* s, float* out, long long n_elems)
 // GEMM, the shared expert (sg / su / sd, width d_ff_sh, gated per token by sscale or 1) over
 // the whole chunk, and ONE combine adding Σ wts · down (+ shared) into the residual, which
 // stays in the slab (`rsl_prefill_block_fetch_hidden` or the next block, flags bit 0).
-// `flags` bits 8..26 as the block's (W8A8 per weight code). Returns 1, or 0 with nothing
+// `flags` bits 8 + c as the block's (W8A8 per weight code). Returns 1, or 0 with nothing
 // queued on a shape / format / alignment it does not take.
 int rsl_moe_prefill_usm(rsl_stream* s, int n_tok, int d_model, int top_k,
                         const int* perm, const int* combine, const float* wts,
@@ -12141,7 +12434,7 @@ int rsl_moe_prefill_usm(rsl_stream* s, int n_tok, int d_model, int top_k,
                         const void* const* wg, const void* const* wu, int kgu,
                         const void* const* wd, int kd, int d_ff,
                         const void* sg, const void* su, int ksgu, const void* sd, int ksd,
-                        int d_ff_sh, const float* sscale, int flags)
+                        int d_ff_sh, const float* sscale, long long flags)
     RSL_FFI_BODY_RET("rsl_moe_prefill_usm", 0, {
     if (s == nullptr || n_tok <= 0 || d_model <= 0 || top_k <= 0 || d_ff <= 0
         || n_groups <= 0 || perm == nullptr || combine == nullptr || wts == nullptr
@@ -12188,7 +12481,7 @@ int rsl_moe_prefill_usm(rsl_stream* s, int n_tok, int d_model, int top_k,
         q.wait();
         s->mp_inflight = false;
     }
-    const unsigned w8_codes = (static_cast<unsigned>(flags) >> 8) & RSL_FMT_MASK;
+    const unsigned w8_codes = static_cast<unsigned>(flags >> 8) & RSL_FMT_MASK;
     const auto w8_on = [&](int kind) {
         return ((w8_codes >> kind) & 1u) != 0 && rsl_block_kind_w8(kind, [](auto, auto) {});
     };

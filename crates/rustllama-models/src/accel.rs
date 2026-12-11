@@ -21375,13 +21375,21 @@ enum PackedMatvecKind {
     Nvfp4G,
     /// GGUF type 42 Q2_0 (18-byte blocks of 64; `BlockFmt::Q2_0`).
     Q2_0,
+    /// The MLX affine formats as stored (`rustllama_gguf::ma`; blocks of 64,
+    /// `BlockFmt::Ma2..Ma8`).
+    Ma2,
+    Ma3,
+    Ma4,
+    Ma5,
+    Ma6,
+    Ma8,
 }
 
 /// Number of [`PackedMatvecKind`] variants (sizes the failure-latch
 /// array below; `kind as usize` indexes it). New variants MUST be
 /// appended at the end of the enum so existing discriminants (= array
 /// indices) stay stable, and the count below names the LAST variant.
-const PACKED_KIND_COUNT: usize = PackedMatvecKind::Q2_0 as usize + 1;
+const PACKED_KIND_COUNT: usize = PackedMatvecKind::Ma8 as usize + 1;
 
 /// Consecutive failures before a packed kind stops dispatching.
 const PACKED_KIND_DISABLE_AFTER: u32 = 3;
@@ -21464,11 +21472,11 @@ fn note_packed_kind_result(kind: PackedMatvecKind, ok: bool) {
 
 /// The per-op SYCL paths' kind of a packed weight dtype (`None` = no SYCL kernel; the
 /// caller runs the CPU kernel). One table for the single-row, batched and preload paths.
-/// The GGUF layouts SYCL runs as stored (types 39 / 40 / 42: block codes past IQ1_M) map
-/// only where their kernel passed its probe — `matvec:<fmt>` for the decode-shaped calls
-/// (`batched == Some(false)`), `matvecb:<fmt>` for the batched one, either for the weight
-/// preload (`None`). Fail-closed: else the CPU kernel, which reads them in place, and no
-/// USM copy of the weight.
+/// The GGUF layouts SYCL runs as stored (types 39 / 40 / 42) and the MLX affine formats
+/// (block codes past IQ1_M) map only where their kernel passed its probe — `matvec:<fmt>`
+/// for the decode-shaped calls (`batched == Some(false)`), `matvecb:<fmt>` for the batched
+/// one, either for the weight preload (`None`). Fail-closed: else the CPU kernel, which
+/// reads them in place, and no USM copy of the weight.
 fn packed_matvec_kind(dtype: Dtype, batched: Option<bool>) -> Option<PackedMatvecKind> {
     if let Some(f) = block_fmt(dtype).filter(|f| f.code() > BlockFmt::Iq1M.code()) {
         let ok = match batched {
@@ -21508,6 +21516,12 @@ fn packed_matvec_kind(dtype: Dtype, batched: Option<bool>) -> Option<PackedMatve
         Dtype::Mxfp4GgmlRaw => PackedMatvecKind::Mxfp4G,
         Dtype::Nvfp4GgmlRaw => PackedMatvecKind::Nvfp4G,
         Dtype::Q2_0Raw => PackedMatvecKind::Q2_0,
+        Dtype::Ma2Raw => PackedMatvecKind::Ma2,
+        Dtype::Ma3Raw => PackedMatvecKind::Ma3,
+        Dtype::Ma4Raw => PackedMatvecKind::Ma4,
+        Dtype::Ma5Raw => PackedMatvecKind::Ma5,
+        Dtype::Ma6Raw => PackedMatvecKind::Ma6,
+        Dtype::Ma8Raw => PackedMatvecKind::Ma8,
         _ => return None,
     })
 }
@@ -21544,6 +21558,12 @@ impl PackedMatvecKind {
             PackedMatvecKind::Mxfp4G => "mxfp4g",
             PackedMatvecKind::Nvfp4G => "nvfp4g",
             PackedMatvecKind::Q2_0 => "q2_0",
+            PackedMatvecKind::Ma2 => "ma2",
+            PackedMatvecKind::Ma3 => "ma3",
+            PackedMatvecKind::Ma4 => "ma4",
+            PackedMatvecKind::Ma5 => "ma5",
+            PackedMatvecKind::Ma6 => "ma6",
+            PackedMatvecKind::Ma8 => "ma8",
         }
     }
 
@@ -21580,6 +21600,12 @@ impl PackedMatvecKind {
             PackedMatvecKind::Mxfp4G => (k / 32) * 17,
             PackedMatvecKind::Nvfp4G => (k / 64) * 36,
             PackedMatvecKind::Q2_0 => (k / 64) * 18,
+            PackedMatvecKind::Ma2 => (k / 64) * 20,
+            PackedMatvecKind::Ma3 => (k / 64) * 28,
+            PackedMatvecKind::Ma4 => (k / 64) * 36,
+            PackedMatvecKind::Ma5 => (k / 64) * 44,
+            PackedMatvecKind::Ma6 => (k / 64) * 52,
+            PackedMatvecKind::Ma8 => (k / 64) * 68,
         }
     }
 
@@ -21596,7 +21622,14 @@ impl PackedMatvecKind {
             | PackedMatvecKind::Mxfp6
             | PackedMatvecKind::Mxfp8
             | PackedMatvecKind::Mxfp4G => 32,
-            PackedMatvecKind::Nvfp4G | PackedMatvecKind::Q2_0 => 64,
+            PackedMatvecKind::Nvfp4G
+            | PackedMatvecKind::Q2_0
+            | PackedMatvecKind::Ma2
+            | PackedMatvecKind::Ma3
+            | PackedMatvecKind::Ma4
+            | PackedMatvecKind::Ma5
+            | PackedMatvecKind::Ma6
+            | PackedMatvecKind::Ma8 => 64,
             PackedMatvecKind::Q4_K
             | PackedMatvecKind::Q5_K
             | PackedMatvecKind::Q6_K

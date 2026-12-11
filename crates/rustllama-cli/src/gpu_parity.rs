@@ -86,8 +86,8 @@ const Q2_0_LAYOUT: QuantLayout = QuantLayout {
 };
 
 /// The MLX affine formats (rustllama ids 1040..1045, block formats 22..27): 64 weights a
-/// block, an f16 scale s and bias b, then `bits` 8-byte code planes; w = s q + b. Not in
-/// [`LAYOUTS`]: the SYCL probes have no kernel for them.
+/// block, an f16 scale s and bias b, then `bits` 8-byte code planes; w = s q + b. The SYCL
+/// block-format probes run them too ([`sycl_layouts`]).
 const MA_LAYOUTS: [QuantLayout; 6] = [
     QuantLayout {
         name: "ma2",
@@ -177,7 +177,10 @@ const SYCL_GGUF_LAYOUTS: [&QuantLayout; 3] = [&MXFP4G_LAYOUT, &NVFP4G_LAYOUT, &Q
 
 /// Every layout the SYCL block-format probes run.
 fn sycl_layouts() -> impl Iterator<Item = &'static QuantLayout> {
-    LAYOUTS.iter().chain(SYCL_GGUF_LAYOUTS)
+    LAYOUTS
+        .iter()
+        .chain(SYCL_GGUF_LAYOUTS)
+        .chain(MA_LAYOUTS.iter())
 }
 
 /// [`LAYOUTS`]' entry `name`, or one of the layouts above.
@@ -475,6 +478,12 @@ fn gpu_matvec_for(name: &str) -> GpuMatvecRaw {
         "mxfp4g" => block_shim!(block_matvec_raw, Mxfp4G),
         "nvfp4g" => block_shim!(block_matvec_raw, Nvfp4G),
         "q2_0" => block_shim!(block_matvec_raw, Q2_0),
+        "ma2" => block_shim!(block_matvec_raw, Ma2),
+        "ma3" => block_shim!(block_matvec_raw, Ma3),
+        "ma4" => block_shim!(block_matvec_raw, Ma4),
+        "ma5" => block_shim!(block_matvec_raw, Ma5),
+        "ma6" => block_shim!(block_matvec_raw, Ma6),
+        "ma8" => block_shim!(block_matvec_raw, Ma8),
         _ => unreachable!("unknown dtype {name}"),
     }
 }
@@ -513,6 +522,12 @@ fn gpu_matvec_batched_for(name: &str) -> Option<GpuMatvecBatchedRaw> {
         "mxfp4g" => block_shim!(block_batched_raw, Mxfp4G),
         "nvfp4g" => block_shim!(block_batched_raw, Nvfp4G),
         "q2_0" => block_shim!(block_batched_raw, Q2_0),
+        "ma2" => block_shim!(block_batched_raw, Ma2),
+        "ma3" => block_shim!(block_batched_raw, Ma3),
+        "ma4" => block_shim!(block_batched_raw, Ma4),
+        "ma5" => block_shim!(block_batched_raw, Ma5),
+        "ma6" => block_shim!(block_batched_raw, Ma6),
+        "ma8" => block_shim!(block_batched_raw, Ma8),
         _ => return None,
     })
 }
@@ -541,6 +556,12 @@ fn gpu_fused_for(name: &str) -> Option<GpuFusedRaw> {
         "mxfp4g" => block_shim!(block_fused_raw, Mxfp4G),
         "nvfp4g" => block_shim!(block_fused_raw, Nvfp4G),
         "q2_0" => block_shim!(block_fused_raw, Q2_0),
+        "ma2" => block_shim!(block_fused_raw, Ma2),
+        "ma3" => block_shim!(block_fused_raw, Ma3),
+        "ma4" => block_shim!(block_fused_raw, Ma4),
+        "ma5" => block_shim!(block_fused_raw, Ma5),
+        "ma6" => block_shim!(block_fused_raw, Ma6),
+        "ma8" => block_shim!(block_fused_raw, Ma8),
         _ => return None,
     })
 }
@@ -4380,7 +4401,7 @@ fn probe_moe_ffn_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
         "q6_k" => Some(2),
         o => sycl_block_w8_code(o),
     };
-    let layout = |n: &str| LAYOUTS.iter().find(|l| l.name == n).expect("layout");
+    let layout = layout_of;
     // Attention weights (Q4_K) for the block that leaves the residual on the device.
     let q4k = layout("q4_k");
     let wq = gen_quant_bytes(q4k, d_q, D_MODEL, 0x0101);
@@ -4414,12 +4435,14 @@ fn probe_moe_ffn_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
         return;
     };
     // (gate / up format, down format): the K-quant pair real MoE GGUFs ship, the legacy
-    // pairs (Qwen1.5-MoE's Q5_0 / Q8_0 downs) and a generic-lane format.
-    let pairs: [(&str, &str); 4] = [
+    // pairs (Qwen1.5-MoE's Q5_0 / Q8_0 downs), a generic-lane format and an MLX affine
+    // pair (4-bit experts, 6-bit downs: MLX's mixed recipes).
+    let pairs: [(&str, &str); 5] = [
         ("q4_k", "q6_k"),
         ("q4_k", "q5_0"),
         ("q8_0", "q8_0"),
         ("iq4_xs", "q4_k"),
+        ("ma4", "ma6"),
     ];
     let mut worst_cos = 1.0f64;
     let mut worst_rel = 0.0f64;
@@ -4626,7 +4649,7 @@ fn probe_moe_ffn_sycl(stream: &sk::SyclStream, name: &str, started: Instant) {
         if ok_all { "OK" } else { "MISCOMPUTE" },
         &format!(
             "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={cases} \
-             (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k, top{TOP_K}+top1, shared {D_FF_SHARED}) ms={ms}"
+             (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k ma4/ma6, top{TOP_K}+top1, shared {D_FF_SHARED}) ms={ms}"
         ),
     );
 }
@@ -4658,7 +4681,7 @@ fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant)
         "q6_k" => Some(2),
         o => sycl_block_w8_code(o),
     };
-    let layout = |n: &str| LAYOUTS.iter().find(|l| l.name == n).expect("layout");
+    let layout = layout_of;
     let q4k = layout("q4_k");
     let wq = gen_quant_bytes(q4k, d_q, D_MODEL, 0x2101);
     let wk = gen_quant_bytes(q4k, d_kv, D_MODEL, 0x2202);
@@ -4689,20 +4712,26 @@ fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant)
         emit(name, "KERNEL_ERR", "usm-alloc-failed");
         return;
     };
-    let pairs: [(&str, &str); 4] = [
+    let pairs: [(&str, &str); 5] = [
         ("q4_k", "q6_k"),
         ("q4_k", "q5_0"),
         ("q8_0", "q8_0"),
         ("iq4_xs", "q4_k"),
+        ("ma4", "ma6"),
     ];
     let mut worst = [(1.0f64, 0.0f64); 2]; // (cos, scale_err): f32, W8A8
     let mut ok_all = true;
     let mut cases = 0usize;
+    // Pairs whose W8A8 run came out bit-identical to their f32 run: the int8 GEMMs never
+    // engaged. A code past 23 there is the flags word dropping its bit (the code mask rides
+    // `flags >> 8`, which a 32-bit word held only to code 23).
+    let mut not_engaged: Vec<String> = Vec::new();
     for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
         let (Some(kgu), Some(kd)) = (code(fgu), code(fd)) else {
             emit(name, "KERNEL_ERR", &format!("no-block-code {fgu}/{fd}"));
             return;
         };
+        let mut f32_delta: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
         let (lgu, ld) = (layout(fgu), layout(fd));
         let (mv_gu, mv_d) = (cpu_matvec_for(fgu), cpu_matvec_for(fd));
         let seed = 0x3000 * (pi as u32 + 1);
@@ -4730,6 +4759,8 @@ fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant)
         for (n_tok, w8) in [(24usize, false), (40, false), (24, true), (40, true)] {
             kmir.as_mut_slice().fill(0);
             vmir.as_mut_slice().fill(0);
+            // The same inputs and picks for the f32 and the W8A8 run of a (pair, size).
+            let mut rng = XorShift(0x2E0F_0000 ^ ((pi as u32) << 8) ^ n_tok as u32);
             let mut hidden: Vec<f32> = (0..n_tok * D_MODEL).map(|_| rng.f32_pm(0.6)).collect();
             let weights = sk::PrefillBlockWeights {
                 q: sk::BlockWeight {
@@ -4893,7 +4924,7 @@ fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant)
                 d_ff: D_FF_SHARED,
                 scale: Some(shared_scale.as_slice()),
             };
-            let codes = if w8 { 0x7FFFF } else { 0 };
+            let codes = if w8 { u32::MAX } else { 0 };
             // SAFETY: every pointer is a USM weight of its stated format and shape on
             // `stream`, alive until the fetch below syncs.
             let ran = unsafe {
@@ -4946,6 +4977,15 @@ fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant)
             let delta_dev: Vec<f32> = hidden_b.iter().zip(&hidden_a).map(|(b, a)| b - a).collect();
             let (cos, _) = compare(&delta_dev, &delta_ref);
             let rel = scale_err(&delta_dev, &delta_ref);
+            let si = (n_tok == 40) as usize;
+            if !w8 {
+                f32_delta[si] = delta_dev.clone();
+            } else if delta_dev == f32_delta[si] {
+                not_engaged.push(format!("{fgu}/{fd}@{n_tok}"));
+                if kgu.max(kd) > 23 {
+                    ok_all = false;
+                }
+            }
             cases += 1;
             let wi = w8 as usize;
             worst[wi].0 = worst[wi].0.min(cos);
@@ -4966,9 +5006,13 @@ fn probe_moe_prefill_sycl(stream: &sk::SyclStream, name: &str, started: Instant)
         if ok_all { "OK" } else { "MISCOMPUTE" },
         &format!(
             "f32 cos={:.6} scale_err={:.2e} | w8a8 cos={:.6} scale_err={:.2e} cases={cases} \
-             (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k, {N_EXP} experts top{TOP_K} + shared \
-             {D_FF_SHARED}, 24 + 40 tokens) ms={ms}",
-            worst[0].0, worst[0].1, worst[1].0, worst[1].1
+             w8a8_not_engaged=[{}] (q4_k/q6_k q4_k/q5_0 q8_0/q8_0 iq4_xs/q4_k ma4/ma6, {N_EXP} \
+             experts top{TOP_K} + shared {D_FF_SHARED}, 24 + 40 tokens) ms={ms}",
+            worst[0].0,
+            worst[0].1,
+            worst[1].0,
+            worst[1].1,
+            not_engaged.join(" ")
         ),
     );
 }
