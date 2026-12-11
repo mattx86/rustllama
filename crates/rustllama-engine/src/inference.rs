@@ -1007,6 +1007,42 @@ impl EngineState {
         kv.truncate_to(len);
     }
 
+    /// The prefix reuse of a prompt that arrives in pieces (`drive_generation`), on the
+    /// pieces gathered so far ([`gather_prompt_pieces`]). `whole`: `acc` is the whole
+    /// prompt, matched against the live sequence and the pool at once — the batched
+    /// prefill forwards nothing before the last piece arrives, so the match need not run
+    /// piece by piece. Else `acc` is the first piece (at least the reuse minimum where the
+    /// prompt has it) and the match is deferred ([`Self::prepare_prefix_reuse_streamed`]).
+    /// Returns `(reused positions, deferred)`.
+    ///
+    /// Decided on the raw first piece, Llama 3's prompts never reused anything: its chat
+    /// template opens with `<|begin_of_text|>` alone, a one-token piece under the reuse
+    /// minimum, so the live sequence was reset and the pool never matched — every turn
+    /// of a chat re-prefilled the whole conversation, on every backend (Llama-3.2-3B 4-bit
+    /// on an M4, a re-sent 77-token chat prompt: time to first token 198 -> 28 ms).
+    fn begin_streamed_reuse(&mut self, acc: &[u32], whole: bool, enabled: bool) -> (usize, bool) {
+        if whole {
+            let max = acc.len().saturating_sub(1);
+            (
+                self.prepare_prefix_reuse(acc, enabled, PREFIX_REUSE_MIN_TOKENS, max),
+                false,
+            )
+        } else {
+            self.prepare_prefix_reuse_streamed(acc, enabled, PREFIX_REUSE_MIN_TOKENS, acc.len())
+        }
+    }
+
+    /// A further piece of a streamed prompt whose reuse is still deferred (every token
+    /// before `pos` matched the live sequence; nothing forwarded, nothing truncated): how
+    /// many of its leading tokens the live sequence holds at `pos..`. Positions
+    /// `[pos, last_ids.len())` still hold their K/V; not past a divergence — a later
+    /// position's K/V depends on every token before it, so an equal token after a
+    /// different one is not a match (the caller ends the deferred reuse there).
+    fn deferred_match(&self, chunk: &[u32], pos: usize) -> usize {
+        let held = self.last_ids.get(pos..).unwrap_or(&[]);
+        chunk.iter().zip(held).take_while(|(a, b)| a == b).count()
+    }
+
     fn prepare_prefix_reuse_impl(
         &mut self,
         prompt_u32: &[u32],
@@ -1320,6 +1356,24 @@ impl EngineState {
 /// Below this, the overhead of the LCP check + cache lookup isn't worth
 /// the few skipped prefill forward passes.
 const PREFIX_REUSE_MIN_TOKENS: usize = 8;
+
+/// Appends pieces of a streamed prompt (`Tokenizer::encode_streaming`'s, split at `<|`)
+/// to `acc` until it holds at least `min` tokens or the stream ends (`usize::MAX`: every
+/// piece). See [`EngineState::begin_streamed_reuse`].
+fn gather_prompt_pieces<E>(
+    acc: &mut Vec<u32>,
+    min: usize,
+    mut next: impl FnMut() -> Option<std::result::Result<Vec<u32>, E>>,
+) -> std::result::Result<(), E> {
+    while acc.len() < min {
+        match next() {
+            Some(Ok(c)) => acc.extend_from_slice(&c),
+            Some(Err(e)) => return Err(e),
+            None => break,
+        }
+    }
+    Ok(())
+}
 
 /// Positions of `last_ids` the live contiguous cache holds (the last sampled token
 /// may never have been fed back). 0 when the cache holds MORE positions than ids: a
@@ -11814,6 +11868,26 @@ fn drive_generation(
 
     let mut state = state.lock().expect("state lock");
 
+    // Where the batched contiguous prefill applies (as in `generate_token_ids`), the
+    // prompt is prefilled in chunks once every piece has arrived (`prefill_prompt`, below)
+    // instead of a decode forward per token as it streams in: a 512-token chat prompt was
+    // 512 single-token passes over the weights.
+    let batched_prefill = !model.weights.is_hybrid()
+        && matches!(state.kv_backend, KvBackend::Contiguous(_))
+        && rustllama_models::accel::prefill_batched();
+    // The pieces the prefix reuse is decided on (`EngineState::begin_streamed_reuse`):
+    // all of them where the batched prefill waits for the last anyway, else enough for
+    // the first to hold the reuse minimum.
+    gather_prompt_pieces(
+        &mut prompt_acc,
+        if batched_prefill {
+            usize::MAX
+        } else {
+            PREFIX_REUSE_MIN_TOKENS
+        },
+        || stream.next(),
+    )?;
+
     // Defer the full max_ctx check to per-chunk arrival once we know
     // the running prompt length.
     if prompt_acc.len() + sampling.max_tokens as usize > max_ctx {
@@ -11832,16 +11906,12 @@ fn drive_generation(
     let mut decode_fwd_ms = 0.0f64;
     let mut sample_ms = 0.0f64;
 
-    // Initial prefix-cache prep using just the first chunk. Cap at
-    // `prompt_acc.len()` (no `- 1`) because more chunks may still arrive;
-    // the saturated-cache edge case is handled with a one-token back-off
-    // after the streaming loop ends.
-    let (effective, mut reuse_deferred) = state.prepare_prefix_reuse_streamed(
-        &prompt_acc,
-        prefix_cache,
-        PREFIX_REUSE_MIN_TOKENS,
-        prompt_acc.len(),
-    );
+    // Initial prefix-cache prep. Streamed (not batched), it uses just the
+    // first chunk, capped at `prompt_acc.len()` (no `- 1`) because more chunks
+    // may still arrive; the saturated-cache edge case is handled with a
+    // one-token back-off after the streaming loop ends.
+    let (effective, mut reuse_deferred) =
+        state.begin_streamed_reuse(&prompt_acc, batched_prefill, prefix_cache);
     if trace_perf && effective > 0 {
         eprintln!(
             "[prefix-cache] reused {effective} of first {} prompt tokens",
@@ -11856,13 +11926,6 @@ fn drive_generation(
     // prefill-forward count is the number of actual `forward_one` calls.
     let mut cache_hit_tokens = effective as u32;
     let mut prefill_forwards = 0u32;
-    // Where the batched contiguous prefill applies (as in `generate_token_ids`), the
-    // prompt is prefilled in chunks once every piece has arrived (`prefill_prompt`, below)
-    // instead of a decode forward per token as it streams in: a 512-token chat prompt was
-    // 512 single-token passes over the weights.
-    let batched_prefill = !model.weights.is_hybrid()
-        && matches!(state.kv_backend, KvBackend::Contiguous(_))
-        && rustllama_models::accel::prefill_batched();
 
     loop {
         if batched_prefill {
@@ -11930,21 +11993,12 @@ fn drive_generation(
 
         // Extended-LCP: while every prompt token so far has matched the live
         // sequence (`reuse_deferred` — nothing forwarded, nothing truncated),
-        // positions [prefill_pos, state.last_ids.len()) still hold its K/V. If the
-        // leading tokens of the new chunk match `state.last_ids[prefill_pos..]`,
-        // those cells are already correct for the new prompt and their forwards are
-        // skipped. Not past a divergence: a later position's K/V depends on every
-        // token before it, so an equal token after a different one is not a match.
-        let extendable = if reuse_deferred {
-            state.last_ids.len().saturating_sub(prefill_pos)
+        // the chunk's leading tokens the live sequence holds are skipped.
+        let matched = if reuse_deferred {
+            state.deferred_match(&chunk, prefill_pos)
         } else {
             0
         };
-        let to_check = chunk.len().min(extendable);
-        let mut matched = 0;
-        while matched < to_check && chunk[matched] == state.last_ids[prefill_pos + matched] {
-            matched += 1;
-        }
         prefill_pos += matched;
         cache_hit_tokens += matched as u32;
         // (The cache keeps the live sequence's length until the deferred reuse
@@ -13824,6 +13878,132 @@ mod tests {
     #[test]
     fn lcp_no_common_prefix() {
         assert_eq!(compute_lcp(&[1, 2, 3], &[9, 8, 7]), 0);
+    }
+
+    /// A contiguous engine state over a tiny cache: the prefix reuse reads only the ids
+    /// and the cache's rows, so no model is needed.
+    fn reuse_state() -> super::EngineState {
+        let cfg = rustllama_models::llama_config::LlamaConfig {
+            arch: "llama".into(),
+            n_layers: 2,
+            n_heads: 2,
+            n_kv_heads: 2,
+            d_model: 16,
+            d_ff: 32,
+            head_dim: 8,
+            rope_dim: 8,
+            vocab_size: 256,
+            ctx_train: 128,
+            ..Default::default()
+        };
+        super::EngineState {
+            kv_backend: super::KvBackend::Contiguous(rustllama_models::llama_arch::KvCache::new(
+                &cfg, 128,
+            )),
+            last_ids: Vec::new(),
+            last_commit: (0, 0),
+            pool: super::PrefixCachePool::new(4),
+            delta_net_cache: None,
+        }
+    }
+
+    /// What a finished request leaves: its prompt and generated ids, the cache holding all
+    /// but the last sampled token.
+    fn finish_request(st: &mut super::EngineState, prompt: &[u32], gen: &[u32]) {
+        let mut ids = prompt.to_vec();
+        ids.extend_from_slice(gen);
+        st.kv_backend.set_seq_len(ids.len() - 1);
+        st.commit_snapshot(ids, prompt.len());
+    }
+
+    /// `drive_generation`'s reuse steps over a prompt arriving in `pieces`: gather, decide
+    /// (`whole` = the batched prefill), extend a deferred match piece by piece while
+    /// nothing has diverged, end it. Returns (prompt, positions reused).
+    fn streamed_reuse(
+        st: &mut super::EngineState,
+        pieces: &[Vec<u32>],
+        whole: bool,
+    ) -> (Vec<u32>, usize) {
+        let mut it = pieces.iter().cloned();
+        let mut acc = it.next().unwrap();
+        let min = if whole {
+            usize::MAX
+        } else {
+            super::PREFIX_REUSE_MIN_TOKENS
+        };
+        super::gather_prompt_pieces::<()>(&mut acc, min, || it.next().map(Ok)).unwrap();
+        let (mut pos, mut deferred) = st.begin_streamed_reuse(&acc, whole, true);
+        for c in it {
+            let m = if deferred {
+                st.deferred_match(&c, pos)
+            } else {
+                0
+            };
+            pos += m;
+            acc.extend_from_slice(&c);
+            if m < c.len() && std::mem::take(&mut deferred) {
+                st.finish_deferred_reuse(pos);
+            }
+        }
+        if deferred {
+            st.finish_deferred_reuse(pos);
+        }
+        (acc, pos)
+    }
+
+    /// Llama 3's chat template opens with `<|begin_of_text|>` alone, so a streamed prompt's
+    /// first piece is one token. It must still reuse the live sequence — re-sent whole
+    /// (the batched prefill) or matched piece by piece — up to where it diverges.
+    #[test]
+    fn streamed_reuse_one_token_first_piece_matches_live() {
+        let pieces: Vec<Vec<u32>> = vec![vec![1], (10..20).collect(), (20..30).collect()];
+        let prompt = pieces.concat();
+        for whole in [true, false] {
+            let mut st = reuse_state();
+            let (p, n) = streamed_reuse(&mut st, &pieces, whole);
+            assert_eq!((p, n), (prompt.clone(), 0), "cold, whole={whole}");
+            finish_request(&mut st, &prompt, &[90, 91, 92, 93]);
+            // Re-sent: whole, all but the last token (its row gives the first sample);
+            // piece by piece, every token (drive_generation then backs off by one).
+            let (_, n) = streamed_reuse(&mut st, &pieces, whole);
+            assert_eq!(n, if whole { 20 } else { 21 }, "re-sent, whole={whole}");
+            assert_eq!(st.kv_backend.seq_len(), n);
+            // Diverging inside the last piece: the match stops at the first new token.
+            finish_request(&mut st, &prompt, &[90, 91]);
+            let other: Vec<Vec<u32>> = vec![vec![1], (10..20).collect(), vec![20, 21, 77, 78]];
+            let (_, n) = streamed_reuse(&mut st, &other, whole);
+            assert_eq!(n, 13, "diverged, whole={whole}");
+            assert_eq!(st.kv_backend.seq_len(), 13);
+        }
+    }
+
+    /// ... and the pool: with another conversation in between, the prompt that comes back
+    /// is restored from the pool — whole where the batched prefill gathers every piece,
+    /// at least the gathered first piece where the match runs piece by piece.
+    #[test]
+    fn streamed_reuse_one_token_first_piece_matches_pool() {
+        let a: Vec<Vec<u32>> = vec![vec![1], (10..20).collect(), (20..30).collect()];
+        let b: Vec<Vec<u32>> = vec![vec![1], (40..60).collect()];
+        for whole in [true, false] {
+            let mut st = reuse_state();
+            streamed_reuse(&mut st, &a, whole);
+            finish_request(&mut st, &a.concat(), &[90, 91, 92]);
+            // B shares only the BOS: A is pooled, B starts cold.
+            let (_, n) = streamed_reuse(&mut st, &b, whole);
+            assert_eq!(n, 0, "b, whole={whole}");
+            finish_request(&mut st, &b.concat(), &[95, 96]);
+            let (_, n) = streamed_reuse(&mut st, &a, whole);
+            if whole {
+                assert_eq!(n, 20);
+            } else {
+                assert!(
+                    n >= super::PREFIX_REUSE_MIN_TOKENS,
+                    "pool, piece by piece: {n}"
+                );
+            }
+            assert_eq!(st.kv_backend.seq_len(), n);
+            assert_eq!(&st.last_ids[..n], &a.concat()[..n]);
+        }
     }
 }
 
