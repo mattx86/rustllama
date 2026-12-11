@@ -13866,12 +13866,36 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 ck::CudaPackedKind::Mxfp4Ggml,
                 ck::matvec_mxfp4g_packed_f32_batched,
             ),
-            ("ma2", ck::CudaPackedKind::Ma2, ck::matvec_ma2_packed_f32_batched),
-            ("ma3", ck::CudaPackedKind::Ma3, ck::matvec_ma3_packed_f32_batched),
-            ("ma4", ck::CudaPackedKind::Ma4, ck::matvec_ma4_packed_f32_batched),
-            ("ma5", ck::CudaPackedKind::Ma5, ck::matvec_ma5_packed_f32_batched),
-            ("ma6", ck::CudaPackedKind::Ma6, ck::matvec_ma6_packed_f32_batched),
-            ("ma8", ck::CudaPackedKind::Ma8, ck::matvec_ma8_packed_f32_batched),
+            (
+                "ma2",
+                ck::CudaPackedKind::Ma2,
+                ck::matvec_ma2_packed_f32_batched,
+            ),
+            (
+                "ma3",
+                ck::CudaPackedKind::Ma3,
+                ck::matvec_ma3_packed_f32_batched,
+            ),
+            (
+                "ma4",
+                ck::CudaPackedKind::Ma4,
+                ck::matvec_ma4_packed_f32_batched,
+            ),
+            (
+                "ma5",
+                ck::CudaPackedKind::Ma5,
+                ck::matvec_ma5_packed_f32_batched,
+            ),
+            (
+                "ma6",
+                ck::CudaPackedKind::Ma6,
+                ck::matvec_ma6_packed_f32_batched,
+            ),
+            (
+                "ma8",
+                ck::CudaPackedKind::Ma8,
+                ck::matvec_ma8_packed_f32_batched,
+            ),
         ];
         let mut failed: Option<(&str, String)> = None;
         let mut worst_cos = 1.0f64;
@@ -16211,8 +16235,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             // (n_heads, n_kv_heads, head_dim, max_ctx, kv_len). Past the first two: the
             // tiled GQA kernel sizes its splits from kv_len, so short windows (one split:
             // the direct write; two; ragged tile tails) and each group size (2 / 4 / 8, and
-            // 3 / 6 / 7, which it runs padded to 4 / 8) and head_dim 256.
-            let shapes: [(usize, usize, usize, usize, usize); 13] = [
+            // 3 / 6 / 7, which it runs padded to 4 / 8), head_dim 256, and head_dim 64 (its
+            // half-warp form: Llama 3.2 1B's 32 / 8 heads, groups 3 and 8).
+            let shapes: [(usize, usize, usize, usize, usize); 18] = [
                 (8, 2, 128, 256, 200),
                 (32, 8, 128, 2048, 1900),
                 (32, 8, 128, 4096, 7),
@@ -16226,6 +16251,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 (12, 2, 128, 2048, 577),
                 (28, 4, 128, 2048, 130),
                 (12, 4, 256, 2048, 301),
+                (32, 8, 64, 4096, 577),
+                (32, 8, 64, 2048, 1900),
+                (32, 8, 64, 4096, 7),
+                (24, 8, 64, 2048, 333),
+                (16, 2, 64, 2048, 130),
             ];
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
             let mut err: Option<String> = None;
@@ -16317,7 +16347,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             key,
                             &format!(
                                 "cos={worst_cos:.6} max_rel={worst_rel:.4} f16-KV \
-                                 (pass+swa16+cap50; base ctx256 + split shapes)"
+                                 (pass+swa16+cap50; base ctx256 + split shapes; hd 64/128/256)"
                             ),
                         );
                     }
@@ -16899,12 +16929,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // history). Covers the shapes the GQA-grouped kernel splits on: group sizes 4, 8
         // and 1, and 3, 6, 7 (not dividing its 64 rows: idle rows at a block's end), a
         // partly filled last position block, a cached prefix (kv_len_base > 0), and
-        // window + softcap; at head_dim 128 and 256 (Gemma, Qwen 3.5: 16-key tiles). K/V
-        // are rounded to f16 on the host so the CPU reference sees the same values; Q is
-        // sharpened (x3) so the softmax is not near-uniform.
+        // window + softcap; at head_dim 128, 256 (Gemma, Qwen 3.5: 16-key tiles) and 64
+        // (Llama 3.2 1B: 64-key tiles). K/V are rounded to f16 on the host so the CPU
+        // reference sees the same values; Q is sharpened (x3) so the softmax is not
+        // near-uniform.
         {
             // (n_heads, n_kv_heads, kv_base, n_new, window, softcap, head_dim)
-            let cases: [(usize, usize, usize, usize, i32, f32, usize); 14] = [
+            let cases: [(usize, usize, usize, usize, i32, f32, usize); 18] = [
+                (32, 8, 0, 200, 0, 0.0, 64),
+                (32, 8, 61, 77, 40, 0.0, 64),
+                (24, 8, 5, 45, 0, 50.0, 64),
+                (16, 16, 0, 133, 0, 0.0, 64),
                 (32, 8, 0, 200, 0, 0.0, 128),
                 (32, 8, 61, 77, 40, 0.0, 128),
                 (32, 8, 5, 45, 0, 50.0, 128),
@@ -17020,7 +17055,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         "attn:prefill_tc_f16kv",
                         key,
                         &format!(
-                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 128/256; whole + key split 3)"
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 64/128/256; whole + key split 3)"
                         ),
                     );
                 }

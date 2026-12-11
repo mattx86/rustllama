@@ -23278,11 +23278,18 @@ static inline int rsl_dec_tile_split_pos() {
 // <= NG the model's. A group of 3 runs as 4, of 5..7 as 8: the pad heads take a zero query
 // and are never stored — their dots are the cost of reading each K/V row once for the
 // group (as the per-head kernel, Llama-3.2-3B's group of 3 read it 3 times).
+// VC = head_dim / 128 chunks of four values a lane; VC 0 = a 64-wide head (Llama 3.2 1B):
+// one chunk whose lanes 16..31 take a zero query and read lane - 16's addresses (the same
+// 128-byte line, no extra traffic), and are never stored — the step's arithmetic is the
+// 128-wide head's, its K/V half the bytes. They ran the unsplit one-block-a-head kernel
+// before (a block walking the whole window): Llama-3.2-1B decode at depth 512 / 2048 fell to
+// 322 / 140 tok/s from 560 at depth 8.
 template <int VC, int NG, typename KT>
 __device__ __forceinline__ void flash_decode_gqa_tile_body(
     const float *q, const KT *k, const KT *v, float *partials, int *counter, float *out,
     int n_kv_heads, int G, int head_dim, int max_ctx, int kv_len, int n_splits, int split_pos,
     float scale, int window, float softcap) {
+    constexpr int VA = VC ? VC : 1; // the chunks a lane holds
     using KV = RslKV4<KT>;
     using T = RslDecTile<NG>;
     constexpr int TP = T::TP, SH = T::SH;
@@ -23310,27 +23317,31 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int tid = warp * 32 + lane, nthreads = W * 32;
 
-    float4 qreg[NG][VC], acc[NG][VC];
+    // VC 0: lanes 16..31 lie past the 64-wide row (see above).
+    const bool lon = VC != 0 || lane < 16;
+    float4 qreg[NG][VA], acc[NG][VA];
 #pragma unroll
     for (int g = 0; g < NG; ++g)
 #pragma unroll
-        for (int c = 0; c < VC; ++c) {
+        for (int c = 0; c < VA; ++c) {
             qreg[g][c] =
-                g < G ? reinterpret_cast<const float4 *>(q + (kv_h * G + g) * head_dim + 128 * c)[lane]
-                      : make_float4(0.f, 0.f, 0.f, 0.f);
+                g < G && lon
+                    ? reinterpret_cast<const float4 *>(q + (kv_h * G + g) * head_dim + 128 * c)[lane]
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
             acc[g][c] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     float m_mine = -INFINITY, l_mine = 0.f;
-    typename KV::raw_t kb[2][TP][VC], vb[2][TP][VC];
-    const KT *kh = k + (size_t)kv_h * max_ctx * head_dim + 4 * lane;
-    const KT *vh = v + (size_t)kv_h * max_ctx * head_dim + 4 * lane;
-    auto load = [&](typename KV::raw_t (&kd)[TP][VC], typename KV::raw_t (&vd)[TP][VC],
+    typename KV::raw_t kb[2][TP][VA], vb[2][TP][VA];
+    const int ll = VC ? lane : (lane & 15);
+    const KT *kh = k + (size_t)kv_h * max_ctx * head_dim + 4 * ll;
+    const KT *vh = v + (size_t)kv_h * max_ctx * head_dim + 4 * ll;
+    auto load = [&](typename KV::raw_t (&kd)[TP][VA], typename KV::raw_t (&vd)[TP][VA],
                     int tile) {
 #pragma unroll
         for (int t = 0; t < TP; ++t) {
             const int pos = min(c0 + tile * TP + t, c1 - 1);
 #pragma unroll
-            for (int c = 0; c < VC; ++c) {
+            for (int c = 0; c < VA; ++c) {
                 kd[t][c] = KV::load(kh + (size_t)pos * head_dim + 128 * c);
                 vd[t][c] = KV::load(vh + (size_t)pos * head_dim + 128 * c);
             }
@@ -23339,21 +23350,23 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     if (warp < n_tiles) load(kb[0], vb[0], warp);
     if (warp + W < n_tiles) load(kb[1], vb[1], warp + W);
     for (int i = warp; i < n_tiles; i += 2 * W) {
-        rsl_dec_tile_step<VC, NG, KV>(kb[0], vb[0], qreg, acc, m_mine, l_mine, c0 + i * TP, c1,
+        rsl_dec_tile_step<VA, NG, KV>(kb[0], vb[0], qreg, acc, m_mine, l_mine, c0 + i * TP, c1,
                                       scale, softcap, lane);
         if (i + 2 * W < n_tiles) load(kb[0], vb[0], i + 2 * W);
         if (i + W >= n_tiles) break;
-        rsl_dec_tile_step<VC, NG, KV>(kb[1], vb[1], qreg, acc, m_mine, l_mine,
+        rsl_dec_tile_step<VA, NG, KV>(kb[1], vb[1], qreg, acc, m_mine, l_mine,
                                       c0 + (i + W) * TP, c1, scale, softcap, lane);
         if (i + 3 * W < n_tiles) load(kb[1], vb[1], i + 3 * W);
     }
     // Publish the warp's per-head state; m / l are uniform over a head's lanes.
+    if (lon) {
 #pragma unroll
-    for (int g = 0; g < NG; ++g)
+        for (int g = 0; g < NG; ++g)
 #pragma unroll
-        for (int c = 0; c < VC; ++c)
-            reinterpret_cast<float4 *>(sh_acc + (g * W + warp) * head_dim + 128 * c)[lane] =
-                acc[g][c];
+            for (int c = 0; c < VA; ++c)
+                reinterpret_cast<float4 *>(sh_acc + (g * W + warp) * head_dim + 128 * c)[lane] =
+                    acc[g][c];
+    }
     if ((lane & ((TP << SH) - 1)) == 0) {
         const int g = lane / (TP << SH);
         sh_m[g * W + warp] = m_mine;
@@ -23621,11 +23634,14 @@ template <int VC, int NG> static int rsl_f16_tile_occ1(int dev, size_t shmem) {
     }
     return nb[dev] > 0 ? nb[dev] : 0;
 }
-static int rsl_f16_tile_slots(int dev, int ngt, bool vc2, size_t shmem) {
+static int rsl_f16_tile_slots(int dev, int ngt, int vc, size_t shmem) {
     int cc = 0, sms = 0;
     rsl_dev_caps(dev, &cc, &sms);
     int occ = 0;
-    switch (ngt * 10 + (vc2 ? 2 : 1)) {
+    switch (ngt * 10 + vc) {
+    case 20: occ = rsl_f16_tile_occ1<0, 2>(dev, shmem); break;
+    case 40: occ = rsl_f16_tile_occ1<0, 4>(dev, shmem); break;
+    case 80: occ = rsl_f16_tile_occ1<0, 8>(dev, shmem); break;
     case 21: occ = rsl_f16_tile_occ1<1, 2>(dev, shmem); break;
     case 22: occ = rsl_f16_tile_occ1<2, 2>(dev, shmem); break;
     case 41: occ = rsl_f16_tile_occ1<1, 4>(dev, shmem); break;
@@ -23645,14 +23661,19 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
                                                int n_heads, int n_gqa, int head_dim,
                                                int max_ctx, int kv_len, const int *d_pos,
                                                float scale, int window, float softcap) {
-    if (head_dim % 128 != 0 || head_dim / 128 > 2) return false;
+    // head_dim 128 / 256; 64 on the tiled GQA kernel alone (its VC 0 form).
+    const bool hd64 = head_dim == 64;
+    if (!hd64 && (head_dim % 128 != 0 || head_dim / 128 > 2)) return false;
     const int n_splits = rsl_f16_decode_n_splits(max_ctx);
     if (n_splits <= 1) return false;
     const bool vc2 = (head_dim / 128) == 2;
+    const int vc = head_dim / 128; // 0 / 1 / 2
     // GQA-shared variant first (each K/V position read once per KV-head group). The tiled
     // kernel takes any group up to 8 (padded to a power of two), the pipe4 one 2 / 4 / 8.
     const bool tile = rsl_f16_tile_on();
+    if (hd64 && !tile) return false;
     const int ngt = tile ? rsl_gqa_tile_ng(n_gqa) : (rsl_gqa_ng_supported(n_gqa) ? n_gqa : 0);
+    if (hd64 && !(rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0)) return false;
     if (rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0 && n_heads % n_gqa == 0) {
         const int n_kv_heads = n_heads / n_gqa;
         int ns_base = n_splits;
@@ -23669,7 +23690,7 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
             rsl_f16_tile_max_splits(&pinned);
             if (!pinned)
                 ns_g = rsl_f16_tile_wave_fit(ns_g, n_kv_heads,
-                                             rsl_f16_tile_slots(s->device, ngt, vc2, shmem_g));
+                                             rsl_f16_tile_slots(s->device, ngt, vc, shmem_g));
         }
         const size_t need_g = (size_t)n_heads * ns_g * (head_dim + 2);
         // Past 48 KB (a group of 8 at width 256: Gemma 1.1's MQA, 64.5 KB) the per-head
@@ -23694,7 +23715,10 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
     flash_attn_decode_gqa_tile_f16_kernel<VC, NG><<<grid, block, shmem_g, s->stream>>>(   \
         q, k, v, s->fd_partials, s->fd_counter, out, n_kv_heads, n_gqa, head_dim, max_ctx,  \
         kv_len, d_pos, ns_g, spos, scale, window, softcap)
-                switch (ngt * 10 + (vc2 ? 2 : 1)) {
+                switch (ngt * 10 + vc) {
+                case 20: RSL_F16_TILE_LAUNCH(0, 2); break;
+                case 40: RSL_F16_TILE_LAUNCH(0, 4); break;
+                case 80: RSL_F16_TILE_LAUNCH(0, 8); break;
                 case 21: RSL_F16_TILE_LAUNCH(1, 2); break;
                 case 22: RSL_F16_TILE_LAUNCH(2, 2); break;
                 case 41: RSL_F16_TILE_LAUNCH(1, 4); break;
@@ -23721,6 +23745,7 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
             return true;
         }
     }
+    if (hd64) return false; // the per-head kernels below take 128 / 256
     const size_t need = (size_t)n_heads * n_splits * (head_dim + 2);
     if (!s->fd_partials || s->fd_partials_cap < need || !s->fd_counter ||
         s->fd_counter_cap < (size_t)n_heads)
@@ -25959,11 +25984,14 @@ __global__ void __launch_bounds__(NW * 32, MINBLK) flash_attn_prefill_fa2_kernel
 // 16-key tiles: the same 34 KB of shared memory, so two blocks still fit an SM, and the
 // head's Q fragments (64 registers) and O (128) stay in registers. It ran the shared-O v2
 // kernel before, a block of two warps a head and 32 positions, ~67 KB of shared memory.
+//
+// head_dim 64 (Llama 3.2 1B) the same with 64-key tiles (36.9 KB): it ran the per-head v2
+// kernel, ~505 us a layer at 512 tokens of Llama-3.2-1B (32 / 8 heads) on an RTX 3070 Ti.
 template <int D> struct RslFa3 {
-    static_assert(D == 128 || D == 256, "head_dim 128 or 256");
-    static constexpr int KT = D == 128 ? 32 : 16; // keys per tile
-    static constexpr int P = D + 8;               // row pitch, halves (conflict-free ldmatrix)
-    static constexpr size_t SMEM = (size_t)2 * 2 * KT * P * sizeof(half); // 34.8 / 33.8 KB
+    static_assert(D == 64 || D == 128 || D == 256, "head_dim 64, 128 or 256");
+    static constexpr int KT = D == 64 ? 64 : D == 128 ? 32 : 16; // keys per tile
+    static constexpr int P = D + 8; // row pitch, halves (conflict-free ldmatrix)
+    static constexpr size_t SMEM = (size_t)2 * 2 * KT * P * sizeof(half); // 36.9 / 34.8 / 33.8 KB
 };
 __device__ __forceinline__ void rsl_ldsm_x4(unsigned &r0, unsigned &r1, unsigned &r2,
                                             unsigned &r3, const void *p) {
@@ -26724,8 +26752,9 @@ static void rsl_attn_prefill_split(rsl_cuda_stream *s, int D, int nb, int kv_len
         if (!env || kv_len_base < n_new) return;
         int cc = 0, sms = 0;
         rsl_dev_caps(s->device, &cc, &sms);
-        const int occ = D == 128 ? rsl_gqa_prefill_occ<128>(s->device)
-                                 : rsl_gqa_prefill_occ<256>(s->device);
+        const int occ = D == 64    ? rsl_gqa_prefill_occ<64>(s->device)
+                        : D == 128 ? rsl_gqa_prefill_occ<128>(s->device)
+                                   : rsl_gqa_prefill_occ<256>(s->device);
         const int slots = sms * occ;
         if (slots <= 0 || nb <= slots) return; // one wave: nothing after it
         const int tail = nb % slots;
@@ -26733,7 +26762,7 @@ static void rsl_attn_prefill_split(rsl_cuda_stream *s, int D, int nb, int kv_len
         pieces = slots / tail;
         if (pieces > 8) pieces = 8;
         // each piece at least two key tiles (the shortest block has kv_len_base keys)
-        const int kt = D == 128 ? RslFa3<128>::KT : RslFa3<256>::KT;
+        const int kt = D == 64 ? RslFa3<64>::KT : D == 128 ? RslFa3<128>::KT : RslFa3<256>::KT;
         while (pieces > 1 && kv_len_base / kt < 2 * pieces) --pieces;
         if (pieces < 2) return;
         cut = nb - tail;
@@ -26826,7 +26855,7 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
         }
         int dev_cc = 0, dev_sms = 0;
         rsl_dev_caps(s->device, &dev_cc, &dev_sms);
-        if (gqa_env && (D == 128 || D == 256) && kv_f16 && dev_cc >= 8 && n_gqa <= 64 &&
+        if (gqa_env && (D == 64 || D == 128 || D == 256) && kv_f16 && dev_cc >= 8 && n_gqa <= 64 &&
             (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) == 0) {
             const int ppb = 64 / n_gqa;
             const int gx = (n_new + ppb - 1) / ppb;
@@ -26871,6 +26900,8 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
                 run(std::integral_constant<int, 128>{}, std::true_type{});
             else if (D == 128)
                 run(std::integral_constant<int, 128>{}, std::false_type{});
+            else if (D == 64)
+                run(std::integral_constant<int, 64>{}, std::false_type{});
             else
                 run(std::integral_constant<int, 256>{}, std::false_type{});
             if (qz) rsl_act_quant_done(s, out, (size_t)n_new * n_heads * D);
