@@ -1197,9 +1197,21 @@ commands in the chat REPL/TUI mirror this verb set):
   22.4) — mlx[cuda] has no CPU device to compare. A dir's greedy text = its GGUF's (`quantize`
   passes MA through) on CUDA and the CPU; teacher-forced vs mlx-lm's native bf16 forward over
   206 tokens: CUDA top-1 197-204, mean |Δ| 0.038-0.070 (Llama 203 / 203, 0.0032; the bf16
-  reference's own noise is in those). OPEN: Qwen3-1.7B / 4B pp512 5-7% behind Q4_0 (the affine
-  warp-specialized GEMM; TFB is off in MA4's wide tile); x86 CPU decode of 8-bit dirs behind
-  (31.9 vs 38.0).
+  reference's own noise is in those). The warp-specialized MA GEMM stages a round's per-32
+  activation scales as [token][4], one 16-byte cp.async a token (XS16: Q4_0 9728x2560 at 512
+  tokens 418 -> 387 us); its consumers compute the activation code sums with an all-ones int8
+  MMA (SMM) instead of producer-staged ones, and fold a block's two halves once (BLK); TFB stays
+  only for MA2 / MA3 / MA4 in the 128 x 64 tile (`RslWsTfb`). MA4 9728x2560 at 512 tokens 511 ->
+  459 us (Q4_1 499, Q4_0 387). pp512: Qwen3-1.7B-4bit 39.7 -> 32.7-35.6 ms (llama.cpp Q4_0
+  39.2), Qwen3-4B-4bit 86.9 -> 72.3-77.4 (80.6); decode 378 / 184.7 tok/s (317.1 / 164.1). On
+  Linux the in-memory re-lay (no cache area, `RUSTLLAMA_MLX_RELAY_CACHE=0`) is advised
+  `MADV_HUGEPAGE` before its fill: Qwen3-0.6B-8bit CPU decode at depth 512 30.5-31.0 ->
+  40.6-40.9 tok/s (Q8_0 GGUF 34.1-34.7, llama.cpp CPU 36.9) — measured before the cache file
+  existed; the cache file takes the GGUF mapping's huge-folio advice. TRIED AND REMOVED: the
+  sums by a swapped-operand MMA (MA4 488 vs 460 us); TFB in the wide tile (MA3 / MA5 / MA6 slower
+  at 128 and 512 tokens); the x86 `rows4_ma` bias folded once a block (prefill slower, MA8 6416
+  -> 7007 us at 16 tokens). OPEN: the MA4 GEMM ~16% behind our own Q4_0's (the bias term and
+  the 64-weight decode); MA8 x86 CPU prefill 1835 vs our Q8_0's 1600 ms (llama.cpp 2537).
 - **MA kernels on SYCL** (`rsl_kernels.cpp`, block codes 22..27): the six MLX affine formats
   run as stored through the generic block machinery. DECODE: `RslMmvqGen` f32 lanes, four
   16-weight lanes a 64-weight block; lane t takes word t of each 16-byte code run (elements 16p

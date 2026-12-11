@@ -1291,6 +1291,15 @@ impl Built {
         let len = (cache::DATA_START + self.total) as usize;
         let mut m = MmapMut::map_anon(len)
             .unwrap_or_else(|e| panic!("{}: map {len} bytes: {e}", self.dir.display()));
+        // 2 MiB pages before a byte is written (THP in `madvise` mode, Ubuntu's default,
+        // gives an unadvised mapping 4 KiB pages, faulted in interleaved across the rayon
+        // fill's threads — the slow layout, see rustllama_tensor::huge). 10-core Broadwell,
+        // Qwen3-0.6B-8bit (MA8) decode at depth 512: 30.5-31.0 -> 40.6-40.9 tok/s (its
+        // Q8_0 GGUF, mapped, 34.1-34.7; llama.cpp CPU 36.9). `RUSTLLAMA_HUGE_PAGES=0`.
+        #[cfg(target_os = "linux")]
+        if std::env::var("RUSTLLAMA_HUGE_PAGES").map_or(true, |v| v != "0") {
+            let _ = m.advise(memmap2::Advice::HugePage);
+        }
         {
             let mut jobs: Vec<(&Out, &mut [u8])> = Vec::with_capacity(self.outs.len());
             let mut rest: &mut [u8] = &mut m[cache::DATA_START as usize..];

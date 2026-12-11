@@ -12434,24 +12434,20 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
 #define RSL_WS_TFB_POS 1 // 1: RslWsTfb's table; 0 / 2: a round's start / end wherever it is on
 #endif
 // TFB per format and tile (BM 128: the 128 x 64 tile, to 64 tokens; 64 the wide one): 0 the
-// bias term in the fold, 1 the tf32 MMAs at the round's start, 2 at its end — where each
-// measured fastest (RTX 3070 Ti, 9728x2560 / 2560x9728 / 6144x2560 / 2560x4096 summed, us).
-// 128 x 64 tile at 40 + 64 tokens, fold -> TFB: MA2 464 -> 453, MA3 523 -> 499, MA4 525 ->
-// 502, MA5 612 -> 567, MA6 610 -> 579 (start; 589 at the end), MA8 717 -> 700. Wide tile at
-// 128 + 512 tokens: MA3 2194 -> 2177, MA5 2302 -> 2149 (start; 2195 at the end), MA6 2236 ->
-// 2131; MA2 2098 -> 2311, MA4 2145 -> 2260, MA8 2183 -> 2396 LOST — off there. TFB moves work
-// from the producers (the sums' loads, products and stores) to the tensor pipe (a round's 64
-// tf32 MMAs a block take as long as 64 of its 256 int8 ones): it wins where the producers'
-// decode bounds the kernel (the 128-row tile; the 3- / 5- / 6-bit formats in the wide one)
-// and loses where the consumers do (the wide tile's cheap 2- / 4- / 8-bit decodes).
-// `-DRSL_WS_TFB=0` turns it off everywhere, `-DRSL_WS_TFB_POS=0|2` pins where it is on to a
-// round's start / end.
+// bias term in the fold (the kernel's SMM / BLK), 1 the tf32 MMAs at the round's start, 2 at
+// its end — where each measured fastest (RTX 3070 Ti, us, eight shapes summed: 9728x2560,
+// 2560x9728, 4096x2560, 1024x2560, 6144x2048, 2048x6144, 2048x2048, 1024x2048). TFB had won
+// in the 128 x 64 tile for every MA format, and in the wide one for the 3- / 5- / 6-bit ones,
+// against sums the producers staged; against the consumers' own (SMM, BLK) and with XS16 it
+// wins only in the 128 x 64 tile for the cheap decodes. Fold -> TFB, 128 x 64 tile at 40 / 64
+// tokens: MA2 312 / 364 -> 307 / 353, MA3 342 / 375 -> 338 / 379, MA4 330 / 381 -> 331 / 372
+// — on; MA5 374 / 407 -> 389 / 425, MA6 387 / 413 -> 392 / 421, MA8 437 / 467 -> 440 / 474 —
+// off. Wide tile at 128 / 512 tokens, off for all: MA3 599 / 1931 -> 613 / 1939, MA5 603 /
+// 1916 -> 617 / 1973, MA6 615 / 1896 -> 638 / 1963. `-DRSL_WS_TFB=0` turns it off everywhere,
+// `-DRSL_WS_TFB_POS=0|2` pins where it is on to a round's start / end.
 template <int FMT, int BM> struct RslWsTfb {
-    static constexpr int tab = !rsl_gen_ma(FMT) ? 0
-                               : BM == 128      ? (FMT == RSL_GEN_MA6 ? 1 : 2)
-                               : FMT == RSL_GEN_MA5 ? 1
-                               : (FMT == RSL_GEN_MA3 || FMT == RSL_GEN_MA6) ? 2
-                                                                            : 0;
+    static constexpr int tab =
+        BM == 128 && (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3 || FMT == RSL_GEN_MA4) ? 2 : 0;
     static constexpr int v = !RSL_WS_TFB || !tab ? 0
                              : RSL_WS_TFB_POS == 0 ? 1
                              : RSL_WS_TFB_POS == 2 ? 2
@@ -12467,14 +12463,6 @@ template <int FMT> struct RslW8Raw {
     // MA2..MA8: a 32-weight half of a 64-weight MLX affine block is the item (QK 32, BB half
     // the block's bytes); rsl_w8raw_load reads its words from the block that holds it.
     static constexpr bool MA = rsl_gen_ma(FMT);
-    // MA1: in the warp-specialized kernel a K-tile half's two sub-blocks are one block's two
-    // halves, so their bias terms (b * the half's activation sum) share b: the producers sum
-    // the two and the consumers fold once a block, not once a half. 9728x2560 / 2560x9728,
-    // us, before -> after: MA2 at 128 tokens 157.3 / 172.8 -> 151.2 / 166.1, at 512 528 / 554
-    // -> 495 / 534; MA6 175.1 / 197.6 -> 167.7 / 186.1, 543 / 575 -> 529 / 554; MA8 180.6 /
-    // 190.9 -> 166.1 / 184.9, 554 / 565 -> 523 / 533. Not MA4: 160.7 / 171.6 -> 163.8 / 178.0
-    // at 128 tokens (codegen; its 512-token time unchanged).
-    static constexpr bool MA1 = MA && FMT != RSL_GEN_MA4;
     static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5 || S16;
     static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5 || MA;
     static constexpr bool G3 = FMT == RSL_GEN_IQ3_S; // reads the IQ3_S grid (shared memory)
@@ -15434,17 +15422,16 @@ template <int I, int N, typename F> __device__ __forceinline__ void rsl_static_f
 constexpr int RSL_W8_NST = 3;
 constexpr int RSL_W8_W = 4 * 128 * 32;   // weights [sub 4][row 128][32 B]
 constexpr int RSL_W8_B = 4 * 64 * 32;    // activations [sub 4][token 64][32 B]
-constexpr int RSL_W8_X = 2 * 64 * 2 * 4; // act scales [K-tile 2][token 64][2]
+constexpr int RSL_W8_X = 2 * 64 * 2 * 4; // act scales [token 64][4] (a round's four per-32)
 constexpr int RSL_W8_H = 128 * 4 * 2;    // weight scales, f16 as staged [row][4]
 constexpr int RSL_W8_D = 128 * 4 * 4;    // weight scales, float [row][4]
 constexpr int RSL_W8_M = 128 * 4 * 4;    // AFF raw formats: block minimums, float [row][4]
-// (AFF raw formats: RSL_W8_H holds xs * the activation sum, float [K-tile 2][token 64][2];
-// TFB: the activation code sums, int, same layout.)
+// (TFB: RSL_W8_H holds the activation code sums, int, laid out as the act scales.)
 constexpr int RSL_W8_STAGE = RSL_W8_W + RSL_W8_B + RSL_W8_X + RSL_W8_H + RSL_W8_D + RSL_W8_M;
 constexpr int RSL_W8_SMEM = RSL_W8_NST * RSL_W8_STAGE + 16;
 // The stage of the BM-row x (8192 / BM)-token tile (BM 128: RSL_W8_STAGE; BM 64, the raw
-// formats' wide tile: the same bytes — half the weights, twice the activations, the AFF
-// activation-sum terms past the f16 weight-scale space they share at 128).
+// formats' wide tile: the same bytes — half the weights, twice the activations, TFB's
+// activation code sums past the f16 weight-scale space they share at 128).
 __host__ __device__ constexpr int rsl_w8_stage(int bm) {
     return 4 * bm * 32 + 4 * (8192 / bm) * 32 + 2 * (8192 / bm) * 2 * 4 +
            (bm * 8 > (8192 / bm) * 16 ? bm * 8 : (8192 / bm) * 16) + bm * 16 + bm * 16;
@@ -15477,9 +15464,9 @@ __global__ void __launch_bounds__(12 * 32, 1)
     constexpr int BM = BMT, BN = 8192 / BMT, RF = 2, CF = CFT, NST = RSL_W8_NST, NT = 12 * 32;
     static_assert(BM == 128 || BM == 64, "a 128-row x 64-token or a 64-row x 128-token tile");
     static_assert(CF == 4 || (CF == 3 && BM == 128), "3 fragments: the 128 x 64 tile only");
-    // The stage (RSL_W8_* for the 128 x 64 tile): weights, activations, act scales, then
-    // the weight scales as staged (f16) — or, AFF raw formats, the activation-sum terms
-    // [K-tile][token][2] — then the weight scales as floats, then the block minimums.
+    // The stage (RSL_W8_* for the 128 x 64 tile): weights, activations, act scales [token][4],
+    // then the weight scales as staged (f16) — or, TFB, the activation code sums [token][4];
+    // Q2_K, its group minimums — then the weight scales as floats, then the block minimums.
     constexpr int LW = 4 * BM * 32, LB = 4 * BN * 32, LX = 2 * BN * 2 * 4,
                   LH = BM * 8 > BN * 16 ? BM * 8 : BN * 16, LD = BM * 4 * 4;
     constexpr int STAGE = rsl_w8_stage(BM);
@@ -15497,6 +15484,20 @@ __global__ void __launch_bounds__(12 * 32, 1)
     // TFB (the MA formats' bias term as tf32 MMAs, below): 0 off, 1 at a round's start, 2 at
     // its end — one decision for the producers (what they stage) and the consumers.
     constexpr int TFBV = RslWsTfb<FF, BM>::v;
+    // SMM: an affine format's bias term (b times the activations' sum) needs each token's
+    // per-32 activation code sum. The consumers take it from one more int8 MMA a token fragment
+    // and sub-block — A all ones, B the fragment they already hold — whose accumulators are
+    // those sums in the fold's own layout (its rows alike). The producers had staged them from
+    // the quantizer's sums (b-free products xs * sum, an 8-byte copy per token and K-tile beside
+    // the scales', each its own sector): that stream, not the fold, was most of what an affine
+    // format cost over Q4_0 (MA4 9728x2560 at 512 tokens, us: 511; the fold's bias term stubbed
+    // out 493, the sums' stream as well 400; Q4_0 406). Float order only (the sums are the
+    // quantizer's integers).
+    constexpr bool SMM = FMT >= 0 && RslW8Raw<FF>::AFF && !TFBV;
+    // BLK: an MA format's K-tile is one 64-weight block (its halves the two sub-blocks: one s,
+    // one b), so it is folded whole (see there). 9728x2560 at 512 tokens, MA4, us: the staged
+    // sums 511 -> SMM 487.8 -> BLK 472.7 (Q4_0 418).
+    constexpr bool BLK = SMM && RslW8Raw<FF>::MA;
     __shared__ unsigned int
         G3s[RslW8Raw<FF>::G3 ? 512 : RslW8Raw<FF>::GT ? RslGenTab<FF>::N : 1];
     if constexpr (RslW8Raw<FF>::G3)
@@ -15565,11 +15566,13 @@ __global__ void __launch_bounds__(12 * 32, 1)
         // round's 128 bytes: their round-0 offsets in xq (32-bit, N * K < 2^32) and the first
         // one's in the stage (the rest 512 apart).
         unsigned int xo[BN / 16];
+        size_t xso = 0; // XS16: the thread's token (pt) in xs and xsum
         auto set_xo = [&]() {
 #pragma unroll
             for (int j = 0; j < BN / 16; ++j)
                 xo[j] = (unsigned int)min(tokBase + (pt >> 3) + 16 * j, N - 1) * (unsigned int)K +
                         (unsigned int)(pt & 7) * 16u;
+            xso = (size_t)min(tokBase + pt, N - 1) * spr;
         };
         const int xd = LW + (((pt & 7) >> 1) * BN + (pt >> 3)) * 32 + (pt & 1) * 16;
         set_tile(tA);
@@ -15596,29 +15599,26 @@ __global__ void __launch_bounds__(12 * 32, 1)
                         16);
                 }
             }
-            // Activations: BN tokens x 128 bytes = BN * 8 pieces, BN / 16 per thread; act
-            // scales [K-tile][token][2]: 2 * BN 8-byte copies, BN / 64 per thread. In the
-            // batch's part tile the pad tokens' copies are zero-filled with no load
-            // (rsl_ws_padz).
+            // Activations: BN tokens x 128 bytes = BN * 8 pieces, BN / 16 per thread. Act
+            // scales [token][4]: a token's four per-32 scales of the round are 16 contiguous
+            // bytes of xs (K % 128 == 0), one copy a token (XS16) — as two 8-byte copies
+            // [K-tile][token][2] each touched the same sector, and the producers, which bound
+            // these kernels, issued twice the copies and addresses (9728x2560 at 512 tokens,
+            // us: Q4_0 418 -> 387, MA4 473 -> 459). In the batch's part tile the pad tokens'
+            // copies are zero-filled with no load (rsl_ws_padz).
             const signed char *xr = xq + (size_t)r * 128;
 #pragma unroll
             for (int j = 0; j < BN / 16; ++j)
                 __pipeline_memcpy_async(buf + xd + j * 512, xr + xo[j], 16,
                                         rsl_ws_padz(tokBase + (pt >> 3) + 16 * j, N, 16));
-#pragma unroll
-            for (int j = 0; j < BN / 64; ++j) {
-                const int e = pt + 128 * j, tl = e / BN, tok = e % BN;
-                __pipeline_memcpy_async(buf + LW + LB + (tl * BN + tok) * 8,
-                                        xs + (size_t)min(tokBase + tok, N - 1) * spr + r * 4 +
-                                            tl * 2,
-                                        8, rsl_ws_padz(tokBase + tok, N, 8));
-                // TFB: the same tokens' per-32 activation code sums, int, into the f16
+            if (BN == 128 || pt < BN) {
+                __pipeline_memcpy_async(buf + LW + LB + pt * 16, xs + xso + r * 4, 16,
+                                        rsl_ws_padz(tokBase + pt, N, 16));
+                // TFB: the same token's per-32 activation code sums, int, into the f16
                 // weight-scale space (unused by the raw formats), laid out as the act scales.
                 if constexpr (RAW && TFBV)
-                    __pipeline_memcpy_async(buf + LW + LB + LX + (tl * BN + tok) * 8,
-                                            xsum + (size_t)min(tokBase + tok, N - 1) * spr +
-                                                r * 4 + tl * 2,
-                                            8, rsl_ws_padz(tokBase + tok, N, 8));
+                    __pipeline_memcpy_async(buf + LW + LB + LX + pt * 16, xsum + xso + r * 4, 16,
+                                            rsl_ws_padz(tokBase + pt, N, 16));
             }
             // Weight scales: the row's 4 f16 of this round (8 bytes), 1 per thread.
             if (!RAW && pt < BM)
@@ -15628,20 +15628,6 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                         8);
             __pipeline_commit();
             if constexpr (RAW) {
-                // AFF (not TFB): this thread's two activation sums, scaled (loads out before the
-                // decode).
-                [[maybe_unused]] float2 xsv[BN / 64];
-                [[maybe_unused]] int2 xmv[BN / 64];
-                if constexpr (RW::AFF && !TFBV) {
-#pragma unroll
-                    for (int j = 0; j < BN / 64; ++j) {
-                        const int e = pt + 128 * j, xtl = e / BN, xtok = e % BN;
-                        const size_t xi =
-                            (size_t)min(tokBase + xtok, N - 1) * spr + r * 4 + xtl * 2;
-                        xsv[j] = *reinterpret_cast<const float2 *>(xs + xi);
-                        xmv[j] = *reinterpret_cast<const int2 *>(xsum + xi);
-                    }
-                }
                 // Decode this round's items into the stage (while the activations land)...
                 float *dsc = reinterpret_cast<float *>(buf + LW + LB + LX +
                                                        LH);
@@ -15705,21 +15691,6 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                 make_uint4(a0[2 * t], a1[2 * t], a0[2 * t + 1], a1[2 * t + 1]);
                     }
                 }
-                if constexpr (RW::AFF && !TFBV) {
-#pragma unroll
-                    for (int j = 0; j < BN / 64; ++j) {
-                        const int e = pt + 128 * j, xtl = e / BN, xtok = e % BN;
-                        // MA1: the K-tile half's two sub-blocks are one 64-weight block's halves,
-                        // one bias: their two terms summed here, the consumers adding it once.
-                        *reinterpret_cast<float2 *>(buf + LW + LB + LX +
-                                                    ((xtl * BN + xtok) * 2) * 4) =
-                            RW::MA1 ? make_float2(fmaf(xsv[j].y, (float)xmv[j].y,
-                                                      xsv[j].x * (float)xmv[j].x),
-                                                 0.0f)
-                                   : make_float2(xsv[j].x * (float)xmv[j].x,
-                                                 xsv[j].y * (float)xmv[j].y);
-                    }
-                }
                 // ...and the next round's words go out.
                 if (i + 1 < nrr) raw_fetch(i + 1);
             }
@@ -15765,11 +15736,8 @@ __global__ void __launch_bounds__(12 * 32, 1)
             const float *xsx = reinterpret_cast<const float *>(buf + LW + LB);
             const float *dws =
                 reinterpret_cast<const float *>(buf + LW + LB + LX + LH);
-            constexpr bool AFF = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::AFF;
-            // MA1: the bias term once a 64-weight block (sub 0 carries both halves' sums).
-            constexpr bool MA1 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MA1;
-            // TFB: the bias term as the round's tf32 MMAs instead (tfb_round, below).
-            constexpr bool AFFF = AFF && !TFBV; // the bias term in the fold
+            // TFB: an affine format's bias term as the round's tf32 MMAs (tfb_round, below);
+            // else SMM's, in the fold.
             // MM2 (Q2_K): the second MMA a sub-block — A the rows' 16-weight group minimums
             // (the producers' [row][half] words), folded with -dmin (dmn, as AFF's minimums).
             constexpr bool MM2 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MM2;
@@ -15790,7 +15758,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
                 [[maybe_unused]] unsigned int bh[CF];
 #pragma unroll
                 for (int cf = 0; cf < CF; ++cf) {
-                    const int o = (blk * BN + wtok0 + cf * 8 + gid) * 2;
+                    const int o = (wtok0 + cf * 8 + gid) * 4 + blk * 2;
                     const float2 xv = *reinterpret_cast<const float2 *>(xsx + o);
                     const int2 sv = *reinterpret_cast<const int2 *>(xsm + o);
                     const float xf = fmaf(xv.y, (float)sv.y, xv.x * (float)sv.x);
@@ -15851,11 +15819,16 @@ __global__ void __launch_bounds__(12 * 32, 1)
                 }
                 float4 xs4[CF];
 #pragma unroll
-                for (int cf = 0; cf < CF; ++cf)
-                    xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + wtok0 + cf * 8 + t4 * 2) * 2);
+                for (int cf = 0; cf < CF; ++cf) {
+                    // tokens t4 * 2 and + 1, this K-tile's two scales each (two 8-byte loads,
+                    // 16 bytes apart; no bank conflict across t4)
+                    const float *xp2 = xsx + (wtok0 + cf * 8 + t4 * 2) * 4 + tl * 2;
+                    const float2 a = *reinterpret_cast<const float2 *>(xp2);
+                    const float2 b = *reinterpret_cast<const float2 *>(xp2 + 4);
+                    xs4[cf] = make_float4(a.x, a.y, b.x, b.y);
+                }
                 float2 mg[RF][2];
-                float4 xf4[CF];
-                if (AFFF || MM2 || S16) {
+                if (SMM || MM2 || S16) {
 #pragma unroll
                     for (int rf = 0; rf < RF; ++rf) {
                         const int rr = frow(rf) + gid;
@@ -15863,14 +15836,80 @@ __global__ void __launch_bounds__(12 * 32, 1)
                         mg[rf][1] = *reinterpret_cast<const float2 *>(dmn + (rr + 8) * 4 + tl * 2);
                     }
                 }
-                if (AFFF) {
+                if constexpr (BLK) {
+                    // BLK: the K-tile is one MA block (its two halves the sub-blocks, one s and
+                    // one b): both halves' MMAs first, a row fragment at a time, then each output
+                    // folds s * (xs0 d0 + xs1 d1) + b * (xs0 S0 + xs1 S1) — four FMA-pipe ops a
+                    // block where a fold a half took five. Not S16 / MM2 (no MA format is).
+                    uint2 bb2[2][CF];
 #pragma unroll
-                    for (int cf = 0; cf < CF; ++cf)
-                        xf4[cf] = *reinterpret_cast<const float4 *>(
-                            xfx + (tl * BN + wtok0 + cf * 8 + t4 * 2) * 2);
+                    for (int sub = 0; sub < 2; ++sub)
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            bb2[sub][cf] = *reinterpret_cast<const uint2 *>(
+                                Bs + ((tl * 2 + sub) * BN + wtok0 + cf * 8 + gid) * 32 + t4 * 8);
+                    float xf2[CF][2]; // the bias terms (the SMM sums), both halves
+                    const unsigned int ones = 0x01010101u;
+#pragma unroll
+                    for (int cf = 0; cf < CF; ++cf) {
+                        int s0[4], s1[4];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%4,%4,%4}, {%5,%6}, {%7,%7,%7,%7};\n"
+                            : "=r"(s0[0]), "=r"(s0[1]), "=r"(s0[2]), "=r"(s0[3])
+                            : "r"(ones), "r"(bb2[0][cf].x), "r"(bb2[0][cf].y), "r"(zr));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                            "{%0,%1,%2,%3}, {%4,%4,%4,%4}, {%5,%6}, {%7,%7,%7,%7};\n"
+                            : "=r"(s1[0]), "=r"(s1[1]), "=r"(s1[2]), "=r"(s1[3])
+                            : "r"(ones), "r"(bb2[1][cf].x), "r"(bb2[1][cf].y), "r"(zr));
+                        xf2[cf][0] = fmaf(xs4[cf].y, (float)s1[0], xs4[cf].x * (float)s0[0]);
+                        xf2[cf][1] = fmaf(xs4[cf].w, (float)s1[1], xs4[cf].z * (float)s0[1]);
+                    }
+                    rsl_static_for<0, RF>([&](auto rfc) {
+                        constexpr int rf = decltype(rfc)::v;
+                        unsigned int aq2[2][4];
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            const int sl = tl * 2 + sub;
+                            const uint4 v = *reinterpret_cast<const uint4 *>(
+                                Ws + (sl * BM + frow(rf)) * 32 + (gid * 4 + (t4 ^ sl)) * 16);
+                            aq2[sub][0] = v.x;
+                            aq2[sub][1] = v.y;
+                            aq2[sub][2] = v.z;
+                            aq2[sub][3] = v.w;
+                        }
+                        int db[2][CF][4];
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub)
+#pragma unroll
+                            for (int cf = 0; cf < CF; ++cf)
+                                asm volatile(
+                                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                                    : "=r"(db[sub][cf][0]), "=r"(db[sub][cf][1]),
+                                      "=r"(db[sub][cf][2]), "=r"(db[sub][cf][3])
+                                    : "r"(aq2[sub][0]), "r"(aq2[sub][1]), "r"(aq2[sub][2]),
+                                      "r"(aq2[sub][3]), "r"(bb2[sub][cf].x), "r"(bb2[sub][cf].y),
+                                      "r"(zr));
+                        rsl_static_for<0, CF>([&](auto cfc) {
+                            constexpr int cf = decltype(cfc)::v;
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                const int gsel = e >> 1, tsel = e & 1;
+                                const float x0 = tsel ? xs4[cf].z : xs4[cf].x;
+                                const float x1 = tsel ? xs4[cf].w : xs4[cf].y;
+                                const float t =
+                                    fmaf(x1, (float)db[1][cf][e], x0 * (float)db[0][cf][e]);
+                                cacc[rf][cf][e] = fmaf(dg[rf][gsel].x, t, cacc[rf][cf][e]);
+                                cacc[rf][cf][e] =
+                                    fmaf(xf2[cf][tsel], mg[rf][gsel].x, cacc[rf][cf][e]);
+                            }
+                        });
+                    });
                 }
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
+                for (int sub = 0; sub < (BLK ? 0 : 2); ++sub) {
                     const int sl = tl * 2 + sub;
                     unsigned int aq[RF][4];
                     uint2 bb[CF];
@@ -15949,6 +15988,27 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                       "r"(bb[cf].y), "r"(zr));
                         }
                     }
+                    // SMM: the fragment's tokens' code sums over this sub-block (A all ones: every
+                    // row of D the same) and their bias terms xs * sum.
+                    [[maybe_unused]] float xfs[SMM ? CF : 1][2];
+                    if constexpr (SMM) {
+                        const unsigned int ones = 0x01010101u;
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf) {
+                            int sm[4];
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                                "{%0,%1,%2,%3}, {%4,%4,%4,%4}, {%5,%6}, {%7,%7,%7,%7};\n"
+                                : "=r"(sm[0]), "=r"(sm[1]), "=r"(sm[2]), "=r"(sm[3])
+                                : "r"(ones), "r"(bb[cf].x), "r"(bb[cf].y), "r"(zr));
+#pragma unroll
+                            for (int ts = 0; ts < 2; ++ts) {
+                                const float xsv = ts ? (sub ? xs4[cf].w : xs4[cf].z)
+                                                     : (sub ? xs4[cf].y : xs4[cf].x);
+                                xfs[cf][ts] = xsv * (float)sm[ts];
+                            }
+                        }
+                    }
                     // rf and cf as compile-time indices (rsl_static_for): see there.
                     rsl_static_for<0, RF>([&](auto rfc) {
                         constexpr int rf = decltype(rfc)::v;
@@ -15967,14 +16027,9 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                     const float mn_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
                                     cacc[rf][cf][e] += xscl_t * mn_g * (float)d2[rf][cf][e];
                                 }
-                                if constexpr (AFFF) {
-                                    if (!MA1 || sub == 0) {
-                                        const float mw_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
-                                        const float xf_t = tsel ? (sub ? xf4[cf].w : xf4[cf].z)
-                                                                : (sub ? xf4[cf].y : xf4[cf].x);
-                                        cacc[rf][cf][e] += xf_t * mw_g;
-                                    }
-                                }
+                                if constexpr (SMM)
+                                    cacc[rf][cf][e] += xfs[cf][tsel] *
+                                                       (sub ? mg[rf][gsel].y : mg[rf][gsel].x);
                             }
                         });
                     });
