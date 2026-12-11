@@ -157,10 +157,20 @@ pub(crate) fn metadata(
     let unk = id_of("unk_token");
 
     // BOS: the config's flag, else whether the tokenizer's own post-processor starts a
-    // sequence with it (Llama 3's template does; the tokenizer crate drops the
-    // post-processor and adds BOS itself from this flag).
+    // sequence with it (Llama 3's template does — inside a `Sequence` of processors,
+    // after its ByteLevel one; the tokenizer crate drops the post-processor and adds BOS
+    // itself from this flag).
+    let pp = tj.get("post_processor");
+    let template = pp
+        .and_then(|pp| pp.get("processors"))
+        .and_then(|ps| ps.as_array())
+        .and_then(|ps| {
+            ps.iter()
+                .find(|p| p.get("type").and_then(|t| t.as_str()) == Some("TemplateProcessing"))
+        })
+        .or(pp);
     let pp_bos = bos.is_some_and(|b| {
-        tj.get("post_processor")
+        template
             .and_then(|pp| pp.get("single"))
             .and_then(|s| s.as_array())
             .and_then(|s| s.first())

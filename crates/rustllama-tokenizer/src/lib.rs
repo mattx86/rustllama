@@ -874,6 +874,17 @@ fn build_chat_env(template: &str) -> Result<minijinja::Environment<'_>> {
     // off), since that is the text every model's template was trained against.
     env.add_filter("tojson", py_tojson);
 
+    // HF's template environment also defines `strftime_now(format)` (Python's
+    // `datetime.now().strftime`): Granite 3.x writes today's date into its default
+    // system message with it, unguarded (every render failed as "unknown function"), and
+    // Llama 3.x uses it where `strftime_now is defined` (else a fixed 26 Jul 2024).
+    env.add_function("strftime_now", |fmt: &str| {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        strftime_utc(secs, fmt)
+    });
+
     env.add_template("chat", template)
         .map_err(|e| TokenizerError::Template(e.to_string()))?;
     Ok(env)
@@ -927,6 +938,97 @@ fn py_tojson(
     let mut out = String::new();
     py_json(&value, &o, 0, &mut out)?;
     Ok(out)
+}
+
+/// `strftime(fmt)` of the UTC time `secs` after the Unix epoch, for the chat templates'
+/// `strftime_now` (Python's takes local time; UTC needs no time-zone database and differs
+/// from it by the date only near midnight). The C / Python directives templates use: `%Y
+/// %y %m %d %e %j %B %b %h %A %a %H %I %M %S %p %Z %z %%`, and glibc's `%-d`-style unpadded
+/// forms; any other directive is written as it stands.
+fn strftime_utc(secs: i64, fmt: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    // Civil date of a day count (the proleptic Gregorian calendar, eras of 400 years
+    // counted from 0000-03-01 so that the leap day ends each year).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy_mar + 2) / 153;
+    let day = doy_mar - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][month as usize - 1];
+    let yday = before + day + i64::from(leap && month > 2);
+    let wday = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was a Thursday
+    let (hour, min, sec) = (sod / 3600, sod % 3600 / 60, sod % 60);
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let unpadded = chars.next_if_eq(&'-').is_some();
+        let num = |v: i64, w: usize| {
+            if unpadded {
+                v.to_string()
+            } else {
+                format!("{v:0w$}")
+            }
+        };
+        let s = match chars.next() {
+            Some('Y') => year.to_string(),
+            Some('y') => num(year.rem_euclid(100), 2),
+            Some('m') => num(month, 2),
+            Some('d') => num(day, 2),
+            Some('e') => format!("{day:>2}"),
+            Some('j') => num(yday, 3),
+            Some('B') => MONTHS[month as usize - 1].to_string(),
+            Some('b' | 'h') => MONTHS[month as usize - 1][..3].to_string(),
+            Some('A') => DAYS[wday].to_string(),
+            Some('a') => DAYS[wday][..3].to_string(),
+            Some('H') => num(hour, 2),
+            Some('I') => num(hour12, 2),
+            Some('M') => num(min, 2),
+            Some('S') => num(sec, 2),
+            Some('p') => if hour < 12 { "AM" } else { "PM" }.to_string(),
+            Some('Z') => "UTC".to_string(),
+            Some('z') => "+0000".to_string(),
+            Some('%') => "%".to_string(),
+            Some(o) => format!("%{}{o}", if unpadded { "-" } else { "" }),
+            None => "%".to_string(),
+        };
+        out.push_str(&s);
+    }
+    out
 }
 
 struct PyJson {
@@ -2326,6 +2428,46 @@ mod tests {
                 serde_json::json!({"b": 1, "a": 2})
             ),
             "{\"a\": 2, \"b\": 1}"
+        );
+    }
+
+    /// `strftime_now` formats as Python's `strftime` does (values from Python's datetime in
+    /// UTC), and a template calling it renders — Granite 3.x's does, unguarded.
+    #[test]
+    fn strftime_now_formats_as_python() {
+        let full = "%Y-%m-%d %j %A %a %B %b %H:%M:%S %I %p %y";
+        for (secs, want) in [
+            (
+                0,
+                "1970-01-01 001 Thursday Thu January Jan 00:00:00 12 AM 70",
+            ),
+            (
+                -1,
+                "1969-12-31 365 Wednesday Wed December Dec 23:59:59 11 PM 69",
+            ),
+            (
+                951_782_400,
+                "2000-02-29 060 Tuesday Tue February Feb 00:00:00 12 AM 00",
+            ),
+            (
+                1_796_953_039,
+                "2026-12-11 345 Friday Fri December Dec 01:37:19 01 AM 26",
+            ),
+            (
+                4_102_531_199,
+                "2100-01-01 001 Friday Fri January Jan 23:59:59 11 PM 00",
+            ),
+        ] {
+            assert_eq!(strftime_utc(secs, full), want, "{secs}");
+        }
+        assert_eq!(strftime_utc(951_782_400, "%B %d, %Y"), "February 29, 2000");
+        assert_eq!(strftime_utc(0, "%d %b %Y"), "01 Jan 1970");
+        assert_eq!(strftime_utc(0, "%-d/%-m %e %% %Q"), "1/1  1 % %Q");
+        let tpl = "{%- if strftime_now is defined %}{{ strftime_now('%Y') }}{% endif %}";
+        let out = render_chat_template(tpl, &[], false).unwrap();
+        assert!(
+            out.len() == 4 && out.bytes().all(|b| b.is_ascii_digit()),
+            "{out:?}"
         );
     }
 

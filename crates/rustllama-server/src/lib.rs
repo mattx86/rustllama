@@ -143,10 +143,20 @@ pub fn system_fingerprint(version: &str, model_id: &str, kv_dtype: &str) -> Stri
 /// The loaded model a request's `model` NAME means when it is not exactly an id (ids
 /// are the GGUF file stems, e.g. `Qwen3-4B-Q4_K_M`): the same name in another case, a
 /// path or file name (`models/Qwen3-4B-Q4_K_M.gguf`, a hub ref ending in the file), or
-/// an unambiguous prefix (`qwen3-4b` while one Qwen3-4B quant is loaded). `None` when
-/// nothing matches or a prefix matches more than one model — the caller 404s rather
-/// than guess.
+/// an unambiguous prefix (`qwen3-4b` while one Qwen3-4B quant is loaded), or the hub ref
+/// `owner/repo` of a model DIRECTORY (`model pull mlx-community/Qwen3-0.6B-4bit` writes
+/// `owner__repo`, its id). `None` when nothing matches or a prefix matches more than one
+/// model — the caller 404s rather than guess.
 fn match_model_name<'a>(req: &str, ids: impl Iterator<Item = &'a String>) -> Option<String> {
+    let ids: Vec<&String> = ids.collect();
+    if let Some((owner, repo)) = req.split_once('/').filter(|(o, r)| {
+        !o.is_empty() && !r.is_empty() && !o.contains(['\\', ':']) && !r.contains(['/', '\\', ':'])
+    }) {
+        let dir_id = format!("{owner}__{repo}");
+        if let Some(id) = ids.iter().find(|id| id.eq_ignore_ascii_case(&dir_id)) {
+            return Some((*id).clone());
+        }
+    }
     let base = req.rsplit(['/', '\\']).next().unwrap_or(req);
     let base = match base.len().checked_sub(5) {
         Some(n) if base.is_char_boundary(n) && base[n..].eq_ignore_ascii_case(".gguf") => {
@@ -157,7 +167,6 @@ fn match_model_name<'a>(req: &str, ids: impl Iterator<Item = &'a String>) -> Opt
     if base.is_empty() {
         return None;
     }
-    let ids: Vec<&String> = ids.collect();
     if let Some(id) = ids.iter().find(|id| id.eq_ignore_ascii_case(base)) {
         return Some((*id).clone());
     }
@@ -7108,11 +7117,18 @@ mod model_name_tests {
             "Qwen3-4B-Q4_K_M",
             "Qwen3-0.6B-Q8_0",
             "Llama-3.2-3B-Instruct-Q4_K_M",
+            "mlx-community__Qwen3-0.6B-4bit",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
         let m = |r: &str| match_model_name(r, ids.iter());
+        // A pulled model directory by its hub ref.
+        assert_eq!(
+            m("mlx-community/Qwen3-0.6B-4bit").as_deref(),
+            Some("mlx-community__Qwen3-0.6B-4bit")
+        );
+        assert_eq!(m("mlx-community/Qwen3-0.6B-8bit"), None);
         assert_eq!(m("qwen3-4b-q4_k_m").as_deref(), Some("Qwen3-4B-Q4_K_M"));
         assert_eq!(
             m("models/Qwen3-4B-Q4_K_M.gguf").as_deref(),
