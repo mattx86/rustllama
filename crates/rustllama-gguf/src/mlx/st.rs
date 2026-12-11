@@ -162,6 +162,8 @@ pub(crate) fn open(dir: &Path) -> MlxResult<Shards> {
         let map =
             unsafe { MmapOptions::new().map(&file) }.map_err(|e| err(path, format!("map: {e}")))?;
         parse_header(&map, shard, path, &mut tensors)?;
+        // Float tensors kept as stored are borrowed from here, as from a GGUF mapping.
+        super::cache::advise_huge(&map);
         maps.push(Arc::new(map));
     }
     Ok(Shards {

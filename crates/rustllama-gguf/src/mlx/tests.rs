@@ -939,6 +939,175 @@ fn bos_from_config_or_post_processor() {
     assert!(bos_of("pp-flag-on", serde_json::Value::Null, Some(true)));
 }
 
+/// A one-layer Qwen3 MLX checkpoint whose untied bf16 head lies at an odd offset (a
+/// one-byte tensor before it): every kind of re-laid tensor — affine weights, widened
+/// norms, a copied float matrix.
+fn relay_cache_dir(dir: &Path) {
+    let (d, hd, ff, vocab) = (128usize, 64usize, 192usize, 16usize);
+    let mut ts = vec![T {
+        name: "model.layers.0.self_attn.rotary_emb.inv_freq".into(),
+        dtype: "U8",
+        shape: vec![1],
+        data: vec![7],
+    }];
+    ts.push(bf16_t(
+        "lm_head.weight",
+        &[vocab as u64, d as u64],
+        &ramp(vocab * d, 0.001),
+    ));
+    for (i, (module, rows, k)) in [
+        ("model.embed_tokens", vocab, d),
+        ("model.layers.0.self_attn.q_proj", 2 * hd, d),
+        ("model.layers.0.self_attn.k_proj", hd, d),
+        ("model.layers.0.self_attn.v_proj", hd, d),
+        ("model.layers.0.self_attn.o_proj", d, 2 * hd),
+        ("model.layers.0.mlp.gate_proj", ff, d),
+        ("model.layers.0.mlp.up_proj", ff, d),
+        ("model.layers.0.mlp.down_proj", d, ff),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ts.extend(affine(module, rows, k, 4, 64, 300 + i as u64).0);
+    }
+    for n in ["input_layernorm", "post_attention_layernorm"] {
+        ts.push(bf16_t(
+            &format!("model.layers.0.{n}.weight"),
+            &[d as u64],
+            &ramp(d, 0.01),
+        ));
+    }
+    ts.push(bf16_t("model.norm.weight", &[d as u64], &ramp(d, 0.03)));
+    write_dir(
+        dir,
+        json!({
+            "model_type": "qwen3", "hidden_size": d, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": hd,
+            "intermediate_size": ff, "vocab_size": vocab, "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+            "tie_word_embeddings": false,
+            "quantization": {"group_size": 64, "bits": 4}
+        }),
+        &ts,
+        vocab,
+    );
+}
+
+fn all_bytes(g: &Gguf) -> Vec<(String, Vec<u8>)> {
+    g.tensors()
+        .iter()
+        .map(|t| (t.name.clone(), g.tensor_bytes(&t.name).unwrap().to_vec()))
+        .collect()
+}
+
+fn files_in(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(ext))
+        .collect()
+}
+
+/// The re-lay cache: written on the first data access, the bytes of an in-memory
+/// re-lay; a later open maps it and re-lays nothing; a changed config, a broken header
+/// or a short file is rewritten; two cold openers at once end with one file; an
+/// unwritable cache area falls back to memory; deleting the model deletes the file.
+#[test]
+fn relay_cache_round_trip() {
+    let dir = fresh_dir("relay-cache");
+    let root = fresh_dir("relay-cache-root");
+    relay_cache_dir(&dir);
+    let want = all_bytes(&super::open_dir_in(&dir, None).unwrap());
+    let file = super::cache::file_for(&root, &dir);
+
+    // A peek writes nothing; the first data access writes the file.
+    let g = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    assert!(g.built.is_some());
+    assert!(!file.exists(), "a peek wrote the cache");
+    assert_eq!(all_bytes(&g), want);
+    assert!(file.exists());
+    // The unaligned head was copied, not viewed.
+    assert_eq!(g.tensor("output.weight").unwrap().shard, g.mmaps.len());
+    drop(g);
+
+    // Warm: the cache file is mapped as a shard, nothing is built.
+    let g = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    assert!(g.built.is_none(), "a valid cache was not used");
+    assert_eq!(g.tensor("output.weight").unwrap().shard, g.mmaps.len() - 1);
+    assert_eq!(all_bytes(&g), want);
+    drop(g);
+
+    // A changed config.json is a new key: rewritten.
+    let cfg = dir.join("config.json");
+    let mut c: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+    c["_comment"] = json!("changed");
+    std::fs::write(&cfg, serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    let g = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    assert!(g.built.is_some(), "a stale cache was used");
+    assert_eq!(all_bytes(&g), want);
+    drop(g);
+    assert!(super::open_dir_in(&dir, Some(root.clone()))
+        .unwrap()
+        .built
+        .is_none());
+
+    // A broken header, then a short file: rewritten.
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[20] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    let g = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    assert!(g.built.is_some());
+    assert_eq!(all_bytes(&g), want);
+    drop(g);
+    let len = std::fs::metadata(&file).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(len - 64)
+        .unwrap();
+    let g = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    assert!(g.built.is_some());
+    assert_eq!(all_bytes(&g), want);
+    drop(g);
+
+    // Two cold openers at once.
+    std::fs::remove_file(&file).unwrap();
+    let a = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    let b = super::open_dir_in(&dir, Some(root.clone())).unwrap();
+    let (ba, bb) = std::thread::scope(|s| {
+        let ha = s.spawn(|| all_bytes(&a));
+        let hb = s.spawn(|| all_bytes(&b));
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(ba, want);
+    assert_eq!(bb, want);
+    drop((a, b));
+    assert_eq!(files_in(&root, ".rlc"), vec![file.clone()]);
+    assert!(
+        files_in(&root, ".tmp").is_empty(),
+        "a temporary file was left"
+    );
+
+    // A cache area that cannot be created (a file in its way): re-laid into memory.
+    let blocked = root.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let g = super::open_dir_in(&dir, Some(blocked.join("sub"))).unwrap();
+    assert_eq!(all_bytes(&g), want);
+    drop(g);
+
+    // Deleting the model deletes its cache file.
+    assert_eq!(
+        super::cache::remove_relay_cache_in(&root, &dir),
+        Some(file.clone())
+    );
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn real_dirs_open() {
     let Some(root) = std::env::var_os("RUSTLLAMA_MLX_REAL") else {

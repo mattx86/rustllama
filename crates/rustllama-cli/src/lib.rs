@@ -1232,6 +1232,16 @@ pub enum ConfigCmd {
     },
 }
 
+/// Where derived model data lives: an MLX / safetensors directory's re-lay cache
+/// (`rustllama_gguf::mlx::set_relay_cache_dir`) goes beside the models, in
+/// `models/.mlx-relay` — never inside the model directory, which may be read-only or a
+/// Hugging Face cache. Idempotent.
+pub fn init_model_caches() {
+    rustllama_gguf::mlx::set_relay_cache_dir(
+        rustllama_runtime::paths().cache_dir.join(".mlx-relay"),
+    );
+}
+
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // Register GPU-runtime DLL search paths first, before any SYCL
     // symbol binds (delay-loaded). Lets the CLI serve path find the
@@ -1242,6 +1252,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     } else {
         init_tracing();
     }
+    init_model_caches();
 
     // GPU path wants PACKED (Raw) weights: the USM pre-upload + the fast packed
     // matvec kernel only cover `*Raw` tensors, so when a GPU is present we keep
@@ -5849,6 +5860,7 @@ pub fn start_builtin_server(
     if gui {
         std::env::set_var("RUSTLLAMA_GUI_EMBEDDED", "1");
     }
+    init_model_caches();
     let stopped = std::sync::Arc::new(std::sync::OnceLock::new());
     let flag = stopped.clone();
     std::thread::Builder::new()
@@ -14689,6 +14701,10 @@ fn models_rm(hub_ref_or_path: &str) -> anyhow::Result<()> {
     let path = resolve_model_path(hub_ref_or_path)?;
     if !path.exists() {
         anyhow::bail!("not in cache: {}", path.display());
+    }
+    // A model directory's re-lay cache (named by the directory's path: before it goes).
+    if let Some(p) = rustllama_gguf::mlx::remove_relay_cache(&path) {
+        println!("removed {}", p.display());
     }
     // A split model is every file of its set; a model directory its own files.
     for p in rustllama_gguf::model_files(&path) {

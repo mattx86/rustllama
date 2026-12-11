@@ -7,7 +7,9 @@
 //!
 //! The data stays where it can: a tensor kept as stored (f32 / f16 / bf16 with no
 //! reorder) is a window of its safetensors file's mapping, as a GGUF tensor is of the
-//! GGUF's. Everything else is written once into one anonymous mapping:
+//! GGUF's. Everything else is written once, into the directory's re-lay cache file
+//! ([`cache`]: page-cache pages every later open maps) or, without one, into an
+//! anonymous mapping:
 //! - MLX affine weights re-laid into block formats holding the same codes, scales and
 //!   biases ([`relay`]: lossless but for the f16 block headers);
 //! - the micro-scaled modes as our MXFP4 / NVFP4 / MXFP8 blocks (lossless);
@@ -16,6 +18,7 @@
 //! - Gemma 1-3's norms as `1 + w` (f32), fused projections split, HF's per-expert
 //!   matrices stacked, the llama3 / LongRoPE frequency divisors as `rope_freqs.weight`.
 
+pub(crate) mod cache;
 mod config;
 mod names;
 pub(crate) mod relay;
@@ -32,6 +35,8 @@ use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::{GgmlType, Gguf, GgufError, MetadataValue, TensorInfo};
+
+pub use self::cache::{remove_relay_cache, set_relay_cache_dir};
 
 use self::config::Plan;
 use self::names::Dest;
@@ -724,6 +729,53 @@ fn fill(shards: &Shards, out: &Out, dst: &mut [u8], inexact: &AtomicU64) {
     }
 }
 
+/// The source rows a part's output rows `r0 .. r1` read, as one span `[lo, hi)`.
+fn src_span(part: &Part, r0: u64, r1: u64) -> (u64, u64) {
+    if part.perm_hd == 0 && part.vperm.is_none() {
+        return (part.row0 + r0, part.row0 + r1);
+    }
+    (r0..r1).fold((u64::MAX, 0), |(lo, hi), i| {
+        let s = src_row(part, i);
+        (lo.min(s), hi.max(s + 1))
+    })
+}
+
+/// Drop source rows `lo .. hi` of `src` (every array behind them) from the working set:
+/// read once by the re-lay, they are not read again ([`cache::release`]).
+fn release_src(shards: &Shards, src: &Src, k: usize, lo: u64, hi: u64) {
+    if hi <= lo {
+        return;
+    }
+    let rel = |t: &StTensor, row_bytes: usize| {
+        let off = t.off + lo as usize * row_bytes;
+        let len = ((hi - lo) as usize * row_bytes).min((t.off + t.len).saturating_sub(off));
+        cache::release(&shards.maps[t.shard], off, len);
+    };
+    match src {
+        Src::Float(t) => rel(t, k * t.dtype.size()),
+        Src::Affine {
+            w,
+            s,
+            b,
+            bits,
+            group,
+        } => {
+            let ng = k / group;
+            rel(w, k * *bits as usize / 8);
+            rel(s, ng * s.dtype.size());
+            rel(b, ng * b.dtype.size());
+        }
+        Src::Micro { w, s, mode } => {
+            rel(w, k * mode.bits() / 8);
+            rel(s, k / mode.group());
+        }
+    }
+}
+
+/// Output bytes a re-lay job writes at once into the cache file (a job's rows are
+/// written from one buffer, then their source pages released).
+const JOB_BYTES: usize = 1 << 20;
+
 /// Order source names as a GGUF lists its tensors: the embedding, the layers in order,
 /// then the rest.
 fn sort_key(name: &str) -> (usize, String) {
@@ -740,6 +792,12 @@ fn sort_key(name: &str) -> (usize, String) {
 
 /// Open `dir` as a virtual GGUF.
 pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
+    open_dir_in(dir, cache::root())
+}
+
+/// Open `dir` as a virtual GGUF, its re-lay cache under `cache_root` (none: re-laid into
+/// memory).
+pub(crate) fn open_dir_in(dir: &Path, cache_root: Option<PathBuf>) -> MlxResult<Gguf> {
     let t0 = std::time::Instant::now();
     let root = read_config(dir).ok_or_else(|| err(dir, "no readable config.json"))?;
     if let Some(m) = quant_method(&root).filter(|m| FOREIGN_QUANT.contains(&m.as_str())) {
@@ -933,7 +991,8 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
         return Err(err(dir, "no embedding (model.embed_tokens.weight)"));
     }
 
-    // The anonymous mapping: every built tensor, 64-byte aligned.
+    // The re-laid data: every built tensor, 64-byte aligned, from `cache::DATA_START` of
+    // the cache file (or of the anonymous mapping, laid out the same).
     let mut total = 0u64;
     let mut at: Vec<Option<u64>> = Vec::with_capacity(outs.len());
     for o in &outs {
@@ -946,6 +1005,27 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
         }
     }
     let anon_shard = shards.maps.len();
+
+    // The cache file, its key (the weight files, config.json, the importer, and this
+    // table), and its data if a valid one is there.
+    let cache_target = cache_root.filter(|_| total > 0).map(|root| {
+        let mut h = cache::key_base(dir, &shards.paths);
+        for (o, a) in outs.iter().zip(&at) {
+            if let Some(a) = a {
+                h.str(&o.name);
+                h.str(&format!("{:?}", o.dtype));
+                for &d in &o.dims {
+                    h.u64(d);
+                }
+                h.u64(*a);
+                h.u64(o.bytes);
+            }
+        }
+        (cache::file_for(&root, dir), h.0)
+    });
+    let cached = cache_target
+        .as_ref()
+        .and_then(|(path, key)| cache::open_valid(path, *key, total));
 
     let mut metadata = plan.meta.clone();
     metadata.extend(tok::metadata(dir, &root, plan.vocab_size)?);
@@ -960,7 +1040,7 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
         .map(|(o, a)| {
             let (shard, abs) = match (&o.src, a) {
                 (OutSrc::View { shard, off }, _) => (*shard, *off as u64),
-                (_, Some(a)) => (anon_shard, *a),
+                (_, Some(a)) => (anon_shard, cache::DATA_START + *a),
                 _ => unreachable!(),
             };
             TensorInfo {
@@ -979,12 +1059,19 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
         .iter()
         .filter(|o| matches!(o.src, OutSrc::View { .. }))
         .count();
+    let relay = match (&cached, &cache_target) {
+        _ if total == 0 => "none",
+        (Some(_), _) => "cache file",
+        (None, Some(_)) => "on first use, into the cache file",
+        (None, None) => "on first use, into memory",
+    };
     tracing::debug!(
         dir = %dir.display(),
         arch = %plan.arch,
         tensors = tensors.len(),
         views,
         relaid_mib = total / (1 << 20),
+        relay,
         ms = t0.elapsed().as_millis() as u64,
         "opened safetensors model directory as GGUF"
     );
@@ -992,8 +1079,21 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
         tracing::debug!(count = skipped.len(), first = %skipped[0], "tensors not read");
     }
 
-    let mmaps = shards.maps.clone();
+    let mut mmaps = shards.maps.clone();
     let paths = shards.paths.clone();
+    if let Some(m) = cached {
+        // The re-laid tensors are the cache file's: shard `shards.maps.len()`, as the
+        // built mapping would be. Nothing is re-laid and no source data is read.
+        mmaps.push(Arc::new(m));
+        return Ok(Gguf::from_virtual(
+            dir.to_path_buf(),
+            mmaps,
+            paths,
+            metadata,
+            tensors,
+            None,
+        ));
+    }
     let built: Vec<(Out, u64)> = outs
         .into_iter()
         .zip(at)
@@ -1005,6 +1105,7 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
             shards,
             outs: built,
             total,
+            cache: cache_target,
             map: OnceLock::new(),
         })
     });
@@ -1018,20 +1119,24 @@ pub(crate) fn open_dir(dir: &Path) -> MlxResult<Gguf> {
     ))
 }
 
-/// The written half of a virtual GGUF: every tensor not read in place, laid out in one
-/// anonymous mapping that is filled on first access to its data. A metadata peek (and
-/// most opens are peeks: the context window, the architecture, the tokenizer) reads only
-/// the headers.
+/// The written half of a virtual GGUF: every tensor not read in place, re-laid on first
+/// access to its data — into the directory's cache file where there is a cache area
+/// (then mapped, as every later open maps it), else into one anonymous mapping. A
+/// metadata peek (and most opens are peeks: the context window, the architecture, the
+/// tokenizer) reads only the headers. Either way the data starts at
+/// [`cache::DATA_START`].
 pub(crate) struct Built {
     dir: PathBuf,
     shards: Shards,
     outs: Vec<(Out, u64)>,
     total: u64,
+    /// The cache file to write, and its key.
+    cache: Option<(PathBuf, u128)>,
     map: OnceLock<Arc<Mmap>>,
 }
 
 impl Built {
-    /// Bytes of the mapping.
+    /// Bytes of the re-laid data.
     pub(crate) fn len(&self) -> u64 {
         self.total
     }
@@ -1041,28 +1146,37 @@ impl Built {
     pub(crate) fn map(&self) -> &Arc<Mmap> {
         self.map.get_or_init(|| {
             let t0 = std::time::Instant::now();
-            let total = self.total as usize;
-            let mut m = MmapMut::map_anon(total)
-                .unwrap_or_else(|e| panic!("{}: map {total} bytes: {e}", self.dir.display()));
             let inexact = AtomicU64::new(0);
-            {
-                let mut jobs: Vec<(&Out, &mut [u8])> = Vec::with_capacity(self.outs.len());
-                let mut rest: &mut [u8] = &mut m[..];
-                let mut pos = 0u64;
-                for (o, a) in &self.outs {
-                    let (_, tail) = std::mem::take(&mut rest).split_at_mut((a - pos) as usize);
-                    let (mine, tail) = tail.split_at_mut(o.bytes as usize);
-                    jobs.push((o, mine));
-                    rest = tail;
-                    pos = a + o.bytes;
+            let mut how = "memory";
+            let mut m = self.cache.as_ref().and_then(|(path, key)| {
+                // Another opener may have written it since this one opened.
+                if let Some(m) = cache::open_valid(path, *key, self.total) {
+                    how = "cache file (another opener's)";
+                    return Some(m);
                 }
-                jobs.into_par_iter()
-                    .for_each(|(o, dst)| fill(&self.shards, o, dst, &inexact));
+                match cache::write(path, *key, self.total, &self.dir, |f| {
+                    self.fill_file(f, &inexact)
+                }) {
+                    Ok(m) => {
+                        how = "cache file";
+                        Some(m)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            dir = %self.dir.display(),
+                            cache = %path.display(),
+                            error = %e,
+                            "could not write the re-lay cache: re-laying into memory"
+                        );
+                        inexact.store(0, Ordering::Relaxed);
+                        None
+                    }
+                }
+            });
+            if m.is_none() {
+                m = Some(self.fill_anon(&inexact));
             }
-            let m = Arc::new(
-                m.make_read_only()
-                    .unwrap_or_else(|e| panic!("{}: protect: {e}", self.dir.display())),
-            );
+            let m = Arc::new(m.unwrap());
             crate::note_live_mapping(&m);
             let n_inexact = inexact.load(Ordering::Relaxed);
             tracing::info!(
@@ -1070,6 +1184,7 @@ impl Built {
                 tensors = self.outs.len(),
                 mib = self.total / (1 << 20),
                 ms = t0.elapsed().as_millis() as u64,
+                into = how,
                 "wrote the re-laid tensors of a safetensors model directory"
             );
             if n_inexact > 0 {
@@ -1080,6 +1195,126 @@ impl Built {
             }
             m
         })
+    }
+
+    /// Re-lay into the cache file `f`: jobs of up to [`JOB_BYTES`] of output rows across
+    /// the pool, each written with one positioned write — the pages go to the page
+    /// cache, never the working set — and its source pages released once read.
+    fn fill_file(&self, f: &std::fs::File, inexact: &AtomicU64) -> std::io::Result<()> {
+        enum Job<'a> {
+            Data(&'a [u8], u64),
+            Rows {
+                part: &'a Part,
+                conv: Conv,
+                k: usize,
+                cperm: Option<ColPerm>,
+                rb: usize,
+                /// File offset of row `r0`.
+                at: u64,
+                r0: u64,
+                r1: u64,
+            },
+        }
+        let mut jobs = Vec::new();
+        for (o, a) in &self.outs {
+            let at = cache::DATA_START + a;
+            match &o.src {
+                OutSrc::View { .. } => {}
+                OutSrc::Data(d) => jobs.push(Job::Data(d, at)),
+                OutSrc::Rows {
+                    parts,
+                    conv,
+                    k,
+                    cperm,
+                } => {
+                    let rb = out_row_bytes(*conv, &parts[0].src, *k);
+                    let step = (JOB_BYTES / rb.max(1)).max(1) as u64;
+                    let mut base = at;
+                    for part in parts {
+                        let mut r0 = 0;
+                        while r0 < part.rows {
+                            let r1 = (r0 + step).min(part.rows);
+                            jobs.push(Job::Rows {
+                                part,
+                                conv: *conv,
+                                k: *k,
+                                cperm: *cperm,
+                                rb,
+                                at: base + r0 * rb as u64,
+                                r0,
+                                r1,
+                            });
+                            r0 = r1;
+                        }
+                        base += part.rows * rb as u64;
+                    }
+                }
+            }
+        }
+        jobs.into_par_iter()
+            .try_for_each_init(Vec::new, |buf: &mut Vec<u8>, job| match job {
+                Job::Data(d, at) => cache::write_all_at(f, d, at),
+                Job::Rows {
+                    part,
+                    conv,
+                    k,
+                    cperm,
+                    rb,
+                    at,
+                    r0,
+                    r1,
+                } => {
+                    let n = (r1 - r0) as usize * rb;
+                    if buf.len() < n {
+                        buf.resize(n, 0);
+                    }
+                    // Every writer fills its whole row: no stale bytes from an earlier job.
+                    for (j, row) in buf[..n].chunks_exact_mut(rb).enumerate() {
+                        let r = row_in(&self.shards, &part.src, k, src_row(part, r0 + j as u64));
+                        let r = match &cperm {
+                            Some(cp) => permute_cols(&part.src, k, r, cp),
+                            None => r,
+                        };
+                        write_row(&part.src, conv, k, &r, row, inexact);
+                    }
+                    cache::write_all_at(f, &buf[..n], at)?;
+                    let (lo, hi) = src_span(part, r0, r1);
+                    release_src(&self.shards, &part.src, k, lo, hi);
+                    Ok(())
+                }
+            })
+    }
+
+    /// Re-lay into an anonymous mapping (no cache area, or the cache file could not be
+    /// written), then release the source pages read.
+    fn fill_anon(&self, inexact: &AtomicU64) -> Mmap {
+        let len = (cache::DATA_START + self.total) as usize;
+        let mut m = MmapMut::map_anon(len)
+            .unwrap_or_else(|e| panic!("{}: map {len} bytes: {e}", self.dir.display()));
+        {
+            let mut jobs: Vec<(&Out, &mut [u8])> = Vec::with_capacity(self.outs.len());
+            let mut rest: &mut [u8] = &mut m[cache::DATA_START as usize..];
+            let mut pos = 0u64;
+            for (o, a) in &self.outs {
+                let (_, tail) = std::mem::take(&mut rest).split_at_mut((a - pos) as usize);
+                let (mine, tail) = tail.split_at_mut(o.bytes as usize);
+                jobs.push((o, mine));
+                rest = tail;
+                pos = a + o.bytes;
+            }
+            jobs.into_par_iter()
+                .for_each(|(o, dst)| fill(&self.shards, o, dst, inexact));
+        }
+        for (o, _) in &self.outs {
+            if let OutSrc::Rows { parts, k, .. } = &o.src {
+                for part in parts {
+                    let (lo, hi) = src_span(part, 0, part.rows);
+                    release_src(&self.shards, &part.src, *k, lo, hi);
+                }
+            }
+        }
+        m.make_read_only()
+            .unwrap_or_else(|e| panic!("{}: protect: {e}", self.dir.display()))
     }
 }
 

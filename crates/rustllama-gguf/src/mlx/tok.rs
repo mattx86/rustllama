@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::MetadataValue;
@@ -65,6 +67,115 @@ fn chat_template(dir: &Path, tc: Option<&Value>) -> Option<String> {
         .and_then(|v| v.get("chat_template")?.as_str().map(str::to_string))
 }
 
+/// The parts of `tokenizer.json` read here, deserialized straight into what the metadata
+/// keeps (the vocabulary's pieces, the merges as `"a b"`). A `serde_json::Value` of the
+/// whole file — a tree node for every piece and merge — was several times the file's
+/// size, built and dropped on every open of the directory (peeks included).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TokJson {
+    model: TokModel,
+    added_tokens: Vec<Added>,
+    post_processor: Value,
+    pre_tokenizer: Value,
+    decoder: Value,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TokModel {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    vocab: Vocab,
+    merges: Option<Vec<Merge>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Added {
+    id: Option<u64>,
+    content: Option<String>,
+    special: Option<bool>,
+}
+
+/// `model.vocab`: `{piece: id}` (BPE, WordPiece) or `[[piece, score], ...]` (Unigram).
+#[derive(Default)]
+struct Vocab {
+    pieces: Vec<(u32, String)>,
+    scores: Vec<(u32, f32)>,
+}
+
+impl<'de> Deserialize<'de> for Vocab {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vocab;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("{piece: id} or [[piece, score], ...]")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Vocab, A::Error> {
+                let mut v = Vocab::default();
+                while let Some((piece, id)) = m.next_entry::<String, u64>()? {
+                    v.pieces.push((id as u32, piece));
+                }
+                Ok(v)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Vocab, A::Error> {
+                let mut v = Vocab::default();
+                let mut i = 0u32;
+                while let Some((piece, score)) = s.next_element::<(String, f64)>()? {
+                    v.pieces.push((i, piece));
+                    v.scores.push((i, score as f32));
+                    i += 1;
+                }
+                Ok(v)
+            }
+            fn visit_unit<E>(self) -> Result<Vocab, E> {
+                Ok(Vocab::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// One merge, `"a b"` or `["a", "b"]`, as the `"a b"` the GGUF key holds (`None`: any
+/// other shape).
+struct Merge(Option<String>);
+
+impl<'de> Deserialize<'de> for Merge {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Merge;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("\"a b\" or [\"a\", \"b\"]")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Merge, E> {
+                Ok(Merge(Some(s.to_string())))
+            }
+            fn visit_string<E>(self, s: String) -> Result<Merge, E> {
+                Ok(Merge(Some(s)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Merge, A::Error> {
+                let a = s.next_element::<std::borrow::Cow<str>>()?;
+                let b = s.next_element::<std::borrow::Cow<str>>()?;
+                let mut extra = false;
+                while s.next_element::<IgnoredAny>()?.is_some() {
+                    extra = true;
+                }
+                Ok(Merge(match (a, b) {
+                    (Some(a), Some(b)) if !extra => Some(format!("{a} {b}")),
+                    _ => None,
+                }))
+            }
+            fn visit_unit<E>(self) -> Result<Merge, E> {
+                Ok(Merge(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 pub(crate) fn metadata(
     dir: &Path,
     root: &Value,
@@ -77,72 +188,55 @@ pub(crate) fn metadata(
             format!("read: {e} (a tokenizer.json is required)"),
         )
     })?;
-    let tj: Value =
+    let tj: TokJson =
         serde_json::from_str(&tj_text).map_err(|e| err(&tj_path, format!("json: {e}")))?;
     let tc = read_json(&dir.join("tokenizer_config.json"));
     let gen = read_json(&dir.join("generation_config.json"));
-    let null = Value::Null;
-    let model = tj.get("model").unwrap_or(&null);
-    let kind = model.get("type").and_then(|t| t.as_str()).unwrap_or("BPE");
+    let TokJson {
+        model,
+        added_tokens,
+        post_processor,
+        pre_tokenizer,
+        decoder,
+    } = tj;
+    let TokModel {
+        kind,
+        vocab: Vocab {
+            pieces: vocab_pieces,
+            scores,
+        },
+        merges,
+    } = model;
+    let kind = kind.unwrap_or_else(|| "BPE".into());
 
-    // id -> piece, and the pieces' scores (Unigram).
-    let mut pieces: HashMap<u32, String> = HashMap::new();
-    let mut scores: Vec<(u32, f32)> = Vec::new();
-    match model.get("vocab") {
-        Some(Value::Object(m)) => {
-            for (t, id) in m {
-                if let Some(id) = id.as_u64() {
-                    pieces.insert(id as u32, t.clone());
-                }
-            }
-        }
-        Some(Value::Array(a)) => {
-            for (i, e) in a.iter().enumerate() {
-                if let Some(t) = e.get(0).and_then(|t| t.as_str()) {
-                    pieces.insert(i as u32, t.to_string());
-                }
-                if let Some(s) = e.get(1).and_then(|s| s.as_f64()) {
-                    scores.push((i as u32, s as f32));
-                }
-            }
-        }
-        _ => {}
+    // id -> piece (the added tokens over the vocabulary's), and which are special.
+    let max_id = vocab_pieces
+        .iter()
+        .map(|(i, _)| *i as usize + 1)
+        .chain(
+            added_tokens
+                .iter()
+                .filter_map(|t| t.id.map(|i| i as usize + 1)),
+        )
+        .max()
+        .unwrap_or(0);
+    let n = vocab_size.max(max_id);
+    let mut pieces: Vec<Option<String>> = vec![None; n];
+    for (i, p) in vocab_pieces {
+        pieces[i as usize] = Some(p);
     }
     let mut special: HashMap<u32, bool> = HashMap::new();
-    if let Some(added) = tj.get("added_tokens").and_then(|a| a.as_array()) {
-        for t in added {
-            if let (Some(id), Some(c)) = (
-                t.get("id").and_then(|i| i.as_u64()),
-                t.get("content").and_then(|c| c.as_str()),
-            ) {
-                pieces.insert(id as u32, c.to_string());
-                special.insert(
-                    id as u32,
-                    t.get("special").and_then(|s| s.as_bool()).unwrap_or(false),
-                );
-            }
+    for t in added_tokens {
+        if let (Some(id), Some(c)) = (t.id, t.content) {
+            pieces[id as usize] = Some(c);
+            special.insert(id as u32, t.special.unwrap_or(false));
         }
     }
-    let by_piece: HashMap<&str, u32> = pieces.iter().map(|(&i, p)| (p.as_str(), i)).collect();
-    let n = vocab_size.max(pieces.keys().map(|&i| i as usize + 1).max().unwrap_or(0));
-    let mut tokens = Vec::with_capacity(n);
-    let mut types = Vec::with_capacity(n);
-    for i in 0..n as u32 {
-        match pieces.get(&i) {
-            Some(p) => {
-                tokens.push(MetadataValue::String(p.clone()));
-                types.push(MetadataValue::I32(match special.get(&i) {
-                    Some(true) => 3,
-                    Some(false) => 4,
-                    None => 1,
-                }));
-            }
-            None => {
-                tokens.push(MetadataValue::String(format!("[PAD{i}]")));
-                types.push(MetadataValue::I32(5));
-            }
-        }
-    }
+    let by_piece: HashMap<&str, u32> = pieces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| Some((p.as_deref()?, i as u32)))
+        .collect();
 
     let tc_ref = tc.as_ref();
     let id_of = |key: &str| -> Option<u32> {
@@ -160,7 +254,7 @@ pub(crate) fn metadata(
     // sequence with it (Llama 3's template does — inside a `Sequence` of processors,
     // after its ByteLevel one; the tokenizer crate drops the post-processor and adds BOS
     // itself from this flag).
-    let pp = tj.get("post_processor");
+    let pp = Some(&post_processor).filter(|v| !v.is_null());
     let template = pp
         .and_then(|pp| pp.get("processors"))
         .and_then(|ps| ps.as_array())
@@ -180,6 +274,7 @@ pub(crate) fn metadata(
             .and_then(|s| by_piece.get(s))
             == Some(&b)
     });
+    drop(by_piece);
     let add_bos = tc_ref
         .and_then(|tc| tc.get("add_bos_token"))
         .and_then(|v| v.as_bool())
@@ -189,12 +284,32 @@ pub(crate) fn metadata(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let byte_level = |v: Option<&Value>| v.is_some_and(|v| v.to_string().contains("\"ByteLevel\""));
-    let ggml_model = match kind {
-        "BPE" if byte_level(tj.get("pre_tokenizer")) || byte_level(tj.get("decoder")) => "gpt2",
+    let byte_level = |v: &Value| !v.is_null() && v.to_string().contains("\"ByteLevel\"");
+    let ggml_model = match kind.as_str() {
+        "BPE" if byte_level(&pre_tokenizer) || byte_level(&decoder) => "gpt2",
         "WordPiece" => "bert",
         _ => "llama",
     };
+
+    let mut types = Vec::with_capacity(n);
+    let tokens: Vec<MetadataValue> = pieces
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| match p {
+            Some(p) => {
+                types.push(MetadataValue::I32(match special.get(&(i as u32)) {
+                    Some(true) => 3,
+                    Some(false) => 4,
+                    None => 1,
+                }));
+                MetadataValue::String(p)
+            }
+            None => {
+                types.push(MetadataValue::I32(5));
+                MetadataValue::String(format!("[PAD{i}]"))
+            }
+        })
+        .collect();
 
     let mut out = vec![
         (
@@ -222,17 +337,10 @@ pub(crate) fn metadata(
             MetadataValue::String(tj_text),
         ),
     ];
-    if let Some(merges) = model.get("merges").and_then(|m| m.as_array()) {
+    if let Some(merges) = merges {
         let m: Vec<MetadataValue> = merges
-            .iter()
-            .filter_map(|e| match e {
-                Value::String(s) => Some(s.clone()),
-                Value::Array(p) if p.len() == 2 => {
-                    Some(format!("{} {}", p[0].as_str()?, p[1].as_str()?))
-                }
-                _ => None,
-            })
-            .map(MetadataValue::String)
+            .into_iter()
+            .filter_map(|m| m.0.map(MetadataValue::String))
             .collect();
         out.push(("tokenizer.ggml.merges".into(), MetadataValue::Array(m)));
     }

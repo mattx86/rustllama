@@ -2775,6 +2775,8 @@ pub async fn delete_model(
         if !removed_from_cache {
             if let Ok(models) = rustllama_hub::list_cached_models(&cache) {
                 if let Some(m) = models.into_iter().find(|m| m.is_dir && m.name == target) {
+                    // Its re-lay cache, named by the directory's path: before it goes.
+                    let _ = rustllama_gguf::mlx::remove_relay_cache(&m.path);
                     for f in rustllama_gguf::model_files(&m.path) {
                         removed_from_cache |= std::fs::remove_file(&f).is_ok();
                     }
