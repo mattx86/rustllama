@@ -107,7 +107,8 @@ fn cuda_cache() -> Option<&'static Mutex<ck::CudaMatvecCache>> {
 /// Push the generic-format W8A8 decode matvecs' per-format gate into the CUDA backend
 /// once, before any matvec runs or a step graph is captured: bit `fmt` (the generic
 /// family's format code — Q3_K 6, Q2_K 7, IQ3_S 8, and the int8-only IQ3_XXS 9, IQ2_XXS 10,
-/// IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-40 NVFP4 15) where `matvec:gen_w8a8:<fmt>` passed (int8
+/// IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-40 NVFP4 15, the MLX affine MA2..MA8 17..22)
+/// where `matvec:gen_w8a8:<fmt>` passed (int8
 /// activations, one scale a 128 — LOSSY, graded vs the fair per-128 W8A8 reference AND
 /// faster than the f32 MMVQ, or for the int8-only formats than their row-dot kernel). Fail-closed; `RUSTLLAMA_QX_W8A8=0|1` overrides in the
 /// backend. Reads the tuner cache only (no `cuda_active()`: this runs inside the cache's
@@ -127,6 +128,12 @@ fn push_gen_w8a8_mask() {
             (13, "iq1_s"),
             (14, "iq1_m"),
             (15, "nvfp4g"),
+            (17, "ma2"),
+            (18, "ma3"),
+            (19, "ma4"),
+            (20, "ma5"),
+            (21, "ma6"),
+            (22, "ma8"),
         ] {
             if kernel_verdict(&format!(
                 "{}{name}",

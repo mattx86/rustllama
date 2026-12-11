@@ -1068,6 +1068,110 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+    // MLX affine MA2..MA8 as stored: 64-weight blocks {f16 s, f16 b, code planes}, w = s q + b,
+    // K%64==0 (the generic family's f32 body, else the row-dot kernel).
+    fn rsl_cuda_matvec_ma2_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma2_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma3_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma3_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma4_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma4_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma5_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma5_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma6_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma6_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma8_packed_f32(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_ma8_packed_f32_batched(
+        s: *mut RslCudaStreamRaw,
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+    ) -> c_int;
     // OCP Microscaling FP4/FP6/FP8. 32-elem blocks + trailing E8M0 scale
     // byte; K%32==0. MXFP4: 17 B, MXFP6: 25 B, MXFP8: 33 B per block.
     fn rsl_cuda_matvec_mxfp4_packed_f32(
@@ -4557,14 +4661,14 @@ pub unsafe fn launch_packed_matvec(
             CudaPackedKind::Mxfp8 => matvec_mxfp8_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Q3_K => matvec_q3_k_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             CudaPackedKind::Pq2_0 => matvec_pq2_0_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Ma2 => matvec_ma2_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Ma3 => matvec_ma3_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Ma4 => matvec_ma4_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Ma5 => matvec_ma5_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Ma6 => matvec_ma6_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
+            CudaPackedKind::Ma8 => matvec_ma8_packed_f32(stream, w_ptr, x_ptr, out_ptr, m, k),
             // type 42 is re-laid into Q4_0 wherever CUDA runs (llama_arch's load rule)
-            CudaPackedKind::Q2_0
-            | CudaPackedKind::Ma2
-            | CudaPackedKind::Ma3
-            | CudaPackedKind::Ma4
-            | CudaPackedKind::Ma5
-            | CudaPackedKind::Ma6
-            | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
+            CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
         }
     }
 }
@@ -4674,14 +4778,26 @@ pub unsafe fn launch_packed_matvec_batched(
             CudaPackedKind::Pq2_0 => {
                 matvec_pq2_0_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
             }
+            CudaPackedKind::Ma2 => {
+                matvec_ma2_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Ma3 => {
+                matvec_ma3_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Ma4 => {
+                matvec_ma4_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Ma5 => {
+                matvec_ma5_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Ma6 => {
+                matvec_ma6_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
+            CudaPackedKind::Ma8 => {
+                matvec_ma8_packed_f32_batched(stream, w_ptr, x_ptr, out_ptr, m, k, n)
+            }
             // type 42 is re-laid into Q4_0 wherever CUDA runs (llama_arch's load rule)
-            CudaPackedKind::Q2_0
-            | CudaPackedKind::Ma2
-            | CudaPackedKind::Ma3
-            | CudaPackedKind::Ma4
-            | CudaPackedKind::Ma5
-            | CudaPackedKind::Ma6
-            | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
+            CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
         }
     }
 }
@@ -5493,7 +5609,7 @@ pub fn q8_0_mmvq_on() -> bool {
 }
 
 /// The generic MMVQ family's format count (`RSL_GEN_NFMT`): codes `0..GEN_NFMT`.
-pub const GEN_NFMT: i32 = 17;
+pub const GEN_NFMT: i32 = 23;
 
 /// The format code (`RSL_GEN_*` in rsl_cuda.cu) of a kind whose decode matvecs run the
 /// generic MMVQ family — the formats with no MMVQ kernel of their own — else `None`.
@@ -5517,6 +5633,13 @@ pub fn gen_mmvq_fmt(kind: CudaPackedKind) -> Option<i32> {
         CudaPackedKind::Iq1_M => Some(14),
         CudaPackedKind::Nvfp4Ggml => Some(15),
         CudaPackedKind::Mxfp4Ggml => Some(16),
+        // MLX affine as stored (f32 bodies only)
+        CudaPackedKind::Ma2 => Some(17),
+        CudaPackedKind::Ma3 => Some(18),
+        CudaPackedKind::Ma4 => Some(19),
+        CudaPackedKind::Ma5 => Some(20),
+        CudaPackedKind::Ma6 => Some(21),
+        CudaPackedKind::Ma8 => Some(22),
         _ => None,
     }
 }
@@ -6351,7 +6474,9 @@ pub unsafe fn gemm_q5_k_w8a8_tc(
 /// block minimum; IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S: a signed grid magnitude; IQ1_S /
 /// IQ1_M: 8 times its grid value plus or minus 1; Q2_K: times its per-16 scale, the per-16
 /// minimums through a second MMA; IQ2_XS / IQ2_S / IQ1_M with their per-16 scales through two
-/// k16 MMAs a sub-block, as the raw Q6_K kernel's) is an exact int8.
+/// k16 MMAs a sub-block, as the raw Q6_K kernel's; the MLX affine MA2..MA8: the code — MA8's
+/// less 128, its bias b + 128 s —, each 32-weight half a sub-block and the bias through the
+/// activation sums, as Q4_1's minimum) is an exact int8.
 pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
     match kind {
         CudaPackedKind::Q4_0
@@ -6369,7 +6494,13 @@ pub fn raw_w8a8_fmt(kind: CudaPackedKind) -> Option<i32> {
         | CudaPackedKind::Iq2_S
         | CudaPackedKind::Iq1_S
         | CudaPackedKind::Iq1_M
-        | CudaPackedKind::Mxfp4Ggml => gen_mmvq_fmt(kind),
+        | CudaPackedKind::Mxfp4Ggml
+        | CudaPackedKind::Ma2
+        | CudaPackedKind::Ma3
+        | CudaPackedKind::Ma4
+        | CudaPackedKind::Ma5
+        | CudaPackedKind::Ma6
+        | CudaPackedKind::Ma8 => gen_mmvq_fmt(kind),
         _ => None,
     }
 }
@@ -7054,6 +7185,42 @@ cuda_packed_matvec!(
     matvec_mxfp4g_packed_f32_batched,
     rsl_cuda_matvec_mxfp4g_packed_f32,
     rsl_cuda_matvec_mxfp4g_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_ma2_packed_f32,
+    matvec_ma2_packed_f32_batched,
+    rsl_cuda_matvec_ma2_packed_f32,
+    rsl_cuda_matvec_ma2_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_ma3_packed_f32,
+    matvec_ma3_packed_f32_batched,
+    rsl_cuda_matvec_ma3_packed_f32,
+    rsl_cuda_matvec_ma3_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_ma4_packed_f32,
+    matvec_ma4_packed_f32_batched,
+    rsl_cuda_matvec_ma4_packed_f32,
+    rsl_cuda_matvec_ma4_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_ma5_packed_f32,
+    matvec_ma5_packed_f32_batched,
+    rsl_cuda_matvec_ma5_packed_f32,
+    rsl_cuda_matvec_ma5_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_ma6_packed_f32,
+    matvec_ma6_packed_f32_batched,
+    rsl_cuda_matvec_ma6_packed_f32,
+    rsl_cuda_matvec_ma6_packed_f32_batched
+);
+cuda_packed_matvec!(
+    matvec_ma8_packed_f32,
+    matvec_ma8_packed_f32_batched,
+    rsl_cuda_matvec_ma8_packed_f32,
+    rsl_cuda_matvec_ma8_packed_f32_batched
 );
 cuda_packed_matvec!(
     matvec_mxfp4_packed_f32,
@@ -8462,6 +8629,12 @@ pub fn moe_step_kind_code(kind: CudaPackedKind) -> Option<c_int> {
         CudaPackedKind::Q6_K => Some(2),
         CudaPackedKind::Q5_0 => Some(3),
         CudaPackedKind::Q4_0 => Some(4),
+        CudaPackedKind::Ma2 => Some(5),
+        CudaPackedKind::Ma3 => Some(6),
+        CudaPackedKind::Ma4 => Some(7),
+        CudaPackedKind::Ma5 => Some(8),
+        CudaPackedKind::Ma6 => Some(9),
+        CudaPackedKind::Ma8 => Some(10),
         _ => None,
     }
 }
@@ -13182,13 +13355,15 @@ impl CudaMatvecCache {
                 CudaPackedKind::Pq2_0 => {
                     matvec_pq2_0_packed_f32(&self.stream, w_ptr, x_ptr, out_ptr, m, k)
                 }
-                CudaPackedKind::Q2_0
-                | CudaPackedKind::Ma2
+                CudaPackedKind::Ma2
                 | CudaPackedKind::Ma3
                 | CudaPackedKind::Ma4
                 | CudaPackedKind::Ma5
                 | CudaPackedKind::Ma6
-                | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
+                | CudaPackedKind::Ma8 => {
+                    launch_packed_matvec(&self.stream, kind, w_ptr, x_ptr, out_ptr, m, k)
+                }
+                CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
             }
         };
         if res.is_err() || consume_error_count() != 0 {
@@ -13617,13 +13792,15 @@ impl CudaMatvecCache {
                 CudaPackedKind::Pq2_0 => {
                     matvec_pq2_0_packed_f32(&self.stream, w_ptr, x_dev, out_dev, m, k)
                 }
-                CudaPackedKind::Q2_0
-                | CudaPackedKind::Ma2
+                CudaPackedKind::Ma2
                 | CudaPackedKind::Ma3
                 | CudaPackedKind::Ma4
                 | CudaPackedKind::Ma5
                 | CudaPackedKind::Ma6
-                | CudaPackedKind::Ma8 => Err(CudaError::Kernel(-1)),
+                | CudaPackedKind::Ma8 => {
+                    launch_packed_matvec(&self.stream, kind, w_ptr, x_dev, out_dev, m, k)
+                }
+                CudaPackedKind::Q2_0 => Err(CudaError::Kernel(-1)),
             }
         };
         res.is_ok() && consume_error_count() == 0

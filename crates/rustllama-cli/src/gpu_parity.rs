@@ -7871,16 +7871,18 @@ fn gen_w8a8_probe(stream: &ck::CudaStream, dt: &str, fmt_bit: u32) -> (&'static 
         "iq1_s" => ck::CudaPackedKind::Iq1_S,
         "iq1_m" => ck::CudaPackedKind::Iq1_M,
         "nvfp4g" => ck::CudaPackedKind::Nvfp4Ggml,
+        "ma2" => ck::CudaPackedKind::Ma2,
+        "ma3" => ck::CudaPackedKind::Ma3,
+        "ma4" => ck::CudaPackedKind::Ma4,
+        "ma5" => ck::CudaPackedKind::Ma5,
+        "ma6" => ck::CudaPackedKind::Ma6,
+        "ma8" => ck::CudaPackedKind::Ma8,
         _ => ck::CudaPackedKind::Q2_K,
     };
     let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
         return ("SKIP", "no generic MMVQ format".into());
     };
-    let layout = if dt == "nvfp4g" {
-        &NVFP4G_LAYOUT
-    } else {
-        LAYOUTS.iter().find(|l| l.name == dt).expect("layout")
-    };
+    let layout = layout_find(dt).expect("layout");
     let q4k = LAYOUTS.iter().find(|l| l.name == "q4_k").expect("layout");
     let w8 = |on: bool| ck::set_gen_w8a8_mask(if on { 1 << fmt_bit } else { 0 });
 
@@ -10253,7 +10255,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // block); K = 2560 and, for the 32-weight blocks, 1408 (44 blocks a row, not a multiple
     // of 256; every other Q4_0 / Q5_0 block starts 2 bytes off a word), 9728 / 4096 for some
     // super-block formats (several passes of a block's warps over a row). Type-39 MXFP4 also
-    // at 2880 (gpt-oss's width: 90 blocks a row, every other row 2 bytes off a word).
+    // at 2880 (gpt-oss's width: 90 blocks a row, every other row 2 bytes off a word). The MLX
+    // affine MA2..MA8 (64-weight blocks) at 2560, MA4 / MA8 also at 1408 (22 blocks a row) and
+    // MA4 at 9728 (an FFN down's width).
     for &(dt, fk) in &[
         ("q4_0", 2560usize),
         ("q4_0", 1408),
@@ -10271,6 +10275,15 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         ("iq3_s", 4096),
         ("mxfp4g", 2560),
         ("mxfp4g", 2880),
+        ("ma2", 2560),
+        ("ma3", 2560),
+        ("ma4", 2560),
+        ("ma4", 1408),
+        ("ma4", 9728),
+        ("ma5", 2560),
+        ("ma6", 2560),
+        ("ma8", 2560),
+        ("ma8", 1408),
     ] {
         let name = format!("matvec:gen_mmvq_multi:{dt}@{fk}");
         let name = name.as_str();
@@ -10284,6 +10297,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             "q3_k" => ck::CudaPackedKind::Q3_K,
             "iq3_s" => ck::CudaPackedKind::Iq3_S,
             "mxfp4g" => ck::CudaPackedKind::Mxfp4Ggml,
+            "ma2" => ck::CudaPackedKind::Ma2,
+            "ma3" => ck::CudaPackedKind::Ma3,
+            "ma4" => ck::CudaPackedKind::Ma4,
+            "ma5" => ck::CudaPackedKind::Ma5,
+            "ma6" => ck::CudaPackedKind::Ma6,
+            "ma8" => ck::CudaPackedKind::Ma8,
             _ => ck::CudaPackedKind::Q2_K,
         };
         let Some(fmt) = ck::gen_mmvq_fmt(kind) else {
@@ -10369,7 +10388,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         ck::CudaPackedKind::Mxfp4Ggml => {
                             ck::matvec_mxfp4g_packed_f32(&stream, wp, xp, op, m, fk)
                         }
-                        _ => ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk),
+                        ck::CudaPackedKind::Q2_K => {
+                            ck::matvec_q2_k_packed_f32(&stream, wp, xp, op, m, fk)
+                        }
+                        // MA2..MA8: each format's public entry
+                        _ => ck::launch_packed_matvec(&stream, kind, wp, xp, op, m, fk),
                     };
                 }
                 off += m;
@@ -10564,8 +10587,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
     // Q3_K / Q2_K / IQ3_S decode matvecs over int8 activations, one scale a 128 (each lane's 16
     // weights of a super-block lie in one 128-half, so a row's super-block is one integer dot),
     // and the int8-only IQ3_XXS / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ1_M ones (their row-dot
-    // kernels where off). Graded and timed per format with only its bit of the backend mask
-    // set (`gen_w8a8_probe`); the mask the dispatch pushed is restored after each.
+    // kernels where off), and the MLX affine MA2..MA8 (a 64-block's half one integer dot, the
+    // bias through the activation's integer sum). Graded and timed per format with only its
+    // bit of the backend mask set (`gen_w8a8_probe`); the mask the dispatch pushed is restored
+    // after each.
     {
         let saved_mask = ck::gen_w8a8_mask();
         for &(dt, fmt_bit) in &[
@@ -10579,6 +10604,12 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ("iq1_s", 13),
             ("iq1_m", 14),
             ("nvfp4g", 15),
+            ("ma2", 17),
+            ("ma3", 18),
+            ("ma4", 19),
+            ("ma5", 20),
+            ("ma6", 21),
+            ("ma8", 22),
         ] {
             let name = format!("{}{dt}", rustllama_tuner::VERDICT_MATVEC_GEN_W8A8_PREFIX);
             if !ck::gen_mmvq_on() || std::env::var_os("RUSTLLAMA_QX_W8A8").is_some() {
@@ -13028,18 +13059,30 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         const TK: usize = 4;
         // (gate/up, down, d_ff, sigmoid, norm_topk, weights_scale, sel_bias, shared)
         #[allow(clippy::type_complexity)]
-        let cases: [(&str, &str, usize, bool, bool, f32, bool, bool); 5] = [
+        // The MLX affine formats (an mlx-community MoE's experts: one bit width throughout,
+        // or a mixed recipe's) at d_ff 1408 / 1536 (22 / 24 blocks of 64).
+        let cases: [(&str, &str, usize, bool, bool, f32, bool, bool); 9] = [
             ("q4_k", "q5_0", 1408, false, false, 1.0, false, true), // Qwen1.5-MoE
             ("q4_k", "q8_0", 1408, false, true, 1.0, false, false),
             ("q8_0", "q4_0", 1408, true, true, 2.5, true, false), // DeepSeek-style
             ("q6_k", "q6_k", 1536, false, true, 1.0, false, true),
             ("q4_0", "q4_k", 1536, true, false, 1.0, true, true),
+            ("ma4", "ma4", 1408, false, true, 1.0, false, true),
+            ("ma3", "ma6", 1536, true, true, 2.5, true, false),
+            ("ma8", "ma5", 1536, false, false, 1.0, false, true),
+            ("ma2", "ma8", 1408, false, true, 1.0, false, false),
         ];
         let kind_of = |n: &str| match n {
             "q4_k" => ck::CudaPackedKind::Q4_K,
             "q8_0" => ck::CudaPackedKind::Q8_0,
             "q6_k" => ck::CudaPackedKind::Q6_K,
             "q5_0" => ck::CudaPackedKind::Q5_0,
+            "ma2" => ck::CudaPackedKind::Ma2,
+            "ma3" => ck::CudaPackedKind::Ma3,
+            "ma4" => ck::CudaPackedKind::Ma4,
+            "ma5" => ck::CudaPackedKind::Ma5,
+            "ma6" => ck::CudaPackedKind::Ma6,
+            "ma8" => ck::CudaPackedKind::Ma8,
             _ => ck::CudaPackedKind::Q4_0,
         };
         let mut detail: Vec<String> = Vec::new();
@@ -13048,8 +13091,8 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             cases.iter().enumerate()
         {
             let tag = format!("{gk}/{dk}");
-            let lg = LAYOUTS.iter().find(|l| l.name == gk).expect("layout");
-            let ld = LAYOUTS.iter().find(|l| l.name == dk).expect("layout");
+            let lg = layout_find(gk).expect("layout");
+            let ld = layout_find(dk).expect("layout");
             let seed = 0x5E00 + 16 * ci as u32;
             let gate = gen_quant_bytes(lg, NE * ff, D, seed);
             let up = gen_quant_bytes(lg, NE * ff, D, seed + 1);
@@ -13713,9 +13756,10 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
 
     // ---- raw-block int8 tensor-core GEMM (verdict: gemm:raw_w8a8_tc, W8A8 LOSSY) ----
     // Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS / Q3_K / IQ3_S / Q2_K / IQ3_XXS / IQ2_XXS /
-    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M / type-39 MXFP4 prefill straight off the GGUF blocks
-    // (each kernel decodes them into its int8 slab as it stages; no repacked copy; Q4_1 / Q5_1
-    // add their block minimum times the activation sum in the fold). Per format: (1) every
+    // IQ2_XS / IQ2_S / IQ1_S / IQ1_M / type-39 MXFP4 / MLX affine MA2..MA8 prefill straight off
+    // the blocks (each kernel decodes them into its int8 slab as it stages; no repacked copy;
+    // Q4_1 / Q5_1 / MA add their block minimum / bias times the activation sum in the fold).
+    // Per format: (1) every
     // batch-size class — the register-direct kernel's one, two and three token fragments and
     // its 16- / 24-token chunks and its stream-K form (forced; Q3_K / Q2_K / IQ3_S), the
     // warp-specialized kernel with partial and full token tiles, forced onto the short batches
@@ -13738,7 +13782,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             usize,
             usize,
         ) -> Result<(), ck::CudaError>;
-        let fmts: [(&str, ck::CudaPackedKind, Bmv); 16] = [
+        let fmts: [(&str, ck::CudaPackedKind, Bmv); 22] = [
             (
                 "q4_0",
                 ck::CudaPackedKind::Q4_0,
@@ -13818,6 +13862,36 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 "mxfp4g",
                 ck::CudaPackedKind::Mxfp4Ggml,
                 ck::matvec_mxfp4g_packed_f32_batched,
+            ),
+            (
+                "ma2",
+                ck::CudaPackedKind::Ma2,
+                ck::matvec_ma2_packed_f32_batched,
+            ),
+            (
+                "ma3",
+                ck::CudaPackedKind::Ma3,
+                ck::matvec_ma3_packed_f32_batched,
+            ),
+            (
+                "ma4",
+                ck::CudaPackedKind::Ma4,
+                ck::matvec_ma4_packed_f32_batched,
+            ),
+            (
+                "ma5",
+                ck::CudaPackedKind::Ma5,
+                ck::matvec_ma5_packed_f32_batched,
+            ),
+            (
+                "ma6",
+                ck::CudaPackedKind::Ma6,
+                ck::matvec_ma6_packed_f32_batched,
+            ),
+            (
+                "ma8",
+                ck::CudaPackedKind::Ma8,
+                ck::matvec_ma8_packed_f32_batched,
             ),
         ];
         let mut failed: Option<(&str, String)> = None;
@@ -14059,6 +14133,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 ("q5_0", ck::CudaPackedKind::Q5_0, 1152),
                 ("q4_1", ck::CudaPackedKind::Q4_1, 1152),
                 ("mxfp4g", ck::CudaPackedKind::Mxfp4Ggml, 1152),
+                ("ma4", ck::CudaPackedKind::Ma4, 2560),
+                ("ma3", ck::CudaPackedKind::Ma3, 2560),
+                ("ma8", ck::CudaPackedKind::Ma8, 1152),
             ] {
                 let lay = layout_of(tag);
                 let ld = LAYOUTS.iter().find(|l| l.name == "q4_0").expect("layout");
@@ -14153,7 +14230,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             ck::set_gemm_ws_sk(None);
             if failed.is_none() {
                 gdetail =
-                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m; k%128 q5_0, q4_1, mxfp4g); ".into();
+                    "grouped SwiGLU + down quant bit-identical (q4_0, q4_1, q3_k, iq4_xs, iq2_xxs, iq2_s, iq1_m, ma4, ma3; k%128 q5_0, q4_1, mxfp4g, ma8); ".into();
             }
         }
         // (5) Q8_0 / Q5_0 / Q4_0 / IQ4_NL / MXFP4 rows of 128-weight multiples that are not
@@ -16155,8 +16232,9 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             // (n_heads, n_kv_heads, head_dim, max_ctx, kv_len). Past the first two: the
             // tiled GQA kernel sizes its splits from kv_len, so short windows (one split:
             // the direct write; two; ragged tile tails) and each group size (2 / 4 / 8, and
-            // 3 / 6 / 7, which it runs padded to 4 / 8) and head_dim 256.
-            let shapes: [(usize, usize, usize, usize, usize); 13] = [
+            // 3 / 6 / 7, which it runs padded to 4 / 8), head_dim 256, and head_dim 64 (its
+            // half-warp form: Llama 3.2 1B's 32 / 8 heads, groups 3 and 8).
+            let shapes: [(usize, usize, usize, usize, usize); 18] = [
                 (8, 2, 128, 256, 200),
                 (32, 8, 128, 2048, 1900),
                 (32, 8, 128, 4096, 7),
@@ -16170,6 +16248,11 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                 (12, 2, 128, 2048, 577),
                 (28, 4, 128, 2048, 130),
                 (12, 4, 256, 2048, 301),
+                (32, 8, 64, 4096, 577),
+                (32, 8, 64, 2048, 1900),
+                (32, 8, 64, 4096, 7),
+                (24, 8, 64, 2048, 333),
+                (16, 2, 64, 2048, 130),
             ];
             let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
             let mut err: Option<String> = None;
@@ -16261,7 +16344,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                             key,
                             &format!(
                                 "cos={worst_cos:.6} max_rel={worst_rel:.4} f16-KV \
-                                 (pass+swa16+cap50; base ctx256 + split shapes)"
+                                 (pass+swa16+cap50; base ctx256 + split shapes; hd 64/128/256)"
                             ),
                         );
                     }
@@ -16843,12 +16926,17 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
         // history). Covers the shapes the GQA-grouped kernel splits on: group sizes 4, 8
         // and 1, and 3, 6, 7 (not dividing its 64 rows: idle rows at a block's end), a
         // partly filled last position block, a cached prefix (kv_len_base > 0), and
-        // window + softcap; at head_dim 128 and 256 (Gemma, Qwen 3.5: 16-key tiles). K/V
-        // are rounded to f16 on the host so the CPU reference sees the same values; Q is
-        // sharpened (x3) so the softmax is not near-uniform.
+        // window + softcap; at head_dim 128, 256 (Gemma, Qwen 3.5: 16-key tiles) and 64
+        // (Llama 3.2 1B: 64-key tiles). K/V are rounded to f16 on the host so the CPU
+        // reference sees the same values; Q is sharpened (x3) so the softmax is not
+        // near-uniform.
         {
             // (n_heads, n_kv_heads, kv_base, n_new, window, softcap, head_dim)
-            let cases: [(usize, usize, usize, usize, i32, f32, usize); 14] = [
+            let cases: [(usize, usize, usize, usize, i32, f32, usize); 18] = [
+                (32, 8, 0, 200, 0, 0.0, 64),
+                (32, 8, 61, 77, 40, 0.0, 64),
+                (24, 8, 5, 45, 0, 50.0, 64),
+                (16, 16, 0, 133, 0, 0.0, 64),
                 (32, 8, 0, 200, 0, 0.0, 128),
                 (32, 8, 61, 77, 40, 0.0, 128),
                 (32, 8, 5, 45, 0, 50.0, 128),
@@ -16964,7 +17052,7 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
                         "attn:prefill_tc_f16kv",
                         key,
                         &format!(
-                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 128/256; whole + key split 3)"
+                            "cos={worst_cos:.6} max_rel={worst_rel:.4} (gqa 4/8/1/3/6/7, prefix, swa40, cap; hd 64/128/256; whole + key split 3)"
                         ),
                     );
                 }

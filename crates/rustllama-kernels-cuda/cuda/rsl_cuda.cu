@@ -2907,23 +2907,50 @@ static int rsl_q80_multi(rsl_cuda_stream *s, int n, const void *const *w, const 
 // E2M1 codebook doubled to exact int8 through rsl_iq4_word<true>, the scale times 1/2; read
 // at any byte alignment (rsl_ld_u64_a1), so a row need not start on a word.
 #define RSL_GEN_MXFP4G 16
-#define RSL_GEN_NFMT 17
+// MLX affine weights re-laid at load (MA2..MA8, BlockFmt Ma2..Ma8): 64-weight blocks
+// { f16 s, f16 b, code planes }, w = s * q + b, q an unsigned b-bit code. MA4 is two Q4_1-
+// ordered 32-weight halves (N[32] @4: q(j) = N[j] & 15, q(16 + j) = N[j] >> 4, the second
+// half N[16..31]); MA2 a 2-bit plane P2[16] @4, q(j + 16t) = (P2[j] >> 2t) & 3; MA3 MA2 + bit 2
+// from H1[8] @20 (bit i of the LE u64 = bit 2 of q(i)); MA5 MA4 + bit 4 from H1 @36; MA6 MA4 +
+// bits 4..5 from a P2 plane @36; MA8 Q[64] @4. Every block size is a multiple of 4 (20 / 28 /
+// 36 / 44 / 52 / 68), so a block starts on a word wherever the row does. The family treats
+// each 32-weight HALF as a block (QK 32, BB = half the bytes: a row is still (K / 64) blocks),
+// its words read from the 64-block that holds it (rsl_ma_bb, half = b & 1). Folded as Q4_1:
+// s * Σ q x + b * Σ x.
+#define RSL_GEN_MA2 17
+#define RSL_GEN_MA3 18
+#define RSL_GEN_MA4 19
+#define RSL_GEN_MA5 20
+#define RSL_GEN_MA6 21
+#define RSL_GEN_MA8 22
+#define RSL_GEN_NFMT 23
+__host__ __device__ constexpr bool rsl_gen_ma(int f) { return f >= RSL_GEN_MA2 && f <= RSL_GEN_MA8; }
+// An MA format's 64-weight block bytes.
+__host__ __device__ constexpr int rsl_ma_bb(int f) {
+    return f == RSL_GEN_MA2   ? 20
+           : f == RSL_GEN_MA3 ? 28
+           : f == RSL_GEN_MA4 ? 36
+           : f == RSL_GEN_MA5 ? 44
+           : f == RSL_GEN_MA6 ? 52
+                              : 68;
+}
 // The 32-weight block formats (two threads a block in the f32 body).
 __host__ __device__ constexpr bool rsl_gen_b32(int f) {
-    return f <= RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G;
+    return f <= RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G || rsl_gen_ma(f);
 }
 // Whether a format has only the W8A8 body.
 __host__ __device__ constexpr bool rsl_gen_w8only(int f) {
     return f >= RSL_GEN_IQ3_XXS && f <= RSL_GEN_NVFP4G;
 }
 // Q5_K as a raw-block format of the int8 GEMMs' register-direct kernel only (RslW8Raw's K5;
-// rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format.
-#define RSL_W8_Q5K 20
+// rsl_cuda_gemm_q5_k_w8a8_tc picks it) — not a generic MMVQ format. (These internal codes sit
+// past the generic family's: only compared, never passed in from the dispatch.)
+#define RSL_W8_Q5K 32
 // Q8_0 and Q6_K as raw-block formats of the int8 GEMMs (register-direct + warp-specialized):
 // rsl_cuda_gemm_q8_0_w8a8_tc / rsl_cuda_gemm_q6_k_via_q8_0 pick them, so the prefill reads
 // the GGUF blocks and no repacked second copy of the weight is kept (RslW8Raw's Q80 / S16).
-#define RSL_W8_Q80 21
-#define RSL_W8_Q6K 22
+#define RSL_W8_Q80 33
+#define RSL_W8_Q6K 34
 #define RSL_MMVQ_KIND_GEN0 16 // + RSL_GEN_*: an all-one-format group (rsl_gen_multi)
 template <int FMT> struct RslGen {
     static constexpr int QK = rsl_gen_b32(FMT) ? 32 : 256;
@@ -2941,6 +2968,7 @@ template <int FMT> struct RslGen {
                               : FMT == RSL_GEN_IQ1_M                        ? 56
                               : FMT == RSL_GEN_NVFP4G                       ? 144
                               : FMT == RSL_GEN_MXFP4G                       ? 17
+                              : rsl_gen_ma(FMT)                             ? rsl_ma_bb(FMT) / 2
                                                                               : 84;
 };
 
@@ -3370,11 +3398,124 @@ __device__ __forceinline__ void rsl_gen_rows_iq3s(const unsigned char *wbase, si
     }
 }
 
+// The MA formats' f32 body: rsl_gen_rows32's map — two threads a 32-weight half `b` (64-block
+// b >> 1, half b & 1), thread h elements 8h + j and 16 + 8h + j — each thread's 16 codes as
+// four words of bytes (c[0]: elements 8h..8h+3, c[1] 8h+4.., c[2] 16+8h.., c[3] 16+8h+4..),
+// exact in f32 through rsl_u8_to_f32, folded s * dot + b * Σx. The planes: MA2 / MA6's 2-bit
+// plane holds a half's two 16-element groups at shifts 4 * half and 4 * half + 2 of the same
+// bytes (8h..8h+7, one word each four); MA3 / MA5's bit plane is a word a half; MA4 / MA5 /
+// MA6's nibbles are Q4_1's at byte 16 * half; MA8's codes are the bytes.
+__device__ __forceinline__ unsigned int rsl_ma_spread4(unsigned int nib) {
+    // bit k of a nibble -> bit 0 of byte k
+    return ((nib & 0xFu) * 0x00204081u) & 0x01010101u;
+}
+template <int FMT>
+__device__ __forceinline__ void rsl_ma_codes16(const unsigned char *blk, int hf, int h,
+                                               unsigned int (&c)[4]) {
+    const unsigned int *wp = reinterpret_cast<const unsigned int *>(blk);
+    if constexpr (FMT == RSL_GEN_MA8) {
+        c[0] = wp[1 + 8 * hf + 2 * h];
+        c[1] = wp[2 + 8 * hf + 2 * h];
+        c[2] = wp[5 + 8 * hf + 2 * h];
+        c[3] = wp[6 + 8 * hf + 2 * h];
+    } else if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+        const unsigned int w0 = wp[1 + 2 * h], w1 = wp[2 + 2 * h];
+        const int sh = 4 * hf;
+        c[0] = (w0 >> sh) & 0x03030303u;
+        c[1] = (w1 >> sh) & 0x03030303u;
+        c[2] = (w0 >> (sh + 2)) & 0x03030303u;
+        c[3] = (w1 >> (sh + 2)) & 0x03030303u;
+        if constexpr (FMT == RSL_GEN_MA3) {
+            const unsigned int hw = wp[5 + hf];
+            const unsigned int hb =
+                ((hw >> (8 * h)) & 0xFFu) | (((hw >> (16 + 8 * h)) & 0xFFu) << 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[i] |= rsl_ma_spread4(hb >> (4 * i)) << 2;
+        }
+    } else {
+        const unsigned int q0 = wp[1 + 4 * hf + 2 * h], q1 = wp[2 + 4 * hf + 2 * h];
+        c[0] = q0 & 0x0F0F0F0Fu;
+        c[1] = q1 & 0x0F0F0F0Fu;
+        c[2] = (q0 >> 4) & 0x0F0F0F0Fu;
+        c[3] = (q1 >> 4) & 0x0F0F0F0Fu;
+        if constexpr (FMT == RSL_GEN_MA5) {
+            const unsigned int hw = wp[9 + hf];
+            const unsigned int hb =
+                ((hw >> (8 * h)) & 0xFFu) | (((hw >> (16 + 8 * h)) & 0xFFu) << 8);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[i] |= rsl_ma_spread4(hb >> (4 * i)) << 4;
+        } else if constexpr (FMT == RSL_GEN_MA6) {
+            const unsigned int w0 = wp[9 + 2 * h], w1 = wp[10 + 2 * h];
+            const int sh = 4 * hf;
+            c[0] |= ((w0 >> sh) & 0x03030303u) << 4;
+            c[1] |= ((w1 >> sh) & 0x03030303u) << 4;
+            c[2] |= ((w0 >> (sh + 2)) & 0x03030303u) << 4;
+            c[3] |= ((w1 >> (sh + 2)) & 0x03030303u) << 4;
+        }
+    }
+}
+template <int FMT, int R>
+__device__ __forceinline__ void rsl_gen_rows_ma(const unsigned char *wbase, size_t rstride,
+                                                int nrows, const float *x, int bpr, int tid,
+                                                int step, float (&acc)[R]) {
+    constexpr int BB = rsl_ma_bb(FMT);
+    const int h = tid & 1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 1; b < bpr; b += step) {
+        const float *xb = x + b * 32 + h * 8;
+        const float4 a0 = *reinterpret_cast<const float4 *>(xb);
+        const float4 a1 = *reinterpret_cast<const float4 *>(xb + 4);
+        const float4 a2 = *reinterpret_cast<const float4 *>(xb + 16);
+        const float4 a3 = *reinterpret_cast<const float4 *>(xb + 20);
+        const float xv[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                              a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+        float sx = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) sx += xv[k];
+        const int hf = b & 1;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = wbase + (size_t)rr * rstride + (size_t)(b >> 1) * BB;
+            const unsigned int hd = *reinterpret_cast<const unsigned int *>(blk);
+            unsigned int c[4];
+            rsl_ma_codes16<FMT>(blk, hf, h, c);
+            const float s = rsl_f16_bits_to_f32((unsigned short)(hd & 0xFFFFu));
+            const float bm = rsl_f16_bits_to_f32((unsigned short)(hd >> 16));
+            float dot = 0.0f;
+            if constexpr (FMT == RSL_GEN_MA8 || FMT == RSL_GEN_MA5) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        dot += rsl_u8_to_f32(c[i], k, 8388608.0f) * xv[i * 4 + k];
+                acc[r] += s * dot + bm * sx;
+            } else {
+                // Each code as 0.5 + q / 256 (one PRMT, rsl_b7_f32: codes below 128), so the dot
+                // is 0.5·Σx + Σqx / 256 and s·Σqx + b·Σx = 256s·dot + (b − 128s)·Σx — no FADD a
+                // weight for an integer float's bias; float rounding only. us at 9728x2560 /
+                // 2560x9728: MA4 37.0 / 36.0 -> 33.4 / 33.4, MA2 32.3 / 29.0 -> 31.6 / 28.1, MA3
+                // 33.9 / 31.4 -> 33.1 / 31.0. MA5 measured slower with it (39.2 -> 41.5 at
+                // 9728x2560) and MA8's codes pass 127.
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        dot = fmaf(rsl_b7_f32(c[i], k), xv[i * 4 + k], dot);
+                acc[r] += (256.0f * s) * dot + fmaf(-128.0f, s, bm) * sx;
+            }
+        }
+    }
+}
+
 template <int FMT, int R>
 __device__ __forceinline__ void rsl_gen_rows(const unsigned char *wbase, size_t rstride, int nrows,
                                              const float *x, int K, int tid, int nw, float (&acc)[R],
                                              const unsigned int *g3) {
-    if constexpr (RslGen<FMT>::QK == 32)
+    if constexpr (rsl_gen_ma(FMT))
+        rsl_gen_rows_ma<FMT, R>(wbase, rstride, nrows, x, K / 32, tid, 16 * nw, acc);
+    else if constexpr (RslGen<FMT>::QK == 32)
         rsl_gen_rows32<FMT, R>(wbase, rstride, nrows, x, K / 32, tid, 16 * nw, acc);
     else if constexpr (FMT == RSL_GEN_IQ4_XS)
         rsl_gen_rows_iq4xs<R>(wbase, rstride, nrows, x, K / 256, tid, 2 * nw, acc);
@@ -3969,12 +4110,61 @@ __device__ __forceinline__ void rsl_gen_rows_iq_w8(const unsigned char *wbase, s
     }
 }
 
+// The MA formats' W8A8 body: rsl_gen_rows_ma's map (two threads a 32-weight half, thread h
+// elements 8h..8h+7 and 16+8h..16+8h+7, its 16 codes as four words of bytes) over the int8
+// activations (one scale a 128: a half lies in one 128). Its 16 codes DP4A'd with the four
+// activation words, the bias through Σxq (four DP4As against 0x01010101, shared by the
+// rows): xs (s Σ q xq + b Σ xq), one fold a row. The codes are unsigned below 64 (signed
+// bytes as they are); MA8's pass 127, so its bytes are taken as q - 128 (XOR 0x80) with the
+// bias b + 128 s, as the raw GEMM does. The f32 body spends a PRMT + FFMA a weight (MA2 /
+// MA3 ran ~250 GB/s, instruction-bound). LOSSY: verdict matvec:gen_w8a8:<fmt>.
+template <int FMT, int R>
+__device__ __forceinline__ void rsl_gen_rows_ma_w8(const unsigned char *wbase, size_t rstride,
+                                                   int nrows, const signed char *xq,
+                                                   const float *xs, int bpr, int tid, int step,
+                                                   float (&acc)[R]) {
+    constexpr int BB = rsl_ma_bb(FMT);
+    const int h = tid & 1;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = tid >> 1; b < bpr; b += step) {
+        const int2 xa = *reinterpret_cast<const int2 *>(xq + b * 32 + h * 8);
+        const int2 xb = *reinterpret_cast<const int2 *>(xq + b * 32 + 16 + h * 8);
+        const float xsc = xs[b >> 2];
+        const int isum = __dp4a(0x01010101, xb.y,
+                                __dp4a(0x01010101, xb.x,
+                                       __dp4a(0x01010101, xa.y, __dp4a(0x01010101, xa.x, 0))));
+        const int hf = b & 1;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = r < nrows ? r : nrows - 1;
+            const unsigned char *blk = wbase + (size_t)rr * rstride + (size_t)(b >> 1) * BB;
+            const unsigned int hd = *reinterpret_cast<const unsigned int *>(blk);
+            unsigned int c[4];
+            rsl_ma_codes16<FMT>(blk, hf, h, c);
+            if constexpr (FMT == RSL_GEN_MA8) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) c[i] ^= 0x80808080u;
+            }
+            const int dot = __dp4a((int)c[3], xb.y,
+                                   __dp4a((int)c[2], xb.x,
+                                          __dp4a((int)c[1], xa.y, __dp4a((int)c[0], xa.x, 0))));
+            const float s = rsl_f16_bits_to_f32((unsigned short)(hd & 0xFFFFu));
+            float bm = rsl_f16_bits_to_f32((unsigned short)(hd >> 16));
+            if constexpr (FMT == RSL_GEN_MA8) bm = fmaf(128.0f, s, bm);
+            acc[r] = fmaf(xsc, fmaf(s, (float)dot, bm * (float)isum), acc[r]);
+        }
+    }
+}
+
 template <int FMT, int R, bool T8 = false>
 __device__ __forceinline__ void rsl_gen_rows_w8(const unsigned char *wbase, size_t rstride,
                                                 int nrows, const signed char *xq, const float *xs,
                                                 int K, int tid, int nw, float (&acc)[R],
                                                 const unsigned int *g3) {
-    if constexpr (FMT == RSL_GEN_Q3_K) {
+    if constexpr (rsl_gen_ma(FMT))
+        rsl_gen_rows_ma_w8<FMT, R>(wbase, rstride, nrows, xq, xs, K / 32, tid, 16 * nw, acc);
+    else if constexpr (FMT == RSL_GEN_Q3_K) {
         if constexpr (T8)
             rsl_gen_rows_q3k_w8_t8<R>(wbase, rstride, nrows, xq, xs, K / 256, tid, 4 * nw, acc);
         else
@@ -4063,7 +4253,7 @@ matvec_gen_w8_kernel(const unsigned char *w, const signed char *xq, const float 
     if constexpr (FMT == RSL_GEN_IQ3_S) rsl_iq3s_grid_stage_raw(g3, tid, 32 * nw);
     if constexpr (rsl_gen_w8only(FMT) && RslGenTab<FMT>::N > 1)
         rsl_gen_tab_stage<FMT>(g3, tid, 32 * nw);
-    const size_t rstride = (size_t)(K / 256) * RslGen<FMT>::BB;
+    const size_t rstride = (size_t)(K / RslGen<FMT>::QK) * RslGen<FMT>::BB;
     float acc[R];
     rsl_gen_rows_w8<FMT, R, T8>(w + (size_t)row0 * rstride, rstride, nrows, xq, xs, K, tid, nw,
                                 acc, g3);
@@ -4215,7 +4405,8 @@ static bool rsl_gen_w8(int fmt) {
         const char *e = std::getenv("RUSTLLAMA_QX_W8A8");
         ov = e ? (e[0] == '0' ? 0 : 1) : -1;
     }
-    if (fmt != RSL_GEN_Q2_K && fmt != RSL_GEN_Q3_K && fmt != RSL_GEN_IQ3_S && !rsl_gen_w8only(fmt))
+    if (fmt != RSL_GEN_Q2_K && fmt != RSL_GEN_Q3_K && fmt != RSL_GEN_IQ3_S && !rsl_gen_w8only(fmt) &&
+        !rsl_gen_ma(fmt))
         return false;
     return ov >= 0 ? ov == 1 : ((g_rsl_gen_w8_mask >> fmt) & 1u) != 0u;
 }
@@ -4320,7 +4511,8 @@ static bool rsl_gen_launch_fmt(rsl_cuda_stream *s, const unsigned char *w, const
         rsl_gen_w8_launch<FMT, false>(s, w, out, M, K, accum);
         return true;
     } else {
-    if constexpr (FMT == RSL_GEN_Q2_K || FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S) {
+    if constexpr (FMT == RSL_GEN_Q2_K || FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S ||
+                  rsl_gen_ma(FMT)) {
         if (rsl_gen_w8(FMT) && rsl_gen_w8_quant(s, x, K)) {
             if constexpr (FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_Q2_K) {
                 if (rsl_gen_w8_t8(FMT, K)) {
@@ -4354,7 +4546,8 @@ static bool rsl_gen_multi_fmt(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigne
         rsl_gen_w8_multi<FMT, 1>(s, p, grid, x, K, mix);
         return true;
     } else {
-    if constexpr (FMT == RSL_GEN_Q2_K || FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S) {
+    if constexpr (FMT == RSL_GEN_Q2_K || FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_IQ3_S ||
+                  rsl_gen_ma(FMT)) {
         if (rsl_gen_w8(FMT) && rsl_gen_w8_quant(s, x, K)) {
             if constexpr (FMT == RSL_GEN_Q3_K || FMT == RSL_GEN_Q2_K) {
                 if (rsl_gen_w8_t8(FMT, K)) {
@@ -4397,6 +4590,12 @@ static bool rsl_gen_multi_fmt(rsl_cuda_stream *s, const RslMmvqMulti &p, unsigne
     case RSL_GEN_IQ1_M: CALL(RSL_GEN_IQ1_M); break;                                        \
     case RSL_GEN_NVFP4G: CALL(RSL_GEN_NVFP4G); break;                                      \
     case RSL_GEN_MXFP4G: CALL(RSL_GEN_MXFP4G); break;                                      \
+    case RSL_GEN_MA2: CALL(RSL_GEN_MA2); break;                                            \
+    case RSL_GEN_MA3: CALL(RSL_GEN_MA3); break;                                            \
+    case RSL_GEN_MA4: CALL(RSL_GEN_MA4); break;                                            \
+    case RSL_GEN_MA5: CALL(RSL_GEN_MA5); break;                                            \
+    case RSL_GEN_MA6: CALL(RSL_GEN_MA6); break;                                            \
+    case RSL_GEN_MA8: CALL(RSL_GEN_MA8); break;                                            \
     default: CALL(RSL_GEN_Q2_K); break;                                                    \
     }
 // Launch where the kernels apply (true; *rc the launch check), else nothing (false).
@@ -12228,6 +12427,36 @@ __global__ void __launch_bounds__(16 * 32, 2) gemm_q8_0_w8a8_tc_64x128_kernel(
 // go to the lanes whose k16 operands they are (rsl_w8raw_s16_store). A k16 operand of lane t4
 // is elements 4 t4..4 t4 + 3 of the group, so its B (the activations) is two 4-byte loads, 16
 // bytes apart, where the k32 formats' is one 8-byte load.
+#ifndef RSL_WS_TFB
+#define RSL_WS_TFB 1 // the MA formats' bias term as a tf32 MMA in the WS kernel (see there)
+#endif
+#ifndef RSL_WS_TFB_POS
+#define RSL_WS_TFB_POS 1 // 1: RslWsTfb's table; 0 / 2: a round's start / end wherever it is on
+#endif
+// TFB per format and tile (BM 128: the 128 x 64 tile, to 64 tokens; 64 the wide one): 0 the
+// bias term in the fold, 1 the tf32 MMAs at the round's start, 2 at its end — where each
+// measured fastest (RTX 3070 Ti, 9728x2560 / 2560x9728 / 6144x2560 / 2560x4096 summed, us).
+// 128 x 64 tile at 40 + 64 tokens, fold -> TFB: MA2 464 -> 453, MA3 523 -> 499, MA4 525 ->
+// 502, MA5 612 -> 567, MA6 610 -> 579 (start; 589 at the end), MA8 717 -> 700. Wide tile at
+// 128 + 512 tokens: MA3 2194 -> 2177, MA5 2302 -> 2149 (start; 2195 at the end), MA6 2236 ->
+// 2131; MA2 2098 -> 2311, MA4 2145 -> 2260, MA8 2183 -> 2396 LOST — off there. TFB moves work
+// from the producers (the sums' loads, products and stores) to the tensor pipe (a round's 64
+// tf32 MMAs a block take as long as 64 of its 256 int8 ones): it wins where the producers'
+// decode bounds the kernel (the 128-row tile; the 3- / 5- / 6-bit formats in the wide one)
+// and loses where the consumers do (the wide tile's cheap 2- / 4- / 8-bit decodes).
+// `-DRSL_WS_TFB=0` turns it off everywhere, `-DRSL_WS_TFB_POS=0|2` pins where it is on to a
+// round's start / end.
+template <int FMT, int BM> struct RslWsTfb {
+    static constexpr int tab = !rsl_gen_ma(FMT) ? 0
+                               : BM == 128      ? (FMT == RSL_GEN_MA6 ? 1 : 2)
+                               : FMT == RSL_GEN_MA5 ? 1
+                               : (FMT == RSL_GEN_MA3 || FMT == RSL_GEN_MA6) ? 2
+                                                                            : 0;
+    static constexpr int v = !RSL_WS_TFB || !tab ? 0
+                             : RSL_WS_TFB_POS == 0 ? 1
+                             : RSL_WS_TFB_POS == 2 ? 2
+                                                   : tab;
+};
 template <int FMT> struct RslW8Raw {
     static constexpr bool MM2 = FMT == RSL_GEN_Q2_K; // its per-16 minimums: a second MMA
     static constexpr bool K5 = FMT == RSL_W8_Q5K;
@@ -12235,8 +12464,19 @@ template <int FMT> struct RslW8Raw {
     static constexpr bool S16 = FMT == RSL_W8_Q6K || FMT == RSL_GEN_IQ2_XS ||
                                 FMT == RSL_GEN_IQ2_S || FMT == RSL_GEN_IQ1_M;
     static constexpr bool Q80 = FMT == RSL_W8_Q80;
+    // MA2..MA8: a 32-weight half of a 64-weight MLX affine block is the item (QK 32, BB half
+    // the block's bytes); rsl_w8raw_load reads its words from the block that holds it.
+    static constexpr bool MA = rsl_gen_ma(FMT);
+    // MA1: in the warp-specialized kernel a K-tile half's two sub-blocks are one block's two
+    // halves, so their bias terms (b * the half's activation sum) share b: the producers sum
+    // the two and the consumers fold once a block, not once a half. 9728x2560 / 2560x9728,
+    // us, before -> after: MA2 at 128 tokens 157.3 / 172.8 -> 151.2 / 166.1, at 512 528 / 554
+    // -> 495 / 534; MA6 175.1 / 197.6 -> 167.7 / 186.1, 543 / 575 -> 529 / 554; MA8 180.6 /
+    // 190.9 -> 166.1 / 184.9, 554 / 565 -> 523 / 533. Not MA4: 160.7 / 171.6 -> 163.8 / 178.0
+    // at 128 tokens (codegen; its 512-token time unchanged).
+    static constexpr bool MA1 = MA && FMT != RSL_GEN_MA4;
     static constexpr bool SPLIT = FMT == RSL_GEN_Q3_K || MM2 || K5 || S16;
-    static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5;
+    static constexpr bool AFF = FMT == RSL_GEN_Q4_1 || FMT == RSL_GEN_Q5_1 || K5 || MA;
     static constexpr bool G3 = FMT == RSL_GEN_IQ3_S; // reads the IQ3_S grid (shared memory)
     // The IQ formats but IQ3_S: the decoders' tables (RslGenTab, shared memory)
     static constexpr bool GT = FMT == RSL_GEN_IQ2_XXS || FMT == RSL_GEN_IQ3_XXS ||
@@ -12259,8 +12499,15 @@ template <int FMT> struct RslW8Raw {
                               : FMT == RSL_GEN_Q5_0 ? 22
                               : FMT == RSL_GEN_Q4_1 ? 20
                               : FMT == RSL_GEN_MXFP4G ? 17
+                              : MA                  ? rsl_ma_bb(FMT) / 2
                                                     : 18;
-    static constexpr int NW = FMT == RSL_W8_Q6K ? 11
+    // MA: the header word, then the half's planes — MA2 / MA3 the four 2-bit words (both
+    // halves' bits) and MA3 its bit word; MA4 / MA5 / MA6 the half's four nibble words, MA5 its
+    // bit word, MA6 the four 2-bit words; MA8 the half's eight code words.
+    static constexpr int NW = MA ? ((FMT == RSL_GEN_MA6 || FMT == RSL_GEN_MA8) ? 9
+                                    : (FMT == RSL_GEN_MA3 || FMT == RSL_GEN_MA5) ? 6
+                                                                                 : 5)
+                              : FMT == RSL_W8_Q6K ? 11
                               : FMT == RSL_GEN_IQ2_XS ? 6
                               : FMT == RSL_GEN_IQ2_S ? 12
                               : FMT == RSL_GEN_IQ1_M ? 8
@@ -12279,10 +12526,10 @@ __host__ __device__ constexpr bool rsl_w8raw_fmt(int f) {
            f == RSL_GEN_Q3_K || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ3_S ||
            f == RSL_GEN_Q2_K || f == RSL_GEN_IQ2_XXS || f == RSL_GEN_IQ3_XXS || f == RSL_GEN_IQ1_S ||
            f == RSL_GEN_IQ2_XS || f == RSL_GEN_IQ2_S || f == RSL_GEN_IQ1_M ||
-           f == RSL_GEN_MXFP4G;
+           f == RSL_GEN_MXFP4G || rsl_gen_ma(f);
 }
 __host__ __device__ constexpr bool rsl_w8raw_aff(int f) {
-    return f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_1;
+    return f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_1 || rsl_gen_ma(f);
 }
 // The K a format's GEMM takes: whole 128-weight chunks, an even count of 32-weight blocks a
 // row (every row word-aligned), and for Q3_K's and IQ3_S's 110-byte super-blocks an even
@@ -12300,7 +12547,7 @@ __host__ __device__ constexpr int rsl_w8raw_kmod(int f) {
 // also a multiple of 256 (rsl_gemm_int8_raw). Gemma 3 1B's d_model 1152, Qwen2.5-0.5B's 896.
 __host__ __device__ constexpr int rsl_w8raw_kmod_ws(int f) {
     return (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 || f == RSL_GEN_Q5_1 ||
-            f == RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G || f == RSL_W8_Q80)
+            f == RSL_GEN_IQ4_NL || f == RSL_GEN_MXFP4G || f == RSL_W8_Q80 || rsl_gen_ma(f))
                ? 128
                : rsl_w8raw_kmod(f);
 }
@@ -12352,13 +12599,18 @@ __host__ __device__ constexpr int rsl_w8raw_kmod_ws(int f) {
 // first MMAs (DPFC): 179.6 -> 167.9, CLA 175.8. NOT: four fragments (spills, 96-152 bytes:
 // Q4_1 249 -> 288), the others at three (Q4_0 188.3 -> 213.5), Q3_K / IQ3_S anywhere (the
 // 2560x4096 K-splits +15%: few steps, the first's wait exposed), IQ4_XS past one, Q5_K.
+// The MLX affine MA formats (64-weight blocks taken as two 32-weight halves), us at 9728x2560 /
+// 2560x9728, own loads -> CLA: one fragment MA2 44.5 / 47.8 -> 36.3 / 38.6, MA4 61.8 / 63.2 ->
+// 42.7 / 44.7, MA5 63.9 / 67.3 -> 48.2 / 51.1, MA8 82.4 / 91.4 -> 73.7 / 71.7; two MA4 63.9 /
+// 64.8 -> 56.1 / 56.9, MA6 67.1 / 76.7 -> 68.0 / 70.2 — not MA8 at two, 85.1 / 94.8 -> 99.6 /
+// 93.7.
 __host__ __device__ constexpr bool rsl_w8raw_cl(int f, int cf) {
     return cf == 1   ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
                       f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_IQ4_XS ||
-                      f == RSL_GEN_Q2_K || f == RSL_W8_Q80)
+                      f == RSL_GEN_Q2_K || f == RSL_W8_Q80 || rsl_gen_ma(f))
            : cf == 2 ? (f == RSL_GEN_Q4_0 || f == RSL_GEN_Q4_1 || f == RSL_GEN_Q5_0 ||
                         f == RSL_GEN_Q5_1 || f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K ||
-                        f == RSL_W8_Q80)
+                        f == RSL_W8_Q80 || (rsl_gen_ma(f) && f != RSL_GEN_MA8))
            : cf == 3 ? (f == RSL_GEN_IQ4_NL || f == RSL_GEN_Q2_K)
                      : false;
 }
@@ -12401,11 +12653,44 @@ template <bool S16> __device__ __forceinline__ int2 rsl_ldb(const signed char *p
     return *reinterpret_cast<const int2 *>(p);
 }
 __device__ __forceinline__ int rsl_ldx_s(const int *p) { return *p; }
+// x rounded to tf32 (nearest, ties away), as the bits an MMA's tf32 operand reads (sm_80+).
+__device__ __forceinline__ unsigned int rsl_tf32(float x) {
+    unsigned int r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(x));
+#else
+    r = __float_as_uint(x);
+#endif
+    return r;
+}
 // The words of 32-weight (sub-)block `blk` of a row (`rw`: the row's first byte).
 template <int FMT>
 __device__ __forceinline__ void rsl_w8raw_load(const unsigned char *rw, int blk,
                                                unsigned int (&v)[RslW8Raw<FMT>::NW]) {
-    if constexpr (FMT == RSL_GEN_IQ2_XS) {
+    if constexpr (RslW8Raw<FMT>::MA) {
+        // Half hf = blk & 1 of 64-weight block blk >> 1 (every block on a word): its header
+        // word and its planes' words (RslW8Raw::NW).
+        const int hf = blk & 1;
+        const unsigned int *a =
+            reinterpret_cast<const unsigned int *>(rw + (size_t)(blk >> 1) * rsl_ma_bb(FMT));
+        v[0] = rsl_ldw(a);
+        if constexpr (FMT == RSL_GEN_MA8) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[1 + i] = rsl_ldw(a + (1 + 8 * hf + i));
+        } else if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[1 + i] = rsl_ldw(a + (1 + i));
+            if constexpr (FMT == RSL_GEN_MA3) v[5] = rsl_ldw(a + (5 + hf));
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[1 + i] = rsl_ldw(a + (1 + 4 * hf + i));
+            if constexpr (FMT == RSL_GEN_MA5) v[5] = rsl_ldw(a + (9 + hf));
+            if constexpr (FMT == RSL_GEN_MA6) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[5 + i] = rsl_ldw(a + (9 + i));
+            }
+        }
+    } else if constexpr (FMT == RSL_GEN_IQ2_XS) {
         // `blk` = chunk * 4 + entry p, chunk c half n = c & 1 of super-block c >> 1, from the
         // word at or before it (2 bytes before an odd one): d's word, the words of entry p's
         // u16 in each of sub-blocks 4n..4n+3 (2 + 8 (4n + jj) + 2p: one word every 8 bytes, the
@@ -12791,6 +13076,28 @@ __device__ __forceinline__ float rsl_w8raw_decode(const unsigned int (&v)[RslW8R
             }
         }
         return -rsl_f16_bits_to_f32((unsigned short)db);
+    } else if constexpr (RslW8Raw<FMT>::MA) {
+        // The half's codes as unsigned bytes (MA8: q - 128, its +128 s in rsl_w8raw_min);
+        // returns s. Word m holds elements 4m..4m+3 of the half: a 2-bit plane's word m & 3 at
+        // shift 4 * half + 2 * (m >> 2), a bit word's nibble m, a nibble word's (Q4_1 order).
+        const int hf = blk & 1;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            unsigned int w;
+            if constexpr (FMT == RSL_GEN_MA8) {
+                w = v[1 + m] ^ 0x80808080u;
+            } else if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+                w = (v[1 + (m & 3)] >> (4 * hf + 2 * (m >> 2))) & 0x03030303u;
+                if constexpr (FMT == RSL_GEN_MA3) w |= rsl_ma_spread4(v[5] >> (4 * m)) << 2;
+            } else {
+                w = (m < 4 ? v[1 + m] : (v[1 + m - 4] >> 4)) & 0x0F0F0F0Fu;
+                if constexpr (FMT == RSL_GEN_MA5) w |= rsl_ma_spread4(v[5] >> (4 * m)) << 4;
+                if constexpr (FMT == RSL_GEN_MA6)
+                    w |= ((v[5 + (m & 3)] >> (4 * hf + 2 * (m >> 2))) & 0x03030303u) << 4;
+            }
+            a[m] = w;
+        }
+        return rsl_f16_bits_to_f32((unsigned short)(v[0] & 0xFFFFu));
     } else if constexpr (RslW8Raw<FMT>::AFF) {
         // { d, m, [qh,] qs[16] } — 20 / 24 bytes, so every block starts on a word.
         constexpr int Q0 = FMT == RSL_GEN_Q5_1 ? 2 : 1;
@@ -12870,6 +13177,9 @@ __device__ __forceinline__ float rsl_w8raw_min(const unsigned int (&v)[RslW8Raw<
         return -rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16)) * (float)m;
     }
     if constexpr (RslW8Raw<FMT>::MM2) return -rsl_f16_bits_to_f32((unsigned short)(v[4] >> 16));
+    if constexpr (FMT == RSL_GEN_MA8) // its int8 is q - 128: b + 128 s
+        return fmaf(128.0f, rsl_f16_bits_to_f32((unsigned short)(v[0] & 0xFFFFu)),
+                    rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16)));
     return rsl_f16_bits_to_f32((unsigned short)(v[0] >> 16));
 }
 // MM2 (Q2_K): the minimums (0..15) of the four 16-weight groups octet `blk & 3` of a chunk
@@ -15111,6 +15421,16 @@ template <int I, int N, typename F> __device__ __forceinline__ void rsl_static_f
     }
 }
 
+// TFB (MA2..MA8 in the warp-specialized kernel): an MLX affine block's bias term, b * the sum
+// over its 64 weights of the activations, is a rank-1 product a block — rows' b times tokens'
+// xs0 S0 + xs1 S1 (S the halves' int8 code sums) — so a round's two blocks are ONE tf32 MMA a
+// fragment pair (m16n8k4: k = block 0 hi, lo, block 1 hi, lo; the activation term split into
+// two tf32 so the pair carries ~22 bits; b an f16, exact in tf32; MA8's b + 128 s split the same
+// way in the four extra k of an m16n8k8), accumulated straight into the fold's registers. It
+// was an FFMA per output a block (and its operands' loads) in every consumer, and the producers
+// loaded the sums and scales with plain loads to store the products; now the sums come into the
+// stage by cp.async as the scales do. Float rounding only (fair W8A8 error unchanged, ~2e-7).
+// Per format and tile where it measured faster: RslWsTfb (before RslW8Raw, with the timings).
 constexpr int RSL_W8_NST = 3;
 constexpr int RSL_W8_W = 4 * 128 * 32;   // weights [sub 4][row 128][32 B]
 constexpr int RSL_W8_B = 4 * 64 * 32;    // activations [sub 4][token 64][32 B]
@@ -15118,7 +15438,8 @@ constexpr int RSL_W8_X = 2 * 64 * 2 * 4; // act scales [K-tile 2][token 64][2]
 constexpr int RSL_W8_H = 128 * 4 * 2;    // weight scales, f16 as staged [row][4]
 constexpr int RSL_W8_D = 128 * 4 * 4;    // weight scales, float [row][4]
 constexpr int RSL_W8_M = 128 * 4 * 4;    // AFF raw formats: block minimums, float [row][4]
-// (AFF raw formats: RSL_W8_H holds xs * the activation sum, float [K-tile 2][token 64][2].)
+// (AFF raw formats: RSL_W8_H holds xs * the activation sum, float [K-tile 2][token 64][2];
+// TFB: the activation code sums, int, same layout.)
 constexpr int RSL_W8_STAGE = RSL_W8_W + RSL_W8_B + RSL_W8_X + RSL_W8_H + RSL_W8_D + RSL_W8_M;
 constexpr int RSL_W8_SMEM = RSL_W8_NST * RSL_W8_STAGE + 16;
 // The stage of the BM-row x (8192 / BM)-token tile (BM 128: RSL_W8_STAGE; BM 64, the raw
@@ -15173,6 +15494,9 @@ __global__ void __launch_bounds__(12 * 32, 1)
     // IQ2_XXS / IQ3_XXS / IQ1_S: their tables likewise (IQ1_S's 8 KB keeps the block within
     // sm_86's 99 KB: 92176 + 8192).
     constexpr int FF = FMT >= 0 ? FMT : 0;
+    // TFB (the MA formats' bias term as tf32 MMAs, below): 0 off, 1 at a round's start, 2 at
+    // its end — one decision for the producers (what they stage) and the consumers.
+    constexpr int TFBV = RslWsTfb<FF, BM>::v;
     __shared__ unsigned int
         G3s[RslW8Raw<FF>::G3 ? 512 : RslW8Raw<FF>::GT ? RslGenTab<FF>::N : 1];
     if constexpr (RslW8Raw<FF>::G3)
@@ -15288,6 +15612,13 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                         xs + (size_t)min(tokBase + tok, N - 1) * spr + r * 4 +
                                             tl * 2,
                                         8, rsl_ws_padz(tokBase + tok, N, 8));
+                // TFB: the same tokens' per-32 activation code sums, int, into the f16
+                // weight-scale space (unused by the raw formats), laid out as the act scales.
+                if constexpr (RAW && TFBV)
+                    __pipeline_memcpy_async(buf + LW + LB + LX + (tl * BN + tok) * 8,
+                                            xsum + (size_t)min(tokBase + tok, N - 1) * spr +
+                                                r * 4 + tl * 2,
+                                            8, rsl_ws_padz(tokBase + tok, N, 8));
             }
             // Weight scales: the row's 4 f16 of this round (8 bytes), 1 per thread.
             if (!RAW && pt < BM)
@@ -15297,10 +15628,11 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                         8);
             __pipeline_commit();
             if constexpr (RAW) {
-                // AFF: this thread's two activation sums, scaled (loads out before the decode).
-                float2 xsv[BN / 64];
-                int2 xmv[BN / 64];
-                if constexpr (RW::AFF) {
+                // AFF (not TFB): this thread's two activation sums, scaled (loads out before the
+                // decode).
+                [[maybe_unused]] float2 xsv[BN / 64];
+                [[maybe_unused]] int2 xmv[BN / 64];
+                if constexpr (RW::AFF && !TFBV) {
 #pragma unroll
                     for (int j = 0; j < BN / 64; ++j) {
                         const int e = pt + 128 * j, xtl = e / BN, xtok = e % BN;
@@ -15373,13 +15705,19 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                 make_uint4(a0[2 * t], a1[2 * t], a0[2 * t + 1], a1[2 * t + 1]);
                     }
                 }
-                if constexpr (RW::AFF) {
+                if constexpr (RW::AFF && !TFBV) {
 #pragma unroll
                     for (int j = 0; j < BN / 64; ++j) {
                         const int e = pt + 128 * j, xtl = e / BN, xtok = e % BN;
+                        // MA1: the K-tile half's two sub-blocks are one 64-weight block's halves,
+                        // one bias: their two terms summed here, the consumers adding it once.
                         *reinterpret_cast<float2 *>(buf + LW + LB + LX +
                                                     ((xtl * BN + xtok) * 2) * 4) =
-                            make_float2(xsv[j].x * (float)xmv[j].x, xsv[j].y * (float)xmv[j].y);
+                            RW::MA1 ? make_float2(fmaf(xsv[j].y, (float)xmv[j].y,
+                                                      xsv[j].x * (float)xmv[j].x),
+                                                 0.0f)
+                                   : make_float2(xsv[j].x * (float)xmv[j].x,
+                                                 xsv[j].y * (float)xmv[j].y);
                     }
                 }
                 // ...and the next round's words go out.
@@ -15428,6 +15766,10 @@ __global__ void __launch_bounds__(12 * 32, 1)
             const float *dws =
                 reinterpret_cast<const float *>(buf + LW + LB + LX + LH);
             constexpr bool AFF = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::AFF;
+            // MA1: the bias term once a 64-weight block (sub 0 carries both halves' sums).
+            constexpr bool MA1 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MA1;
+            // TFB: the bias term as the round's tf32 MMAs instead (tfb_round, below).
+            constexpr bool AFFF = AFF && !TFBV; // the bias term in the fold
             // MM2 (Q2_K): the second MMA a sub-block — A the rows' 16-weight group minimums
             // (the producers' [row][half] words), folded with -dmin (dmn, as AFF's minimums).
             constexpr bool MM2 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::MM2;
@@ -15436,6 +15778,58 @@ __global__ void __launch_bounds__(12 * 32, 1)
             constexpr bool S16 = FMT >= 0 && RslW8Raw<(FMT >= 0 ? FMT : 0)>::S16;
             const float *xfx = reinterpret_cast<const float *>(buf + LW + LB + LX);
             const float *dmn = dws + LD / 4;
+            // TFB: the round's two blocks' bias terms. k = t4 of the tf32 MMA is block t4 >> 1
+            // (the K-tile), the activation term's hi (t4 even) or lo part; its A the rows' b
+            // (dmn, the producers' rsl_w8raw_min of the block's halves — both the same). At the
+            // round's start or its end (RslWsTfb).
+            [[maybe_unused]] auto tfb_round = [&]() {
+                constexpr bool K8 = FMT == RSL_GEN_MA8; // b + 128 s: its lo part in k 4..7
+                const int blk = t4 >> 1;
+                const int *xsm = reinterpret_cast<const int *>(xfx);
+                unsigned int bx[CF];
+                [[maybe_unused]] unsigned int bh[CF];
+#pragma unroll
+                for (int cf = 0; cf < CF; ++cf) {
+                    const int o = (blk * BN + wtok0 + cf * 8 + gid) * 2;
+                    const float2 xv = *reinterpret_cast<const float2 *>(xsx + o);
+                    const int2 sv = *reinterpret_cast<const int2 *>(xsm + o);
+                    const float xf = fmaf(xv.y, (float)sv.y, xv.x * (float)sv.x);
+                    const unsigned int h = rsl_tf32(xf);
+                    bh[cf] = h;
+                    bx[cf] = (t4 & 1) ? rsl_tf32(xf - __uint_as_float(h)) : h;
+                }
+#pragma unroll
+                for (int rf = 0; rf < RF; ++rf) {
+                    const int rr = frow(rf) + gid;
+                    const float b0 = dmn[rr * 4 + blk * 2], b1 = dmn[(rr + 8) * 4 + blk * 2];
+                    if constexpr (K8) {
+                        // k 4 + t4: (b's lo, the activation term's hi) at even t4, else 0
+                        const unsigned int h0 = rsl_tf32(b0), h1 = rsl_tf32(b1);
+                        const unsigned int l0 = (t4 & 1) ? 0u : rsl_tf32(b0 - __uint_as_float(h0));
+                        const unsigned int l1 = (t4 & 1) ? 0u : rsl_tf32(b1 - __uint_as_float(h1));
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                                : "+f"(cacc[rf][cf][0]), "+f"(cacc[rf][cf][1]),
+                                  "+f"(cacc[rf][cf][2]), "+f"(cacc[rf][cf][3])
+                                : "r"(h0), "r"(h1), "r"(l0), "r"(l1), "r"(bx[cf]), "r"(bh[cf]));
+                    } else {
+                        // an f16 b: exact in tf32
+                        const unsigned int a0 = __float_as_uint(b0), a1 = __float_as_uint(b1);
+#pragma unroll
+                        for (int cf = 0; cf < CF; ++cf)
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k4.row.col.f32.tf32.tf32.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                                : "+f"(cacc[rf][cf][0]), "+f"(cacc[rf][cf][1]),
+                                  "+f"(cacc[rf][cf][2]), "+f"(cacc[rf][cf][3])
+                                : "r"(a0), "r"(a1), "r"(bx[cf]));
+                    }
+                }
+            };
+            if constexpr (TFBV == 1) tfb_round();
             [[maybe_unused]] unsigned int mwr[RF][2];
             if constexpr (MM2) {
                 const unsigned int *mwd = reinterpret_cast<const unsigned int *>(buf + LW + LB + LX);
@@ -15461,7 +15855,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
                     xs4[cf] = *reinterpret_cast<const float4 *>(xsx + (tl * BN + wtok0 + cf * 8 + t4 * 2) * 2);
                 float2 mg[RF][2];
                 float4 xf4[CF];
-                if (AFF || MM2 || S16) {
+                if (AFFF || MM2 || S16) {
 #pragma unroll
                     for (int rf = 0; rf < RF; ++rf) {
                         const int rr = frow(rf) + gid;
@@ -15469,7 +15863,7 @@ __global__ void __launch_bounds__(12 * 32, 1)
                         mg[rf][1] = *reinterpret_cast<const float2 *>(dmn + (rr + 8) * 4 + tl * 2);
                     }
                 }
-                if (AFF) {
+                if (AFFF) {
 #pragma unroll
                     for (int cf = 0; cf < CF; ++cf)
                         xf4[cf] = *reinterpret_cast<const float4 *>(
@@ -15573,17 +15967,20 @@ __global__ void __launch_bounds__(12 * 32, 1)
                                     const float mn_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
                                     cacc[rf][cf][e] += xscl_t * mn_g * (float)d2[rf][cf][e];
                                 }
-                                if constexpr (AFF) {
-                                    const float mw_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
-                                    const float xf_t = tsel ? (sub ? xf4[cf].w : xf4[cf].z)
-                                                            : (sub ? xf4[cf].y : xf4[cf].x);
-                                    cacc[rf][cf][e] += xf_t * mw_g;
+                                if constexpr (AFFF) {
+                                    if (!MA1 || sub == 0) {
+                                        const float mw_g = sub ? mg[rf][gsel].y : mg[rf][gsel].x;
+                                        const float xf_t = tsel ? (sub ? xf4[cf].w : xf4[cf].z)
+                                                                : (sub ? xf4[cf].y : xf4[cf].x);
+                                        cacc[rf][cf][e] += xf_t * mw_g;
+                                    }
                                 }
                             }
                         });
                     });
                 }
             }
+            if constexpr (TFBV == 2) tfb_round();
             if (i + NST < nrr) rsl_bar_arrive(1 + NST + st, NT);
             st = st + 1 == NST ? 0 : st + 1;
         }
@@ -16086,7 +16483,8 @@ static bool rsl_gemm_raw_on() {
     return on != 0;
 }
 // fmt: RSL_GEN_* (Q4_0 0, Q4_1 1, Q5_0 2, Q5_1 3, IQ4_NL 4, IQ4_XS 5, Q3_K 6, Q2_K 7, IQ3_S 8,
-// IQ3_XXS 9, IQ2_XXS 10, IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-39 MXFP4 16). 0 =
+// IQ3_XXS 9, IQ2_XXS 10, IQ2_XS 11, IQ2_S 12, IQ1_S 13, IQ1_M 14, type-39 MXFP4 16, the MLX affine MA2 17, MA3 18,
+// MA4 19, MA5 20, MA6 21, MA8 22). 0 =
 // done, 1 = not handled
 // here (pre-sm_80, K not a multiple of rsl_w8raw_kmod, another format, RUSTLLAMA_GEMM_RAW=0:
 // the caller's batched matvec),
@@ -16122,6 +16520,12 @@ extern "C" int rsl_cuda_gemm_raw_w8a8(rsl_cuda_stream *s, int fmt, const void *w
     case RSL_GEN_IQ2_S: rc = rsl_gemm_int8_raw<RSL_GEN_IQ2_S>(s, w, out, M, K, N); break;
     case RSL_GEN_IQ1_M: rc = rsl_gemm_int8_raw<RSL_GEN_IQ1_M>(s, w, out, M, K, N); break;
     case RSL_GEN_MXFP4G: rc = rsl_gemm_int8_raw<RSL_GEN_MXFP4G>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA2: rc = rsl_gemm_int8_raw<RSL_GEN_MA2>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA3: rc = rsl_gemm_int8_raw<RSL_GEN_MA3>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA4: rc = rsl_gemm_int8_raw<RSL_GEN_MA4>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA5: rc = rsl_gemm_int8_raw<RSL_GEN_MA5>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA6: rc = rsl_gemm_int8_raw<RSL_GEN_MA6>(s, w, out, M, K, N); break;
+    case RSL_GEN_MA8: rc = rsl_gemm_int8_raw<RSL_GEN_MA8>(s, w, out, M, K, N); break;
     default: rc = rsl_gemm_int8_raw<RSL_GEN_IQ4_XS>(s, w, out, M, K, N); break;
     }
     if (rc != 0) return 1;
@@ -16286,6 +16690,12 @@ extern "C" int rsl_cuda_gemm_raw_swiglu(rsl_cuda_stream *s, int fmt, const void 
     case RSL_GEN_IQ2_S: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_IQ2_S>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     case RSL_GEN_IQ1_M: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_IQ1_M>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     case RSL_GEN_MXFP4G: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MXFP4G>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA2: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA2>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA3: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA3>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA4: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA4>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA5: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA5>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA6: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA6>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
+    case RSL_GEN_MA8: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_MA8>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     default: rc = rsl_gemm_raw_swiglu_t<RSL_GEN_IQ4_XS>(s, wg, wu, act, M, K, N, qo, qs, qsum); break;
     }
     if (rc != 0) return 1;
@@ -17482,6 +17892,41 @@ __device__ __forceinline__ float mxfp4g_row_dot(const unsigned char *row, const 
     return acc;
 }
 
+// MLX affine MA2..MA8 (RSL_GEN_MA*): 64-weight blocks { f16 s, f16 b, code planes }, w = s q + b
+// (the layouts at RSL_GEN_MA2). The generic family's fallback where its kernels do not apply
+// (a misaligned weight or activation). K % 64 == 0.
+template <int FMT>
+__device__ __forceinline__ unsigned int rsl_ma_code(const unsigned char *blk, int i) {
+    if constexpr (FMT == RSL_GEN_MA8) return blk[4 + i];
+    unsigned int q;
+    if constexpr (FMT == RSL_GEN_MA2 || FMT == RSL_GEN_MA3) {
+        q = (blk[4 + (i & 15)] >> (2 * (i >> 4))) & 3u;
+        if constexpr (FMT == RSL_GEN_MA3) q |= ((blk[20 + (i >> 3)] >> (i & 7)) & 1u) << 2;
+    } else {
+        const unsigned int by = blk[4 + 16 * (i >> 5) + (i & 15)];
+        q = (i & 16) ? (by >> 4) : (by & 15u);
+        if constexpr (FMT == RSL_GEN_MA5) q |= ((blk[36 + (i >> 3)] >> (i & 7)) & 1u) << 4;
+        if constexpr (FMT == RSL_GEN_MA6) q |= ((blk[36 + (i & 15)] >> (2 * (i >> 4))) & 3u) << 4;
+    }
+    return q;
+}
+template <int FMT>
+__device__ __forceinline__ float ma_row_dot(const unsigned char *row, const float *x, int bpr) {
+    float acc = 0.0f;
+    for (int b = 0; b < bpr; ++b) {
+        const unsigned char *blk = row + (size_t)b * rsl_ma_bb(FMT);
+        const float *xb = x + b * 64;
+        float dot = 0.0f, sx = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            dot += (float)rsl_ma_code<FMT>(blk, i) * xb[i];
+            sx += xb[i];
+        }
+        acc += rsl_f16_bits_to_f32((unsigned short)(blk[0] | (blk[1] << 8))) * dot +
+               rsl_f16_bits_to_f32((unsigned short)(blk[2] | (blk[3] << 8))) * sx;
+    }
+    return acc;
+}
+
 // MXFP6: 25 B / 32 wts. { qs:[u8;24] LE bitstream of 32 six-bit E3M2 codes,
 // scale:e8m0 (byte 24) }. Element j occupies bits [6j, 6j+6); a 6-bit code
 // can straddle a byte boundary, so read a 16-bit window
@@ -17614,6 +18059,18 @@ RSL_PACKED_MATVEC(matvec_nvfp4g_rowdot,     nvfp4g_row_dot,   64,  36,  64)
 RSL_GEN_PUBLIC(matvec_nvfp4g_packed_f32, matvec_nvfp4g_rowdot, RSL_GEN_NVFP4G)
 RSL_PACKED_MATVEC(matvec_mxfp4g_rowdot,     mxfp4g_row_dot,   32,  17,  32)
 RSL_GEN_PUBLIC(matvec_mxfp4g_packed_f32, matvec_mxfp4g_rowdot, RSL_GEN_MXFP4G)
+RSL_PACKED_MATVEC(matvec_ma2_rowdot,   ma_row_dot<RSL_GEN_MA2>,  64,  20,  64)
+RSL_GEN_PUBLIC(matvec_ma2_packed_f32, matvec_ma2_rowdot, RSL_GEN_MA2)
+RSL_PACKED_MATVEC(matvec_ma3_rowdot,   ma_row_dot<RSL_GEN_MA3>,  64,  28,  64)
+RSL_GEN_PUBLIC(matvec_ma3_packed_f32, matvec_ma3_rowdot, RSL_GEN_MA3)
+RSL_PACKED_MATVEC(matvec_ma4_rowdot,   ma_row_dot<RSL_GEN_MA4>,  64,  36,  64)
+RSL_GEN_PUBLIC(matvec_ma4_packed_f32, matvec_ma4_rowdot, RSL_GEN_MA4)
+RSL_PACKED_MATVEC(matvec_ma5_rowdot,   ma_row_dot<RSL_GEN_MA5>,  64,  44,  64)
+RSL_GEN_PUBLIC(matvec_ma5_packed_f32, matvec_ma5_rowdot, RSL_GEN_MA5)
+RSL_PACKED_MATVEC(matvec_ma6_rowdot,   ma_row_dot<RSL_GEN_MA6>,  64,  52,  64)
+RSL_GEN_PUBLIC(matvec_ma6_packed_f32, matvec_ma6_rowdot, RSL_GEN_MA6)
+RSL_PACKED_MATVEC(matvec_ma8_rowdot,   ma_row_dot<RSL_GEN_MA8>,  64,  68,  64)
+RSL_GEN_PUBLIC(matvec_ma8_packed_f32, matvec_ma8_rowdot, RSL_GEN_MA8)
 RSL_PACKED_MATVEC(matvec_nvfp4_packed_f32,  nvfp4_row_dot,   16,   9,  16)
 RSL_PACKED_MATVEC(matvec_mxfp4_packed_f32,  mxfp4_row_dot,   32,  17,  32)
 RSL_PACKED_MATVEC(matvec_mxfp6_packed_f32,  mxfp6_row_dot,   32,  25,  32)
@@ -17838,6 +18295,26 @@ __device__ __forceinline__ float q4_0_row_dot_warp(const unsigned char *row,
     return acc;
 }
 
+// One warp's partial dot of an MLX affine MA2..MA8 row (64-weight blocks, w = s q + b):
+// lane l takes weights l and l + 32 of every block, its bias term b (x_l + x_{l+32}).
+// The MoE step's expert form (not the MMVQ layout: no MA MoE model fits this box to tune
+// one in-model); graded by `step:moe`.
+template <int FMT>
+__device__ __forceinline__ float ma_row_dot_warp(const unsigned char *row, const float *x,
+                                                 int bpr, int lane) {
+    float acc = 0.0f;
+    for (int b = 0; b < bpr; ++b) {
+        const unsigned char *blk = row + (size_t)b * rsl_ma_bb(FMT);
+        const float s = rsl_f16_bits_to_f32((unsigned short)(blk[0] | (blk[1] << 8)));
+        const float bb = rsl_f16_bits_to_f32((unsigned short)(blk[2] | (blk[3] << 8)));
+        const float x0 = x[b * 64 + lane], x1 = x[b * 64 + 32 + lane];
+        acc += s * ((float)rsl_ma_code<FMT>(blk, lane) * x0 +
+                    (float)rsl_ma_code<FMT>(blk, lane + 32) * x1) +
+               bb * (x0 + x1);
+    }
+    return acc;
+}
+
 // Kind codes of the MoE step kernels (mirrored by `MoeStepKind` in lib.rs).
 template <int KIND> struct rsl_moe_kind;
 template <> struct rsl_moe_kind<0> { // Q4_K
@@ -17870,11 +18347,25 @@ template <> struct rsl_moe_kind<4> { // Q4_0
         return q4_0_row_dot_warp(r, x, bpr, l);
     }
 };
+// 5..10: MA2, MA3, MA4, MA5, MA6, MA8 (the generic family's order).
+template <int FMT> struct rsl_moe_kind_ma {
+    static constexpr int BPB = rsl_ma_bb(FMT), EPB = 64;
+    __device__ static float dot(const unsigned char *r, const float *x, int bpr, int l) {
+        return ma_row_dot_warp<FMT>(r, x, bpr, l);
+    }
+};
+template <> struct rsl_moe_kind<5> : rsl_moe_kind_ma<RSL_GEN_MA2> {};
+template <> struct rsl_moe_kind<6> : rsl_moe_kind_ma<RSL_GEN_MA3> {};
+template <> struct rsl_moe_kind<7> : rsl_moe_kind_ma<RSL_GEN_MA4> {};
+template <> struct rsl_moe_kind<8> : rsl_moe_kind_ma<RSL_GEN_MA5> {};
+template <> struct rsl_moe_kind<9> : rsl_moe_kind_ma<RSL_GEN_MA6> {};
+template <> struct rsl_moe_kind<10> : rsl_moe_kind_ma<RSL_GEN_MA8> {};
 
 static int rsl_moe_kind_epb(int kind) {
     switch (kind) {
     case 0: case 2: return 256;
     case 1: case 3: case 4: return 32;
+    case 5: case 6: case 7: case 8: case 9: case 10: return 64;
     default: return 0;
     }
 }
@@ -18676,6 +19167,10 @@ extern "C" int rsl_cuda_moe_step_gate_up(rsl_cuda_stream *s, int kind, const voi
     case 2: moe_step_gate_up_kernel<2><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
     case 3: moe_step_gate_up_kernel<3><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
     case 4: moe_step_gate_up_kernel<4><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
+#define RSL_MOE_GU_MA(K) \
+    case K: moe_step_gate_up_kernel<K><<<grid, block, 0, s->stream>>>(g, u, ids, x, ff, d_ff, d_model); break;
+    RSL_MOE_GU_MA(5) RSL_MOE_GU_MA(6) RSL_MOE_GU_MA(7) RSL_MOE_GU_MA(8) RSL_MOE_GU_MA(9) RSL_MOE_GU_MA(10)
+#undef RSL_MOE_GU_MA
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_gate_up");
@@ -18705,6 +19200,10 @@ extern "C" int rsl_cuda_moe_step_down(rsl_cuda_stream *s, int kind, const void *
     case 2: moe_step_down_kernel<2><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
     case 3: moe_step_down_q32_kernel<3, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
     case 4: moe_step_down_q32_kernel<4, RSL_DOWN_R><<<grid2, block2, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+#define RSL_MOE_DN_MA(K) \
+    case K: moe_step_down_kernel<K><<<grid, block, 0, s->stream>>>(w, ids, wts, ff, shared_out, shared_scale, hidden, d_model, d_ff, top_k); break;
+    RSL_MOE_DN_MA(5) RSL_MOE_DN_MA(6) RSL_MOE_DN_MA(7) RSL_MOE_DN_MA(8) RSL_MOE_DN_MA(9) RSL_MOE_DN_MA(10)
+#undef RSL_MOE_DN_MA
     default: return -1;
     }
     return rsl_cuda_check("rsl_cuda_moe_step_down");
@@ -22779,11 +23278,18 @@ static inline int rsl_dec_tile_split_pos() {
 // <= NG the model's. A group of 3 runs as 4, of 5..7 as 8: the pad heads take a zero query
 // and are never stored — their dots are the cost of reading each K/V row once for the
 // group (as the per-head kernel, Llama-3.2-3B's group of 3 read it 3 times).
+// VC = head_dim / 128 chunks of four values a lane; VC 0 = a 64-wide head (Llama 3.2 1B):
+// one chunk whose lanes 16..31 take a zero query and read lane - 16's addresses (the same
+// 128-byte line, no extra traffic), and are never stored — the step's arithmetic is the
+// 128-wide head's, its K/V half the bytes. They ran the unsplit one-block-a-head kernel
+// before (a block walking the whole window): Llama-3.2-1B decode at depth 512 / 2048 fell to
+// 322 / 140 tok/s from 560 at depth 8.
 template <int VC, int NG, typename KT>
 __device__ __forceinline__ void flash_decode_gqa_tile_body(
     const float *q, const KT *k, const KT *v, float *partials, int *counter, float *out,
     int n_kv_heads, int G, int head_dim, int max_ctx, int kv_len, int n_splits, int split_pos,
     float scale, int window, float softcap) {
+    constexpr int VA = VC ? VC : 1; // the chunks a lane holds
     using KV = RslKV4<KT>;
     using T = RslDecTile<NG>;
     constexpr int TP = T::TP, SH = T::SH;
@@ -22811,27 +23317,31 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int tid = warp * 32 + lane, nthreads = W * 32;
 
-    float4 qreg[NG][VC], acc[NG][VC];
+    // VC 0: lanes 16..31 lie past the 64-wide row (see above).
+    const bool lon = VC != 0 || lane < 16;
+    float4 qreg[NG][VA], acc[NG][VA];
 #pragma unroll
     for (int g = 0; g < NG; ++g)
 #pragma unroll
-        for (int c = 0; c < VC; ++c) {
+        for (int c = 0; c < VA; ++c) {
             qreg[g][c] =
-                g < G ? reinterpret_cast<const float4 *>(q + (kv_h * G + g) * head_dim + 128 * c)[lane]
-                      : make_float4(0.f, 0.f, 0.f, 0.f);
+                g < G && lon
+                    ? reinterpret_cast<const float4 *>(q + (kv_h * G + g) * head_dim + 128 * c)[lane]
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
             acc[g][c] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     float m_mine = -INFINITY, l_mine = 0.f;
-    typename KV::raw_t kb[2][TP][VC], vb[2][TP][VC];
-    const KT *kh = k + (size_t)kv_h * max_ctx * head_dim + 4 * lane;
-    const KT *vh = v + (size_t)kv_h * max_ctx * head_dim + 4 * lane;
-    auto load = [&](typename KV::raw_t (&kd)[TP][VC], typename KV::raw_t (&vd)[TP][VC],
+    typename KV::raw_t kb[2][TP][VA], vb[2][TP][VA];
+    const int ll = VC ? lane : (lane & 15);
+    const KT *kh = k + (size_t)kv_h * max_ctx * head_dim + 4 * ll;
+    const KT *vh = v + (size_t)kv_h * max_ctx * head_dim + 4 * ll;
+    auto load = [&](typename KV::raw_t (&kd)[TP][VA], typename KV::raw_t (&vd)[TP][VA],
                     int tile) {
 #pragma unroll
         for (int t = 0; t < TP; ++t) {
             const int pos = min(c0 + tile * TP + t, c1 - 1);
 #pragma unroll
-            for (int c = 0; c < VC; ++c) {
+            for (int c = 0; c < VA; ++c) {
                 kd[t][c] = KV::load(kh + (size_t)pos * head_dim + 128 * c);
                 vd[t][c] = KV::load(vh + (size_t)pos * head_dim + 128 * c);
             }
@@ -22840,21 +23350,23 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     if (warp < n_tiles) load(kb[0], vb[0], warp);
     if (warp + W < n_tiles) load(kb[1], vb[1], warp + W);
     for (int i = warp; i < n_tiles; i += 2 * W) {
-        rsl_dec_tile_step<VC, NG, KV>(kb[0], vb[0], qreg, acc, m_mine, l_mine, c0 + i * TP, c1,
+        rsl_dec_tile_step<VA, NG, KV>(kb[0], vb[0], qreg, acc, m_mine, l_mine, c0 + i * TP, c1,
                                       scale, softcap, lane);
         if (i + 2 * W < n_tiles) load(kb[0], vb[0], i + 2 * W);
         if (i + W >= n_tiles) break;
-        rsl_dec_tile_step<VC, NG, KV>(kb[1], vb[1], qreg, acc, m_mine, l_mine,
+        rsl_dec_tile_step<VA, NG, KV>(kb[1], vb[1], qreg, acc, m_mine, l_mine,
                                       c0 + (i + W) * TP, c1, scale, softcap, lane);
         if (i + 3 * W < n_tiles) load(kb[1], vb[1], i + 3 * W);
     }
     // Publish the warp's per-head state; m / l are uniform over a head's lanes.
+    if (lon) {
 #pragma unroll
-    for (int g = 0; g < NG; ++g)
+        for (int g = 0; g < NG; ++g)
 #pragma unroll
-        for (int c = 0; c < VC; ++c)
-            reinterpret_cast<float4 *>(sh_acc + (g * W + warp) * head_dim + 128 * c)[lane] =
-                acc[g][c];
+            for (int c = 0; c < VA; ++c)
+                reinterpret_cast<float4 *>(sh_acc + (g * W + warp) * head_dim + 128 * c)[lane] =
+                    acc[g][c];
+    }
     if ((lane & ((TP << SH) - 1)) == 0) {
         const int g = lane / (TP << SH);
         sh_m[g * W + warp] = m_mine;
@@ -23122,11 +23634,14 @@ template <int VC, int NG> static int rsl_f16_tile_occ1(int dev, size_t shmem) {
     }
     return nb[dev] > 0 ? nb[dev] : 0;
 }
-static int rsl_f16_tile_slots(int dev, int ngt, bool vc2, size_t shmem) {
+static int rsl_f16_tile_slots(int dev, int ngt, int vc, size_t shmem) {
     int cc = 0, sms = 0;
     rsl_dev_caps(dev, &cc, &sms);
     int occ = 0;
-    switch (ngt * 10 + (vc2 ? 2 : 1)) {
+    switch (ngt * 10 + vc) {
+    case 20: occ = rsl_f16_tile_occ1<0, 2>(dev, shmem); break;
+    case 40: occ = rsl_f16_tile_occ1<0, 4>(dev, shmem); break;
+    case 80: occ = rsl_f16_tile_occ1<0, 8>(dev, shmem); break;
     case 21: occ = rsl_f16_tile_occ1<1, 2>(dev, shmem); break;
     case 22: occ = rsl_f16_tile_occ1<2, 2>(dev, shmem); break;
     case 41: occ = rsl_f16_tile_occ1<1, 4>(dev, shmem); break;
@@ -23146,14 +23661,19 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
                                                int n_heads, int n_gqa, int head_dim,
                                                int max_ctx, int kv_len, const int *d_pos,
                                                float scale, int window, float softcap) {
-    if (head_dim % 128 != 0 || head_dim / 128 > 2) return false;
+    // head_dim 128 / 256; 64 on the tiled GQA kernel alone (its VC 0 form).
+    const bool hd64 = head_dim == 64;
+    if (!hd64 && (head_dim % 128 != 0 || head_dim / 128 > 2)) return false;
     const int n_splits = rsl_f16_decode_n_splits(max_ctx);
     if (n_splits <= 1) return false;
     const bool vc2 = (head_dim / 128) == 2;
+    const int vc = head_dim / 128; // 0 / 1 / 2
     // GQA-shared variant first (each K/V position read once per KV-head group). The tiled
     // kernel takes any group up to 8 (padded to a power of two), the pipe4 one 2 / 4 / 8.
     const bool tile = rsl_f16_tile_on();
+    if (hd64 && !tile) return false;
     const int ngt = tile ? rsl_gqa_tile_ng(n_gqa) : (rsl_gqa_ng_supported(n_gqa) ? n_gqa : 0);
+    if (hd64 && !(rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0)) return false;
     if (rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0 && n_heads % n_gqa == 0) {
         const int n_kv_heads = n_heads / n_gqa;
         int ns_base = n_splits;
@@ -23170,7 +23690,7 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
             rsl_f16_tile_max_splits(&pinned);
             if (!pinned)
                 ns_g = rsl_f16_tile_wave_fit(ns_g, n_kv_heads,
-                                             rsl_f16_tile_slots(s->device, ngt, vc2, shmem_g));
+                                             rsl_f16_tile_slots(s->device, ngt, vc, shmem_g));
         }
         const size_t need_g = (size_t)n_heads * ns_g * (head_dim + 2);
         // Past 48 KB (a group of 8 at width 256: Gemma 1.1's MQA, 64.5 KB) the per-head
@@ -23195,7 +23715,10 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
     flash_attn_decode_gqa_tile_f16_kernel<VC, NG><<<grid, block, shmem_g, s->stream>>>(   \
         q, k, v, s->fd_partials, s->fd_counter, out, n_kv_heads, n_gqa, head_dim, max_ctx,  \
         kv_len, d_pos, ns_g, spos, scale, window, softcap)
-                switch (ngt * 10 + (vc2 ? 2 : 1)) {
+                switch (ngt * 10 + vc) {
+                case 20: RSL_F16_TILE_LAUNCH(0, 2); break;
+                case 40: RSL_F16_TILE_LAUNCH(0, 4); break;
+                case 80: RSL_F16_TILE_LAUNCH(0, 8); break;
                 case 21: RSL_F16_TILE_LAUNCH(1, 2); break;
                 case 22: RSL_F16_TILE_LAUNCH(2, 2); break;
                 case 41: RSL_F16_TILE_LAUNCH(1, 4); break;
@@ -23222,6 +23745,7 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
             return true;
         }
     }
+    if (hd64) return false; // the per-head kernels below take 128 / 256
     const size_t need = (size_t)n_heads * n_splits * (head_dim + 2);
     if (!s->fd_partials || s->fd_partials_cap < need || !s->fd_counter ||
         s->fd_counter_cap < (size_t)n_heads)
@@ -25460,11 +25984,14 @@ __global__ void __launch_bounds__(NW * 32, MINBLK) flash_attn_prefill_fa2_kernel
 // 16-key tiles: the same 34 KB of shared memory, so two blocks still fit an SM, and the
 // head's Q fragments (64 registers) and O (128) stay in registers. It ran the shared-O v2
 // kernel before, a block of two warps a head and 32 positions, ~67 KB of shared memory.
+//
+// head_dim 64 (Llama 3.2 1B) the same with 64-key tiles (36.9 KB): it ran the per-head v2
+// kernel, ~505 us a layer at 512 tokens of Llama-3.2-1B (32 / 8 heads) on an RTX 3070 Ti.
 template <int D> struct RslFa3 {
-    static_assert(D == 128 || D == 256, "head_dim 128 or 256");
-    static constexpr int KT = D == 128 ? 32 : 16; // keys per tile
-    static constexpr int P = D + 8;               // row pitch, halves (conflict-free ldmatrix)
-    static constexpr size_t SMEM = (size_t)2 * 2 * KT * P * sizeof(half); // 34.8 / 33.8 KB
+    static_assert(D == 64 || D == 128 || D == 256, "head_dim 64, 128 or 256");
+    static constexpr int KT = D == 64 ? 64 : D == 128 ? 32 : 16; // keys per tile
+    static constexpr int P = D + 8; // row pitch, halves (conflict-free ldmatrix)
+    static constexpr size_t SMEM = (size_t)2 * 2 * KT * P * sizeof(half); // 36.9 / 34.8 / 33.8 KB
 };
 __device__ __forceinline__ void rsl_ldsm_x4(unsigned &r0, unsigned &r1, unsigned &r2,
                                             unsigned &r3, const void *p) {
@@ -26225,8 +26752,9 @@ static void rsl_attn_prefill_split(rsl_cuda_stream *s, int D, int nb, int kv_len
         if (!env || kv_len_base < n_new) return;
         int cc = 0, sms = 0;
         rsl_dev_caps(s->device, &cc, &sms);
-        const int occ = D == 128 ? rsl_gqa_prefill_occ<128>(s->device)
-                                 : rsl_gqa_prefill_occ<256>(s->device);
+        const int occ = D == 64    ? rsl_gqa_prefill_occ<64>(s->device)
+                        : D == 128 ? rsl_gqa_prefill_occ<128>(s->device)
+                                   : rsl_gqa_prefill_occ<256>(s->device);
         const int slots = sms * occ;
         if (slots <= 0 || nb <= slots) return; // one wave: nothing after it
         const int tail = nb % slots;
@@ -26234,7 +26762,7 @@ static void rsl_attn_prefill_split(rsl_cuda_stream *s, int D, int nb, int kv_len
         pieces = slots / tail;
         if (pieces > 8) pieces = 8;
         // each piece at least two key tiles (the shortest block has kv_len_base keys)
-        const int kt = D == 128 ? RslFa3<128>::KT : RslFa3<256>::KT;
+        const int kt = D == 64 ? RslFa3<64>::KT : D == 128 ? RslFa3<128>::KT : RslFa3<256>::KT;
         while (pieces > 1 && kv_len_base / kt < 2 * pieces) --pieces;
         if (pieces < 2) return;
         cut = nb - tail;
@@ -26327,7 +26855,7 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
         }
         int dev_cc = 0, dev_sms = 0;
         rsl_dev_caps(s->device, &dev_cc, &dev_sms);
-        if (gqa_env && (D == 128 || D == 256) && kv_f16 && dev_cc >= 8 && n_gqa <= 64 &&
+        if (gqa_env && (D == 64 || D == 128 || D == 256) && kv_f16 && dev_cc >= 8 && n_gqa <= 64 &&
             (((size_t)q | (size_t)k | (size_t)v | (size_t)out) & 15) == 0) {
             const int ppb = 64 / n_gqa;
             const int gx = (n_new + ppb - 1) / ppb;
@@ -26372,6 +26900,8 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
                 run(std::integral_constant<int, 128>{}, std::true_type{});
             else if (D == 128)
                 run(std::integral_constant<int, 128>{}, std::false_type{});
+            else if (D == 64)
+                run(std::integral_constant<int, 64>{}, std::false_type{});
             else
                 run(std::integral_constant<int, 256>{}, std::false_type{});
             if (qz) rsl_act_quant_done(s, out, (size_t)n_new * n_heads * D);

@@ -90,8 +90,12 @@ pub enum Fmt {
     /// GGUF type 42 (`Dtype::Q2_0Raw`): `{f16 d, 16 bytes}` a 64, weight `d (code - 1)`.
     Q2_0,
     /// MLX affine, b bits (`Dtype::Ma<b>Raw`): `{f16 s, f16 b, code planes}` a 64, weight
-    /// `s · q + b` (the planes: `rustllama_gguf` `dequant_ma*`). Each 32-weight half runs
-    /// as a 32-weight block with a minimum — Q4_1's arithmetic, `s` and `b` shared.
+    /// `s · q + b` (the planes: `rustllama_gguf` `dequant_ma*`). MA2 (20 bytes) a 2-bit plane
+    /// at 4, q(j + 16t) = (P[j] >> 2t) & 3; MA3 (28) that plus a bit-2 plane at 20, bit i of
+    /// a LE u64; MA4 (36) two 32-halves of nibbles at 4 in Q4_1's order; MA5 (44) that plus a
+    /// bit-4 plane at 36; MA6 (52) that plus bits 4..5 at 36 laid out as MA2's plane; MA8
+    /// (68) the code bytes. Each 32-weight half runs as a 32-weight block with a minimum —
+    /// Q4_1's arithmetic, `s` and `b` shared.
     Ma2,
     Ma3,
     Ma4,
@@ -275,7 +279,7 @@ impl Fmt {
         k / self.qk() * self.block_bytes()
     }
     /// Codes per activation scale this format's kernel takes: its weight block, but 32 for
-    /// the two 64-weight formats (type 40's four scales are per 16; Q2_0's one per 64 would
+    /// the 64-weight formats (type 40's four scales are per 16; Q2_0's one per 64 would
     /// leave its activation one scale for 64 codes, coarser than any other here; an MA
     /// block runs as two 32-weight halves).
     pub const fn act_block(self) -> usize {
@@ -678,7 +682,7 @@ unsafe fn l32_unit(kind: u8, row: *const u8, b: usize) -> (*const u8, usize) {
 
 /// Half `h` of the MLX affine block at `blk` (`kind` an `L_MA*`): its 32 codes as the int8
 /// the kernels multiply (MA8: XOR 0x80), in element order — the format spec, one element at
-/// a time (the scalar kernel's decode and the SIMD decoders' test reference).
+/// a time (the f32-activation reference's decode and the SIMD decoders' test reference).
 unsafe fn ma_unit_codes(kind: u8, blk: *const u8, h: usize) -> [i8; 32] {
     let mut r = [0i8; 32];
     unsafe {
@@ -701,38 +705,6 @@ unsafe fn ma_unit_codes(kind: u8, blk: *const u8, h: usize) -> [i8; 32] {
                 }
             };
             *v = q as u8 as i8;
-        }
-    }
-    r
-}
-
-/// One row × NT tokens of an MLX affine format, scalar: what an arch without a SIMD form
-/// runs (graded and timed like any kernel, so its verdict decides whether it does).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-unsafe fn row_ma_scalar<const NT: usize>(
-    fmt: Fmt,
-    row: *const u8,
-    a: &Q8Act,
-    t0: usize,
-) -> [f32; NT] {
-    let kind = fmt.ma_kind().expect("an MLX affine format");
-    let (k, nb) = (a.k, a.k / QK);
-    let mut r = [0f32; NT];
-    unsafe {
-        for b in 0..nb {
-            let (blk, h) = l32_unit(kind, row, b);
-            let w = ma_unit_codes(kind, blk, h);
-            let s = half::f16::from_bits(rd16(blk)).to_f32();
-            let mut mn = half::f16::from_bits(rd16(blk.add(2))).to_f32();
-            if kind == L_MA8 {
-                mn += 128.0 * s;
-            }
-            for (t, rt) in r.iter_mut().enumerate() {
-                let tt = t0 + t;
-                let x = &a.qs[tt * k + b * QK..][..QK];
-                let dot: i32 = w.iter().zip(x).map(|(&w, &x)| w as i32 * x as i32).sum();
-                *rt += dot as f32 * (s * a.d[tt * nb + b]) + mn * a.ds[tt * nb + b];
-            }
         }
     }
     r
@@ -780,6 +752,12 @@ fn e8m0_half(e: u8) -> f32 {
     } else {
         crate::mxfp::e8m0_to_f32(e) * 0.5
     }
+}
+
+/// Bytes of an MA block of `bits`-bit codes.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const fn ma_block_bytes(bits: u8) -> usize {
+    4 + 8 * bits as usize
 }
 
 /// The 6-bit scales and minimums of a Q4_K super-block (12 bytes at `p`), byte j of each
@@ -2378,6 +2356,134 @@ mod x86 {
         }
     }
 
+    /// An MA block's 64 codes ([`Fmt::Ma4`] etc., `B` bits) in element order as two 32-byte
+    /// halves (elements 0..31, 32..63): unsigned, except MA8's, which come as the signed
+    /// bytes q − 128 (`maddubs` takes 8-bit codes only unsigned against a signed operand, and
+    /// 255 · 127 pairs would saturate its int16 sums). A 2-bit plane or a half's nibbles are
+    /// one 16-byte broadcast load whose high lane is shifted by one plane, so a half is two
+    /// ALU ops a 32 codes; a bit plane (MA3 / MA5) is spread a bit a byte by Q5_0's shuffle +
+    /// compare.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn ma_halves<const B: u8>(blk: *const u8) -> [__m256i; 2] {
+        unsafe {
+            let bc = |o: usize| {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(blk.add(o) as *const __m128i))
+            };
+            let m3 = _mm256_set1_epi8(3);
+            let m4 = _mm256_set1_epi8(0x0F);
+            let mut w = if B == 8 {
+                let x80 = _mm256_set1_epi8(-128);
+                [
+                    _mm256_xor_si256(_mm256_loadu_si256(blk.add(4) as *const __m256i), x80),
+                    _mm256_xor_si256(_mm256_loadu_si256(blk.add(36) as *const __m256i), x80),
+                ]
+            } else if B <= 3 {
+                // lanes [P | P >> 2]: codes 0..15 | 16..31 in bits 0..1, 32..47 | 48..63 in 4..5
+                let p = bc(4);
+                let q = _mm256_blend_epi32::<0xF0>(p, _mm256_srli_epi16::<2>(p));
+                [
+                    _mm256_and_si256(q, m3),
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(q), m3),
+                ]
+            } else {
+                // a half's bytes: low nibbles its codes 0..15, high nibbles 16..31
+                let h = |o: usize| {
+                    let n = bc(o);
+                    _mm256_and_si256(_mm256_blend_epi32::<0xF0>(n, _mm256_srli_epi16::<4>(n)), m4)
+                };
+                [h(4), h(20)]
+            };
+            if B == 3 || B == 5 {
+                let (o, v) = if B == 3 { (20, 4i8) } else { (36, 0x10) };
+                let spread = _mm256_setr_epi8(
+                    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3,
+                    3, 3, 3, 3, 3, 3,
+                );
+                let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                let val = _mm256_set1_epi8(v);
+                for (hf, wh) in w.iter_mut().enumerate() {
+                    let h32 = rd32(blk.add(o + 4 * hf));
+                    let hb = _mm256_shuffle_epi8(_mm256_set1_epi32(h32 as i32), spread);
+                    let set = _mm256_cmpeq_epi8(_mm256_and_si256(hb, bitm), bitm);
+                    *wh = _mm256_or_si256(*wh, _mm256_and_si256(set, val));
+                }
+            }
+            if B == 6 {
+                // bits 4..5 of code j + 16t are bits 2t..2t+1 of byte j: shifted into place
+                // per lane, then masked
+                let p = bc(36);
+                let m30 = _mm256_set1_epi8(0x30);
+                let h0 = _mm256_blend_epi32::<0xF0>(
+                    _mm256_slli_epi16::<4>(p),
+                    _mm256_slli_epi16::<2>(p),
+                );
+                let h1 = _mm256_blend_epi32::<0xF0>(p, _mm256_srli_epi16::<2>(p));
+                w[0] = _mm256_or_si256(w[0], _mm256_and_si256(h0, m30));
+                w[1] = _mm256_or_si256(w[1], _mm256_and_si256(h1, m30));
+            }
+            w
+        }
+    }
+
+    /// One row × NT tokens of an MLX affine format (`B` = 2, 3, 4, 5, 6, 8 code bits; 64-weight
+    /// blocks of f16 s, f16 b, codes — w = s·q + b) against 32-code activation blocks: each
+    /// 32-half is Q4_1's sum, `s·d_a·Σ q·x + b·d_a·Σx`, the bias one scalar FMA a half and
+    /// token on the activation block's `d · Σcodes`. MA8's signed q − 128 take Q8_0's sign
+    /// trick, its bias b + 128·s.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    unsafe fn row_ma<const NT: usize, const B: u8>(
+        row: *const u8,
+        a: &Q8Act,
+        t0: usize,
+    ) -> [f32; NT] {
+        unsafe {
+            let k = a.k;
+            let nb = k / QK;
+            let bb = super::ma_block_bytes(B);
+            let ones = _mm256_set1_epi16(1);
+            let mut acc = [_mm256_setzero_ps(); NT];
+            let mut accm = [0f32; NT];
+            for sb in 0..k / 64 {
+                let blk = row.add(sb * bb);
+                let s = f16_bits(rd16(blk));
+                let mut mn = f16_bits(rd16(blk.add(2)));
+                if B == 8 {
+                    mn = s.mul_add(128.0, mn);
+                }
+                let w = ma_halves::<B>(blk);
+                let wu = if B == 8 {
+                    [_mm256_sign_epi8(w[0], w[0]), _mm256_sign_epi8(w[1], w[1])]
+                } else {
+                    w
+                };
+                for h in 0..2 {
+                    let b = 2 * sb + h;
+                    for t in 0..NT {
+                        let tt = t0 + t;
+                        let mut x = _mm256_loadu_si256(
+                            a.qs.as_ptr().add(tt * k + b * QK) as *const __m256i
+                        );
+                        if B == 8 {
+                            x = _mm256_sign_epi8(x, w[h]);
+                        }
+                        let p = _mm256_madd_epi16(_mm256_maddubs_epi16(wu[h], x), ones);
+                        let i = tt * nb + b;
+                        let sc = _mm256_set1_ps(s * *a.d.get_unchecked(i));
+                        acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), sc, acc[t]);
+                        accm[t] += mn * *a.ds.get_unchecked(i);
+                    }
+                }
+            }
+            let mut r = [0f32; NT];
+            for t in 0..NT {
+                r[t] = hsum_ps(acc[t]) + accm[t];
+            }
+            r
+        }
+    }
+
     /// Four rows × NT tokens of a 32-weight format (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL —
     /// the [`row_q8_0`] / [`row_q4_0`] / [`row_l32`] block layouts), the rows' bytes
     /// interleaved as in [`rows4_q4_k`]: register j holds codes 8j..8j+7 of rows 0, 2 | 1, 3
@@ -2607,6 +2713,223 @@ mod x86 {
         }
     }
 
+    /// Four rows × NT tokens of an MLX affine format ([`row_ma`]'s blocks) in
+    /// [`rows4_b32`]'s register layout: register j of a 32-half holds its codes 8j..8j+7 of
+    /// rows 0, 2 | 1, 3 against one 8-byte activation broadcast, the four rows' s and b
+    /// converted once a 64-block (both halves share them). The planes decode straight into
+    /// that layout — a row's 16 plane bytes as [bytes 0..7 of rows 0, 2 | 1, 3] and bytes
+    /// 8..15 likewise, each code plane one shift + mask of those — and a bit plane by one
+    /// shuffle + compare a register. int16 headroom: four `maddubs` of codes ≤ 31 sum below
+    /// 2^15 (4 · 2 · 31 · 127), two of MA6's ≤ 63 (2 · 2 · 63 · 127); MA8's signed q − 128
+    /// take one `madd` each (one pair reaches 2 · 128 · 127).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    unsafe fn rows4_ma<const NT: usize, const B: u8>(
+        row: *const u8,
+        rb: usize,
+        a: &Q8Act,
+        t0: usize,
+    ) -> [[f32; 4]; NT] {
+        unsafe {
+            let k = a.k;
+            let nb = k / QK;
+            let bb = super::ma_block_bytes(B);
+            let ones = _mm256_set1_epi16(1);
+            let m3 = _mm256_set1_epi8(3);
+            let m4 = _mm256_set1_epi8(0x0F);
+            let m30 = _mm256_set1_epi8(0x30);
+            let bitm = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            let lay = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+            let and = |v: __m256i, m: __m256i| _mm256_and_si256(v, m);
+            let mut acc = [_mm256_setzero_ps(); NT];
+            let pd = super::prefetch_dist();
+            let mut pf = pd & !63;
+            for sb in 0..k / 64 {
+                if pd != 0 {
+                    pf4(row, rb, &mut pf, sb * bb + pd);
+                }
+                let b0 = row.add(sb * bb);
+                let (b1, b2, b3) = (b0.add(rb), b0.add(2 * rb), b0.add(3 * rb));
+                // f16 fields of rows 0, 2, 1, 3 -> [x0 x0 x2 x2 | x1 x1 x3 x3]
+                let h4 = |o: usize| {
+                    let v = (rd16(b0.add(o)) as u64)
+                        | (rd16(b2.add(o)) as u64) << 16
+                        | (rd16(b1.add(o)) as u64) << 32
+                        | (rd16(b3.add(o)) as u64) << 48;
+                    _mm256_permutevar8x32_ps(
+                        _mm256_castps128_ps256(_mm_cvtph_ps(_mm_set_epi64x(0, v as i64))),
+                        lay,
+                    )
+                };
+                let dv = h4(0);
+                let bv = if B == 8 {
+                    _mm256_fmadd_ps(dv, _mm256_set1_ps(128.0), h4(2))
+                } else {
+                    h4(2)
+                };
+                // the bias: one lane a row, [b0 0 b2 0 | b1 0 b3 0]
+                let mv = _mm256_blend_ps::<0b1010_1010>(bv, _mm256_setzero_ps());
+                // 16 bytes at `o` of each row: (bytes 0..7, bytes 8..15) of [rows 0, 2 | 1, 3]
+                let pair = |o: usize| {
+                    let qa = _mm256_set_m128i(
+                        _mm_loadu_si128(b1.add(o) as *const __m128i),
+                        _mm_loadu_si128(b0.add(o) as *const __m128i),
+                    );
+                    let qb = _mm256_set_m128i(
+                        _mm_loadu_si128(b3.add(o) as *const __m128i),
+                        _mm_loadu_si128(b2.add(o) as *const __m128i),
+                    );
+                    (_mm256_unpacklo_epi64(qa, qb), _mm256_unpackhi_epi64(qa, qb))
+                };
+                let mut w = [[_mm256_setzero_si256(); 4]; 2];
+                if B <= 3 {
+                    // byte j holds codes j, j + 16, j + 32, j + 48
+                    let (l, h) = pair(4);
+                    w[0] = [
+                        and(l, m3),
+                        and(h, m3),
+                        and(_mm256_srli_epi16::<2>(l), m3),
+                        and(_mm256_srli_epi16::<2>(h), m3),
+                    ];
+                    w[1] = [
+                        and(_mm256_srli_epi16::<4>(l), m3),
+                        and(_mm256_srli_epi16::<4>(h), m3),
+                        and(_mm256_srli_epi16::<6>(l), m3),
+                        and(_mm256_srli_epi16::<6>(h), m3),
+                    ];
+                } else if B == 8 {
+                    let x80 = _mm256_set1_epi8(-128);
+                    for (hf, wh) in w.iter_mut().enumerate() {
+                        let o = 4 + 32 * hf;
+                        let q0 = _mm256_loadu_si256(b0.add(o) as *const __m256i);
+                        let q1 = _mm256_loadu_si256(b1.add(o) as *const __m256i);
+                        let q2 = _mm256_loadu_si256(b2.add(o) as *const __m256i);
+                        let q3 = _mm256_loadu_si256(b3.add(o) as *const __m256i);
+                        let ta = _mm256_unpacklo_epi64(q0, q2);
+                        let tb = _mm256_unpackhi_epi64(q0, q2);
+                        let tc = _mm256_unpacklo_epi64(q1, q3);
+                        let td = _mm256_unpackhi_epi64(q1, q3);
+                        *wh = [
+                            _mm256_xor_si256(_mm256_permute2x128_si256::<0x20>(ta, tc), x80),
+                            _mm256_xor_si256(_mm256_permute2x128_si256::<0x20>(tb, td), x80),
+                            _mm256_xor_si256(_mm256_permute2x128_si256::<0x31>(ta, tc), x80),
+                            _mm256_xor_si256(_mm256_permute2x128_si256::<0x31>(tb, td), x80),
+                        ];
+                    }
+                } else {
+                    // a half's byte j: its code j (low nibble) and j + 16 (high)
+                    for (hf, wh) in w.iter_mut().enumerate() {
+                        let (l, h) = pair(4 + 16 * hf);
+                        *wh = [
+                            and(l, m4),
+                            and(h, m4),
+                            and(_mm256_srli_epi16::<4>(l), m4),
+                            and(_mm256_srli_epi16::<4>(h), m4),
+                        ];
+                    }
+                }
+                if B == 3 || B == 5 {
+                    // code 32·hf + 8j + i takes bit i of byte 4·hf + j of its row's plane
+                    let (o, v) = if B == 3 { (20, 4i8) } else { (36, 0x10) };
+                    let rd64 = |p: *const u8| std::ptr::read_unaligned(p.add(o) as *const i64);
+                    let qh = _mm256_setr_epi64x(rd64(b0), rd64(b2), rd64(b1), rd64(b3));
+                    let val = _mm256_set1_epi8(v);
+                    for (hf, wh) in w.iter_mut().enumerate() {
+                        for (j, wj) in wh.iter_mut().enumerate() {
+                            let jb = (4 * hf + j) as i8;
+                            let lo = _mm_set_epi64x(
+                                (8 + jb) as u8 as i64 * 0x0101_0101_0101_0101,
+                                jb as u8 as i64 * 0x0101_0101_0101_0101,
+                            );
+                            let hb = _mm256_shuffle_epi8(qh, _mm256_set_m128i(lo, lo));
+                            let set = _mm256_cmpeq_epi8(_mm256_and_si256(hb, bitm), bitm);
+                            *wj = _mm256_or_si256(*wj, _mm256_and_si256(set, val));
+                        }
+                    }
+                }
+                if B == 6 {
+                    // bits 4..5 of code j + 16t: bits 2t..2t+1 of plane byte j
+                    let (l, h) = pair(36);
+                    let hi = [
+                        [
+                            _mm256_slli_epi16::<4>(l),
+                            _mm256_slli_epi16::<4>(h),
+                            _mm256_slli_epi16::<2>(l),
+                            _mm256_slli_epi16::<2>(h),
+                        ],
+                        [l, h, _mm256_srli_epi16::<2>(l), _mm256_srli_epi16::<2>(h)],
+                    ];
+                    for (wh, hh) in w.iter_mut().zip(&hi) {
+                        for (wj, &v) in wh.iter_mut().zip(hh) {
+                            *wj = _mm256_or_si256(*wj, and(v, m30));
+                        }
+                    }
+                }
+                let mut wu = w;
+                if B == 8 {
+                    for (uh, wh) in wu.iter_mut().zip(&w) {
+                        for (u, &wj) in uh.iter_mut().zip(wh) {
+                            *u = _mm256_sign_epi8(wj, wj);
+                        }
+                    }
+                }
+                for hf in 0..2 {
+                    let b = 2 * sb + hf;
+                    let (wh, uh) = (&w[hf], &wu[hf]);
+                    for t in 0..NT {
+                        let tt = t0 + t;
+                        let xp = a.qs.as_ptr().add(tt * k + b * QK) as *const i64;
+                        let x = |j: usize| _mm256_set1_epi64x(std::ptr::read_unaligned(xp.add(j)));
+                        let mb = |j: usize| _mm256_maddubs_epi16(uh[j], x(j));
+                        let p = if B == 8 {
+                            let pj = |j: usize| {
+                                _mm256_madd_epi16(
+                                    _mm256_maddubs_epi16(uh[j], _mm256_sign_epi8(x(j), wh[j])),
+                                    ones,
+                                )
+                            };
+                            _mm256_add_epi32(
+                                _mm256_add_epi32(pj(0), pj(1)),
+                                _mm256_add_epi32(pj(2), pj(3)),
+                            )
+                        } else if B == 6 {
+                            _mm256_add_epi32(
+                                _mm256_madd_epi16(_mm256_add_epi16(mb(0), mb(1)), ones),
+                                _mm256_madd_epi16(_mm256_add_epi16(mb(2), mb(3)), ones),
+                            )
+                        } else {
+                            let s16 = _mm256_add_epi16(
+                                _mm256_add_epi16(mb(0), mb(1)),
+                                _mm256_add_epi16(mb(2), mb(3)),
+                            );
+                            _mm256_madd_epi16(s16, ones)
+                        };
+                        let i = tt * nb + b;
+                        let da = _mm256_set1_ps(*a.d.get_unchecked(i));
+                        acc[t] =
+                            _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_mul_ps(dv, da), acc[t]);
+                        acc[t] =
+                            _mm256_fmadd_ps(mv, _mm256_set1_ps(*a.ds.get_unchecked(i)), acc[t]);
+                    }
+                }
+            }
+            let mut r = [[0f32; 4]; NT];
+            for t in 0..NT {
+                // [r0 r2 r0 r2 | r1 r3 r1 r3]
+                let h = _mm256_hadd_ps(acc[t], acc[t]);
+                let lo = _mm256_castps256_ps128(h);
+                let hi = _mm256_extractf128_ps::<1>(h);
+                r[t] = [
+                    _mm_cvtss_f32(lo),
+                    _mm_cvtss_f32(hi),
+                    _mm_cvtss_f32(_mm_shuffle_ps::<1>(lo, lo)),
+                    _mm_cvtss_f32(_mm_shuffle_ps::<1>(hi, hi)),
+                ];
+            }
+            r
+        }
+    }
+
     /// Whether [`rows4_tile`] has a kernel for `fmt` (else rows run one at a time).
     pub(super) fn rows4_ok(fmt: Fmt) -> bool {
         matches!(
@@ -2620,6 +2943,12 @@ mod x86 {
                 | Fmt::Q5_1
                 | Fmt::IQ4NL
                 | Fmt::Mxfp4G
+                | Fmt::Ma2
+                | Fmt::Ma3
+                | Fmt::Ma4
+                | Fmt::Ma5
+                | Fmt::Ma6
+                | Fmt::Ma8
         ) && super::rows4_env()
     }
 
@@ -2642,6 +2971,12 @@ mod x86 {
                 Fmt::Q5_1 => rows4_b32::<NT, L_Q51>(row, rb, a, t0),
                 Fmt::IQ4NL => rows4_b32::<NT, L_NL>(row, rb, a, t0),
                 Fmt::Mxfp4G => rows4_b32::<NT, L_MXG>(row, rb, a, t0),
+                Fmt::Ma2 => rows4_ma::<NT, 2>(row, rb, a, t0),
+                Fmt::Ma3 => rows4_ma::<NT, 3>(row, rb, a, t0),
+                Fmt::Ma4 => rows4_ma::<NT, 4>(row, rb, a, t0),
+                Fmt::Ma5 => rows4_ma::<NT, 5>(row, rb, a, t0),
+                Fmt::Ma6 => rows4_ma::<NT, 6>(row, rb, a, t0),
+                Fmt::Ma8 => rows4_ma::<NT, 8>(row, rb, a, t0),
                 _ => unreachable!("rows4_ok gates the formats"),
             }
         }
@@ -2680,9 +3015,12 @@ mod x86 {
                 Fmt::Mxfp4 => row_e2m1::<NT, FP4_MX>(row, a, t0),
                 Fmt::Mxfp4G => row_l32::<NT, L_MXG>(row, a, t0),
                 Fmt::Q2_0 => row_q2_0::<NT>(row, a, t0),
-                Fmt::Ma2 | Fmt::Ma3 | Fmt::Ma4 | Fmt::Ma5 | Fmt::Ma6 | Fmt::Ma8 => {
-                    super::row_ma_scalar::<NT>(fmt, row, a, t0)
-                }
+                Fmt::Ma2 => row_ma::<NT, 2>(row, a, t0),
+                Fmt::Ma3 => row_ma::<NT, 3>(row, a, t0),
+                Fmt::Ma4 => row_ma::<NT, 4>(row, a, t0),
+                Fmt::Ma5 => row_ma::<NT, 5>(row, a, t0),
+                Fmt::Ma6 => row_ma::<NT, 6>(row, a, t0),
+                Fmt::Ma8 => row_ma::<NT, 8>(row, a, t0),
             }
         }
     }

@@ -329,19 +329,11 @@ fn q8act_fmt(d: Dtype) -> Option<q8act::Fmt> {
         Dtype::Mxfp4Raw => Some(q8act::Fmt::Mxfp4),
         Dtype::Mxfp4GgmlRaw => Some(q8act::Fmt::Mxfp4G),
         Dtype::Q2_0Raw => Some(q8act::Fmt::Q2_0),
-        // The MLX affine formats: aarch64 `sdot` / `smmla` kernels (x86 has only a scalar
-        // reference form in q8act, so it keeps the f32-activation kernels in `ma.rs`).
-        #[cfg(target_arch = "aarch64")]
         Dtype::Ma2Raw => Some(q8act::Fmt::Ma2),
-        #[cfg(target_arch = "aarch64")]
         Dtype::Ma3Raw => Some(q8act::Fmt::Ma3),
-        #[cfg(target_arch = "aarch64")]
         Dtype::Ma4Raw => Some(q8act::Fmt::Ma4),
-        #[cfg(target_arch = "aarch64")]
         Dtype::Ma5Raw => Some(q8act::Fmt::Ma5),
-        #[cfg(target_arch = "aarch64")]
         Dtype::Ma6Raw => Some(q8act::Fmt::Ma6),
-        #[cfg(target_arch = "aarch64")]
         Dtype::Ma8Raw => Some(q8act::Fmt::Ma8),
         _ => None,
     }
