@@ -10559,6 +10559,15 @@ fn usm_attn_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
+        // `RUSTLLAMA_SYCL_DISPATCH=0` is "no SYCL at all": it only kept the per-thread
+        // stream from being installed, and the device blocks (decode / prefill, the
+        // hybrid and generic forwards), which run on this context instead, still ran —
+        // a "CPU-only" run took `RUSTLLAMA_DISABLED_GPUS` as well.
+        if std::env::var("RUSTLLAMA_SYCL_DISPATCH")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return false;
+        }
         if let Ok(v) = std::env::var("RUSTLLAMA_USM_ATTN") {
             // Explicit setting wins either way — `=1` forces GPU
             // dispatch even on backends the auto-gate refuses.
