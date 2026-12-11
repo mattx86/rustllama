@@ -138,6 +138,47 @@ fn cpu_engine_loads_and_runs_canonical_mamba() {
     let _ = std::fs::remove_file(&tmp);
 }
 
+/// A `SeqModel` request continues the last request's live state ACROSS FORKS: a streamed
+/// request runs on a fork of its own (`ContiguousEngine::fork_for_concurrent_use`), so a
+/// state kept per fork was never seen again and every chat turn re-prefilled its whole
+/// conversation. The next turn — the first turn's prompt, its tokens, and more — on
+/// another fork reuses everything the first one ran.
+#[test]
+fn seq_model_prefix_reuse_crosses_forks() {
+    let tmp = write_canonical_mamba("reuse", 2);
+    let cpu =
+        ContiguousEngine::load_with_options_and_layout(&tmp, 64, true, KvDtype::F32, "contiguous")
+            .expect("canonical Mamba model loads");
+    assert!(cpu.prefix_cache_enabled(), "prefix reuse is on by default");
+
+    let prompt: Vec<i32> = vec![3, 1, 4, 1, 5, 9];
+    let first = cpu.fork_for_concurrent_use();
+    let out = first
+        .generate_token_ids(&prompt, 4, &greedy(4))
+        .expect("first turn");
+    assert!(!out.is_empty(), "first turn produced no tokens");
+    assert_eq!(first.last_request_stats().cache_hit_tokens, 0);
+
+    // The first turn ran its prompt and every token it generated but the last (whose
+    // forward would only feed a sample nobody takes).
+    let mut next = prompt.clone();
+    next.extend(out[..out.len() - 1].iter().map(|&t| t as i32));
+    let ran = next.len();
+    next.extend([2, 7]);
+    let second = cpu.fork_for_concurrent_use();
+    second
+        .generate_token_ids(&next, 3, &greedy(3))
+        .expect("second turn");
+    let stats = second.last_request_stats();
+    assert_eq!(
+        stats.cache_hit_tokens as usize, ran,
+        "the second turn must continue the first one's live state"
+    );
+    assert_eq!(stats.tokens_prefilled as usize, next.len() - ran);
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
 /// F10 knob: `set_lookahead_speculative` round-trips, so the serve / HTTP load
 /// paths can select it per the `[inference].speculative_lookahead` config.
 #[test]

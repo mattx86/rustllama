@@ -675,7 +675,18 @@ commands in the chat REPL/TUI mirror this verb set):
   prefix of the prompt, or cuts it back to the common prefix where the model can drop
   positions (`SeqModel::truncate`: K/V can, a recurrent state cannot)
   (`ContiguousEngine::seq_state_for`; `RUSTLLAMA_SEQ_PREFIX_REUSE=0` starts each from
-  empty): a chat's next turn re-prefilled the whole conversation. A hybrid's turn end is
+  empty): a chat's next turn re-prefilled the whole conversation. The live state is SHARED
+  with the engine's forks (`seq_live`, an `Arc`; a request takes it, so two at once never
+  share it): a streamed request runs on a fork, and a fork-local state was never seen again
+  — every streamed turn re-prefilled (`tests/pure_ssm_engine.rs`); that fork now reports
+  into the engine's stats, which its own slots had swallowed (`usage` and `/v1/metrics`
+  read zeros for every `SeqModel` chat). A model that cannot cut
+  its state back but can copy it (`SeqModel::checkpoints` / `checkpoint` / `restore`; Qwen4:
+  the DeltaNet / PLE states and the incomplete index group, the K/V rows truncated) has a
+  checkpoint taken one token before each prompt's end (`seq_prefill`: the prompt runs as
+  two forwards there): the next turn shares that prompt but not the reply as generated
+  (Qwen 3.5 / 4 re-render the reasoning trimmed), so the live state alone never matched
+  past it. A hybrid's turn end is
   pooled by the commit; the next request no longer stashes that same state again
   (`PrefixCachePool::has_hybrid_anchor`: Qwen3.5-4B's ~50 MB of recurrent state was copied a
   second time inside the next request's time to first token). RTX 3070 Ti, pp512 ms / decode
@@ -778,9 +789,27 @@ commands in the chat REPL/TUI mirror this verb set):
   `per_layer_token_embd` (Qwen4-35B-A3B: 160M x 128 IQ4_NL, ~11 GB — BORROWED from the
   mmap, only the looked-up rows are ever read), gated per stream against the hidden
   state and followed by a dilated causal conv (dilation = the n-gram size). On CUDA the
-  load plans VRAM: LM head first, then each layer's dense weights, the experts only once
-  every layer's dense weights fit; off CUDA every weight is offered to the dispatch, as
-  `GenModel` does. Sampling: a GGUF's `general.sampling.{temp,top_k,top_p,min_p}` is a
+  load plans VRAM (`Qwen4Model::plan_gpu`, 1.5 GiB held back a GPU): LM head first, then
+  each layer's dense weights, the experts only once every layer's dense weights fit. Over
+  several CUDA GPUs (`multi_gpu = "pp"`, or AUTO — unset, no tuner winner — where one GPU
+  would leave experts on the host; `off` or `tp` keep one GPU, and a SYSTEM-WIDE `tp` winner
+  another model's `tune` banked counts; `RUSTLLAMA_MOE_DEVICE_PLAN=0` too) the layers
+  split into contiguous stages (`plan_multi`): the last GPU takes the trailing layers whole,
+  the first the head and every leading layer's dense weights, then its trailing layers'
+  experts; the rest stay in host memory, registered by address (`MoeHostExperts`), and
+  the split is installed as a pipeline plan (`SeqModel::device_plan`, read by the engine's
+  `seq_model_placement`). Qwen4-35B-A3B Q4_K_M on 2x 8 GB: 20 of 40 layers' experts on the
+  GPUs (8 on one). PREFILL of a MoE layer (2+ rows) runs on the layer's GPU
+  (`moe_dev` -> `accel::cuda_moe_prefill_rows` -> `CudaMatvecCache::moe_ffn_prefill_rows`:
+  the prefill block's device router, sort and grouped expert GEMMs over host rows, one
+  upload and one download): a GPU layer over its experts' device copies, a host-expert
+  layer streaming its experts through the staging buffer (the model's claim) from
+  `RUSTLLAMA_MOE_STREAM_MIN_ROWS` rows. It had run a batched GEMM per picked expert and
+  matrix with a host round trip each — and the host experts on the CPU. The grouped downs
+  take Q4_K (`moe_grouped_modes`: the gate/up launch's register-direct kernel over the
+  down table alone, no second output). Its chunks are 2048 rows (a host layer's 432 MiB
+  cross PCIe once a chunk). Decode is unchanged. Off CUDA every weight is offered to the
+  dispatch, as `GenModel` does. Sampling: a GGUF's `general.sampling.{temp,top_k,top_p,min_p}` is a
   tier of `recommended_sampling` below the sidecar and the arch table (`qwen4exp` is in
   the table: temp 1.0, top_k 20, top_p 0.95). Not read: the MTP sidecar, the vision
   tower (mmproj), `ple.image_token_id`; `rope.dimension_sections` is mRoPE, the same as

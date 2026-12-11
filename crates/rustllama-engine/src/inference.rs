@@ -64,8 +64,12 @@ pub struct ContiguousEngine {
     /// runs, so those paths are byte-identical.
     seq_model: Option<Arc<dyn rustllama_models::gen_arch::SeqModel>>,
     /// The last request's [`Self::seq_model`] state and the tokens it has run: the next
-    /// request continues it over their common prefix ([`Self::seq_state_for`]).
-    seq_live: Mutex<Option<SeqLive>>,
+    /// request continues it over their common prefix ([`Self::seq_state_for`]). SHARED
+    /// with every fork ([`Self::fork_for_concurrent_use`]): a streamed `SeqModel` request
+    /// runs on a fork of its own, so a fork-local state was never seen again — every chat
+    /// turn prefilled its whole conversation. A request TAKES the state, so two at once
+    /// never share it (the second starts from empty).
+    seq_live: Arc<Mutex<Option<SeqLive>>>,
     tokenizer: Option<Arc<Tokenizer>>,
     state: Arc<Mutex<EngineState>>,
     /// Dedicated SYCL worker thread. All streaming generation and
@@ -2730,7 +2734,7 @@ impl ContiguousEngine {
                 (None, Some(m)) => Some(m as Arc<dyn rustllama_models::gen_arch::SeqModel>),
                 (None, None) => None,
             },
-            seq_live: Mutex::new(None),
+            seq_live: Arc::new(Mutex::new(None)),
             expert_usage,
             kv_persist_owner: true,
             cacheblend: None,
@@ -3454,7 +3458,7 @@ impl ContiguousEngine {
             lock_registry,
             // Safetensors VLM path is never a canonical Mamba model.
             seq_model: None,
-            seq_live: Mutex::new(None),
+            seq_live: Arc::new(Mutex::new(None)),
             // Safetensors weights are owned-heap (nothing mmap-backed
             // to pin), so the expert learning cache never applies.
             expert_usage: None,
@@ -3630,7 +3634,7 @@ impl ContiguousEngine {
             lock_registry,
             // Packed MLX-affine VLM path is never a canonical Mamba model.
             seq_model: None,
-            seq_live: Mutex::new(None),
+            seq_live: Arc::new(Mutex::new(None)),
             // Packed MLX-affine weights are owned-heap blobs (nothing
             // mmap-backed to pin), so the expert learning cache never applies.
             expert_usage: None,
@@ -5263,8 +5267,8 @@ impl ContiguousEngine {
             eagle_head: self.eagle_head.clone(),
             // F9-tail — forks inherit the parent's canonical-Mamba model (Arc-shared).
             seq_model: self.seq_model.clone(),
-            // A fork starts with no live sequence of its own.
-            seq_live: Mutex::new(None),
+            // The parent's live sequence, shared (see the field).
+            seq_live: Arc::clone(&self.seq_live),
             image_wrapper: self.image_wrapper.clone(),
             vision_feature_memo: Arc::clone(&self.vision_feature_memo),
             // Forks share the parent's locked ranges: they use the same
@@ -5412,8 +5416,9 @@ impl ContiguousEngine {
     /// one) that sent every Gemma / GLM / Qwen4 / DeepSeek V4 / Inkling weight to the
     /// CPU. `None` for every other model.
     fn seq_model_placement(&mut self) -> Option<crate::placement_auto::AutoPlacementDecision> {
-        self.seq_model.as_ref()?;
-        rustllama_models::accel::set_multi_gpu_plan(None);
+        let mm = self.seq_model.as_ref()?;
+        // The model's own multi-GPU split, if it made one (Qwen4 over several GPUs).
+        rustllama_models::accel::set_multi_gpu_plan(mm.device_plan());
         self.n_gpu_layers = u32::MAX;
         Some(crate::placement_auto::AutoPlacementDecision {
             n_gpu_layers: u32::MAX,
@@ -6010,17 +6015,23 @@ impl ContiguousEngine {
     /// back to the common prefix where the model can drop positions
     /// ([`SeqModel::truncate`](rustllama_models::gen_arch::SeqModel::truncate): attention
     /// K/V can, a recurrent state cannot) and at least `PREFIX_REUSE_MIN_TOKENS` are
-    /// shared. A chat's next turn re-sends the whole conversation: without this every
-    /// turn prefilled all of it again. The last prompt token always runs (its logits
-    /// give the first sampled token). Off with the prefix cache, under
-    /// `RUSTLLAMA_SEQ_PREFIX_REUSE=0`, and across LoRA adapters.
+    /// shared, or put back to the checkpoint a recurrent model took at the end of an
+    /// earlier prompt ([`SeqModel::restore`](rustllama_models::gen_arch::SeqModel::restore))
+    /// where that prompt is a prefix of this one. A chat's next turn re-sends the whole
+    /// conversation: without this every turn prefilled all of it again — and the live
+    /// state of a recurrent model has also run the reply, which the next prompt renders
+    /// differently (Qwen 3.5 / 4: the reasoning trimmed), so only the checkpoint reaches
+    /// it there. The last prompt token always runs (its logits give the first sampled
+    /// token). Off with the prefix cache, under `RUSTLLAMA_SEQ_PREFIX_REUSE=0`, and
+    /// across LoRA adapters.
     fn seq_state_for(
         &self,
         mm: &dyn rustllama_models::gen_arch::SeqModel,
         sampling: &SamplingParams,
         prompt: &[i32],
-    ) -> (Box<dyn std::any::Any + Send>, usize) {
+    ) -> SeqStart {
         let live = self.seq_live.lock().ok().and_then(|mut g| g.take());
+        let live_len = live.as_ref().map(|l| l.ids.len());
         if let Some(mut l) = live.filter(|_| self.prefix_cache && seq_prefix_reuse_on()) {
             if l.lora == sampling.lora_adapter && !prompt.is_empty() {
                 let lcp = l
@@ -6030,24 +6041,90 @@ impl ContiguousEngine {
                     .take_while(|(a, b)| a == b)
                     .count()
                     .min(prompt.len() - 1);
-                if lcp == l.ids.len() {
-                    return (l.state, lcp);
+                // A checkpoint inside the shared prefix stays one of this sequence's.
+                let ckpt = l.ckpt.take().filter(|c| c.0 <= lcp);
+                let mut reused = None;
+                if lcp == l.ids.len()
+                    || (lcp >= PREFIX_REUSE_MIN_TOKENS && mm.truncate(l.state.as_mut(), lcp))
+                {
+                    reused = Some(lcp);
+                } else if let Some((at, c)) = ckpt.as_ref() {
+                    if *at >= PREFIX_REUSE_MIN_TOKENS && mm.restore(l.state.as_mut(), c.as_ref()) {
+                        reused = Some(*at);
+                    }
                 }
-                if lcp >= PREFIX_REUSE_MIN_TOKENS && mm.truncate(l.state.as_mut(), lcp) {
-                    return (l.state, lcp);
+                if let Some(reused) = reused {
+                    tracing::debug!(
+                        reused,
+                        live = live_len,
+                        prompt = prompt.len(),
+                        "seq prefix reuse"
+                    );
+                    return SeqStart {
+                        state: l.state,
+                        reused,
+                        ckpt,
+                    };
                 }
             }
         }
-        (mm.new_state(), 0)
+        tracing::debug!(
+            reused = 0,
+            live = live_len,
+            prompt = prompt.len(),
+            "seq prefix reuse"
+        );
+        SeqStart {
+            state: mm.new_state(),
+            reused: 0,
+            ckpt: None,
+        }
+    }
+
+    /// Run `prompt[reused..]` on `state`, the last token's logits into `logits`. Where
+    /// the model takes checkpoints
+    /// ([`SeqModel::checkpoints`](rustllama_models::gen_arch::SeqModel::checkpoints)) and
+    /// the prefix is kept for the next request, the run stops one token short to take one
+    /// there (`ckpt`): the next turn of a chat shares this prompt but not the reply as
+    /// generated, and a recurrent state cannot be cut back to it.
+    fn seq_prefill(
+        &self,
+        mm: &dyn rustllama_models::gen_arch::SeqModel,
+        prompt: &[i32],
+        reused: usize,
+        state: &mut (dyn std::any::Any + Send),
+        ckpt: &mut Option<(usize, Box<dyn std::any::Any + Send>)>,
+        logits: &mut [f32],
+    ) {
+        let at = prompt.len() - 1;
+        let want = self.prefix_cache
+            && seq_prefix_reuse_on()
+            && at >= PREFIX_REUSE_MIN_TOKENS
+            && at >= reused
+            && ckpt.as_ref().is_none_or(|c| c.0 < at)
+            && mm.checkpoints();
+        if want {
+            if at > reused {
+                mm.forward(&prompt[reused..at], state, logits);
+            }
+            if let Some(c) = mm.checkpoint(state) {
+                *ckpt = Some((at, c));
+            }
+            mm.forward(&prompt[at..], state, logits);
+        } else {
+            mm.forward(&prompt[reused..], state, logits);
+        }
     }
 
     /// Keep a finished [`SeqModel`](rustllama_models::gen_arch::SeqModel) request's state
-    /// (it has run exactly `ids`) for the next request ([`Self::seq_state_for`]).
+    /// (it has run exactly `ids`) and its checkpoint for the next request
+    /// ([`Self::seq_state_for`]).
     fn seq_state_keep(
         &self,
         sampling: &SamplingParams,
         ids: Vec<i32>,
         state: Box<dyn std::any::Any + Send>,
+        ckpt: Option<(usize, Box<dyn std::any::Any + Send>)>,
     ) {
         if !self.prefix_cache || !seq_prefix_reuse_on() {
             return;
@@ -6057,6 +6134,7 @@ impl ContiguousEngine {
                 ids,
                 lora: sampling.lora_adapter.clone(),
                 state,
+                ckpt,
             });
         }
     }
@@ -6085,13 +6163,24 @@ impl ContiguousEngine {
         rustllama_models::accel::set_cpu_force_patterns(self.cpu_force_patterns.clone());
         let vocab = mm.vocab_size();
         let mut logits = vec![0f32; vocab];
-        let (mut state, reused) = self.seq_state_for(mm, sampling, prompt_ids);
+        let SeqStart {
+            mut state,
+            reused,
+            mut ckpt,
+        } = self.seq_state_for(mm, sampling, prompt_ids);
         let mut ran: Vec<i32> = prompt_ids.to_vec();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
         // Prefill: the prompt past what the live state already holds; the last token
         // leaves the next-token logits in `logits`.
         let t_prefill = std::time::Instant::now();
-        mm.forward(&prompt_ids[reused..], state.as_mut(), &mut logits);
+        self.seq_prefill(
+            mm,
+            prompt_ids,
+            reused,
+            state.as_mut(),
+            &mut ckpt,
+            &mut logits,
+        );
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let mut decode_ms = 0.0f64;
 
@@ -6121,7 +6210,7 @@ impl ContiguousEngine {
             ran.push(next_tok as i32);
             decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
         }
-        self.seq_state_keep(sampling, ran, state);
+        self.seq_state_keep(sampling, ran, state, ckpt);
         self.commit_request_stats(seq_request_stats(
             prompt_ids.len(),
             reused,
@@ -7260,11 +7349,22 @@ impl ContiguousEngine {
         rustllama_models::accel::set_cpu_force_patterns(self.cpu_force_patterns.clone());
         let vocab = mm.vocab_size();
         let mut logits = vec![0f32; vocab];
-        let (mut state, reused) = self.seq_state_for(mm, sampling, prompt_ids);
+        let SeqStart {
+            mut state,
+            reused,
+            mut ckpt,
+        } = self.seq_state_for(mm, sampling, prompt_ids);
         let mut ran: Vec<i32> = prompt_ids.to_vec();
         let mut history: Vec<u32> = prompt_ids.iter().map(|&t| t as u32).collect();
         let t_prefill = std::time::Instant::now();
-        mm.forward(&prompt_ids[reused..], state.as_mut(), &mut logits);
+        self.seq_prefill(
+            mm,
+            prompt_ids,
+            reused,
+            state.as_mut(),
+            &mut ckpt,
+            &mut logits,
+        );
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let mut decode_ms = 0.0f64;
         let mut emitted = 0usize;
@@ -7317,7 +7417,7 @@ impl ContiguousEngine {
             ran.push(next_tok as i32);
             decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
         }
-        self.seq_state_keep(sampling, ran, state);
+        self.seq_state_keep(sampling, ran, state, ckpt);
         // Flush any buffered partial multi-byte tail (truncated mid-char).
         let tail = utf8.flush(|ids| tokenizer.decode(ids, true).unwrap_or_default());
         if !tail.is_empty() {
@@ -11547,7 +11647,13 @@ impl ContiguousEngine {
         // chat / generate stream sampled token 0 to `max_tokens`. Those stream through
         // the token-id path, which routes to the model's own forward.
         if self.seq_model.is_some() {
-            let engine = self.fork_for_concurrent_use();
+            // The fork is this request's owned handle on the engine (it shares the live
+            // sequence, `seq_live`); its stats are this engine's — a fork's own slots were
+            // dropped with it, and the request's `usage` / `/v1/metrics` read zeros.
+            let mut engine = self.fork_for_concurrent_use();
+            engine.last_stats = Arc::clone(&self.last_stats);
+            engine.cumulative_stats = Arc::clone(&self.cumulative_stats);
+            engine.ema_tok_s_bits = Arc::clone(&self.ema_tok_s_bits);
             let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Token, String>>(4);
             tokio::task::spawn_blocking(move || {
                 let ids = match tokenizer.encode(&prompt, tokenizer.add_bos_token()) {
@@ -14014,6 +14120,18 @@ struct SeqLive {
     /// The request's LoRA adapter: a state run under one is not another's.
     lora: Option<String>,
     state: Box<dyn std::any::Any + Send>,
+    /// `(n, checkpoint)`: what `state` held after `ids[..n]`, for a model that cannot cut
+    /// its state back ([`SeqModel::checkpoint`](rustllama_models::gen_arch::SeqModel::checkpoint)).
+    ckpt: Option<(usize, Box<dyn std::any::Any + Send>)>,
+}
+
+/// Where a [`SeqModel`](rustllama_models::gen_arch::SeqModel) request starts
+/// ([`ContiguousEngine::seq_state_for`]): the state, the prompt tokens it already holds,
+/// and a checkpoint inside them to keep.
+struct SeqStart {
+    state: Box<dyn std::any::Any + Send>,
+    reused: usize,
+    ckpt: Option<(usize, Box<dyn std::any::Any + Send>)>,
 }
 
 /// `RUSTLLAMA_SEQ_PREFIX_REUSE=0` starts every per-layer-forward request from an empty

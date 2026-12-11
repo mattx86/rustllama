@@ -41,6 +41,7 @@
 //! states are recurrent).
 
 use std::any::Any;
+use std::sync::Arc;
 
 use half::f16;
 use rayon::prelude::*;
@@ -50,7 +51,6 @@ use rustllama_tensor::{Dtype, Tensor};
 
 use crate::gen_arch::{
     md_bool, md_bool_array, md_f32, md_u32, missing, mm, trace, trace_on, CatProj, SeqModel,
-    PREFILL_ROWS,
 };
 use crate::llama_arch::{load_norm, load_weight, LlamaLoadError};
 use crate::llama_config::ConfigError;
@@ -314,10 +314,17 @@ pub struct Moe {
     gate: Vec<Tensor>,
     up: Vec<Tensor>,
     down: Vec<Tensor>,
+    /// The whole `[n_exp, ..]` expert tensors `gate` / `up` / `down` are views of: the
+    /// GPU prefill takes a layer's experts as these ([`Qwen4Model::moe_dev`]).
+    gate_exps: Tensor,
+    up_exps: Tensor,
+    down_exps: Tensor,
     sh_gate: Tensor,
     sh_up: Tensor,
     sh_down: Tensor,
     sh_scale: Vec<f32>,
+    /// `sh_scale` as the GGUF's f32 tensor (the device router computes the gate).
+    sh_scale_t: Tensor,
     d_ff: usize,
     d_ff_sh: usize,
     top_k: usize,
@@ -406,6 +413,9 @@ struct DnDims {
 }
 
 pub struct Qwen4Model {
+    /// The prefill staging buffer's claim for host-expert layers. FIRST, so it is dropped
+    /// (every staging copy waited out) before the host experts those copies read.
+    stage: Option<StageClaim>,
     pub arch: String,
     pub vocab: usize,
     pub ctx_train: usize,
@@ -436,6 +446,45 @@ pub struct Qwen4Model {
     gpu_dense: u32,
     gpu_experts: u32,
     head_on_gpu: bool,
+    /// Per layer: its routed experts stay in host memory ([`Self::plan_gpu`]).
+    host_experts: Vec<bool>,
+    /// The split over several GPUs, if the load made one ([`SeqModel::device_plan`]).
+    plan: Option<Arc<crate::accel::MultiGpuPlan>>,
+    /// The host experts, registered by address: the dispatch keeps them on the CPU.
+    _host_reg: Option<crate::accel::MoeHostExperts>,
+}
+
+/// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
+/// dropping it first waits until no staging copy reads the host experts any more.
+struct StageClaim(#[allow(dead_code)] crate::accel::MoeStageClaim);
+
+impl Drop for StageClaim {
+    fn drop(&mut self) {
+        crate::accel::cuda_moe_stage_quiesce();
+    }
+}
+
+/// Prefill rows per pass. Larger than the generic forward's: a host-expert layer streams
+/// its experts to the GPU once a chunk (432 MiB a layer on Qwen4-35B-A3B).
+const PREFILL_ROWS: usize = 2048;
+
+/// VRAM each GPU keeps free beyond the weights: the CUDA scratch of a 2048-row prefill
+/// (the MoE slab ~390 MiB, the batched projections' in / out) and the weight arena's slack.
+const GPU_RESERVE: u64 = 3 << 29;
+
+/// The recurrent part of a [`Qwen4State`] after `len` tokens ([`SeqModel::checkpoint`]):
+/// every DeltaNet layer's conv and recurrent state, the attention layers' incomplete index
+/// group and the PLE contexts. K/V and complete index groups are cut back instead.
+struct Qwen4Ckpt {
+    len: usize,
+    layers: Vec<CkptLayer>,
+    ple_prev: Vec<u64>,
+    ple_hist: Vec<f32>,
+}
+
+enum CkptLayer {
+    Dn { conv: Vec<f32>, s: Vec<f32> },
+    Attn { raw: Vec<f32> },
 }
 
 /// One attention layer's per-request state.
@@ -596,11 +645,15 @@ impl Qwen4Model {
                 gate: views(&gate_big, d_ff, d),
                 up: views(&up_big, d_ff, d),
                 down: views(&down_big, d, d_ff),
+                gate_exps: gate_big,
+                up_exps: up_big,
+                down_exps: down_big,
                 router,
                 sh_gate,
                 sh_up: w("ffn_up_shexp.weight")?,
                 sh_down: w("ffn_down_shexp.weight")?,
                 sh_scale: n("ffn_gate_inp_shexp.weight")?,
+                sh_scale_t: w("ffn_gate_inp_shexp.weight")?,
                 d_ff,
                 d_ff_sh,
                 top_k: top_k.clamp(1, n_exp),
@@ -691,6 +744,7 @@ impl Qwen4Model {
         let inv_freq = crate::accel::rope_inv_freq_table(rope_dim, theta);
         let tok_id = |s: &str| md_u32(gguf, s);
         let mut m = Qwen4Model {
+            stage: None,
             arch: arch.clone(),
             vocab,
             ctx_train,
@@ -717,8 +771,26 @@ impl Qwen4Model {
             gpu_dense: 0,
             gpu_experts: 0,
             head_on_gpu: false,
+            host_experts: vec![false; n_layers],
+            plan: None,
+            _host_reg: None,
         };
         m.plan_gpu();
+        let host_layers = m.host_experts.iter().filter(|&&h| h).count();
+        let stages: Vec<String> = match &m.plan {
+            Some(p) => {
+                let mut v: Vec<(u32, usize)> = Vec::new();
+                for li in 0..n_layers {
+                    let dev = p.layer_device(li).map_or(u32::MAX, |t| t.device_index);
+                    match v.last_mut() {
+                        Some((d, c)) if *d == dev => *c += 1,
+                        _ => v.push((dev, 1)),
+                    }
+                }
+                v.iter().map(|(d, c)| format!("cuda:{d} x{c}")).collect()
+            }
+            None => Vec::new(),
+        };
         tracing::info!(
             arch = %arch,
             layers = n_layers,
@@ -729,24 +801,133 @@ impl Qwen4Model {
             gpu_dense = m.gpu_dense,
             gpu_experts = m.gpu_experts,
             head_on_gpu = m.head_on_gpu,
+            host_expert_layers = host_layers,
+            stages = %stages.join(", "),
+            staging = m.stage.is_some(),
             "Qwen4 forward (qwen4_arch) loaded"
         );
         Ok(m)
     }
 
-    /// Size the GPU cutoffs to free VRAM: the LM head first, then every layer's
-    /// non-expert weights (each read every token), then the routed experts layer by
-    /// layer, ~1.5 GiB held back. Off CUDA every layer is offered to the dispatch.
+    /// A layer's non-expert weights' bytes (each read every token).
+    fn dense_bytes(l: &Layer) -> u64 {
+        let m = &l.moe;
+        l.attn_hc.bytes()
+            + l.ffn_hc.bytes()
+            + tensor_bytes(&m.router)
+            + tensor_bytes(&m.sh_gate)
+            + tensor_bytes(&m.sh_up)
+            + tensor_bytes(&m.sh_down)
+            + match &l.mixer {
+                Mixer::Dn(x) => {
+                    x.qkv_z
+                        .tensors()
+                        .iter()
+                        .chain(x.beta_alpha.tensors())
+                        .map(tensor_bytes)
+                        .sum::<u64>()
+                        + tensor_bytes(&x.out)
+                }
+                Mixer::Attn(x) => {
+                    tensor_bytes(&x.wq)
+                        + tensor_bytes(&x.wk)
+                        + tensor_bytes(&x.wv)
+                        + tensor_bytes(&x.wo)
+                        + x.indexer
+                            .as_ref()
+                            .map_or(0, |i| tensor_bytes(&i.wq) + tensor_bytes(&i.wk))
+                }
+            }
+    }
+
+    /// A layer's routed experts' bytes.
+    fn expert_bytes(l: &Layer) -> u64 {
+        let m = &l.moe;
+        tensor_bytes(&m.gate_exps) + tensor_bytes(&m.up_exps) + tensor_bytes(&m.down_exps)
+    }
+
+    /// The staging buffer a host-expert layer's GPU prefill streams its experts through.
+    fn stage_bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|l| {
+                let m = &l.moe;
+                rustllama_kernels_cuda::moe_stage_need(
+                    [
+                        m.gate_exps.storage.as_bytes().len(),
+                        m.up_exps.storage.as_bytes().len(),
+                        m.down_exps.storage.as_bytes().len(),
+                    ],
+                    m.gate.len(),
+                ) as u64
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Place the weights over free VRAM: the LM head, the output mix and the PLE
+    /// projections on the first GPU, then every layer's non-expert weights (each read
+    /// every token), then the routed experts layer by layer, [`GPU_RESERVE`] held back a
+    /// GPU (and the staging buffer where some experts stay in host memory). Over several
+    /// GPUs (`multi_gpu` auto or `pp`, [`Self::plan_multi`]) the layers split into
+    /// contiguous stages; on one, the cutoffs `gpu_dense` / `gpu_experts`. The experts that
+    /// do not fit stay in host memory: their decode runs on the CPU, their prefill streams
+    /// them to the GPU ([`Self::moe_dev`]). Off CUDA every layer is offered to the dispatch.
     fn plan_gpu(&mut self) {
-        let n = self.layers.len() as u32;
+        let n = self.layers.len();
+        self.host_experts = vec![false; n];
         if !crate::accel::cuda_active() {
             self.gpu_dense = u32::MAX;
             self.gpu_experts = u32::MAX;
             self.head_on_gpu = true;
             return;
         }
+        let devs = crate::accel::usable_cuda_device_indices();
+        let split_ok = devs.len() >= 2
+            && devs[0] == 0
+            && (crate::accel::multi_gpu_mode_is_pipeline()
+                || crate::accel::multi_gpu_mode_is_auto())
+            && std::env::var("RUSTLLAMA_MOE_DEVICE_PLAN").map_or(true, |v| v.trim() != "0");
+        if !(split_ok && self.plan_multi(&devs)) {
+            self.plan_single();
+        }
+        // The host experts: CPU tensors for the dispatch, and the staging buffer their
+        // prefill streams them through, on the GPU of their stage (the first).
+        let host: Vec<(usize, usize)> = self
+            .layers
+            .iter()
+            .zip(&self.host_experts)
+            .filter(|(_, &h)| h)
+            .flat_map(|(l, _)| {
+                let m = &l.moe;
+                [&m.gate_exps, &m.up_exps, &m.down_exps].map(|t| {
+                    let b = t.storage.as_bytes();
+                    (b.as_ptr() as usize, b.len())
+                })
+            })
+            .collect();
+        if !host.is_empty() {
+            self._host_reg = Some(crate::accel::MoeHostExperts::register(&host));
+            let dev = self
+                .plan
+                .as_ref()
+                .and_then(|p| {
+                    let li = self.host_experts.iter().position(|&h| h)?;
+                    p.layer_device(li).map(|t| t.device_index)
+                })
+                .unwrap_or(0);
+            self.stage =
+                crate::accel::cuda_claim_moe_stage(self.stage_bytes() as usize, false, &[dev])
+                    .map(StageClaim);
+        }
+    }
+
+    /// The one-GPU placement: the head, then the layers' dense weights in order, then
+    /// their experts in order once every layer's dense weights fit.
+    fn plan_single(&mut self) {
+        let n = self.layers.len();
         let free = rustllama_kernels_cuda::device_free_bytes(0).unwrap_or(0);
-        let mut budget = free.saturating_sub(3 << 29);
+        let mut budget = free.saturating_sub(GPU_RESERVE);
         let head = tensor_bytes(&self.output);
         self.head_on_gpu = head <= budget;
         if self.head_on_gpu {
@@ -756,64 +937,133 @@ impl Qwen4Model {
         if let Some(p) = &self.ple {
             budget = budget.saturating_sub(tensor_bytes(&p.key) + tensor_bytes(&p.value));
         }
-        let dense = |l: &Layer| -> u64 {
-            let m = &l.moe;
-            l.attn_hc.bytes()
-                + l.ffn_hc.bytes()
-                + tensor_bytes(&m.router)
-                + tensor_bytes(&m.sh_gate)
-                + tensor_bytes(&m.sh_up)
-                + tensor_bytes(&m.sh_down)
-                + match &l.mixer {
-                    Mixer::Dn(x) => {
-                        x.qkv_z
-                            .tensors()
-                            .iter()
-                            .chain(x.beta_alpha.tensors())
-                            .map(tensor_bytes)
-                            .sum::<u64>()
-                            + tensor_bytes(&x.out)
-                    }
-                    Mixer::Attn(x) => {
-                        tensor_bytes(&x.wq)
-                            + tensor_bytes(&x.wk)
-                            + tensor_bytes(&x.wv)
-                            + tensor_bytes(&x.wo)
-                            + x.indexer
-                                .as_ref()
-                                .map_or(0, |i| tensor_bytes(&i.wq) + tensor_bytes(&i.wk))
-                    }
-                }
-        };
-        let mut nd = 0u32;
+        let mut nd = 0usize;
         for l in &self.layers {
-            let b = dense(l);
+            let b = Self::dense_bytes(l);
             if b > budget {
                 break;
             }
             budget -= b;
             nd += 1;
         }
-        let mut ne = 0u32;
+        let mut ne = 0usize;
         if nd == n {
-            for l in &self.layers {
-                let m = &l.moe;
-                let b: u64 = m
-                    .gate
-                    .iter()
-                    .chain(&m.up)
-                    .chain(&m.down)
-                    .map(tensor_bytes)
-                    .sum();
-                if b > budget {
-                    break;
+            let all: u64 = self.layers.iter().map(Self::expert_bytes).sum();
+            if all <= budget {
+                ne = n;
+            } else {
+                // Some stay on the host: their prefill needs the staging buffer.
+                budget = budget.saturating_sub(self.stage_bytes());
+                for l in &self.layers {
+                    let b = Self::expert_bytes(l);
+                    if b > budget {
+                        break;
+                    }
+                    budget -= b;
+                    ne += 1;
                 }
-                budget -= b;
-                ne += 1;
             }
         }
-        self.gpu_dense = nd;
-        self.gpu_experts = ne;
+        self.gpu_dense = nd as u32;
+        self.gpu_experts = ne as u32;
+        for (li, h) in self.host_experts.iter_mut().enumerate() {
+            *h = li >= ne;
+        }
+    }
+
+    /// The placement over the GPUs `devs` (the first the default device): the last GPU
+    /// takes the trailing layers whole (non-expert weights and experts) while they fit,
+    /// the one before it the layers before those, and so on; the first GPU holds the
+    /// head, the output mix, the PLE projections and the leading layers' non-expert
+    /// weights, then the experts of as many of its trailing layers as fit — the rest stay
+    /// in host memory (decoded on the CPU, prefilled through the staging buffer). Under
+    /// `multi_gpu` auto only where one GPU would leave experts on the host. False = no
+    /// split (one GPU suffices, or the first cannot hold its share): [`Self::plan_single`].
+    fn plan_multi(&mut self, devs: &[u32]) -> bool {
+        use crate::accel::{DeviceTarget, GpuBackend, MultiGpuPlan};
+        let n = self.layers.len();
+        let dense: Vec<u64> = self.layers.iter().map(Self::dense_bytes).collect();
+        let experts: Vec<u64> = self.layers.iter().map(Self::expert_bytes).collect();
+        let budgets: Vec<u64> = devs
+            .iter()
+            .map(|&d| {
+                rustllama_kernels_cuda::device_free_bytes(d)
+                    .unwrap_or(0)
+                    .saturating_sub(GPU_RESERVE)
+            })
+            .collect();
+        let head = tensor_bytes(&self.output);
+        let fixed = self.out_mix.bytes()
+            + self
+                .ple
+                .as_ref()
+                .map_or(0, |p| tensor_bytes(&p.key) + tensor_bytes(&p.value));
+        let whole = head + fixed + dense.iter().sum::<u64>() + experts.iter().sum::<u64>();
+        if crate::accel::multi_gpu_mode_is_auto() && whole <= budgets[0] {
+            return false;
+        }
+        let mut b0 = budgets[0];
+        let head_on_gpu = head <= b0;
+        if head_on_gpu {
+            b0 -= head;
+        }
+        b0 = b0.saturating_sub(fixed);
+        // Stages from the last GPU back: whole layers from the end.
+        let mut dev_of = vec![0usize; n];
+        let mut end = n;
+        for di in (1..devs.len()).rev() {
+            let mut b = budgets[di];
+            while end > 0 && dense[end - 1] + experts[end - 1] <= b {
+                b -= dense[end - 1] + experts[end - 1];
+                end -= 1;
+                dev_of[end] = di;
+            }
+        }
+        // The first GPU: the leading layers' dense weights, then its trailing layers'
+        // experts (the staging buffer held back while any stay on the host).
+        let dense0: u64 = dense[..end].iter().sum();
+        if dense0 > b0 || end == n {
+            return false;
+        }
+        b0 -= dense0;
+        let first_gpu = if experts[..end].iter().sum::<u64>() > b0 {
+            let mut b = b0.saturating_sub(self.stage_bytes());
+            let mut f = end;
+            while f > 0 && experts[f - 1] <= b {
+                b -= experts[f - 1];
+                f -= 1;
+            }
+            f
+        } else {
+            0
+        };
+        let by_layer: Vec<DeviceTarget> = dev_of
+            .iter()
+            .map(|&di| DeviceTarget {
+                backend: GpuBackend::Cuda,
+                device_index: devs[di],
+            })
+            .collect();
+        let plan = MultiGpuPlan::new(
+            std::collections::HashMap::new(),
+            Some(DeviceTarget {
+                backend: GpuBackend::Cuda,
+                device_index: devs[0],
+            }),
+        )
+        .with_by_layer(by_layer);
+        if plan.distinct_gpu_count() < 2 {
+            return false;
+        }
+        self.plan = Some(Arc::new(plan));
+        self.head_on_gpu = head_on_gpu;
+        // The plan routes every layer; host experts are told apart by address.
+        self.gpu_dense = u32::MAX;
+        self.gpu_experts = u32::MAX;
+        for (li, h) in self.host_experts.iter_mut().enumerate() {
+            *h = li < first_gpu;
+        }
+        true
     }
 
     pub fn new_state(&self) -> Qwen4State {
@@ -1263,7 +1513,48 @@ impl Qwen4Model {
             .collect()
     }
 
+    /// A MoE layer's FFN over `n >= 2` rows on the GPU
+    /// ([`crate::accel::cuda_moe_prefill_rows`]: router, sort and the grouped expert GEMMs
+    /// on the layer's device — its host-memory experts streamed there), `None` where it
+    /// does not run. The host path ran a GEMM per picked expert and matrix, each with its
+    /// own host round trip — or, for the host experts, the CPU.
+    fn moe_dev(&self, li: usize, m: &Moe, x: &[f32], n: usize) -> Option<Vec<f32>> {
+        if n < 2 || li as u32 >= self.gpu_dense || !crate::accel::cuda_active() {
+            return None;
+        }
+        let d = self.d;
+        let spec = crate::moe::RouterSpec {
+            norm_topk: m.norm,
+            ..Default::default()
+        };
+        let sm = crate::accel::make_step_moe(
+            &m.router,
+            &spec,
+            None,
+            &m.gate_exps,
+            &m.up_exps,
+            &m.down_exps,
+            m.gate.len(),
+            m.top_k,
+            m.d_ff,
+            Some((&m.sh_gate, &m.sh_up, &m.sh_down)),
+            Some(&m.sh_scale_t),
+            d,
+            self.host_experts
+                .get(li)
+                .copied()
+                .unwrap_or(true)
+                .then_some(li as u32),
+        )?;
+        let mut out = vec![0f32; n * d];
+        crate::accel::set_current_layer_idx(li as u32);
+        crate::accel::cuda_moe_prefill_rows(&sm, x, &mut out, n, d, li).then_some(out)
+    }
+
     fn moe(&self, li: usize, m: &Moe, x: &[f32], n: usize) -> Vec<f32> {
+        if let Some(y) = self.moe_dev(li, m, x, n) {
+            return y;
+        }
         let d = self.d;
         let ne = m.gate.len();
         let mut lg = vec![0f32; n * ne];
@@ -1406,6 +1697,77 @@ impl SeqModel for Qwen4Model {
             .downcast_mut::<Qwen4State>()
             .expect("Qwen4Model::forward: state is not a Qwen4State");
         self.forward_tokens(ids, st, logits);
+    }
+
+    fn checkpoints(&self) -> bool {
+        true
+    }
+
+    fn checkpoint(&self, state: &(dyn Any + Send)) -> Option<Box<dyn Any + Send>> {
+        let st = state.downcast_ref::<Qwen4State>()?;
+        let layers = st
+            .layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Dn { conv, s } => CkptLayer::Dn {
+                    conv: conv.clone(),
+                    s: s.clone(),
+                },
+                LayerState::Attn(a) => CkptLayer::Attn { raw: a.raw.clone() },
+            })
+            .collect();
+        Some(Box::new(Qwen4Ckpt {
+            len: st.len,
+            layers,
+            ple_prev: st.ple_prev.clone(),
+            ple_hist: st.ple_hist.clone(),
+        }))
+    }
+
+    fn restore(&self, state: &mut (dyn Any + Send), ckpt: &(dyn Any + Send)) -> bool {
+        let (Some(st), Some(c)) = (
+            state.downcast_mut::<Qwen4State>(),
+            ckpt.downcast_ref::<Qwen4Ckpt>(),
+        ) else {
+            return false;
+        };
+        let kv = c.len * self.n_kv * self.hd;
+        let groups = (c.len / self.ix_ratio) * self.ix_dim;
+        let fits = c.len <= st.len
+            && c.layers.len() == st.layers.len()
+            && st.layers.iter().zip(&c.layers).all(|(l, k)| match (l, k) {
+                (LayerState::Dn { conv, s }, CkptLayer::Dn { conv: kc, s: ks }) => {
+                    conv.len() == kc.len() && s.len() == ks.len()
+                }
+                (LayerState::Attn(a), CkptLayer::Attn { .. }) => a.k.len() >= kv && a.v.len() >= kv,
+                _ => false,
+            });
+        if !fits {
+            return false;
+        }
+        for (l, k) in st.layers.iter_mut().zip(&c.layers) {
+            match (l, k) {
+                (LayerState::Dn { conv, s }, CkptLayer::Dn { conv: kc, s: ks }) => {
+                    conv.copy_from_slice(kc);
+                    s.copy_from_slice(ks);
+                }
+                (LayerState::Attn(a), CkptLayer::Attn { raw }) => {
+                    a.k.truncate(kv);
+                    a.v.truncate(kv);
+                    a.comp.truncate(groups);
+                    a.raw.clone_from(raw);
+                }
+                _ => unreachable!("checked above"),
+            }
+        }
+        st.ple_prev.clone_from(&c.ple_prev);
+        st.ple_hist.clone_from(&c.ple_hist);
+        st.len = c.len;
+        true
+    }
+
+    fn device_plan(&self) -> Option<Arc<crate::accel::MultiGpuPlan>> {
+        self.plan.clone()
     }
 }
 

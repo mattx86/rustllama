@@ -80,6 +80,30 @@ pub trait SeqModel: Send + Sync {
     fn truncate(&self, _state: &mut (dyn Any + Send), _len: usize) -> bool {
         false
     }
+    /// Whether [`Self::checkpoint`] takes checkpoints: a model whose state cannot be cut
+    /// back ([`Self::truncate`]) but can be copied at a position and put back there. The
+    /// engine then takes one at the end of each prompt — the next turn of a chat shares
+    /// the prompt, not the reply as it was generated.
+    fn checkpoints(&self) -> bool {
+        false
+    }
+    /// A copy of what [`Self::restore`] needs to put a state that has run more tokens back
+    /// to where `state` is now (a recurrent model: its recurrent state, not the K/V rows
+    /// it can drop). `None` where the model takes none.
+    fn checkpoint(&self, _state: &(dyn Any + Send)) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+    /// Put `state` back to `ckpt`, taken from this sequence after fewer (or as many)
+    /// tokens than `state` has run, those tokens its first ones. False (`state`
+    /// unchanged) where it cannot.
+    fn restore(&self, _state: &mut (dyn Any + Send), _ckpt: &(dyn Any + Send)) -> bool {
+        false
+    }
+    /// The model's own placement over several GPUs, which the engine installs at load
+    /// ([`crate::accel::set_multi_gpu_plan`]); `None` = no plan (one GPU at most).
+    fn device_plan(&self) -> Option<std::sync::Arc<crate::accel::MultiGpuPlan>> {
+        None
+    }
 }
 
 /// Prefill rows per pass. A windowed layer's K/V ring holds `window + PREFILL_ROWS`

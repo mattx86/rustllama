@@ -16493,7 +16493,7 @@ impl CudaMatvecCache {
             // 8c. Or a MoE layer's routed + shared experts, added into `hidden`.
             if let Some(m) = moe {
                 let g_ffn = prof.then(std::time::Instant::now);
-                if !unsafe { this.moe_ffn_prefill_resident(m, phn2, ph, n_new, d_model) } {
+                if !unsafe { this.moe_ffn_prefill_resident(m, phn2, ph, n_new, d_model, true) } {
                     return false;
                 }
                 if let Some(t) = g_ffn {
@@ -19931,7 +19931,8 @@ impl CudaMatvecCache {
     /// A MoE layer's FFN over `n` prefill rows that are already on the device — the
     /// device-resident prefill block's FFN: `x` (`[n, d_model]`, the post-attention
     /// normed rows) in, the routed experts' sum plus the scaled shared expert ADDED to
-    /// `out` (`[n, d_model]`, the residual stream). Router + top-k run on the device
+    /// `out` (`[n, d_model]`, the residual stream; written instead with `accum` false —
+    /// [`Self::moe_ffn_prefill_rows`]). Router + top-k run on the device
     /// (the decode step's routing, one block per row); only the picks come down, to
     /// sort the rows by expert — each expert's GEMMs need its row count on the host —
     /// and the sort goes back up as `perm` / `combine`. The routing weights and the
@@ -19948,6 +19949,7 @@ impl CudaMatvecCache {
         out: *mut f32,
         n: usize,
         d_model: usize,
+        accum: bool,
     ) -> bool {
         let r = m.routing;
         let (top_k, n_exp, d_ff) = (r.top_k, r.n_exp, m.d_ff);
@@ -20017,9 +20019,9 @@ impl CudaMatvecCache {
         }
         // Grouped launches throughout: sort on the device too, nothing comes back up.
         let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
-        let (gu, dn_w8, dn_f32) = self.moe_grouped_modes(kinds, d_model, d_ff);
+        let (gu, dn_w8, dn_f32, dn_q4k) = self.moe_grouped_modes(kinds, d_model, d_ff);
         let grouped = gu
-            && (dn_w8 || dn_f32)
+            && (dn_w8 || dn_f32 || dn_q4k)
             && n_exp <= 1024
             && self.prefill_moe_dev_sort
             && unsafe { rsl_cuda_moe_grouped_ok(self.stream.raw()) } == 1;
@@ -20051,14 +20053,14 @@ impl CudaMatvecCache {
             if unsafe { rsl_cuda_moe_stage_wait(self.stream.raw()) } != 0 {
                 return false;
             }
-            let ok = unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model) };
+            let ok = unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model, accum) };
             // What is queued now is the buffer's last reader, failure or not.
             self.moe_stage_finish();
             return ok;
         }
         if grouped {
             if let Some(wt) = self.moe_layer_table(m) {
-                return unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model) };
+                return unsafe { self.moe_rows_dev_sorted(m, &l, wt, x, out, n, d_model, accum) };
             }
         }
         if !stream_sync(&self.stream) {
@@ -20122,9 +20124,91 @@ impl CudaMatvecCache {
         }
         unsafe {
             self.moe_rows_dev(
-                &l, x, n, d_model, d_ff, top_k, &groups, None, None, m.shared, out, true,
+                &l, x, n, d_model, d_ff, top_k, &groups, None, None, m.shared, out, accum,
             )
         }
+    }
+
+    /// A MoE layer's FFN over `n` HOST rows `h` (`[n, d_model]`): the routed experts' sum
+    /// plus the scaled shared expert written to `out` (`[n, d_model]`) — the prefill of a
+    /// per-layer forward (a `SeqModel`: Qwen4), which keeps its residual on the host.
+    /// Router, top-k, the sort and the grouped expert GEMMs run exactly as in the prefill
+    /// block ([`Self::moe_ffn_prefill_resident`]): a device layer over its experts' device
+    /// copies (the ones its per-expert decode matvecs use), a host-expert layer
+    /// ([`StepMoe::host`]) by streaming its experts through the staging buffer (the caller
+    /// checked [`Self::moe_stage_ready`]). One upload, one download — the host path ran a
+    /// GEMM per picked expert and matrix, each with its own host round trip, or the CPU.
+    /// False (`out` unspecified) where it does not run: the caller runs the layer's FFN
+    /// on the host.
+    pub fn moe_ffn_prefill_rows(
+        &mut self,
+        m: &StepMoe<'_>,
+        h: &[f32],
+        out: &mut [f32],
+        n: usize,
+        d_model: usize,
+    ) -> bool {
+        let r = m.routing;
+        if n == 0
+            || h.len() != n * d_model
+            || out.len() != n * d_model
+            || self.stream_window_layers > 0
+            || !m.fits(d_model)
+            || !m.experts_fit(d_model)
+        {
+            return false;
+        }
+        // The rows in at `x` (the host-in layout), the result after everything.
+        let l = MoePfLayout::new(
+            n,
+            r.top_k,
+            r.n_exp,
+            d_model,
+            m.d_ff,
+            m.shared.map_or(0, |s| s.3),
+            true,
+        );
+        let o_out = (l.total + 63) & !63;
+        if !Self::ensure_scratch(
+            &mut self.moe_pf_slab,
+            &self.stream,
+            (o_out + n * d_model) * 4,
+        ) {
+            return false;
+        }
+        let hb: &[u8] = unsafe {
+            std::slice::from_raw_parts(h.as_ptr() as *const u8, std::mem::size_of_val(h))
+        };
+        if !self
+            .moe_pf_slab
+            .as_mut()
+            .unwrap()
+            .upload_at_async(l.x * 4, hb)
+        {
+            return false;
+        }
+        // A host-expert layer's experts start on their way to the staging buffer.
+        if m.host.is_some() && !self.moe_stage_begin(m) {
+            return false;
+        }
+        let (px, po) = {
+            let slab = self.moe_pf_slab.as_ref().unwrap();
+            (slab.f32_ptr_at(l.x) as *const f32, slab.f32_ptr_at(o_out))
+        };
+        // SAFETY: `px` / `po` are `[n, d_model]` regions of the slab sized above, past the
+        // scratch the FFN uses (its layout without the host rows ends at `l.x`).
+        if !unsafe { self.moe_ffn_prefill_resident(m, px, po, n, d_model, false) } {
+            // A staged copy the FFN never consumed is let go.
+            self.moe_stage_settle();
+            return false;
+        }
+        let ob: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * d_model * 4) };
+        self.moe_pf_slab
+            .as_ref()
+            .unwrap()
+            .download_at(o_out * 4, ob)
+            && consume_error_count() == 0
     }
 
     /// The device table of every expert's gate | up | down device pointers of MoE layer
@@ -20218,12 +20302,12 @@ impl CudaMatvecCache {
     /// the layer's FFN on the host.
     pub fn moe_stage_ready(&self, m: &StepMoe<'_>, d_model: usize) -> bool {
         let kinds = [m.gate_exps.0, m.up_exps.0, m.down_exps.0];
-        let (gu, dn_w8, dn_f32) = self.moe_grouped_modes(kinds, d_model, m.d_ff);
+        let (gu, dn_w8, dn_f32, dn_q4k) = self.moe_grouped_modes(kinds, d_model, m.d_ff);
         m.host.is_some()
             && m.fits(d_model)
             && m.experts_fit(d_model)
             && gu
-            && (dn_w8 || dn_f32)
+            && (dn_w8 || dn_f32 || dn_q4k)
             && self.prefill_moe_dev_sort
             && moe_stage_layout(m).is_some_and(|(_, t)| t <= self.moe_stage_bytes())
             // SAFETY: FFI query on this cache's live stream.
@@ -20368,7 +20452,8 @@ impl CudaMatvecCache {
     /// The device-sorted remainder of [`Self::moe_ffn_prefill_resident`] (the picks are in
     /// the slab): sort the rows by expert into `perm` / `combine` and the grouped
     /// launches' tiles on the device, queue the picks' copy to the host, then the shared
-    /// expert-sorted FFN with the layer's pointer table `wt` — no host round trip.
+    /// expert-sorted FFN with the layer's pointer table `wt` — no host round trip. Added
+    /// into `out` with `accum`, else written.
     ///
     /// # Safety
     /// As [`Self::moe_ffn_prefill_resident`]; `l` is its layout with the picks written.
@@ -20382,6 +20467,7 @@ impl CudaMatvecCache {
         out: *mut f32,
         n: usize,
         d_model: usize,
+        accum: bool,
     ) -> bool {
         let (top_k, n_exp, d_ff) = (m.routing.top_k, m.routing.n_exp, m.d_ff);
         let nk = n * top_k;
@@ -20457,7 +20543,7 @@ impl CudaMatvecCache {
                 Some(kinds),
                 m.shared,
                 out,
-                true,
+                accum,
             )
         }
     }
@@ -20504,13 +20590,17 @@ impl CudaMatvecCache {
     }
 
     /// Which grouped MoE expert launches apply to a layer of these kinds (gate, up, down)
-    /// and widths: (gate+up in one launch, the downs on int8, the downs on f32).
+    /// and widths: (gate+up in one launch, the Q8_0 / Q5_0 downs on int8, the Q8_0 / Q5_0
+    /// downs on f32, the Q4_K downs on int8). Q4_K downs (Qwen4's experts are Q4_K
+    /// throughout) run the gate/up launch's register-direct kernel over its first matrix
+    /// alone ([`moe_gemm_q4k_pair`] with no second output) — the same int8 dots and fold as
+    /// a dense Q4_K GEMM of those rows.
     fn moe_grouped_modes(
         &self,
         k: [CudaPackedKind; 3],
         d_model: usize,
         d_ff: usize,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool, bool, bool) {
         let on = self.prefill_moe_grouped;
         let gu = on
             && self.prefill_q4_k_w8a8_tc
@@ -20526,7 +20616,11 @@ impl CudaMatvecCache {
                 CudaPackedKind::Q5_0 => self.prefill_q5_0_f32,
                 _ => false,
             };
-        (gu, dn_w8, dn_f32)
+        let dn_q4k = on
+            && self.prefill_q4_k_w8a8_tc
+            && d_ff.is_multiple_of(256)
+            && k[2] == CudaPackedKind::Q4_K;
+        (gu, dn_w8, dn_f32, dn_q4k)
     }
 
     /// Every routed expert's gate/up -> SwiGLU -> down over its run of the gathered rows
@@ -20562,11 +20656,11 @@ impl CudaMatvecCache {
         let kinds_of = |g: &(usize, usize, MoeExpertMats<'_>)| [g.2 .0 .0, g.2 .1 .0, g.2 .2 .0];
         let first = kinds.or_else(|| groups.first().map(kinds_of));
         let uniform = dev.is_some() || groups.iter().all(|g| Some(kinds_of(g)) == first);
-        let (gu_m, dn_w8, dn_f32) = first.map_or((false, false, false), |k| {
+        let (gu_m, dn_w8, dn_f32, dn_q4k) = first.map_or((false, false, false, false), |k| {
             self.moe_grouped_modes(k, d_model, d_ff)
         });
         let gu_grp = uniform && gu_m;
-        let dn_grp = uniform && (dn_w8 || dn_f32);
+        let dn_grp = uniform && (dn_w8 || dn_f32 || dn_q4k);
         // The device tables both grouped launches read: (gate | up pointers, down
         // pointers, tiles, tile count) and the pointer table's stride.
         let mut grp: Option<(*const c_void, *const c_void, *const c_void, usize)> = None;
@@ -20725,6 +20819,28 @@ impl CudaMatvecCache {
         // the gate/up launch's mixed 16- / 24-row records where the device sort wrote them).
         if let (true, Some((_, wt, tiles, n_tiles))) = (dn_grp, grp) {
             let kind = first.map_or(CudaPackedKind::Q8_0, |k| k[2]);
+            if dn_q4k {
+                // Q4_K downs: the gate/up launch's kernel over the down table alone, the
+                // 16-row tiles (the device sort writes them in every mode).
+                return matches!(
+                    unsafe {
+                        moe_gemm_q4k_pair(
+                            &self.stream,
+                            wt,
+                            ntab,
+                            tiles,
+                            n_tiles,
+                            pa,
+                            nk,
+                            d_ff,
+                            d_model,
+                            pdp,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    Ok(true)
+                );
+            }
             if dn_w8 {
                 let (t2, n2, t3, n3) = match dev.and_then(|d| d.gu) {
                     Some(g) => g,

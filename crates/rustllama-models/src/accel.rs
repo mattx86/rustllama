@@ -13350,6 +13350,51 @@ pub fn cuda_moe_stream_prefill(
     g.moe_stage_ready(m, d_model)
 }
 
+/// A MoE layer's FFN over `n` host rows `x` (`[n, d_model]`) on the GPU, written to `out`
+/// — the prefill of a per-layer forward that keeps its residual on the host (Qwen4:
+/// `qwen4_arch`). The layer's CUDA device is its pipeline stage's (else the default);
+/// router, top-k, sort and the grouped expert GEMMs run there
+/// ([`ck::CudaMatvecCache::moe_ffn_prefill_rows`]), a device layer over its experts' device
+/// copies, a host-expert layer ([`ck::StepMoe::host`]) streaming its experts through the
+/// staging buffer (the model's claim, [`cuda_claim_moe_stage`]) — from
+/// `RUSTLLAMA_MOE_STREAM_MIN_ROWS` rows, as the prefill block. `false` = not run (no
+/// CUDA, too few rows, an imatrix being collected, no staging room, a launch failed): the
+/// caller runs the layer's FFN on the host.
+pub fn cuda_moe_prefill_rows(
+    m: &ck::StepMoe<'_>,
+    x: &[f32],
+    out: &mut [f32],
+    n: usize,
+    d_model: usize,
+    layer_idx: usize,
+) -> bool {
+    if !cuda_active() || n < 2 || crate::imatrix_collect::is_collecting() {
+        return false;
+    }
+    if m.host.is_some() && n < moe_stream_min_rows() {
+        return false;
+    }
+    let device = pipeline_layer_cuda_device(layer_idx).unwrap_or(CUDA_DEFAULT_DEVICE);
+    // Read before the cache lock (a claim takes them in the other order).
+    let (claimed, direct) = moe_stage_claimed(device);
+    let Some(cache) = cuda_cache_for(device) else {
+        return false;
+    };
+    let Ok(mut g) = cache.lock() else {
+        return false;
+    };
+    sync_cuda_prefill_flags(&mut g);
+    if m.host.is_some() {
+        if g.moe_stage_bytes() < claimed && !g.reserve_moe_stage(claimed, direct) {
+            return false;
+        }
+        if !g.moe_stage_ready(m, d_model) {
+            return false;
+        }
+    }
+    g.moe_ffn_prefill_rows(m, x, out, n, d_model)
+}
+
 /// Size CUDA `device`'s staging buffer for host-expert MoE layers' prefill (`bytes` =
 /// the largest claim on it, [`ck::moe_stage_need`]; 0 frees it). `direct`: every
 /// claimant's experts are page-locked (else a stager bounces them, see
@@ -21704,7 +21749,7 @@ pub fn try_matvec_tensor_usm_f32(
     // here; CPU tensors are already caught by `tensor_forced_to_cpu` (the plan
     // is folded into it above), and default-device-CUDA / active-SYCL targets
     // fall through to the existing blocks. A routed miss also falls through.
-    if multi_gpu_plan_active() {
+    if multi_gpu_plan_active() && !weight_forced_to_cpu(w) {
         if let Some(plan) = multi_gpu_plan() {
             if let Some(t) = plan.device_for(&w.name, current_layer_idx()) {
                 if t.backend == GpuBackend::Cuda
@@ -23604,7 +23649,7 @@ pub fn try_matvec_tensor_batched_usm_f32(
     // Phase 4 cross-GPU routing (batched twin — see the single-row hook).
     // INERT unless a heat plan is installed; only a NON-default CUDA device is
     // handled here, and a routed miss falls through.
-    if multi_gpu_plan_active() {
+    if multi_gpu_plan_active() && !weight_forced_to_cpu(w) {
         if let Some(plan) = multi_gpu_plan() {
             if let Some(t) = plan.device_for(&w.name, current_layer_idx()) {
                 if t.backend == GpuBackend::Cuda
