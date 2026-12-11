@@ -1335,6 +1335,13 @@ impl Tensor {
             Dtype::IQ2_XSRaw => (74, &[0]),
             Dtype::IQ2_SRaw => (82, &[0]),
             Dtype::IQ1_SRaw => (50, &[0]),
+            // MA (MLX affine): `s q + b`, the f16 scale and bias heading each 64-block.
+            Dtype::Ma2Raw => (20, &[0, 2]),
+            Dtype::Ma3Raw => (28, &[0, 2]),
+            Dtype::Ma4Raw => (36, &[0, 2]),
+            Dtype::Ma5Raw => (44, &[0, 2]),
+            Dtype::Ma6Raw => (52, &[0, 2]),
+            Dtype::Ma8Raw => (68, &[0, 2]),
             _ => return None,
         };
         let src = self.storage.as_bytes();
@@ -2242,6 +2249,19 @@ mod tests {
         assert_eq!(half::f16::from_le_bytes([got[0], got[1]]).to_f32(), 0.0625);
         assert_eq!(half::f16::from_le_bytes([got[2], got[3]]).to_f32(), 0.03125);
         assert_eq!(&got[4..], &blk[4..], "codes and sub-scales untouched");
+        // One MA4 block (MLX affine, `s q + b`): the scale and the bias both scale.
+        let ma = Tensor {
+            dtype: Dtype::Ma4Raw,
+            shape: vec![1, 64],
+            strides: contiguous_strides(&[1, 64]),
+            storage: Storage::CpuOwned(blk[..36].to_vec().into()),
+            ..t.clone()
+        };
+        let ms = ma.scaled(0.125).expect("ma4");
+        let got = ms.storage.as_bytes();
+        assert_eq!(half::f16::from_le_bytes([got[0], got[1]]).to_f32(), 0.0625);
+        assert_eq!(half::f16::from_le_bytes([got[2], got[3]]).to_f32(), 0.03125);
+        assert_eq!(&got[4..], &blk[4..36], "codes untouched");
         // A format without plain f16 block scales is refused.
         let m = Tensor {
             dtype: Dtype::IQ1_MRaw,

@@ -152,7 +152,7 @@ impl W {
 fn checkpoint(w: W, seed: u64) -> Vec<T> {
     let mut r = Rng(seed);
     let mut out = Vec::new();
-    let mut mat = |out: &mut Vec<T>, r: &mut Rng, name: &str, rows: usize, k: usize, a: f32| {
+    let mat = |out: &mut Vec<T>, r: &mut Rng, name: &str, rows: usize, k: usize, a: f32| {
         let v: Vec<f32> = (0..rows * k).map(|_| r.sym(a)).collect();
         let dense = |v: &[f32]| f32_t(&format!("{name}.weight"), &[rows as u64, k as u64], v);
         // As mlx-lm's quantizer: a layer whose input width is not a multiple of the group
