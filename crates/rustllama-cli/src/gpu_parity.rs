@@ -139,6 +139,17 @@ const MA_BLOCK_FMTS: [(&str, i32); 7] = [
     ("ma8", 27),
 ];
 
+/// A router / shared-gate matrix quantized to MA `bits` (an MLX directory's MoE router is
+/// MA-quantized) and the f32 rows it decodes to, which the CPU references read.
+fn ma_router(bits: u32, rows: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    use rustllama_gguf::ma;
+    let mut q = vec![0u8; rows.len() / ma::BLOCK * ma::block_bytes(bits)];
+    ma::encode_ma(bits, rows, &mut q);
+    let mut deq = vec![0f32; rows.len()];
+    ma::dequant_ma(bits, &q, &mut deq);
+    (q, deq)
+}
+
 /// The CPU reference matvec of an MA format: f64 sums of the weights decoded by the layout's
 /// one definition (`rustllama_gguf::ma`: `header` + `unpack_codes`).
 fn ma_ref_matvec<const BITS: u32>(w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
@@ -21187,8 +21198,9 @@ fn probe_moe_ffn_mlx() -> (&'static str, String) {
 /// renormalized, scaled), the picked experts and the shared expert through the CPU matvecs.
 /// Also: a chained block with no FFN after it, drained, hands back the unchained run's FFN
 /// input and residual bit for bit (`mk::decode_block_fetch_ffn_in`, the decline path). Four
-/// format pairs; softmax + gated shared expert, sigmoid + bias + scale + ungated shared
-/// expert, softmax unnormalized without one; base and fast matvecs.
+/// format pairs, each with its own router / shared gate (f32 rows, or MA8 / MA4 through their
+/// matvecs into the split logits); softmax + gated shared expert, sigmoid + bias + scale +
+/// ungated shared expert, softmax unnormalized without one; base and fast matvecs.
 fn probe_moe_route_mlx() -> (&'static str, String) {
     const HEAD_DIM: usize = 64;
     const N_HEADS: usize = 4;
@@ -21326,6 +21338,24 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
         (true, true, true, 2.5, 6, 2),
         (false, false, false, 1.0, 4, 0),
     ];
+    // MA-quantized routers / shared gates (an MLX directory's), through their formats'
+    // matvecs, per format pair: f32 rows; an MA8 router with an f32 gate; an f32 router with
+    // an MA4 gate; an MA4 router with an MA8 gate. The reference reads the dequantized rows.
+    let (Some(cma4), Some(cma8)) = (sycl_block_code("ma4"), sycl_block_code("ma8")) else {
+        return ("KERNEL_ERR", "no ma4 / ma8 code".to_string());
+    };
+    let (r8q, r8) = ma_router(8, &router);
+    let (r4q, r4) = ma_router(4, &router);
+    let (s4q, s4) = ma_router(4, &sh_gate);
+    let (s8q, s8) = ma_router(8, &sh_gate);
+    let (Some(br8), Some(br4), Some(bs4), Some(bs8)) = (
+        mk::MlxDeviceBuffer::from_host(&s, &r8q),
+        mk::MlxDeviceBuffer::from_host(&s, &r4q),
+        mk::MlxDeviceBuffer::from_host(&s, &s4q),
+        mk::MlxDeviceBuffer::from_host(&s, &s8q),
+    ) else {
+        return ("SKIP", "device-alloc-failed".to_string());
+    };
     let saved_mask = mk::fast_mask();
     let fast_mv = (0..mk::FAST_FORMATS.len()).fold(0, |m, i| m | mk::fast_decode_bit(i));
     let (mut worst_cos, mut worst_rel, mut min_margin, mut n_cases) =
@@ -21382,11 +21412,21 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
                 .map(|(a, b)| *a as f64 * *b as f64)
                 .sum::<f64>() as f32
         };
-        let logits: Vec<f32> = (0..N_EXP)
-            .map(|e| dot(&router[e * D_MODEL..][..D_MODEL]))
-            .collect();
-        let sh_logit = dot(&sh_gate);
         for (pi, &(fgu, fd)) in pairs.iter().enumerate() {
+            let (r_ptr, r_code, r_rows) = match pi {
+                1 => (br8.as_ptr(), cma8.code(), &r8),
+                3 => (br4.as_ptr(), cma4.code(), &r4),
+                _ => (br.as_ptr(), -1, &router),
+            };
+            let (s_ptr, s_code, s_rows) = match pi {
+                2 => (bs4.as_ptr(), cma4.code(), &s4),
+                3 => (bs8.as_ptr(), cma8.code(), &s8),
+                _ => (bsh.as_ptr(), -1, &sh_gate),
+            };
+            let logits: Vec<f32> = (0..N_EXP)
+                .map(|e| dot(&r_rows[e * D_MODEL..][..D_MODEL]))
+                .collect();
+            let sh_logit = dot(s_rows);
             let (Some(cgu), Some(cd), Some(lgu), Some(ld)) = (
                 sycl_block_code(fgu),
                 sycl_block_code(fd),
@@ -21488,8 +21528,9 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
                     d_model: D_MODEL,
                     n_exp: N_EXP,
                     top_k,
-                    router: br.as_ptr(),
+                    router: r_ptr,
                     router_f16: false,
+                    router_code: r_code,
                     sigmoid,
                     norm_topk,
                     scale,
@@ -21509,12 +21550,9 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
                         down: bsd.as_ptr(),
                         code_down: cd.code(),
                     }),
-                    shared_gate: if shared == 1 {
-                        bsh.as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
+                    shared_gate: if shared == 1 { s_ptr } else { std::ptr::null() },
                     shared_gate_f16: false,
+                    shared_gate_code: s_code,
                     gelu: false,
                 };
                 let sel_bias = has_bias.then_some(&bias[..]);
@@ -21656,7 +21694,8 @@ fn probe_moe_route_mlx() -> (&'static str, String) {
             "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={n_cases}{first_bad} \
              head: hid_rel={head_hid_rel:.2e} cos={head_cos:.6} rel={head_rel:.2e} \
              min_route_margin={min_margin:.2e} fetch_exact={fetch_exact} (q4_k/q6_k q8_0/q4_0 \
-             q5_0/q4_1 iq4_nl/q5_1; {N_EXP} experts: softmax top8 + gated shared, sigmoid + \
+             q5_0/q4_1 iq4_nl/q5_1, routers / shared gates f32/f32 ma8/f32 f32/ma4 ma4/ma8; \
+             {N_EXP} experts: softmax top8 + gated shared, sigmoid + \
              bias x2.5 top6 + shared, softmax unnormalized top4; base + fast matvecs; drained \
              and through the in-chain head) ms={}",
             started.elapsed().as_millis()
@@ -22064,7 +22103,8 @@ fn probe_moe_prefill_mlx() -> (&'static str, String) {
 /// through the CPU matvecs. A token whose k-th / (k+1)-th selection lie within 1e-5 is left
 /// out of the comparison (f32 device logits may order a near-tie the other way). Each case
 /// runs twice — once after the FFN input was read back, once straight after the block — and
-/// the two must be bit-identical.
+/// the two must be bit-identical. Each format pair has its own router / shared gate: rows
+/// (f32 / f16 by case), or MA4 / MA8 through their GEMMs into the split logits layout.
 fn probe_moe_prefill_route_mlx() -> (&'static str, String) {
     const HEAD_DIM: usize = 64;
     const N_HEADS: usize = 4;
@@ -22183,6 +22223,22 @@ fn probe_moe_prefill_route_mlx() -> (&'static str, String) {
         rope_interleaved: false,
     };
     let pairs: [(&str, &str); 3] = [("q4_k", "q6_k"), ("q8_0", "q4_0"), ("q5_k", "iq4_xs")];
+    // MA-quantized routers / shared gates (an MLX directory's) through their formats' GEMMs,
+    // per format pair: rows (f32 or f16 by case); an MA4 router with a rows gate; an MA8
+    // router with an MA4 gate. The reference reads the dequantized rows.
+    let (Some(cma4), Some(cma8)) = (sycl_block_code("ma4"), sycl_block_code("ma8")) else {
+        return ("KERNEL_ERR", "no ma4 / ma8 code".to_string());
+    };
+    let (r4q, r4) = ma_router(4, &router);
+    let (r8q, r8) = ma_router(8, &router);
+    let (s4q, s4) = ma_router(4, &sh_gate);
+    let (Some(br4), Some(br8), Some(bs4)) = (
+        mk::MlxDeviceBuffer::from_host(&s, &r4q),
+        mk::MlxDeviceBuffer::from_host(&s, &r8q),
+        mk::MlxDeviceBuffer::from_host(&s, &s4q),
+    ) else {
+        return ("SKIP", "device-alloc-failed".to_string());
+    };
     // (sigmoid, norm_topk, bias, scale, top_k, shared: 0 none / 1 gated / 2 ungated, f16 router)
     let cases: [(bool, bool, bool, f32, usize, u8, bool); 4] = [
         (false, true, false, 1.0, 8, 1, false),
@@ -22229,17 +22285,31 @@ fn probe_moe_prefill_route_mlx() -> (&'static str, String) {
             break;
         };
         for &(sigmoid, norm_topk, has_bias, scale, top_k, shared, rf16) in &cases {
-            let (rt, sht) = if rf16 {
+            let (rt_rows, sht_rows) = if rf16 {
                 (&router_h, &sh_gate_h)
             } else {
                 (&router, &sh_gate)
+            };
+            let (rt, r_ptr, r_code) = match pi {
+                1 => (&r4, br4.as_ptr(), cma4.code()),
+                2 => (&r8, br8.as_ptr(), cma8.code()),
+                _ => (rt_rows, if rf16 { brh.as_ptr() } else { br.as_ptr() }, -1),
+            };
+            let (sht, s_ptr, s_code) = match pi {
+                2 => (&s4, bs4.as_ptr(), cma4.code()),
+                _ => (
+                    sht_rows,
+                    if rf16 { bshh.as_ptr() } else { bsh.as_ptr() },
+                    -1,
+                ),
             };
             let dev = mk::MoeRoutedDev {
                 d_model: D_MODEL,
                 n_exp: N_EXP,
                 top_k,
-                router: if rf16 { brh.as_ptr() } else { br.as_ptr() },
-                router_f16: rf16,
+                router: r_ptr,
+                router_f16: rf16 && r_code < 0,
+                router_code: r_code,
                 sigmoid,
                 norm_topk,
                 scale,
@@ -22259,12 +22329,9 @@ fn probe_moe_prefill_route_mlx() -> (&'static str, String) {
                     down: bsd.as_ptr(),
                     code_down: cd.code(),
                 }),
-                shared_gate: match (shared, rf16) {
-                    (1, true) => bshh.as_ptr(),
-                    (1, false) => bsh.as_ptr(),
-                    _ => std::ptr::null(),
-                },
-                shared_gate_f16: rf16,
+                shared_gate: if shared == 1 { s_ptr } else { std::ptr::null() },
+                shared_gate_f16: rf16 && s_code < 0,
+                shared_gate_code: s_code,
                 gelu: false,
             };
             let bias_ptr = if has_bias {
@@ -22476,7 +22543,8 @@ fn probe_moe_prefill_route_mlx() -> (&'static str, String) {
         format!(
             "cos={worst_cos:.6} scale_err={worst_rel:.2e} cases={n_cases}{first_bad} \
              nofetch_exact={nofetch_exact} tokens graded {graded_tok}, near-tie skipped \
-             {skipped_tok} (q4_k/q6_k q8_0/q4_0 q5_k/iq4_xs; {N_EXP} experts: softmax top8 + \
+             {skipped_tok} (q4_k/q6_k q8_0/q4_0 q5_k/iq4_xs, routers / shared gates rows/rows \
+             ma4/rows ma8/ma4; {N_EXP} experts: softmax top8 + \
              gated shared, sigmoid + bias x2.5 top6 + shared over an f16 router, softmax \
              unnormalized top4, softmax + bias top8 + gated shared over f16; 24 / 100 / 300 \
              tokens; fast GEMMs) ms={}",

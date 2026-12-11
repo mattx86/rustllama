@@ -4364,10 +4364,12 @@ pub struct MoeSharedDev {
 }
 
 /// A MoE layer for [`moe_ffn_routed_f32`]: the router (`[n_exp][d_model]` f32 or f16 rows,
-/// DEVICE), its policy, and the experts as STACKED tensors — expert e's gate / up at
-/// `gate + e * stride_gu`, its down at `down + e * stride_down` (DEVICE; one format each).
-/// `shared_gate`: the shared expert's sigmoid gate row (`[d_model]`, f32 / f16; null = the
-/// shared expert weighs 1).
+/// or a block format where `router_code` >= 0 — an MLX directory's MA-quantized router, run
+/// through its format's matvec / GEMM; DEVICE), its policy, and the experts as STACKED tensors
+/// — expert e's gate / up at `gate + e * stride_gu`, its down at `down + e * stride_down`
+/// (DEVICE; one format each). `shared_gate`: the shared expert's sigmoid gate row
+/// (`[d_model]`, f32 / f16, or block format `shared_gate_code` >= 0; null = the shared expert
+/// weighs 1).
 #[derive(Clone, Copy, Debug)]
 pub struct MoeRoutedDev {
     pub d_model: usize,
@@ -4375,6 +4377,8 @@ pub struct MoeRoutedDev {
     pub top_k: usize,
     pub router: *const c_void,
     pub router_f16: bool,
+    /// The router's block format code (`BlockFmt`), -1 = f32 / f16 rows (`router_f16`).
+    pub router_code: i32,
     pub sigmoid: bool,
     pub norm_topk: bool,
     pub scale: f32,
@@ -4389,7 +4393,19 @@ pub struct MoeRoutedDev {
     pub shared: Option<MoeSharedDev>,
     pub shared_gate: *const c_void,
     pub shared_gate_f16: bool,
+    /// The shared gate's block format code, -1 = f32 / f16 rows (`shared_gate_f16`).
+    pub shared_gate_code: i32,
     pub gelu: bool,
+}
+
+/// The C entry points' router / shared-gate kind: 0 = f32 rows, 1 = f16 rows, 2 + code = a
+/// block format (`mlx_route_block_code`).
+fn route_kind(f16: bool, code: i32) -> c_int {
+    if code >= 0 {
+        2 + code
+    } else {
+        f16 as c_int
+    }
 }
 
 /// Let the NEXT [`decode_attn_block_f32`] on `stream` chain with its attention alone
@@ -4454,7 +4470,7 @@ pub unsafe fn moe_ffn_routed_f32(
         m.n_exp as c_int,
         m.top_k as c_int,
         m.router,
-        m.router_f16 as c_int,
+        route_kind(m.router_f16, m.router_code),
         sel_bias.map_or(core::ptr::null(), |b| b.as_ptr()),
         m.sigmoid as c_int,
         m.norm_topk as c_int,
@@ -4474,7 +4490,7 @@ pub unsafe fn moe_ffn_routed_f32(
         sd,
         skd,
         m.shared_gate,
-        m.shared_gate_f16 as c_int,
+        route_kind(m.shared_gate_f16, m.shared_gate_code),
         m.gelu as c_int,
         dry_run as c_int,
     );
@@ -4533,7 +4549,7 @@ pub unsafe fn moe_prefill_routed_f32(
         m.n_exp as c_int,
         m.top_k as c_int,
         m.router,
-        m.router_f16 as c_int,
+        route_kind(m.router_f16, m.router_code),
         sel_bias,
         m.sigmoid as c_int,
         m.norm_topk as c_int,
@@ -4553,7 +4569,7 @@ pub unsafe fn moe_prefill_routed_f32(
         sd,
         skd,
         m.shared_gate,
-        m.shared_gate_f16 as c_int,
+        route_kind(m.shared_gate_f16, m.shared_gate_code),
         m.gelu as c_int,
         dry_run as c_int,
     );

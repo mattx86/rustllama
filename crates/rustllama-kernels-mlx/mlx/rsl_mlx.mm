@@ -4084,7 +4084,13 @@ struct RslMvIdHost {
 struct RslMoeRouteHost {
     int d, n_exp, top_k, sigmoid, norm_topk, has_bias, router_f16, has_sh, sh_f16;
     float scale;
+    int lg_split;
 };
+// A routed MoE call's router / shared-gate kind (`router_f16` / `shgate_f16` arguments):
+// 0 = f32 rows, 1 = f16 rows (the route kernels' own loads), 2 + c = block format c, run
+// through that format's matvec / GEMM (mlx_enc_mm: f32 activations) — an MLX directory's
+// router is MA-quantized. -1 = rows (0 / 1) or not a block format.
+static int mlx_route_block_code(int kind) { return kind >= 2 ? kind - 2 : -1; }
 #endif
 
 // A MoE layer's decode FFN with the ROUTER ON THE DEVICE, encoded into the decode chain an
@@ -4098,10 +4104,12 @@ struct RslMoeRouteHost {
 // residual — the shared expert (its own width `sh_d_ff`, weight sigmoid(w_shgate · x) where
 // given, else 1) beside them. No host sync: the next layer's block continues the chain.
 // The host-routed rsl_mlx_moe_ffn_f32 waited for the attention and routed on the host.
-// Router rows f32 or f16 (`router_f16`); `sel_bias` / the shared gate host vectors staged
-// each call. `dry_run` = 1: check every format, shape, pointer and pipeline without the
-// chain (the caller asks before letting the block chain); 1 = ok / encoded, 0 = declined
-// with nothing encoded.
+// Router rows f32 or f16 (`router_f16` 0 / 1), or a block format (2 + its code: the router's
+// and the shared gate's logits through their formats' matvecs, then the wide router's pick
+// kernel over them — mlx_route_block_code); `shgate_f16` likewise. `sel_bias` / the shared
+// gate host vectors staged each call. `dry_run` = 1: check every format, shape, pointer and
+// pipeline without the chain (the caller asks before letting the block chain); 1 = ok /
+// encoded, 0 = declined with nothing encoded.
 extern "C" int rsl_mlx_moe_ffn_routed_f32(
     rsl_mlx_stream *s, int d_model, int n_exp, int top_k, const void *w_router,
     int router_f16, const float *sel_bias, int gating_sigmoid, int norm_topk, float w_scale,
@@ -4155,6 +4163,15 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
     id<MTLComputePipelineState> pso_rpk =
         route_wide ? mlx_pipeline(dev, @"rsl_mlx_moe_route_pick_rows_kernel") : nil;
     const bool wide = pso_rwl != nil && pso_rpk != nil && pso_rwl.maxTotalThreadsPerThreadgroup >= 128;
+    // A block-format router / shared gate: through its matvec into the split logits layout,
+    // then the wide router's pick kernel (the one-threadgroup kernel reads rows only).
+    const int rcode = mlx_route_block_code(router_f16);
+    const int scode = w_shgate != nullptr ? mlx_route_block_code(shgate_f16) : -1;
+    const bool blk_route = rcode >= 0 || scode >= 0;
+    if (blk_route && (!wide || (rcode >= 0 && !takes(rcode, d_model))
+                      || (scode >= 0 && !takes(scode, d_model)))) {
+        return 0;
+    }
     size_t ogu = 0, ou = 0, od = 0, orr = 0, osh = 0;
     id<MTLBuffer> bg = mlx_resolve(wg, &ogu);
     id<MTLBuffer> bu = mlx_resolve(wu, &ou);
@@ -4221,9 +4238,50 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
         // route: ids / weights
         {
             RslMoeRouteHost rp = {d_model, n_exp, top_k, gating_sigmoid ? 1 : 0,
-                                  norm_topk ? 1 : 0, sel_bias ? 1 : 0, router_f16 ? 1 : 0,
-                                  w_shgate ? 1 : 0, shgate_f16 ? 1 : 0, w_scale};
-            if (wide) {
+                                  norm_topk ? 1 : 0, sel_bias ? 1 : 0, router_f16 == 1 ? 1 : 0,
+                                  w_shgate ? 1 : 0, shgate_f16 == 1 ? 1 : 0, w_scale, 0};
+            if (blk_route) {
+                // Split logits (one token: the router's n_exp, then the shared gate's): each
+                // through its format's matvec, or the wide kernel over its rows alone.
+                rp.lg_split = 1;
+                auto rows_logits = [&](id<MTLBuffer> bw, size_t ow, int rows, int f16, size_t o) {
+                    RslMoeRouteHost rq = rp;
+                    rq.n_exp = rows;
+                    rq.has_sh = 0;
+                    rq.router_f16 = f16;
+                    [enc setComputePipelineState:pso_rwl];
+                    [enc setBuffer:xb offset:xo atIndex:0];
+                    [enc setBuffer:bw offset:ow atIndex:1];
+                    [enc setBuffer:bw offset:ow atIndex:2];
+                    [enc setBuffer:slab offset:B(o) atIndex:3];
+                    [enc setBytes:&rq length:sizeof(rq) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((rows + 3) / 4), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                };
+                if (rcode >= 0)
+                    mlx_enc_mm(enc, dev, rcode, br, orr, xb, xo, slab, B(off_l), n_exp, d_model, 1);
+                else
+                    rows_logits(br, orr, n_exp, rp.router_f16, off_l);
+                if (bsh != nil) {
+                    const size_t o_sh = off_l + (size_t)n_exp;
+                    if (scode >= 0)
+                        mlx_enc_mm(enc, dev, scode, bsh, osh, xb, xo, slab, B(o_sh), 1, d_model, 1);
+                    else
+                        rows_logits(bsh, osh, 1, rp.sh_f16, o_sh);
+                }
+                bar();
+                const int nt = 1;
+                [enc setComputePipelineState:pso_rpk];
+                [enc setBuffer:slab offset:B(off_l) atIndex:0];
+                [enc setBuffer:slab offset:B(off_b) atIndex:1];
+                [enc setBuffer:slab offset:B(off_id) atIndex:2];
+                [enc setBuffer:slab offset:B(off_w) atIndex:3];
+                [enc setBuffer:slab offset:B(off_w + (size_t)top_k) atIndex:4];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+                [enc setBytes:&nt length:sizeof(int) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else if (wide) {
                 // A simdgroup a router row (the shared expert's gate the last), then the picks.
                 const int nr = n_exp + (w_shgate ? 1 : 0);
                 [enc setComputePipelineState:pso_rwl];
@@ -5562,8 +5620,9 @@ extern "C" int rsl_mlx_moe_prefill_f32(
 // host, so nothing waits: the command buffer is committed and deferred (pf_out) and the next
 // layer's block follows it on the queue. The host-routed form fetched the FFN input (a wait
 // for the attention), routed and sorted on the CPU and copied the tables in.
-// Router rows f32 / f16 (`router_f16`, DEVICE); `sel_bias` a DEVICE f32 vector (n_exp; null =
-// none); the experts STACKED (expert e at `wg + e * stride_gu`, ...), the grouped GEMMs' fast
+// Router rows f32 / f16 (`router_f16` 0 / 1, DEVICE) or a block format (2 + its code: its GEMM
+// into the split logits layout, as the decode's; `shgate_f16` likewise); `sel_bias` a DEVICE
+// f32 vector (n_exp; null = none); the experts STACKED (expert e at `wg + e * stride_gu`, ...), the grouped GEMMs' fast
 // formats; the shared expert as in rsl_mlx_moe_ffn_routed_f32. `dry_run`: check everything
 // without the stream's state (nothing encoded). 1 = committed / ok, 0 = declined (nothing
 // encoded: the residual and the FFN input intact), -1 = the GPU failed (profiling waits).
@@ -5621,6 +5680,10 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
         return nm != nil && align > 0 && (K % align) == 0 && mlx_pipeline(dev, nm) != nil;
     };
     if (shared && (!takes(kgu_s, d_model) || !takes(kd_s, sh_d_ff))) return 0;
+    const int rcode = mlx_route_block_code(router_f16);
+    const int scode = w_shgate != nullptr ? mlx_route_block_code(shgate_f16) : -1;
+    const bool blk_route = rcode >= 0 || scode >= 0;
+    if ((rcode >= 0 && !takes(rcode, d_model)) || (scode >= 0 && !takes(scode, d_model))) return 0;
     id<MTLComputePipelineState> pso_lg = mlx_pipeline(dev, @"rsl_mlx_moe_route_logits_kernel");
     id<MTLComputePipelineState> pso_pick =
         mlx_pipeline(dev, @"rsl_mlx_moe_route_pick_rows_kernel");
@@ -5650,18 +5713,20 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
         return 0;
     }
     const uint64_t ne = (uint64_t)n_exp;
-    const size_t rbytes = d * (router_f16 ? 2 : 4);
+    // (A block-format router's / shared gate's bytes: its matvec reads them as the caller sized.)
+    const size_t rbytes = rcode >= 0 ? 0 : d * (router_f16 == 1 ? 2 : 4);
+    const size_t shbytes = scode >= 0 ? 0 : d * (shgate_f16 == 1 ? 2 : 4);
     if (ogu + ne * stride_gu > bg.length || ou + ne * stride_gu > bu.length
         || od + ne * stride_d > bd.length || orr + ne * rbytes > br.length
-        || (bsh != nil && osh + d * (shgate_f16 ? 2 : 4) > bsh.length)
+        || (bsh != nil && osh + shbytes > bsh.length)
         || (bb != nil && ob + ne * sizeof(float) > bb.length)) {
         return 0;
     }
     const size_t wag = mlxf_w_align(fgu), wad = mlxf_w_align(fd);
     // The router's float4 / half4 loads: 16-byte rows (d % 64) from a 16-byte base.
     if ((ogu % wag) != 0 || (ou % wag) != 0 || (stride_gu % wag) != 0 || (od % wad) != 0
-        || (stride_d % wad) != 0 || (orr % 16) != 0 || (bsh != nil && (osh % 16) != 0)
-        || (ob % 4) != 0) {
+        || (stride_d % wad) != 0 || (rcode < 0 && (orr % 16) != 0)
+        || (bsh != nil && scode < 0 && (osh % 16) != 0) || (ob % 4) != 0) {
         return 0;
     }
     size_t osgu = 0, osu = 0, osd = 0;
@@ -5722,17 +5787,44 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
             return 0;
         };
         // 1. The router's logits; the shared expert's gate / up (they need only the input).
-        {
-            struct { int d, n_rows, n_exp, router_f16, sh_f16, n_tok; } rr = {
-                d_model, (int)nr, n_exp, router_f16 ? 1 : 0, shgate_f16 ? 1 : 0, n_tok};
+        struct RslRouteRowsHost { int d, n_rows, n_exp, router_f16, sh_f16, n_tok; };
+        auto rows_logits = [&](id<MTLBuffer> bw, size_t ow, id<MTLBuffer> bs, size_t os,
+                               const RslRouteRowsHost &rr, size_t o) {
             [enc setComputePipelineState:pso_lg];
             [enc setBuffer:fin offset:B(off_in) atIndex:0];
-            [enc setBuffer:br offset:orr atIndex:1];
-            [enc setBuffer:(bsh != nil ? bsh : br) offset:(bsh != nil ? osh : orr) atIndex:2];
-            [enc setBuffer:mo offset:B(off_lg) atIndex:3];
+            [enc setBuffer:bw offset:ow atIndex:1];
+            [enc setBuffer:bs offset:os atIndex:2];
+            [enc setBuffer:mo offset:B(o) atIndex:3];
             [enc setBytes:&rr length:sizeof(rr) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((n + 7) / 8, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+        if (!blk_route) {
+            const RslRouteRowsHost rr = {d_model, (int)nr, n_exp, router_f16 == 1 ? 1 : 0,
+                                         shgate_f16 == 1 ? 1 : 0, n_tok};
+            rows_logits(br, orr, bsh != nil ? bsh : br, bsh != nil ? osh : orr, rr, off_lg);
+        } else {
+            // The SPLIT layout: the router's [n][n_exp], then the shared gate's [n] — each
+            // through its format's GEMM, or the rows kernel over its rows alone.
+            if (rcode >= 0) {
+                mlx_enc_mm(enc, dev, rcode, br, orr, fin, B(off_in), mo, B(off_lg), n_exp,
+                           d_model, n_tok);
+            } else {
+                const RslRouteRowsHost rr = {d_model, n_exp, n_exp, router_f16 == 1 ? 1 : 0, 0,
+                                             n_tok};
+                rows_logits(br, orr, br, orr, rr, off_lg);
+            }
+            if (bsh != nil) {
+                const size_t o_sh = off_lg + n * (size_t)n_exp;
+                if (scode >= 0) {
+                    mlx_enc_mm(enc, dev, scode, bsh, osh, fin, B(off_in), mo, B(o_sh), 1,
+                               d_model, n_tok);
+                } else {
+                    const RslRouteRowsHost rr = {d_model, 1, 1, shgate_f16 == 1 ? 1 : 0, 0,
+                                                 n_tok};
+                    rows_logits(bsh, osh, bsh, osh, rr, o_sh);
+                }
+            }
         }
         if (shared
             && (!mlx_enc_mm(enc, dev, kgu_s, bsg, osgu, fin, B(off_in), mo, B(off_sg), sh_d_ff,
@@ -5745,8 +5837,8 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
         // 2. The picks, their weights and the shared expert's.
         {
             RslMoeRouteHost rp = {d_model, n_exp, top_k, gating_sigmoid ? 1 : 0,
-                                  norm_topk ? 1 : 0, bb != nil ? 1 : 0, router_f16 ? 1 : 0,
-                                  has_sh, shgate_f16 ? 1 : 0, w_scale};
+                                  norm_topk ? 1 : 0, bb != nil ? 1 : 0, router_f16 == 1 ? 1 : 0,
+                                  has_sh, shgate_f16 == 1 ? 1 : 0, w_scale, blk_route ? 1 : 0};
             const int nt = n_tok;
             [enc setComputePipelineState:pso_pick];
             [enc setBuffer:mo offset:B(off_lg) atIndex:0];

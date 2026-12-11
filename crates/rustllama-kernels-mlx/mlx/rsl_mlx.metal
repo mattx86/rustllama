@@ -577,6 +577,10 @@ struct RslMoeRoute {
     int has_sh;
     int sh_f16;
     float scale;
+    // The logits' layout for rsl_mlx_moe_route_pick_rows_kernel: 0 = [n_tok][n_exp + has_sh];
+    // 1 = SPLIT — [n_tok][n_exp], then the shared gate's [n_tok] — what a block-format router /
+    // shared gate leaves (each through the matvec / GEMM of its format, its own output).
+    int lg_split;
 };
 
 static inline float rsl_route_dot(device const uchar *row, int f16, device const float *x, int d,
@@ -859,9 +863,16 @@ kernel void rsl_mlx_moe_route_pick_rows_kernel(
     threadgroup float sel[4][RSL_ROUTE_MAX_EXPERTS];
     const int t = (int)tgp * 4 + (int)sg;
     if (t >= n_tok) return;
-    const int nr = p.n_exp + p.has_sh;
-    device const float *l = lg + (ulong)t * (ulong)nr;
-    for (int e = (int)lane; e < nr; e += 32) sc[sg][e] = l[e];
+    if (p.lg_split != 0) {
+        device const float *l = lg + (ulong)t * (ulong)p.n_exp;
+        for (int e = (int)lane; e < p.n_exp; e += 32) sc[sg][e] = l[e];
+        if (p.has_sh != 0 && lane == 0)
+            sc[sg][p.n_exp] = lg[(ulong)n_tok * (ulong)p.n_exp + (ulong)t];
+    } else {
+        const int nr = p.n_exp + p.has_sh;
+        device const float *l = lg + (ulong)t * (ulong)nr;
+        for (int e = (int)lane; e < nr; e += 32) sc[sg][e] = l[e];
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const ulong k = (ulong)t * (ulong)p.top_k;
     rsl_route_pick(sc[sg], sel[sg], bias, p, lane, ids + k, wts + k, ss + t);
