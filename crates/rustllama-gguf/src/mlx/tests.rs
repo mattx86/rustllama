@@ -190,6 +190,48 @@ fn ramp(n: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
+/// With no `add_bos_token` in tokenizer_config.json, BOS follows the tokenizer's own
+/// post-processor: a `TemplateProcessing` that starts with it, alone or inside a
+/// `Sequence` (Llama 3.2's tokenizer.json — read as no BOS before, so every Llama 3.2 MLX
+/// prompt went in without `<|begin_of_text|>`); not a template that starts with the text.
+#[test]
+fn bos_from_post_processor() {
+    let tmpl = |first: serde_json::Value| {
+        json!({"type": "TemplateProcessing",
+            "single": [first, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [], "special_tokens": {}})
+    };
+    let seq = |p: serde_json::Value| {
+        json!({"type": "Sequence", "processors": [{"type": "ByteLevel",
+            "add_prefix_space": true, "trim_offsets": false, "use_regex": true}, p]})
+    };
+    let bos = json!({"SpecialToken": {"id": "<|end|>", "type_id": 0}});
+    let text = json!({"Sequence": {"id": "A", "type_id": 0}});
+    for (pp, want) in [
+        (tmpl(bos.clone()), true),
+        (seq(tmpl(bos.clone())), true),
+        (seq(tmpl(text)), false),
+        (serde_json::Value::Null, false),
+    ] {
+        let dir = fresh_dir("bos-pp");
+        let mut tj = tokenizer_json(16);
+        tj["post_processor"] = pp.clone();
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tj).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_vec(&json!({"bos_token": "<|end|>", "eos_token": "<|end|>"})).unwrap(),
+        )
+        .unwrap();
+        let md = super::tok::metadata(&dir, &json!({}), 16).unwrap();
+        let got = md
+            .iter()
+            .find(|(k, _)| k == "tokenizer.ggml.add_bos_token")
+            .map(|(_, v)| matches!(v, MetadataValue::Bool(true)));
+        assert_eq!(got, Some(want), "{pp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A one-layer Qwen3 MLX checkpoint: 4-bit weights, a 3-bit and a 5-bit override,
 /// bf16 norms, a tied embedding.
 #[test]

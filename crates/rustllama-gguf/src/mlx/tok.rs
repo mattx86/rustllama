@@ -28,6 +28,21 @@ fn token_str(v: Option<&Value>) -> Option<String> {
         .or_else(|| v.get("content")?.as_str().map(str::to_string))
 }
 
+/// The special token a post-processor's single-sequence template starts with: a
+/// `TemplateProcessing` itself, or the first one inside a `Sequence` (Llama 3.2's
+/// tokenizer.json: `ByteLevel`, then the template that adds `<|begin_of_text|>`).
+fn template_first_special(pp: &Value) -> Option<&str> {
+    if let Some(procs) = pp.get("processors").and_then(|p| p.as_array()) {
+        return procs.iter().find_map(template_first_special);
+    }
+    pp.get("single")?
+        .as_array()?
+        .first()?
+        .get("SpecialToken")?
+        .get("id")?
+        .as_str()
+}
+
 fn first_id(v: Option<&Value>) -> Option<u32> {
     let v = v?;
     v.as_u64()
@@ -161,12 +176,7 @@ pub(crate) fn metadata(
     // post-processor and adds BOS itself from this flag).
     let pp_bos = bos.is_some_and(|b| {
         tj.get("post_processor")
-            .and_then(|pp| pp.get("single"))
-            .and_then(|s| s.as_array())
-            .and_then(|s| s.first())
-            .and_then(|f| f.get("SpecialToken"))
-            .and_then(|st| st.get("id"))
-            .and_then(|id| id.as_str())
+            .and_then(template_first_special)
             .and_then(|s| by_piece.get(s))
             == Some(&b)
     });
