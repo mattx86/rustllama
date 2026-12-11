@@ -917,9 +917,16 @@ pub fn set_spec_strategy(result: &mut TuningResult, model_stem: &str, s: SpecStr
 
 /// The key a model's own winners live under: its file stem, the same key
 /// `placement` / `spec_strategy` / the first-load "is this model tuned" check use.
+/// A model DIRECTORY (a Hugging Face / mlx-community checkpoint) is keyed by its
+/// whole name, as the model list names it: `Qwen2.5-0.5B-Instruct-4bit` has no
+/// extension to strip, and its stem (`Qwen2.5-0`) is another model's too.
 pub fn model_key(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|s| s.to_str())
+    let name = if path.is_dir() {
+        path.file_name()
+    } else {
+        path.file_stem()
+    };
+    name.and_then(|s| s.to_str())
         .unwrap_or("unknown-model")
         .to_string()
 }

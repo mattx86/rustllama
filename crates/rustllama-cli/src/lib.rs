@@ -982,9 +982,11 @@ pub enum Command {
 pub enum ModelCmd {
     /// List cached models.
     List,
-    /// Download a GGUF from HuggingFace into the local cache.
+    /// Download a GGUF, or a whole safetensors / MLX model directory, from
+    /// HuggingFace into the local cache.
     Pull {
-        /// `owner/repo:filename` reference.
+        /// `owner/repo:filename` (a GGUF), or `owner/repo` (a model directory:
+        /// mlx-community checkpoints, unquantized HF models).
         hub_ref: String,
     },
     /// Remove a cached model file from disk.
@@ -3110,11 +3112,7 @@ fn cmd_decision_calibrate(
 
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
     let model_path: std::path::PathBuf = effective_model_path(model, &cfg, config_path)?;
-    let model_key = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let model_key = rustllama_tuner::model_key(&model_path);
 
     // `keep_quant_raw` stays env (not migrated — process-global, re-derived
     // at each process entry; justified remainder). The migrated knobs use the
@@ -4858,8 +4856,9 @@ async fn load_serve_model(
     );
     // This model's own tuner winners (over the system-wide ones).
     let tuned_key = rustllama_tuner::model_key(path);
-    // A directory model has no GGUF to merge into (warn + skip below).
-    if startup_lora.is_some() && path.is_dir() {
+    // A directory model the GGUF importer does not read has no GGUF to merge
+    // into (warn + skip below).
+    if startup_lora.is_some() && rustllama_gguf::is_non_gguf_dir(&path) {
         tracing::warn!(
             model = %path.display(),
             "--lora / [model].lora ignored: LoRA merge is GGUF-only (this is a model directory)"
@@ -4868,7 +4867,7 @@ async fn load_serve_model(
     // P10b — the EAGLE head attaches on the contiguous-KV ContiguousEngine only.
     // Warn (then skip) when the first model routes through the fused-decode
     // paged engine or is a model directory.
-    if startup_eagle.is_some() && (use_fused_decode || path.is_dir()) {
+    if startup_eagle.is_some() && (use_fused_decode || rustllama_gguf::is_non_gguf_dir(&path)) {
         tracing::warn!(
             model = %path.display(),
             "--eagle-head / [model].eagle_head ignored: EAGLE speculation \
@@ -4877,10 +4876,10 @@ async fn load_serve_model(
         );
     }
     // Mandatory first-load auto-tune for THIS model, before it loads.
-    // The tune subprocess loads via the GGUF path, so a model DIRECTORY
-    // (MLX / safetensors export) has no GGUF to tune — skip the sweep;
+    // The tune subprocess loads via the GGUF path, so a model DIRECTORY the
+    // GGUF importer does not read (AWQ / GPTQ export) has no GGUF to tune — skip;
     // it loads with engine defaults (F32 contiguous KV).
-    if !path.is_dir() {
+    if !rustllama_gguf::is_non_gguf_dir(&path) {
         let path = path.clone();
         let _ = tokio::task::spawn_blocking(move || {
             rustllama_server::maybe_first_load_autotune(&path, true)
@@ -4946,7 +4945,7 @@ async fn load_serve_model(
             max_ctx,
             concurrency as u32,
             cfg.inference.max_num_batched_tokens as usize,
-            startup_lora.filter(|_| !path.is_dir()),
+            startup_lora.filter(|_| !rustllama_gguf::is_non_gguf_dir(&path)),
             paged_n_gpu_layers,
             paged_cpu_force,
         )
@@ -5131,9 +5130,9 @@ async fn load_serve_model(
                 "tuner cache: applied kv_page_size winner"
             );
         }
-        let mut cpu = if path.is_dir() {
-            // MLX / safetensors model DIRECTORY: route through the
-            // format-detecting loader (dequant-to-f16 for MLX). It fixes
+        let mut cpu = if rustllama_gguf::is_non_gguf_dir(&path) {
+            // A model DIRECTORY the GGUF importer does not read: route through the
+            // format-detecting loader (`load_auto`). It fixes
             // F32 contiguous KV, so the GGUF-oriented kv_dtype / layout /
             // page-size winners resolved above don't apply here.
             tracing::info!(
@@ -5201,11 +5200,7 @@ async fn load_serve_model(
         // hooks fall back to the config value on cache miss
         // or no-SYCL builds — backward compat for fresh
         // installs and mock-mode tests.
-        let model_key = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown-model")
-            .to_string();
+        let model_key = rustllama_tuner::model_key(&path);
         let applied_batch_size = batch_size_from_cache_or_default(
             cfg.inference.batch_size,
             cfg.tuning.auto_apply_batch_size,
@@ -6096,6 +6091,11 @@ async fn pull(hub_ref_str: &str) -> anyhow::Result<()> {
     use indicatif::{ProgressBar, ProgressStyle};
     use std::time::Duration;
 
+    // `owner/repo` with no `:filename`: a Hugging Face / mlx-community model
+    // DIRECTORY (safetensors + config + tokenizer), which opens as a GGUF.
+    if !hub_ref_str.contains(':') {
+        return pull_model_dir(hub_ref_str).await;
+    }
     let hub_ref = rustllama_hub::HubRef::parse(hub_ref_str)?;
     let cache_dir = rustllama_hub::default_cache_dir()
         .ok_or_else(|| anyhow::anyhow!("could not resolve cache dir"))?;
@@ -6211,6 +6211,84 @@ async fn pull(hub_ref_str: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `model pull owner/repo`: every file of a Hugging Face / mlx-community model
+/// directory ([`rustllama_hub::model_dir_files`]) into `<cache>/<owner>__<repo>/`,
+/// one byte-progress bar over the whole set. The directory then lists, loads and
+/// tunes as a model of its own (it opens as a GGUF: `rustllama_gguf::mlx`).
+async fn pull_model_dir(repo_id: &str) -> anyhow::Result<()> {
+    use indicatif::{ProgressBar, ProgressStyle};
+    use std::time::Duration;
+
+    let (owner, repo) = repo_id
+        .trim()
+        .split_once('/')
+        .filter(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/'))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "expected `owner/repo` (a model directory) or `owner/repo:file.gguf`, got `{repo_id}`"
+            )
+        })?;
+    let cache_dir = rustllama_hub::default_cache_dir()
+        .ok_or_else(|| anyhow::anyhow!("could not resolve cache dir"))?;
+    std::fs::create_dir_all(&cache_dir)?;
+    let listing = rustllama_hub::hf_repo_files(&format!("{owner}/{repo}")).await?;
+    let wanted = rustllama_hub::model_dir_files(&listing);
+    if !wanted
+        .iter()
+        .any(|f| f.to_ascii_lowercase().ends_with(".safetensors"))
+    {
+        anyhow::bail!(
+            "{owner}/{repo} has no top-level .safetensors files: pull a GGUF from it \
+             with `owner/repo:file.gguf`"
+        );
+    }
+    if !wanted.iter().any(|f| f == "config.json") || !wanted.iter().any(|f| f == "tokenizer.json") {
+        anyhow::bail!("{owner}/{repo} has no config.json / tokenizer.json at its top level");
+    }
+    let total: u64 = listing
+        .iter()
+        .filter(|f| wanted.contains(&f.rfilename))
+        .map(|f| f.size)
+        .sum();
+    let pb = ProgressBar::new(total);
+    pb.enable_steady_tick(Duration::from_millis(120));
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} {msg} [{wide_bar:.cyan/blue}] \
+                 {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+    );
+    let mut dir = None;
+    let mut done = 0u64;
+    for f in &wanted {
+        pb.set_message(format!("{owner}/{repo}: {f}"));
+        let href = rustllama_hub::HubRef {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            filename: f.clone(),
+        };
+        let base = done;
+        let bar = pb.clone();
+        let mut on_progress = move |got: u64, _len: u64| bar.set_position(base + got);
+        let p = rustllama_hub::download_with_progress(&href, &cache_dir, &mut on_progress).await?;
+        done += std::fs::metadata(&p).map_or(0, |m| m.len());
+        pb.set_position(done);
+        dir = p.parent().map(|d| d.to_path_buf());
+    }
+    pb.finish_and_clear();
+    let dir = dir.ok_or_else(|| anyhow::anyhow!("nothing downloaded"))?;
+    println!("✓ {} ({} files)", dir.display(), wanted.len());
+    if !rustllama_gguf::mlx::is_model_dir(&dir) {
+        tracing::warn!(
+            dir = %dir.display(),
+            "the downloaded directory is not one the GGUF importer reads"
+        );
+    }
+    Ok(())
+}
+
 /// Synthetic prefill + decode benchmark. Loads the configured model
 /// once, runs `repeats` rounds of (prefill of `prompt_tokens` tokens
 /// + decode of `decode_tokens` tokens), and reports min / median /
@@ -6301,15 +6379,15 @@ fn cmd_tune(
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
     let model_path = effective_model_path(model_override, &cfg, config_path)?;
 
-    // An MLX model is a DIRECTORY of affine-quantized safetensors with no
-    // GGUF tensor table, and here it runs on CPU (load_auto → load_mlx; no GPU
+    // A model DIRECTORY the GGUF importer does not read has no GGUF tensor
+    // table, and here it runs on CPU (load_auto → load_mlx; no GPU
     // kernel dispatch), so this per-shape SYCL kernel-LWS sweep has nothing to
     // tune. Detect the directory and skip cleanly — returning Ok so the
     // `tune --all` orchestrator treats Stage 1 as a no-op rather than a failure
     // (opening a directory as a GGUF file would otherwise error at `Gguf::open`
     // below). Bails before even opening a SYCL device, so it is correct on a
     // CPU-only host too.
-    if model_path.is_dir() {
+    if rustllama_gguf::is_non_gguf_dir(&model_path) {
         println!("  model       = {}", model_path.display());
         println!(
             "MLX / non-GGUF model directory — skipping GPU kernel-LWS sweep \
@@ -6985,7 +7063,7 @@ fn cmd_tune_placement(
     // `read_dims_and_quant_from_gguf` (`Gguf::open`) below. No per-candidate
     // measurement is needed (there is only one placement), which also keeps
     // this robust even when the MLX load is slow/heavy.
-    if model_path.is_dir() {
+    if rustllama_gguf::is_non_gguf_dir(&model_path) {
         println!("rustllama tune --placement");
         println!(
             "  model       = {} (MLX / non-GGUF directory → CPU placement)",
@@ -6993,11 +7071,7 @@ fn cmd_tune_placement(
         );
         println!("  ctx_size    = {max_ctx}");
         println!();
-        let model_key = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown-model")
-            .to_string();
+        let model_key = rustllama_tuner::model_key(&model_path);
         // n_gpu_layers = 0 → all-CPU; MLX affine runs on CPU regardless, so
         // this is both correct and the value the engine honors on reload.
         match persist_placement_winner(&model_key, 0) {
@@ -7180,11 +7254,7 @@ fn cmd_tune_placement(
     // this) persists the pick and `serve` skips the sweep thereafter.
     let persist_n = measured_winner.or(if dedicated { Some(winner_n_gpu) } else { None });
     if let Some(n) = persist_n {
-        let model_key = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown-model")
-            .to_string();
+        let model_key = rustllama_tuner::model_key(&model_path);
         if let Err(e) = persist_placement_winner(&model_key, n) {
             tracing::warn!(error = %e, "failed to persist placement winner to tuner cache");
         }
@@ -8452,11 +8522,7 @@ fn cmd_tune_cacheblend(
 
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
     let model_path = effective_model_path(model_override, &cfg, config_path)?;
-    let model_key = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let model_key = rustllama_tuner::model_key(&model_path);
 
     // Ascending candidates: pick the smallest coherent one.
     let candidates = [0.1f32, 0.15, 0.25, 0.4, 0.6];
@@ -8516,11 +8582,7 @@ fn cmd_tune_moe_vram_margin(
 
     let cfg = rustllama_config::load(config_path).unwrap_or_default();
     let model_path = effective_model_path(model_override, &cfg, config_path)?;
-    let model_key = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let model_key = rustllama_tuner::model_key(&model_path);
 
     const GIB: u64 = 1024 * 1024 * 1024;
     // Largest-first: the measurement's tie-break keeps the earlier (larger,
@@ -9168,11 +9230,7 @@ fn cmd_tune_spec_strategy(
     if repeats == 0 {
         anyhow::bail!("--spec-strategy-repeats must be >= 1");
     }
-    let model_key = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let model_key = rustllama_tuner::model_key(&model_path);
 
     let k = cfg.inference.resolved_kv_dtype();
     let m_cfg = MeasurementConfig {
@@ -10566,7 +10624,7 @@ fn cmd_tune_all(
     };
     let tune_model_key: Option<String> = tune_model_path
         .as_ref()
-        .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string));
+        .map(|p| rustllama_tuner::model_key(p));
     // The winners THIS model banked itself: the "already tuned" probe for the
     // per-model stages. A value another model's tune left system-wide is not
     // this model's, so it must not skip the stage.
@@ -13632,7 +13690,7 @@ fn bench(
     // GGUF-less model DIRECTORY has no GGUF to tune via the subprocess path, so
     // skip there). Explicit `--kv-dtype` / `--flash` overrides still WIN below, so
     // an A/B of a specific setting is unaffected.
-    if !model_path.is_dir() {
+    if !rustllama_gguf::is_non_gguf_dir(&model_path) {
         rustllama_server::maybe_first_load_autotune(&model_path, true);
     }
     // After the autotune (its subprocess must not inherit a single-backend env and
@@ -13724,11 +13782,7 @@ fn bench(
     } else {
         None
     };
-    let model_key = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let model_key = rustllama_tuner::model_key(&model_path);
     let cached_placement = cfg
         .tuning
         .auto_apply_placement
@@ -14347,10 +14401,17 @@ fn models_rm(hub_ref_or_path: &str) -> anyhow::Result<()> {
     if !path.exists() {
         anyhow::bail!("not in cache: {}", path.display());
     }
-    // A split model is every file of its set.
+    // A split model is every file of its set; a model directory its own files.
     for p in rustllama_gguf::model_files(&path) {
         std::fs::remove_file(&p)?;
         println!("removed {}", p.display());
+    }
+    // A model directory left empty goes too (it is the `owner__repo` dir itself).
+    if path.is_dir() {
+        if std::fs::remove_dir(&path).is_ok() {
+            println!("removed {}", path.display());
+        }
+        return Ok(());
     }
 
     // Clean up an empty owner__repo directory if applicable.

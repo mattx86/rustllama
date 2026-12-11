@@ -230,11 +230,7 @@ pub fn run_autotune_blocking(
     scope: TuneScope,
     console: bool,
 ) -> Result<(), String> {
-    let model_id = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model")
-        .to_string();
+    let model_id = rustllama_tuner::model_key(model_path);
     let stage_total = if scope == TuneScope::Placement { 1 } else { 10 };
     begin(&model_id, stage_total);
 
@@ -430,11 +426,7 @@ pub fn quiet_console() {
 /// Blocking — callers on an async runtime wrap this in `spawn_blocking`.
 pub fn maybe_first_load_autotune(model_path: &Path, console: bool) {
     let console = console && !CONSOLE_QUIET.load(std::sync::atomic::Ordering::Relaxed);
-    let key = model_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let key = rustllama_tuner::model_key(&model_path);
     // A sweep's own measurement subprocess (`model bench` under a tune stage) loads a
     // model that is by definition not tuned yet — it must measure, not recurse into
     // another sweep. `is_active()` only sees THIS process, hence the env marker.

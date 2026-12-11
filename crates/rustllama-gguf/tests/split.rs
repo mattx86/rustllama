@@ -90,7 +90,7 @@ fn a_tensorless_first_file_still_opens_the_set() {
         assert_eq!(g.tensor("b").unwrap().shard, 1);
         assert_eq!(
             g.tensor_bytes("b").unwrap(),
-            bytemuck::cast_slice(&[2.0f32, 3.0])
+            bytemuck::cast_slice::<f32, u8>(&[2.0f32, 3.0])
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

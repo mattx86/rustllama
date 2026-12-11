@@ -2801,11 +2801,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
         .as_ref()
         .and_then(|p| rustllama_config::load(p.as_ref()).ok())
         .unwrap_or_default();
-    let model_key = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown-model")
-        .to_string();
+    let model_key = rustllama_tuner::model_key(&path);
 
     // Tuner winners applied at HTTP load. `is_none()` on the legacy env var
     // keeps a value the operator — or the `serve` startup load — already set
@@ -2940,14 +2936,13 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
 
     let load_path = path.clone();
     let load_layout = applied_layout.clone();
-    // Route by load target. An MLX model DIRECTORY (or a `.safetensors`
-    // checkpoint) goes through `load_auto`, which classifies by contents
-    // (MLX affine → dequant-to-f16, else AWQ/GPTQ safetensors). A `.gguf`
-    // keeps the GGUF-tuned load so the kv_dtype / kv_cache_layout /
-    // kv_page_size winners resolved above are honored. NOTE: MLX dirs use
-    // `load_auto`'s defaults (F32 contiguous KV) — the GGUF tuning knobs
-    // don't apply to the dir path yet.
-    let use_load_auto = load_path.is_dir()
+    // Route by load target. A model DIRECTORY the GGUF importer does not read
+    // (or a `.safetensors` checkpoint) goes through `load_auto`, which classifies by contents
+    // (MLX affine → dequant-to-f16, else AWQ/GPTQ safetensors). A `.gguf` (or a
+    // directory the importer reads) keeps the GGUF-tuned load so the kv_dtype /
+    // kv_cache_layout / kv_page_size winners resolved above are honored; the
+    // `load_auto` path takes its defaults (F32 contiguous KV).
+    let use_load_auto = rustllama_gguf::is_non_gguf_dir(&load_path)
         || load_path
             .extension()
             .and_then(|e| e.to_str())
@@ -3965,11 +3960,7 @@ fn run_placement_sweep_blocking(
     let cache_path = report.winner.and_then(|n_gpu| {
         let cache_dir = rustllama_tuner::default_cache_dir()?;
         let (key, device) = rustllama_tuner::cache_context();
-        let model_key = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown-model")
-            .to_string();
+        let model_key = rustllama_tuner::model_key(&model_path);
         persist_placement_winner_inline(&cache_dir, &key, &device, &model_key, n_gpu).ok()
     });
 
