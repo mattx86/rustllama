@@ -81,6 +81,7 @@
 #include <vector>
 #include <unistd.h>  // getpagesize: the no-copy wraps' page alignment
 #include <sys/mman.h>  // rsl_mlx_host_alloc: anonymous pages for the unified K/V
+#include <mach/mach_time.h>  // mlx_host_s: the GPU timestamps' host clock (profiler)
 // The Metal shader library: build.rs compiles rsl_mlx.metal → a .metallib and
 // bin2c's it into this generated header as `static const unsigned char
 // rsl_mlx_metallib[]` + `rsl_mlx_metallib_len`. We EMBED the metallib (rather
@@ -146,6 +147,9 @@ struct rsl_mlx_stream {
     id<MTLBuffer> pf_slab;  // strong
     id<MTLBuffer> pf_hid;   // strong
     size_t pf_hid_elems;
+    // BX: the bf16 copies of the block's GEMM inputs (hnorm, then hnorm2, then the FFN
+    // activation — each dead before the next is written), n_new x max(d_model, d_ff) bfloats.
+    id<MTLBuffer> pf_slab_h;  // strong
     // An ATTENTION-ONLY prefill block (d_ff 0: a MoE layer) leaves the chunk's FFN input —
     // the post-attention norm, `pf_ffn_elems` floats — in `pf_slab` at float `pf_ffn_off`,
     // for the router (rsl_mlx_prefill_block_fetch_ffn_in) and rsl_mlx_moe_prefill_f32
@@ -1371,6 +1375,32 @@ RSL_MLX_K256(matvec_iq1_s_packed_f32, "rsl_mlx_matvec_iq1_s_packed_f32_kernel")
 RSL_MLX_K256(matvec_iq1_m_packed_f32, "rsl_mlx_matvec_iq1_m_packed_f32_kernel")
 #undef RSL_MLX_K256
 
+// --- MLX affine formats MA2..MA8 (group 64, one templated kernel): LIVE. K%64. ---
+#if RSL_MLX_HAVE_METAL
+#define RSL_MLX_K64(NAME, KERNEL)                                                 \
+    extern "C" int rsl_mlx_##NAME(rsl_mlx_stream *s, const void *w,                \
+        const float *x, float *out, int M, int K)                                 \
+        { return mlx_packed_matvec_align(s, @KERNEL, w, x, out, M, K, 1, 64); }    \
+    extern "C" int rsl_mlx_##NAME##_batched(rsl_mlx_stream *s, const void *w,      \
+        const float *x, float *out, int M, int K, int N)                          \
+        { return mlx_packed_matvec_align(s, @KERNEL, w, x, out, M, K, N, 64); }
+#else
+#define RSL_MLX_K64(NAME, KERNEL)                                                 \
+    extern "C" int rsl_mlx_##NAME(rsl_mlx_stream *s, const void *w,                \
+        const float *x, float *out, int M, int K)                                 \
+        { (void)s;(void)w;(void)x;(void)out;(void)M;(void)K; return -1; }          \
+    extern "C" int rsl_mlx_##NAME##_batched(rsl_mlx_stream *s, const void *w,      \
+        const float *x, float *out, int M, int K, int N)                          \
+        { (void)s;(void)w;(void)x;(void)out;(void)M;(void)K;(void)N; return -1; }
+#endif
+RSL_MLX_K64(matvec_ma2_packed_f32, "rsl_mlx_matvec_ma2_packed_f32_kernel")
+RSL_MLX_K64(matvec_ma3_packed_f32, "rsl_mlx_matvec_ma3_packed_f32_kernel")
+RSL_MLX_K64(matvec_ma4_packed_f32, "rsl_mlx_matvec_ma4_packed_f32_kernel")
+RSL_MLX_K64(matvec_ma5_packed_f32, "rsl_mlx_matvec_ma5_packed_f32_kernel")
+RSL_MLX_K64(matvec_ma6_packed_f32, "rsl_mlx_matvec_ma6_packed_f32_kernel")
+RSL_MLX_K64(matvec_ma8_packed_f32, "rsl_mlx_matvec_ma8_packed_f32_kernel")
+#undef RSL_MLX_K64
+
 // --- Fused gate+up matvec (decode): LIVE. One dispatch computes BOTH FFN
 // projections for a single x column (gate_w·x -> gout, up_w·x -> uout),
 // reusing each format's single-matvec dequant (bit-exact). K_ALIGN is the
@@ -1683,15 +1713,26 @@ static float mlx_h2f(uint16_t h) {
     return f;
 }
 
+// A tiled flash prefill launch: its threads (0 = not tiled) and rows (head x position) a
+// threadgroup.
+struct MlxFlashTile {
+    int threads = 0;
+    int rows = 0;
+};
+
 // The causal flash prefill's pipeline: a tiled kernel (16-byte-aligned operands;
-// RUSTLLAMA_MLX_PREFILL_TILED=0 off) where it builds and takes its threads (`*tiled`, the
-// thread count) — head width 64 rsl_mlx_flash_prefill_tiled_* (128 threads), 128 the
-// pair-split rsl_mlx_flash_prefill_pair_* (256; RUSTLLAMA_MLX_PREFILL_PAIR=0 the 128-thread
-// tiled one), 256 the quad-split rsl_mlx_flash_prefill_quad_* (256) — else the
-// simdgroup-a-(head, query) kernel. `kvh`: the K / V caches are f16.
+// RUSTLLAMA_MLX_PREFILL_TILED=0 off) where it builds and takes its threads (`*tiled`) — head
+// width 64 rsl_mlx_flash_prefill_tiled_* (128 threads, 32 rows), 128 the pair-split
+// rsl_mlx_flash_prefill_pair_* (256, 32; RUSTLLAMA_MLX_PREFILL_PAIR=0 the 128-thread tiled
+// one), 256 the quad-split rsl_mlx_flash_prefill_quad_* (256, 16) — else the
+// simdgroup-a-(head, query) kernel. `kvh`: the K / V caches are f16. Over f16 caches at width
+// 128 a call of at least 96 new rows a head — or 32 after 512 positions, where every row's
+// keys are many — takes the 64-row rsl_mlx_flash_prefill_r64_h_d128 (256 threads;
+// RUSTLLAMA_MLX_PREFILL_ROWS64=0 the pair kernel): below that its fewer threadgroups lose.
 static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int head_dim,
-                                                         bool aligned, int *tiled,
-                                                         bool kvh = false) {
+                                                         bool aligned, MlxFlashTile *tiled,
+                                                         bool kvh = false, int n_new = 0,
+                                                         int kv_len_base = 0) {
     static const bool tiled_off = [] {
         const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_TILED");
         return e != nullptr && e[0] == '0';
@@ -1700,14 +1741,26 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
         const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_PAIR");
         return e != nullptr && e[0] == '0';
     }();
-    *tiled = 0;
+    static const bool r64_off = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_PREFILL_ROWS64");
+        return e != nullptr && e[0] == '0';
+    }();
+    *tiled = MlxFlashTile{};
+    if (!tiled_off && !r64_off && aligned && kvh && head_dim == 128
+        && (n_new >= 96 || (n_new >= 32 && kv_len_base >= 512))) {
+        id<MTLComputePipelineState> p = mlx_pipeline(dev, @"rsl_mlx_flash_prefill_r64_h_d128");
+        if (p != nil && p.maxTotalThreadsPerThreadgroup >= 256) {
+            *tiled = MlxFlashTile{256, 64};
+            return p;
+        }
+    }
     if (!tiled_off && aligned && ((head_dim == 128 && !pair_off) || head_dim == 256)) {
         id<MTLComputePipelineState> p = mlx_pipeline(
             dev, mlx_kvn(head_dim == 128 ? @"rsl_mlx_flash_prefill_pair_f32_d128"
                                          : @"rsl_mlx_flash_prefill_quad_f32_d256",
                          kvh));
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 256) {
-            *tiled = 256;
+            *tiled = MlxFlashTile{256, head_dim == 256 ? 16 : 32};
             return p;
         }
     }
@@ -1717,7 +1770,7 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
                                         : @"rsl_mlx_flash_prefill_tiled_f32_d128",
                          kvh));
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) {
-            *tiled = 128;
+            *tiled = MlxFlashTile{128, 32};
             return p;
         }
     }
@@ -1725,14 +1778,14 @@ static id<MTLComputePipelineState> mlx_flash_prefill_pso(id<MTLDevice> dev, int 
 }
 
 // Encode the causal flash prefill of `pso` (from mlx_flash_prefill_pso): q / out [n_new]
-// [n_heads][head_dim], K / V the f32 caches [n_kv][max_ctx][head_dim]. A tiled threadgroup
-// (`tiled` its thread count, 0 = not tiled) is 32 rows (16 at head width 256) = hb heads of
-// one kv group x rows / hb positions (hb = the group size up to 8, else 1).
+// [n_heads][head_dim], K / V the caches [n_kv][max_ctx][head_dim]. A tiled threadgroup is
+// `tiled.rows` rows = hb heads of one kv group x rows / hb positions (hb = the group size up
+// to 8, else 1).
 static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
-    id<MTLComputePipelineState> pso, int tiled, id<MTLBuffer> bq, size_t oq, id<MTLBuffer> bk,
-    size_t ok, id<MTLBuffer> bv, size_t ov, id<MTLBuffer> bo, size_t oo, int n_heads,
-    int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new, int window,
-    float softcap) {
+    id<MTLComputePipelineState> pso, MlxFlashTile tiled, id<MTLBuffer> bq, size_t oq,
+    id<MTLBuffer> bk, size_t ok, id<MTLBuffer> bv, size_t ov, id<MTLBuffer> bo, size_t oo,
+    int n_heads, int n_kv_heads, int head_dim, int max_ctx, int kv_len_base, int n_new,
+    int window, float softcap) {
     const int nh = n_heads, nkv = n_kv_heads, hd = head_dim, mc = max_ctx, kb = kv_len_base;
     const int nn = n_new, win = window;
     const float sc = softcap;
@@ -1743,10 +1796,10 @@ static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:bo offset:oo atIndex:3];
     [enc setBytes:&nh length:sizeof(int) atIndex:4];
     [enc setBytes:&nkv length:sizeof(int) atIndex:5];
-    if (tiled) {
+    if (tiled.threads) {
         const int gqa = n_heads / n_kv_heads;
         const int hbv = gqa <= 8 ? gqa : 1;
-        const int per = (head_dim == 256 ? 16 : 32) / hbv;
+        const int per = tiled.rows / hbv;
         [enc setBytes:&mc length:sizeof(int) atIndex:6];
         [enc setBytes:&kb length:sizeof(int) atIndex:7];
         [enc setBytes:&nn length:sizeof(int) atIndex:8];
@@ -1755,7 +1808,7 @@ static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
         [enc setBytes:&hbv length:sizeof(int) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n_kv_heads * (gqa / hbv)),
                                               (NSUInteger)((n_new + per - 1) / per), 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)tiled, 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)tiled.threads, 1, 1)];
         return;
     }
     [enc setBytes:&hd length:sizeof(int) atIndex:6];
@@ -1769,11 +1822,11 @@ static void mlx_encode_flash_prefill_f32(id<MTLComputeCommandEncoder> enc,
 }
 #endif
 
-// `window` / `softcap` as above; see the CPU `gqa_attention_flash_prefill_capped_windowed`.
-extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
-    const float *k, const float *v, float *out, int n_heads, int n_kv_heads,
-    int head_dim, int max_ctx, int kv_len_base, int n_new, int window, float softcap) {
 #if RSL_MLX_HAVE_METAL
+// The standalone flash prefill over f32 (`kvh` false) or f16 K / V caches.
+static int mlx_flash_attn_prefill_call(rsl_mlx_stream *s, const float *q, const void *k,
+    const void *v, float *out, int n_heads, int n_kv_heads, int head_dim, int max_ctx,
+    int kv_len_base, int n_new, int window, float softcap, bool kvh) {
     if (!s || !q || !k || !v || !out) return -1;
     if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0 || n_new <= 0) return -1;
     if ((n_heads % n_kv_heads) != 0 || head_dim > 256) return -1;
@@ -1785,9 +1838,10 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
     id<MTLBuffer> bo = mlx_resolve(out, &oo);
     if (bq == nil || bk == nil || bv == nil || bo == nil) { g_rsl_mlx_errors++; return -1; }
     @autoreleasepool {
-        int tiled = 0;
+        MlxFlashTile tiled;
         id<MTLComputePipelineState> pso =
-            mlx_flash_prefill_pso(s->device, head_dim, ((oq | ok | ov | oo) & 15) == 0, &tiled);
+            mlx_flash_prefill_pso(s->device, head_dim, ((oq | ok | ov | oo) & 15) == 0, &tiled,
+                                  kvh, n_new, kv_len_base);
         if (pso == nil) return -1;  // error already latched
         id<MTLCommandBuffer> cb = [s->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1800,6 +1854,28 @@ extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
         if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return -1; }
         return 0;
     }
+}
+#endif
+
+// The same over f16 K / V caches (the unified f16 host slabs: `k` / `v` IEEE halves).
+extern "C" int rsl_mlx_flash_attn_prefill_f16kv(rsl_mlx_stream *s, const float *q,
+    const void *k, const void *v, float *out, int n_heads, int n_kv_heads,
+    int head_dim, int max_ctx, int kv_len_base, int n_new, int window, float softcap) {
+#if RSL_MLX_HAVE_METAL
+    return mlx_flash_attn_prefill_call(s, q, k, v, out, n_heads, n_kv_heads, head_dim, max_ctx,
+                                       kv_len_base, n_new, window, softcap, true);
+#else
+    (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new;(void)window;(void)softcap; RSL_MLX_STUB_KERNEL
+#endif
+}
+
+// `window` / `softcap` as above; see the CPU `gqa_attention_flash_prefill_capped_windowed`.
+extern "C" int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
+    const float *k, const float *v, float *out, int n_heads, int n_kv_heads,
+    int head_dim, int max_ctx, int kv_len_base, int n_new, int window, float softcap) {
+#if RSL_MLX_HAVE_METAL
+    return mlx_flash_attn_prefill_call(s, q, k, v, out, n_heads, n_kv_heads, head_dim, max_ctx,
+                                       kv_len_base, n_new, window, softcap, false);
 #else
     (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len_base;(void)n_new;(void)window;(void)softcap; RSL_MLX_STUB_KERNEL
 #endif
@@ -2114,6 +2190,12 @@ static NSString *mlx_block_matvec_kernel(int code, int *k_align) {
         case RSL_FMT_IQ2_S: name = "rsl_mlx_matvec_iq2_s_packed_f32_kernel"; break;
         case RSL_FMT_IQ1_S: name = "rsl_mlx_matvec_iq1_s_packed_f32_kernel"; break;
         case RSL_FMT_IQ1_M: name = "rsl_mlx_matvec_iq1_m_packed_f32_kernel"; break;
+        case RSL_FMT_MA2: name = "rsl_mlx_matvec_ma2_packed_f32_kernel"; align = 64; break;
+        case RSL_FMT_MA3: name = "rsl_mlx_matvec_ma3_packed_f32_kernel"; align = 64; break;
+        case RSL_FMT_MA4: name = "rsl_mlx_matvec_ma4_packed_f32_kernel"; align = 64; break;
+        case RSL_FMT_MA5: name = "rsl_mlx_matvec_ma5_packed_f32_kernel"; align = 64; break;
+        case RSL_FMT_MA6: name = "rsl_mlx_matvec_ma6_packed_f32_kernel"; align = 64; break;
+        case RSL_FMT_MA8: name = "rsl_mlx_matvec_ma8_packed_f32_kernel"; align = 64; break;
         default: break;
     }
     if (name == nullptr) {
@@ -2132,6 +2214,25 @@ static std::atomic<int> g_mlxf_bf16_mask{0};
 extern "C" void rsl_mlx_fast_set_bf16_mask(int mask) { g_mlxf_bf16_mask.store(mask); }
 extern "C" int rsl_mlx_fast_get_bf16_mask(void) { return g_mlxf_bf16_mask.load(); }
 
+// BX: a bf16-tile 64-token GEMM whose caller has its input as bf16 too (the prefill block's
+// producers write that copy beside their f32 rows, rsl_mlx_fast.metal's `_bx` kernels) reads
+// it (rsl_mlxf_gemm64x_*) instead of converting the f32 rows as it stages them: the same
+// value rounded the same way, so the same bits. RUSTLLAMA_MLX_GEMM_BX=0 off; -1 = not yet
+// read from the environment; rsl_mlx_fast_set_bx overrides (the parity probe).
+static std::atomic<int> g_mlxf_bx{-1};
+static bool mlxf_bx_on() {
+    int v = g_mlxf_bx.load();
+    if (v < 0) {
+        const char *e = std::getenv("RUSTLLAMA_MLX_GEMM_BX");
+        int expect = -1;
+        g_mlxf_bx.compare_exchange_strong(expect, (e && *e == '0') ? 0 : 1);
+        v = g_mlxf_bx.load();
+    }
+    return v != 0;
+}
+extern "C" void rsl_mlx_fast_set_bx(int on) { g_mlxf_bx.store(on ? 1 : 0); }
+extern "C" int rsl_mlx_fast_get_bx(void) { return mlxf_bx_on() ? 1 : 0; }
+
 #if RSL_MLX_HAVE_METAL
 // ---- Fast kernels (mlx/rsl_mlx_fast.metal, their own metallib) ----------------------
 //
@@ -2141,7 +2242,8 @@ extern "C" int rsl_mlx_fast_get_bf16_mask(void) { return g_mlxf_bf16_mask.load()
 // the Rust side from the `matvec:mlx_fast:<fmt>` / `gemm:mlx_simd:<fmt>` verdicts): bit
 // f = the decode matvec of format f, bit 32 + f = the prefill GEMM (a 64-bit mask). Formats:
 // 0 Q4_K, 1 Q6_K, 2 Q8_0, 3 Q4_0, 4 Q5_0, 5 Q5_1, 6 Q4_1, 7 IQ4_NL, 8 Q5_K, 9 Q3_K, 10 Q2_K,
-// 11 IQ4_XS, 12 IQ3_S, 13 IQ3_XXS, 14 IQ2_XXS, 15 IQ2_XS, 16 IQ2_S, 17 IQ1_S, 18 IQ1_M.
+// 11 IQ4_XS, 12 IQ3_S, 13 IQ3_XXS, 14 IQ2_XXS, 15 IQ2_XS, 16 IQ2_S, 17 IQ1_S, 18 IQ1_M,
+// 19..24 the MLX affine formats MA2 / MA3 / MA4 / MA5 / MA6 / MA8.
 // Nothing here latches an error for "not available": only a failed command buffer does.
 // An optional metallib of its own (the fast kernels; the hybrid forward's, rsl_mlx_hyb.metal):
 // build.rs compiles each TOLERANTLY, so its bytes may be empty or fail to load — then
@@ -2230,6 +2332,12 @@ static NSString *mlxf_name(int fmt, bool gemm) {
         case 16: return gemm ? @"rsl_mlxf_gemm_iq2_s" : @"rsl_mlxf_mv_iq2_s";
         case 17: return gemm ? @"rsl_mlxf_gemm_iq1_s" : @"rsl_mlxf_mv_iq1_s";
         case 18: return gemm ? @"rsl_mlxf_gemm_iq1_m" : @"rsl_mlxf_mv_iq1_m";
+        case 19: return gemm ? @"rsl_mlxf_gemm_ma2" : @"rsl_mlxf_mv_ma2";
+        case 20: return gemm ? @"rsl_mlxf_gemm_ma3" : @"rsl_mlxf_mv_ma3";
+        case 21: return gemm ? @"rsl_mlxf_gemm_ma4" : @"rsl_mlxf_mv_ma4";
+        case 22: return gemm ? @"rsl_mlxf_gemm_ma5" : @"rsl_mlxf_mv_ma5";
+        case 23: return gemm ? @"rsl_mlxf_gemm_ma6" : @"rsl_mlxf_mv_ma6";
+        case 24: return gemm ? @"rsl_mlxf_gemm_ma8" : @"rsl_mlxf_mv_ma8";
         default: return nil;
     }
 }
@@ -2257,20 +2365,34 @@ static bool mlxf_gemm64_on() {
 struct MlxfGemmPlan {
     id<MTLComputePipelineState> p64 = nil, p32 = nil;
     int n64 = 0;
+    bool xh = false;  // p64 reads the bf16 copy of x (rsl_mlxf_gemm64x_*)
 };
-static bool mlxf_gemm_plan(id<MTLDevice> dev, int fmt, int M, int N, MlxfGemmPlan *plan) {
+// `xh`: the caller has x as bf16 too ([N][K] bfloat, 16-byte aligned), so the bf16-tile kernel
+// may read that copy.
+static bool mlxf_gemm_plan(id<MTLDevice> dev, int fmt, int M, int N, MlxfGemmPlan *plan,
+                           bool xh = false) {
     plan->p64 = nil;
     plan->n64 = 0;
+    plan->xh = false;
     if (N >= 64 && (M % 64) == 0 && mlxf_gemm64_on()) {
         NSString *n32 = mlxf_name(fmt, true);
         NSString *n64 = n32 == nil ? nil
                                    : [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
                                                                     withString:@"rsl_mlxf_gemm64_"];
-        // The bf16-tile kernel where its bit is on and it built, else the f32 one.
+        // The bf16-tile kernel where its bit is on and it built (reading the bf16 copy of x
+        // where there is one), else the f32 one.
         id<MTLComputePipelineState> p = nil;
-        if (n32 != nil && ((g_mlxf_bf16_mask.load() >> fmt) & 1) != 0)
-            p = mlxf_pipeline(dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
-                                                                  withString:@"rsl_mlxf_gemm64b_"]);
+        if (n32 != nil && ((g_mlxf_bf16_mask.load() >> fmt) & 1) != 0) {
+            if (xh && mlxf_bx_on()) {
+                p = mlxf_pipeline(dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
+                                                                      withString:@"rsl_mlxf_gemm64x_"]);
+                if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) plan->xh = true;
+                else p = nil;
+            }
+            if (p == nil)
+                p = mlxf_pipeline(dev, [n32 stringByReplacingOccurrencesOfString:@"rsl_mlxf_gemm_"
+                                                                      withString:@"rsl_mlxf_gemm64b_"]);
+        }
         if (p == nil && n64 != nil) p = mlxf_pipeline(dev, n64);
         if (p != nil && p.maxTotalThreadsPerThreadgroup >= 128) {
             plan->p64 = p;
@@ -2284,13 +2406,15 @@ static bool mlxf_gemm_plan(id<MTLDevice> dev, int fmt, int M, int N, MlxfGemmPla
 // the same inputs, so they need no barrier between them on a concurrent encoder.
 static void mlxf_enc_gemm(id<MTLComputeCommandEncoder> enc, const MlxfGemmPlan &plan,
                           id<MTLBuffer> bw, size_t ow, id<MTLBuffer> bx, size_t ox,
-                          id<MTLBuffer> bo, size_t oo, int M, int K, int N) {
+                          id<MTLBuffer> bo, size_t oo, int M, int K, int N,
+                          id<MTLBuffer> bxh = nil, size_t oxh = 0) {
     const int kk = K, mm = M;
     if (plan.n64 > 0) {
         const int nn = plan.n64;
         [enc setComputePipelineState:plan.p64];
         [enc setBuffer:bw offset:ow atIndex:0];
-        [enc setBuffer:bx offset:ox atIndex:1];
+        if (plan.xh) [enc setBuffer:bxh offset:oxh atIndex:1];
+        else [enc setBuffer:bx offset:ox atIndex:1];
         [enc setBuffer:bo offset:oo atIndex:2];
         [enc setBytes:&kk length:sizeof(int) atIndex:3];
         [enc setBytes:&mm length:sizeof(int) atIndex:4];
@@ -2313,18 +2437,18 @@ static void mlxf_enc_gemm(id<MTLComputeCommandEncoder> enc, const MlxfGemmPlan &
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 }
-// K multiple (super-block / block width) and weight-offset alignment the kernels load
-// with (Q4_K / Q5_K / Q2_K / IQ4_XS 4-byte words — their blocks are multiples of 4 bytes;
-// the other blocks, the IQ grid formats' too, are 2-byte aligned only).
+// K multiple (super-block / block width: the MA formats' 64) and weight-offset alignment the
+// kernels load with (Q4_K / Q5_K / Q2_K / IQ4_XS and the MA formats 4-byte words — their blocks
+// are multiples of 4 bytes; the other blocks, the IQ grid formats' too, are 2-byte aligned only).
 static int mlxf_k_align(int fmt) {
-    return (fmt <= 1 || fmt >= 8) ? 256 : 32;
+    return fmt >= 19 ? 64 : (fmt <= 1 || fmt >= 8) ? 256 : 32;
 }
 static size_t mlxf_w_align(int fmt) {
-    return (fmt == 0 || fmt == 8 || fmt == 10 || fmt == 11) ? 4 : 2;
+    return (fmt == 0 || fmt == 8 || fmt == 10 || fmt == 11 || fmt >= 19) ? 4 : 2;
 }
 // The fast formats (rsl_mlx_fast.metal's RSL_MLXF_*; the mask's bit f / 32 + f) and the
 // block-format code (rsl_formats.h) each is.
-static constexpr int kMlxfFormats = 19;
+static constexpr int kMlxfFormats = 25;
 // The mask's first GEMM bit (decode bits 0..31, GEMM bits 32..63).
 static constexpr int kMlxfGemmBit = 32;
 static int mlxf_fmt_of(int code) {
@@ -2348,6 +2472,12 @@ static int mlxf_fmt_of(int code) {
         case RSL_FMT_IQ2_S: return 16;
         case RSL_FMT_IQ1_S: return 17;
         case RSL_FMT_IQ1_M: return 18;
+        case RSL_FMT_MA2: return 19;
+        case RSL_FMT_MA3: return 20;
+        case RSL_FMT_MA4: return 21;
+        case RSL_FMT_MA5: return 22;
+        case RSL_FMT_MA6: return 23;
+        case RSL_FMT_MA8: return 24;
         default: return -1;
     }
 }
@@ -2467,15 +2597,41 @@ static id<MTLComputePipelineState> mlx_block_fast_pso(id<MTLDevice> dev, int cod
     return (pso != nil && pso.maxTotalThreadsPerThreadgroup >= 64) ? pso : nil;
 }
 
+// Whether mlx_enc_mm runs a `code` weight's N-token product (N > 1) on the fast GEMM: its mask
+// bit on, K and the offsets as its loads need. `fmt` = mlxf_fmt_of(code).
+static bool mlx_mm_fast_gemm_ok(int fmt, int K, size_t ow, size_t ox, size_t oy) {
+    return fmt >= 0 && ((g_mlxf_mask.load() >> (kMlxfGemmBit + fmt)) & 1) != 0
+           && (K % mlxf_k_align(fmt)) == 0 && (ow % mlxf_w_align(fmt)) == 0 && (ox % 16) == 0
+           && (oy % 4) == 0;
+}
+
+// How many leading tokens of mlx_enc_mm's product of a `code` weight (at offset ow) over x
+// [N][K] at ox read ONLY a bf16 copy of x (the 64-token bf16-tile kernel with BX on and built,
+// given a copy): 0 where none does. Where it is > 0 the producer of x writes the copy, and where
+// every GEMM of a group reads it for its 64-token region the producer skips those f32 rows.
+static int mlx_mm_bx_tokens(id<MTLDevice> dev, int code, size_t ow, size_t ox, size_t oy, int M,
+                            int K, int N) {
+    if (N <= 1 || !mlxf_bx_on()) return 0;
+    int align = 0;
+    if (mlx_block_matvec_kernel(code, &align) == nil || align <= 0 || (K % align) != 0) return 0;
+    const int fmt = mlxf_fmt_of(code);
+    if (!mlx_mm_fast_gemm_ok(fmt, K, ow, ox, oy)) return 0;
+    MlxfGemmPlan plan;
+    if (!mlxf_gemm_plan(dev, fmt, M, N, &plan, true)) return 0;
+    return plan.xh ? plan.n64 : 0;
+}
+
 // Encode y[N][M] = W x into `enc` — W a block-format weight (rsl_formats.h `code`) at (bw,
 // ow), x [N][K] at (bx, ox), y at (by, oy): one row the decode matvec (the fast kernel where
 // its mask bit is on and the offsets suit it), more the fast simdgroup GEMM where its bit is
 // on, else the base packed kernel over (M, N) threadgroups. false (nothing encoded) for a
 // format or K it does not take or a pipeline that did not build. The hybrid forward's mm and
-// the prefill block share it.
+// the prefill block share it. (bxh, oxh), where given: the same x as bf16 [N][K], which the
+// 64-token bf16-tile GEMM reads instead of converting x as it stages it (the same bits).
 static bool mlx_enc_mm(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev, int code,
                        id<MTLBuffer> bw, size_t ow, id<MTLBuffer> bx, size_t ox,
-                       id<MTLBuffer> by, size_t oy, int M, int K, int N) {
+                       id<MTLBuffer> by, size_t oy, int M, int K, int N,
+                       id<MTLBuffer> bxh = nil, size_t oxh = 0) {
     if (enc == nil || M <= 0 || K <= 0 || N <= 0) return false;
     int align = 0;
     NSString *base = mlx_block_matvec_kernel(code, &align);
@@ -2493,12 +2649,10 @@ static bool mlx_enc_mm(id<MTLComputeCommandEncoder> enc, id<MTLDevice> dev, int 
             tpg = 64;
             bind_n = false;
         }
-    } else if (fmt >= 0 && ((g_mlxf_mask.load() >> (kMlxfGemmBit + fmt)) & 1) != 0
-               && (K % mlxf_k_align(fmt)) == 0 && (ow % mlxf_w_align(fmt)) == 0
-               && (ox % 16) == 0 && (oy % 4) == 0) {
+    } else if (mlx_mm_fast_gemm_ok(fmt, K, ow, ox, oy)) {
         MlxfGemmPlan plan;
-        if (mlxf_gemm_plan(dev, fmt, M, N, &plan)) {
-            mlxf_enc_gemm(enc, plan, bw, ow, bx, ox, by, oy, M, K, N);
+        if (mlxf_gemm_plan(dev, fmt, M, N, &plan, bxh != nil && (oxh % 16) == 0)) {
+            mlxf_enc_gemm(enc, plan, bw, ow, bx, ox, by, oy, M, K, N, bxh, oxh);
             return true;
         }
     }
@@ -2534,6 +2688,20 @@ static void mlx_prof_add(MlxProf &p, const char *what, double host_s, double enc
 }
 static double mlx_now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// The host clock of a command buffer's GPUStartTime / GPUEndTime (mach_absolute_time, in
+// seconds), for the profiler's idle breakdown.
+static double mlx_host_s() {
+#if RSL_MLX_HAVE_METAL
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t;
+        mach_timebase_info(&t);
+        return t;
+    }();
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
+#else
+    return mlx_now_s();
+#endif
 }
 
 // Layers a decode chain's command buffer holds before it is committed (the first layer is
@@ -2601,6 +2769,18 @@ static bool mlx_nobar() {
     }();
     return on;
 }
+// RSL_MLX_NOBAR_MASK=<n>: skip the decode block's barrier sites whose bit is set (bit i = the
+// layer's i-th barrier) — WRONG results; timing only (what each site costs). On an M4, Qwen3
+// 0.6B at depth 512, each of the ten sites a dense layer has was worth ~3.5 us a layer
+// (decode 199 -> 201-205 tok/s with any one dropped); none stood out. Resource-scoped barriers
+// over the buffers the block writes, and untracked slabs, measured the same as buffer-scope.
+static unsigned long mlx_nobar_mask() {
+    static const unsigned long m = [] {
+        const char *e = std::getenv("RSL_MLX_NOBAR_MASK");
+        return e ? std::strtoul(e, nullptr, 0) : 0ul;
+    }();
+    return m;
+}
 // hidden += the chain's pending FFN output, encoded into `enc` (a barrier first); false
 // where the pipeline is missing.
 static bool mlx_apply_pending_add(rsl_mlx_stream *s, id<MTLComputeCommandEncoder> enc) {
@@ -2637,12 +2817,21 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
                                         id<MTLBuffer> bo, size_t oo, id<MTLBuffer> bp,
                                         size_t op, int n_heads, int n_kv_heads, int head_dim,
                                         int max_ctx, int kv_len, int window, float softcap,
-                                        bool concurrent, bool kvh = false) {
+                                        bool concurrent, bool kvh = false, int sets_mode = -1) {
     const int n_gqa = n_heads / n_kv_heads;
+    // The sets kernel (rsl_mlx.metal) where its 16-byte K loads are aligned;
+    // RUSTLLAMA_MLX_DECODE_SETS=0 the one-set kernel and its split counts.
+    static const bool sets_off = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SETS");
+        return e && *e == '0';
+    }();
+    const bool sets = (sets_mode < 0 ? !sets_off : sets_mode != 0) && ok % 16 == 0 && ov % 16 == 0;
     NSString *name = head_dim == 64    ? @"rsl_mlx_flash_decode_split_f32_d64"
                      : head_dim == 128 ? @"rsl_mlx_flash_decode_split_f32_d128"
                      : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
                                        : nil;
+    if (name != nil && sets)
+        name = [name stringByReplacingOccurrencesOfString:@"_split_" withString:@"_sets_"];
     if (name != nil) name = mlx_kvn(name, kvh);
     static const bool split_off = [] {
         const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT");
@@ -2656,23 +2845,34 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
         const int t_lo = (window > 0 && kv_len > window) ? (kv_len - window) : 0;
         const int len = kv_len - t_lo;
         // Splits of at least RUSTLLAMA_MLX_DECODE_SPLIT_POS keys (a multiple of 32, default
-        // 64), and at most RUSTLLAMA_MLX_DECODE_SPLIT_TG threadgroups (kv heads x splits,
-        // default 32) a call. On an M4 (10 cores) 32 to 64 of them decoded fastest at every
-        // depth measured, 512 to 8192, with one kv head or eight. Uncapped, eight kv heads at
-        // depth 2048 ran 128 (splits of 128 keys) or 256 (of 64) threadgroups: Granite 3.1
-        // 3B-A800M 104.9 -> 108.9 tok/s, Qwen3-0.6B 98.5 -> 103.2 (from 128), Llama-3.2-3B
-        // 41.7 -> 42.6 (from 256); at depth 8192 128 and 256 ran slower than 64 (0.6B 59.4 /
-        // 57.7 vs 61.0). One kv head (Gemma 3 1B) still gets its 64 keys a split.
+        // 64), and at most RUSTLLAMA_MLX_DECODE_SPLIT_TG threadgroups (kv heads x splits) a
+        // call: default 8 for the sets kernel (each threadgroup up to 8 tiles in flight;
+        // on an M4 8 of them ran fastest for 1, 2 and 8 kv heads alike, 10-16 a little
+        // slower), 32 for the one-set kernel. That one on an M4 (10 cores): 32 to 64
+        // threadgroups decoded fastest at every depth measured, 512 to 8192, with one kv head
+        // or eight. Uncapped, eight kv heads at depth 2048 ran 128 (splits of 128 keys) or
+        // 256 (of 64) threadgroups: Granite 3.1 3B-A800M 104.9 -> 108.9 tok/s, Qwen3-0.6B
+        // 98.5 -> 103.2 (from 128), Llama-3.2-3B 41.7 -> 42.6 (from 256); at depth 8192 128
+        // and 256 ran slower than 64 (0.6B 59.4 / 57.7 vs 61.0).
         static const int split_pos = [] {
             const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT_POS");
             const int n = e ? std::atoi(e) : 0;
             return n > 0 ? (n + 31) / 32 * 32 : 64;
         }();
-        static const int split_tg = [] {
+        static const int split_tg_env = [] {
             const char *e = std::getenv("RUSTLLAMA_MLX_DECODE_SPLIT_TG");
             const int n = e ? std::atoi(e) : 0;
-            return n > 0 ? n : 32;
+            return n > 0 ? n : 0;
         }();
+        const int split_tg = split_tg_env > 0 ? split_tg_env : sets ? 8 : 32;
+        // Sets: up to 8 of the group's simdgroups (the merge's threadgroup memory holds 32,
+        // 16 at width 256), within the pipeline's thread limit.
+        int n_sets = 1;
+        if (sets) {
+            const int max_sg = std::min<int>(head_dim == 256 ? 16 : 32,
+                                             (int)(pso.maxTotalThreadsPerThreadgroup / 32));
+            n_sets = std::max(1, std::min(8, max_sg / n_gqa));
+        }
         int n_splits = (len + split_pos - 1) / split_pos;
         const int tg_cap = (split_tg + n_kv_heads - 1) / n_kv_heads;
         if (n_splits > tg_cap) n_splits = tg_cap;
@@ -2694,7 +2894,7 @@ static bool mlx_encode_flash_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTL
         [enc setBytes:&softcap length:sizeof(float) atIndex:10];
         [enc setBytes:&chunk length:sizeof(int) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_kv_heads, (NSUInteger)n_splits, 1)
-            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * n_gqa), 1, 1)];
+            threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * n_gqa * n_sets), 1, 1)];
         if (n_splits > 1) {
             // A concurrent encoder orders nothing by itself: the combine reads the partials.
             if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2738,7 +2938,9 @@ static bool mlx_fd_prepare(id<MTLDevice> dev, int head_dim, bool kvh = false) {
                      : head_dim == 256 ? @"rsl_mlx_flash_decode_split_f32_d256"
                                        : nil;
     if (name == nil) return true;
+    NSString *sets = [name stringByReplacingOccurrencesOfString:@"_split_" withString:@"_sets_"];
     return mlx_pipeline(dev, mlx_kvn(name, kvh)) != nil
+           && mlx_pipeline(dev, mlx_kvn(sets, kvh)) != nil
            && mlx_pipeline(dev, @"rsl_mlx_flash_decode_combine_f32_kernel") != nil;
 }
 
@@ -2808,6 +3010,48 @@ extern "C" long long rsl_mlx_bench_mm(rsl_mlx_stream *s, int code, const void *w
     }
 #else
     (void)s; (void)code; (void)w; (void)x; (void)y; (void)M; (void)K; (void)N; (void)iters;
+    return -1;
+#endif
+}
+
+// The decode blocks' attention (mlx_encode_flash_decode_f32: the split-KV kernels and their
+// combine) as one call — the parity probe's entry. k / v f32, or (kvh) IEEE halves, laid out
+// [n_kv_heads][max_ctx][head_dim]; sets: 0 the one-set kernel, 1 the sets kernel (where its
+// alignment holds), -1 the default.
+extern "C" int rsl_mlx_flash_decode_split(rsl_mlx_stream *s, const float *q, const void *k,
+    const void *v, float *out, int n_heads, int n_kv_heads, int head_dim, int max_ctx,
+    int kv_len, int window, float softcap, int kvh, int sets) {
+#if RSL_MLX_HAVE_METAL
+    if (!s || !q || !k || !v || !out) return -1;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0 || kv_len <= 0
+        || kv_len > max_ctx || (n_heads % n_kv_heads) != 0 || head_dim > 256)
+        return -1;
+    size_t oq = 0, ok = 0, ov = 0, oo = 0;
+    id<MTLBuffer> bq = mlx_resolve(q, &oq);
+    id<MTLBuffer> bk = mlx_resolve(k, &ok);
+    id<MTLBuffer> bv = mlx_resolve(v, &ov);
+    id<MTLBuffer> bo = mlx_resolve(out, &oo);
+    if (bq == nil || bk == nil || bv == nil || bo == nil) { g_rsl_mlx_errors++; return -1; }
+    @autoreleasepool {
+        if (!mlx_fd_prepare(s->device, head_dim, kvh != 0)) return -1;
+        id<MTLBuffer> bp = [s->device
+            newBufferWithLength:(NSUInteger)(mlx_fd_part_elems(n_heads, head_dim) * sizeof(float))
+                        options:MTLResourceStorageModeShared];
+        if (bp == nil) { g_rsl_mlx_errors++; return -1; }
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        const bool ok_enc = mlx_encode_flash_decode_f32(
+            enc, s->device, bq, oq, bk, ok, bv, ov, bo, oo, bp, 0, n_heads, n_kv_heads,
+            head_dim, max_ctx, kv_len, window, softcap, false, kvh != 0, sets);
+        [enc endEncoding];
+        if (!ok_enc) return -1;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) { g_rsl_mlx_errors++; return -1; }
+        return 0;
+    }
+#else
+    (void)s;(void)q;(void)k;(void)v;(void)out;(void)n_heads;(void)n_kv_heads;(void)head_dim;(void)max_ctx;(void)kv_len;(void)window;(void)softcap;(void)kvh;(void)sets;
     return -1;
 #endif
 }
@@ -3126,8 +3370,12 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         id<MTLComputeCommandEncoder> enc = chain_in ? s->chain_enc : new_enc(cb);
         if (cb == nil || enc == nil) { g_rsl_mlx_errors++; return 0; }
         const bool nobar = mlx_nobar();
+        const unsigned long nobar_mask = mlx_nobar_mask();
+        int bar_i = 0;
         auto bar = [&]() {
-            if (!serial_enc && !nobar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            const int i = bar_i++;
+            if (serial_enc || nobar || ((nobar_mask >> i) & 1ul)) return;
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         };
         // A continued chain: the previous layer's last dispatch wrote the residual.
         if (chain_in) bar();
@@ -3612,6 +3860,41 @@ static int mlx_chain_finish(rsl_mlx_stream *s, float *hidden, int d_model,
                 static MlxProf prof;
                 mlx_prof_add(prof, "decode chain", mlx_now_s() - s->chain_t0,
                              t_drain - s->chain_t0, gpu);
+                // Where the GPU sat idle (host clock = the GPU timestamps' domain): from the
+                // chain's open to its first buffer's start (layer 0's encode + the commit's
+                // latency), between consecutive buffers, from the last buffer's end to the
+                // drain's return, and from the previous chain's drain to this chain's open
+                // (the host's sampling + embedding between tokens; a gap over 20 ms — a
+                // prefill, the next request — is left out).
+                {
+                    NSMutableArray *all = [NSMutableArray arrayWithArray:(sent_all ?: @[])];
+                    if (cb != nil) [all addObject:cb];
+                    const double now_h = mlx_host_s();
+                    const double t0_h = now_h - (mlx_now_s() - s->chain_t0);
+                    static double idle[4] = {0}, prev_end_h = 0.0;
+                    static long idle_n = 0, host_n = 0;
+                    if (all.count > 0) {
+                        id<MTLCommandBuffer> c0 = all[0], cl = all[all.count - 1];
+                        idle[0] += c0.GPUStartTime - t0_h;
+                        for (NSUInteger i = 1; i < all.count; ++i) {
+                            const double g = ((id<MTLCommandBuffer>)all[i]).GPUStartTime
+                                             - ((id<MTLCommandBuffer>)all[i - 1]).GPUEndTime;
+                            if (g > 0) idle[1] += g;
+                        }
+                        idle[2] += now_h - cl.GPUEndTime;
+                        if (prev_end_h > 0 && t0_h - prev_end_h < 0.02) {
+                            idle[3] += t0_h - prev_end_h;
+                            host_n++;
+                        }
+                        prev_end_h = now_h;
+                        if (++idle_n % 256 == 0)
+                            std::fprintf(stderr, "[mlx-prof] decode chain idle us/token: start %.1f | between buffers %.1f | drain wake %.1f | host between chains %.1f (%lu buffers)\n",
+                                         1e6 * idle[0] / idle_n, 1e6 * idle[1] / idle_n,
+                                         1e6 * idle[2] / idle_n,
+                                         host_n > 0 ? 1e6 * idle[3] / host_n : 0.0,
+                                         (unsigned long)all.count);
+                    }
+                }
             }
             s->chain_n = 0;
         }
@@ -3801,7 +4084,13 @@ struct RslMvIdHost {
 struct RslMoeRouteHost {
     int d, n_exp, top_k, sigmoid, norm_topk, has_bias, router_f16, has_sh, sh_f16;
     float scale;
+    int lg_split;
 };
+// A routed MoE call's router / shared-gate kind (`router_f16` / `shgate_f16` arguments):
+// 0 = f32 rows, 1 = f16 rows (the route kernels' own loads), 2 + c = block format c, run
+// through that format's matvec / GEMM (mlx_enc_mm: f32 activations) — an MLX directory's
+// router is MA-quantized. -1 = rows (0 / 1) or not a block format.
+static int mlx_route_block_code(int kind) { return kind >= 2 ? kind - 2 : -1; }
 #endif
 
 // A MoE layer's decode FFN with the ROUTER ON THE DEVICE, encoded into the decode chain an
@@ -3815,10 +4104,12 @@ struct RslMoeRouteHost {
 // residual — the shared expert (its own width `sh_d_ff`, weight sigmoid(w_shgate · x) where
 // given, else 1) beside them. No host sync: the next layer's block continues the chain.
 // The host-routed rsl_mlx_moe_ffn_f32 waited for the attention and routed on the host.
-// Router rows f32 or f16 (`router_f16`); `sel_bias` / the shared gate host vectors staged
-// each call. `dry_run` = 1: check every format, shape, pointer and pipeline without the
-// chain (the caller asks before letting the block chain); 1 = ok / encoded, 0 = declined
-// with nothing encoded.
+// Router rows f32 or f16 (`router_f16` 0 / 1), or a block format (2 + its code: the router's
+// and the shared gate's logits through their formats' matvecs, then the wide router's pick
+// kernel over them — mlx_route_block_code); `shgate_f16` likewise. `sel_bias` / the shared
+// gate host vectors staged each call. `dry_run` = 1: check every format, shape, pointer and
+// pipeline without the chain (the caller asks before letting the block chain); 1 = ok /
+// encoded, 0 = declined with nothing encoded.
 extern "C" int rsl_mlx_moe_ffn_routed_f32(
     rsl_mlx_stream *s, int d_model, int n_exp, int top_k, const void *w_router,
     int router_f16, const float *sel_bias, int gating_sigmoid, int norm_topk, float w_scale,
@@ -3872,6 +4163,15 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
     id<MTLComputePipelineState> pso_rpk =
         route_wide ? mlx_pipeline(dev, @"rsl_mlx_moe_route_pick_rows_kernel") : nil;
     const bool wide = pso_rwl != nil && pso_rpk != nil && pso_rwl.maxTotalThreadsPerThreadgroup >= 128;
+    // A block-format router / shared gate: through its matvec into the split logits layout,
+    // then the wide router's pick kernel (the one-threadgroup kernel reads rows only).
+    const int rcode = mlx_route_block_code(router_f16);
+    const int scode = w_shgate != nullptr ? mlx_route_block_code(shgate_f16) : -1;
+    const bool blk_route = rcode >= 0 || scode >= 0;
+    if (blk_route && (!wide || (rcode >= 0 && !takes(rcode, d_model))
+                      || (scode >= 0 && !takes(scode, d_model)))) {
+        return 0;
+    }
     size_t ogu = 0, ou = 0, od = 0, orr = 0, osh = 0;
     id<MTLBuffer> bg = mlx_resolve(wg, &ogu);
     id<MTLBuffer> bu = mlx_resolve(wu, &ou);
@@ -3938,9 +4238,50 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
         // route: ids / weights
         {
             RslMoeRouteHost rp = {d_model, n_exp, top_k, gating_sigmoid ? 1 : 0,
-                                  norm_topk ? 1 : 0, sel_bias ? 1 : 0, router_f16 ? 1 : 0,
-                                  w_shgate ? 1 : 0, shgate_f16 ? 1 : 0, w_scale};
-            if (wide) {
+                                  norm_topk ? 1 : 0, sel_bias ? 1 : 0, router_f16 == 1 ? 1 : 0,
+                                  w_shgate ? 1 : 0, shgate_f16 == 1 ? 1 : 0, w_scale, 0};
+            if (blk_route) {
+                // Split logits (one token: the router's n_exp, then the shared gate's): each
+                // through its format's matvec, or the wide kernel over its rows alone.
+                rp.lg_split = 1;
+                auto rows_logits = [&](id<MTLBuffer> bw, size_t ow, int rows, int f16, size_t o) {
+                    RslMoeRouteHost rq = rp;
+                    rq.n_exp = rows;
+                    rq.has_sh = 0;
+                    rq.router_f16 = f16;
+                    [enc setComputePipelineState:pso_rwl];
+                    [enc setBuffer:xb offset:xo atIndex:0];
+                    [enc setBuffer:bw offset:ow atIndex:1];
+                    [enc setBuffer:bw offset:ow atIndex:2];
+                    [enc setBuffer:slab offset:B(o) atIndex:3];
+                    [enc setBytes:&rq length:sizeof(rq) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((rows + 3) / 4), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                };
+                if (rcode >= 0)
+                    mlx_enc_mm(enc, dev, rcode, br, orr, xb, xo, slab, B(off_l), n_exp, d_model, 1);
+                else
+                    rows_logits(br, orr, n_exp, rp.router_f16, off_l);
+                if (bsh != nil) {
+                    const size_t o_sh = off_l + (size_t)n_exp;
+                    if (scode >= 0)
+                        mlx_enc_mm(enc, dev, scode, bsh, osh, xb, xo, slab, B(o_sh), 1, d_model, 1);
+                    else
+                        rows_logits(bsh, osh, 1, rp.sh_f16, o_sh);
+                }
+                bar();
+                const int nt = 1;
+                [enc setComputePipelineState:pso_rpk];
+                [enc setBuffer:slab offset:B(off_l) atIndex:0];
+                [enc setBuffer:slab offset:B(off_b) atIndex:1];
+                [enc setBuffer:slab offset:B(off_id) atIndex:2];
+                [enc setBuffer:slab offset:B(off_w) atIndex:3];
+                [enc setBuffer:slab offset:B(off_w + (size_t)top_k) atIndex:4];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+                [enc setBytes:&nt length:sizeof(int) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else if (wide) {
                 // A simdgroup a router row (the shared expert's gate the last), then the picks.
                 const int nr = n_exp + (w_shgate ? 1 : 0);
                 [enc setComputePipelineState:pso_rwl];
@@ -4427,14 +4768,38 @@ extern "C" int rsl_mlx_prefill_block_f32(
         id<MTLComputePipelineState> pso_nadd =
             sandwich ? mlx_pipeline(dev, @"rsl_mlx_norm_add_rmsnorm_v4_f32_kernel") : nil;
         id<MTLComputePipelineState> pso_add = mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel");
-        int tiled = 0;
+        MlxFlashTile tiled;
         id<MTLComputePipelineState> pso_flash = mlx_flash_prefill_pso(
-            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled, kvh);
+            dev, head_dim, (off_q % 4) == 0 && (okm % 16) == 0 && (ovm % 16) == 0, &tiled, kvh,
+            n_new, kv_len_base);
         if (pso_rms4 == nil || pso_add4 == nil || pso_post == nil || pso_silu == nil
             || (sandwich && pso_nadd == nil)
             || pso_add == nil || pso_flash == nil) {
             return 0;  // error already latched
         }
+        // BX: the norm / activation launch feeding a GEMM group also writes its output as
+        // bf16 where a GEMM of the group reads that (mlx_mm_bx_tokens), into `pf_slab_h` —
+        // and its f32 output only past the tokens EVERY GEMM of the group reads as bf16
+        // (`*_f32`: a row / element index). Not after the sandwich's attention norm (no bf16
+        // form of that launch).
+        auto Bo = [](size_t off) { return off * sizeof(float); };
+        const int bxq = mlx_mm_bx_tokens(dev, kq, owq, Bo(off_hnorm), Bo(off_q), (int)d_q, d_model, n_new);
+        const int bxk = mlx_mm_bx_tokens(dev, kk, owk, Bo(off_hnorm), Bo(off_k), (int)d_kv, d_model, n_new);
+        const int bxv = mlx_mm_bx_tokens(dev, kv_kind, owv, Bo(off_hnorm), Bo(off_v), (int)d_kv, d_model, n_new);
+        const int bxg = attn_only ? 0 : mlx_mm_bx_tokens(dev, kg, owg, Bo(off_hn2), Bo(off_gate), d_ff, d_model, n_new);
+        const int bxu = attn_only ? 0 : mlx_mm_bx_tokens(dev, ku, owu, Bo(off_hn2), Bo(off_up), d_ff, d_model, n_new);
+        const int bxd = attn_only ? 0 : mlx_mm_bx_tokens(dev, kd, owd, Bo(off_gate), Bo(off_o), d_model, d_ff, n_new);
+        id<MTLComputePipelineState> pso_rms4x = nil, pso_add4x = nil, pso_actx = nil;
+        if (bxq > 0 || bxk > 0 || bxv > 0) pso_rms4x = mlxf_pipeline(dev, @"rsl_mlxf_rmsnorm_bx");
+        if (!attn_only && !post_attn_norm && (bxg > 0 || bxu > 0))
+            pso_add4x = mlxf_pipeline(dev, @"rsl_mlxf_add_rmsnorm_bx");
+        if (bxd > 0)
+            pso_actx = mlxf_pipeline(
+                dev, (act & 1) ? @"rsl_mlxf_gelu_mul_bx" : @"rsl_mlxf_silu_mul_bx");
+        const bool bx_any = pso_rms4x != nil || pso_add4x != nil || pso_actx != nil;
+        const int rms_f32 = std::min(bxq, std::min(bxk, bxv));
+        const int add_f32 = std::min(bxg, bxu);
+        const int act_f32 = (int)((size_t)bxd * dff);  // <= cnt below
         // The slab is rewritten below: an FFN input kept in it is gone. Pending command
         // buffers (a MoE call's, chained blocks') are settled first where the host is about
         // to write what they touch: the residual, copied in. The slab itself is only
@@ -4449,10 +4814,13 @@ extern "C" int rsl_mlx_prefill_block_f32(
             s->pf_sm_cb[si] = nil;
         }
         if (!mlx_grow_shared(dev, &s->pf_slab, slab_elems * sizeof(float))
-            || !mlx_grow_shared(dev, &s->pf_sm[si], (sm_end - off_an) * sizeof(float))) {
+            || !mlx_grow_shared(dev, &s->pf_sm[si], (sm_end - off_an) * sizeof(float))
+            || (bx_any
+                && !mlx_grow_shared(dev, &s->pf_slab_h, n * (dff > d ? dff : d) * 2))) {
             g_rsl_mlx_errors++;
             return 0;
         }
+        id<MTLBuffer> slabh = bx_any ? s->pf_slab_h : nil;
         if (!hidden_resident) {
             s->pf_hid_elems = 0;
             if (!mlx_grow_shared(dev, &s->pf_hid, hid_elems * sizeof(float))) {
@@ -4523,23 +4891,30 @@ extern "C" int rsl_mlx_prefill_block_f32(
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         };
 
-        // 1. hnorm = rmsnorm(hidden) * attn_norm, a threadgroup a row.
-        [enc setComputePipelineState:pso_rms4];
-        [enc setBuffer:hb offset:0 atIndex:0];
-        [enc setBuffer:smb offset:S(off_an) atIndex:1];
-        [enc setBuffer:slab offset:B(off_hnorm) atIndex:2];
-        [enc setBytes:&dm length:sizeof(int) atIndex:3];
-        [enc setBytes:&eps length:sizeof(float) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_rms4), 1, 1)];
+        // 1. hnorm = rmsnorm(hidden) * attn_norm, a threadgroup a row (BX: + its bf16 copy).
+        {
+            id<MTLComputePipelineState> p = pso_rms4x != nil ? pso_rms4x : pso_rms4;
+            [enc setComputePipelineState:p];
+            [enc setBuffer:hb offset:0 atIndex:0];
+            [enc setBuffer:smb offset:S(off_an) atIndex:1];
+            [enc setBuffer:slab offset:B(off_hnorm) atIndex:2];
+            [enc setBytes:&dm length:sizeof(int) atIndex:3];
+            [enc setBytes:&eps length:sizeof(float) atIndex:4];
+            if (pso_rms4x != nil) {
+                [enc setBuffer:slabh offset:0 atIndex:5];
+                [enc setBytes:&rms_f32 length:sizeof(int) atIndex:6];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(norm_tpg(p), 1, 1)];
+        }
         bar();
         // 2. q / k / v = W hnorm.
         if (!mlx_enc_mm(enc, dev, kq, bwq, owq, slab, B(off_hnorm), slab, B(off_q),
-                        (int)d_q, d_model, n_new)
+                        (int)d_q, d_model, n_new, pso_rms4x != nil ? slabh : nil, 0)
             || !mlx_enc_mm(enc, dev, kk, bwk, owk, slab, B(off_hnorm), slab, B(off_k),
-                           (int)d_kv, d_model, n_new)
+                           (int)d_kv, d_model, n_new, pso_rms4x != nil ? slabh : nil, 0)
             || !mlx_enc_mm(enc, dev, kv_kind, bwv, owv, slab, B(off_hnorm), slab, B(off_v),
-                           (int)d_kv, d_model, n_new)) {
+                           (int)d_kv, d_model, n_new, pso_rms4x != nil ? slabh : nil, 0)) {
             return decline();
         }
         bar();
@@ -4598,43 +4973,56 @@ extern "C" int rsl_mlx_prefill_block_f32(
         if (post_attn_norm) {
             norm_add(off_pan, off_fn, off_hn2, 1);
         } else {
-            [enc setComputePipelineState:pso_add4];
+            // (BX: + the bf16 copy of hnorm2; the q / k / v GEMMs that read the bf16 hnorm
+            // are behind the barriers before the o GEMM.)
+            id<MTLComputePipelineState> p = pso_add4x != nil ? pso_add4x : pso_add4;
+            [enc setComputePipelineState:p];
             [enc setBuffer:hb offset:0 atIndex:0];
             [enc setBuffer:slab offset:B(off_o) atIndex:1];
             [enc setBuffer:smb offset:S(off_fn) atIndex:2];
             [enc setBuffer:slab offset:B(off_hn2) atIndex:3];
             [enc setBytes:&dm length:sizeof(int) atIndex:4];
             [enc setBytes:&eps length:sizeof(float) atIndex:5];
+            if (pso_add4x != nil) {
+                [enc setBuffer:slabh offset:0 atIndex:6];
+                [enc setBytes:&add_f32 length:sizeof(int) atIndex:7];
+            }
             [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(norm_tpg(pso_add4), 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(norm_tpg(p), 1, 1)];
         }
         if (!attn_only) {
             bar();
             psp(3);
             // 7. gate / up = W hnorm2 (over the attention's dead region).
+            id<MTLBuffer> gux = pso_add4x != nil ? slabh : nil;
             if (!mlx_enc_mm(enc, dev, kg, bwg, owg, slab, B(off_hn2), slab, B(off_gate), d_ff,
-                            d_model, n_new)
+                            d_model, n_new, gux, 0)
                 || !mlx_enc_mm(enc, dev, ku, bwu, owu, slab, B(off_hn2), slab, B(off_up),
-                               d_ff, d_model, n_new)) {
+                               d_ff, d_model, n_new, gux, 0)) {
                 return decline();
             }
             bar();
             psp(4);
-            // 8. gate = silu(gate) * up (GeGLU: gelu_tanh), in place.
+            // 8. gate = silu(gate) * up (GeGLU: gelu_tanh), in place (BX: + its bf16 copy).
             {
                 const int cnt = (int)(n * dff);
-                [enc setComputePipelineState:pso_silu];
+                id<MTLComputePipelineState> p = pso_actx != nil ? pso_actx : pso_silu;
+                [enc setComputePipelineState:p];
                 [enc setBuffer:slab offset:B(off_gate) atIndex:0];
                 [enc setBuffer:slab offset:B(off_up) atIndex:1];
                 [enc setBuffer:slab offset:B(off_gate) atIndex:2];
                 [enc setBytes:&cnt length:sizeof(int) atIndex:3];
-                flat(pso_silu, (size_t)cnt);
+                if (pso_actx != nil) {
+                    [enc setBuffer:slabh offset:0 atIndex:4];
+                    [enc setBytes:&act_f32 length:sizeof(int) atIndex:5];
+                }
+                flat(p, (size_t)cnt);
             }
             bar();
             psp(5);
             // 9. o = Wd act.
             if (!mlx_enc_mm(enc, dev, kd, bwd, owd, slab, B(off_gate), slab, B(off_o),
-                            d_model, d_ff, n_new)) {
+                            d_model, d_ff, n_new, pso_actx != nil ? slabh : nil, 0)) {
                 return decline();
             }
             bar();
@@ -5232,8 +5620,9 @@ extern "C" int rsl_mlx_moe_prefill_f32(
 // host, so nothing waits: the command buffer is committed and deferred (pf_out) and the next
 // layer's block follows it on the queue. The host-routed form fetched the FFN input (a wait
 // for the attention), routed and sorted on the CPU and copied the tables in.
-// Router rows f32 / f16 (`router_f16`, DEVICE); `sel_bias` a DEVICE f32 vector (n_exp; null =
-// none); the experts STACKED (expert e at `wg + e * stride_gu`, ...), the grouped GEMMs' fast
+// Router rows f32 / f16 (`router_f16` 0 / 1, DEVICE) or a block format (2 + its code: its GEMM
+// into the split logits layout, as the decode's; `shgate_f16` likewise); `sel_bias` a DEVICE
+// f32 vector (n_exp; null = none); the experts STACKED (expert e at `wg + e * stride_gu`, ...), the grouped GEMMs' fast
 // formats; the shared expert as in rsl_mlx_moe_ffn_routed_f32. `dry_run`: check everything
 // without the stream's state (nothing encoded). 1 = committed / ok, 0 = declined (nothing
 // encoded: the residual and the FFN input intact), -1 = the GPU failed (profiling waits).
@@ -5291,6 +5680,10 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
         return nm != nil && align > 0 && (K % align) == 0 && mlx_pipeline(dev, nm) != nil;
     };
     if (shared && (!takes(kgu_s, d_model) || !takes(kd_s, sh_d_ff))) return 0;
+    const int rcode = mlx_route_block_code(router_f16);
+    const int scode = w_shgate != nullptr ? mlx_route_block_code(shgate_f16) : -1;
+    const bool blk_route = rcode >= 0 || scode >= 0;
+    if ((rcode >= 0 && !takes(rcode, d_model)) || (scode >= 0 && !takes(scode, d_model))) return 0;
     id<MTLComputePipelineState> pso_lg = mlx_pipeline(dev, @"rsl_mlx_moe_route_logits_kernel");
     id<MTLComputePipelineState> pso_pick =
         mlx_pipeline(dev, @"rsl_mlx_moe_route_pick_rows_kernel");
@@ -5320,18 +5713,20 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
         return 0;
     }
     const uint64_t ne = (uint64_t)n_exp;
-    const size_t rbytes = d * (router_f16 ? 2 : 4);
+    // (A block-format router's / shared gate's bytes: its matvec reads them as the caller sized.)
+    const size_t rbytes = rcode >= 0 ? 0 : d * (router_f16 == 1 ? 2 : 4);
+    const size_t shbytes = scode >= 0 ? 0 : d * (shgate_f16 == 1 ? 2 : 4);
     if (ogu + ne * stride_gu > bg.length || ou + ne * stride_gu > bu.length
         || od + ne * stride_d > bd.length || orr + ne * rbytes > br.length
-        || (bsh != nil && osh + d * (shgate_f16 ? 2 : 4) > bsh.length)
+        || (bsh != nil && osh + shbytes > bsh.length)
         || (bb != nil && ob + ne * sizeof(float) > bb.length)) {
         return 0;
     }
     const size_t wag = mlxf_w_align(fgu), wad = mlxf_w_align(fd);
     // The router's float4 / half4 loads: 16-byte rows (d % 64) from a 16-byte base.
     if ((ogu % wag) != 0 || (ou % wag) != 0 || (stride_gu % wag) != 0 || (od % wad) != 0
-        || (stride_d % wad) != 0 || (orr % 16) != 0 || (bsh != nil && (osh % 16) != 0)
-        || (ob % 4) != 0) {
+        || (stride_d % wad) != 0 || (rcode < 0 && (orr % 16) != 0)
+        || (bsh != nil && scode < 0 && (osh % 16) != 0) || (ob % 4) != 0) {
         return 0;
     }
     size_t osgu = 0, osu = 0, osd = 0;
@@ -5392,17 +5787,44 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
             return 0;
         };
         // 1. The router's logits; the shared expert's gate / up (they need only the input).
-        {
-            struct { int d, n_rows, n_exp, router_f16, sh_f16, n_tok; } rr = {
-                d_model, (int)nr, n_exp, router_f16 ? 1 : 0, shgate_f16 ? 1 : 0, n_tok};
+        struct RslRouteRowsHost { int d, n_rows, n_exp, router_f16, sh_f16, n_tok; };
+        auto rows_logits = [&](id<MTLBuffer> bw, size_t ow, id<MTLBuffer> bs, size_t os,
+                               const RslRouteRowsHost &rr, size_t o) {
             [enc setComputePipelineState:pso_lg];
             [enc setBuffer:fin offset:B(off_in) atIndex:0];
-            [enc setBuffer:br offset:orr atIndex:1];
-            [enc setBuffer:(bsh != nil ? bsh : br) offset:(bsh != nil ? osh : orr) atIndex:2];
-            [enc setBuffer:mo offset:B(off_lg) atIndex:3];
+            [enc setBuffer:bw offset:ow atIndex:1];
+            [enc setBuffer:bs offset:os atIndex:2];
+            [enc setBuffer:mo offset:B(o) atIndex:3];
             [enc setBytes:&rr length:sizeof(rr) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((n + 7) / 8, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+        if (!blk_route) {
+            const RslRouteRowsHost rr = {d_model, (int)nr, n_exp, router_f16 == 1 ? 1 : 0,
+                                         shgate_f16 == 1 ? 1 : 0, n_tok};
+            rows_logits(br, orr, bsh != nil ? bsh : br, bsh != nil ? osh : orr, rr, off_lg);
+        } else {
+            // The SPLIT layout: the router's [n][n_exp], then the shared gate's [n] — each
+            // through its format's GEMM, or the rows kernel over its rows alone.
+            if (rcode >= 0) {
+                mlx_enc_mm(enc, dev, rcode, br, orr, fin, B(off_in), mo, B(off_lg), n_exp,
+                           d_model, n_tok);
+            } else {
+                const RslRouteRowsHost rr = {d_model, n_exp, n_exp, router_f16 == 1 ? 1 : 0, 0,
+                                             n_tok};
+                rows_logits(br, orr, br, orr, rr, off_lg);
+            }
+            if (bsh != nil) {
+                const size_t o_sh = off_lg + n * (size_t)n_exp;
+                if (scode >= 0) {
+                    mlx_enc_mm(enc, dev, scode, bsh, osh, fin, B(off_in), mo, B(o_sh), 1,
+                               d_model, n_tok);
+                } else {
+                    const RslRouteRowsHost rr = {d_model, 1, 1, shgate_f16 == 1 ? 1 : 0, 0,
+                                                 n_tok};
+                    rows_logits(bsh, osh, bsh, osh, rr, o_sh);
+                }
+            }
         }
         if (shared
             && (!mlx_enc_mm(enc, dev, kgu_s, bsg, osgu, fin, B(off_in), mo, B(off_sg), sh_d_ff,
@@ -5415,8 +5837,8 @@ extern "C" int rsl_mlx_moe_prefill_routed_f32(
         // 2. The picks, their weights and the shared expert's.
         {
             RslMoeRouteHost rp = {d_model, n_exp, top_k, gating_sigmoid ? 1 : 0,
-                                  norm_topk ? 1 : 0, bb != nil ? 1 : 0, router_f16 ? 1 : 0,
-                                  has_sh, shgate_f16 ? 1 : 0, w_scale};
+                                  norm_topk ? 1 : 0, bb != nil ? 1 : 0, router_f16 == 1 ? 1 : 0,
+                                  has_sh, shgate_f16 == 1 ? 1 : 0, w_scale, blk_route ? 1 : 0};
             const int nt = n_tok;
             [enc setComputePipelineState:pso_pick];
             [enc setBuffer:mo offset:B(off_lg) atIndex:0];
@@ -6069,10 +6491,11 @@ extern "C" int rsl_mlx_hyb_attn(rsl_mlx_stream *s, const float *q, const unsigne
         // widths 64 / 128 / 256). The kernel below, a lane a key, ran a 512-row layer of
         // Qwen3.5-4B (width 256, 16 q / 4 kv heads) in 9.4 ms; the quad-split kernel 1.4.
         if (n > 1 && s->hyb_enc != nil && (hd == 64 || hd == 128 || hd == 256)) {
-            int tiled = 0;
+            MlxFlashTile tiled;
             const bool al = ((bq_o | bo_o) % 16) == 0 && ((bkm_o | bvm_o) % 8) == 0;
-            id<MTLComputePipelineState> pso = mlx_flash_prefill_pso(s->device, hd, al, &tiled, true);
-            if (pso != nil && tiled > 0) {
+            id<MTLComputePipelineState> pso =
+                mlx_flash_prefill_pso(s->device, hd, al, &tiled, true, n, pos0);
+            if (pso != nil && tiled.threads > 0) {
                 mlxh_bar(s);
                 mlx_encode_flash_prefill_f32(s->hyb_enc, pso, tiled, bq, bq_o, bkm, bkm_o, bvm,
                                              bvm_o, bo, bo_o, nh, nkv, hd, cap, pos0, n, 0,

@@ -43,10 +43,10 @@
 //! `Q8Act::sp`). Qwen3-0.6B Q8_0's prefill on an M4 spent ~80% of its samples in the row
 //! kernel.
 
-use super::neon::{iq1_group, iq1_head, iq_grid_bb_fold, iq_grid_group};
+use super::neon::{iq1_group, iq1_head, iq_grid_bb_fold, iq_grid_group, ma_codes_rt};
 use super::{
     e8m0_half, iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, row_tile, Fmt, Q8Act,
-    IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, L_MXG, L_NL, L_Q41, L_Q50, L_Q51, NT_MAX,
+    IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, L_MA8, L_MXG, L_NL, L_Q41, L_Q50, L_Q51, NT_MAX,
 };
 use std::arch::aarch64::*;
 use std::arch::asm;
@@ -112,17 +112,18 @@ pub(super) fn packs(fmt: Fmt) -> bool {
         && pack_on()
 }
 
-/// The 32-weight formats whose GEMM packs on `smmla` (none on `sdot`: see the module doc).
+/// The 32-weight formats whose GEMM packs on `smmla` (none on `sdot`: see the module doc),
+/// and the MLX affine formats as their 32-weight halves.
 fn l32(fmt: Fmt) -> bool {
     matches!(
         fmt,
         Fmt::Q8_0 | Fmt::Q4_0 | Fmt::Q4_1 | Fmt::Q5_0 | Fmt::Q5_1 | Fmt::IQ4NL | Fmt::Mxfp4G
-    )
+    ) || fmt.ma_kind().is_some()
 }
 
 /// The [`l32`] formats with a minimum (`d·q + m`).
 fn l32_mins(fmt: Fmt) -> bool {
-    matches!(fmt, Fmt::Q4_1 | Fmt::Q5_1)
+    matches!(fmt, Fmt::Q4_1 | Fmt::Q5_1) || fmt.ma_kind().is_some()
 }
 
 /// Whether the packed GEMM runs on `smmla` (the CPU has `i8mm`). `RUSTLLAMA_CPU_I8MM=0`
@@ -854,11 +855,39 @@ unsafe fn decode32(fmt: Fmt, blk: *const u8) -> (int8x16_t, int8x16_t, f32, f32)
     }
 }
 
-/// Pack rows `rows[0..4]` (each `nb` [`l32`] blocks of `bb` bytes) into `out` (`nb` panels
-/// of [`B_PANEL`]).
-#[target_feature(enable = "neon")]
-unsafe fn pack_quad32(fmt: Fmt, rows: [*const u8; 4], nb: usize, bb: usize, out: *mut int8x16_t) {
+/// One MLX affine block's two 32-weight halves decoded as [`decode32`]'s blocks: the same
+/// scale for both, the minimum `b` (MA8: `b + 128 s`, its codes signed).
+#[inline(always)]
+unsafe fn decode_ma(kind: u8, blk: *const u8) -> [(int8x16_t, int8x16_t, f32, f32); 2] {
     unsafe {
+        let w = ma_codes_rt(kind, blk);
+        let s = f16(blk);
+        let mut mn = f16(blk.add(2));
+        if kind == L_MA8 {
+            mn += 128.0 * s;
+        }
+        [(w[0][0], w[0][1], s, mn), (w[1][0], w[1][1], s, mn)]
+    }
+}
+
+/// Pack rows `rows[0..4]` (each `nb` [`l32`] 32-weight units) into `out` (`nb` panels of
+/// [`B_PANEL`]). An MLX affine block is two units: decoded once, packed as two panels.
+#[target_feature(enable = "neon")]
+unsafe fn pack_quad32(fmt: Fmt, rows: [*const u8; 4], nb: usize, out: *mut int8x16_t) {
+    unsafe {
+        let bb = fmt.block_bytes();
+        if let Some(kind) = fmt.ma_kind() {
+            for b2 in 0..nb / 2 {
+                let s: [_; 4] = std::array::from_fn(|i| decode_ma(kind, rows[i].add(b2 * bb)));
+                for h in 0..2 {
+                    put_quad32(
+                        [s[0][h], s[1][h], s[2][h], s[3][h]],
+                        out.add((2 * b2 + h) * B_PANEL),
+                    );
+                }
+            }
+            return;
+        }
         for b in 0..nb {
             let s = [
                 decode32(fmt, rows[0].add(b * bb)),
@@ -866,19 +895,26 @@ unsafe fn pack_quad32(fmt: Fmt, rows: [*const u8; 4], nb: usize, bb: usize, out:
                 decode32(fmt, rows[2].add(b * bb)),
                 decode32(fmt, rows[3].add(b * bb)),
             ];
-            let o = out.add(b * B_PANEL);
-            for (h, (i, j)) in [(0usize, 1usize), (2, 3)].into_iter().enumerate() {
-                let u = |v: int8x16_t| vreinterpretq_u64_s8(v);
-                let w = o.add(B_CODES + 4 * h);
-                *w = vreinterpretq_s8_u64(vzip1q_u64(u(s[i].0), u(s[j].0)));
-                *w.add(1) = vreinterpretq_s8_u64(vzip2q_u64(u(s[i].0), u(s[j].0)));
-                *w.add(2) = vreinterpretq_s8_u64(vzip1q_u64(u(s[i].1), u(s[j].1)));
-                *w.add(3) = vreinterpretq_s8_u64(vzip2q_u64(u(s[i].1), u(s[j].1)));
-                let dv = [s[i].2, s[i].2, s[j].2, s[j].2];
-                let mv = [s[i].3, s[i].3, s[j].3, s[j].3];
-                *o.add(B_DV + h) = vreinterpretq_s8_f32(vld1q_f32(dv.as_ptr()));
-                *o.add(B_MV + h) = vreinterpretq_s8_f32(vld1q_f32(mv.as_ptr()));
-            }
+            put_quad32(s, out.add(b * B_PANEL));
+        }
+    }
+}
+
+/// One unit of four rows (decoded as [`decode32`]'s) into its panel at `o`.
+#[inline(always)]
+unsafe fn put_quad32(s: [(int8x16_t, int8x16_t, f32, f32); 4], o: *mut int8x16_t) {
+    unsafe {
+        for (h, (i, j)) in [(0usize, 1usize), (2, 3)].into_iter().enumerate() {
+            let u = |v: int8x16_t| vreinterpretq_u64_s8(v);
+            let w = o.add(B_CODES + 4 * h);
+            *w = vreinterpretq_s8_u64(vzip1q_u64(u(s[i].0), u(s[j].0)));
+            *w.add(1) = vreinterpretq_s8_u64(vzip2q_u64(u(s[i].0), u(s[j].0)));
+            *w.add(2) = vreinterpretq_s8_u64(vzip1q_u64(u(s[i].1), u(s[j].1)));
+            *w.add(3) = vreinterpretq_s8_u64(vzip2q_u64(u(s[i].1), u(s[j].1)));
+            let dv = [s[i].2, s[i].2, s[j].2, s[j].2];
+            let mv = [s[i].3, s[i].3, s[j].3, s[j].3];
+            *o.add(B_DV + h) = vreinterpretq_s8_f32(vld1q_f32(dv.as_ptr()));
+            *o.add(B_MV + h) = vreinterpretq_s8_f32(vld1q_f32(mv.as_ptr()));
         }
     }
 }
@@ -1146,7 +1182,6 @@ unsafe fn rows_tokens_mm32(
 ) {
     let k = a.k;
     let nb = k / 32;
-    let bb = fmt.block_bytes();
     let rb = fmt.row_bytes(k);
     let n = a.n;
     let np = n.div_ceil(2);
@@ -1166,7 +1201,6 @@ unsafe fn rows_tokens_mm32(
                     fmt,
                     [base, base.add(rb), base.add(2 * rb), base.add(3 * rb)],
                     nb,
-                    bb,
                     p.add(q * nb * B_PANEL),
                 );
             }

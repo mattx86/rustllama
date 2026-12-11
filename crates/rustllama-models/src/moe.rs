@@ -291,8 +291,9 @@ pub fn route_topk_into_spec(
     let debug_router = debug_router_enabled();
     let d_model = hidden.len();
 
-    // Step 1: router @ hidden → logits (stored in `expert_logits`).
-    k::matvec_tensor(router, hidden, expert_logits, n_experts, d_model);
+    // Step 1: router @ hidden → logits (stored in `expert_logits`), on f32 activations: the
+    // logits pick experts, and int8 activation noise moves near-tie picks.
+    k::matvec_tensor_f32_act(router, hidden, expert_logits, n_experts, d_model);
 
     // Step 2: gating → per-expert routing SCORE, written back in place.
     match spec.gating {
@@ -771,7 +772,7 @@ fn shared_expert_weight(hidden: &[f32], block: &LlamaMoeBlockWeights, d_model: u
     match block.shared_router.as_ref() {
         Some(sr) => {
             let mut s = [0.0f32; 1];
-            k::matvec_tensor(sr, hidden, &mut s, 1, d_model);
+            k::matvec_tensor_f32_act(sr, hidden, &mut s, 1, d_model);
             // Numerically stable sigmoid (matches moe_ffn_one_into_parts).
             if s[0] >= 0.0 {
                 1.0 / (1.0 + (-s[0]).exp())
@@ -1222,7 +1223,7 @@ pub fn moe_ffn_one_into_parts(
         if let (Some(w_g), Some(w_u), Some(w_d)) = (w_gate_shared, w_up_shared, w_down_shared) {
             let shared_weight = if let Some(sr) = shared_router {
                 let mut s = [0.0f32; 1];
-                k::matvec_tensor(sr, hidden, &mut s, 1, d_model);
+                k::matvec_tensor_f32_act(sr, hidden, &mut s, 1, d_model);
                 // Numerically stable sigmoid.
                 if s[0] >= 0.0 {
                     1.0 / (1.0 + (-s[0]).exp())
@@ -1506,7 +1507,7 @@ pub fn moe_ffn_chunk_into_parts(
         for t in 0..n_tokens {
             let shared_weight = if let Some(sr) = shared_router {
                 let mut s = [0.0f32; 1];
-                k::matvec_tensor(
+                k::matvec_tensor_f32_act(
                     sr,
                     &hidden_rows[t * d_model..(t + 1) * d_model],
                     &mut s,
@@ -1661,7 +1662,7 @@ fn chunk_shared_scale(
         .map(|t| match shared_router {
             Some(sr) => {
                 let mut s = [0.0f32; 1];
-                k::matvec_tensor(
+                k::matvec_tensor_f32_act(
                     sr,
                     &hidden_rows[t * d_model..(t + 1) * d_model],
                     &mut s,

@@ -89,12 +89,13 @@ pub enum Fmt {
     Mxfp4G,
     /// GGUF type 42 (`Dtype::Q2_0Raw`): `{f16 d, 16 bytes}` a 64, weight `d (code - 1)`.
     Q2_0,
-    /// MLX affine (`Dtype::Ma2Raw` .. `Ma8Raw`): 64-weight blocks of an f16 scale s, an f16
-    /// bias b and unsigned b-bit codes, w = s·q + b. MA2 (20 bytes) a 2-bit plane at 4,
-    /// q(j + 16t) = (P[j] >> 2t) & 3; MA3 (28) that plus a bit-2 plane at 20, bit i of a LE
-    /// u64; MA4 (36) two 32-halves of nibbles at 4 in Q4_1's order; MA5 (44) that plus a
-    /// bit-4 plane at 36; MA6 (52) that plus bits 4..5 at 36 laid out as MA2's plane; MA8 (68)
-    /// the code bytes.
+    /// MLX affine, b bits (`Dtype::Ma<b>Raw`): `{f16 s, f16 b, code planes}` a 64, weight
+    /// `s · q + b` (the planes: `rustllama_gguf` `dequant_ma*`). MA2 (20 bytes) a 2-bit plane
+    /// at 4, q(j + 16t) = (P[j] >> 2t) & 3; MA3 (28) that plus a bit-2 plane at 20, bit i of
+    /// a LE u64; MA4 (36) two 32-halves of nibbles at 4 in Q4_1's order; MA5 (44) that plus a
+    /// bit-4 plane at 36; MA6 (52) that plus bits 4..5 at 36 laid out as MA2's plane; MA8
+    /// (68) the code bytes. Each 32-weight half runs as a 32-weight block with a minimum —
+    /// Q4_1's arithmetic, `s` and `b` shared.
     Ma2,
     Ma3,
     Ma4,
@@ -273,37 +274,31 @@ impl Fmt {
             Fmt::Ma8 => 68,
         }
     }
-    /// An MLX affine format (MA2..MA8).
-    pub const fn is_ma(self) -> bool {
-        matches!(
-            self,
-            Fmt::Ma2 | Fmt::Ma3 | Fmt::Ma4 | Fmt::Ma5 | Fmt::Ma6 | Fmt::Ma8
-        )
-    }
-    /// Whether this architecture has kernels for the format: the MA formats are x86_64 only
-    /// so far ([`enabled`], [`gemm_enabled`] and [`validate`] refuse them elsewhere).
-    pub const fn arch_ok(self) -> bool {
-        !(cfg!(target_arch = "aarch64") && self.is_ma())
-    }
     /// Bytes of one row of `k` weights.
     pub const fn row_bytes(self, k: usize) -> usize {
         k / self.qk() * self.block_bytes()
     }
     /// Codes per activation scale this format's kernel takes: its weight block, but 32 for
-    /// the 64-weight formats (type 40's four scales are per 16; Q2_0's and the MA formats'
-    /// one per 64 would leave their activation one scale for 64 codes, coarser than any other
-    /// here).
+    /// the 64-weight formats (type 40's four scales are per 16; Q2_0's one per 64 would
+    /// leave its activation one scale for 64 codes, coarser than any other here; an MA
+    /// block runs as two 32-weight halves).
     pub const fn act_block(self) -> usize {
+        match self.qk() {
+            64 => 32,
+            qk => qk,
+        }
+    }
+
+    /// The MLX affine formats' [`l32_layout`] kind (else `None`).
+    const fn ma_kind(self) -> Option<u8> {
         match self {
-            Fmt::Nvfp4G
-            | Fmt::Q2_0
-            | Fmt::Ma2
-            | Fmt::Ma3
-            | Fmt::Ma4
-            | Fmt::Ma5
-            | Fmt::Ma6
-            | Fmt::Ma8 => 32,
-            _ => self.qk(),
+            Fmt::Ma2 => Some(L_MA2),
+            Fmt::Ma3 => Some(L_MA3),
+            Fmt::Ma4 => Some(L_MA4),
+            Fmt::Ma5 => Some(L_MA5),
+            Fmt::Ma6 => Some(L_MA6),
+            Fmt::Ma8 => Some(L_MA8),
+            _ => None,
         }
     }
     /// Whether this format's kernel takes its activations in the pair-16 order: each 64
@@ -362,7 +357,7 @@ pub fn cpu_ok() -> bool {
 }
 
 fn on_in(mask: &AtomicU32, fmt: Fmt, k: usize) -> bool {
-    if !cpu_ok() || !fmt.arch_ok() || k == 0 || k % fmt.qk() != 0 {
+    if !cpu_ok() || k == 0 || k % fmt.qk() != 0 {
         return false;
     }
     match env_override() {
@@ -655,6 +650,65 @@ const L_Q80: u8 = 5;
 /// GGUF type-39 MXFP4: IQ4_NL's layout with the E8M0 scale in byte 0 and the E2M1 codebook
 /// doubled to int8 (`E2M1_X2_I8`; the 2 folded into the scale, [`e8m0_half`]).
 const L_MXG: u8 = 6;
+/// The MLX affine formats ([`Fmt::Ma2`] ..): a 64-weight block holds TWO 32-weight units, each
+/// unit a Q4_1-style block (`s · q + b`, the minimum `b` through the activation's `d·Σq`)
+/// sharing the block's `s` / `b`. Their codes are unsigned b-bit (MA8: XOR 0x80, signed,
+/// its minimum `b + 128 s`).
+const L_MA2: u8 = 7;
+const L_MA3: u8 = 8;
+const L_MA4: u8 = 9;
+const L_MA5: u8 = 10;
+const L_MA6: u8 = 11;
+const L_MA8: u8 = 12;
+
+/// Whether `kind` is an MLX affine kind (two 32-weight units a block).
+const fn l32_ma(kind: u8) -> bool {
+    kind >= L_MA2
+}
+
+/// The block of 32-weight unit `b` of a row at `row`, and which half of it (0 but for the
+/// MLX affine kinds, whose blocks hold two units).
+#[inline(always)]
+unsafe fn l32_unit(kind: u8, row: *const u8, b: usize) -> (*const u8, usize) {
+    let bb = l32_layout(kind).0;
+    unsafe {
+        if l32_ma(kind) {
+            (row.add((b >> 1) * bb), b & 1)
+        } else {
+            (row.add(b * bb), 0)
+        }
+    }
+}
+
+/// Half `h` of the MLX affine block at `blk` (`kind` an `L_MA*`): its 32 codes as the int8
+/// the kernels multiply (MA8: XOR 0x80), in element order — the format spec, one element at
+/// a time (the f32-activation reference's decode and the SIMD decoders' test reference).
+unsafe fn ma_unit_codes(kind: u8, blk: *const u8, h: usize) -> [i8; 32] {
+    let mut r = [0i8; 32];
+    unsafe {
+        let bit = |o: usize, i: usize| (rd32(blk.add(o + 4 * (i / 32))) >> (i % 32)) & 1;
+        let plane2 = |o: usize, i: usize| (*blk.add(o + i % 16) as u32 >> (2 * (i / 16))) & 3;
+        for (j, v) in r.iter_mut().enumerate() {
+            let i = 32 * h + j;
+            let q = match kind {
+                L_MA8 => *blk.add(4 + i) as u32 ^ 0x80,
+                L_MA2 => plane2(4, i),
+                L_MA3 => plane2(4, i) | bit(20, i) << 2,
+                _ => {
+                    let n = *blk.add(4 + 16 * (i / 32) + i % 16) as u32;
+                    let lo = if (i / 16) % 2 == 0 { n & 15 } else { n >> 4 };
+                    match kind {
+                        L_MA5 => lo | bit(36, i) << 4,
+                        L_MA6 => lo | plane2(36, i) << 4,
+                        _ => lo,
+                    }
+                }
+            };
+            *v = q as u8 as i8;
+        }
+    }
+    r
+}
 
 /// The grid formats `row_iq_grid` takes (a const parameter).
 const IQ_2XXS: u8 = 0;
@@ -675,6 +729,12 @@ const fn l32_layout(kind: u8) -> (usize, usize) {
         L_Q51 => (24, 8),
         L_Q80 => (34, 2),
         L_MXG => (17, 1),
+        L_MA2 => (20, 4),
+        L_MA3 => (28, 4),
+        L_MA4 => (36, 4),
+        L_MA5 => (44, 4),
+        L_MA6 => (52, 4),
+        L_MA8 => (68, 4),
         _ => (18, 2),
     }
 }
@@ -694,90 +754,10 @@ fn e8m0_half(e: u8) -> f32 {
     }
 }
 
-/// Code bits of an MLX affine format.
-const fn ma_bits(fmt: Fmt) -> u8 {
-    match fmt {
-        Fmt::Ma2 => 2,
-        Fmt::Ma3 => 3,
-        Fmt::Ma4 => 4,
-        Fmt::Ma5 => 5,
-        Fmt::Ma6 => 6,
-        _ => 8,
-    }
-}
-
 /// Bytes of an MA block of `bits`-bit codes.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const fn ma_block_bytes(bits: u8) -> usize {
     4 + 8 * bits as usize
-}
-
-/// The 64 codes of an MA block of `bits`-bit codes (the format's definition, scalar).
-fn ma_codes(bits: u8, blk: &[u8]) -> [u8; 64] {
-    let mut q = [0u8; 64];
-    match bits {
-        2 | 3 => {
-            for j in 0..16 {
-                for t in 0..4 {
-                    q[j + 16 * t] = (blk[4 + j] >> (2 * t)) & 3;
-                }
-            }
-        }
-        8 => q.copy_from_slice(&blk[4..68]),
-        _ => {
-            for h in 0..2 {
-                for j in 0..16 {
-                    let n = blk[4 + 16 * h + j];
-                    q[32 * h + j] = n & 15;
-                    q[32 * h + 16 + j] = n >> 4;
-                }
-            }
-        }
-    }
-    let plane = |o: usize| u64::from_le_bytes(blk[o..o + 8].try_into().unwrap());
-    match bits {
-        3 | 5 => {
-            let (h, sh) = if bits == 3 {
-                (plane(20), 2)
-            } else {
-                (plane(36), 4)
-            };
-            for (i, v) in q.iter_mut().enumerate() {
-                *v |= (((h >> i) & 1) as u8) << sh;
-            }
-        }
-        6 => {
-            for j in 0..16 {
-                for t in 0..4 {
-                    q[j + 16 * t] |= ((blk[36 + j] >> (2 * t)) & 3) << 4;
-                }
-            }
-        }
-        _ => {}
-    }
-    q
-}
-
-/// f32-activation matvec of an MA format, scalar per block (each block's codes decoded, then
-/// `s · Σ q·x + b · Σ x`) — the fair reference's kernel for these formats.
-fn ma_f32_kernel(fmt: Fmt, w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
-    let bits = ma_bits(fmt);
-    let (bb, rb) = (fmt.block_bytes(), fmt.row_bytes(k));
-    let h = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
-    for (r, o) in out.iter_mut().enumerate().take(m) {
-        let mut acc = 0f32;
-        for (b, blk) in w[r * rb..(r + 1) * rb].chunks_exact(bb).enumerate() {
-            let q = ma_codes(bits, blk);
-            let xs = &x[64 * b..64 * b + 64];
-            let (mut dot, mut sx) = (0f32, 0f32);
-            for (&qi, &xi) in q.iter().zip(xs) {
-                dot += qi as f32 * xi;
-                sx += xi;
-            }
-            acc += h(&blk[0..2]) * dot + h(&blk[2..4]) * sx;
-        }
-        *o = acc;
-    }
 }
 
 /// The 6-bit scales and minimums of a Q4_K super-block (12 bytes at `p`), byte j of each
@@ -3053,9 +3033,10 @@ mod x86 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{
-        e8m0_half, iq4xs_scales, l32_layout, q3k_scales, q4k_scales, rd16, rd32, Fmt, Q8Act,
-        E4M3_F32, FP4_MX, FP4_NV, FP4_NVG, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1, L_MXG, L_NL,
-        L_Q40, L_Q41, L_Q50, L_Q51, L_Q80, QK,
+        e8m0_half, iq4xs_scales, l32_layout, l32_ma, l32_unit, q3k_scales, q4k_scales, rd16, rd32,
+        Fmt, Q8Act, E4M3_F32, FP4_MX, FP4_NV, FP4_NVG, IQ_2S, IQ_2XS, IQ_2XXS, IQ_3XXS, KSIGN_PM1,
+        L_MA2, L_MA3, L_MA4, L_MA5, L_MA6, L_MA8, L_MXG, L_NL, L_Q40, L_Q41, L_Q50, L_Q51, L_Q80,
+        QK,
     };
     use std::arch::aarch64::*;
     use std::arch::asm;
@@ -3199,8 +3180,12 @@ mod neon {
 
     /// The 32-weight formats' constant vectors (built once a call).
     struct B32c {
+        m3: uint8x16_t,
         m4: uint8x16_t,
+        m04: uint8x16_t,
         m10: uint8x16_t,
+        m30: uint8x16_t,
+        x80: uint8x16_t,
         v8: int8x16_t,
         v16: int8x16_t,
         bitm: uint8x16_t,
@@ -3211,8 +3196,12 @@ mod neon {
     unsafe fn b32c<const F: u8>() -> B32c {
         unsafe {
             B32c {
+                m3: vdupq_n_u8(0x03),
                 m4: vdupq_n_u8(0x0F),
+                m04: vdupq_n_u8(0x04),
                 m10: vdupq_n_u8(0x10),
+                m30: vdupq_n_u8(0x30),
+                x80: vdupq_n_u8(0x80),
                 v8: vdupq_n_s8(8),
                 v16: vdupq_n_s8(16),
                 bitm: vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201)),
@@ -3265,6 +3254,78 @@ mod neon {
         }
     }
 
+    /// Both 32-weight halves of an MLX affine block (`F` an `L_MA*` kind) as int8 codes:
+    /// `[half][elements 0..15, 16..31]`. The 2-bit plane (MA2 / MA3, and MA6's bits 4..5)
+    /// holds element `j + 16t` in bits `2t..2t + 1` of byte j, so one load and three shifts
+    /// give all four 16-element groups; the nibbles (MA4 / MA5 / MA6) are Q4_1's, one 16
+    /// bytes a half; MA3's / MA5's extra bit comes a half from one 32-bit word, spread as
+    /// Q5_0's fifth bits; MA8's bytes XOR 0x80 (signed: its minimum carries the 128 s).
+    /// Codes stay unsigned otherwise (<= 63): `s · q + b`, the `b` a minimum term.
+    #[inline(always)]
+    unsafe fn ma_codes<const F: u8>(blk: *const u8, c: &B32c) -> [[int8x16_t; 2]; 2] {
+        unsafe {
+            let s8 = |v: uint8x16_t| vreinterpretq_s8_u8(v);
+            if F == L_MA8 {
+                let q: [int8x16_t; 4] =
+                    std::array::from_fn(|i| s8(veorq_u8(vld1q_u8(blk.add(4 + 16 * i)), c.x80)));
+                return [[q[0], q[1]], [q[2], q[3]]];
+            }
+            let mut v: [uint8x16_t; 4];
+            if F == L_MA2 || F == L_MA3 {
+                let p = vld1q_u8(blk.add(4));
+                v = [
+                    vandq_u8(p, c.m3),
+                    vandq_u8(vshrq_n_u8::<2>(p), c.m3),
+                    vandq_u8(vshrq_n_u8::<4>(p), c.m3),
+                    vshrq_n_u8::<6>(p),
+                ];
+            } else {
+                let n0 = vld1q_u8(blk.add(4));
+                let n1 = vld1q_u8(blk.add(20));
+                v = [
+                    vandq_u8(n0, c.m4),
+                    vshrq_n_u8::<4>(n0),
+                    vandq_u8(n1, c.m4),
+                    vshrq_n_u8::<4>(n1),
+                ];
+            }
+            if F == L_MA3 || F == L_MA5 {
+                let (ho, bit) = if F == L_MA3 { (20, c.m04) } else { (36, c.m10) };
+                for h in 0..2 {
+                    let (hl, hh) = qh_spread(rd32(blk.add(ho + 4 * h)));
+                    v[2 * h] = vorrq_u8(v[2 * h], vandq_u8(vtstq_u8(hl, c.bitm), bit));
+                    v[2 * h + 1] = vorrq_u8(v[2 * h + 1], vandq_u8(vtstq_u8(hh, c.bitm), bit));
+                }
+            }
+            if F == L_MA6 {
+                // bits 4..5 of group t are bits 2t..2t + 1 of the plane
+                let p = vld1q_u8(blk.add(36));
+                v[0] = vorrq_u8(v[0], vandq_u8(vshlq_n_u8::<4>(p), c.m30));
+                v[1] = vorrq_u8(v[1], vandq_u8(vshlq_n_u8::<2>(p), c.m30));
+                v[2] = vorrq_u8(v[2], vandq_u8(p, c.m30));
+                v[3] = vorrq_u8(v[3], vandq_u8(vshrq_n_u8::<2>(p), c.m30));
+            }
+            [[s8(v[0]), s8(v[1])], [s8(v[2]), s8(v[3])]]
+        }
+    }
+
+    /// [`ma_codes`] for a runtime kind (the packed GEMM's panel packer).
+    #[inline(always)]
+    pub(super) unsafe fn ma_codes_rt(kind: u8, blk: *const u8) -> [[int8x16_t; 2]; 2] {
+        unsafe {
+            // the codebook vector is never read by the MLX affine kinds
+            let c = b32c::<L_MA4>();
+            match kind {
+                L_MA2 => ma_codes::<L_MA2>(blk, &c),
+                L_MA3 => ma_codes::<L_MA3>(blk, &c),
+                L_MA4 => ma_codes::<L_MA4>(blk, &c),
+                L_MA5 => ma_codes::<L_MA5>(blk, &c),
+                L_MA6 => ma_codes::<L_MA6>(blk, &c),
+                _ => ma_codes::<L_MA8>(blk, &c),
+            }
+        }
+    }
+
     /// A block's weight scale (MXFP4: the E8M0 byte, halved for the doubled codebook).
     #[inline(always)]
     unsafe fn b32_scale<const F: u8>(blk: *const u8) -> f32 {
@@ -3304,7 +3365,8 @@ mod neon {
     /// vector register and convert, an int-to-float and an FMA: one M4 P-core, 2560 x 2560
     /// from cache, Q8_0 ran 15.6 G weights/s — 16.5 GB/s, compute-bound on every core in a
     /// decode. The row stays one sequential stream (see [`rows4_ok`]). Blocks past the last
-    /// whole four go one at a time.
+    /// whole four go one at a time. The MLX affine kinds run each 64-weight block as its two
+    /// 32-weight halves (two blocks a step), the codes of both halves decoded at once.
     #[target_feature(enable = "neon,dotprod")]
     #[inline]
     unsafe fn row_b32<const NT: usize, const F: u8>(
@@ -3316,31 +3378,46 @@ mod neon {
             let k = a.k;
             let nb = k / QK;
             let bb = l32_layout(F).0;
-            let has_min = F == L_Q41 || F == L_Q51;
+            let ma = l32_ma(F);
+            let has_min = F == L_Q41 || F == L_Q51 || ma;
             let c = b32c::<F>();
             let mut acc = [vdupq_n_f32(0.0); NT];
             let mut accm = [vdupq_n_f32(0.0); NT];
             let nb4 = nb / 4 * 4;
             let mut b = 0;
             while b < nb4 {
-                let p = [
-                    row.add(b * bb),
-                    row.add((b + 1) * bb),
-                    row.add((b + 2) * bb),
-                    row.add((b + 3) * bb),
-                ];
+                let p = if ma {
+                    let b0 = row.add(b / 2 * bb);
+                    [b0, b0, b0.add(bb), b0.add(bb)]
+                } else {
+                    [
+                        row.add(b * bb),
+                        row.add((b + 1) * bb),
+                        row.add((b + 2) * bb),
+                        row.add((b + 3) * bb),
+                    ]
+                };
                 let dw = b32_scale4::<F>(&p);
-                let mn = if has_min {
+                let mut mn = if has_min {
                     f16_at4(&p, 2)
                 } else {
                     vdupq_n_f32(0.0)
                 };
-                let w = [
-                    b32_codes::<F>(p[0], &c),
-                    b32_codes::<F>(p[1], &c),
-                    b32_codes::<F>(p[2], &c),
-                    b32_codes::<F>(p[3], &c),
-                ];
+                if F == L_MA8 {
+                    mn = vfmaq_n_f32(mn, dw, 128.0);
+                }
+                let w = if ma {
+                    let w0 = ma_codes::<F>(p[0], &c);
+                    let w1 = ma_codes::<F>(p[2], &c);
+                    [w0[0], w0[1], w1[0], w1[1]]
+                } else {
+                    [
+                        b32_codes::<F>(p[0], &c),
+                        b32_codes::<F>(p[1], &c),
+                        b32_codes::<F>(p[2], &c),
+                        b32_codes::<F>(p[3], &c),
+                    ]
+                };
                 for t in 0..NT {
                     let tt = t0 + t;
                     let ap = a.qs.as_ptr().add(tt * k + b * QK);
@@ -3368,14 +3445,21 @@ mod neon {
                 r[t] = vaddvq_f32(vaddq_f32(acc[t], accm[t]));
             }
             while b < nb {
-                let blk = row.add(b * bb);
+                let (blk, h) = l32_unit(F, row, b);
                 let dw = b32_scale::<F>(blk);
-                let mn = if has_min {
+                let mut mn = if has_min {
                     f16_bits(rd16(blk.add(2)))
                 } else {
                     0.0
                 };
-                let w = b32_codes::<F>(blk, &c);
+                if F == L_MA8 {
+                    mn += 128.0 * dw;
+                }
+                let w = if ma {
+                    ma_codes::<F>(blk, &c)[h]
+                } else {
+                    b32_codes::<F>(blk, &c)
+                };
                 for t in 0..NT {
                     let tt = t0 + t;
                     let ap = a.qs.as_ptr().add(tt * k + b * QK);
@@ -4246,9 +4330,12 @@ mod neon {
                 Fmt::Mxfp4 => row_e2m1::<NT, FP4_MX>(row, a, t0),
                 Fmt::Mxfp4G => row_b32::<NT, L_MXG>(row, a, t0),
                 Fmt::Q2_0 => row_q2_0::<NT>(row, a, t0),
-                Fmt::Ma2 | Fmt::Ma3 | Fmt::Ma4 | Fmt::Ma5 | Fmt::Ma6 | Fmt::Ma8 => {
-                    unreachable!("Fmt::arch_ok: no aarch64 MA kernel")
-                }
+                Fmt::Ma2 => row_b32::<NT, L_MA2>(row, a, t0),
+                Fmt::Ma3 => row_b32::<NT, L_MA3>(row, a, t0),
+                Fmt::Ma4 => row_b32::<NT, L_MA4>(row, a, t0),
+                Fmt::Ma5 => row_b32::<NT, L_MA5>(row, a, t0),
+                Fmt::Ma6 => row_b32::<NT, L_MA6>(row, a, t0),
+                Fmt::Ma8 => row_b32::<NT, L_MA8>(row, a, t0),
             }
         }
     }
@@ -4562,13 +4649,45 @@ pub fn synth_weights(fmt: Fmt, m: usize, k: usize, seed: u64) -> Vec<u8> {
             }
             Fmt::Mxfp4 => blk[16] = 120 + (r.next() % 8) as u8,
             Fmt::Mxfp4G => blk[0] = 120 + (r.next() % 8) as u8,
+            // MLX's affine header: the step and the group's minimum (a code's 0)
             Fmt::Ma2 | Fmt::Ma3 | Fmt::Ma4 | Fmt::Ma5 | Fmt::Ma6 | Fmt::Ma8 => {
-                put(0, 0.01 + 0.02 * r.f().abs());
-                put(2, 0.2 * r.f());
+                put(0, 0.002 + 0.01 * r.f().abs());
+                put(2, 0.4 * r.f());
             }
         }
     }
     w
+}
+
+/// MLX affine rows times an f32 activation, from the format spec one weight at a time
+/// (`s · q + b`, q the unsigned code): the MA formats' f32-activation reference.
+fn matvec_ma_w_f32_a(fmt: Fmt, w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    let kind = fmt.ma_kind().expect("an MLX affine format");
+    let rb = fmt.row_bytes(k);
+    for (r, o) in out.iter_mut().enumerate().take(m) {
+        let row = w[r * rb..(r + 1) * rb].as_ptr();
+        let mut acc = 0f32;
+        for b in 0..k / QK {
+            // SAFETY: unit b of a row of `rb` bytes
+            let (c, s, bias) = unsafe {
+                let (blk, h) = l32_unit(kind, row, b);
+                (
+                    ma_unit_codes(kind, blk, h),
+                    half::f16::from_bits(rd16(blk)).to_f32(),
+                    half::f16::from_bits(rd16(blk.add(2))).to_f32(),
+                )
+            };
+            for (j, &cj) in c.iter().enumerate() {
+                let q = if kind == L_MA8 {
+                    cj as u8 ^ 0x80
+                } else {
+                    cj as u8
+                };
+                acc += (s * q as f32 + bias) * x[b * QK + j];
+            }
+        }
+        *o = acc;
+    }
 }
 
 /// The f32-activation kernel of `fmt` (serial) — the path this one replaces, and over
@@ -4600,7 +4719,7 @@ fn f32_kernel(fmt: Fmt, w: &[u8], x: &[f32], out: &mut [f32], m: usize, k: usize
         Fmt::Mxfp4G => crate::mxfp::matvec_mxfp4_ggml_w_f32_a(w, x, out, m, k),
         Fmt::Q2_0 => crate::matvec_q2_0_w_f32_a(w, x, out, m, k),
         Fmt::Ma2 | Fmt::Ma3 | Fmt::Ma4 | Fmt::Ma5 | Fmt::Ma6 | Fmt::Ma8 => {
-            ma_f32_kernel(fmt, w, x, out, m, k)
+            matvec_ma_w_f32_a(fmt, w, x, out, m, k)
         }
     }
 }
@@ -4677,7 +4796,7 @@ impl Verdict {
 /// DRAM) and a serial 256-row x 16-token GEMM, each timed both ways (the int8 side pays its
 /// activation quantization). `None` where the kernels cannot run on this CPU.
 pub fn validate(fmt: Fmt) -> Option<Verdict> {
-    if !cpu_ok() || !fmt.arch_ok() {
+    if !cpu_ok() {
         return None;
     }
     let mut correct = true;
@@ -4924,9 +5043,6 @@ mod tests {
             return;
         }
         for fmt in Fmt::ALL {
-            if !fmt.arch_ok() {
-                continue;
-            }
             for &(m, k, n) in &[
                 (7usize, 512usize, 6usize),
                 (33, 1024, 9),

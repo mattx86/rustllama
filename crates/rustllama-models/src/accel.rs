@@ -448,6 +448,12 @@ fn dtype_to_packed_kind(dtype: Dtype) -> Option<PackedKind> {
         Dtype::Ma8Raw => Some(PackedKind::Ma8),
         Dtype::Mxfp6Raw => Some(PackedKind::Mxfp6),
         Dtype::Mxfp8Raw => Some(PackedKind::Mxfp8),
+        Dtype::Ma2Raw => Some(PackedKind::Ma2),
+        Dtype::Ma3Raw => Some(PackedKind::Ma3),
+        Dtype::Ma4Raw => Some(PackedKind::Ma4),
+        Dtype::Ma5Raw => Some(PackedKind::Ma5),
+        Dtype::Ma6Raw => Some(PackedKind::Ma6),
+        Dtype::Ma8Raw => Some(PackedKind::Ma8),
         _ => None,
     }
 }
@@ -16597,9 +16603,13 @@ fn dev_attn_mlx_enabled() -> bool {
 /// per-op MLX/CPU ladder runs). `mlx_block_matvec_kernel` in rsl_mlx.mm maps each code to
 /// its base packed matvec; every base packed matvec shares the block's bindings.
 fn mlx_block_weight_kind(dtype: Dtype) -> Option<(i32, usize)> {
-    // codes past IQ1_M are GGUF layouts Metal re-lays at load (types 39 / 40 / 42)
+    // codes 19..21 are GGUF layouts Metal re-lays at load (types 39 / 40 / 42); the MLX
+    // affine formats (MA2..MA8) run as stored
     block_fmt(dtype)
-        .filter(|f| f.code() <= BlockFmt::Iq1M.code())
+        .filter(|f| {
+            f.code() <= BlockFmt::Iq1M.code()
+                || (BlockFmt::Ma2.code()..=BlockFmt::Ma8.code()).contains(&f.code())
+        })
         .map(|f| (f.code(), f.block_len()))
 }
 
@@ -17262,18 +17272,28 @@ fn mlx_routed_dev(m: &DevMoeRouted<'_>, d_model: usize) -> Option<mk::MoeRoutedD
     {
         return None;
     }
-    let rows_f16 = |t: &Tensor, rows: usize| -> Option<bool> {
+    // The router / shared gate: f32 or f16 rows (the route kernels' own loads), or a block
+    // format the Metal matvecs take — an MLX directory's MA-quantized router, whose logits go
+    // through its format's matvec / GEMM on f32 activations (`code` >= 0). Routed on the host
+    // instead, such a router took the CPU's int8-activation matvec, and the picks it moved
+    // cost Qwen1.5-MoE-A2.7B 4-bit's teacher-forced logprobs 8x the error.
+    let rows_kind = |t: &Tensor, rows: usize| -> Option<(bool, i32)> {
         let f16 = match t.dtype {
             Dtype::F32 => false,
             Dtype::F16 => true,
-            _ => return None,
+            dt => {
+                let (code, align) = mlx_block_weight_kind(dt)?;
+                let ok = d_model % align == 0
+                    && as_bytes(t).len() as u64 == dt.byte_size((rows * d_model) as u64);
+                return ok.then_some((false, code));
+            }
         };
-        (as_bytes(t).len() == rows * d_model * if f16 { 2 } else { 4 }).then_some(f16)
+        (as_bytes(t).len() == rows * d_model * if f16 { 2 } else { 4 }).then_some((f16, -1))
     };
-    let router_f16 = rows_f16(m.router, n)?;
-    let shared_gate_f16 = match m.shared_gate {
-        Some(t) => rows_f16(t, 1)?,
-        None => false,
+    let (router_f16, router_code) = rows_kind(m.router, n)?;
+    let (shared_gate_f16, shared_gate_code) = match m.shared_gate {
+        Some(t) => rows_kind(t, 1)?,
+        None => (false, -1),
     };
     if m.up[0].dtype != m.gate[0].dtype {
         return None;
@@ -17329,6 +17349,7 @@ fn mlx_routed_dev(m: &DevMoeRouted<'_>, d_model: usize) -> Option<mk::MoeRoutedD
         top_k: m.top_k,
         router,
         router_f16,
+        router_code,
         sigmoid: m.sigmoid,
         norm_topk: m.norm_topk,
         scale: m.scale,
@@ -17343,6 +17364,7 @@ fn mlx_routed_dev(m: &DevMoeRouted<'_>, d_model: usize) -> Option<mk::MoeRoutedD
         shared,
         shared_gate,
         shared_gate_f16,
+        shared_gate_code,
         gelu: false,
     };
     Some(dev)

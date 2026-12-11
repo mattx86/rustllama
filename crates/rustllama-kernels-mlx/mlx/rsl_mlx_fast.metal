@@ -55,6 +55,15 @@ using namespace metal;
 #define RSL_MLXF_IQ2_S 16
 #define RSL_MLXF_IQ1_S 17
 #define RSL_MLXF_IQ1_M 18
+// The MLX affine formats MA2..MA8 (an MLX model's affine weights re-laid losslessly at load):
+// 64-weight blocks { f16 s; f16 b; code planes }, w = s q + b. Layouts at rsl_ma_codes.
+#define RSL_MLXF_MA2 19
+#define RSL_MLXF_MA3 20
+#define RSL_MLXF_MA4 21
+#define RSL_MLXF_MA5 22
+#define RSL_MLXF_MA6 23
+#define RSL_MLXF_MA8 24
+#define RSL_IS_MA(F) ((F) >= RSL_MLXF_MA2)
 
 // The IQ codebooks and their derived forms (IQ*_GRID_MLX, KSIGN_MASK_MLX, IQ1S_NIB_MLX), generated
 // by build.rs from rustllama-gguf's tables (rustllama-kernels-common's IqTables).
@@ -920,6 +929,155 @@ RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq1_s, RSL_MLXF_IQ1_S, 1, 2048)
 RSL_MLXF_MV_IQ(rsl_mlxf_mv_iq1_m, RSL_MLXF_IQ1_M, 1, 2048)
 
 // ---------------------------------------------------------------------------------
+// The MLX affine formats (MA<b>, group 64): one block = 64 consecutive weights of a row,
+// { f16 s @0; f16 b @2; code planes @4 }, w(i) = s q(i) + b, q unsigned b-bit:
+//   MA2 20 B: P2[16] @4: q(j + 16t) = P2[j] >> 2t & 3                          (j 0..15, t 0..3)
+//   MA3 28 B: P2 as MA2 (bits 0..1) + H1[8] @20: bit i of the LE u64 = bit 2 of q(i)
+//   MA4 36 B: N[32] @4: q(32h + j) = N[16h + j] & 15, q(32h + 16 + j) = N[16h + j] >> 4
+//   MA5 44 B: N as MA4 (bits 0..3) + H1[8] @36: bit i = bit 4 of q(i)
+//   MA6 52 B: N as MA4 (bits 0..3) + P2[16] @36: bits 4..5 of q(j + 16t) = P2[j] >> 2t & 3
+//   MA8 68 B: Q[64] @4: q(i) = Q[i]
+// Every block is a multiple of 4 bytes, so with a 4-aligned row base every word load is
+// aligned (the .mm checks the weight offset). The bias folds as b times the activation sum.
+//
+// The decode lane (4 lanes a block, 8 blocks a step): slot c (0..3) of a block takes 16
+// weights as four words of byte codes q[i], each lined up with one float4 of activations at
+// rsl_ma_xo<F>(c, i) within the block — the planes' natural word of four codes:
+//   MA8: weights 16c + 4i ..; MA4/5/6: h = c / 2, l = c % 2 — N bytes 16h + 8l.. (two words),
+//   their low nibbles weights 32h + 8l.. (i 0, 1), high 32h + 16 + 8l.. (i 2, 3);
+//   MA2/3: P2 word c — weights 4c + 16i ...
+// ---------------------------------------------------------------------------------
+#define RSL_MA_BYTES(F)                                                                \
+    ((F) == RSL_MLXF_MA2 ? 20 : (F) == RSL_MLXF_MA3 ? 28 : (F) == RSL_MLXF_MA4 ? 36      \
+     : (F) == RSL_MLXF_MA5 ? 44 : (F) == RSL_MLXF_MA6 ? 52 : 68)
+#define RSL_MA_NIB(F) ((F) == RSL_MLXF_MA4 || (F) == RSL_MLXF_MA5 || (F) == RSL_MLXF_MA6)
+
+static inline uint rsl_w32(device const uchar *p) { return *(device const uint *)p; }
+// Four bits b0..b3 to bit 2 of bytes 0..3 (as rsl_spread4_b4, bit 4).
+static inline uint rsl_spread4_b2(uint b) { return ((b * 0x00204081u) & 0x01010101u) << 2; }
+
+// Float offset (within the block) of slot c's activation float4 i.
+template <int F>
+static inline int rsl_ma_xo(int c, int i) {
+    if (F == RSL_MLXF_MA8) return 16 * c + 4 * i;
+    if (RSL_MA_NIB(F)) return 32 * (c >> 1) + 16 * (i >> 1) + 8 * (c & 1) + 4 * (i & 1);
+    return 4 * c + 16 * i;
+}
+
+// Slot c's four code words of block `blk` (see above).
+template <int F>
+static inline void rsl_ma_codes(device const uchar *blk, int c, thread uint *q) {
+    if (F == RSL_MLXF_MA8) {
+        for (int i = 0; i < 4; ++i) q[i] = rsl_w32(blk + 4 + 16 * c + 4 * i);
+    } else if (RSL_MA_NIB(F)) {
+        const int h = c >> 1, l = c & 1;
+        const uint n0 = rsl_w32(blk + 4 + 16 * h + 8 * l), n1 = rsl_w32(blk + 8 + 16 * h + 8 * l);
+        q[0] = n0 & 0x0F0F0F0Fu;
+        q[1] = n1 & 0x0F0F0F0Fu;
+        q[2] = (n0 >> 4) & 0x0F0F0F0Fu;
+        q[3] = (n1 >> 4) & 0x0F0F0F0Fu;
+        if (F == RSL_MLXF_MA5) {
+            // H1 byte 4h + l: weights 32h + 8l..; byte 4h + 2 + l: 32h + 16 + 8l..
+            const uint hw = rsl_w32(blk + 36 + 4 * h);
+            const uint ha = (hw >> (8 * l)) & 255u, hb = (hw >> (16 + 8 * l)) & 255u;
+            q[0] |= rsl_spread4_b4(ha & 15u);
+            q[1] |= rsl_spread4_b4(ha >> 4);
+            q[2] |= rsl_spread4_b4(hb & 15u);
+            q[3] |= rsl_spread4_b4(hb >> 4);
+        } else if (F == RSL_MLXF_MA6) {
+            // P2 bytes 8l..8l + 7: plane t = 2h for the low nibbles, 2h + 1 for the high.
+            const uint p0 = rsl_w32(blk + 36 + 8 * l), p1 = rsl_w32(blk + 40 + 8 * l);
+            const uint sa = 4u * (uint)h, sb = sa + 2u;
+            q[0] |= ((p0 >> sa) & 0x03030303u) << 4;
+            q[1] |= ((p1 >> sa) & 0x03030303u) << 4;
+            q[2] |= ((p0 >> sb) & 0x03030303u) << 4;
+            q[3] |= ((p1 >> sb) & 0x03030303u) << 4;
+        }
+    } else {  // MA2 / MA3
+        const uint p = rsl_w32(blk + 4 + 4 * c);
+        for (int i = 0; i < 4; ++i) q[i] = (p >> (2 * i)) & 0x03030303u;
+        if (F == RSL_MLXF_MA3) {
+            // Weights 4c + 16i + e: H1 bits 16i + 4c + e — word i / 2, bit 16 (i % 2) + 4c.
+            const uint h0 = rsl_w32(blk + 20), h1 = rsl_w32(blk + 24);
+            q[0] |= rsl_spread4_b2((h0 >> (4 * c)) & 15u);
+            q[1] |= rsl_spread4_b2((h0 >> (16 + 4 * c)) & 15u);
+            q[2] |= rsl_spread4_b2((h1 >> (4 * c)) & 15u);
+            q[3] |= rsl_spread4_b2((h1 >> (16 + 4 * c)) & 15u);
+        }
+    }
+}
+
+// MA2 / MA4 keep each plane's codes IN PLACE (MA2 plane i = p & 3 << 2i, its bytes 4^i
+// times the code; MA4's high nibbles 16 times theirs) and scale the activation float4
+// instead (by 4^-i / 1/16, exact), shared by the rows: the shifts per row were what bounded
+// MA2 (16384x4096: 64 -> 106 GB/s on an M4).
+template <int F>
+static inline bool rsl_ma_inplace() { return F == RSL_MLXF_MA2 || F == RSL_MLXF_MA4; }
+
+template <int F>
+static inline void rsl_ma_codes_ip(device const uchar *blk, int c, thread uint *q) {
+    if (F == RSL_MLXF_MA2) {
+        const uint p = rsl_w32(blk + 4 + 4 * c);
+        q[0] = p & 0x03030303u; q[1] = p & 0x0C0C0C0Cu;
+        q[2] = p & 0x30303030u; q[3] = p & 0xC0C0C0C0u;
+    } else {  // MA4
+        const int h = c >> 1, l = c & 1;
+        const uint n0 = rsl_w32(blk + 4 + 16 * h + 8 * l), n1 = rsl_w32(blk + 8 + 16 * h + 8 * l);
+        q[0] = n0 & 0x0F0F0F0Fu; q[1] = n1 & 0x0F0F0F0Fu;
+        q[2] = n0 & 0xF0F0F0F0u; q[3] = n1 & 0xF0F0F0F0u;
+    }
+}
+
+// Each row's header and codes are loaded before any is used (a row past M reads row M - 1
+// and is never stored): loading a row at a time, the loads waited on each other's use.
+template <int F>
+static inline void rsl_mv_ma_body(device const uchar *w, device const float *x,
+                                  device float *out, int K, int M, uint tg, uint sg, uint lane)
+{
+    const int nb = K / 64;
+    const int row0 = ((int)tg * MV_NSG + (int)sg) * MV_R;
+    const int c = (int)(lane & 3);
+    float acc[MV_R];
+    device const uchar *wr[MV_R];
+    for (int r = 0; r < MV_R; ++r) {
+        acc[r] = 0.0f;
+        wr[r] = w + (ulong)min(row0 + r, M - 1) * (ulong)nb * (ulong)RSL_MA_BYTES(F);
+    }
+    for (int b = (int)(lane >> 2); b < nb; b += 8) {
+        device const float *xb = x + b * 64;
+        float4 xv[4];
+        for (int i = 0; i < 4; ++i) xv[i] = *(device const float4 *)(xb + rsl_ma_xo<F>(c, i));
+        half2 sb[MV_R];
+        uint q[MV_R][4];
+        for (int r = 0; r < MV_R; ++r) {
+            device const uchar *blk = wr[r] + (ulong)b * (ulong)RSL_MA_BYTES(F);
+            sb[r] = *(device const half2 *)blk;
+            if (rsl_ma_inplace<F>()) rsl_ma_codes_ip<F>(blk, c, q[r]);
+            else rsl_ma_codes<F>(blk, c, q[r]);
+        }
+        const float xs = rsl_sum4(xv[0]) + rsl_sum4(xv[1]) + rsl_sum4(xv[2]) + rsl_sum4(xv[3]);
+        if (F == RSL_MLXF_MA2) { xv[1] *= 0.25f; xv[2] *= 0.0625f; xv[3] *= 0.015625f; }
+        if (F == RSL_MLXF_MA4) { xv[2] *= 0.0625f; xv[3] *= 0.0625f; }
+        for (int r = 0; r < MV_R; ++r) {
+            const float d = dot(rsl_bytes_f4(q[r][0]), xv[0]) + dot(rsl_bytes_f4(q[r][1]), xv[1])
+                            + dot(rsl_bytes_f4(q[r][2]), xv[2]) + dot(rsl_bytes_f4(q[r][3]), xv[3]);
+            acc[r] += (float)sb[r].x * d + (float)sb[r].y * xs;
+        }
+    }
+    for (int r = 0; r < MV_R; ++r) {
+        const float v = simd_sum(acc[r]);
+        const int m = row0 + r;
+        if (lane == 0 && m < M) out[m] = v;
+    }
+}
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_ma2, rsl_mv_ma_body<RSL_MLXF_MA2>)
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_ma3, rsl_mv_ma_body<RSL_MLXF_MA3>)
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_ma4, rsl_mv_ma_body<RSL_MLXF_MA4>)
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_ma5, rsl_mv_ma_body<RSL_MLXF_MA5>)
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_ma6, rsl_mv_ma_body<RSL_MLXF_MA6>)
+RSL_MLXF_MV_PAIR(rsl_mlxf_mv_ma8, rsl_mv_ma_body<RSL_MLXF_MA8>)
+
+// ---------------------------------------------------------------------------------
 // 16 consecutive weights of a row, from column k (a multiple of 16), dequantized.
 // ---------------------------------------------------------------------------------
 
@@ -1140,6 +1298,42 @@ static inline void rsl_deq16_iq(device const uchar *row, int k, thread float *v)
     }
 }
 
+// The MLX affine formats: weights 16c..16c + 15 of block k / 64 (c = k / 16 % 4) — four words
+// of byte codes, word i weights 16c + 4i..: MA8 Q bytes 16c..; MA4/5/6 nibble c % 2 of N bytes
+// 16 (c / 2)..; MA2/3 plane c of every P2 byte; the high bits H1 bits 16c.. (MA3 / MA5) or
+// plane c of P2 (MA6).
+template <int F>
+static inline void rsl_deq16_ma(device const uchar *row, int k, thread float *v) {
+    device const uchar *blk = row + (ulong)(k >> 6) * (ulong)RSL_MA_BYTES(F);
+    const int c = (k >> 4) & 3;
+    const half2 sb = *(device const half2 *)blk;
+    uint q[4];
+    if (F == RSL_MLXF_MA8) {
+        for (int i = 0; i < 4; ++i) q[i] = rsl_w32(blk + 4 + 16 * c + 4 * i);
+    } else if (RSL_MA_NIB(F)) {
+        const uint sh = 4u * (uint)(c & 1);
+        for (int i = 0; i < 4; ++i) q[i] = (rsl_w32(blk + 4 + 16 * (c >> 1) + 4 * i) >> sh) & 0x0F0F0F0Fu;
+        if (F == RSL_MLXF_MA5) {
+            const uint hw = rsl_w32(blk + 36 + 4 * (c >> 1)) >> (16u * (uint)(c & 1));
+            for (int i = 0; i < 4; ++i) q[i] |= rsl_spread4_b4((hw >> (4 * i)) & 15u);
+        } else if (F == RSL_MLXF_MA6) {
+            for (int i = 0; i < 4; ++i)
+                q[i] |= ((rsl_w32(blk + 36 + 4 * i) >> (2 * c)) & 0x03030303u) << 4;
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) q[i] = (rsl_w32(blk + 4 + 4 * i) >> (2 * c)) & 0x03030303u;
+        if (F == RSL_MLXF_MA3) {
+            const uint hw = rsl_w32(blk + 20 + 4 * (c >> 1)) >> (16u * (uint)(c & 1));
+            for (int i = 0; i < 4; ++i) q[i] |= rsl_spread4_b2((hw >> (4 * i)) & 15u);
+        }
+    }
+    const float s = (float)sb.x, b = (float)sb.y;
+    for (int i = 0; i < 4; ++i) {
+        const float4 f = rsl_bytes_f4(q[i]) * s + b;
+        v[4 * i + 0] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Prefill GEMM: out[n*M + m] = sum_k W[m,k] x[n*K + k], n < N. Grid: (ceil(M/64),
 // ceil(N/32)) threadgroups of 128 threads (4 simdgroups). K % 32 == 0 (every format's
@@ -1160,6 +1354,7 @@ static inline ulong rsl_gemm_rb(int K) {
     if (F == RSL_MLXF_Q3_K) return (ulong)(K / 256) * 110ul;
     if (F == RSL_MLXF_Q2_K) return (ulong)(K / 256) * 84ul;
     if (F == RSL_MLXF_IQ4_XS) return (ulong)(K / 256) * 136ul;
+    if (RSL_IS_MA(F)) return (ulong)(K / 64) * (ulong)RSL_MA_BYTES(F);
     if (F >= RSL_MLXF_IQ3_S) return (ulong)(K / 256) * (ulong)RSL_IQ_BYTES(F);
     return (ulong)(K / 32) * (ulong)RSL_B32_BYTES(F);
 }
@@ -1175,6 +1370,7 @@ static inline void rsl_deq16(device const uchar *row, int k, thread float *v) {
     else if (F == RSL_MLXF_Q3_K) rsl_deq16_q3_k(row, k, v);
     else if (F == RSL_MLXF_Q2_K) rsl_deq16_q2_k(row, k, v);
     else if (F == RSL_MLXF_IQ4_XS) rsl_deq16_iq4_xs(row, k, v);
+    else if (RSL_IS_MA(F)) rsl_deq16_ma<F>(row, k, v);
     else if (F >= RSL_MLXF_IQ3_S) rsl_deq16_iq<F>(row, k, v);
     else rsl_deq16_b32<F>(row, k, v);
 }
@@ -1289,6 +1485,12 @@ RSL_MLXF_GEMM(rsl_mlxf_gemm_iq2_xs, RSL_MLXF_IQ2_XS)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_iq2_s, RSL_MLXF_IQ2_S)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_iq1_s, RSL_MLXF_IQ1_S)
 RSL_MLXF_GEMM(rsl_mlxf_gemm_iq1_m, RSL_MLXF_IQ1_M)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_ma2, RSL_MLXF_MA2)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_ma3, RSL_MLXF_MA3)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_ma4, RSL_MLXF_MA4)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_ma5, RSL_MLXF_MA5)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_ma6, RSL_MLXF_MA6)
+RSL_MLXF_GEMM(rsl_mlxf_gemm_ma8, RSL_MLXF_MA8)
 
 // ---------------------------------------------------------------------------------
 // The 64-token GEMM (the .mm runs it past 32 tokens): a 64-row x 64-token tile, BK 16, four
@@ -1441,6 +1643,12 @@ RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq2_xs, RSL_MLXF_IQ2_XS)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq2_s, RSL_MLXF_IQ2_S)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq1_s, RSL_MLXF_IQ1_S)
 RSL_MLXF_GEMM64(rsl_mlxf_gemm64_iq1_m, RSL_MLXF_IQ1_M)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_ma2, RSL_MLXF_MA2)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_ma3, RSL_MLXF_MA3)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_ma4, RSL_MLXF_MA4)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_ma5, RSL_MLXF_MA5)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_ma6, RSL_MLXF_MA6)
+RSL_MLXF_GEMM64(rsl_mlxf_gemm64_ma8, RSL_MLXF_MA8)
 
 // The 64-token GEMM over bf16 tiles (rsl_mlxf_gemm64b_*; LOSSY: the .mm runs format f's where
 // bit f of the bf16 mask is on — its `gemm:mlx_bf16:<fmt>` verdict, graded within bf16's
@@ -1490,6 +1698,242 @@ RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq2_xs, RSL_MLXF_IQ2_XS, bfloat)
 RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq2_s, RSL_MLXF_IQ2_S, bfloat)
 RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq1_s, RSL_MLXF_IQ1_S, bfloat)
 RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_iq1_m, RSL_MLXF_IQ1_M, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_ma2, RSL_MLXF_MA2, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_ma3, RSL_MLXF_MA3, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_ma4, RSL_MLXF_MA4, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_ma5, RSL_MLXF_MA5, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_ma6, RSL_MLXF_MA6, bfloat)
+RSL_MLXF_GEMM64T(rsl_mlxf_gemm64b_ma8, RSL_MLXF_MA8, bfloat)
+#endif
+
+// ---------------------------------------------------------------------------------
+// BX: the prefill block's GEMM inputs ALSO written as bf16 by the kernels that produce them
+// (the RMSNorms and the SiLU / GeGLU product below), and the 64-token bf16-tile GEMM reading
+// them as they are (rsl_mlxf_gemm64x_*). The bf16-tile kernel above rounds each f32
+// activation to bf16 as it stages it; the producer rounds the same f32 value, so the tiles
+// hold the same bits. Staging 2 bytes a value with no conversion is the gain: on an M4, MA4
+// 9728x2560 / 2560x9728 / 6144x2560 at 512 tokens 3.24 / 3.16 / 3.23 -> 3.39 / 3.33 / 3.40
+// TFLOPS (Q4_K 3.16 / 3.07 -> 3.34 / 3.28; MLX's own quantized_matmul over bf16 input 3.38).
+// Thread map: 64 tokens x 16 k a step is 128 threads x 8 values — token tid / 2, columns
+// 8 (tid % 2)..; the weights as the f32-input kernel.
+#if __METAL_VERSION__ >= 310
+template <int F>
+static inline void rsl_gemmx_body(
+    device const uchar *w, device const bfloat *x, device float *out,
+    int K, int M, uint2 tgp, uint tid, uint sg,
+    threadgroup bfloat *sW, threadgroup bfloat *sX)
+{
+    const int m0 = (int)tgp.x * G6_BM;
+    const int n0 = (int)tgp.y * 64;
+    const ulong rb = rsl_gemm_rb<F>(K);
+    simdgroup_float8x8 acc[2][8];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 8; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const bool deq = tid < 64;
+    device const uchar *wrow = w + (ulong)(m0 + (int)tid) * rb;
+    const int xt = (int)tid >> 1, xp = ((int)tid & 1) * 8;
+    device const bfloat *xrow = x + (ulong)(n0 + xt) * (ulong)K;
+    float wv[16];
+    if (deq) rsl_deq16<F>(wrow, 0, wv);
+    bfloat4 xa = *(device const bfloat4 *)(xrow + xp);
+    bfloat4 xb = *(device const bfloat4 *)(xrow + xp + 4);
+    for (int k0 = 0; k0 < K; k0 += G6_BK) {
+        if (deq) {
+            threadgroup bfloat *dst = sW + (int)tid * G6_LDW;
+            for (int j = 0; j < 16; ++j) dst[j] = (bfloat)wv[j];
+        }
+        {
+            threadgroup bfloat *d = sX + xp * G6_LDX + xt;
+            d[0] = xa.x; d[G6_LDX] = xa.y; d[2 * G6_LDX] = xa.z; d[3 * G6_LDX] = xa.w;
+            d[4 * G6_LDX] = xb.x; d[5 * G6_LDX] = xb.y; d[6 * G6_LDX] = xb.z;
+            d[7 * G6_LDX] = xb.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + G6_BK < K) {
+            if (deq) rsl_deq16<F>(wrow, k0 + G6_BK, wv);
+            xa = *(device const bfloat4 *)(xrow + k0 + G6_BK + xp);
+            xb = *(device const bfloat4 *)(xrow + k0 + G6_BK + xp + 4);
+        }
+        for (int kk = 0; kk < G6_BK; kk += 8) {
+            simdgroup_matrix<bfloat, 8, 8> a[2], b[8];
+            for (int i = 0; i < 2; ++i)
+                simdgroup_load(a[i], sW + ((int)sg * 16 + i * 8) * G6_LDW + kk, G6_LDW);
+            for (int j = 0; j < 8; ++j) simdgroup_load(b[j], sX + kk * G6_LDX + j * 8, G6_LDX);
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 8; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 8; ++j) {
+            const int m = m0 + (int)sg * 16 + i * 8;
+            const int n = n0 + j * 8;
+            simdgroup_store(acc[i][j], out + (ulong)n * (ulong)M + (ulong)m, (ulong)M,
+                            ulong2(0, 0), true);
+        }
+}
+
+#define RSL_MLXF_GEMM64X(NAME, F)                                                      \
+kernel void NAME(                                                                      \
+    device const uchar  *w   [[buffer(0)]],                                            \
+    device const bfloat *x   [[buffer(1)]],                                            \
+    device       float  *out [[buffer(2)]],                                            \
+    constant int &K          [[buffer(3)]],                                            \
+    constant int &M          [[buffer(4)]],                                            \
+    constant int &N          [[buffer(5)]],                                            \
+    uint2 tgp                [[threadgroup_position_in_grid]],                         \
+    uint tid                 [[thread_index_in_threadgroup]],                          \
+    uint sg                  [[simdgroup_index_in_threadgroup]])                       \
+{                                                                                      \
+    threadgroup bfloat sW[G6_BM * G6_LDW];                                             \
+    threadgroup bfloat sX[G6_BK * G6_LDX];                                             \
+    rsl_gemmx_body<F>(w, x, out, K, M, tgp, tid, sg, sW, sX);                          \
+}
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q4_k, RSL_MLXF_Q4_K)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q6_k, RSL_MLXF_Q6_K)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q8_0, RSL_MLXF_Q8_0)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q4_0, RSL_MLXF_Q4_0)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q5_0, RSL_MLXF_Q5_0)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q5_1, RSL_MLXF_Q5_1)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q4_1, RSL_MLXF_Q4_1)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq4_nl, RSL_MLXF_IQ4_NL)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q5_k, RSL_MLXF_Q5_K)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q3_k, RSL_MLXF_Q3_K)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_q2_k, RSL_MLXF_Q2_K)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq4_xs, RSL_MLXF_IQ4_XS)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq3_s, RSL_MLXF_IQ3_S)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq3_xxs, RSL_MLXF_IQ3_XXS)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq2_xxs, RSL_MLXF_IQ2_XXS)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq2_xs, RSL_MLXF_IQ2_XS)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq2_s, RSL_MLXF_IQ2_S)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq1_s, RSL_MLXF_IQ1_S)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_iq1_m, RSL_MLXF_IQ1_M)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma2, RSL_MLXF_MA2)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma3, RSL_MLXF_MA3)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma4, RSL_MLXF_MA4)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma5, RSL_MLXF_MA5)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma6, RSL_MLXF_MA6)
+RSL_MLXF_GEMM64X(rsl_mlxf_gemm64x_ma8, RSL_MLXF_MA8)
+
+// The producers: the base library's rsl_mlx_rmsnorm_v4_f32_kernel /
+// rsl_mlx_add_rmsnorm_v4_f32_kernel / rsl_mlx_silu_mul_f32_kernel / rsl_mlx_gelu_mul_f32_kernel
+// with the same arithmetic (the f32 output is theirs) plus the bf16 copy `yb`. The tail past
+// the last whole 64 tokens still reads the f32 rows (the 32-token kernel): the f32 output is
+// stored only from row (element) `f32_from` on — 0 where some GEMM of the group reads f32
+// rows of the 64-token region too. The residual sum of the add + RMSNorm is always stored.
+static inline float rsl_bx_tg_sum(float v, threadgroup float *part, uint sg, uint lane, uint tpg) {
+    v = simd_sum(v);
+    if (lane == 0) part[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nsg = (tpg + 31u) / 32u;
+    return simd_sum(lane < nsg ? part[lane] : 0.0f);
+}
+
+kernel void rsl_mlxf_rmsnorm_bx(
+    device const float4 *x  [[buffer(0)]],
+    device const float4 *w  [[buffer(1)]],
+    device       float4 *y  [[buffer(2)]],
+    constant int   &d       [[buffer(3)]],
+    constant float &eps     [[buffer(4)]],
+    device       bfloat4 *yb [[buffer(5)]],
+    constant int   &f32_from [[buffer(6)]],
+    uint row                [[threadgroup_position_in_grid]],
+    uint tid                [[thread_position_in_threadgroup]],
+    uint tpg                [[threads_per_threadgroup]],
+    uint sg                 [[simdgroup_index_in_threadgroup]],
+    uint lane               [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[32];
+    const int n4 = d / 4;
+    const bool f32 = (int)row >= f32_from;
+    x += (ulong)row * (ulong)n4;
+    y += (ulong)row * (ulong)n4;
+    yb += (ulong)row * (ulong)n4;
+    float ss = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 v = x[i];
+        ss += dot(v, v);
+    }
+    const float scale = rsqrt(rsl_bx_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 v = x[i] * scale * w[i];
+        if (f32) y[i] = v;
+        yb[i] = bfloat4(v);
+    }
+}
+
+kernel void rsl_mlxf_add_rmsnorm_bx(
+    device       float4 *hidden [[buffer(0)]],
+    device const float4 *branch [[buffer(1)]],
+    device const float4 *w      [[buffer(2)]],
+    device       float4 *y_norm [[buffer(3)]],
+    constant int   &d           [[buffer(4)]],
+    constant float &eps         [[buffer(5)]],
+    device       bfloat4 *yb    [[buffer(6)]],
+    constant int   &f32_from    [[buffer(7)]],
+    uint row                    [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_position_in_threadgroup]],
+    uint tpg                    [[threads_per_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[32];
+    const int n4 = d / 4;
+    const bool f32 = (int)row >= f32_from;
+    hidden += (ulong)row * (ulong)n4;
+    branch += (ulong)row * (ulong)n4;
+    y_norm += (ulong)row * (ulong)n4;
+    yb += (ulong)row * (ulong)n4;
+    float ss = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 s = hidden[i] + branch[i];
+        hidden[i] = s;  // read back below by this same thread only
+        ss += dot(s, s);
+    }
+    const float scale = rsqrt(rsl_bx_tg_sum(ss, part, sg, lane, tpg) / (float)d + eps);
+    for (int i = (int)tid; i < n4; i += (int)tpg) {
+        const float4 v = hidden[i] * scale * w[i];
+        if (f32) y_norm[i] = v;
+        yb[i] = bfloat4(v);
+    }
+}
+
+kernel void rsl_mlxf_silu_mul_bx(
+    device const float *x    [[buffer(0)]],
+    device const float *y    [[buffer(1)]],
+    device       float *out  [[buffer(2)]],
+    constant int &n          [[buffer(3)]],
+    device       bfloat *ob  [[buffer(4)]],
+    constant int &f32_from   [[buffer(5)]],
+    uint gid                 [[thread_position_in_grid]])
+{
+    const int i = (int)gid;
+    if (i >= n) return;
+    const float xv = x[i];
+    const float silu = xv / (1.0f + exp(-xv));
+    const float v = silu * y[i];
+    if (i >= f32_from) out[i] = v;
+    ob[i] = (bfloat)v;
+}
+
+kernel void rsl_mlxf_gelu_mul_bx(
+    device const float *x    [[buffer(0)]],
+    device const float *y    [[buffer(1)]],
+    device       float *out  [[buffer(2)]],
+    constant int &n          [[buffer(3)]],
+    device       bfloat *ob  [[buffer(4)]],
+    constant int &f32_from   [[buffer(5)]],
+    uint gid                 [[thread_position_in_grid]])
+{
+    const int i = (int)gid;
+    if (i >= n) return;
+    const float xv = x[i];
+    const float u2 = 1.5957692f * (xv + 0.044715f * xv * xv * xv);
+    const float v = xv / (1.0f + exp(-u2)) * y[i];
+    if (i >= f32_from) out[i] = v;
+    ob[i] = (bfloat)v;
+}
 #endif
 
 // ---------------------------------------------------------------------------------
@@ -1558,6 +2002,12 @@ RSL_MLXF_GEMMG_SET(iq2_xs, RSL_MLXF_IQ2_XS)
 RSL_MLXF_GEMMG_SET(iq2_s, RSL_MLXF_IQ2_S)
 RSL_MLXF_GEMMG_SET(iq1_s, RSL_MLXF_IQ1_S)
 RSL_MLXF_GEMMG_SET(iq1_m, RSL_MLXF_IQ1_M)
+RSL_MLXF_GEMMG_SET(ma2, RSL_MLXF_MA2)
+RSL_MLXF_GEMMG_SET(ma3, RSL_MLXF_MA3)
+RSL_MLXF_GEMMG_SET(ma4, RSL_MLXF_MA4)
+RSL_MLXF_GEMMG_SET(ma5, RSL_MLXF_MA5)
+RSL_MLXF_GEMMG_SET(ma6, RSL_MLXF_MA6)
+RSL_MLXF_GEMMG_SET(ma8, RSL_MLXF_MA8)
 
 // The whole 64-row tiles over bf16 tiles (rsl_mlxf_gemmgb8_* / rsl_mlxf_gemmgsb8_*), where the
 // format's bf16 bit is on: the per-expert launches' 64-token tiles then run rsl_mlxf_gemm64b_*
@@ -1586,4 +2036,10 @@ RSL_MLXF_GEMMGB(iq2_xs, RSL_MLXF_IQ2_XS)
 RSL_MLXF_GEMMGB(iq2_s, RSL_MLXF_IQ2_S)
 RSL_MLXF_GEMMGB(iq1_s, RSL_MLXF_IQ1_S)
 RSL_MLXF_GEMMGB(iq1_m, RSL_MLXF_IQ1_M)
+RSL_MLXF_GEMMGB(ma2, RSL_MLXF_MA2)
+RSL_MLXF_GEMMGB(ma3, RSL_MLXF_MA3)
+RSL_MLXF_GEMMGB(ma4, RSL_MLXF_MA4)
+RSL_MLXF_GEMMGB(ma5, RSL_MLXF_MA5)
+RSL_MLXF_GEMMGB(ma6, RSL_MLXF_MA6)
+RSL_MLXF_GEMMGB(ma8, RSL_MLXF_MA8)
 #endif

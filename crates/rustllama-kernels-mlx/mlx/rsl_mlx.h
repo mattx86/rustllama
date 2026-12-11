@@ -161,6 +161,12 @@ RSL_MLX_DECL_PACKED(matvec_iq3_xxs_packed_f32)
 RSL_MLX_DECL_PACKED(matvec_iq3_s_packed_f32)
 RSL_MLX_DECL_PACKED(matvec_iq1_s_packed_f32)
 RSL_MLX_DECL_PACKED(matvec_iq1_m_packed_f32)
+RSL_MLX_DECL_PACKED(matvec_ma2_packed_f32)
+RSL_MLX_DECL_PACKED(matvec_ma3_packed_f32)
+RSL_MLX_DECL_PACKED(matvec_ma4_packed_f32)
+RSL_MLX_DECL_PACKED(matvec_ma5_packed_f32)
+RSL_MLX_DECL_PACKED(matvec_ma6_packed_f32)
+RSL_MLX_DECL_PACKED(matvec_ma8_packed_f32)
 RSL_MLX_DECL_PACKED(matvec_nvfp4_packed_f32)
 RSL_MLX_DECL_PACKED(matvec_mxfp4_packed_f32)
 RSL_MLX_DECL_PACKED(matvec_mxfp6_packed_f32)
@@ -261,6 +267,18 @@ int rsl_mlx_flash_attn_prefill_f32(rsl_mlx_stream *s, const float *q,
                                    int n_heads, int n_kv_heads, int head_dim,
                                    int max_ctx, int kv_len_base, int n_new,
                                   int window, float softcap);
+/* The same over f16 K / V caches (IEEE halves, the unified f16 host slabs). */
+int rsl_mlx_flash_attn_prefill_f16kv(rsl_mlx_stream *s, const float *q,
+                                     const void *k, const void *v, float *out,
+                                     int n_heads, int n_kv_heads, int head_dim,
+                                     int max_ctx, int kv_len_base, int n_new,
+                                     int window, float softcap);
+/* The decode blocks' split-KV flash decode (+ combine) as one call; kvh: f16 K / V;
+ * sets: 0 the one-set kernel, 1 the sets kernel, -1 the default. */
+int rsl_mlx_flash_decode_split(rsl_mlx_stream *s, const float *q, const void *k,
+                               const void *v, float *out, int n_heads, int n_kv_heads,
+                               int head_dim, int max_ctx, int kv_len, int window,
+                               float softcap, int kvh, int sets);
 
 /* Quantized-KV FlashAttention: F32 Q / F32 out, packed K/V dequantized on
  * the fly (byte-exact ports of the CPU reference kernels). Same shapes as
@@ -550,6 +568,11 @@ long long rsl_mlx_fast_available(rsl_mlx_stream *s);
  * bit is on too; `available` the ones that built. */
 void rsl_mlx_fast_set_bf16_mask(int mask);
 int rsl_mlx_fast_get_bf16_mask(void);
+/* BX: the bf16-tile 64-token GEMM reads a bf16 copy of its input its producer wrote (the
+ * prefill block), not converting the f32 rows as it stages them; the same bits. Default on
+ * (RUSTLLAMA_MLX_GEMM_BX=0 off). */
+void rsl_mlx_fast_set_bx(int on);
+int rsl_mlx_fast_get_bx(void);
 int rsl_mlx_fast_bf16_available(rsl_mlx_stream *s);
 int rsl_mlx_fast_matvec(rsl_mlx_stream *s, int fmt, const void *w, const float *x,
                         float *out, int M, int K, int N);

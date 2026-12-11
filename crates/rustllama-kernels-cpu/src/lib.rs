@@ -150,6 +150,22 @@ pub fn gemm_f16_w_f32_a(w: &[f16], x: &[f32], c: &mut [f32], m: usize, n: usize,
 /// the per-layer per-token hot path on Llama forward.
 #[inline]
 pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    matvec_tensor_act(w, x, out, m, k, true)
+}
+
+/// [`matvec_tensor`] on f32 activations always — never the int8-activation (W8A8) kernels —
+/// for a matrix whose outputs make a DISCRETE choice: a MoE router's logits pick its experts,
+/// and int8 activation noise moves the near-tie picks. A GGUF router is F32 (no W8A8 form);
+/// an MLX directory's is MA-quantized, and on the W8A8 path Qwen1.5-MoE-A2.7B 4-bit's
+/// teacher-forced logprobs were 8x further from mlx-lm's. A router is a few rows: the f32
+/// kernel costs nothing measurable.
+#[inline]
+pub fn matvec_tensor_f32_act(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize) {
+    matvec_tensor_act(w, x, out, m, k, false)
+}
+
+#[inline]
+fn matvec_tensor_act(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize, w8a8: bool) {
     // C1a: `w` is indexed as an `m × k` matrix by every kernel below; a
     // weight whose element count != m*k reads the wrong rows/stride and
     // silently corrupts output in release (the per-kernel `debug_assert`s
@@ -172,12 +188,16 @@ pub fn matvec_tensor(w: &Tensor, x: &[f32], out: &mut [f32], m: usize, k: usize)
         _ => {}
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(fmt) = q8act_fmt(w.dtype) {
-        if q8act::enabled(fmt, k) {
-            matvec_tensor_w8a8(fmt, w, x, out, m, k);
-            return;
+    if w8a8 {
+        if let Some(fmt) = q8act_fmt(w.dtype) {
+            if q8act::enabled(fmt, k) {
+                matvec_tensor_w8a8(fmt, w, x, out, m, k);
+                return;
+            }
         }
     }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = w8a8;
     // Row-parallel fast path for the byte-addressed row-major
     // kernels: every quant dtype stores rows contiguously
     // (`Dtype::byte_size(k)` bytes per output row), so the M axis
