@@ -1166,8 +1166,7 @@ commands in the chat REPL/TUI mirror this verb set):
   own bf16 run is 0.002-0.021 from its float32 cast. GOTCHA (measuring): mlx-lm's decode
   keeps the GPU fed by queuing step t+1 before it reads token t (`async_eval`); our chain idles
   ~0.36 ms a token (Qwen3-0.6B: ~112 us first buffer's start, ~170 us drain wake-up, ~65 us
-  host) — the 2-10% decode gap to it. OPEN: a device-side sampler + embedding gather so step
-  t+1 is encoded before the drain. CUDA: the MA widths are generic MMVQ members (gen codes
+  host) — the gap the pipelined decode (below) closes on Metal. CUDA: the MA widths are generic MMVQ members (gen codes
   17..22, `RslGen<FMT>`, 4 lanes a 64-weight block, the bias through the activation sums;
   q/k/v and gate/up fused; `matvec:gen_mmvq_multi:ma<b>`) with an int8 decode body beside it
   (`matvec:gen_w8a8:ma<b>`, on only where faster — RTX 3070 Ti, decode shapes summed f32 /
@@ -1201,6 +1200,45 @@ commands in the chat REPL/TUI mirror this verb set):
   reference's own noise is in those). OPEN: Qwen3-1.7B / 4B pp512 5-7% behind Q4_0 (the affine
   warp-specialized GEMM; TFB is off in MA4's wide tile); x86 CPU decode of 8-bit dirs behind
   (31.9 vs 38.0).
+- **Pipelined decode** (`rustllama-models/src/pipe_decode.rs`: the `PipelinedDecode`
+  capability — `submit` / `collect` / `discard` — a backend implements; `DevicePipe` over the
+  llama forward and the `accel::pipe_*` hooks; the engine's `try_pipelined_decode` in every
+  contiguous decode loop; Metal implements it). A step's token stays ON THE DEVICE: the step
+  ends with a device pick into a token slot and the next step's chain opens with a device
+  embedding gather from that slot (`rsl_mlx_pipe_embed`, the fast formats' `_gather_`
+  kernels), so the host submits step t + 1 before it reads token t (two head buffers, two slab
+  banks, one step in flight); a stop (EOS, a stop string, max_tokens) discards the step past it
+  and truncates its K/V row. Greedy: the device argmax (`rsl_mlxf_argmax_*`, ties to the lower
+  index, NaN skipped) over the same in-chain norm + head — the synchronous decode's bits.
+  Sampled and penalized: the device draws from a look-ahead copy of the engine sampler's
+  uniform (`Sampler::pipe_draw` / `rng_lookahead`: top-k 1..64, temperature softmax, min-p,
+  top-p, the index-order walk) after the repetition / frequency / presence penalties over the
+  last 64 tokens (`rsl_mlxf_penalize`, each distinct token once); the kernel keeps the raw
+  logits it overwrote, the host's read restores them, and the engine re-samples every token
+  with its OWN sampler while t + 1 runs — where the two part, the step built on the device's
+  token is discarded and resubmitted from the engine's, so the output IS the synchronous
+  decode's. Every serve request carries some penalty (an arch table's presence 1.0, the default
+  repetition 1.1): without the penalized draw nothing served pipelined. Synchronous: grammar,
+  logprobs, logit bias, DRY, Mirostat / typical / XTC / dynatemp, top-k 0 or past 64 with
+  temperature > 0, the GPU sampler, every `SeqModel` forward (Gemma, Qwen4, ...), MLA, hybrids,
+  soft-capped heads. Gates: `pipe:kernels_mlx` (gather vs the CPU rows, argmax edge cases,
+  chained steps, a penalized step's logits read back bit-exact) and `pipe:sample_mlx` (240
+  draws vs the engine's sampler: 239 equal, the other a near-boundary draw), both `doctor
+  --metal-parity`; then `tune --pipe-decode` (in `--all`) banks `decode:pipelined` (greedy) and
+  `decode:pipelined_sampled` (T 0.7 / top-k 20 / top-p 0.8 / presence 1.0) where the tokens are
+  the same AND it is >= 0.5% faster. `RUSTLLAMA_PIPE_DECODE=0|1` /
+  `RUSTLLAMA_PIPE_DECODE_SAMPLED=0|1`; `model bench` takes `--temperature`, `--top-k`,
+  `--top-p`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty`,
+  `--seed` and prints the device steps and redraws. M4, decode at depth 512 (`--repeats 6`, f16
+  K/V), sync -> pipelined (mlx-lm / llama.cpp): Qwen3-0.6B-4bit 198 -> 212.5 (232.5), -8bit
+  128.7 -> 134.2 (140.4), Q8_0 125.9 -> 130.6 (121.8); Qwen3-4B-4bit 41.3 -> 41.9 (42.9),
+  Q4_K_M 37.35 -> 37.8 (36.9), -8bit 23.4 -> 23.65 (23.9), Q8_0 23.2 -> 23.4 (23.6);
+  Llama-3.2-3B-4bit 51.4 -> 52.4 (54.6), Q4_K_M 46.4 -> 47.1 (45.8); Qwen1.5-MoE-4bit 64.1 ->
+  64.2 (67.8), Q4_0 61.4 -> 62.7 (60.3); penalized / sampled the same gains, 0 redrawn
+  (0.6B-4bit repeat 1.1 199.4 -> 213.3, T 0.7 + presence 1.0 197.5 -> 209.8). Serve, one
+  streamed chat request at temperature 0 with the default penalties, 256 tokens: Qwen3-0.6B-4bit
+  212.6 -> 229.9 tok/s (mlx_lm.server 194.2). What is left to mlx-lm's bench decode is GPU
+  kernel time.
 - **MLX / safetensors model directories** (`rustllama-gguf/src/mlx/`): a Hugging Face
   checkpoint directory (`config.json` + `*.safetensors` + `tokenizer.json`) — an
   `mlx-community/*` upload (affine `.weight` / `.scales` / `.biases` at any bits / group,

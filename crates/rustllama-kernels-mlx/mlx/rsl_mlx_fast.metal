@@ -1375,6 +1375,389 @@ static inline void rsl_deq16(device const uchar *row, int k, thread float *v) {
     else rsl_deq16_b32<F>(row, k, v);
 }
 
+// ---------------------------------------------------------------------------------
+// The PIPELINED decode's device ops (rsl_mlx_pipe_*): the embedding row of a token the GPU
+// holds, and the greedy pick over the logits — so a decode step can start from the token the
+// previous step chose without the host reading it first.
+// ---------------------------------------------------------------------------------
+
+// Row tok[0] of a [M][K] embedding table of format F, dequantized and times `scale`, into
+// out[K]: 16 weights a thread. A token past the table gives a zero row (the host lookup's
+// answer to an out-of-range id is an error; the engine never submits one).
+template <int F>
+static inline void rsl_gather_body(device const uchar *w, device const uint *tok,
+                                   device float *out, int K, int M, float scale, uint gid) {
+    const int k = (int)gid * 16;
+    if (k >= K) return;
+    const uint t = tok[0];
+    if (t >= (uint)M) {
+        for (int j = 0; j < 16; ++j) out[k + j] = 0.0f;
+        return;
+    }
+    float v[16];
+    rsl_deq16<F>(w + (ulong)t * rsl_gemm_rb<F>(K), k, v);
+    for (int j = 0; j < 16; ++j) out[k + j] = v[j] * scale;
+}
+#define RSL_MLXF_GATHER(NAME, F)                                                         \
+    kernel void NAME(device const uchar *w [[buffer(0)]],                              \
+                     device const uint *tok [[buffer(1)]],                             \
+                     device float *out [[buffer(2)]],                                  \
+                     constant int &K [[buffer(3)]],                                    \
+                     constant int &M [[buffer(4)]],                                    \
+                     constant float &scale [[buffer(5)]],                              \
+                     uint gid [[thread_position_in_grid]]) {                           \
+        rsl_gather_body<F>(w, tok, out, K, M, scale, gid);                             \
+    }
+RSL_MLXF_GATHER(rsl_mlxf_gather_q4_k, RSL_MLXF_Q4_K)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q6_k, RSL_MLXF_Q6_K)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q8_0, RSL_MLXF_Q8_0)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q4_0, RSL_MLXF_Q4_0)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q5_0, RSL_MLXF_Q5_0)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q5_1, RSL_MLXF_Q5_1)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q4_1, RSL_MLXF_Q4_1)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq4_nl, RSL_MLXF_IQ4_NL)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q5_k, RSL_MLXF_Q5_K)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q3_k, RSL_MLXF_Q3_K)
+RSL_MLXF_GATHER(rsl_mlxf_gather_q2_k, RSL_MLXF_Q2_K)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq4_xs, RSL_MLXF_IQ4_XS)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq3_s, RSL_MLXF_IQ3_S)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq3_xxs, RSL_MLXF_IQ3_XXS)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq2_xxs, RSL_MLXF_IQ2_XXS)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq2_xs, RSL_MLXF_IQ2_XS)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq2_s, RSL_MLXF_IQ2_S)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq1_s, RSL_MLXF_IQ1_S)
+RSL_MLXF_GATHER(rsl_mlxf_gather_iq1_m, RSL_MLXF_IQ1_M)
+RSL_MLXF_GATHER(rsl_mlxf_gather_ma2, RSL_MLXF_MA2)
+RSL_MLXF_GATHER(rsl_mlxf_gather_ma3, RSL_MLXF_MA3)
+RSL_MLXF_GATHER(rsl_mlxf_gather_ma4, RSL_MLXF_MA4)
+RSL_MLXF_GATHER(rsl_mlxf_gather_ma5, RSL_MLXF_MA5)
+RSL_MLXF_GATHER(rsl_mlxf_gather_ma6, RSL_MLXF_MA6)
+RSL_MLXF_GATHER(rsl_mlxf_gather_ma8, RSL_MLXF_MA8)
+
+// The greedy pick, the host sampler's semantics (sampling::argmax): the largest scale * x[i],
+// ties to the LOWER index, a NaN never taken; where nothing is above -inf, 0. Metal compiles
+// with fast math, which may assume no NaN / inf: so a NaN is found by its bits, "no candidate
+// yet" is an index of 0xFFFFFFFF rather than a -inf value, and -inf is tested by its bits.
+// Pass 1: threadgroup g the logits [g * per, (g + 1) * per), 256 threads strided, into part[g];
+// pass 2: one threadgroup over the partials.
+struct RslAmPart {
+    float v;
+    uint i;
+};
+constant uint RSL_AM_NONE = 0xFFFFFFFFu;
+static inline bool rsl_am_nan(float v) {
+    return (as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+static inline bool rsl_am_better(float v, uint i, float bv, uint bi) {
+    if (i == RSL_AM_NONE) return false;
+    if (bi == RSL_AM_NONE) return true;
+    return v > bv || (v == bv && i < bi);
+}
+static inline void rsl_am_reduce(thread float &bv, thread uint &bi, uint sg, uint ln,
+                                 threadgroup float *tv, threadgroup uint *ti) {
+    for (ushort o = 16; o > 0; o >>= 1) {
+        const float ov = simd_shuffle_xor(bv, o);
+        const uint oi = simd_shuffle_xor(bi, o);
+        if (rsl_am_better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (ln == 0) {
+        tv[sg] = bv;
+        ti[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        bv = ln < 8 ? tv[ln] : 0.0f;
+        bi = ln < 8 ? ti[ln] : RSL_AM_NONE;
+        for (ushort o = 4; o > 0; o >>= 1) {
+            const float ov = simd_shuffle_xor(bv, o);
+            const uint oi = simd_shuffle_xor(bi, o);
+            if (rsl_am_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+    }
+}
+kernel void rsl_mlxf_argmax_part(device const float *x [[buffer(0)]],
+                                 device RslAmPart *part [[buffer(1)]],
+                                 constant int &n [[buffer(2)]],
+                                 constant int &per [[buffer(3)]],
+                                 constant float &scale [[buffer(4)]],
+                                 uint g [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint ln [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup uint ti[8];
+    const int lo = (int)g * per;
+    const int hi = min(n, lo + per);
+    float bv = 0.0f;
+    uint bi = RSL_AM_NONE;
+    for (int i = lo + (int)tid; i < hi; i += 256) {
+        const float v = x[i] * scale;
+        if (!rsl_am_nan(v) && rsl_am_better(v, (uint)i, bv, bi)) {
+            bv = v;
+            bi = (uint)i;
+        }
+    }
+    rsl_am_reduce(bv, bi, sg, ln, tv, ti);
+    if (tid == 0) {
+        part[g].v = bv;
+        part[g].i = bi;
+    }
+}
+kernel void rsl_mlxf_argmax_final(device const RslAmPart *part [[buffer(0)]],
+                                  device uint *tok [[buffer(1)]],
+                                  constant int &n_part [[buffer(2)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint ln [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup uint ti[8];
+    float bv = 0.0f;
+    uint bi = RSL_AM_NONE;
+    for (int p = (int)tid; p < n_part; p += 256) {
+        if (rsl_am_better(part[p].v, part[p].i, bv, bi)) {
+            bv = part[p].v;
+            bi = part[p].i;
+        }
+    }
+    rsl_am_reduce(bv, bi, sg, ln, tv, ti);
+    if (tid == 0) {
+        tok[0] = (bi == RSL_AM_NONE || as_type<uint>(bv) == 0xFF800000u) ? 0u : bi;
+    }
+}
+
+// The SAMPLED pick of the pipelined decode, for a top-k of at most 64: pass 1 a threadgroup's
+// top-K of scale * x[i] in its range, largest first (the argmax order: ties to the lower index,
+// a NaN never taken; a list shorter than K ends in RSL_AM_NONE); pass 2 one threadgroup merges
+// the partial lists into the top-K and thread 0 draws the token from the host's uniform as the
+// engine's sampler does (sampling.rs): temperature softmax, min-p, top-k, top-p, then the walk
+// in INDEX order. The engine verifies every pick against its own sampler and redoes the next
+// step where they part (a rounding at a boundary), so this needs to agree, not to be exact.
+struct RslTkArgs {
+    float u;
+    float inv_temp;
+    float top_p;
+    float min_p;
+    int top_k;
+};
+constant int RSL_TK_MAX = 64;
+// The engine's repetition / frequency / presence penalties (sampling.rs apply_all_penalties)
+// on the logits a sampled pick reads, before its passes: over the window win[0..n] plus the
+// step's input token (pipe_tok[in_slot] where in_slot >= 0 — a token still on the device),
+// each DISTINCT token once (thread i takes entry i where it is that token's first occurrence):
+// repetition `v >= 0 ? v / repeat : v * repeat`, then `- (freq * count + pres)`, on scale * x
+// and written back in units of x. Each penalized token's raw logit goes to save[i] (RSL_AM_NONE
+// elsewhere): rsl_mlx_pipe_logits puts them back, so the host reads the head's own logits.
+struct RslPenArgs {
+    float scale;
+    float repeat;
+    float freq;
+    float pres;
+    int n;
+    int in_slot;
+    int vocab;
+    int pad;
+    uint win[64];
+};
+struct RslPenSave {
+    uint i;
+    float v;
+};
+static inline uint rsl_pen_tok(constant RslPenArgs &a, device const uint *tok, int j) {
+    return j < a.n ? a.win[j] : tok[a.in_slot];
+}
+kernel void rsl_mlxf_penalize(device float *x [[buffer(0)]],
+                              device RslPenSave *save [[buffer(1)]],
+                              device const uint *tok [[buffer(2)]],
+                              constant RslPenArgs &a [[buffer(3)]],
+                              uint i [[thread_position_in_grid]]) {
+    if (i >= 64u) return;
+    save[i].i = RSL_AM_NONE;
+    save[i].v = 0.0f;
+    const int tot = min(64, a.n + (a.in_slot >= 0 ? 1 : 0));
+    if ((int)i >= tot) return;
+    const uint t = rsl_pen_tok(a, tok, (int)i);
+    if (t >= (uint)a.vocab) return;
+    int c = 0;
+    for (int j = 0; j < tot; ++j) {
+        if (rsl_pen_tok(a, tok, j) == t) {
+            if (j < (int)i) return;
+            ++c;
+        }
+    }
+    const float raw = x[t];
+    save[i].i = t;
+    save[i].v = raw;
+    float v = raw * a.scale;
+    if (a.repeat != 1.0f) v = v >= 0.0f ? v / a.repeat : v * a.repeat;
+    if (a.freq != 0.0f || a.pres != 0.0f) v -= a.freq * (float)c + a.pres;
+    x[t] = v / a.scale;
+}
+// Pass 1: the candidates leave in decreasing order, so a thread's next best is its best among
+// the values after the last winner in that order — nothing is marked, and only the thread that
+// owned the winner scans again.
+kernel void rsl_mlxf_topk_part(device const float *x [[buffer(0)]],
+                               device RslAmPart *part [[buffer(1)]],
+                               constant int &n [[buffer(2)]],
+                               constant int &per [[buffer(3)]],
+                               constant float &scale [[buffer(4)]],
+                               constant int &K [[buffer(5)]],
+                               uint g [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint ln [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup uint ti[8];
+    threadgroup float wv_s;
+    threadgroup uint wi_s;
+    const int lo = (int)g * per;
+    const int hi = min(n, lo + per);
+    float lv = 0.0f;
+    uint li = RSL_AM_NONE;
+    float bv = 0.0f;
+    uint bi = RSL_AM_NONE;
+    bool rescan = true;
+    for (int r = 0; r < K; ++r) {
+        if (rescan) {
+            bv = 0.0f;
+            bi = RSL_AM_NONE;
+            for (int i = lo + (int)tid; i < hi; i += 256) {
+                const float v = x[i] * scale;
+                if (!rsl_am_nan(v) && (li == RSL_AM_NONE || rsl_am_better(lv, li, v, (uint)i))
+                    && rsl_am_better(v, (uint)i, bv, bi)) {
+                    bv = v;
+                    bi = (uint)i;
+                }
+            }
+            rescan = false;
+        }
+        float rv = bv;
+        uint ri = bi;
+        rsl_am_reduce(rv, ri, sg, ln, tv, ti);
+        if (tid == 0) {
+            wv_s = rv;
+            wi_s = ri;
+            part[(int)g * K + r].v = rv;
+            part[(int)g * K + r].i = ri;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float wv = wv_s;
+        const uint wi = wi_s;
+        if (wi == RSL_AM_NONE) {
+            if (tid == 0) {
+                for (int q = r + 1; q < K; ++q) {
+                    part[(int)g * K + q].v = 0.0f;
+                    part[(int)g * K + q].i = RSL_AM_NONE;
+                }
+            }
+            return;
+        }
+        lv = wv;
+        li = wi;
+        rescan = (bi == wi);
+    }
+}
+// Pass 2: list p is thread p's (n_part <= 256); each round the best head wins and its list
+// moves on. Then thread 0 draws.
+kernel void rsl_mlxf_sample_final(device const RslAmPart *part [[buffer(0)]],
+                                  device uint *tok [[buffer(1)]],
+                                  constant int &n_part [[buffer(2)]],
+                                  constant int &K [[buffer(3)]],
+                                  constant RslTkArgs &a [[buffer(4)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint ln [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup uint ti[8];
+    threadgroup float cv[RSL_TK_MAX];
+    threadgroup uint ci[RSL_TK_MAX];
+    threadgroup float cw[RSL_TK_MAX];
+    threadgroup int nk_s;
+    int h = 0;
+    if (tid == 0) nk_s = K;
+    for (int r = 0; r < K; ++r) {
+        float bv = 0.0f;
+        uint bi = RSL_AM_NONE;
+        if ((int)tid < n_part && h < K) {
+            bv = part[(int)tid * K + h].v;
+            bi = part[(int)tid * K + h].i;
+        }
+        const uint mine = bi;
+        rsl_am_reduce(bv, bi, sg, ln, tv, ti);
+        if (tid == 0) {
+            cv[r] = bv;
+            ci[r] = bi;
+            if (bi == RSL_AM_NONE && nk_s == K) nk_s = r;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint wi = ci[r];
+        if (wi == RSL_AM_NONE) break;
+        if (mine == wi) ++h;
+    }
+    if (tid != 0) return;
+    int nk = nk_s;
+    uint pick = 0u;
+    if (nk > 0) {
+        // Weights relative to the largest: the host's exp(x * inv_temp - max) (its softmax's
+        // sum cancels in every cut and in the draw). A -inf logit weighs 0.
+        const float M = cv[0] * a.inv_temp;
+        for (int r = 0; r < nk; ++r) {
+            cw[r] = as_type<uint>(cv[r]) == 0xFF800000u ? 0.0f : exp(cv[r] * a.inv_temp - M);
+        }
+        // min-p: keep p >= min_p * p_max (the largest weighs 1).
+        if (a.min_p > 0.0f) {
+            int c = 1;
+            while (c < nk && cw[c] >= a.min_p) ++c;
+            nk = c;
+        }
+        // top-k: the candidates are the top-k.
+        nk = min(nk, a.top_k);
+        // top-p: the smallest prefix whose renormalized mass reaches top_p.
+        if (a.top_p > 0.0f && a.top_p < 1.0f) {
+            float S = 0.0f;
+            for (int r = 0; r < nk; ++r) S += cw[r];
+            float cum = 0.0f;
+            for (int r = 0; r < nk; ++r) {
+                cum += cw[r] / S;
+                if (cum >= a.top_p) {
+                    nk = r + 1;
+                    break;
+                }
+            }
+        }
+        // The draw walks the kept tokens in index order: sort them by index.
+        for (int r = 1; r < nk; ++r) {
+            const uint i0 = ci[r];
+            const float w0 = cw[r];
+            int q = r - 1;
+            while (q >= 0 && ci[q] > i0) {
+                ci[q + 1] = ci[q];
+                cw[q + 1] = cw[q];
+                --q;
+            }
+            ci[q + 1] = i0;
+            cw[q + 1] = w0;
+        }
+        float S2 = 0.0f;
+        for (int r = 0; r < nk; ++r) S2 += cw[r];
+        pick = ci[nk - 1];
+        float cum = 0.0f;
+        for (int r = 0; r < nk; ++r) {
+            cum += cw[r] / S2;
+            if (a.u < cum) {
+                pick = ci[r];
+                break;
+            }
+        }
+    }
+    tok[0] = pick;
+}
+
 template <int F>
 static inline void rsl_gemm_body(
     device const uchar *w, device const float *x, device float *out,

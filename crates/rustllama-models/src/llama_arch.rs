@@ -14326,9 +14326,25 @@ impl LlamaModel {
         let mut swa_ring_k = std::mem::take(&mut scratch.swa_ring_k);
         let mut swa_ring_v = std::mem::take(&mut scratch.swa_ring_v);
 
+        // The Metal decode chain can open with the token's embedding row gathered on the
+        // device (`accel::pipe_chain_embed` — and in a pipelined decode step, from the token
+        // the previous step picked on the device): the residual is then in the chain buffer.
+        let mut embed_on_mlx = false;
         match input {
             EmbedInput::Token(token_id) => {
-                k::embed_lookup_tensor(&self.weights.token_embd, &[token_id], &mut hidden, d);
+                let scale = cfg.embedding_scale.unwrap_or(1.0);
+                match crate::accel::pipe_chain_embed(
+                    &self.weights.token_embd,
+                    token_id,
+                    scale,
+                    d,
+                    cfg.vocab_size,
+                ) {
+                    crate::accel::ChainEmbed::Device => embed_on_mlx = true,
+                    crate::accel::ChainEmbed::Host(t) => {
+                        k::embed_lookup_tensor(&self.weights.token_embd, &[t], &mut hidden, d);
+                    }
+                }
             }
             EmbedInput::Embed(row) => {
                 // Pre-populated input row (vision splice path). Length
@@ -14340,7 +14356,9 @@ impl LlamaModel {
                 hidden.extend_from_slice(row);
             }
         }
-        self.scale_embed_rows(&mut hidden);
+        if !embed_on_mlx {
+            self.scale_embed_rows(&mut hidden);
+        }
 
         // Pre-computed RoPE inv_freq table is cached on the scratch
         // by `prepare` keyed on (head_dim, rope_theta) — invariant
@@ -14385,14 +14403,15 @@ impl LlamaModel {
         // stale. Only the pure-dense combined device path keeps it resident
         // across layers; a drain to host happens on a fallback to the host path
         // and once after the loop (before the final norm / LM head).
-        let mut hidden_dev_resident = false;
+        let mut hidden_dev_resident = embed_on_mlx;
         // ...and it is the SYCL decode block's chain that holds it: the layers it ran
         // were only submitted (no host sync), their K/V rows reach the host caches
         // with the residual when `sycl_decode_chain_drain` completes them.
         let mut hidden_on_sycl = false;
         // ...or the Metal decode block's chain (one open command buffer the layers were
-        // encoded into; `mlx_decode_chain_drain` commits it).
-        let mut hidden_on_mlx = false;
+        // encoded into; `mlx_decode_chain_drain` commits it) — from the embedding on, where
+        // the device gathered it.
+        let mut hidden_on_mlx = embed_on_mlx;
 
         // T2 (B1) — whole-decode-step CUDA graph: with all preconditions met and the
         // step verdict (or `RUSTLLAMA_DEV_STEP_GRAPH`) on, capture EVERY layer's
@@ -16378,23 +16397,40 @@ impl LlamaModel {
         // The Metal chain can take the output norm + LM head into its last command buffer
         // (`mlx_decode_chain_head`); `head_in_chain` = `logits_out` already written.
         let mut head_in_chain = false;
+        // A pipelined decode step (`crate::pipe_decode`) whose head, with the device pick of
+        // its token, was committed and left running: no logits on the host at all.
+        let mut head_piped = false;
         if hidden_dev_resident {
             if hidden_on_sycl {
                 // The SYCL chain: ONE host sync for the token's chained layers.
                 crate::accel::sycl_decode_chain_drain(Some(&mut hidden));
             } else if hidden_on_mlx {
-                // The Metal chain: ONE commit + wait for the token's chained layers.
-                match crate::accel::mlx_decode_chain_head(
+                let piped = crate::accel::pipe_chain_head(
                     &mut hidden,
                     &self.weights.output_norm,
                     cfg.rms_eps,
                     lm_head,
-                    &mut logits_out[..cfg.vocab_size],
-                ) {
-                    Some(done) => head_in_chain = done,
-                    None => {
-                        crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
-                    }
+                    cfg.vocab_size,
+                    cfg.logit_scale.unwrap_or(1.0),
+                    cfg.final_logit_softcapping.is_some_and(|c| c != 0.0),
+                );
+                match piped {
+                    Some(true) => head_piped = true,
+                    // Drained without a head: the host computes it below.
+                    Some(false) => {}
+                    // The Metal chain: ONE commit + wait for the token's chained layers.
+                    None => match crate::accel::mlx_decode_chain_head(
+                        &mut hidden,
+                        &self.weights.output_norm,
+                        cfg.rms_eps,
+                        lm_head,
+                        &mut logits_out[..cfg.vocab_size],
+                    ) {
+                        Some(done) => head_in_chain = done,
+                        None => {
+                            crate::accel::mlx_decode_chain_drain(Some(&mut hidden));
+                        }
+                    },
                 }
             } else {
                 crate::accel::fetch_resident_hidden_cuda_f32(&mut hidden, d, 0);
@@ -16414,6 +16450,7 @@ impl LlamaModel {
         // fallback to those two ops when the verdict is off/absent (or the
         // LM-head weight is not f32, the common quantized case).
         let rmsnorm_matvec_fused = !head_in_chain
+            && !head_piped
             && lm_head.dtype == Dtype::F32
             && self.weights.output_norm.len() >= d
             && crate::accel::try_rmsnorm_matvec_usm_f32(
@@ -16426,7 +16463,7 @@ impl LlamaModel {
                 cfg.vocab_size,
                 cfg.rms_eps,
             );
-        if !head_in_chain && !rmsnorm_matvec_fused {
+        if !head_in_chain && !head_piped && !rmsnorm_matvec_fused {
             // USM → host-pointer SYCL → CPU dispatch ladder.
             if !crate::accel::try_rmsnorm_usm_f32(
                 &hidden,
@@ -16450,7 +16487,9 @@ impl LlamaModel {
             }
             matvec_tensor_dispatch(lm_head, &final_norm, logits_out, cfg.vocab_size, d);
         }
-        self.finalize_logits(logits_out);
+        if !head_piped {
+            self.finalize_logits(logits_out);
+        }
         rustllama_kernels_cuda::phase_prof::host_lap(&mut hmark, 12);
         rustllama_kernels_cuda::phase_prof::host_lap(&mut hwall, 13);
 

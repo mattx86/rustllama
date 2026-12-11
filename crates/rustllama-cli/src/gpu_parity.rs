@@ -22641,6 +22641,812 @@ fn probe_moe_prefill_route_mlx() -> (&'static str, String) {
     )
 }
 
+/// The engine's greedy pick (`sampling::argmax`, `pipe_decode::argmax`) over `scale` x each
+/// logit: the largest, ties to the lower index, a NaN never taken; where nothing is above
+/// -inf, 0.
+fn host_argmax_scaled(x: &[f32], scale: f32) -> u32 {
+    let mut best = (0u32, f32::NEG_INFINITY);
+    for (i, &v) in x.iter().enumerate() {
+        let v = v * scale;
+        if v > best.1 {
+            best = (i as u32, v);
+        }
+    }
+    best.0
+}
+
+/// `pipe:kernels_mlx`: the pipelined decode's device ops (`rsl_mlx_pipe_*`) against the host.
+/// (1) The device embedding gather: for every fast format, rows of a ragged [300][1024] table
+/// gathered into an open decode chain and drained, vs the CPU reference row (each element
+/// the CPU kernel's dot of the row with a one-hot vector — its dequantized weight), times a
+/// scale. (2) The device argmax over host logits vs the host pick, exactly: ties inside and
+/// across its threadgroups, NaNs, -inf, +inf, a negative scale, sizes past one pass-1 group
+/// and past its partial cap. (3) Two CHAINED steps: step 1 gathers a host token's row, norms
+/// it, runs a head and picks into slot 0, committed and not waited; step 2 is encoded from
+/// slot 0 before step 1 is read. Each step's token must be the host pick over the logits the
+/// device left, and each step's logits must match the CPU head over the CPU norm of the row
+/// the step should have gathered (a wrong row would not).
+fn probe_pipe_kernels_mlx() -> (&'static str, String) {
+    const M: usize = 300;
+    const K: usize = 1024;
+    let started = Instant::now();
+    let Some(s) = mk::MlxStream::create(0) else {
+        return ("SKIP", "no Metal stream".to_string());
+    };
+    // (1) The gather.
+    let (mut n_fmt, mut n_rows, mut n_exact_rows, mut worst) = (0usize, 0usize, 0usize, 0f64);
+    let mut declined: Vec<&str> = Vec::new();
+    let ones = vec![1f32; K];
+    for (fi, &(fname, _)) in mk::FAST_FORMATS.iter().enumerate() {
+        let Some(layout) = layout_find(fname) else {
+            continue;
+        };
+        let cpu = cpu_matvec_for(fname);
+        let Some((w, _)) = coh_gen_finite(layout, cpu, M, K, &ones, 0x91BE + fi as u32) else {
+            continue;
+        };
+        let rb = w.len() / M;
+        let Some(buf) = mk::MlxDeviceBuffer::from_host(&s, &w) else {
+            return ("KERNEL_ERR", "Metal buffer allocation failed".to_string());
+        };
+        let code = mk::fast_block_code(fi);
+        let mut fmt_ok = true;
+        for (ti, &tok) in [0usize, 1, 157, M - 1].iter().enumerate() {
+            let scale = if ti % 2 == 0 { 1.0f32 } else { 1.7 };
+            // SAFETY: `buf` is a live device buffer of this stream ([M][K] in `code`).
+            let opened = unsafe {
+                mk::pipe_embed(
+                    &s,
+                    code,
+                    buf.as_ptr(),
+                    M,
+                    K,
+                    scale,
+                    2,
+                    Some(tok as u32),
+                    ti & 1,
+                )
+            };
+            if !opened {
+                fmt_ok = false;
+                break;
+            }
+            let mut got = vec![0f32; K];
+            // SAFETY: no other user of the stream; `got` is K wide.
+            if unsafe { mk::decode_block_drain(&s, Some(&mut got)) }.is_err() {
+                return ("KERNEL_ERR", format!("{fname}: the gather's chain failed"));
+            }
+            let row = &w[tok * rb..(tok + 1) * rb];
+            let mut want = vec![0f32; K];
+            let mut e = vec![0f32; K];
+            for j in 0..K {
+                e[j] = 1.0;
+                let mut o = [0f32; 1];
+                cpu(row, &e, &mut o, 1, K);
+                e[j] = 0.0;
+                want[j] = o[0] * scale;
+            }
+            let peak = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30) as f64;
+            let err = got
+                .iter()
+                .zip(&want)
+                .fold(0f64, |m, (a, b)| m.max((a - b).abs() as f64))
+                / peak;
+            worst = worst.max(err);
+            n_rows += 1;
+            n_exact_rows += usize::from(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            );
+            if !(err < 2e-6) {
+                return (
+                    "MISCOMPUTE",
+                    format!("gather {fname} row {tok} scale {scale}: max err {err:.2e} of the row's peak"),
+                );
+            }
+        }
+        if fmt_ok {
+            n_fmt += 1;
+        } else {
+            declined.push(fname);
+        }
+    }
+    if n_fmt == 0 {
+        return (
+            "SKIP",
+            "no device gather (the fast-kernel library is absent on this toolchain)".to_string(),
+        );
+    }
+
+    // (2) The argmax over host logits.
+    let mut rng = XorShift(0xA4A4);
+    let mut cases: Vec<(String, Vec<f32>, f32)> = Vec::new();
+    for &n in &[1usize, 37, 2048, 2049, 151_936, 262_144, 600_001] {
+        let x: Vec<f32> = (0..n).map(|_| rng.f32_pm(8.0)).collect();
+        cases.push((format!("random n={n}"), x, 1.0));
+    }
+    {
+        // Equal maxima inside one pass-1 group, across groups and at the ends.
+        let mut x: Vec<f32> = (0..151_936).map(|_| rng.f32_pm(1.0)).collect();
+        for &i in &[70_001usize, 5_000, 5_001, 151_935] {
+            x[i] = 9.0;
+        }
+        cases.push(("ties".to_string(), x, 1.0));
+        let mut x: Vec<f32> = (0..600_001).map(|_| rng.f32_pm(1.0)).collect();
+        for &i in &[599_999usize, 300_000, 2_047, 2_048] {
+            x[i] = 3.5;
+        }
+        cases.push(("ties past the partial cap".to_string(), x, 1.0));
+    }
+    {
+        let mut x: Vec<f32> = (0..4_100).map(|_| rng.f32_pm(1.0)).collect();
+        x[0] = f32::NAN;
+        x[17] = f32::NAN;
+        x[2_500] = 4.0;
+        x[4_099] = f32::NAN;
+        cases.push(("NaN".to_string(), x, 1.0));
+        cases.push(("all -inf".to_string(), vec![f32::NEG_INFINITY; 5_000], 1.0));
+        let mut x = vec![f32::NEG_INFINITY; 5_000];
+        x[4_321] = -1.0e30;
+        cases.push(("-inf but one".to_string(), x, 1.0));
+        let mut x = vec![f32::NAN; 3_000];
+        x[2_999] = f32::NEG_INFINITY;
+        cases.push(("NaN and -inf".to_string(), x, 1.0));
+        let mut x: Vec<f32> = (0..9_000).map(|_| rng.f32_pm(1.0)).collect();
+        x[6_000] = f32::INFINITY;
+        x[3_000] = f32::INFINITY;
+        cases.push(("+inf twice".to_string(), x, 1.0));
+        let x: Vec<f32> = (0..9_000).map(|_| rng.f32_pm(1.0)).collect();
+        cases.push(("scale -0.5".to_string(), x, -0.5));
+    }
+    for (what, x, scale) in &cases {
+        let want = host_argmax_scaled(x, *scale);
+        match mk::pipe_argmax(&s, x, *scale) {
+            None => return ("KERNEL_ERR", format!("argmax {what}: did not run")),
+            Some(got) if got != want => {
+                return (
+                    "MISCOMPUTE",
+                    format!("argmax {what}: device {got} vs host {want}"),
+                )
+            }
+            Some(_) => {}
+        }
+    }
+
+    // (3) Two chained steps: gather -> norm -> head -> argmax, the second from the first's
+    // device pick.
+    const V: usize = 4_100;
+    const EPS: f32 = 1e-6;
+    let emb_fmt = "q4_k";
+    let emb_fi = mk::FAST_FORMATS
+        .iter()
+        .position(|&(n, _)| n == emb_fmt)
+        .unwrap_or(0);
+    let emb_layout = layout_of(emb_fmt);
+    let emb_cpu = cpu_matvec_for(emb_fmt);
+    let Some((emb, _)) = coh_gen_finite(emb_layout, emb_cpu, V, K, &ones, 0xE3B) else {
+        return ("SKIP", "no finite embedding table".to_string());
+    };
+    let emb_rb = emb.len() / V;
+    let norm_w: Vec<f32> = (0..K).map(|_| 0.5 + rng.f32_pm(0.4).abs()).collect();
+    let Some(emb_buf) = mk::MlxDeviceBuffer::from_host(&s, &emb) else {
+        return ("KERNEL_ERR", "Metal buffer allocation failed".to_string());
+    };
+    let cpu_row = |tok: usize| -> Vec<f32> {
+        let row = &emb[tok * emb_rb..(tok + 1) * emb_rb];
+        let mut out = vec![0f32; K];
+        let mut e = vec![0f32; K];
+        for j in 0..K {
+            e[j] = 1.0;
+            let mut o = [0f32; 1];
+            emb_cpu(row, &e, &mut o, 1, K);
+            e[j] = 0.0;
+            out[j] = o[0];
+        }
+        out
+    };
+    let (mut chain_cos, mut chain_steps, mut pen_steps) = (1f64, 0usize, 0usize);
+    for &(head_fmt, logit_scale) in &[("q6_k", 1.0f32), ("q8_0", 0.75), ("ma4", 1.0)] {
+        let Some(hfi) = mk::FAST_FORMATS.iter().position(|&(n, _)| n == head_fmt) else {
+            continue;
+        };
+        let head_layout = layout_of(head_fmt);
+        let head_cpu = cpu_matvec_for(head_fmt);
+        let Some((head, _)) = coh_gen_finite(head_layout, head_cpu, V, K, &ones, 0x4EAD) else {
+            continue;
+        };
+        let Some(head_buf) = mk::MlxDeviceBuffer::from_host(&s, &head) else {
+            return ("KERNEL_ERR", "Metal buffer allocation failed".to_string());
+        };
+        let cpu_logits = |tok: usize| -> Vec<f32> {
+            let x = cpu_row(tok);
+            let ms = x.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / K as f64;
+            let r = (1.0 / (ms + EPS as f64).sqrt()) as f32;
+            let xn: Vec<f32> = x.iter().zip(&norm_w).map(|(a, w)| a * r * w).collect();
+            let mut l = vec![0f32; V];
+            head_cpu(&head, &xn, &mut l, V, K);
+            l
+        };
+        let t0 = 1_234u32;
+        let mut hid = vec![0f32; K];
+        // Step 1 (handle 0): the host token into slot 2, the pick into slot 0.
+        // SAFETY: live device buffers of this stream; `hid` / `norm_w` are K wide.
+        let r1 = unsafe {
+            if !mk::pipe_embed(
+                &s,
+                mk::fast_block_code(emb_fi),
+                emb_buf.as_ptr(),
+                V,
+                K,
+                1.0,
+                2,
+                Some(t0),
+                0,
+            ) {
+                return (
+                    "KERNEL_ERR",
+                    "chained step 1: the gather declined".to_string(),
+                );
+            }
+            mk::pipe_head(
+                &s,
+                &mut hid,
+                &norm_w,
+                EPS,
+                mk::fast_block_code(hfi),
+                head_buf.as_ptr(),
+                V,
+                logit_scale,
+                0,
+                0,
+                None,
+            )
+        };
+        match r1 {
+            Ok(mk::PipeHead::Submitted) => {}
+            Ok(mk::PipeHead::NotTaken) => {
+                // No head kernel for this format: the chain is still open.
+                // SAFETY: no other user of the stream.
+                let _ = unsafe { mk::decode_block_drain(&s, None) };
+                continue;
+            }
+            other => {
+                return (
+                    "KERNEL_ERR",
+                    format!("chained step 1 ({head_fmt} head): {other:?}"),
+                );
+            }
+        }
+        // Step 2 (handle 1), encoded while step 1 runs: its input is slot 0.
+        // SAFETY: as above.
+        let r2 = unsafe {
+            if !mk::pipe_embed(
+                &s,
+                mk::fast_block_code(emb_fi),
+                emb_buf.as_ptr(),
+                V,
+                K,
+                1.0,
+                0,
+                None,
+                1,
+            ) {
+                let _ = mk::pipe_wait(&s, 0, None);
+                return (
+                    "KERNEL_ERR",
+                    "chained step 2: the gather declined".to_string(),
+                );
+            }
+            mk::pipe_head(
+                &s,
+                &mut hid,
+                &norm_w,
+                EPS,
+                mk::fast_block_code(hfi),
+                head_buf.as_ptr(),
+                V,
+                logit_scale,
+                1,
+                1,
+                None,
+            )
+        };
+        if !matches!(r2, Ok(mk::PipeHead::Submitted)) {
+            let _ = mk::pipe_wait(&s, 0, None);
+            // SAFETY: no other user of the stream.
+            let _ = unsafe { mk::decode_block_drain(&s, None) };
+            return (
+                "KERNEL_ERR",
+                format!("chained step 2 ({head_fmt} head): {r2:?}"),
+            );
+        }
+        let (Ok(tok1), Ok(tok2)) = (mk::pipe_wait(&s, 0, Some(0)), mk::pipe_wait(&s, 1, Some(1)))
+        else {
+            return (
+                "KERNEL_ERR",
+                format!("chained steps ({head_fmt} head): GPU error"),
+            );
+        };
+        let mut l1 = vec![0f32; V];
+        let mut l2 = vec![0f32; V];
+        if !mk::pipe_logits(&s, 0, K, &mut l1) || !mk::pipe_logits(&s, 1, K, &mut l2) {
+            return (
+                "KERNEL_ERR",
+                format!("chained steps ({head_fmt} head): no logits"),
+            );
+        }
+        let (p1, p2) = (
+            host_argmax_scaled(&l1, logit_scale),
+            host_argmax_scaled(&l2, logit_scale),
+        );
+        if tok1 != p1 || tok2 != p2 {
+            return (
+                "MISCOMPUTE",
+                format!(
+                    "chained steps ({head_fmt} head): device picks {tok1} / {tok2} vs the host's \
+                     over the device logits {p1} / {p2}"
+                ),
+            );
+        }
+        let (c1, _) = compare(&l1, &cpu_logits(t0 as usize));
+        let (c2, _) = compare(&l2, &cpu_logits(tok1 as usize));
+        chain_cos = chain_cos.min(c1).min(c2);
+        chain_steps += 2;
+        if !(c1 > 0.9999 && c2 > 0.9999) {
+            return (
+                "MISCOMPUTE",
+                format!(
+                    "chained steps ({head_fmt} head): logits cos {c1:.6} / {c2:.6} vs the CPU \
+                     head over rows {t0} / {tok1}"
+                ),
+            );
+        }
+        // (4) A PENALIZED pick over step 2's input again (slot 0 still holds tok1): the host
+        // reads step 2's logits bit for bit (the entries the penalty overwrote are put back),
+        // and the token is the argmax after a presence penalty on step 2's pick (the host
+        // window) and on tok1 (read by the device from slot 0).
+        let mut pa = mk::PipeSampleArgs::draw(0.0, 1.0, 1.0, 0.0, 1);
+        pa.pres = 1.0e4;
+        pa.win[0] = p2;
+        pa.pen_n = 1;
+        pa.in_slot = 0;
+        // SAFETY: as above.
+        let r3 = unsafe {
+            if !mk::pipe_embed(
+                &s,
+                mk::fast_block_code(emb_fi),
+                emb_buf.as_ptr(),
+                V,
+                K,
+                1.0,
+                0,
+                None,
+                0,
+            ) {
+                return (
+                    "KERNEL_ERR",
+                    "penalized step: the gather declined".to_string(),
+                );
+            }
+            mk::pipe_head(
+                &s,
+                &mut hid,
+                &norm_w,
+                EPS,
+                mk::fast_block_code(hfi),
+                head_buf.as_ptr(),
+                V,
+                logit_scale,
+                1,
+                2,
+                Some(&pa),
+            )
+        };
+        match r3 {
+            Ok(mk::PipeHead::Submitted) => {
+                let Ok(tok3) = mk::pipe_wait(&s, 2, Some(1)) else {
+                    return (
+                        "KERNEL_ERR",
+                        format!("penalized step ({head_fmt} head): GPU error"),
+                    );
+                };
+                let mut l3 = vec![0f32; V];
+                if !mk::pipe_logits(&s, 2, K, &mut l3) {
+                    return (
+                        "KERNEL_ERR",
+                        format!("penalized step ({head_fmt} head): no logits"),
+                    );
+                }
+                if l3.iter().zip(&l2).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                    return (
+                        "MISCOMPUTE",
+                        format!(
+                            "penalized step ({head_fmt} head): the logits read back are not the \
+                             head's (the penalized entries were not put back)"
+                        ),
+                    );
+                }
+                let mut lp: Vec<f32> = l2.iter().map(|v| v * logit_scale).collect();
+                for t in [p2, tok1] {
+                    lp[t as usize] -= 1.0e4;
+                }
+                let want = host_argmax_scaled(&lp, 1.0);
+                if tok3 != want {
+                    return (
+                        "MISCOMPUTE",
+                        format!(
+                            "penalized step ({head_fmt} head): device {tok3} vs host {want} (the \
+                             argmax after a presence penalty on {p2} and slot 0's {tok1})"
+                        ),
+                    );
+                }
+                pen_steps += 1;
+            }
+            Ok(mk::PipeHead::NotTaken) => {
+                // No device draw on this toolchain (`pipe:sample_mlx` SKIPs too).
+                // SAFETY: no other user of the stream.
+                let _ = unsafe { mk::decode_block_drain(&s, None) };
+            }
+            other => {
+                return (
+                    "KERNEL_ERR",
+                    format!("penalized step ({head_fmt} head): {other:?}"),
+                );
+            }
+        }
+    }
+    if chain_steps == 0 {
+        return ("SKIP", "no head format for the chained steps".to_string());
+    }
+    (
+        "OK",
+        format!(
+            "gather: {n_fmt} formats, {n_rows} rows, {n_exact_rows} bit-exact, worst {worst:.1e} \
+             of the row peak{}; argmax: {} cases exact (ties, NaN, -inf, +inf, scale < 0, \
+             up to 600001 logits); chained steps: {chain_steps}, picks = host's over the \
+             device logits, logits cos >= {chain_cos:.6} vs the CPU head (q6_k / q8_0 / ma4); \
+             penalized steps: {pen_steps}, logits read back bit-exact, picks = host's ms={}",
+            if declined.is_empty() {
+                String::new()
+            } else {
+                format!(" (declined: {})", declined.join(" "))
+            },
+            cases.len(),
+            started.elapsed().as_millis()
+        ),
+    )
+}
+
+/// Whether a draw over `l` (finalized logits, penalties applied) sits near one of its
+/// boundaries, in f64: a top-k tie, a min-p or top-p cut, or the uniform at a step of the
+/// index-order walk — where float rounding (the engine's softmax, the device's exp) may part
+/// the device's pick from the engine's.
+fn draw_near_boundary(l: &[f32], a: &rustllama_models::pipe_decode::SampleArgs) -> bool {
+    const TOL: f64 = 1e-4;
+    let mut idx: Vec<usize> = (0..l.len()).filter(|&i| !l[i].is_nan()).collect();
+    idx.sort_by(|&x, &y| l[y].total_cmp(&l[x]).then(x.cmp(&y)));
+    if idx.is_empty() {
+        return false;
+    }
+    let k = (a.top_k.clamp(1, 64) as usize).min(idx.len());
+    if idx.len() > k {
+        let (v0, v1) = (l[idx[k - 1]] as f64, l[idx[k]] as f64);
+        if (v0 - v1).abs() <= 1e-5 * v0.abs().max(1.0) {
+            return true;
+        }
+    }
+    let cand = &idx[..k];
+    let it = a.inv_temp as f64;
+    let m = l[cand[0]] as f64 * it;
+    let w: Vec<f64> = cand
+        .iter()
+        .map(|&i| {
+            if l[i] == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (l[i] as f64 * it - m).exp()
+            }
+        })
+        .collect();
+    let mut nk = w.len();
+    if a.min_p > 0.0 {
+        if w.iter().any(|&x| (x - a.min_p as f64).abs() < TOL) {
+            return true;
+        }
+        let mut c = 1;
+        while c < nk && w[c] >= a.min_p as f64 {
+            c += 1;
+        }
+        nk = c;
+    }
+    if a.top_p > 0.0 && a.top_p < 1.0 {
+        let s: f64 = w[..nk].iter().sum();
+        let mut cum = 0.0;
+        for r in 0..nk {
+            cum += w[r] / s;
+            if (cum - a.top_p as f64).abs() < TOL {
+                return true;
+            }
+            if cum >= a.top_p as f64 {
+                nk = r + 1;
+                break;
+            }
+        }
+    }
+    let mut kept: Vec<(usize, f64)> = cand[..nk]
+        .iter()
+        .copied()
+        .zip(w[..nk].iter().copied())
+        .collect();
+    kept.sort_by_key(|x| x.0);
+    let s2: f64 = kept.iter().map(|x| x.1).sum();
+    let mut cum = 0.0;
+    for &(_, x) in &kept {
+        cum += x / s2;
+        if (cum - a.u as f64).abs() < TOL {
+            return true;
+        }
+    }
+    false
+}
+
+/// `pipe:sample_mlx`: the VERIFIED pipelined decode's device draw (`rsl_mlx_pipe_sample`:
+/// the penalties, then the top-k, temperature softmax, min-p, top-p and the walk of the
+/// host's uniform) against the ENGINE's sampler (`rustllama_engine::sampling::Sampler`, each
+/// case a fresh one: its look-ahead uniform is the device's) and the host reference
+/// (`pipe_decode::sample_ref_pen`), over random logits (up to 262144, scale 1 and 0.75),
+/// temperatures 0 (the argmax after penalties) to 1.5, top-k 1..64, top-p, min-p, and
+/// repetition / frequency / presence penalties over windows of up to 64 tokens (biased to
+/// the top logits so they bite). The engine re-picks every token, so a disagreement costs a
+/// redrawn step, not a wrong token: on at least 98% of the draws the device must agree with
+/// the engine, and every disagreement must be a near-boundary case. Then the penalty on a
+/// token still on the device (`in_slot`): the argmax after a presence penalty on slot 0's
+/// token must skip it.
+fn probe_pipe_sample_mlx() -> (&'static str, String) {
+    use rustllama_models::pipe_decode::{self as pd, PenArgs, SampleArgs};
+    let started = Instant::now();
+    let Some(s) = mk::MlxStream::create(0) else {
+        return ("SKIP", "no Metal stream".to_string());
+    };
+    let mut rng = XorShift(0x5A3D);
+    let temps = [0.0f32, 0.3, 0.7, 1.0, 1.5];
+    let top_ks = [1u32, 5, 20, 40, 64];
+    let top_ps = [1.0f32, 0.95, 0.8, 0.5];
+    let min_ps = [0.0f32, 0.05, 0.1];
+    let pens: [(f32, f32, f32); 5] = [
+        (1.0, 0.0, 0.0),
+        (1.1, 0.0, 0.0),
+        (1.0, 0.0, 1.0),
+        (1.0, 0.5, 0.0),
+        (1.3, 0.25, 0.5),
+    ];
+    let sizes = [1_000usize, 32_000, 151_936, 262_144];
+    let (mut n, mut agree_eng, mut agree_ref, mut ref_eng, mut near) = (0usize, 0, 0, 0, 0);
+    for case in 0..240usize {
+        let nv = sizes[case % sizes.len()];
+        let sigma = [1.0f32, 3.0, 6.0][(rng.next() % 3) as usize];
+        let scale = if case % 7 == 3 { 0.75f32 } else { 1.0 };
+        let mut x: Vec<f32> = (0..nv).map(|_| rng.f32_pm(sigma)).collect();
+        // A few clear leaders, as a model's logits have.
+        for _ in 0..(rng.next() % 6) {
+            let i = (rng.next() as usize) % nv;
+            x[i] += sigma * (2.0 + (rng.next() % 4) as f32);
+        }
+        let temp = temps[(rng.next() as usize) % temps.len()];
+        let top_k = top_ks[(rng.next() as usize) % top_ks.len()];
+        let top_p = top_ps[(rng.next() as usize) % top_ps.len()];
+        let min_p = min_ps[(rng.next() as usize) % min_ps.len()];
+        let (rp, fp, pp) = pens[(rng.next() as usize) % pens.len()];
+        let fin: Vec<f32> = x.iter().map(|v| v * scale).collect();
+        let mut order: Vec<usize> = (0..nv).collect();
+        order.select_nth_unstable_by(7, |&a, &b| fin[b].total_cmp(&fin[a]));
+        let top: Vec<u32> = order[..8].iter().map(|&i| i as u32).collect();
+        let wlen = (rng.next() % 65) as usize;
+        let w: Vec<u32> = (0..wlen)
+            .map(|_| {
+                if rng.next() % 3 == 0 {
+                    top[(rng.next() % 8) as usize]
+                } else {
+                    rng.next() % nv as u32
+                }
+            })
+            .collect();
+        let params = rustllama_engine::SamplingParams {
+            temperature: temp,
+            top_k,
+            top_p,
+            min_p,
+            typical_p: 1.0,
+            repeat_penalty: rp,
+            frequency_penalty: fp,
+            presence_penalty: pp,
+            seed: 1 + case as u64,
+            max_tokens: 1,
+            stop: Vec::new(),
+            ..rustllama_engine::SamplingParams::default()
+        };
+        let mut sampler = rustllama_engine::sampling::Sampler::new(params);
+        let Some(d) = sampler.pipe_draw() else {
+            return (
+                "KERNEL_ERR",
+                format!("case {case}: the engine's sampler takes no pipelined draw"),
+            );
+        };
+        let (before, input) = match w.split_last() {
+            Some((&last, b)) => (b, Some(last)),
+            None => (&w[..], None),
+        };
+        let pen = d
+            .penalized()
+            .then(|| PenArgs::new(d.repeat, d.frequency, d.presence, before));
+        let a = if d.inv_temp > 0.0 {
+            SampleArgs {
+                u: sampler.rng_lookahead().next_f32(),
+                inv_temp: d.inv_temp,
+                top_k: d.top_k,
+                top_p: d.top_p,
+                min_p: d.min_p,
+                pen,
+            }
+        } else {
+            SampleArgs {
+                u: 0.0,
+                inv_temp: 1.0,
+                top_k: 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                pen,
+            }
+        };
+        // The device's arguments as the accel hook builds them (the input token appended).
+        let mut da = mk::PipeSampleArgs::draw(a.u, a.inv_temp, a.top_p, a.min_p, a.top_k as i32);
+        if let Some(p) = a.pen {
+            let k = p.n as usize;
+            da.win[..k].copy_from_slice(&p.win[..k]);
+            da.pen_n = k as i32;
+            da.repeat = p.repeat;
+            da.freq = p.frequency;
+            da.pres = p.presence;
+            if let Some(t) = input {
+                da.win[k] = t;
+                da.pen_n += 1;
+            }
+        }
+        let Some(dev) = mk::pipe_sample(&s, &x, scale, &da) else {
+            if case == 0 {
+                return (
+                    "SKIP",
+                    "no device draw (the fast-kernel library is absent on this toolchain)"
+                        .to_string(),
+                );
+            }
+            return (
+                "KERNEL_ERR",
+                format!("case {case}: the device draw did not run"),
+            );
+        };
+        let rf = pd::sample_ref_pen(&fin, &a, input);
+        let mut lf = fin.clone();
+        let eng = sampler.sample(&mut lf, &w);
+        n += 1;
+        agree_eng += usize::from(dev == eng);
+        agree_ref += usize::from(dev == rf);
+        ref_eng += usize::from(rf == eng);
+        if dev != eng {
+            let mut lp = fin.clone();
+            if let Some(p) = &a.pen {
+                pd::apply_penalties_ref(&mut lp, &w, p);
+            }
+            if draw_near_boundary(&lp, &a) {
+                near += 1;
+            } else {
+                return (
+                    "MISCOMPUTE",
+                    format!(
+                        "case {case} (n={nv}, T={temp}, top_k={top_k}, top_p={top_p}, \
+                         min_p={min_p}, penalties {rp}/{fp}/{pp} over {wlen}, scale {scale}): \
+                         device {dev} vs the engine's {eng} (host ref {rf}), not near a boundary"
+                    ),
+                );
+            }
+        }
+    }
+    if agree_eng * 100 < n * 98 {
+        return (
+            "MISCOMPUTE",
+            format!("the device agreed with the engine's sampler on {agree_eng} of {n} draws"),
+        );
+    }
+
+    // The penalty on a token still on the device: slot 0 is written by a gather that opens a
+    // chain (then drained), and the argmax after a presence penalty on it (and on the host
+    // window's token) must skip both.
+    const M: usize = 300;
+    const K: usize = 1024;
+    let fmt = "q8_0";
+    let Some(fi) = mk::FAST_FORMATS.iter().position(|&(nm, _)| nm == fmt) else {
+        return ("SKIP", "no q8_0 fast format".to_string());
+    };
+    let ones = vec![1f32; K];
+    let Some((tab, _)) = coh_gen_finite(layout_of(fmt), cpu_matvec_for(fmt), M, K, &ones, 0x51)
+    else {
+        return ("SKIP", "no finite table".to_string());
+    };
+    let Some(tab_buf) = mk::MlxDeviceBuffer::from_host(&s, &tab) else {
+        return ("KERNEL_ERR", "Metal buffer allocation failed".to_string());
+    };
+    let x: Vec<f32> = (0..M).map(|_| rng.f32_pm(4.0)).collect();
+    let mut sorted: Vec<usize> = (0..M).collect();
+    sorted.sort_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
+    let (t0, t1, t2) = (sorted[0] as u32, sorted[1] as u32, sorted[2] as u32);
+    let mut slot_checks = 0usize;
+    for (host_win, want) in [(None, t1), (Some(t1), t2)] {
+        // SAFETY: `tab_buf` is a live device buffer of this stream ([M][K] q8_0).
+        let opened = unsafe {
+            mk::pipe_embed(
+                &s,
+                mk::fast_block_code(fi),
+                tab_buf.as_ptr(),
+                M,
+                K,
+                1.0,
+                0,
+                Some(t0),
+                0,
+            )
+        };
+        if !opened {
+            return (
+                "KERNEL_ERR",
+                "in-slot check: the gather declined".to_string(),
+            );
+        }
+        // SAFETY: no other user of the stream.
+        if unsafe { mk::decode_block_drain(&s, None) }.is_err() {
+            return (
+                "KERNEL_ERR",
+                "in-slot check: the gather's chain failed".to_string(),
+            );
+        }
+        let mut da = mk::PipeSampleArgs::draw(0.0, 1.0, 1.0, 0.0, 1);
+        da.pres = 1.0e4;
+        da.in_slot = 0;
+        if let Some(t) = host_win {
+            da.win[0] = t;
+            da.pen_n = 1;
+        }
+        match mk::pipe_sample(&s, &x, 1.0, &da) {
+            Some(got) if got == want => slot_checks += 1,
+            Some(got) => {
+                return (
+                    "MISCOMPUTE",
+                    format!(
+                        "in-slot penalty: device {got} vs {want} (slot 0 holds {t0}, the host \
+                         window {host_win:?})"
+                    ),
+                )
+            }
+            None => {
+                return (
+                    "KERNEL_ERR",
+                    "in-slot check: the device draw did not run".to_string(),
+                )
+            }
+        }
+    }
+    (
+        "OK",
+        format!(
+            "{n} draws (T 0..1.5, top-k 1..64, top-p, min-p, penalties, n up to 262144): device \
+             = engine sampler on {agree_eng}, = host ref on {agree_ref} (host ref = engine on \
+             {ref_eng}), {near} near-boundary disagreements; in-slot penalty {slot_checks}/2 \
+             ms={}",
+            started.elapsed().as_millis()
+        ),
+    )
+}
+
 pub fn run_metal_parity() -> anyhow::Result<()> {
     println!("Metal (MLX) kernel parity harness (Apple GPU backend, in-process)");
     let n_dev = mk::device_count();
@@ -25744,6 +26550,24 @@ pub fn run_metal_parity() -> anyhow::Result<()> {
     {
         let name = rustllama_tuner::VERDICT_MOE_DEV_PREFILL_ROUTE_MLX;
         let (key, detail) = probe_moe_prefill_route_mlx();
+        cu_emit(name, key, &detail);
+        *counts.entry(key).or_default() += 1;
+    }
+
+    // `pipe:kernels_mlx`: the pipelined decode's device embedding gather and argmax, and two
+    // chained steps.
+    {
+        let name = rustllama_tuner::VERDICT_PIPE_KERNELS_MLX;
+        let (key, detail) = probe_pipe_kernels_mlx();
+        cu_emit(name, key, &detail);
+        *counts.entry(key).or_default() += 1;
+    }
+
+    // `pipe:sample_mlx`: the verified pipelined decode's device draw (penalties, top-k,
+    // temperature, min-p, top-p, the uniform's walk) against the engine's own sampler.
+    {
+        let name = rustllama_tuner::VERDICT_PIPE_SAMPLE_MLX;
+        let (key, detail) = probe_pipe_sample_mlx();
         cu_emit(name, key, &detail);
         *counts.entry(key).or_default() += 1;
     }

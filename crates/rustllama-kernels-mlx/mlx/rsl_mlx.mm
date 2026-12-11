@@ -183,6 +183,22 @@ struct rsl_mlx_stream {
     id<MTLBuffer> moe_in_buf;  // strong
     size_t moe_in_off;
     NSMutableArray *moe_slabs;  // strong; id<MTLBuffer>
+    // The PIPELINED decode (rsl_mlx_pipe_*): the token slots (u32; 0 / 1 the ring the steps'
+    // device argmax writes, 2 the host's), the argmax partials, each step's head buffer (by the
+    // step's parity: norm weights | normed row | logits), the slab bank the chain's blocks take
+    // (`slab_base`: 0, or kPipeBank for an odd step — a step's slabs are written by the host
+    // while the step before it still runs on the GPU), and the command buffers of each step
+    // committed and not yet waited (by handle).
+    id<MTLBuffer> pipe_tok;      // strong
+    id<MTLBuffer> pipe_part;     // strong
+    id<MTLBuffer> pipe_kpart;    // strong; the sampled pick's partial top-K lists
+    id<MTLBuffer> pipe_head[2];  // strong
+    // The raw logits a penalized pick overwrote, per head buffer (64 x {u32 id, f32}), and
+    // whether head buffer i's step was penalized (rsl_mlx_pipe_logits puts them back).
+    id<MTLBuffer> pipe_pen_save;  // strong
+    bool pipe_pen[2];
+    int slab_base;
+    NSMutableArray *pipe_steps[4];  // strong; id<MTLCommandBuffer>
 };
 #endif
 
@@ -3300,7 +3316,7 @@ extern "C" int rsl_mlx_decode_attn_block_f32(
         const size_t off_pan    = r4(off_part + mlx_fd_part_elems(n_heads, head_dim));
         const size_t off_pfn    = off_pan    + (post_attn_norm ? r4((size_t)d_model) : 0);
         const size_t slab_elems = off_pfn    + (post_ffn_norm ? (size_t)d_model : 0);
-        id<MTLBuffer> slab = mlx_block_slab(s, chain_in ? s->chain_n : 0,
+        id<MTLBuffer> slab = mlx_block_slab(s, s->slab_base + (chain_in ? s->chain_n : 0),
                                             (NSUInteger)(slab_elems * sizeof(float)));
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
         float *sb = (float *)[slab contents];
@@ -3917,6 +3933,90 @@ extern "C" int rsl_mlx_decode_block_drain(rsl_mlx_stream *s, float *hidden, int 
 #endif
 }
 
+#if RSL_MLX_HAVE_METAL
+// Whether the output norm + LM head can be encoded into a chain (mlx_enc_norm_head): checked
+// up front, so the tail never fails half-encoded — mlx_enc_mm declines only for a format / K
+// / base pipeline it lacks.
+static bool mlx_head_ok(id<MTLDevice> dev, int code, int d_model) {
+    int align = 0;
+    NSString *base = mlx_block_matvec_kernel(code, &align);
+    if (base == nil || align <= 0 || (d_model % align) != 0 || mlx_pipeline(dev, base) == nil) {
+        return false;
+    }
+    const bool v4 = (d_model % 4) == 0;
+    return mlx_pipeline(dev, v4 ? @"rsl_mlx_rmsnorm_v4_f32_kernel" : @"rsl_mlx_rmsnorm_f32_kernel") != nil
+           && (v4 ? mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel") != nil
+                  : mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel") != nil);
+}
+// A head buffer `hb` laid out [norm weights | normed row | logits], each 16-byte aligned:
+// the byte offsets of the normed row and the logits.
+static size_t mlx_head_off_n(int d_model) {
+    return ((size_t)d_model * sizeof(float) + 15) / 16 * 16;
+}
+static size_t mlx_head_off_l(int d_model) { return 2 * mlx_head_off_n(d_model); }
+// The model's output RMSNorm of the chain's residual — the last layer's pending FFN output
+// added by the norm's own launch — and the LM head (block format `code`, buffer `bw` at
+// `ow`) into `hb`'s logits, encoded into `enc` (mlx_head_ok checked first).
+static bool mlx_enc_norm_head(rsl_mlx_stream *s, id<MTLComputeCommandEncoder> enc,
+                              id<MTLDevice> dev, id<MTLBuffer> hb, int d_model, float eps,
+                              int code, id<MTLBuffer> bw, size_t ow, int vocab) {
+    const bool v4 = (d_model % 4) == 0;
+    id<MTLComputePipelineState> pso_norm =
+        mlx_pipeline(dev, v4 ? @"rsl_mlx_rmsnorm_v4_f32_kernel" : @"rsl_mlx_rmsnorm_f32_kernel");
+    id<MTLComputePipelineState> pso_add4 =
+        v4 ? mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel") : nil;
+    if (pso_norm == nil || (v4 && pso_add4 == nil)) return false;
+    const size_t off_w = 0, off_n = mlx_head_off_n(d_model), off_l = mlx_head_off_l(d_model);
+    const int dm = d_model;
+    const float e = eps;
+    NSUInteger tpg = 32;
+    if (v4) {
+        NSUInteger t = ((NSUInteger)(d_model / 4) + 31) / 32 * 32;
+        NSUInteger cap = pso_norm.maxTotalThreadsPerThreadgroup / 32 * 32;
+        if (pso_add4.maxTotalThreadsPerThreadgroup / 32 * 32 < cap) {
+            cap = pso_add4.maxTotalThreadsPerThreadgroup / 32 * 32;
+        }
+        if (cap > 1024) cap = 1024;
+        tpg = t < 32 ? 32 : t > cap ? cap : t;
+    }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (v4 && s->chain_pend != nil) {
+        // The last layer's pending FFN output added by the norm's own launch.
+        [enc setComputePipelineState:pso_add4];
+        [enc setBuffer:s->chain_hid offset:0 atIndex:0];
+        [enc setBuffer:s->chain_pend offset:s->chain_pend_off atIndex:1];
+        [enc setBuffer:hb offset:off_w atIndex:2];
+        [enc setBuffer:hb offset:off_n atIndex:3];
+        [enc setBytes:&dm length:sizeof(int) atIndex:4];
+        [enc setBytes:&e length:sizeof(float) atIndex:5];
+        s->chain_pend = nil;
+    } else {
+        if (s->chain_pend != nil) {
+            mlx_apply_pending_add(s, enc);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        [enc setComputePipelineState:pso_norm];
+        [enc setBuffer:s->chain_hid offset:0 atIndex:0];
+        [enc setBuffer:hb offset:off_w atIndex:1];
+        [enc setBuffer:hb offset:off_n atIndex:2];
+        [enc setBytes:&dm length:sizeof(int) atIndex:3];
+        [enc setBytes:&e length:sizeof(float) atIndex:4];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return mlx_enc_mm(enc, dev, code, bw, ow, hb, off_n, hb, off_l, vocab, d_model, 1);
+}
+// A head buffer of `d_model` / `vocab`, grown as needed (nil on allocation failure).
+static id<MTLBuffer> mlx_head_buf(id<MTLDevice> dev, id<MTLBuffer> __strong *slot, int d_model,
+                                  int vocab) {
+    const size_t need = mlx_head_off_l(d_model) + (size_t)vocab * sizeof(float);
+    if (*slot == nil || (*slot).length < need) {
+        *slot = [dev newBufferWithLength:need options:MTLResourceStorageModeShared];
+    }
+    return *slot;
+}
+#endif
+
 // Finish the token's decode chain WITH the model's output RMSNorm and LM head encoded into
 // its last command buffer: the head's GPU time starts as the last layer ends, with no
 // buffer of its own, no host norm and no second commit + wait. `norm_w` [d_model] the
@@ -3941,86 +4041,461 @@ extern "C" int rsl_mlx_decode_chain_head(rsl_mlx_stream *s, float *hidden, int d
         return 0;
     }
     id<MTLDevice> dev = s->device;
-    // Everything the tail encodes is checked here, so it never fails half-encoded:
-    // mlx_enc_mm declines only for a format / K / base pipeline it lacks.
-    int align = 0;
-    NSString *base = mlx_block_matvec_kernel(code, &align);
-    if (base == nil || align <= 0 || (d_model % align) != 0 || mlx_pipeline(dev, base) == nil) {
-        return 0;
-    }
-    const bool v4 = (d_model % 4) == 0;
-    id<MTLComputePipelineState> pso_norm =
-        mlx_pipeline(dev, v4 ? @"rsl_mlx_rmsnorm_v4_f32_kernel" : @"rsl_mlx_rmsnorm_f32_kernel");
-    id<MTLComputePipelineState> pso_add4 =
-        v4 ? mlx_pipeline(dev, @"rsl_mlx_add_rmsnorm_v4_f32_kernel") : nil;
-    if (pso_norm == nil || (v4 && pso_add4 == nil)
-        || (!v4 && mlx_pipeline(dev, @"rsl_mlx_add_f32_kernel") == nil)) {
-        return 0;
-    }
+    if (!mlx_head_ok(dev, code, d_model)) return 0;
     size_t ow = 0;
     id<MTLBuffer> bw = mlx_resolve(head_w, &ow);
     if (bw == nil) return 0;
-    // head_buf: [norm weights | normed row | logits], each 16-byte aligned.
-    const size_t a16 = ((size_t)d_model * sizeof(float) + 15) / 16 * 16;
-    const size_t off_w = 0, off_n = a16, off_l = 2 * a16;
-    const size_t need = off_l + (size_t)vocab * sizeof(float);
-    if (s->head_buf == nil || s->head_buf.length < need) {
-        s->head_buf = [dev newBufferWithLength:need options:MTLResourceStorageModeShared];
-        if (s->head_buf == nil) return 0;
-    }
-    std::memcpy((char *)[s->head_buf contents] + off_w, norm_w,
-                (size_t)d_model * sizeof(float));
-    id<MTLBuffer> hb = s->head_buf;
-    const int dm = d_model;
-    const float e = eps;
-    NSUInteger tpg = 32;
-    if (v4) {
-        NSUInteger t = ((NSUInteger)(d_model / 4) + 31) / 32 * 32;
-        NSUInteger cap = pso_norm.maxTotalThreadsPerThreadgroup / 32 * 32;
-        if (pso_add4.maxTotalThreadsPerThreadgroup / 32 * 32 < cap) {
-            cap = pso_add4.maxTotalThreadsPerThreadgroup / 32 * 32;
-        }
-        if (cap > 1024) cap = 1024;
-        tpg = t < 32 ? 32 : t > cap ? cap : t;
-    }
+    id<MTLBuffer> hb = mlx_head_buf(dev, &s->head_buf, d_model, vocab);
+    if (hb == nil) return 0;
+    std::memcpy([hb contents], norm_w, (size_t)d_model * sizeof(float));
     bool (^tail)(id<MTLComputeCommandEncoder>) = ^bool(id<MTLComputeCommandEncoder> enc) {
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        if (v4 && s->chain_pend != nil) {
-            // The last layer's pending FFN output added by the norm's own launch.
-            [enc setComputePipelineState:pso_add4];
-            [enc setBuffer:s->chain_hid offset:0 atIndex:0];
-            [enc setBuffer:s->chain_pend offset:s->chain_pend_off atIndex:1];
-            [enc setBuffer:hb offset:off_w atIndex:2];
-            [enc setBuffer:hb offset:off_n atIndex:3];
-            [enc setBytes:&dm length:sizeof(int) atIndex:4];
-            [enc setBytes:&e length:sizeof(float) atIndex:5];
-            s->chain_pend = nil;
-        } else {
-            if (s->chain_pend != nil) {
-                mlx_apply_pending_add(s, enc);
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            }
-            [enc setComputePipelineState:pso_norm];
-            [enc setBuffer:s->chain_hid offset:0 atIndex:0];
-            [enc setBuffer:hb offset:off_w atIndex:1];
-            [enc setBuffer:hb offset:off_n atIndex:2];
-            [enc setBytes:&dm length:sizeof(int) atIndex:3];
-            [enc setBytes:&e length:sizeof(float) atIndex:4];
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        return mlx_enc_mm(enc, dev, code, bw, ow, hb, off_n, hb, off_l, vocab, d_model, 1);
+        return mlx_enc_norm_head(s, enc, dev, hb, d_model, eps, code, bw, ow, vocab);
     };
     bool head_ok = false;
     const int ok = mlx_chain_finish(s, hidden, d_model, tail, &head_ok);
     if (!ok) return -1;
     if (!head_ok) return 2;
-    std::memcpy(logits, (const char *)[hb contents] + off_l, (size_t)vocab * sizeof(float));
+    std::memcpy(logits, (const char *)[hb contents] + mlx_head_off_l(d_model),
+                (size_t)vocab * sizeof(float));
     return 1;
 #else
     (void)s; (void)hidden; (void)d_model; (void)norm_w; (void)eps; (void)code; (void)head_w;
     (void)vocab; (void)logits;
+    return 0;
+#endif
+}
+
+// ===== The PIPELINED decode =====
+// A decode step whose sampled token stays on the GPU (the engine's PipelinedDecode, through
+// accel::pipe_*): its chain OPENS with the embedding row of a token in a `pipe_tok` slot —
+// the previous step's device argmax wrote it, or the host — and CLOSES with the output norm,
+// the LM head and the device argmax into another slot, committed and not waited. The host
+// encodes step t + 1 while step t runs and reads token t after: the GPU no longer idles
+// through each token's drain, sampling, embedding and first-layer encode.
+#if RSL_MLX_HAVE_METAL
+static constexpr int kPipeBank = 256;  // slab index offset of an odd step's blocks
+static constexpr int kPipeAmPer = 2048;  // logits an argmax pass-1 threadgroup scans
+static constexpr int kPipeAmMaxPart = 256;
+static bool mlx_pipe_bufs(rsl_mlx_stream *s) {
+    if (s->pipe_tok == nil) {
+        s->pipe_tok = [s->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    }
+    if (s->pipe_part == nil) {
+        s->pipe_part = [s->device newBufferWithLength:(NSUInteger)kPipeAmMaxPart * 8
+                                              options:MTLResourceStorageModeShared];
+    }
+    return s->pipe_tok != nil && s->pipe_part != nil;
+}
+static id<MTLComputeCommandEncoder> mlx_chain_new_enc(id<MTLCommandBuffer> cb) {
+    // The decode block's encoder type (RUSTLLAMA_MLX_CONCURRENT=0: serial).
+    static const bool serial = [] {
+        const char *e = std::getenv("RUSTLLAMA_MLX_CONCURRENT");
+        return e && *e == '0';
+    }();
+    if (cb == nil) return nil;
+    return serial ? [cb computeCommandEncoder]
+                  : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
+// The device argmax of `n` logits (`scale` x each) in `x` at `xoff` into `tok` at `toff`:
+// pass 1 a threadgroup per kPipeAmPer logits, pass 2 one threadgroup over their partials.
+static bool mlx_enc_argmax(rsl_mlx_stream *s, id<MTLComputeCommandEncoder> enc,
+                           id<MTLBuffer> x, size_t xoff, int n, float scale, id<MTLBuffer> tok,
+                           size_t toff) {
+    id<MTLComputePipelineState> p1 = mlxf_pipeline(s->device, @"rsl_mlxf_argmax_part");
+    id<MTLComputePipelineState> p2 = mlxf_pipeline(s->device, @"rsl_mlxf_argmax_final");
+    if (p1 == nil || p2 == nil || p1.maxTotalThreadsPerThreadgroup < 256
+        || p2.maxTotalThreadsPerThreadgroup < 256 || !mlx_pipe_bufs(s)) {
+        return false;
+    }
+    int per = kPipeAmPer;
+    int parts = (n + per - 1) / per;
+    if (parts > kPipeAmMaxPart) {
+        per = (n + kPipeAmMaxPart - 1) / kPipeAmMaxPart;
+        parts = (n + per - 1) / per;
+    }
+    const float sc = scale;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:p1];
+    [enc setBuffer:x offset:xoff atIndex:0];
+    [enc setBuffer:s->pipe_part offset:0 atIndex:1];
+    [enc setBytes:&n length:sizeof(int) atIndex:2];
+    [enc setBytes:&per length:sizeof(int) atIndex:3];
+    [enc setBytes:&sc length:sizeof(float) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)parts, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:p2];
+    [enc setBuffer:s->pipe_part offset:0 atIndex:0];
+    [enc setBuffer:tok offset:toff atIndex:1];
+    [enc setBytes:&parts length:sizeof(int) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return true;
+}
+static constexpr int kPipeTopKMax = 64;  // the sampled pick's largest top-k (RSL_TK_MAX)
+// Whether the sampled pick's pipelines built on `dev`.
+static bool mlx_sample_ok(id<MTLDevice> dev) {
+    id<MTLComputePipelineState> p1 = mlxf_pipeline(dev, @"rsl_mlxf_topk_part");
+    id<MTLComputePipelineState> p2 = mlxf_pipeline(dev, @"rsl_mlxf_sample_final");
+    id<MTLComputePipelineState> p0 = mlxf_pipeline(dev, @"rsl_mlxf_penalize");
+    return p1 != nil && p2 != nil && p0 != nil && p1.maxTotalThreadsPerThreadgroup >= 256
+           && p2.maxTotalThreadsPerThreadgroup >= 256 && p0.maxTotalThreadsPerThreadgroup >= 64;
+}
+// The Metal twin of the penalize kernel's arguments (RslPenArgs).
+struct mlx_pen_args {
+    float scale, repeat, freq, pres;
+    int n, in_slot, vocab, pad;
+    uint32_t win[64];
+};
+// Whether draw `a` penalizes anything.
+static bool mlx_sample_pen(const rsl_mlx_pipe_sample_args *a) {
+    return (a->repeat != 1.0f || a->freq != 0.0f || a->pres != 0.0f)
+           && (a->pen_n > 0 || a->in_slot >= 0);
+}
+// The device draw of a token from `n` logits (`scale` x each) in `x` at `xoff` into `tok` at
+// `toff`, as the engine's sampler would from `a->u`: the penalties first (rsl_mlxf_penalize,
+// the overwritten raw logits into `save` at `soff`), pass 1 a top-K list per kPipeAmPer
+// logits, pass 2 one threadgroup merging them and drawing (K = a->top_k, 1..=64).
+// Whether `a` is a draw mlx_enc_sample takes, its pipelines built and its buffers allocated.
+static bool mlx_sample_ready(rsl_mlx_stream *s, const rsl_mlx_pipe_sample_args *a) {
+    if (a == nullptr || a->top_k < 1 || a->top_k > kPipeTopKMax || !(a->inv_temp > 0.0f)
+        || !(a->u >= 0.0f && a->u < 1.0f) || a->pen_n < 0 || a->pen_n > 64 || a->in_slot < -1
+        || a->in_slot > 3 || a->pen_n + (a->in_slot >= 0 ? 1 : 0) > 64
+        || !mlx_sample_ok(s->device) || !mlx_pipe_bufs(s)) {
+        return false;
+    }
+    if (s->pipe_kpart == nil) {
+        s->pipe_kpart = [s->device newBufferWithLength:(NSUInteger)kPipeAmMaxPart * kPipeTopKMax * 8
+                                               options:MTLResourceStorageModePrivate];
+    }
+    if (s->pipe_pen_save == nil) {
+        s->pipe_pen_save = [s->device newBufferWithLength:2 * 64 * 8
+                                                  options:MTLResourceStorageModeShared];
+    }
+    return s->pipe_kpart != nil && s->pipe_pen_save != nil;
+}
+static bool mlx_enc_sample(rsl_mlx_stream *s, id<MTLComputeCommandEncoder> enc,
+                           id<MTLBuffer> x, size_t xoff, int n, float scale,
+                           const rsl_mlx_pipe_sample_args *a, id<MTLBuffer> tok, size_t toff,
+                           id<MTLBuffer> save, size_t soff) {
+    if (!mlx_sample_ready(s, a)) return false;
+    int per = kPipeAmPer;
+    int parts = (n + per - 1) / per;
+    if (parts > kPipeAmMaxPart) {
+        per = (n + kPipeAmMaxPart - 1) / kPipeAmMaxPart;
+        parts = (n + per - 1) / per;
+    }
+    const float sc = scale;
+    const int K = a->top_k;
+    if (mlx_sample_pen(a)) {
+        mlx_pen_args pa;
+        pa.scale = scale;
+        pa.repeat = a->repeat;
+        pa.freq = a->freq;
+        pa.pres = a->pres;
+        pa.n = a->pen_n;
+        pa.in_slot = a->in_slot;
+        pa.vocab = n;
+        pa.pad = 0;
+        std::memcpy(pa.win, a->win, sizeof(pa.win));
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:mlxf_pipeline(s->device, @"rsl_mlxf_penalize")];
+        [enc setBuffer:x offset:xoff atIndex:0];
+        [enc setBuffer:save offset:soff atIndex:1];
+        [enc setBuffer:s->pipe_tok offset:0 atIndex:2];
+        [enc setBytes:&pa length:sizeof(pa) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:mlxf_pipeline(s->device, @"rsl_mlxf_topk_part")];
+    [enc setBuffer:x offset:xoff atIndex:0];
+    [enc setBuffer:s->pipe_kpart offset:0 atIndex:1];
+    [enc setBytes:&n length:sizeof(int) atIndex:2];
+    [enc setBytes:&per length:sizeof(int) atIndex:3];
+    [enc setBytes:&sc length:sizeof(float) atIndex:4];
+    [enc setBytes:&K length:sizeof(int) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)parts, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:mlxf_pipeline(s->device, @"rsl_mlxf_sample_final")];
+    [enc setBuffer:s->pipe_kpart offset:0 atIndex:0];
+    [enc setBuffer:tok offset:toff atIndex:1];
+    [enc setBytes:&parts length:sizeof(int) atIndex:2];
+    [enc setBytes:&K length:sizeof(int) atIndex:3];
+    [enc setBytes:a length:sizeof(rsl_mlx_pipe_sample_args) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return true;
+}
+#endif
+
+// Open a decode chain with the input row of a step: `pipe_tok[slot]` (written first from the
+// host where `tok >= 0`) looked up in the embedding `table` (block format `code`,
+// [vocab][d_model], a registered device pointer), times `scale`, into the chain buffer — the
+// first decode block then continues the chain (`chain_in`). `bank`: the step's slab bank
+// (set even where the call declines). 1 = opened; 0 = not (the format has no gather, a chain
+// is already open, ...: the caller looks the row up on the host).
+extern "C" int rsl_mlx_pipe_embed(rsl_mlx_stream *s, int code, const void *table, int vocab,
+                                  int d_model, float scale, int slot, int tok, int bank) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr) return 0;
+    s->slab_base = bank ? kPipeBank : 0;
+    if (table == nullptr || vocab <= 0 || d_model <= 0 || (d_model % 16) != 0 || slot < 0
+        || slot > 3) {
+        return 0;
+    }
+    if (s->chain_cb != nil || (s->chain_sent != nil && s->chain_sent.count > 0)
+        || s->chain_pend != nil) {
+        return 0;
+    }
+    const int fmt = mlxf_fmt_of(code);
+    int align = 0;
+    if (fmt < 0 || mlx_block_matvec_kernel(code, &align) == nil || align <= 0
+        || (d_model % align) != 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = s->device;
+        NSString *name = [mlxf_name(fmt, false) stringByReplacingOccurrencesOfString:@"_mv_"
+                                                                          withString:@"_gather_"];
+        id<MTLComputePipelineState> pso = mlxf_pipeline(dev, name);
+        if (pso == nil || pso.maxTotalThreadsPerThreadgroup < 64 || !mlx_pipe_bufs(s)) return 0;
+        size_t ow = 0;
+        id<MTLBuffer> bw = mlx_resolve(table, &ow);
+        if (bw == nil || (ow % 4) != 0) return 0;
+        if (s->chain_hid == nil || s->chain_hid.length < (NSUInteger)d_model * sizeof(float)) {
+            s->chain_hid = [dev newBufferWithLength:(NSUInteger)d_model * sizeof(float)
+                                            options:MTLResourceStorageModeShared];
+            if (s->chain_hid == nil) return 0;
+        }
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = mlx_chain_new_enc(cb);
+        if (enc == nil) return 0;
+        if (tok >= 0) ((uint32_t *)[s->pipe_tok contents])[slot] = (uint32_t)tok;
+        const int K = d_model, M = vocab;
+        const float sc = scale;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bw offset:ow atIndex:0];
+        [enc setBuffer:s->pipe_tok offset:(NSUInteger)slot * 4 atIndex:1];
+        [enc setBuffer:s->chain_hid offset:0 atIndex:2];
+        [enc setBytes:&K length:sizeof(int) atIndex:3];
+        [enc setBytes:&M length:sizeof(int) atIndex:4];
+        [enc setBytes:&sc length:sizeof(float) atIndex:5];
+        const NSUInteger nt = (NSUInteger)(d_model / 16);
+        [enc dispatchThreadgroups:MTLSizeMake((nt + 63) / 64, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        s->chain_cb = cb;
+        s->chain_enc = enc;
+        s->chain_n = 0;
+        s->chain_t0 = mlx_prof_on() ? mlx_now_s() : 0.0;
+        return 1;
+    }
+#else
+    (void)s; (void)code; (void)table; (void)vocab; (void)d_model; (void)scale; (void)slot;
+    (void)tok; (void)bank;
+    return 0;
+#endif
+}
+
+// Close the open decode chain with the output norm, the LM head and the device pick from its
+// logits (`logit_scale` x each, as the host's finalize: the argmax, or the draw `samp` asks
+// for) into `pipe_tok[out_slot]`; commit every buffer and DO NOT wait: they are step
+// `handle`'s (rsl_mlx_pipe_wait). The logits stay in head buffer `handle & 1`
+// (rsl_mlx_pipe_logits). 1 = submitted; 0 = not taken, nothing done (drain and compute the
+// head as usual); 2 = the chain completed, its residual in `hidden` (d_model floats), no head;
+// -1 = the chained layers failed.
+extern "C" int rsl_mlx_pipe_head(rsl_mlx_stream *s, float *hidden, const float *norm_w,
+                                 float eps, int code, const void *head_w, int vocab,
+                                 int d_model, float logit_scale, int out_slot, int handle,
+                                 const rsl_mlx_pipe_sample_args *samp) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || hidden == nullptr || norm_w == nullptr || head_w == nullptr
+        || d_model <= 0 || vocab <= 0 || out_slot < 0 || out_slot > 3 || handle < 0) {
+        return 0;
+    }
+    const bool open = s->chain_cb != nil || (s->chain_sent != nil && s->chain_sent.count > 0)
+                      || s->chain_pend != nil;
+    if (!open || s->chain_failed || s->chain_hid == nil
+        || s->chain_hid.length < (NSUInteger)d_model * sizeof(float)
+        || s->pipe_steps[handle & 3] != nil) {
+        return 0;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = s->device;
+        if (!mlx_head_ok(dev, code, d_model) || !mlx_pipe_bufs(s)
+            || (samp != nullptr ? !mlx_sample_ready(s, samp)
+                                : (mlxf_pipeline(dev, @"rsl_mlxf_argmax_part") == nil
+                                   || mlxf_pipeline(dev, @"rsl_mlxf_argmax_final") == nil))) {
+            return 0;
+        }
+        size_t ow = 0;
+        id<MTLBuffer> bw = mlx_resolve(head_w, &ow);
+        if (bw == nil) return 0;
+        id<MTLBuffer> hb = mlx_head_buf(dev, &s->pipe_head[handle & 1], d_model, vocab);
+        if (hb == nil) return 0;
+        id<MTLCommandBuffer> cb = s->chain_cb;
+        id<MTLComputeCommandEncoder> enc = s->chain_enc;
+        if (cb == nil) {
+            // The chain's last commit closed its buffer: the head gets one of its own.
+            cb = [s->queue commandBuffer];
+            enc = mlx_chain_new_enc(cb);
+            if (enc == nil) return 0;
+        }
+        std::memcpy([hb contents], norm_w, (size_t)d_model * sizeof(float));
+        const bool enc_ok =
+            mlx_enc_norm_head(s, enc, dev, hb, d_model, eps, code, bw, ow, vocab)
+            && (samp != nullptr
+                    ? mlx_enc_sample(s, enc, hb, mlx_head_off_l(d_model), vocab, logit_scale,
+                                     samp, s->pipe_tok, (size_t)out_slot * 4,
+                                     s->pipe_pen_save, (size_t)(handle & 1) * 512)
+                    : mlx_enc_argmax(s, enc, hb, mlx_head_off_l(d_model), vocab, logit_scale,
+                                     s->pipe_tok, (size_t)out_slot * 4));
+        [enc endEncoding];
+        [cb commit];
+        NSMutableArray *steps = [NSMutableArray array];
+        if (s->chain_sent != nil) {
+            [steps addObjectsFromArray:s->chain_sent];
+            [s->chain_sent removeAllObjects];
+        }
+        [steps addObject:cb];
+        s->chain_cb = nil;
+        s->chain_enc = nil;
+        s->chain_pend = nil;
+        s->chain_n = 0;
+        if (!enc_ok) {
+            // (Not reached: both were checked above.) Complete the chain as a drain does: the
+            // residual into `hidden`, no head.
+            bool ok = true;
+            for (id<MTLCommandBuffer> c in steps) {
+                [c waitUntilCompleted];
+                if (c.status == MTLCommandBufferStatusError) ok = false;
+            }
+            if (!ok) {
+                g_rsl_mlx_errors++;
+                return -1;
+            }
+            std::memcpy(hidden, [s->chain_hid contents], (size_t)d_model * sizeof(float));
+            return 2;
+        }
+        s->pipe_steps[handle & 3] = steps;
+        s->pipe_pen[handle & 1] = samp != nullptr && mlx_sample_pen(samp);
+        return 1;
+    }
+#else
+    (void)s; (void)hidden; (void)norm_w; (void)eps; (void)code; (void)head_w; (void)vocab;
+    (void)d_model; (void)logit_scale; (void)out_slot; (void)handle; (void)samp;
+    return 0;
+#endif
+}
+
+// Wait for step `handle` (every command buffer rsl_mlx_pipe_head committed for it) and read
+// `pipe_tok[slot]` into `*tok` (slot < 0: just wait). 1 = done; 0 = the GPU reported an error.
+extern "C" int rsl_mlx_pipe_wait(rsl_mlx_stream *s, int handle, int slot, unsigned *tok) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || handle < 0) return 0;
+    NSMutableArray *steps = s->pipe_steps[handle & 3];
+    s->pipe_steps[handle & 3] = nil;
+    bool ok = true;
+    for (id<MTLCommandBuffer> c in steps) {
+        [c waitUntilCompleted];
+        if (c.status == MTLCommandBufferStatusError) ok = false;
+    }
+    if (!ok) {
+        g_rsl_mlx_errors++;
+        return 0;
+    }
+    if (slot >= 0 && slot <= 3 && tok != nullptr && s->pipe_tok != nil) {
+        *tok = ((const uint32_t *)[s->pipe_tok contents])[slot];
+    }
+    return 1;
+#else
+    (void)s; (void)handle; (void)slot; (void)tok;
+    return 0;
+#endif
+}
+
+// The logits a waited step `handle` left (`vocab` floats of a `d_model` model): 1 = copied.
+extern "C" int rsl_mlx_pipe_logits(rsl_mlx_stream *s, int handle, int d_model, int vocab,
+                                   float *out) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || handle < 0 || out == nullptr || d_model <= 0 || vocab <= 0
+        || s->pipe_steps[handle & 3] != nil) {
+        return 0;
+    }
+    id<MTLBuffer> hb = s->pipe_head[handle & 1];
+    const size_t off = mlx_head_off_l(d_model);
+    if (hb == nil || hb.length < off + (size_t)vocab * sizeof(float)) return 0;
+    std::memcpy(out, (const char *)[hb contents] + off, (size_t)vocab * sizeof(float));
+    if (s->pipe_pen[handle & 1] && s->pipe_pen_save != nil) {
+        // The penalized pick overwrote these logits: put the head's back.
+        const uint32_t *sv = (const uint32_t *)[s->pipe_pen_save contents] + (handle & 1) * 128;
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t id = sv[2 * i];
+            if (id < (uint32_t)vocab) std::memcpy(&out[id], &sv[2 * i + 1], sizeof(float));
+        }
+    }
+    return 1;
+#else
+    (void)s; (void)handle; (void)d_model; (void)vocab; (void)out;
+    return 0;
+#endif
+}
+
+// The device argmax alone, over HOST logits (the parity probe): 1 = `*out` written.
+extern "C" int rsl_mlx_pipe_argmax(rsl_mlx_stream *s, const float *x, int n, float scale,
+                                   unsigned *out) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || x == nullptr || n <= 0 || out == nullptr) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bx = [s->device newBufferWithBytes:x
+                                                  length:(NSUInteger)n * sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bt = [s->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = mlx_chain_new_enc(cb);
+        if (bx == nil || bt == nil || enc == nil) return 0;
+        if (!mlx_enc_argmax(s, enc, bx, 0, n, scale, bt, 0)) {
+            [enc endEncoding];
+            return 0;
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) return 0;
+        *out = ((const uint32_t *)[bt contents])[0];
+        return 1;
+    }
+#else
+    (void)s; (void)x; (void)n; (void)scale; (void)out;
+    return 0;
+#endif
+}
+
+// The device draw alone, over HOST logits (the parity probe): 1 = `*out` written.
+extern "C" int rsl_mlx_pipe_sample(rsl_mlx_stream *s, const float *x, int n, float scale,
+                                   const rsl_mlx_pipe_sample_args *samp, unsigned *out) {
+#if RSL_MLX_HAVE_METAL
+    if (s == nullptr || x == nullptr || n <= 0 || out == nullptr || samp == nullptr) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> bx = [s->device newBufferWithBytes:x
+                                                  length:(NSUInteger)n * sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bt = [s->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bs = [s->device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = mlx_chain_new_enc(cb);
+        if (bx == nil || bt == nil || bs == nil || enc == nil) return 0;
+        if (!mlx_enc_sample(s, enc, bx, 0, n, scale, samp, bt, 0, bs, 0)) {
+            [enc endEncoding];
+            return 0;
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) return 0;
+        *out = ((const uint32_t *)[bt contents])[0];
+        return 1;
+    }
+#else
+    (void)s; (void)x; (void)n; (void)scale; (void)samp; (void)out;
     return 0;
 #endif
 }
@@ -4215,7 +4690,8 @@ extern "C" int rsl_mlx_moe_ffn_routed_f32(
         const size_t off_d = r4(off_a + ff_all);
         const size_t off_l = r4(off_d + (size_t)n_tot * (size_t)d_model);  // wide router's logits
         const size_t elems = off_l + (size_t)n_exp + 1;
-        id<MTLBuffer> slab = mlx_moe_slab(s, s->chain_n, (NSUInteger)(elems * sizeof(float)));
+        id<MTLBuffer> slab =
+            mlx_moe_slab(s, s->slab_base + s->chain_n, (NSUInteger)(elems * sizeof(float)));
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
         float *sb = (float *)[slab contents];
         if (sel_bias) std::memcpy(sb + off_b, sel_bias, (size_t)n_exp * sizeof(float));
@@ -4464,7 +4940,8 @@ extern "C" int rsl_mlx_moe_ffn_f32(rsl_mlx_stream *s, const float *x, const floa
         const size_t off_d = r4(off_a + ff_all);
         const size_t elems = off_d + (size_t)n_tot * (size_t)d_model;
         // A new chain: slab 0, whose last user (an unchained block) has completed.
-        id<MTLBuffer> slab = mlx_block_slab(s, 0, (NSUInteger)(elems * sizeof(float)));
+        id<MTLBuffer> slab =
+            mlx_block_slab(s, s->slab_base, (NSUInteger)(elems * sizeof(float)));
         if (slab == nil) { g_rsl_mlx_errors++; return 0; }
         if (s->chain_hid == nil || s->chain_hid.length < (NSUInteger)d_model * sizeof(float)) {
             s->chain_hid = [dev newBufferWithLength:(NSUInteger)d_model * sizeof(float)

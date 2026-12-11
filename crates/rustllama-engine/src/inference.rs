@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use futures::Stream;
 use rustllama_gguf::Gguf;
 use rustllama_models::llama_arch::{KvDtype, LlamaModel};
+use rustllama_models::pipe_decode::PipeEnd;
 use rustllama_tokenizer::{ChatMessage as TokChat, Tokenizer};
 
 use crate::grammar::GrammarMask;
@@ -555,6 +556,9 @@ struct DriveGenJob {
     /// thread-active adapter for the whole generation on the worker thread, so
     /// `None` keeps the streaming path byte-identical.
     lora_adapter: Option<Arc<rustllama_models::lora::LoraAdapter>>,
+    /// The engine's prefill chunk (`[inference].batch_size`, 0 = AUTO) for the batched
+    /// prompt prefill.
+    prefill_chunk_size: usize,
 }
 
 /// Whether the stage-9b (spec-strategy) fine-grained spin trace is on — opt-in via
@@ -761,6 +765,7 @@ fn run_worker(rx: std::sync::mpsc::Receiver<SyclWorkItem>) {
                     n_gpu_layers,
                     cpu_force_patterns,
                     lora_adapter,
+                    prefill_chunk_size,
                 } = job;
                 if let Err(e) = drive_generation(
                     model,
@@ -780,6 +785,7 @@ fn run_worker(rx: std::sync::mpsc::Receiver<SyclWorkItem>) {
                     n_gpu_layers,
                     cpu_force_patterns,
                     lora_adapter,
+                    prefill_chunk_size,
                 ) {
                     let _ = response_tx.blocking_send(Err(e));
                 }
@@ -6155,8 +6161,53 @@ impl ContiguousEngine {
         // The prefill's logits already are the first token's distribution (see
         // `prefill_prompt`): the first step only samples.
         let mut skip_fwd = pp.primed;
+        // A plain greedy request decodes PIPELINED where the backend can (its tokens
+        // picked on the device, step t + 1 submitted before token t is read): once the
+        // first token's forward is due.
+        let mut pipe_tried = !(pipe_sampler_ok(&sampler) && grammar.is_none() && budget.is_none());
 
-        for step in 0..n_new {
+        while out.len() < n_new as usize {
+            let step = out.len();
+            if !pipe_tried && !skip_fwd {
+                pipe_tried = true;
+                let t_pipe = std::time::Instant::now();
+                let hist_tail = history[history.len().saturating_sub(64)..].to_vec();
+                let end = try_pipelined_decode(
+                    &self.model,
+                    &mut state,
+                    &mut sampler,
+                    &hist_tail,
+                    next_input as u32,
+                    next_pos,
+                    n_new as usize - out.len(),
+                    self.max_ctx,
+                    &mut |tok| {
+                        out.push(tok);
+                        history.push(tok);
+                        !stop_ids.contains(&tok)
+                    },
+                );
+                decode_ms += t_pipe.elapsed().as_secs_f64() * 1000.0;
+                match end {
+                    None => {}
+                    Some(PipeEnd::Stopped | PipeEnd::Exhausted) => break,
+                    Some(PipeEnd::Continue { input, pos }) => {
+                        next_input = input as i32;
+                        next_pos = pos;
+                        if (next_pos as usize) >= self.max_ctx
+                            && !try_context_shift(
+                                &self.model,
+                                &mut state.kv_backend,
+                                self.max_ctx,
+                                &mut next_pos,
+                            )
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             let t_fwd = std::time::Instant::now();
             if !std::mem::take(&mut skip_fwd) {
                 let EngineState {
@@ -7329,10 +7380,56 @@ impl ContiguousEngine {
         let mut generated: Vec<u32> = Vec::with_capacity(sampling.max_tokens as usize);
         let mut decode_ms = 0.0f64;
         let mut skip_fwd = pp.primed; // first step only samples (see `prefill_prompt`)
+                                      // Pipelined greedy decode where the backend takes it (see `generate_token_ids`).
+        let mut pipe_tried = !(pipe_sampler_ok(&sampler)
+            && grammar.is_none()
+            && budget.is_none()
+            && logprobs_k.is_none());
 
-        for _ in 0..sampling.max_tokens {
+        while generated.len() < sampling.max_tokens as usize {
             if tx.is_closed() {
                 break;
+            }
+            if !pipe_tried && !skip_fwd {
+                pipe_tried = true;
+                let t_pipe = std::time::Instant::now();
+                let hist_tail = history[history.len().saturating_sub(64)..].to_vec();
+                let end = try_pipelined_decode(
+                    &self.model,
+                    &mut state,
+                    &mut sampler,
+                    &hist_tail,
+                    next_input as u32,
+                    next_pos,
+                    sampling.max_tokens as usize - generated.len(),
+                    self.max_ctx,
+                    &mut |tok| {
+                        generated.push(tok);
+                        history.push(tok);
+                        let text = utf8
+                            .next_text(tok, |ids| tokenizer.decode(ids, true).unwrap_or_default());
+                        tx.blocking_send(Ok(crate::Token {
+                            id: tok,
+                            text,
+                            logprobs: None,
+                        }))
+                        .is_ok()
+                            && !stop_ids.contains(&tok)
+                    },
+                );
+                decode_ms += t_pipe.elapsed().as_secs_f64() * 1000.0;
+                match end {
+                    None => {}
+                    Some(PipeEnd::Stopped | PipeEnd::Exhausted) => break,
+                    Some(PipeEnd::Continue { input, pos }) => {
+                        next_input = input as i32;
+                        next_pos = pos;
+                        if (next_pos as usize) >= self.max_ctx {
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
             let t_fwd = std::time::Instant::now();
             if !std::mem::take(&mut skip_fwd) {
@@ -11459,6 +11556,7 @@ impl ContiguousEngine {
             n_gpu_layers: self.n_gpu_layers,
             cpu_force_patterns: self.cpu_force_patterns.clone(),
             lora_adapter,
+            prefill_chunk_size: self.prefill_chunk_size,
         });
 
         let stream = async_stream::stream! {
@@ -11599,6 +11697,7 @@ fn drive_generation(
     n_gpu_layers: u32,
     cpu_force_patterns: Vec<String>,
     lora_adapter: Option<Arc<rustllama_models::lora::LoraAdapter>>,
+    prefill_chunk_size: usize,
 ) -> EngineResult<()> {
     // P11: scope the selected LoRA adapter as the thread-active adapter for the
     // whole generation on THIS worker thread. `None` restores/keeps the base
@@ -11732,7 +11831,6 @@ fn drive_generation(
     let mut prefill_ms = 0.0f64;
     let mut decode_fwd_ms = 0.0f64;
     let mut sample_ms = 0.0f64;
-    let mut detok_ms = 0.0f64;
 
     // Initial prefix-cache prep using just the first chunk. Cap at
     // `prompt_acc.len()` (no `- 1`) because more chunks may still arrive;
@@ -11758,13 +11856,28 @@ fn drive_generation(
     // prefill-forward count is the number of actual `forward_one` calls.
     let mut cache_hit_tokens = effective as u32;
     let mut prefill_forwards = 0u32;
+    // Where the batched contiguous prefill applies (as in `generate_token_ids`), the
+    // prompt is prefilled in chunks once every piece has arrived (`prefill_prompt`, below)
+    // instead of a decode forward per token as it streams in: a 512-token chat prompt was
+    // 512 single-token passes over the weights.
+    let batched_prefill = !model.weights.is_hybrid()
+        && matches!(state.kv_backend, KvBackend::Contiguous(_))
+        && rustllama_models::accel::prefill_batched();
 
     loop {
+        if batched_prefill {
+            // Nothing is forwarded while the pieces arrive; a piece that does not match
+            // the live sequence all the way ends the match there (the next pieces must not
+            // be compared past the divergence), as the first per-token forward does.
+            if prefill_pos + 1 < prompt_acc.len() && std::mem::take(&mut reuse_deferred) {
+                state.finish_deferred_reuse(prefill_pos);
+            }
+        }
         // Forward not-yet-prefilled tokens up to (acc.len() - 1). The
         // held-back-by-one keeps the most recent received token out of
         // prefill so it can drive the first decode forward once the
         // stream closes.
-        while prefill_pos + 1 < prompt_acc.len() {
+        while !batched_prefill && prefill_pos + 1 < prompt_acc.len() {
             if tx.is_closed() {
                 chrome.span("prefill_cancelled", prefill_start);
                 chrome.flush();
@@ -11837,6 +11950,12 @@ fn drive_generation(
         // (The cache keeps the live sequence's length until the deferred reuse
         // ends — `finish_deferred_reuse` truncates it to the final match.)
         prompt_acc.extend_from_slice(&chunk);
+        // A piece that did not match all the way ends the match at its first differing
+        // token. (Held back by one, a piece differing only in its last token forwarded
+        // nothing, and the next piece was compared from the differing position.)
+        if matched < chunk.len() && std::mem::take(&mut reuse_deferred) {
+            state.finish_deferred_reuse(prefill_pos);
+        }
     }
     if std::mem::take(&mut reuse_deferred) {
         state.finish_deferred_reuse(prefill_pos);
@@ -11860,6 +11979,32 @@ fn drive_generation(
             prefill_pos = prompt_acc.len() - 1;
             state.kv_backend.set_seq_len(prefill_pos);
         }
+    }
+    // The batched prefill of what the live sequence did not hold (the whole prompt, the
+    // first token's logits from its last row where `prefill_prompt` folds it in).
+    let mut primed = false;
+    if batched_prefill {
+        let prompt_i32: Vec<i32> = prompt_acc.iter().map(|&t| t as i32).collect();
+        let pp = prefill_prompt(
+            model.as_ref(),
+            &mut state,
+            &prompt_acc,
+            &prompt_i32,
+            prefill_pos,
+            prefill_chunk_size,
+            &mut logits,
+            &mut chrome,
+            || tx.is_closed(),
+        );
+        if pp.done < pp.target {
+            // Cancelled mid-prefill (`last_ids` holds what completed).
+            chrome.flush();
+            return Ok(());
+        }
+        prefill_forwards += pp.done.saturating_sub(prefill_pos) as u32;
+        // The decode loop drives the last prompt token (only samples, where primed).
+        prefill_pos = prompt_acc.len() - 1;
+        primed = pp.primed;
     }
 
     chrome.span("prefill_total", prefill_start);
@@ -11946,8 +12091,8 @@ fn drive_generation(
     let mut emitted_text = String::new();
     // UTF-8-safe incremental detok for the streamed deltas.
     let mut utf8 = Utf8Stream::default();
-    let mut n_decoded = 0u32;
     let mut generated_ids: Vec<u32> = Vec::with_capacity(sampling.max_tokens as usize);
+    let detok_cell = std::cell::Cell::new(0.0f64);
 
     // Tokens the consumer hasn't accepted yet. We `try_send` instead
     // of `blocking_send` because this loop runs WITH the engine state
@@ -11978,8 +12123,54 @@ fn drive_generation(
             }
             false
         };
+    // One picked token's streaming bookkeeping, shared by the synchronous and the
+    // pipelined decode: history, the stop-string text, the UTF-8-safe delta, the send.
+    // `false` = stop (a stop string or token, or the consumer gone).
+    let emit_tok = |tok: u32,
+                    token_logprobs: Option<crate::TokenLogprobs>,
+                    history: &mut Vec<u32>,
+                    generated_ids: &mut Vec<u32>,
+                    emitted_text: &mut String,
+                    utf8: &mut Utf8Stream,
+                    pending: &mut std::collections::VecDeque<Token>|
+     -> bool {
+        history.push(tok);
+        generated_ids.push(tok);
 
-    for step in 0..sampling.max_tokens {
+        let t2 = std::time::Instant::now();
+        let text = tokenizer.decode_single(tok, true).unwrap_or_default();
+        if trace_perf {
+            detok_cell.set(detok_cell.get() + t2.elapsed().as_secs_f64() * 1000.0);
+        }
+        emitted_text.push_str(&text);
+
+        let hit_stop = stop_strings
+            .iter()
+            .any(|s| !s.is_empty() && emitted_text.contains(s.as_str()));
+
+        // UTF-8-safe delta for the client (holds back a multi-byte char
+        // split across tokens instead of emitting `��`).
+        let out_text = utf8.next_text(tok, |ids| tokenizer.decode(ids, true).unwrap_or_default());
+        // Emit the token. Receiver-dropped → stop so the engine releases the
+        // state mutex promptly. A merely-full channel spills to `pending` (see
+        // above) instead of blocking inside the state lock.
+        pending.push_back(Token {
+            id: tok,
+            text: out_text,
+            logprobs: token_logprobs,
+        });
+        !flush_pending(pending, tx) && !hit_stop && !stop_ids.contains(&tok)
+    };
+    // A plain greedy request decodes PIPELINED where the backend can (see
+    // `generate_token_ids`), once the first token's forward is due.
+    let mut skip_fwd = primed;
+    let mut pipe_tried = !(pipe_sampler_ok(&sampler)
+        && grammar.is_none()
+        && budget.is_none()
+        && logprobs_k.is_none());
+
+    while generated_ids.len() < sampling.max_tokens as usize {
+        let step = generated_ids.len();
         // Cancellation poll: a client dropping the SSE stream becomes
         // visible here one full forward pass sooner than the send-side
         // closed check at the bottom of the loop.
@@ -11991,8 +12182,52 @@ fn drive_generation(
         if flush_pending(&mut pending, tx) {
             break;
         }
+        if !pipe_tried && !skip_fwd {
+            pipe_tried = true;
+            let t_pipe = std::time::Instant::now();
+            let hist_tail = history[history.len().saturating_sub(64)..].to_vec();
+            let end = try_pipelined_decode(
+                model.as_ref(),
+                &mut state,
+                &mut sampler,
+                &hist_tail,
+                next_input as u32,
+                next_pos,
+                sampling.max_tokens as usize - generated_ids.len(),
+                max_ctx,
+                &mut |tok| {
+                    !tx.is_closed()
+                        && emit_tok(
+                            tok,
+                            None,
+                            &mut history,
+                            &mut generated_ids,
+                            &mut emitted_text,
+                            &mut utf8,
+                            &mut pending,
+                        )
+                },
+            );
+            if trace_perf {
+                decode_fwd_ms += t_pipe.elapsed().as_secs_f64() * 1000.0;
+            }
+            match end {
+                None => {}
+                Some(PipeEnd::Stopped | PipeEnd::Exhausted) => break,
+                Some(PipeEnd::Continue { input, pos }) => {
+                    next_input = input as i32;
+                    next_pos = pos;
+                    if (next_pos as usize) >= max_ctx
+                        && !try_context_shift(&model, &mut state.kv_backend, max_ctx, &mut next_pos)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         let t0 = std::time::Instant::now();
-        {
+        if !std::mem::take(&mut skip_fwd) {
             // Hybrid-aware dispatch — see the prefill loop above.
             let EngineState {
                 kv_backend,
@@ -12033,49 +12268,15 @@ fn drive_generation(
             _ => None,
         };
 
-        history.push(next_tok);
-        generated_ids.push(next_tok);
-
-        let t2 = std::time::Instant::now();
-        let text = tokenizer.decode_single(next_tok, true).unwrap_or_default();
-        chrome.span(&format!("detok_{step}"), t2);
-        if trace_perf {
-            detok_ms += t2.elapsed().as_secs_f64() * 1000.0;
-        }
-        emitted_text.push_str(&text);
-        n_decoded += 1;
-
-        let mut hit_stop = false;
-        for s in &stop_strings {
-            if !s.is_empty() && emitted_text.contains(s.as_str()) {
-                hit_stop = true;
-                break;
-            }
-        }
-
-        // UTF-8-safe delta for the client (holds back a multi-byte char
-        // split across tokens instead of emitting `��`).
-        let out_text = utf8.next_text(next_tok, |ids| {
-            tokenizer.decode(ids, true).unwrap_or_default()
-        });
-        // Emit the token. Receiver-dropped → break out of the loop so
-        // the engine releases the state mutex promptly. A merely-full
-        // channel spills to `pending` (see above) instead of blocking
-        // inside the state lock.
-        pending.push_back(Token {
-            id: next_tok,
-            text: out_text,
-            logprobs: token_logprobs,
-        });
-        if flush_pending(&mut pending, tx) {
-            break;
-        }
-
-        if hit_stop {
-            break;
-        }
-
-        if stop_ids.contains(&next_tok) {
+        if !emit_tok(
+            next_tok,
+            token_logprobs,
+            &mut history,
+            &mut generated_ids,
+            &mut emitted_text,
+            &mut utf8,
+            &mut pending,
+        ) {
             break;
         }
 
@@ -12102,7 +12303,9 @@ fn drive_generation(
         });
     }
 
+    let n_decoded = generated_ids.len() as u32;
     if trace_perf {
+        let detok_ms = detok_cell.get();
         let total = decode_fwd_ms + sample_ms + detok_ms;
         eprintln!(
             "[perf] prefill={prefill_ms:.0}ms ({} tokens) | decode {n_decoded} tokens: fwd={decode_fwd_ms:.0}ms sample={sample_ms:.0}ms detok={detok_ms:.0}ms total={total:.0}ms ({:.1}ms/tok)",
@@ -12128,7 +12331,7 @@ fn drive_generation(
         tokens_prefilled: prefill_forwards,
         cache_hit_tokens,
         tokens_generated: n_decoded,
-        first_token_from_prefill: false,
+        first_token_from_prefill: primed && n_decoded > 0,
         tool_call_limit_hit,
     };
     update_ema_tok_s(&ema_tok_s_bits, &stats);
@@ -12878,6 +13081,138 @@ fn forward_one_via_backend(
     logits_out: &mut [f32],
 ) {
     forward_one_via_backend_hybrid(model, backend, None, token_id, pos, logits_out)
+}
+
+/// Whether a request's tokens can be picked by a pipelined decode (no grammar, reasoning
+/// budget or logprobs — the caller checks those): a plain argmax, or a draw the device can
+/// make and the sampler re-check (`Sampler::pipe_draw`).
+fn pipe_sampler_ok(sampler: &Sampler) -> bool {
+    sampler.plain_greedy() || sampler.pipe_draw().is_some()
+}
+
+/// The engine's picker of a pipelined decode: the device argmax, or the device draw from a
+/// look-ahead of `sampler`'s uniforms with every token re-picked by `sampler` itself over the
+/// request's history (its penalty window).
+struct EnginePicker<'a> {
+    sampler: &'a mut Sampler,
+    draw: Option<crate::sampling::PipeDraw>,
+    look: crate::sampling::Rng,
+    /// The history's tail the sampler's penalties see: it ends with the input token of the
+    /// next step to verify.
+    hist: Vec<u32>,
+}
+
+impl rustllama_models::pipe_decode::PipePicker for EnginePicker<'_> {
+    fn next_sample(&mut self, host_input: bool) -> rustllama_models::pipe_decode::PipeSample {
+        use rustllama_models::pipe_decode::{PenArgs, PipeSample, SampleArgs};
+        let Some(d) = self.draw else {
+            return PipeSample::Greedy;
+        };
+        // A host input is the last token of `hist` already; a device input follows it.
+        let before = if host_input {
+            &self.hist[..self.hist.len().saturating_sub(1)]
+        } else {
+            &self.hist[..]
+        };
+        let pen = d
+            .penalized()
+            .then(|| PenArgs::new(d.repeat, d.frequency, d.presence, before));
+        PipeSample::Sample(if d.inv_temp > 0.0 {
+            SampleArgs {
+                u: self.look.next_f32(),
+                inv_temp: d.inv_temp,
+                top_k: d.top_k,
+                top_p: d.top_p,
+                min_p: d.min_p,
+                pen,
+            }
+        } else {
+            // The argmax after the penalties (no uniform consumed).
+            SampleArgs {
+                u: 0.0,
+                inv_temp: 1.0,
+                top_k: 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                pen,
+            }
+        })
+    }
+    fn verifies(&self) -> bool {
+        self.draw.is_some()
+    }
+    fn verify(&mut self, logits: &mut [f32]) -> u32 {
+        let tok = self.sampler.sample(logits, &self.hist);
+        self.hist.push(tok);
+        if self.hist.len() > 4 * rustllama_models::pipe_decode::PEN_WIN {
+            let cut = self.hist.len() - rustllama_models::pipe_decode::PEN_WIN;
+            self.hist.drain(..cut);
+        }
+        tok
+    }
+    fn resync(&mut self) {
+        self.look = self.sampler.rng_lookahead();
+    }
+}
+
+/// The PIPELINED decode of a request (`rustllama_models::pipe_decode`), where the model and
+/// the active backend take it (`LlamaModel::pipelined_decode`: a capability, not a backend
+/// name — Metal's decode chain implements it today) — the caller has checked that every
+/// token is one `pipe_sampler_ok` takes (no grammar, no reasoning budget, no logprobs).
+/// Plain greedy, the device argmax is the token; else the device draws (penalties, then the
+/// argmax or the sampled pick) and `sampler` re-picks every token over `history` (the
+/// request's tokens so far, ending with `input`; consuming its RNG exactly as the
+/// synchronous decode). Runs `run_pipelined` from `input` at `pos` and reports how it ended;
+/// `None` = not taken, decode synchronously. On `Continue` the contiguous cache is cut back
+/// to its position (a device failure leaves the rows past it invalid; at the context's end
+/// it is a no-op).
+#[allow(clippy::too_many_arguments)]
+fn try_pipelined_decode(
+    model: &LlamaModel,
+    state: &mut EngineState,
+    sampler: &mut Sampler,
+    history: &[u32],
+    input: u32,
+    pos: u32,
+    max_new: usize,
+    max_ctx: usize,
+    emit: &mut dyn FnMut(u32) -> bool,
+) -> Option<PipeEnd> {
+    if state.delta_net_cache.is_some() {
+        return None;
+    }
+    let KvBackend::Contiguous(kv) = &mut state.kv_backend else {
+        return None;
+    };
+    let draw = if sampler.plain_greedy() {
+        None
+    } else {
+        Some(sampler.pipe_draw()?)
+    };
+    let end = {
+        let mut pipe = model.pipelined_decode(kv, draw.is_some())?;
+        let look = sampler.rng_lookahead();
+        let tail = rustllama_models::pipe_decode::PEN_WIN;
+        let mut picker = EnginePicker {
+            sampler,
+            draw,
+            look,
+            hist: history[history.len().saturating_sub(tail)..].to_vec(),
+        };
+        rustllama_models::pipe_decode::run_pipelined(
+            pipe.as_mut(),
+            &mut picker,
+            input,
+            pos,
+            max_new,
+            max_ctx,
+            emit,
+        )
+    };
+    if let PipeEnd::Continue { pos, .. } = end {
+        kv.truncate_to(pos as usize);
+    }
+    Some(end)
 }
 
 /// Variant that takes an optional DeltaNet cache; when the loaded

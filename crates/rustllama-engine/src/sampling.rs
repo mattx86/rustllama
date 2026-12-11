@@ -247,6 +247,27 @@ impl Rng {
     }
 }
 
+/// A verified pipelined decode's draw ([`Sampler::pipe_draw`]): `inv_temp` 1 / temperature
+/// (0 = the argmax), top-k, top-p (1 = off), min-p (0 = off) and the penalties (repeat 1 /
+/// frequency 0 / presence 0 = none).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PipeDraw {
+    pub inv_temp: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repeat: f32,
+    pub frequency: f32,
+    pub presence: f32,
+}
+
+impl PipeDraw {
+    /// Whether any penalty applies.
+    pub fn penalized(&self) -> bool {
+        self.repeat != 1.0 || self.frequency != 0.0 || self.presence != 0.0
+    }
+}
+
 pub struct Sampler {
     pub params: SamplingParams,
     rng: Rng,
@@ -386,6 +407,78 @@ impl Sampler {
             }
             Err(_) => None,
         }
+    }
+
+    /// Whether this sampler, with no grammar, picks exactly [`argmax`] of the raw logits
+    /// every step and consumes no randomness: temperature <= 0 with every logit-space stage
+    /// at its no-op (no logit bias, repetition penalty 1, no frequency / presence penalty, no
+    /// DRY) and no logprobs asked for, the logit guard off (it rewrites a NaN). Such a decode
+    /// can pick its tokens on the device (`rustllama_models::pipe_decode`).
+    pub fn plain_greedy(&self) -> bool {
+        let p = &self.params;
+        p.temperature <= 0.0
+            && p.logit_bias.is_empty()
+            && p.repeat_penalty == 1.0
+            && p.frequency_penalty == 0.0
+            && p.presence_penalty == 0.0
+            && p.dry_multiplier <= 0.0
+            && p.logprobs.unwrap_or(0) == 0
+            && !logit_guard_enabled()
+    }
+
+    /// The draw of a VERIFIED pipelined decode (`rustllama_models::pipe_decode`), where every
+    /// step of this sampler, with no grammar, is the repetition / frequency / presence
+    /// penalties (over the last `PENALTY_LAST_N` tokens) and then either the argmax
+    /// (temperature <= 0) or the temperature softmax, min-p, a top-k of 1..=[`PIPE_TOP_K_MAX`],
+    /// top-p and the multinomial — at most ONE uniform from its RNG: no logit bias, DRY,
+    /// dynamic temperature, Mirostat, typical-p, XTC, logprobs, logit guard or GPU sampler.
+    /// `None` = not such a sampler. The device draws from a look-ahead of the uniforms
+    /// ([`Self::rng_lookahead`]) and this sampler re-picks every token itself. (A plain
+    /// argmax with no penalty is [`Self::plain_greedy`]: the device's pick needs no check.)
+    ///
+    /// [`PIPE_TOP_K_MAX`]: rustllama_models::pipe_decode::PIPE_TOP_K_MAX
+    pub fn pipe_draw(&self) -> Option<PipeDraw> {
+        let p = &self.params;
+        let greedy = p.temperature <= 0.0;
+        let ok = (greedy
+            || (p.temperature.is_finite()
+                && (1..=rustllama_models::pipe_decode::PIPE_TOP_K_MAX).contains(&p.top_k)
+                && p.dynatemp_range <= 0.0
+                && p.mirostat == 0
+                && !(p.typical_p > 0.0 && p.typical_p < 1.0)
+                && p.xtc_probability <= 0.0))
+            && p.logit_bias.is_empty()
+            && p.repeat_penalty.is_finite()
+            && p.repeat_penalty > 0.0
+            && p.frequency_penalty.is_finite()
+            && p.presence_penalty.is_finite()
+            && p.dry_multiplier <= 0.0
+            && p.logprobs.unwrap_or(0) == 0
+            && !logit_guard_enabled()
+            && !self.gpu_enabled;
+        if !ok {
+            return None;
+        }
+        let top_p = if p.top_p > 0.0 && p.top_p < 1.0 {
+            p.top_p
+        } else {
+            1.0
+        };
+        let min_p = if p.min_p > 0.0 { p.min_p } else { 0.0 };
+        Some(PipeDraw {
+            inv_temp: if greedy { 0.0 } else { 1.0 / p.temperature },
+            top_k: p.top_k,
+            top_p,
+            min_p,
+            repeat: p.repeat_penalty,
+            frequency: p.frequency_penalty,
+            presence: p.presence_penalty,
+        })
+    }
+
+    /// A copy of this sampler's RNG: the uniforms its next draws take, in order.
+    pub fn rng_lookahead(&self) -> Rng {
+        self.rng.clone()
     }
 
     /// Current Mirostat `mu` state. Exposed for tests that pin the

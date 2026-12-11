@@ -1323,6 +1323,63 @@ extern "C" {
         logits: *mut f32,
     ) -> c_int;
 
+    // The pipelined decode (see `pipe_embed` .. `pipe_argmax`).
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_pipe_embed(
+        s: *mut RslMlxStreamRaw,
+        code: c_int,
+        table: *const c_void,
+        vocab: c_int,
+        d_model: c_int,
+        scale: f32,
+        slot: c_int,
+        tok: c_int,
+        bank: c_int,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_mlx_pipe_head(
+        s: *mut RslMlxStreamRaw,
+        hidden: *mut f32,
+        norm_w: *const f32,
+        eps: f32,
+        code: c_int,
+        head_w: *const c_void,
+        vocab: c_int,
+        d_model: c_int,
+        logit_scale: f32,
+        out_slot: c_int,
+        handle: c_int,
+        samp: *const PipeSampleArgs,
+    ) -> c_int;
+    fn rsl_mlx_pipe_wait(
+        s: *mut RslMlxStreamRaw,
+        handle: c_int,
+        slot: c_int,
+        tok: *mut u32,
+    ) -> c_int;
+    fn rsl_mlx_pipe_logits(
+        s: *mut RslMlxStreamRaw,
+        handle: c_int,
+        d_model: c_int,
+        vocab: c_int,
+        out: *mut f32,
+    ) -> c_int;
+    fn rsl_mlx_pipe_argmax(
+        s: *mut RslMlxStreamRaw,
+        x: *const f32,
+        n: c_int,
+        scale: f32,
+        out: *mut u32,
+    ) -> c_int;
+    fn rsl_mlx_pipe_sample(
+        s: *mut RslMlxStreamRaw,
+        x: *const f32,
+        n: c_int,
+        scale: f32,
+        samp: *const PipeSampleArgs,
+        out: *mut u32,
+    ) -> c_int;
+
     // A MoE layer's decode FFN opening a decode chain (see `moe_ffn_f32`).
     #[allow(clippy::too_many_arguments)]
     fn rsl_mlx_moe_ffn_f32(
@@ -4251,6 +4308,219 @@ pub unsafe fn decode_chain_head(
         0 => Ok(ChainHead::NotTaken),
         _ => Err(MlxError::Kernel(0)),
     }
+}
+
+// ===== The pipelined decode =====
+// A decode step whose sampled token stays on the GPU: `pipe_embed` opens the step's chain
+// with the embedding row of the token in a slot of the stream's token buffer (the previous
+// step's device argmax wrote it, or the host), the decode blocks chain as usual, and
+// `pipe_head` closes it with the output norm, the LM head and the device argmax into another
+// slot — committed, NOT waited. The host encodes the next step while this one runs, then
+// `pipe_wait`s for it and reads its token.
+
+/// Open a decode chain whose input is row `pipe_tok[slot]` of the embedding `table` (block
+/// format `code`, `[vocab][d_model]`, a device pointer this stream's registry resolves), times
+/// `scale`; `host_tok` (Some) is written into the slot first. `bank`: the step's slab bank (0 /
+/// 1 — consecutive steps alternate, so a step can be encoded while the previous one runs; set
+/// even where this declines). `true` = opened (the first decode block continues it); `false`
+/// = nothing done (the format has no device gather, a chain is open, ...).
+///
+/// # Safety
+/// `table` must be a live device pointer from this backend's registry.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn pipe_embed(
+    stream: &MlxStream,
+    code: i32,
+    table: *const c_void,
+    vocab: usize,
+    d_model: usize,
+    scale: f32,
+    slot: usize,
+    host_tok: Option<u32>,
+    bank: usize,
+) -> bool {
+    let tok = match host_tok {
+        Some(t) if t <= i32::MAX as u32 => t as c_int,
+        Some(_) => return false,
+        None => -1,
+    };
+    rsl_mlx_pipe_embed(
+        stream.raw(),
+        code,
+        table,
+        vocab as c_int,
+        d_model as c_int,
+        scale,
+        slot as c_int,
+        tok,
+        (bank & 1) as c_int,
+    ) == 1
+}
+
+/// What [`pipe_head`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeHead {
+    /// The step is committed (not waited); its token lands in the slot.
+    Submitted,
+    /// Nothing done: drain the chain and compute the head as usual.
+    NotTaken,
+    /// The chain completed, its residual in `hidden`; no head.
+    Drained,
+}
+
+/// The largest top-k the device draw takes ([`PipeSampleArgs::top_k`]).
+pub const PIPE_TOP_K_MAX: u32 = 64;
+
+/// A device draw of the pipelined decode ([`pipe_head`], [`pipe_sample`]): the token the
+/// engine's sampler would pick with uniform `u` from a temperature softmax (`inv_temp` = 1 /
+/// temperature), min-p (0 = off), top-k (1..=[`PIPE_TOP_K_MAX`]) and top-p (1 = off), the
+/// kept tokens walked in index order — after the repetition / frequency / presence penalties
+/// (`repeat` 1 / `freq` 0 / `pres` 0 = none) over `win[..pen_n]` plus the token in slot
+/// `in_slot` (-1: none), each distinct token once (`pen_n` + the slot <= 64). The engine
+/// verifies every draw against its sampler.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipeSampleArgs {
+    pub u: f32,
+    pub inv_temp: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: i32,
+    pub repeat: f32,
+    pub freq: f32,
+    pub pres: f32,
+    pub pen_n: i32,
+    pub in_slot: i32,
+    pub win: [u32; 64],
+}
+
+impl PipeSampleArgs {
+    /// A draw with no penalty.
+    pub fn draw(u: f32, inv_temp: f32, top_p: f32, min_p: f32, top_k: i32) -> Self {
+        Self {
+            u,
+            inv_temp,
+            top_p,
+            min_p,
+            top_k,
+            repeat: 1.0,
+            freq: 0.0,
+            pres: 0.0,
+            pen_n: 0,
+            in_slot: -1,
+            win: [0; 64],
+        }
+    }
+}
+
+/// Close the open decode chain with the output RMSNorm (`norm_w`, `eps`), the LM head
+/// (`head_w`: block format `code`, `[vocab][hidden.len()]`, a registered device pointer) and
+/// the device pick from `logit_scale` x its logits (the argmax; the draw `sample` describes
+/// where it is Some) into `pipe_tok[out_slot]`, every buffer committed as step `handle` and
+/// not waited. `Err` = the chained layers failed.
+///
+/// # Safety
+/// `head_w` must be a live device pointer from this backend's registry; `norm_w` holds
+/// `hidden.len()` floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn pipe_head(
+    stream: &MlxStream,
+    hidden: &mut [f32],
+    norm_w: &[f32],
+    eps: f32,
+    code: i32,
+    head_w: *const c_void,
+    vocab: usize,
+    logit_scale: f32,
+    out_slot: usize,
+    handle: usize,
+    sample: Option<&PipeSampleArgs>,
+) -> Result<PipeHead, MlxError> {
+    if norm_w.len() < hidden.len() {
+        return Ok(PipeHead::NotTaken);
+    }
+    match rsl_mlx_pipe_head(
+        stream.raw(),
+        hidden.as_mut_ptr(),
+        norm_w.as_ptr(),
+        eps,
+        code,
+        head_w,
+        vocab as c_int,
+        hidden.len() as c_int,
+        logit_scale,
+        out_slot as c_int,
+        (handle & 3) as c_int,
+        sample.map_or(std::ptr::null(), |a| a as *const PipeSampleArgs),
+    ) {
+        1 => Ok(PipeHead::Submitted),
+        2 => Ok(PipeHead::Drained),
+        0 => Ok(PipeHead::NotTaken),
+        _ => Err(MlxError::Kernel(0)),
+    }
+}
+
+/// Wait for step `handle` and read `pipe_tok[slot]` (None: just wait). `Err` = the GPU
+/// reported an error.
+pub fn pipe_wait(stream: &MlxStream, handle: usize, slot: Option<usize>) -> Result<u32, MlxError> {
+    let mut tok: u32 = 0;
+    let s = slot.map(|s| s as c_int).unwrap_or(-1);
+    // SAFETY: the stream is live; `tok` is a valid out-pointer.
+    let rc = unsafe { rsl_mlx_pipe_wait(stream.raw(), (handle & 3) as c_int, s, &mut tok) };
+    if rc == 1 {
+        Ok(tok)
+    } else {
+        Err(MlxError::Kernel(0))
+    }
+}
+
+/// The logits a waited step `handle` left (`out.len()` = vocab) of a `d_model` model:
+/// `true` = copied.
+pub fn pipe_logits(stream: &MlxStream, handle: usize, d_model: usize, out: &mut [f32]) -> bool {
+    // SAFETY: the stream is live; `out` holds `out.len()` floats.
+    unsafe {
+        rsl_mlx_pipe_logits(
+            stream.raw(),
+            (handle & 3) as c_int,
+            d_model as c_int,
+            out.len() as c_int,
+            out.as_mut_ptr(),
+        ) == 1
+    }
+}
+
+/// The pipelined decode's device argmax over HOST logits (`scale` x each; the parity probe):
+/// None where it could not run.
+pub fn pipe_argmax(stream: &MlxStream, x: &[f32], scale: f32) -> Option<u32> {
+    if x.is_empty() {
+        return None;
+    }
+    let mut out: u32 = 0;
+    // SAFETY: the stream is live; `x` holds `x.len()` floats.
+    let rc =
+        unsafe { rsl_mlx_pipe_argmax(stream.raw(), x.as_ptr(), x.len() as c_int, scale, &mut out) };
+    (rc == 1).then_some(out)
+}
+
+/// The pipelined decode's device draw over HOST logits (`scale` x each; the parity probe):
+/// None where it could not run.
+pub fn pipe_sample(stream: &MlxStream, x: &[f32], scale: f32, a: &PipeSampleArgs) -> Option<u32> {
+    if x.is_empty() {
+        return None;
+    }
+    let mut out: u32 = 0;
+    // SAFETY: the stream is live; `x` holds `x.len()` floats; `a` is a valid pointer.
+    let rc = unsafe {
+        rsl_mlx_pipe_sample(
+            stream.raw(),
+            x.as_ptr(),
+            x.len() as c_int,
+            scale,
+            a,
+            &mut out,
+        )
+    };
+    (rc == 1).then_some(out)
 }
 
 /// One set of MoE experts for [`moe_ffn_f32`]: each expert's gate / up / down DEVICE

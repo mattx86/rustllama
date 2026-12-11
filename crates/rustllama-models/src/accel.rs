@@ -17169,6 +17169,398 @@ pub fn mlx_decode_chain_head(
     })
 }
 
+// ===== The PIPELINED decode: the accel half =====
+//
+// A decode step whose sampled token stays on the device. The engine-facing driver
+// (`crate::pipe_decode`) brackets ONE forward with [`pipe_step_begin`] / [`pipe_step_end`];
+// inside it the forward asks [`pipe_chain_embed`] for its input row (the device gathers it
+// from a token slot — the previous step's device pick, no host lookup) and
+// [`pipe_chain_head`] for its output (the device norms, projects and picks the token into
+// another slot, every buffer committed and NOT waited). The driver encodes step t + 1 while
+// step t runs and reads token t with [`pipe_wait`] after: the GPU no longer idles through each
+// token's drain, sampling, embedding and first-layer encode. Metal implements it; on any
+// other backend every hook answers "not taken" and the forward runs as before (a CUDA step
+// graph or the SYCL chain can take the same hooks).
+
+/// The token slot a host-known input token is written to (slots 0 / 1 are the ring the
+/// pipelined steps' device picks alternate in).
+pub const PIPE_HOST_SLOT: usize = 2;
+
+/// One pipelined decode step, as the driver hands it to the forward.
+#[derive(Clone, Copy, Debug)]
+pub struct PipeStep {
+    /// The input token where the host knows it; `None` = the device pick in `in_slot`.
+    pub host_tok: Option<u32>,
+    pub in_slot: usize,
+    /// The step still running whose pick is `in_slot` — waited for where the device cannot
+    /// gather the row (the host then looks it up).
+    pub prev: Option<usize>,
+    /// The slot this step's pick goes to.
+    pub out_slot: usize,
+    /// The step's handle (its command buffers, its logits buffer).
+    pub handle: usize,
+    /// The step's slab bank: consecutive steps alternate, so a step can be encoded while the
+    /// previous one runs.
+    pub bank: usize,
+    /// The step's draw (`None`: the argmax).
+    pub sample: Option<crate::pipe_decode::SampleArgs>,
+}
+
+/// What [`pipe_step_end`] reports about the step's forward.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipeStepOutcome {
+    /// The head and the device pick were submitted: the token comes from [`pipe_wait`]. Else
+    /// the forward wrote the logits on the host, as a synchronous forward does.
+    pub submitted: bool,
+    /// The previous step's pick, where the forward had to wait for it (the device declined
+    /// the gather) — the driver's collect of that step then just reads it.
+    pub materialized: Option<u32>,
+    /// A device failure: the step's output is not valid.
+    pub failed: bool,
+}
+
+thread_local! {
+    static PIPE_STEP: std::cell::Cell<Option<PipeStep>> = const { std::cell::Cell::new(None) };
+    static PIPE_OUT: std::cell::Cell<PipeStepOutcome> = const {
+        std::cell::Cell::new(PipeStepOutcome { submitted: false, materialized: None, failed: false })
+    };
+}
+
+/// Bracket one forward as pipelined step `step` (this thread).
+pub fn pipe_step_begin(step: PipeStep) {
+    PIPE_STEP.set(Some(step));
+    PIPE_OUT.set(PipeStepOutcome::default());
+}
+
+/// End the step [`pipe_step_begin`] opened: what its forward did.
+pub fn pipe_step_end() -> PipeStepOutcome {
+    PIPE_STEP.set(None);
+    PIPE_OUT.replace(PipeStepOutcome::default())
+}
+
+/// Whether the device kernels of the pipelined decode passed their parity probe
+/// ([`VERDICT_PIPE_KERNELS_MLX`]: the device embedding gather and argmax). Fail-closed.
+///
+/// [`VERDICT_PIPE_KERNELS_MLX`]: rustllama_tuner::VERDICT_PIPE_KERNELS_MLX
+fn pipe_kernels_mlx_ok() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| kernel_verdict(rustllama_tuner::VERDICT_PIPE_KERNELS_MLX))
+}
+
+/// Whether the Metal decode chain may open with the DEVICE embedding of its token
+/// ([`pipe_chain_embed`]): the gather's parity verdict, the decode chain's gates and the
+/// unified K/V (a pipelined step's K/V rows must already be in the host slabs when it is
+/// left running). `RUSTLLAMA_MLX_CHAIN_EMBED=0` = the host lookup in the synchronous decode.
+/// Pipelined and synchronous steps take the same embedding, so their tokens agree.
+fn mlx_chain_embed_ok() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("RUSTLLAMA_MLX_CHAIN_EMBED").map_or(true, |v| v != "0"))
+        && mlx_active()
+        && pipe_kernels_mlx_ok()
+        && dev_attn_mlx_enabled()
+        && mlx_block_chain_enabled()
+        && mlx_unified_kv()
+        && n_gpu_layers() > 0
+}
+
+/// Whether the pipelined decode runs (`crate::pipe_decode`) for a greedy or a `sampled`
+/// decode: a backend that implements it is active (Metal: [`mlx_chain_embed_ok`] and the
+/// in-chain head) and the perf verdict (`tune --pipe-decode`: the same tokens as the
+/// synchronous decode, and faster — [`VERDICT_DECODE_PIPELINED`] greedy,
+/// [`VERDICT_DECODE_PIPELINED_SAMPLED`] sampled) with the kernels' parity verdicts (the
+/// device draw's too, sampled). `RUSTLLAMA_PIPE_DECODE=0|1` overrides the greedy verdicts,
+/// `RUSTLLAMA_PIPE_DECODE_SAMPLED=0|1` the sampled ones; `RUSTLLAMA_PIPE_DECODE=0` turns
+/// both off.
+///
+/// [`VERDICT_DECODE_PIPELINED`]: rustllama_tuner::VERDICT_DECODE_PIPELINED
+/// [`VERDICT_DECODE_PIPELINED_SAMPLED`]: rustllama_tuner::VERDICT_DECODE_PIPELINED_SAMPLED
+pub fn pipe_decode_enabled(sampled: bool) -> bool {
+    static GATE: OnceLock<bool> = OnceLock::new();
+    let greedy = *GATE.get_or_init(|| {
+        verdict_gate_all(
+            "RUSTLLAMA_PIPE_DECODE",
+            &[
+                rustllama_tuner::VERDICT_PIPE_KERNELS_MLX,
+                rustllama_tuner::VERDICT_DECODE_PIPELINED,
+            ],
+        )
+    });
+    static SAMPLED: OnceLock<bool> = OnceLock::new();
+    let gate = if sampled {
+        std::env::var("RUSTLLAMA_PIPE_DECODE").map_or(true, |v| v != "0")
+            && *SAMPLED.get_or_init(|| {
+                verdict_gate_all(
+                    "RUSTLLAMA_PIPE_DECODE_SAMPLED",
+                    &[
+                        rustllama_tuner::VERDICT_PIPE_KERNELS_MLX,
+                        rustllama_tuner::VERDICT_PIPE_SAMPLE_MLX,
+                        rustllama_tuner::VERDICT_DECODE_PIPELINED_SAMPLED,
+                    ],
+                )
+            })
+    } else {
+        greedy
+    };
+    static HEAD: OnceLock<bool> = OnceLock::new();
+    gate && mlx_chain_embed_ok()
+        && *HEAD
+            .get_or_init(|| std::env::var("RUSTLLAMA_MLX_CHAIN_HEAD").map_or(true, |v| v != "0"))
+}
+
+/// What the forward should do for its input row ([`pipe_chain_embed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainEmbed {
+    /// The device gathered the row into the decode chain, which is now open: the first
+    /// decode block continues it (`hidden` is not read).
+    Device,
+    /// Look token `0` up on the host, as usual.
+    Host(i32),
+}
+
+/// The decode forward's input row for `token_id` from the embedding `table`
+/// (`[vocab][d]`) times `scale`: gathered on the device into an open decode chain where the
+/// backend can, else looked up on the host. In a pipelined step whose input is the previous
+/// step's DEVICE pick, a decline waits for that step and returns its token.
+pub fn pipe_chain_embed(
+    table: &Tensor,
+    token_id: i32,
+    scale: f32,
+    d: usize,
+    vocab: usize,
+) -> ChainEmbed {
+    let step = PIPE_STEP.get();
+    let (host_tok, slot, bank) = match step {
+        Some(s) => (
+            s.host_tok,
+            if s.host_tok.is_some() {
+                PIPE_HOST_SLOT
+            } else {
+                s.in_slot
+            },
+            s.bank,
+        ),
+        None => match u32::try_from(token_id) {
+            Ok(t) => (Some(t), PIPE_HOST_SLOT, 0),
+            Err(_) => return ChainEmbed::Host(token_id),
+        },
+    };
+    if mlx_chain_embed_ok() && mlx_gather_embed(table, host_tok, slot, bank, scale, d, vocab) {
+        return ChainEmbed::Device;
+    }
+    match (host_tok, step) {
+        (Some(t), _) => ChainEmbed::Host(t as i32),
+        (None, Some(s)) => {
+            // The previous step's pick is still on the device: wait for it.
+            let r = s.prev.map_or(Err(()), |h| pipe_wait(h, Some(s.in_slot)));
+            match r {
+                Ok(t) => {
+                    PIPE_OUT.with(|o| {
+                        let mut v = o.get();
+                        v.materialized = Some(t);
+                        o.set(v);
+                    });
+                    ChainEmbed::Host(t as i32)
+                }
+                Err(_) => {
+                    pipe_mark_failed();
+                    ChainEmbed::Host(0)
+                }
+            }
+        }
+        (None, None) => ChainEmbed::Host(token_id),
+    }
+}
+
+fn pipe_mark_failed() {
+    PIPE_OUT.with(|o| {
+        let mut v = o.get();
+        v.failed = true;
+        o.set(v);
+    });
+}
+
+/// Open the Metal decode chain with the device gather of a token's embedding row.
+fn mlx_gather_embed(
+    table: &Tensor,
+    host_tok: Option<u32>,
+    slot: usize,
+    bank: usize,
+    scale: f32,
+    d: usize,
+    vocab: usize,
+) -> bool {
+    if weight_forced_to_cpu(table)
+        || d == 0
+        || table.element_count() as usize != vocab * d
+        || host_tok.is_some_and(|t| t as usize >= vocab)
+        || !MLX_CHAIN_PENDING.with(|p| p.borrow().is_empty())
+        || MLX_CHAIN_OPEN.get()
+    {
+        return false;
+    }
+    let Some((code, _)) = mlx_block_weight_kind(table.dtype) else {
+        return false;
+    };
+    MLX_ATTN.with(|cell| {
+        let Ok(mut slot_ref) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ctx) = slot_ref.as_mut() else {
+            return false;
+        };
+        let Some(w) = resolve_block_weight_mlx(ctx, table) else {
+            return false;
+        };
+        // SAFETY: `w` is the cache's registered device pointer for `table` ([vocab][d]).
+        let ok =
+            unsafe { mk::pipe_embed(&ctx.stream, code, w, vocab, d, scale, slot, host_tok, bank) };
+        if ok {
+            MLX_CHAIN_OPEN.set(true);
+        }
+        ok
+    })
+}
+
+/// The pipelined step's output: where this forward is a pipelined step ([`pipe_step_begin`])
+/// and its residual is in an open Metal decode chain, close the chain with the output norm,
+/// the LM head and the device argmax of `logit_scale` x the logits into the step's slot, all
+/// committed and not waited. `Some(true)` = submitted (the logits are NOT written; skip the
+/// head); `Some(false)` = the chain drained, `hidden` written (or stale after a GPU error),
+/// no logits — compute the head as usual; `None` = nothing done (not a pipelined step, or not
+/// taken) — finish as usual. Not with a final logit soft-cap (the argmax does not apply it).
+pub fn pipe_chain_head(
+    hidden: &mut [f32],
+    output_norm: &[f32],
+    eps: f32,
+    lm_head: &Tensor,
+    vocab: usize,
+    logit_scale: f32,
+    softcapped: bool,
+) -> Option<bool> {
+    let step = PIPE_STEP.get()?;
+    if MLX_CHAIN_PENDING.with(|p| p.borrow().is_empty()) && !MLX_CHAIN_OPEN.get() {
+        return None;
+    }
+    let d = hidden.len();
+    if softcapped
+        || !mlx_active()
+        || weight_forced_to_cpu(lm_head)
+        || current_layer_idx() >= n_gpu_layers()
+        || crate::imatrix_collect::is_collecting()
+        || crate::lora::lora_adapts(&lm_head.name)
+        || crate::lora::row_lora_adapts(&lm_head.name)
+        || d == 0
+        || vocab == 0
+        || output_norm.len() < d
+        || lm_head.element_count() as usize != vocab * d
+        // A chained layer whose K/V row still has to be copied to the host (a non-unified
+        // mirror) cannot be left running.
+        || !MLX_CHAIN_PENDING.with(|p| p.borrow().iter().all(|e| matches!(e.host, HostKvRaw::Dev)))
+    {
+        return None;
+    }
+    let (code, _) = mlx_block_weight_kind(lm_head.dtype)?;
+    MLX_ATTN.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let ctx = slot.as_mut()?;
+        let w = resolve_block_weight_mlx(ctx, lm_head)?;
+        let draw = step.sample.map(|a| {
+            let mut d = mk::PipeSampleArgs::draw(
+                a.u,
+                a.inv_temp,
+                a.top_p,
+                a.min_p,
+                a.top_k.min(mk::PIPE_TOP_K_MAX) as i32,
+            );
+            if let Some(p) = a.pen {
+                // The window the host knows, then the step's input token: appended here where
+                // the host has it (a host token, or the previous step's pick the gather had
+                // to wait for), else read by the device from its slot.
+                let n = (p.n as usize).min(p.win.len());
+                d.win[..n].copy_from_slice(&p.win[..n]);
+                d.pen_n = n as i32;
+                d.repeat = p.repeat;
+                d.freq = p.frequency;
+                d.pres = p.presence;
+                match step.host_tok.or(PIPE_OUT.get().materialized) {
+                    Some(t) => {
+                        d.win[n] = t;
+                        d.pen_n += 1;
+                    }
+                    None => d.in_slot = step.in_slot as i32,
+                }
+            }
+            d
+        });
+        // SAFETY: the stream is this thread's context's; `w` is the cache's registered device
+        // pointer for the head; `output_norm` holds `d` floats.
+        let r = unsafe {
+            mk::pipe_head(
+                &ctx.stream,
+                hidden,
+                &output_norm[..d],
+                eps,
+                code,
+                w,
+                vocab,
+                logit_scale,
+                step.out_slot,
+                step.handle,
+                draw.as_ref(),
+            )
+        };
+        match r {
+            Ok(mk::PipeHead::NotTaken) => None,
+            Ok(mk::PipeHead::Submitted) => {
+                MLX_CHAIN_OPEN.set(false);
+                // Every chained layer's K/V row is in the host slabs (checked above).
+                MLX_CHAIN_PENDING.with(|p| p.borrow_mut().clear());
+                PIPE_OUT.with(|o| {
+                    let mut v = o.get();
+                    v.submitted = true;
+                    o.set(v);
+                });
+                Some(true)
+            }
+            Ok(mk::PipeHead::Drained) => {
+                MLX_CHAIN_OPEN.set(false);
+                mlx_chain_scatter_pending(ctx);
+                Some(false)
+            }
+            Err(_) => {
+                MLX_CHAIN_OPEN.set(false);
+                MLX_CHAIN_PENDING.with(|p| p.borrow_mut().clear());
+                pipe_mark_failed();
+                tracing::warn!("Metal pipelined decode step failed in its chained layers");
+                Some(false)
+            }
+        }
+    })
+}
+
+/// Wait for pipelined step `handle` and read its pick from token slot `slot` (None: wait
+/// only). `Err` = a device failure (or no backend context on this thread).
+pub fn pipe_wait(handle: usize, slot: Option<usize>) -> Result<u32, ()> {
+    MLX_ATTN.with(|cell| {
+        let slot_ref = cell.try_borrow().map_err(|_| ())?;
+        let ctx = slot_ref.as_ref().ok_or(())?;
+        mk::pipe_wait(&ctx.stream, handle, slot).map_err(|_| ())
+    })
+}
+
+/// The logits a waited pipelined step `handle` left on the device (`out.len()` = vocab, a
+/// `d`-wide model): `true` = copied (before the `logit_scale` the head's argmax applied).
+pub fn pipe_logits(handle: usize, d: usize, out: &mut [f32]) -> bool {
+    MLX_ATTN.with(|cell| {
+        let Ok(slot_ref) = cell.try_borrow() else {
+            return false;
+        };
+        slot_ref
+            .as_ref()
+            .is_some_and(|ctx| mk::pipe_logits(&ctx.stream, handle, d, out))
+    })
+}
+
 /// Whether a MoE layer's decode FFN runs on the Metal device after the decode block ran its
 /// attention alone ([`try_moe_ffn_mlx`]): the `moe:dev_ffn_mlx` parity verdict (fail-closed),
 /// `RUSTLLAMA_MLX_MOE_FFN=0|1` overriding.

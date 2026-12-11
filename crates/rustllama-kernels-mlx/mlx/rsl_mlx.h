@@ -441,6 +441,47 @@ int rsl_mlx_decode_chain_head(rsl_mlx_stream *s, float *hidden, int d_model,
                               const float *norm_w, float eps, int code,
                               const void *head_w, int vocab, float *logits);
 
+/* The PIPELINED decode: a step's chain opens with the embedding row of the token in token
+ * slot `slot` (written first from the host where tok >= 0; else the previous step's device
+ * argmax wrote it) of `table` (block format `code`, [vocab][d_model], a device pointer), times
+ * `scale`; `bank` 0 / 1 alternates the steps' slabs. 1 = opened, 0 = declined (host lookup). */
+int rsl_mlx_pipe_embed(rsl_mlx_stream *s, int code, const void *table, int vocab, int d_model,
+                       float scale, int slot, int tok, int bank);
+/* A sampled pick (rsl_mlx_pipe_head / rsl_mlx_pipe_sample): the host's uniform `u`, 1 /
+ * temperature, top-p (1 = off), min-p (0 = off) and top-k (1..=64); first the penalties
+ * (repeat 1 / freq 0 / pres 0 = none) over the window win[0..pen_n] plus the token in slot
+ * `in_slot` (-1: none), each distinct token once (pen_n + the slot <= 64). */
+typedef struct rsl_mlx_pipe_sample_args {
+    float u;
+    float inv_temp;
+    float top_p;
+    float min_p;
+    int top_k;
+    float repeat;
+    float freq;
+    float pres;
+    int pen_n;
+    int in_slot;
+    unsigned win[64];
+} rsl_mlx_pipe_sample_args;
+/* Close the open chain with the output norm, the LM head and the device pick (logit_scale x
+ * each logit; the argmax, or a draw where `samp` is not null) into token slot `out_slot`,
+ * committed as step `handle` and NOT waited. 1 = submitted; 0 = not taken (drain as usual);
+ * 2 = drained, the residual in `hidden`, no head; -1 = the chain failed. */
+int rsl_mlx_pipe_head(rsl_mlx_stream *s, float *hidden, const float *norm_w, float eps,
+                      int code, const void *head_w, int vocab, int d_model, float logit_scale,
+                      int out_slot, int handle, const rsl_mlx_pipe_sample_args *samp);
+/* Wait for step `handle`, then read token slot `slot` into *tok (slot < 0: wait only). 1 = ok,
+ * 0 = a GPU error. */
+int rsl_mlx_pipe_wait(rsl_mlx_stream *s, int handle, int slot, unsigned *tok);
+/* The logits a waited step `handle` left: 1 = `vocab` floats copied into `out` (HOST). */
+int rsl_mlx_pipe_logits(rsl_mlx_stream *s, int handle, int d_model, int vocab, float *out);
+/* The pipelined decode's device argmax over HOST logits (the parity probe). 1 = *out written. */
+int rsl_mlx_pipe_argmax(rsl_mlx_stream *s, const float *x, int n, float scale, unsigned *out);
+/* The pipelined decode's device draw over HOST logits (the parity probe). 1 = *out written. */
+int rsl_mlx_pipe_sample(rsl_mlx_stream *s, const float *x, int n, float scale,
+                        const rsl_mlx_pipe_sample_args *samp, unsigned *out);
+
 /* A MoE layer's decode FFN after an attention-only decode block: the picked experts' gate /
  * up, SiLU (act bit 0: GeGLU) · up, downs and a weighted combine into the residual `hidden`
  * (HOST, post-attention), opening a decode chain left open for the next block (drained by

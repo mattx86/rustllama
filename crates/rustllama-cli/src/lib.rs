@@ -726,6 +726,15 @@ pub enum Command {
         /// card that never thrashes). CUDA-only; a first-load sub-stage (Stage 1e-g).
         #[arg(long)]
         q4k_direct: bool,
+        /// Pipelined vs synchronous decode A/B (`rustllama_models::pipe_decode`: the sampled
+        /// token stays on the device and step t + 1 is submitted before token t is read): one
+        /// `model bench` child per arm, `RUSTLLAMA_PIPE_DECODE=1/0` greedy and
+        /// `RUSTLLAMA_PIPE_DECODE_SAMPLED=1/0` sampled, and the PERF verdicts
+        /// `decode:pipelined` / `decode:pipelined_sampled` = the SAME tokens AND faster
+        /// decode. Metal only (the backend that implements it); a `tune --all` sub-stage
+        /// (Stage 1e-h).
+        #[arg(long)]
+        pipe_decode: bool,
         /// FLOAT4 + depth-2-prefetch decode-flash A/B (`pipe4`): with the whole-decode
         /// step graph forced ON, measure DECODE tok/s with the split-fused kernel then
         /// pipe4 (vectorized K/V loads + register prefetch that hide the ~87%
@@ -1103,6 +1112,24 @@ pub enum ModelCmd {
         /// completion token from that row.
         #[arg(long)]
         no_head: bool,
+        /// Decode with this sampler instead of the plain argmax (each defaults to off:
+        /// temperature 0, no top-k / top-p / min-p, no penalty, seed 0).
+        #[arg(long)]
+        temperature: Option<f32>,
+        #[arg(long)]
+        top_k: Option<u32>,
+        #[arg(long)]
+        top_p: Option<f32>,
+        #[arg(long)]
+        min_p: Option<f32>,
+        #[arg(long)]
+        repeat_penalty: Option<f32>,
+        #[arg(long)]
+        presence_penalty: Option<f32>,
+        #[arg(long)]
+        frequency_penalty: Option<f32>,
+        #[arg(long)]
+        seed: Option<u64>,
     },
 }
 
@@ -1557,7 +1584,25 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             backend,
             threads,
             no_head,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repeat_penalty,
+            presence_penalty,
+            frequency_penalty,
+            seed,
         }) => {
+            let samp = BenchSampling {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repeat_penalty,
+                presence_penalty,
+                frequency_penalty,
+                seed,
+            };
             rustllama_models::accel::set_bench_prefill_no_head(no_head);
             // `bench` drives synthetic decode — don't let it train the MoE
             // routed-expert usage sidecar (see the `tune` arm) — and, like llama-bench's
@@ -1576,6 +1621,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 repeats,
                 backend,
                 threads,
+                samp,
             )
         }
         Command::Config(ConfigCmd::Show) => config_show(&config_path),
@@ -1650,6 +1696,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             decode_split_fused,
             decode_flash_pipe4,
             q4k_direct,
+            pipe_decode,
             kv_mirror_f16,
             moe_vram_margin,
             cacheblend,
@@ -2012,6 +2059,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             if q4k_direct {
                 return cmd_tune_q4k_direct(&config_path, model, repeats);
+            }
+            if pipe_decode {
+                return cmd_tune_pipe_decode(&config_path, model, repeats);
             }
             if kv_mirror_f16 {
                 return cmd_tune_kv_mirror_f16(&config_path, model, repeats);
@@ -8176,6 +8226,167 @@ fn cmd_tune_q4k_direct(
     Ok(())
 }
 
+/// The margin a pipelined decode must beat the synchronous one by (median decode tok/s) for
+/// `tune --pipe-decode` to enable it: a draw stays synchronous.
+const PIPE_DECODE_MIN_GAIN: f64 = 1.005;
+
+/// `tune --pipe-decode` (Stage 1e-h): A/B the PIPELINED decode (`rustllama_models::pipe_decode`)
+/// against the synchronous one and persist the PERF verdicts `accel::pipe_decode_enabled`
+/// reads (with the device kernels' parity verdicts `pipe:kernels_mlx` / `pipe:sample_mlx`,
+/// which `--validate-kernels` banks): `decode:pipelined` from a greedy pair of arms,
+/// `decode:pipelined_sampled` from a sampled one (temperature 0.7, top-k 20, top-p 0.8,
+/// presence penalty 1, seed 1 — the engine verifies each device draw). Each arm is a `model
+/// bench` CHILD with `RUSTLLAMA_PIPE_DECODE=1/0` (`..._SAMPLED=1/0`; the env wins over the
+/// verdict), at depth 512 as decode is served after a prompt. On only where both arms
+/// produced the SAME tokens (`model bench`'s `tokens` digest) AND the pipelined arm's median
+/// decode beat the synchronous one by [`PIPE_DECODE_MIN_GAIN`]. An arm that did not engage (no
+/// device steps: another backend, MLA, a hybrid, a soft-capped head, the kernels' verdicts
+/// off) leaves the verdict unset.
+fn cmd_tune_pipe_decode(
+    config_path: &std::path::Path,
+    model_override: Option<String>,
+    repeats: u32,
+) -> anyhow::Result<()> {
+    let cfg = rustllama_config::load(config_path).unwrap_or_default();
+    let model_path = effective_model_path(model_override, &cfg, config_path)?;
+
+    println!("rustllama tune --pipe-decode");
+    println!("  model = {}", model_path.display());
+
+    if !rustllama_models::accel::mlx_active() {
+        println!(
+            "  → skipped (no active Metal GPU) — the pipelined decode is implemented by the \
+             Metal decode chain; verdict left unset"
+        );
+        return Ok(());
+    }
+
+    let model_str = model_path.to_string_lossy().to_string();
+    let cfg_str = config_path.to_string_lossy().to_string();
+    let reps = repeats.max(6).to_string();
+    // (median decode tok/s, token digest, device steps, redrawn steps) of one arm.
+    let arm = |extra: &[&str], env: (&str, &str)| -> Option<(f64, String, u64, u64)> {
+        let mut args: Vec<&str> = vec![
+            "--config",
+            &cfg_str,
+            "--model",
+            &model_str,
+            "--ctx-size",
+            "2048",
+            "--prompt-tokens",
+            "512",
+            "--decode-tokens",
+            "64",
+            "--repeats",
+            &reps,
+            "--no-head",
+        ];
+        args.extend_from_slice(extra);
+        let text = tune_bench_child(&args, &[env])?;
+        let tps = bench_stat(&text, "decode", "median")?;
+        let line = |label: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(label) && l.contains(':'))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, v)| v.trim().to_string())
+        };
+        let tokens = line("tokens")?;
+        let pipelined = line("pipelined");
+        let steps = pipelined
+            .as_deref()
+            .and_then(|v| {
+                v.split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        // "<n> device steps, <r> redrawn"
+        let redrawn = pipelined
+            .as_deref()
+            .and_then(|v| v.split(',').nth(1))
+            .and_then(|v| {
+                v.split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        Some((tps, tokens, steps, redrawn))
+    };
+
+    // Greedy (the argmax, no penalty: the device pick is the token), then a sampled decode
+    // the engine verifies — a chat's sampler: temperature, top-k, top-p and a presence
+    // penalty, a fixed seed.
+    let sampled_args = [
+        "--temperature",
+        "0.7",
+        "--top-k",
+        "20",
+        "--top-p",
+        "0.8",
+        "--presence-penalty",
+        "1.0",
+        "--seed",
+        "1",
+    ];
+    let pairs: [(&str, &[&str], &str, &str); 2] = [
+        (
+            "greedy",
+            &[],
+            "RUSTLLAMA_PIPE_DECODE",
+            rustllama_tuner::VERDICT_DECODE_PIPELINED,
+        ),
+        (
+            "sampled",
+            &sampled_args,
+            "RUSTLLAMA_PIPE_DECODE_SAMPLED",
+            rustllama_tuner::VERDICT_DECODE_PIPELINED_SAMPLED,
+        ),
+    ];
+    for (what, extra, env, name) in pairs {
+        println!("  [{what}]");
+        let piped = arm(extra, (env, "1"));
+        let sync = arm(extra, (env, "0"));
+        match (piped, sync) {
+            (Some((p, pt, steps, redrawn)), Some((s, st, _, _))) if steps > 0 => {
+                let same = pt == st;
+                let on = same && p > s * PIPE_DECODE_MIN_GAIN;
+                println!("  synchronous = {s:.2} tok/s decode  tokens {st}");
+                println!(
+                    "  pipelined   = {p:.2} tok/s decode  tokens {pt}  ({:+.1}%, {steps} device \
+                     steps, {redrawn} redrawn)",
+                    (p / s - 1.0) * 100.0
+                );
+                println!(
+                    "  → {}",
+                    if !same {
+                        "SYNCHRONOUS — the pipelined decode picked different tokens"
+                    } else if on {
+                        "PIPELINED — the same tokens, faster"
+                    } else {
+                        "SYNCHRONOUS — the same tokens, not faster here"
+                    }
+                );
+                persist_kernel_verdicts(&[(name.to_string(), on)])?;
+                println!("  → persisted verdict {name} = {on}");
+            }
+            (Some(_), Some(_)) => {
+                println!(
+                    "  → not measured (the pipelined arm kept no token on the device: this \
+                     model's forward or the device kernels' verdicts do not take it); verdict \
+                     left unset"
+                );
+            }
+            _ => {
+                println!(
+                    "  → not measured (a `model bench` arm produced no decode timing); verdict \
+                     left unset"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run `rustllama model bench <args>` as a CHILD process with `envs` set, for a tune stage
 /// whose arms must not share a process (a process-wide decision the arm flips, or state a
 /// first arm leaves behind), and return its stdout + stderr — `None` if it could not start
@@ -11179,6 +11390,51 @@ fn cmd_tune_all(
     }
 
     println!();
+    println!(
+        "Stage 1e-h/10: pipelined decode (A/B the device-picked greedy decode vs the synchronous one)"
+    );
+    println!("--------");
+    // Read after Stage 1c banked this build's verdicts: the pipelined decode runs on the
+    // Metal decode chain and its device kernels' parity verdict.
+    let pipe_ready = cache_dir
+        .as_deref()
+        .and_then(|d| rustllama_tuner::load_cache(d, &cache_key).ok().flatten())
+        .is_some_and(|t| {
+            let v = |k: &str| t.kernel_verdicts.get(k).copied().unwrap_or(false);
+            v(rustllama_tuner::VERDICT_ATTN_DEV_RESIDENT_BLOCK_MLX)
+                && v(rustllama_tuner::VERDICT_PIPE_KERNELS_MLX)
+        });
+    let has_pipe_decode = cached
+        .as_ref()
+        .map(|t| {
+            t.kernel_verdicts
+                .contains_key(rustllama_tuner::VERDICT_DECODE_PIPELINED)
+                && t.kernel_verdicts
+                    .contains_key(rustllama_tuner::VERDICT_DECODE_PIPELINED_SAMPLED)
+                && t.kernel_build_id == build_id
+        })
+        .unwrap_or(false);
+    if cap_seq {
+        println!("{SEQ_SKIP}");
+    } else if !pipe_ready {
+        println!(
+            "(skipped: no Metal decode chain with passing pipelined-decode kernels — the only \
+             backend that implements it)"
+        );
+    } else if skip(has_pipe_decode) {
+        println!("(skipped: pipelined-decode verdict already cached for this build)");
+    } else if let Err(e) = run_tune_stage_subprocess(
+        config_path,
+        &model_clone_for_stages,
+        "--pipe-decode",
+        thorough,
+        "1e-h (pipelined decode)",
+        &[],
+    ) {
+        tracing::warn!(error = %e, "stage 1e-h (pipelined decode) failed; continuing");
+    }
+
+    println!();
     println!("Stage 1b/10: per-device perf (each GPU + CPU tier decode tok/s — heat placement)");
     println!("--------");
     if skip(has_per_device_perf) {
@@ -13651,6 +13907,20 @@ fn bench_backend_report(requested: BenchBackend, n_gpu_layers: u32) -> String {
     s
 }
 
+/// `model bench`'s sampler flags: each `None` keeps the argmax decode's value (temperature 0,
+/// no top-k / top-p / min-p, no penalty, seed 0).
+#[derive(Clone, Copy, Debug, Default)]
+struct BenchSampling {
+    temperature: Option<f32>,
+    top_k: Option<u32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repeat_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    seed: Option<u64>,
+}
+
 /// fields without writing to disk. The synthetic prompt is a
 /// monotonic token sequence (1, 2, 3, …) clipped to the vocab — any
 /// real model has a vocab in the thousands, so this exercises the
@@ -13668,6 +13938,7 @@ fn bench(
     repeats: u32,
     backend: BenchBackend,
     threads: Option<usize>,
+    samp: BenchSampling,
 ) -> anyhow::Result<()> {
     use rustllama_engine::{ContiguousEngine, SamplingParams};
 
@@ -13977,15 +14248,17 @@ fn bench(
     // than enumerating every field — the struct has grown over
     // time (mirostat, logprobs, grammar, ...) and the bench
     // doesn't care about most of them.
+    // `--temperature` etc. replace the argmax (`tune --pipe-decode`'s sampled arms).
     let sampling = SamplingParams {
-        temperature: 0.0,
-        top_p: 1.0,
-        top_k: 0,
+        temperature: samp.temperature.unwrap_or(0.0),
+        top_p: samp.top_p.unwrap_or(1.0),
+        top_k: samp.top_k.unwrap_or(0),
+        min_p: samp.min_p.unwrap_or(0.0),
         typical_p: 1.0,
-        repeat_penalty: 1.0,
-        presence_penalty: 0.0,
-        frequency_penalty: 0.0,
-        seed: 0,
+        repeat_penalty: samp.repeat_penalty.unwrap_or(1.0),
+        presence_penalty: samp.presence_penalty.unwrap_or(0.0),
+        frequency_penalty: samp.frequency_penalty.unwrap_or(0.0),
+        seed: samp.seed.unwrap_or(0),
         max_tokens: decode_tokens,
         stop: Vec::new(),
         ..SamplingParams::default()
@@ -13996,6 +14269,9 @@ fn bench(
     let mut wall_ms = Vec::with_capacity(repeats as usize);
 
     rustllama_kernels_cuda::phase_prof::reset(); // RUSTLLAMA_PHASE_PROFILE accounting
+    let mut last_generated: Vec<u32> = Vec::new();
+    let pipe_steps0 = rustllama_models::pipe_decode::device_steps();
+    let redraws0 = rustllama_models::pipe_decode::redraws();
     for r in 0..repeats {
         cpu.clear_prefix_cache();
         // Profile the LAST run only: earlier runs carry one-time warm-up (allocs, staging).
@@ -14003,7 +14279,7 @@ fn bench(
             rustllama_kernels_cuda::phase_prof::reset();
         }
         let t = std::time::Instant::now();
-        let _generated = cpu
+        last_generated = cpu
             .generate_token_ids(&prompt_ids, decode_tokens, &sampling)
             .map_err(|e| anyhow::anyhow!("generate failed: {e}"))?;
         let wall = t.elapsed().as_secs_f64() * 1000.0;
@@ -14048,6 +14324,19 @@ fn bench(
     // reads it from its arms' output).
     if rustllama_models::accel::kv_mirror_f16_hits() > 0 {
         println!("  kv mirror     : f16");
+    }
+    // The greedy tokens of the last run (FNV-1a over their ids) — `tune --pipe-decode`
+    // compares its two arms' — and how many decode steps kept their token on the device.
+    let fnv = last_generated
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &t| {
+            (h ^ t as u64).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    println!("  tokens        : {fnv:016x} ({})", last_generated.len());
+    let pipe_steps = rustllama_models::pipe_decode::device_steps() - pipe_steps0;
+    if pipe_steps > 0 {
+        let redraws = rustllama_models::pipe_decode::redraws() - redraws0;
+        println!("  pipelined     : {pipe_steps} device steps, {redraws} redrawn");
     }
     // Phase profiler (RUSTLLAMA_PHASE_PROFILE=1): per-call matvec H2D/kernel/D2H
     // split, batched=prefill GEMM vs single=decode matvec — localizes the

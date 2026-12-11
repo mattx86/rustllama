@@ -30,6 +30,7 @@ pub mod moe;
 pub mod page_table;
 pub mod paged_kv_cache;
 pub mod paged_kv_store;
+pub mod pipe_decode;
 pub mod qwen4_arch;
 pub mod shared_paged_kv;
 pub mod vision_arch;

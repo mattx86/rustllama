@@ -163,6 +163,14 @@ EXPORTS
     rsl_mlx_decode_block_drain
     rsl_mlx_decode_chain_head
 
+    ; The pipelined decode (a step's token kept on the GPU)
+    rsl_mlx_pipe_embed
+    rsl_mlx_pipe_head
+    rsl_mlx_pipe_wait
+    rsl_mlx_pipe_logits
+    rsl_mlx_pipe_argmax
+    rsl_mlx_pipe_sample
+
     ; Device-resident PREFILL block (one command buffer a layer)
     rsl_mlx_prefill_block_f32
     rsl_mlx_prefill_block_fetch

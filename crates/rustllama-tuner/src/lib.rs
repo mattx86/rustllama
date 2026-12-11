@@ -458,6 +458,36 @@ pub const VERDICT_MOE_DEV_FFN_MLX: &str = "moe:dev_ffn_mlx";
 /// name. `accel::mlx_moe_route_enabled` reads it (fail-closed).
 pub const VERDICT_MOE_DEV_ROUTE_MLX: &str = "moe:dev_route_mlx";
 
+/// The PIPELINED decode's Metal kernels (`rsl_mlxf_gather_*`: a token's embedding row looked
+/// up on the device from a token slot; `rsl_mlxf_argmax_*`: the greedy pick of the logits into
+/// a slot, the host sampler's tie / NaN semantics) — CORRECTNESS, banked by `tune
+/// --validate-kernels` from the `doctor --metal-parity` probe of the same name (the gather vs
+/// the CPU embedding lookup per block format, the argmax vs `sampling::argmax` on crafted
+/// logits). Gates the device embedding of the Metal decode chain and the pipelined decode.
+pub const VERDICT_PIPE_KERNELS_MLX: &str = "pipe:kernels_mlx";
+
+/// The PIPELINED decode (a decode step's token kept on the device: step t + 1 is encoded and
+/// committed before the host reads token t) — PERF + PARITY, banked by `tune --pipe-decode`
+/// from two `model bench` children: the same greedy tokens as the synchronous decode AND a
+/// faster decode. `accel::pipe_decode_enabled` reads it (fail-closed).
+pub const VERDICT_DECODE_PIPELINED: &str = "decode:pipelined";
+
+/// The SAMPLED pick of the pipelined decode on Metal (`rsl_mlxf_topk_part` +
+/// `rsl_mlxf_sample_final`: the top-k of the logits, then a draw from the host's uniform
+/// through temperature, min-p, top-k and top-p) — CORRECTNESS, banked by `tune
+/// --validate-kernels` from the `doctor --metal-parity` probe of the same name: the device
+/// draw vs `pipe_decode::sample_ref` and vs the engine's own sampler over the same uniforms,
+/// every disagreement a near-tie at a cut or a draw boundary. Gates the sampled pipelined
+/// decode (whose every token the engine re-checks with its sampler anyway).
+pub const VERDICT_PIPE_SAMPLE_MLX: &str = "pipe:sample_mlx";
+
+/// The SAMPLED pipelined decode (temperature / top-k <= 64 / top-p / min-p: the device draws
+/// the token from the engine sampler's uniform, the engine verifies it while the next step
+/// runs) — PERF + PARITY, banked by `tune --pipe-decode` from two sampled `model bench`
+/// children: the same tokens as the synchronous decode AND a faster decode.
+/// `accel::pipe_decode_enabled(true)` reads it (fail-closed).
+pub const VERDICT_DECODE_PIPELINED_SAMPLED: &str = "decode:pipelined_sampled";
+
 /// Kernel verdict: a MoE layer's PREFILL FFN on the Metal device (an attention-only
 /// prefill block keeps the residual and the FFN input on the device; the chunk is routed on
 /// the host; the rows gathered by expert, each expert's gate / up / down GEMM over its rows,
