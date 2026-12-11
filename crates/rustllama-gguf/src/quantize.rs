@@ -58,8 +58,8 @@ pub enum QuantizeError {
     #[error("writer: {0}")]
     Write(#[from] WriteError),
     #[error(
-        "tensor {name:?} cannot be re-quantized to {target:?}: element count {n} not a \
-         multiple of the target block size {block_size}"
+        "tensor {name:?} is corrupt: element count {n} not a multiple of its {target:?} \
+         block size {block_size}"
     )]
     BadElementCount {
         name: String,
@@ -313,36 +313,11 @@ pub fn quantize_gguf<W: Write + Seek>(
             return Err(QuantizeError::UnsupportedTargetDtype(target));
         }
 
-        // Shape-misalignment auto-passthrough. Real models contain
-        // small per-head SSM / MTP / bias / norm tensors whose
-        // element count doesn't divide the target dtype's block
-        // size (e.g. `blk.0.ssm_a` at 32 elements vs IQ1_S's
-        // 256-block layout). Hard-failing would force the user to
-        // hand-write recipe rules for every such tensor; instead
-        // we silently fall back to the source dtype and let the
-        // tensor pass through unchanged. Matches llama.cpp's
-        // `--leave-output-tensor`-style "if it doesn't fit, leave
-        // it alone" default.
+        // Real models hold tensors whose rows the target's block does
+        // not divide (a 4-wide `ssm_conv1d`, Gemma 3 1B's 1152-wide rows
+        // under a K-quant): `fit_row_blocks` picks what is written.
         let n = t.element_count();
-        let block_size = target_block_size(target);
-        if n % block_size != 0 {
-            if target != t.dtype {
-                // Re-quantize target was infeasible — pass through.
-                // The src dtype's block size always divides its own
-                // element count (it was loaded successfully), so the
-                // passthrough never trips this check.
-                target = t.dtype;
-            } else {
-                // Already passthrough but somehow misaligned —
-                // genuine corruption. Surface the error.
-                return Err(QuantizeError::BadElementCount {
-                    name: t.name.clone(),
-                    target,
-                    n,
-                    block_size,
-                });
-            }
-        }
+        target = fit_row_blocks(t, target)?;
         // Recipes stay authoritative — warn (don't override) when an
         // MTP head lands below 8 bits per weight.
         warn_if_mtp_below_8bpw(&t.name, target);
@@ -556,19 +531,7 @@ pub fn quantize_gguf_to_path_with_imatrix<P: AsRef<std::path::Path>>(
             return Err(QuantizeError::UnsupportedTargetDtype(target));
         }
         let n = t.element_count();
-        let block_size = target_block_size(target);
-        if n % block_size != 0 {
-            if target != t.dtype {
-                target = t.dtype;
-            } else {
-                return Err(QuantizeError::BadElementCount {
-                    name: t.name.clone(),
-                    target,
-                    n,
-                    block_size,
-                });
-            }
-        }
+        target = fit_row_blocks(t, target)?;
         // Recipes stay authoritative — warn (don't override) when an
         // MTP head lands below 8 bits per weight.
         warn_if_mtp_below_8bpw(&t.name, target);
@@ -800,19 +763,7 @@ pub fn quantize_gguf_to_path_with_encoder_imatrix<P: AsRef<std::path::Path>>(
             return Err(QuantizeError::UnsupportedTargetDtype(target));
         }
         let n = t.element_count();
-        let block_size = target_block_size(target);
-        if n % block_size != 0 {
-            if target != t.dtype {
-                target = t.dtype;
-            } else {
-                return Err(QuantizeError::BadElementCount {
-                    name: t.name.clone(),
-                    target,
-                    n,
-                    block_size,
-                });
-            }
-        }
+        target = fit_row_blocks(t, target)?;
         // Recipes stay authoritative — warn (don't override) when an
         // MTP head lands below 8 bits per weight.
         warn_if_mtp_below_8bpw(&t.name, target);
@@ -1300,6 +1251,67 @@ fn encode_cpu_tensor_serial(
         })?;
     }
     Ok(())
+}
+
+/// The dtype a tensor is actually written as. A block never crosses a row
+/// (`dims[0]`, the innermost): every row-wise kernel reads a row as whole
+/// blocks, and llama.cpp refuses a file whose row length is not a multiple of
+/// its type's block size. This checked the ELEMENT COUNT until 2026-12, so a
+/// 4-wide `ssm_conv1d.weight` (Qwen3.5) was written as Q4_0 and Gemma 3 1B's
+/// 1152-wide rows (4.5 super-blocks) as Q4_K. Where the target's block does
+/// not divide the row: the nearest format of 32-weight blocks
+/// ([`row_block_fallback`]: Q4_K -> Q5_0, Q6_K -> Q8_0, ...), else the source
+/// dtype, else — a source whose own blocks cross rows, a file written before
+/// this check — F32, its values exactly. A source whose element count its own
+/// block does not divide is corrupt: an error.
+fn fit_row_blocks(t: &crate::TensorInfo, target: GgmlType) -> Result<GgmlType, QuantizeError> {
+    let row = t.dims.first().copied().unwrap_or(1);
+    let fits = |d: GgmlType| row % target_block_size(d) == 0;
+    if fits(target) {
+        return Ok(target);
+    }
+    if target != t.dtype {
+        if let Some(f) = row_block_fallback(target).filter(|&f| fits(f) && encoder_supported(f)) {
+            return Ok(f);
+        }
+        if fits(t.dtype) {
+            return Ok(t.dtype);
+        }
+    }
+    let n = t.element_count();
+    let block_size = target_block_size(t.dtype);
+    if n % block_size != 0 {
+        return Err(QuantizeError::BadElementCount {
+            name: t.name.clone(),
+            target: t.dtype,
+            n,
+            block_size,
+        });
+    }
+    Ok(GgmlType::F32)
+}
+
+/// A format of 32-weight blocks at about `target`'s bits per weight, for rows
+/// its 256-weight super-blocks do not divide (`None`: no such stand-in).
+fn row_block_fallback(target: GgmlType) -> Option<GgmlType> {
+    Some(match target {
+        GgmlType::Q4_K => GgmlType::Q5_0,
+        GgmlType::Q5_K => GgmlType::Q5_1,
+        GgmlType::Q6_K | GgmlType::Q8_K => GgmlType::Q8_0,
+        GgmlType::Q2_K
+        | GgmlType::Q3_K
+        | GgmlType::IQ4_XS
+        | GgmlType::IQ3_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ1_M
+        | GgmlType::IQ1_S
+        | GgmlType::TQ1_0
+        | GgmlType::TQ2_0 => GgmlType::IQ4_NL,
+        _ => return None,
+    })
 }
 
 /// Number of elements per quantization block for the target dtype.
@@ -2549,6 +2561,87 @@ mod tests {
         let re = Gguf::open(&tmp_dst).unwrap();
         assert_eq!(re.tensor("blk.0.ssm_a").unwrap().dtype, GgmlType::F32);
 
+        let _ = std::fs::remove_file(&tmp_src);
+        let _ = std::fs::remove_file(&tmp_dst);
+    }
+
+    /// Blocks never cross a row (`dims[0]`). A 4-wide conv whose element
+    /// count Q4_0 divides stays F32; Gemma 3 1B-style 1152-wide rows under
+    /// Q4_K take Q5_0; a source written with blocks across rows (the old
+    /// element-count check: a 4-wide Q4_0 conv) is rewritten as F32 with
+    /// its values exactly.
+    #[test]
+    fn pipeline_keeps_blocks_inside_rows() {
+        let ramp = |n: usize| {
+            (0..n)
+                .map(|i| ((i % 37) as f32 - 18.0) / 7.0)
+                .collect::<Vec<_>>()
+        };
+        let conv = ramp(4 * 64);
+        let wide = ramp(1152 * 2);
+        let bad = ramp(4 * 64);
+        let mut bad_q = vec![0u8; GgmlType::Q4_0.byte_size(bad.len() as u64) as usize];
+        encode_tensor_from_f32(GgmlType::Q4_0, &bad, &mut bad_q);
+        let mut bad_ref = vec![0.0f32; bad.len()];
+        dequant_tensor_to_f32(GgmlType::Q4_0, &bad_q, &mut bad_ref);
+        let f32_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+
+        let mut src_buf = GgufWriter::new(Cursor::new(Vec::<u8>::new()));
+        src_buf.add_metadata("a", MetadataValue::U32(1)).unwrap();
+        src_buf
+            .declare_tensor("blk.0.ssm_conv1d.weight", vec![4, 64], GgmlType::F32)
+            .unwrap();
+        src_buf
+            .declare_tensor("blk.0.attn_q.weight", vec![1152, 2], GgmlType::F32)
+            .unwrap();
+        src_buf
+            .declare_tensor("blk.1.ssm_conv1d.weight", vec![4, 64], GgmlType::Q4_0)
+            .unwrap();
+        src_buf.finish_header().unwrap();
+        src_buf
+            .write_tensor_data("blk.0.ssm_conv1d.weight", &f32_bytes(&conv))
+            .unwrap();
+        src_buf
+            .write_tensor_data("blk.0.attn_q.weight", &f32_bytes(&wide))
+            .unwrap();
+        src_buf
+            .write_tensor_data("blk.1.ssm_conv1d.weight", &bad_q)
+            .unwrap();
+        let src_bytes = src_buf.finish().unwrap().into_inner();
+        let tmp_src = std::env::temp_dir().join("rustllama_quantize_rowblocks_src.gguf");
+        std::fs::write(&tmp_src, &src_bytes).unwrap();
+        let src = Gguf::open(&tmp_src).unwrap();
+
+        let mut plan = QuantizePlan::uniform(GgmlType::Q4_K);
+        plan.overrides
+            .push(("blk.0.ssm_conv1d.weight".into(), GgmlType::Q4_0));
+        let mut dst = GgufWriter::new(Cursor::new(Vec::<u8>::new()));
+        quantize_gguf(&src, &mut dst, &plan).unwrap();
+        let out_bytes = dst.finish().unwrap().into_inner();
+        let tmp_dst = std::env::temp_dir().join("rustllama_quantize_rowblocks_dst.gguf");
+        std::fs::write(&tmp_dst, &out_bytes).unwrap();
+        let re = Gguf::open(&tmp_dst).unwrap();
+
+        let conv_t = re.tensor("blk.0.ssm_conv1d.weight").unwrap();
+        assert_eq!(conv_t.dtype, GgmlType::F32);
+        assert_eq!(
+            re.tensor("blk.0.attn_q.weight").unwrap().dtype,
+            GgmlType::Q5_0
+        );
+        let bad_t = re.tensor("blk.1.ssm_conv1d.weight").unwrap();
+        assert_eq!(bad_t.dtype, GgmlType::F32);
+        let got: Vec<f32> = re
+            .tensor_bytes("blk.1.ssm_conv1d.weight")
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(got, bad_ref);
+
+        drop(re);
+        drop(src);
         let _ = std::fs::remove_file(&tmp_src);
         let _ = std::fs::remove_file(&tmp_dst);
     }
