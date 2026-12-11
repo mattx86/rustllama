@@ -1200,6 +1200,32 @@ commands in the chat REPL/TUI mirror this verb set):
   reference's own noise is in those). OPEN: Qwen3-1.7B / 4B pp512 5-7% behind Q4_0 (the affine
   warp-specialized GEMM; TFB is off in MA4's wide tile); x86 CPU decode of 8-bit dirs behind
   (31.9 vs 38.0).
+- **MA kernels on SYCL** (`rsl_kernels.cpp`, block codes 22..27): the six MLX affine formats
+  run as stored through the generic block machinery. DECODE: `RslMmvqGen` f32 lanes, four
+  16-weight lanes a 64-weight block; lane t takes word t of each 16-byte code run (elements 16p
+  + 4t + e), so one load instruction's four lanes read 16 contiguous bytes, and the bias rides
+  the lane's activation sum (one multiply-add a lane). MA4 / MA5 / MA6 share one nibble lane
+  (`RslDeqMaNib<HI>`); MA3 / MA5's extra bit is spread into each byte by one multiply. PREFILL:
+  int8 words `RslW8MA2..MA8` (the unsigned codes as int8, the bias Q4_1's minimum term; MA8's
+  codes XOR 0x80, its bias b + 128 s) for the int8 GEMM and the int8 decode records, and each
+  format's `deq8` for the tiled f32 GEMM. Accepted wherever codes 0..21 are: the decode /
+  prefill blocks, the per-op single-row / fused gate-up / batched paths (`packed_matvec_kind`,
+  verdict-gated past IQ1_M), the hybrid forward and the MoE decode / prefill FFNs. The
+  per-format int8 masks the decode block, prefill block and MoE prefill carry in `flags >> 8`
+  are a 64-bit flags word now (a 32-bit word held codes 0..23 only). Verdicts: `matvec:ma<b>` /
+  `matvecb:ma<b>` / `fused:ma<b>` (exact vs `rustllama_gguf::ma`); `gemm:w8a8_sycl:ma<b>` (on:
+  0.34-0.55 vs 0.61-0.90 ms f32 at 128 tokens on an Iris Xe); `matvec:w8a8_sycl:ma<b>`
+  (fail-closed off there: int8 0.94-1.57x the f32 lanes' time per shape — they already stream).
+  The MoE probes run an ma4 / ma6 pair, and the MoE prefill probe fails where the int8 path did
+  not engage (`w8a8_not_engaged`). Iris Xe, Qwen3-0.6B dirs, pp512 ms / decode tok/s at depth
+  512, two interleaved rounds (llama.cpp SYCL on the GGUF at the same width): 3bit 964-2437 /
+  17.3-30.1 (Q3_K 1071-1260 / 11.7-14.0), 4bit 775-1592 / 15.8-36.4 (Q4_0 1166-1432 /
+  8.1-16.5), 6bit 1099-1636 / 10.8-22.8 (Q6_K 1468-1581 / 10.4-11.6), 8bit 1082-1427 /
+  15.5-18.7 (Q8_0 1237-1565 / 11.7-15.9); Qwen3.5-4B-4bit (hybrid forward) 6068-9644 /
+  3.56-7.17 (Q4_K_S 9429-9713 / 3.30-3.95). Greedy text identical SYCL vs CPU on five dirs
+  (Qwen3-0.6B 3 / 4 / 8-bit, Qwen3.5-0.8B-4bit, Llama-3.2-1B-Instruct-4bit). OPEN: MA8 prefill
+  ~10% behind our Q8_0 (1082-1182 vs 944-1033 ms); x86 CPU BF16 prefill (any BF16 model, MLX dir
+  or GGUF) 2.3-2.8x behind llama.cpp's, BF16 decode 2x ahead.
 - **Pipelined decode** (`rustllama-models/src/pipe_decode.rs`: the `PipelinedDecode`
   capability — `submit` / `collect` / `discard` — a backend implements; `DevicePipe` over the
   llama forward and the `accel::pipe_*` hooks; the engine's `try_pipelined_decode` in every
@@ -1274,15 +1300,31 @@ commands in the chat REPL/TUI mirror this verb set):
   Granite's attention_multiplier fold takes MA blocks (`Tensor::scaled` scales their f16
   scale and bias). DATA: opening reads only the headers; a float tensor kept as stored is a
   window of its safetensors mapping where its offset is aligned for its type (many
-  mlx-community files leave the header unpadded: then it is copied — Qwen3-0.6B-bf16 1137 MiB);
-  everything re-laid is written once, row-parallel, into ONE anonymous mapping on the first data
-  access (`mlx::Built`, a shard past the files') — pagefile-backed, not reclaimable file pages.
-  Laptop CPU, `serve` to `/healthz` + one 8-token completion, ctx 4096, dir vs a GGUF of the same
-  model (ready s / peak working set MiB): Qwen3-0.6B-4bit 2.8-3.3 / 1040 (319 MiB re-laid in
-  0.6-0.8 s) vs Q4_0 3.8 / 726; -8bit 3.9-4.5 / 1493-1600 vs Q8_0 3.8-4.5 / 936; -bf16
-  (unpadded) 7.6-12.3 / 1291-1506 vs BF16 5.5-8.0 / 1285-1312; Qwen3.5-0.8B-bf16 (aligned, 1
-  MiB re-laid) 6.1-7.2 / 1644-1649 vs 6.0-7.5 / 1632-1664; peak private +58 MiB. The extra
-  working set is the copy plus the safetensors pages read to make it. SURFACES: every loader,
+  mlx-community files leave the header unpadded: then it is copied — Qwen3-0.6B-bf16 1137 MiB).
+  Everything re-laid is written ONCE into a RE-LAY CACHE FILE (`mlx/cache.rs`):
+  `models/.mlx-relay/<128-bit FNV of the canonical dir>.rlc`, never inside the model directory;
+  a 4 KiB header (magic, format, key, length, directory), then the data. The key hashes the
+  importer's sources (`build.rs`), each weight file's name / size / mtime, `config.json` and the
+  re-laid table; a mismatched file is rewritten. It is written on the first data access
+  (`mlx::Built`), row-parallel by positioned writes into a temporary file (pages go to the page
+  cache, not the working set), synced and renamed; the safetensors pages read for it are dropped
+  from the working set (`VirtualUnlock` / `MADV_DONTNEED`). It is then mapped read-only like a
+  GGUF: borrowed under the zero-copy rules, reclaimable. A later open maps it and reads no
+  safetensors data. Any write failure falls back to one anonymous mapping (pagefile-backed);
+  `RUSTLLAMA_MLX_RELAY_CACHE=0` forces that, a path moves the cache, and `model rm` / Ollama
+  delete remove the file. Laptop CPU, `serve` + one 8-token completion, ctx 4096, dir (cold /
+  warm) vs a GGUF of the same model, peak working set MiB: Qwen3-0.6B-4bit 574 / 573 vs Q4_0 727
+  (cache 320 MiB); -8bit 932 / 931 vs Q8_0 937 (604 MiB); -bf16 (unpadded) 1307 / 1307 vs BF16
+  1312 (1137 MiB); Qwen3.5-0.8B-bf16 1653 / 1653 vs 1665 (1.9 MiB). With the cache off: 802 /
+  1370 / 2436 / 1652, the in-memory copy plus the safetensors pages read to make it. Peak
+  private, warm vs GGUF: 1344-1348 vs 1371-1372 (Qwen3.5 734 vs 755). A cold load peaks ~83 MiB
+  higher only because the re-lay starts rayon's 20 workers during the load (43 vs 23 threads at
+  ready); private after the first request is the same. Load time from a hot page cache, warm dir
+  vs GGUF: 0.67-0.98 vs 0.61-1.12 s (Qwen3.5 1.34 vs 1.28); a cold load adds the write, 1.6-3.8
+  s. GOTCHA (measuring loads on Windows): a connect to a port not yet listening retries for ~2
+  s, so a `/healthz` poll steps the ready time by ~0.5 s — take the log's "listening"
+  timestamp; and evict or pre-read both files, or the GGUF's first read from disk looks like a
+  dir win. SURFACES: every loader,
   peek and `model inspect` reads a directory as a file, and so do `serve --model <dir>`, the
   on-demand load, `model list` / `/api/tags` (format "mlx", quantization "mlx-<b>bit"), `model
   rm`, `model bench` and `tune` (keyed by the directory name); `model pull owner/repo` fetches
@@ -1386,6 +1428,13 @@ commands in the chat REPL/TUI mirror this verb set):
   cos ~0.6" was this bug. Checked against unsloth's IQ1_S experts vs the same experts as
   IQ2_S in another of their quants: cos 0.84 / norm ratio 1.05 decoded right, 0.46 / 1.9
   the old way.
+- **Quantize: a block never crosses a row** (`quantize.rs`, `fit_row_blocks`): a target's block
+  must divide `dims[0]`, the row length — every row-wise kernel reads a row as whole blocks, and
+  llama.cpp refuses the file otherwise. Until 2026-12 it checked the ELEMENT COUNT, so a 4-wide
+  `ssm_conv1d` (Qwen3.5) was written as Q4_0 and Gemma 3 1B's 1152-wide rows as Q4_K. A misfit
+  takes a 32-weight-block stand-in (Q4_K -> Q5_0, Q5_K -> Q5_1, Q6_K -> Q8_0, the 2- to 4-bit K /
+  IQ formats -> IQ4_NL), else the source dtype; a source written the old way is rewritten as F32,
+  its values exactly.
 - **IQ3_XXS grid:** `IQ3XXS_GRID` (rustllama-gguf `dequant.rs`, the one source of the
   CUDA / SYCL / Metal build.rs tables and the encoder) had four wrong entries at 168..=171
   — one holding a byte of 172, not an IQ3_XXS magnitude (`{4, 12, .., 52, 62}`) — and
