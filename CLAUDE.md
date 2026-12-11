@@ -1168,6 +1168,74 @@ commands in the chat REPL/TUI mirror this verb set):
   ~0.36 ms a token (Qwen3-0.6B: ~112 us first buffer's start, ~170 us drain wake-up, ~65 us
   host) — the 2-10% decode gap to it. OPEN: a device-side sampler + embedding gather so step
   t+1 is encoded before the drain.
+- **MLX / safetensors model directories** (`rustllama-gguf/src/mlx/`): a Hugging Face
+  checkpoint directory (`config.json` + `*.safetensors` + `tokenizer.json`) — an
+  `mlx-community/*` upload (affine `.weight` / `.scales` / `.biases` at any bits / group,
+  per-module overrides in `quantization`, or the `mxfp4` / `nvfp4` / `mxfp8` modes) or an
+  unquantized one — opens AS A GGUF (`Gguf::open(dir)` → `mlx::open_dir`; `mlx::is_model_dir`
+  decides; AWQ / GPTQ `quant_method` checkpoints keep their own loader). CONFIG: `config.json`
+  (or its `text_config`) becomes the `{arch}.*` metadata (`config::plan`, from the HF field
+  semantics), each tensor its GGUF name (`names::map`), a vision / audio tower left out.
+  TOKENIZER: `tokenizer.json` rides along whole as `tokenizer.huggingface.json` and the
+  tokenizer crate builds from it, with the BOS / EOS / pad / end-of-turn ids (`tok::metadata`);
+  BOS is `add_bos_token` from tokenizer_config.json, else whether the post-processor's
+  `TemplateProcessing` starts a sequence with it — also inside a `Sequence` of processors, as
+  Llama 3's is (read at the top level only, the Llama-3.2 dir had 53 tokens where mlx-lm has
+  54). CHAT TEMPLATE: tokenizer_config.json's `chat_template` (a string or HF's named list),
+  else `chat_template.jinja`, else `chat_template.json`; the template environment has HF's
+  `strftime_now(format)` (UTC, `strftime_utc`) — Granite 3.x calls it unguarded (every chat
+  render failed as "unknown function"), Llama 3.x where defined. `generation_config.json` is
+  the first tier of `recommended_sampling`. ARCHITECTURES: `llama` / `mistral` / `mixtral`,
+  `granite`, `granitemoe`, `smollm3`, `qwen2`, `qwen3`, `qwen2_moe`, `qwen3_moe`, `phi3`,
+  `gemma` / `gemma2` / `gemma3(_text)`, `glm4`, `deepseek_v2` / `v3` (→ `deepseek2`),
+  `qwen3_5(_text)`, `qwen3_5_moe`, `qwen3_next`; REFUSED with a message: any other
+  `model_type` (gpt-oss, olmo2, ...), SmolLM3's NoPE layers (`no_rope_layers`), a MoE with
+  `decoder_sparse_step` != 1 or `mlp_only_layers`, an unknown `rope_scaling` type. WEIGHTS:
+  MLX affine at a group of 64 or a multiple → MA2..MA8 (`relay`, the same codes); a group of
+  32 at 4 / 5 bits → Q4_1 / Q5_1 (exact), other group-32 widths → f16; the micro-scaled modes
+  → our MXFP4 / NVFP4 / MXFP8 (lossless); floats as stored (bf16 as BF16), 1-D weights f32.
+  LAYOUT: the interleaved-RoPE families (`llama`, `mistral`, `granite*`, `smollm3`) get their
+  q / k rows reordered per head (`gguf[h·hd + 2i + j] = hf[h·hd + j·hd/2 + i]`, codes and
+  scales together); Gemma's and HF Qwen3.5's norms become `1 + w` (an MLX conversion of
+  Qwen3.5 already holds it, told apart by the conv taps' layout); Qwen3.5's value heads go
+  GROUPED → TILED; `A_log` → `ssm_a = -exp(A_log)`; per-expert matrices stacked, fused
+  `qkv_proj` / `gate_up_proj` split; llama3 / LongRoPE divisors → `rope_freqs.weight`;
+  Granite's attention_multiplier fold takes MA blocks (`Tensor::scaled` scales their f16
+  scale and bias). DATA: opening reads only the headers; a float tensor kept as stored is a
+  window of its safetensors mapping where its offset is aligned for its type (many
+  mlx-community files leave the header unpadded: then it is copied — Qwen3-0.6B-bf16 1137 MiB);
+  everything re-laid is written once, row-parallel, into ONE anonymous mapping on the first data
+  access (`mlx::Built`, a shard past the files') — pagefile-backed, not reclaimable file pages.
+  Laptop CPU, `serve` to `/healthz` + one 8-token completion, ctx 4096, dir vs a GGUF of the same
+  model (ready s / peak working set MiB): Qwen3-0.6B-4bit 2.8-3.3 / 1040 (319 MiB re-laid in
+  0.6-0.8 s) vs Q4_0 3.8 / 726; -8bit 3.9-4.5 / 1493-1600 vs Q8_0 3.8-4.5 / 936; -bf16
+  (unpadded) 7.6-12.3 / 1291-1506 vs BF16 5.5-8.0 / 1285-1312; Qwen3.5-0.8B-bf16 (aligned, 1
+  MiB re-laid) 6.1-7.2 / 1644-1649 vs 6.0-7.5 / 1632-1664; peak private +58 MiB. The extra
+  working set is the copy plus the safetensors pages read to make it. SURFACES: every loader,
+  peek and `model inspect` reads a directory as a file, and so do `serve --model <dir>`, the
+  on-demand load, `model list` / `/api/tags` (format "mlx", quantization "mlx-<b>bit"), `model
+  rm`, `model bench` and `tune` (keyed by the directory name); `model pull owner/repo` fetches
+  the whole directory into `models/owner__repo`, and a request may name it by that hub ref
+  (`owner/repo` matches the id `owner__repo` exactly, case aside, nothing looser —
+  `match_model_name`). `ContiguousEngine::load_mlx` (the llama-only dequantizing transcode)
+  remains only for MLX dirs without a `tokenizer.json`. CHECKS: synthetic directories per family
+  (`mlx::tests`; `rustllama-models tests/mlx_import.rs`: affine weights at every width, group 64
+  and 128, run as their values; a directory's logits = those of the GGUF written from its
+  bytes), `RUSTLLAMA_MLX_VS_GGUF="<dir>=<gguf>;..."` (`mlx::tests::real_dir_vs_gguf`),
+  `RUSTLLAMA_TOK_PAIRS` (tokenizer `hf_dir_vs_gguf`: 0 mismatches on Qwen3, Qwen3.5, gemma-3,
+  SmolLM2). Dir vs a GGUF of the same weights (CPU, f32 activations, teacher-forced over two
+  texts): Qwen3-0.6B-bf16 vs BF16 98 / 98 top-1, mean |Δ| 0.0000; SmolLM2-135M vs F16 106 / 106,
+  0.0013; Qwen3.5-0.8B-bf16 101 / 102, 0.0031 — greedy chats identical. Against the bf16
+  checkpoint, MLX 8 / 6 / 4 / 3-bit 93 / 92 / 83 / 59 of 98, 0.060 / 0.126 / 0.412 / 1.405;
+  GGUF Q8_0 / Q4_0 / Q4_K_M / Q3_K 93 / 82 / 81 / 65, 0.075 / 0.410 / 0.471 / 0.685 (MLX 3-bit
+  holds its tied embedding / head at 3 bits, the Q3_K GGUF at Q8_0). Vs mlx-lm (on an M4, logits
+  cast to f32; ours on the x86 CPU, f32 activations): Qwen3-0.6B-4bit 96 / 98, 0.0298;
+  Llama-3.2-1B-Instruct-4bit 97 / 97, 0.0021; gemma-3-1b-it-4bit 111 / 111, 0.0039;
+  Qwen3.5-0.8B-4bit 101 / 102, 0.0173. WRITE-BLIND (synthetic only): `qwen2_moe` / `qwen3_moe` /
+  `granitemoe` / `mixtral`, `deepseek_v2` / `v3`, `qwen3_next`, `glm4`, the micro-scaled modes
+  (Qwen1.5-MoE-A2.7B-4bit ran on the M4: see MA kernels). Coherent greedy chats: Llama-3.2-1B,
+  Qwen2.5-0.5B, gemma-2-2b, granite-3.3-2b, Phi-3.5-mini, Qwen3.5-0.8B / 4B, gemma-3-1b (4-bit),
+  SmolLM2-135M.
 - **Split GGUFs** (`<stem>-0000k-of-0000n.gguf`; the metadata in file 1 with
   `split.count` / `split.tensors.count`): `Gguf::open` on ANY file of a set opens the
   whole set from file 1 — each tensor records its shard (`TensorInfo::shard`) and a
