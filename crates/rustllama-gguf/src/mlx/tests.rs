@@ -190,48 +190,6 @@ fn ramp(n: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// With no `add_bos_token` in tokenizer_config.json, BOS follows the tokenizer's own
-/// post-processor: a `TemplateProcessing` that starts with it, alone or inside a
-/// `Sequence` (Llama 3.2's tokenizer.json — read as no BOS before, so every Llama 3.2 MLX
-/// prompt went in without `<|begin_of_text|>`); not a template that starts with the text.
-#[test]
-fn bos_from_post_processor() {
-    let tmpl = |first: serde_json::Value| {
-        json!({"type": "TemplateProcessing",
-            "single": [first, {"Sequence": {"id": "A", "type_id": 0}}],
-            "pair": [], "special_tokens": {}})
-    };
-    let seq = |p: serde_json::Value| {
-        json!({"type": "Sequence", "processors": [{"type": "ByteLevel",
-            "add_prefix_space": true, "trim_offsets": false, "use_regex": true}, p]})
-    };
-    let bos = json!({"SpecialToken": {"id": "<|end|>", "type_id": 0}});
-    let text = json!({"Sequence": {"id": "A", "type_id": 0}});
-    for (pp, want) in [
-        (tmpl(bos.clone()), true),
-        (seq(tmpl(bos.clone())), true),
-        (seq(tmpl(text)), false),
-        (serde_json::Value::Null, false),
-    ] {
-        let dir = fresh_dir("bos-pp");
-        let mut tj = tokenizer_json(16);
-        tj["post_processor"] = pp.clone();
-        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tj).unwrap()).unwrap();
-        std::fs::write(
-            dir.join("tokenizer_config.json"),
-            serde_json::to_vec(&json!({"bos_token": "<|end|>", "eos_token": "<|end|>"})).unwrap(),
-        )
-        .unwrap();
-        let md = super::tok::metadata(&dir, &json!({}), 16).unwrap();
-        let got = md
-            .iter()
-            .find(|(k, _)| k == "tokenizer.ggml.add_bos_token")
-            .map(|(_, v)| matches!(v, MetadataValue::Bool(true)));
-        assert_eq!(got, Some(want), "{pp}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// A one-layer Qwen3 MLX checkpoint: 4-bit weights, a 3-bit and a 5-bit override,
 /// bf16 norms, a tied embedding.
 #[test]
@@ -923,6 +881,62 @@ fn qwen35_value_heads_tile() {
         assert_eq!(decode(&g, "blk.0.ssm_norm.weight")[2], ramp(dv, 0.001)[2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// BOS: `add_bos_token` where tokenizer_config.json has it, else whether the
+/// tokenizer's post-processor starts a sequence with the BOS token — at the top level
+/// or, as Llama 3's tokenizer.json has it, inside a `Sequence` after a ByteLevel step.
+#[test]
+fn bos_from_config_or_post_processor() {
+    let bos_of = |name: &str, pp: serde_json::Value, flag: Option<bool>| -> bool {
+        let dir = fresh_dir(name);
+        let mut tj = tokenizer_json(8);
+        tj["added_tokens"].as_array_mut().unwrap().push(
+            json!({"id": 8, "content": "<|bos|>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true}),
+        );
+        tj["post_processor"] = pp;
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tj).unwrap()).unwrap();
+        let mut tc = json!({"bos_token": "<|bos|>", "eos_token": "<|end|>"});
+        if let Some(f) = flag {
+            tc["add_bos_token"] = json!(f);
+        }
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_vec(&tc).unwrap(),
+        )
+        .unwrap();
+        let md = super::tok::metadata(&dir, &json!({}), 9).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        match md.iter().find(|(k, _)| k == "tokenizer.ggml.add_bos_token") {
+            Some((_, MetadataValue::Bool(b))) => *b,
+            v => panic!("add_bos_token {v:?}"),
+        }
+    };
+    let template = |first: &str| {
+        json!({"type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": first, "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [], "special_tokens": {}})
+    };
+    let byte_level = json!({"type": "ByteLevel", "add_prefix_space": true,
+        "trim_offsets": false, "use_regex": true});
+    assert!(bos_of("pp-top", template("<|bos|>"), None));
+    assert!(bos_of(
+        "pp-seq",
+        json!({"type": "Sequence", "processors": [byte_level.clone(), template("<|bos|>")]}),
+        None
+    ));
+    assert!(!bos_of(
+        "pp-seq-other",
+        json!({"type": "Sequence", "processors": [byte_level.clone(), template("<|end|>")]}),
+        None
+    ));
+    assert!(!bos_of("pp-bytelevel", byte_level, None));
+    assert!(!bos_of("pp-none", serde_json::Value::Null, None));
+    // The config's flag wins either way.
+    assert!(!bos_of("pp-flag-off", template("<|bos|>"), Some(false)));
+    assert!(bos_of("pp-flag-on", serde_json::Value::Null, Some(true)));
 }
 
 #[test]

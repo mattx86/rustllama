@@ -28,21 +28,6 @@ fn token_str(v: Option<&Value>) -> Option<String> {
         .or_else(|| v.get("content")?.as_str().map(str::to_string))
 }
 
-/// The special token a post-processor's single-sequence template starts with: a
-/// `TemplateProcessing` itself, or the first one inside a `Sequence` (Llama 3.2's
-/// tokenizer.json: `ByteLevel`, then the template that adds `<|begin_of_text|>`).
-fn template_first_special(pp: &Value) -> Option<&str> {
-    if let Some(procs) = pp.get("processors").and_then(|p| p.as_array()) {
-        return procs.iter().find_map(template_first_special);
-    }
-    pp.get("single")?
-        .as_array()?
-        .first()?
-        .get("SpecialToken")?
-        .get("id")?
-        .as_str()
-}
-
 fn first_id(v: Option<&Value>) -> Option<u32> {
     let v = v?;
     v.as_u64()
@@ -172,11 +157,26 @@ pub(crate) fn metadata(
     let unk = id_of("unk_token");
 
     // BOS: the config's flag, else whether the tokenizer's own post-processor starts a
-    // sequence with it (Llama 3's template does; the tokenizer crate drops the
-    // post-processor and adds BOS itself from this flag).
+    // sequence with it (Llama 3's template does — inside a `Sequence` of processors,
+    // after its ByteLevel one; the tokenizer crate drops the post-processor and adds BOS
+    // itself from this flag).
+    let pp = tj.get("post_processor");
+    let template = pp
+        .and_then(|pp| pp.get("processors"))
+        .and_then(|ps| ps.as_array())
+        .and_then(|ps| {
+            ps.iter()
+                .find(|p| p.get("type").and_then(|t| t.as_str()) == Some("TemplateProcessing"))
+        })
+        .or(pp);
     let pp_bos = bos.is_some_and(|b| {
-        tj.get("post_processor")
-            .and_then(template_first_special)
+        template
+            .and_then(|pp| pp.get("single"))
+            .and_then(|s| s.as_array())
+            .and_then(|s| s.first())
+            .and_then(|f| f.get("SpecialToken"))
+            .and_then(|st| st.get("id"))
+            .and_then(|id| id.as_str())
             .and_then(|s| by_piece.get(s))
             == Some(&b)
     });
