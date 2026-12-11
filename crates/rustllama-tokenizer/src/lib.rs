@@ -885,9 +885,82 @@ fn build_chat_env(template: &str) -> Result<minijinja::Environment<'_>> {
         strftime_utc(secs, fmt)
     });
 
-    env.add_template("chat", template)
+    env.add_template_owned("chat", generation_as_if(template))
         .map_err(|e| TokenizerError::Template(e.to_string()))?;
     Ok(env)
+}
+
+/// `{% generation %}` … `{% endgeneration %}` is HF's marker for the assistant tokens a
+/// training run masks (`return_assistant_tokens_mask`); it renders its body unchanged.
+/// minijinja has no such statement, and Qwen4's template wraps every assistant turn in
+/// it: every chat request failed "unknown statement generation". Each tag becomes
+/// `{% if true %}` / `{% endif %}` with the same whitespace-control marks, so the body
+/// and the trimming around it render as Jinja2 renders them.
+fn generation_as_if(t: &str) -> std::borrow::Cow<'_, str> {
+    if !t.contains("generation") {
+        return std::borrow::Cow::Borrowed(t);
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(i) = rest.find("{%") {
+        let Some(j) = rest[i..].find("%}") else { break };
+        let tag = &rest[i + 2..i + j];
+        let lead = if tag.starts_with(['-', '+']) {
+            &tag[..1]
+        } else {
+            ""
+        };
+        let trail = if tag.ends_with(['-', '+']) {
+            &tag[tag.len() - 1..]
+        } else {
+            ""
+        };
+        let stmt = match tag.trim_matches(['-', '+']).trim() {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        out.push_str(&rest[..i]);
+        match stmt {
+            Some(s) => {
+                out.push_str("{%");
+                out.push_str(lead);
+                out.push(' ');
+                out.push_str(s);
+                out.push(' ');
+                out.push_str(trail);
+                out.push_str("%}");
+            }
+            None => out.push_str(&rest[i..i + j + 2]),
+        }
+        rest = &rest[i + j + 2..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod generation_tag_tests {
+    use super::*;
+
+    #[test]
+    fn generation_tags_render_their_body() {
+        let t = "{%- for m in messages %}{%- if m.role == 'assistant' %}\n{%- generation -%}\n\
+                 {{ m.content }}\n{%- endgeneration %}{%- endif %}{%- endfor %}";
+        let env = build_chat_env(t).unwrap();
+        let msgs = vec![minijinja::context! { role => "assistant", content => "hi" }];
+        let out = env
+            .get_template("chat")
+            .unwrap()
+            .render(minijinja::context! { messages => msgs })
+            .unwrap();
+        assert_eq!(out, "hi");
+        // A template without the tags is passed through untouched.
+        assert!(matches!(
+            generation_as_if("{{ x }}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 }
 
 /// The `tojson` filter of HF's chat-template environment: Python's `json.dumps(x,
