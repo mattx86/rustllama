@@ -1167,7 +1167,40 @@ commands in the chat REPL/TUI mirror this verb set):
   keeps the GPU fed by queuing step t+1 before it reads token t (`async_eval`); our chain idles
   ~0.36 ms a token (Qwen3-0.6B: ~112 us first buffer's start, ~170 us drain wake-up, ~65 us
   host) — the 2-10% decode gap to it. OPEN: a device-side sampler + embedding gather so step
-  t+1 is encoded before the drain.
+  t+1 is encoded before the drain. CUDA: the MA widths are generic MMVQ members (gen codes
+  17..22, `RslGen<FMT>`, 4 lanes a 64-weight block, the bias through the activation sums;
+  q/k/v and gate/up fused; `matvec:gen_mmvq_multi:ma<b>`) with an int8 decode body beside it
+  (`matvec:gen_w8a8:ma<b>`, on only where faster — RTX 3070 Ti, decode shapes summed f32 /
+  int8 us: MA2 95.5 / 83.0, on; MA3..MA8 1-5% slower, off). Prefill runs them as raw-block
+  formats of the int8 GEMMs (register-direct to 32 tokens, warp-specialized + stream-K past
+  that, grouped SwiGLU; `gemm:raw_w8a8_tc`), folded as Q4_1's with ONE bias fold a 64-weight
+  block; in the warp-specialized tile the bias term is a tf32 MMA of the block biases against
+  the activation sums (TFB, `RslWsTfb`). 2048x4096, int8 GEMM vs the batched matvec: 8 tokens
+  0.021-0.036 vs 0.36-1.02 ms, 512 tokens 0.21-0.23 vs 19-57 ms. The MoE step kinds take MA
+  experts (`step:moe` grades ma4/ma4, ma3/ma6, ma8/ma5, ma2/ma8; never run on a real MA MoE on
+  CUDA). Every MA kind has a real launch, so none is uploaded and then declined. The tiled f16
+  decode and the GQA tensor-core prefill take head_dim 64 (`attn:kv_mirror_f16`,
+  `attn:prefill_tc_f16kv` grade hd 64 / 128 / 256 — GGUFs too): Llama-3.2-1B pp512 35.45 ->
+  26.14 ms, decode at depth 512 313.1 -> 556.1 tok/s. X86 CPU W8A8 (the same `q8act::Fmt`
+  entries and verdicts as aarch64): `x86::ma_halves<B>` decodes a block's two 32-code halves to
+  the unsigned codes `maddubs` takes (MA8 XOR 0x80), the bias as a minimum through the
+  activation's per-32 code sums; one- and four-row forms (`row_ma` / `rows4_ma`); vs the
+  f32-activation kernel, matvec / GEMM: MA2 30.8x / 61.8x, MA3 29.9x / 68.7x, MA4 22.1x /
+  73.6x, MA5 21.4x / 61.5x, MA6 19.9x / 84.6x, MA8 6.7x / 34.3x (the f32 reference,
+  `q8act::matvec_ma_w_f32_a` over `ma_unit_codes`, is the format spec a weight at a time). Real
+  dirs (`model bench --no-head --repeats 3`), pp512 ms / decode tok/s at depth 512, RTX 3070 Ti,
+  vs llama.cpp (pp512 ms / tg@d512) and mlx-lm[cuda] (pp512 ms / tok/s): Qwen3-0.6B-4bit 17.0 /
+  681 (Q4_0 21.3 / 484; 426 / 94), -8bit 16.8 / 503 (Q8_0 19.1 / 404; 45.8 / 103),
+  Llama-3.2-1B-4bit 26.1 / 556 (Q4_0 26.3 / 476; 851 / 169), Qwen3-1.7B-4bit 39.7 / 379 (37.6 /
+  317; 1292 / 95), Qwen3-4B-4bit 86.9 / 185 (Q4_0 80.7 / 164; 3327 / 75). 10-core Broadwell CPU:
+  Qwen3-0.6B-4bit 1407 / 50.8 (llama.cpp CPU Q4_0 1783 / 46.9), -8bit 1850 / 31.9 (Q8_0 1980 /
+  38.0), Llama-3.2-1B-4bit 2414 / 32.4 (Q4_0 3141 / 32.8), Qwen3-1.7B-4bit 3545 / 22.2 (4793 /
+  22.4) — mlx[cuda] has no CPU device to compare. A dir's greedy text = its GGUF's (`quantize`
+  passes MA through) on CUDA and the CPU; teacher-forced vs mlx-lm's native bf16 forward over
+  206 tokens: CUDA top-1 197-204, mean |Δ| 0.038-0.070 (Llama 203 / 203, 0.0032; the bf16
+  reference's own noise is in those). OPEN: Qwen3-1.7B / 4B pp512 5-7% behind Q4_0 (the affine
+  warp-specialized GEMM; TFB is off in MA4's wide tile); x86 CPU decode of 8-bit dirs behind
+  (31.9 vs 38.0).
 - **MLX / safetensors model directories** (`rustllama-gguf/src/mlx/`): a Hugging Face
   checkpoint directory (`config.json` + `*.safetensors` + `tokenizer.json`) — an
   `mlx-community/*` upload (affine `.weight` / `.scales` / `.biases` at any bits / group,
