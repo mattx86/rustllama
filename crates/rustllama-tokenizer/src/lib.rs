@@ -824,6 +824,13 @@ pub fn render_chat_template_full(
         .get_template("chat")
         .map_err(|e| TokenizerError::Template(e.to_string()))?;
 
+    let converted = if template_wants_arg_objects(template) {
+        tool_args_as_objects(messages)
+    } else {
+        None
+    };
+    let messages = converted.as_deref().unwrap_or(messages);
+
     let tools_value: Value = tools.cloned().unwrap_or(Value::Null);
     let base = minijinja::context! {
         messages => messages,
@@ -839,6 +846,48 @@ pub fn render_chat_template_full(
     };
     tmpl.render(ctx)
         .map_err(|e| TokenizerError::Template(e.to_string()))
+}
+
+/// OpenAI clients send a tool call's `arguments` as a JSON-encoded STRING. Templates
+/// written for HF's dicts (Qwen 3.5 / 4 / Coder: `arguments is mapping`, `arguments |
+/// items`; GLM: `.items()`) refuse a non-empty string ("Unexpected argument types"), so
+/// every request after a model's first tool call failed (an agent's second turn). Where
+/// the template reads arguments as a mapping, a string that parses as a JSON object is
+/// passed as that object — as vLLM's and llama.cpp's servers do; a template that prints or
+/// concatenates the string (DeepSeek V3's `+ arguments +`) keeps it.
+fn template_wants_arg_objects(template: &str) -> bool {
+    ["is mapping", "| items", "|items", ".items()"]
+        .iter()
+        .any(|p| template.contains(p))
+}
+
+/// `messages` with every tool call's string `arguments` (OpenAI `function.arguments`, or
+/// a bare `arguments`) that parses as a JSON object replaced by it; `None` where nothing
+/// changes.
+fn tool_args_as_objects(messages: &[Value]) -> Option<Vec<Value>> {
+    let mut out: Option<Vec<Value>> = None;
+    for (i, m) in messages.iter().enumerate() {
+        let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) else {
+            continue;
+        };
+        for (j, tc) in tcs.iter().enumerate() {
+            for path in [&["function", "arguments"][..], &["arguments"][..]] {
+                let Some(Value::String(s)) = path.iter().try_fold(tc, |v, k| v.get(*k)) else {
+                    continue;
+                };
+                let Ok(obj @ Value::Object(_)) = serde_json::from_str::<Value>(s) else {
+                    continue;
+                };
+                let msgs = out.get_or_insert_with(|| messages.to_vec());
+                let mut slot = &mut msgs[i]["tool_calls"][j];
+                for k in path {
+                    slot = &mut slot[*k];
+                }
+                *slot = obj;
+            }
+        }
+    }
+    out
 }
 
 /// Construct the minijinja [`Environment`](minijinja::Environment)
@@ -884,6 +933,19 @@ fn build_chat_env(template: &str) -> Result<minijinja::Environment<'_>> {
             .map_or(0, |d| d.as_secs() as i64);
         strftime_utc(secs, fmt)
     });
+
+    // HF's environment defines `raise_exception(msg)`; templates call it on input they
+    // refuse. Undefined, the call failed as "value of type undefined is not callable",
+    // hiding the template's own message.
+    env.add_function(
+        "raise_exception",
+        |msg: String| -> std::result::Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                msg,
+            ))
+        },
+    );
 
     env.add_template_owned("chat", generation_as_if(template))
         .map_err(|e| TokenizerError::Template(e.to_string()))?;
@@ -960,6 +1022,33 @@ mod generation_tag_tests {
             generation_as_if("{{ x }}"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn string_tool_arguments_render_as_mappings() {
+        // Qwen 3.5 / 4's shape: a mapping is iterated, a non-empty string refused.
+        let t = "{%- for m in messages %}{%- for tc in m.tool_calls %}\
+                 {%- set a = tc.function.arguments %}{%- if a is mapping %}\
+                 {%- for k, v in a | items %}{{ k }}={{ v }};{% endfor %}\
+                 {%- else %}{{ raise_exception('Expected dict.') }}{%- endif %}\
+                 {%- endfor %}{%- endfor %}";
+        let msgs = vec![serde_json::json!({
+            "role": "assistant",
+            "tool_calls": [{"type": "function",
+                "function": {"name": "terminal", "arguments": "{\"cmd\":\"gcc a.c\"}"}}]
+        })];
+        let out = render_chat_template_full(t, &msgs, false, None, None, None, None).unwrap();
+        assert_eq!(out, "cmd=gcc a.c;");
+        // A string that is not a JSON object stays a string, and the template's own
+        // raise_exception message comes through.
+        let bad = vec![serde_json::json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "f", "arguments": "not json"}}]
+        })];
+        let err = render_chat_template_full(t, &bad, false, None, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Expected dict."), "{err}");
     }
 }
 
