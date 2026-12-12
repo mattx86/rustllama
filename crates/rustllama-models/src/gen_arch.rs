@@ -2450,7 +2450,8 @@ pub(crate) fn mm_multi(ws: &[&Tensor], x: &[f32], outs: &mut [&mut [f32]], kd: u
 /// order. One export fuses DeltaNet's q|k|v and z as `attn_qkv_gate`, beta and alpha as
 /// `ssm_beta_alpha` and a hyper-connection's mix and injection rows as `hc_*_down_inject`;
 /// unsloth's Qwen3.8-Flash-Next keeps each pair apart (`attn_qkv` + `attn_gate`, ...), with
-/// the same rows.
+/// the same rows. The model splits it into its row runs once, at load (`qwen4_arch`'s
+/// `row_split`: views of the file's tensors), and runs those.
 pub(crate) struct CatProj(Vec<Tensor>);
 
 impl CatProj {
@@ -2479,52 +2480,6 @@ impl CatProj {
     /// Output rows over an input of `kd`.
     pub(crate) fn rows(&self, kd: usize) -> usize {
         self.0.iter().map(|w| w.element_count() as usize / kd).sum()
-    }
-
-    /// `out [n][rows]` = this projection of `x [n][kd]`. One row runs the parts as one
-    /// multi-matrix call (the input quantized once); a batch, part by part.
-    pub(crate) fn mm(&self, x: &[f32], out: &mut [f32], kd: usize, n: usize) {
-        let rows = out.len() / n;
-        if let [w] = &self.0[..] {
-            mm(w, x, out, rows, kd, n);
-            return;
-        }
-        let ms: Vec<usize> = self
-            .0
-            .iter()
-            .map(|w| w.element_count() as usize / kd)
-            .collect();
-        assert_eq!(
-            ms.iter().sum::<usize>(),
-            rows,
-            "CatProj: {rows} output rows"
-        );
-        if n == 1 {
-            let ws: Vec<&Tensor> = self.0.iter().collect();
-            let mut outs: Vec<&mut [f32]> = Vec::with_capacity(ms.len());
-            let mut rest = &mut out[..];
-            for &m in &ms {
-                let (a, b) = rest.split_at_mut(m);
-                outs.push(a);
-                rest = b;
-            }
-            crate::llama_arch::matvec_tensor_dispatch_multi(&ws, x, &mut outs, &ms, kd);
-            if let Some(thr) = mm_check() {
-                for ((w, o), &m) in ws.iter().zip(&outs).zip(&ms) {
-                    mm_check_one(w, x, o, m, kd, 1, thr);
-                }
-            }
-            return;
-        }
-        let mut off = 0;
-        for (w, &m) in self.0.iter().zip(&ms) {
-            let mut t = vec![0f32; n * m];
-            mm(w, x, &mut t, m, kd, n);
-            out.par_chunks_mut(rows)
-                .zip(t.par_chunks(m))
-                .for_each(|(o, t)| o[off..off + m].copy_from_slice(t));
-            off += m;
-        }
     }
 }
 

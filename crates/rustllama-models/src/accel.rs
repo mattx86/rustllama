@@ -13395,6 +13395,46 @@ pub fn cuda_moe_prefill_rows(
     g.moe_ffn_prefill_rows(m, x, out, n, d_model)
 }
 
+/// CUDA `device`'s claim on the MoE staging buffer: `(bytes, direct)` of the loaded models'
+/// claims. A device forward reads it BEFORE it locks the device's cache (a claim takes the
+/// two locks in the other order) and hands it to [`cuda_moe_prefill_dev`].
+pub(crate) fn cuda_moe_stage_claim(device: u32) -> (usize, bool) {
+    moe_stage_claimed(device)
+}
+
+/// [`cuda_moe_prefill_rows`] over device rows of `seq`'s stream (`x` in, `out` written, both
+/// `[n, d_model]`): a per-layer device forward's MoE layer (Qwen4). `claim` is
+/// [`cuda_moe_stage_claim`] of `seq`'s device, read before the lock. `false` = not run: the
+/// caller runs the layer's FFN another way.
+pub(crate) fn cuda_moe_prefill_dev(
+    seq: &mut CudaSeq,
+    claim: (usize, bool),
+    m: &ck::StepMoe<'_>,
+    x: *const f32,
+    out: *mut f32,
+    n: usize,
+    d_model: usize,
+) -> bool {
+    if n < 2 || crate::imatrix_collect::is_collecting() {
+        return false;
+    }
+    if m.host.is_some() && n < moe_stream_min_rows() {
+        return false;
+    }
+    let g = seq.cache();
+    if m.host.is_some() {
+        let (claimed, direct) = claim;
+        if g.moe_stage_bytes() < claimed && !g.reserve_moe_stage(claimed, direct) {
+            return false;
+        }
+        if !g.moe_stage_ready(m, d_model) {
+            return false;
+        }
+    }
+    // SAFETY: x / out are the caller's device rows on this cache's stream, [n, d_model].
+    unsafe { g.moe_ffn_prefill_dev(m, x, out, n, d_model) }
+}
+
 /// Size CUDA `device`'s staging buffer for host-expert MoE layers' prefill (`bytes` =
 /// the largest claim on it, [`ck::moe_stage_need`]; 0 frees it). `direct`: every
 /// claimant's experts are page-locked (else a stager bounces them, see
@@ -23340,17 +23380,23 @@ pub(crate) struct CudaSeq {
         std::sync::MutexGuard<'static, ck::CudaMatvecCache>,
         ck::NoSyncScope,
     )>,
+    device: u32,
 }
 
 /// The default CUDA device's [`CudaSeq`], or `None` without one.
 pub(crate) fn cuda_seq() -> Option<CudaSeq> {
-    let mut s = CudaSeq { g: None };
+    cuda_seq_on(CUDA_DEFAULT_DEVICE)
+}
+
+/// CUDA `device`'s [`CudaSeq`] (a pipeline stage's GPU), or `None` without it.
+pub(crate) fn cuda_seq_on(device: u32) -> Option<CudaSeq> {
+    let mut s = CudaSeq { g: None, device };
     s.relock().then_some(s)
 }
 
 impl CudaSeq {
     fn relock(&mut self) -> bool {
-        let Some(cache) = cuda_cache() else {
+        let Some(cache) = cuda_cache_for(self.device) else {
             return false;
         };
         let Ok(mut g) = cache.lock() else {

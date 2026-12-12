@@ -472,16 +472,26 @@ unsafe impl<T> Send for Sp<T> {}
 unsafe impl<T> Sync for Sp<T> {}
 
 /// Where key `t` of a kv head sits: `row(t)` elements past the head's row 0 — row `t` of a
-/// contiguous cache (`rs` the row stride), or row `t % ring` of a ring of `ring` rows.
+/// contiguous cache (`rs` the row stride), or row `t % ring` of a ring of `ring` rows, or,
+/// with `keys` (non-null), row `keys[t]`: the `t`-th of a picked subset of positions.
 #[derive(Clone, Copy)]
 struct Geo {
     rs: usize,
     ring: usize,
+    keys: *const u32,
 }
+
+// SAFETY: `keys` is a read-only list the caller keeps alive for the call.
+unsafe impl Send for Geo {}
+unsafe impl Sync for Geo {}
 
 impl Geo {
     #[inline(always)]
     fn row(self, t: usize) -> usize {
+        if !self.keys.is_null() {
+            // SAFETY: `t` indexes the caller's key list (decode_src bounds it).
+            return unsafe { *self.keys.add(t) } as usize * self.rs;
+        }
         (if self.ring > 0 { t % self.ring } else { t }) * self.rs
     }
 }
@@ -514,8 +524,8 @@ unsafe fn core(
     let mut s = [[0f32; SP]; 2];
     let mut p = [[0f32; SP]; 2];
     let mut dummy = [0f32; 512];
-    // Rows `t * hd` apart from row 0, no ring: a tile is one contiguous run.
-    let flat = geo.rs == hd && geo.ring == 0;
+    // Rows `t * hd` apart from row 0, no ring, no key list: a tile is one contiguous run.
+    let flat = geo.rs == hd && geo.ring == 0 && geo.keys.is_null();
     let (mut kt, mut vt) = match src {
         Src::F32 { .. } if flat => (Vec::new(), Vec::new()),
         _ => (vec![0f32; KT * hd], vec![0f32; KT * hd]),
@@ -740,6 +750,7 @@ impl Layout {
         Geo {
             rs: self.row_stride,
             ring: self.ring,
+            keys: std::ptr::null(),
         }
     }
 
@@ -1093,7 +1104,7 @@ pub fn decode_ex(
         v: v.as_ptr(),
     };
     decode_src(
-        q, src, out, n_heads, n_kv_heads, head_dim, layout, kv_len, opts,
+        q, src, out, n_heads, n_kv_heads, head_dim, layout, kv_len, opts, None,
     );
 }
 
@@ -1151,7 +1162,7 @@ pub fn decode_half_ex(
         bf16,
     };
     decode_src(
-        q, src, out, n_heads, n_kv_heads, head_dim, layout, kv_len, opts,
+        q, src, out, n_heads, n_kv_heads, head_dim, layout, kv_len, opts, None,
     );
 }
 
@@ -1190,9 +1201,53 @@ pub fn decode_q8(
         Layout::head_major(max_ctx, head_dim),
         kv_len,
         Opts::plain(head_dim),
+        None,
     );
 }
 
+/// Single-query decode over an f16 (`bf16 = false`) or bf16 cache in a ring-free [`Layout`],
+/// admitting only the key positions `keys` (distinct, any order) — a sparse attention's
+/// picks (Qwen4's QSA indexer). `opts.window` / `opts.chunk` must be 0 (the picks are the
+/// mask); the scale, soft-cap and sinks apply.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_half_keys(
+    q: &[f32],
+    k: &[u16],
+    v: &[u16],
+    bf16: bool,
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    layout: Layout,
+    keys: &[u32],
+    opts: Opts<'_>,
+) {
+    assert!(layout.ring == 0 && opts.window == 0 && opts.chunk == 0);
+    let end = keys.iter().map(|&t| t as usize + 1).max().unwrap_or(0);
+    let need = layout.need(n_kv_heads, head_dim, end);
+    assert!(k.len() >= need && v.len() >= need);
+    let src = Src::Half {
+        k: k.as_ptr(),
+        v: v.as_ptr(),
+        bf16,
+    };
+    decode_src(
+        q,
+        src,
+        out,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        layout,
+        keys.len(),
+        opts,
+        Some(keys),
+    );
+}
+
+/// The decode over keys `0..kv_len` — or, with `keys`, over the positions `keys[0..kv_len]`
+/// (`kv_len = keys.len()`, the window and chunk masks not applied).
 #[allow(clippy::too_many_arguments)]
 fn decode_src(
     q: &[f32],
@@ -1204,24 +1259,34 @@ fn decode_src(
     layout: Layout,
     kv_len: usize,
     opts: Opts<'_>,
+    keys: Option<&[u32]>,
 ) {
     assert!(usable(head_dim));
     assert!(n_heads % n_kv_heads == 0);
     assert!(q.len() >= n_heads * head_dim && out.len() >= n_heads * head_dim);
     assert!(opts.sinks.is_none_or(|sk| sk.len() >= n_heads));
+    assert!(keys.is_none_or(|ks| ks.len() == kv_len));
     let hd = head_dim;
     if kv_len == 0 {
         out[..n_heads * hd].fill(0.0);
         return;
     }
-    // The keys the query (at kv_len - 1) admits; every head admits the same ones.
-    let kv_lo = opts.lo(kv_len - 1);
+    // The keys the query (at kv_len - 1) admits; every head admits the same ones. A key
+    // list is indexed from 0, unmasked.
+    let kv_lo = if keys.is_some() {
+        0
+    } else {
+        opts.lo(kv_len - 1)
+    };
     if layout.ring > 0 {
         assert!(kv_len - kv_lo <= layout.ring);
     }
     let span = kv_len - kv_lo;
     let g = n_heads / n_kv_heads;
-    let geo = layout.geo();
+    let mut geo = layout.geo();
+    if let Some(ks) = keys {
+        geo.keys = ks.as_ptr();
+    }
     let threads = rayon::current_num_threads().max(1);
     let par = threads > 1 && n_heads * span * hd >= PAR_MIN;
     let splits = if par {
@@ -1785,6 +1850,87 @@ mod tests {
             let mut got = vec![f32::NAN; nn * nh * hd];
             prefill_half(&q, &kb, &vb, bf16, &mut got, nh, nkv, hd, mc, base, nn);
             check(&got, &want, &format!("prefill_half bf16={bf16}"));
+        }
+    }
+
+    /// The picked-key decode against an f64 softmax over just those keys: position-major f16
+    /// rows, keys out of order, a list long enough to split over the pool, one of one key.
+    #[test]
+    fn half_key_subset_matches_scalar_reference() {
+        if !usable(64) {
+            return;
+        }
+        for &(nh, nkv, hd, len, nk) in &[
+            (16usize, 2usize, 256usize, 3000usize, 2052usize),
+            (8, 8, 64, 50, 7),
+            (4, 2, 128, 300, 1),
+        ] {
+            let q: Vec<f32> = fill(nh * hd, 13).iter().map(|x| 3.0 * x).collect();
+            let kf: Vec<f32> = fill(len * nkv * hd, 14).iter().map(|x| 3.0 * x).collect();
+            let vf = fill(len * nkv * hd, 15);
+            let kb: Vec<u16> = kf
+                .iter()
+                .map(|&x| half::f16::from_f32(x).to_bits())
+                .collect();
+            let vb: Vec<u16> = vf
+                .iter()
+                .map(|&x| half::f16::from_f32(x).to_bits())
+                .collect();
+            // Distinct (7919 is prime, no length here a multiple of it), not ascending.
+            let keys: Vec<u32> = (0..nk).map(|i| ((i * 7919 + 13) % len) as u32).collect();
+            let g = nh / nkv;
+            let scale = 1.0 / (hd as f64).sqrt();
+            let row = |b: &[u16], t: u32, kvh: usize| -> Vec<f64> {
+                let o = (t as usize * nkv + kvh) * hd;
+                b[o..o + hd]
+                    .iter()
+                    .map(|&x| half::f16::from_bits(x).to_f32() as f64)
+                    .collect()
+            };
+            let mut want = vec![0f32; nh * hd];
+            for h in 0..nh {
+                let kvh = h / g;
+                let qh = &q[h * hd..(h + 1) * hd];
+                let s: Vec<f64> = keys
+                    .iter()
+                    .map(|&t| {
+                        let kr = row(&kb, t, kvh);
+                        qh.iter().zip(&kr).map(|(a, b)| *a as f64 * b).sum::<f64>() * scale
+                    })
+                    .collect();
+                let mx = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let p: Vec<f64> = s.iter().map(|x| (x - mx).exp()).collect();
+                let den: f64 = p.iter().sum();
+                let mut acc = vec![0f64; hd];
+                for (j, &t) in keys.iter().enumerate() {
+                    let vr = row(&vb, t, kvh);
+                    for d in 0..hd {
+                        acc[d] += p[j] / den * vr[d];
+                    }
+                }
+                for d in 0..hd {
+                    want[h * hd + d] = acc[d] as f32;
+                }
+            }
+            let mut got = vec![f32::NAN; nh * hd];
+            decode_half_keys(
+                &q,
+                &kb,
+                &vb,
+                false,
+                &mut got,
+                nh,
+                nkv,
+                hd,
+                Layout::position_major(nkv, hd, 0),
+                &keys,
+                Opts::plain(hd),
+            );
+            check(
+                &got,
+                &want,
+                &format!("decode_half_keys {nh}/{nkv}/{hd} keys {nk}"),
+            );
         }
     }
 

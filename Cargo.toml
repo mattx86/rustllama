@@ -83,7 +83,10 @@ directories = "5"
 notify = "6"
 notify-debouncer-full = "0.3"
 fs2 = "0.4"
-sysinfo = "0.31"
+# Without its default `multithread` feature: sysinfo's refreshes (the CPU frequencies of
+# every `/v1/metrics` poll) then run on the calling thread, not as jobs on rayon's global
+# pool — behind a prefill's work there, a poll waited ~5 s.
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 walkdir = "2"
 # Gitignore-aware directory walker (ripgrep's). Used by `rustllama-rag`
 # to skip `.git/`, `target/`, `node_modules/`, `.gitignore`-listed

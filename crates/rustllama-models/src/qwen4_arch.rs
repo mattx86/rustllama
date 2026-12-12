@@ -35,10 +35,13 @@
 //! group. While a query has at most `top_k / 4` complete groups behind it every group is
 //! picked — dense causal attention, exactly what this computes without scoring.
 //!
-//! Everything runs on the host here except the projections, which go through the normal
-//! matvec dispatch (the GPU for the layers [`Qwen4Model::plan_gpu`] sizes). The engine
-//! drives it as a [`SeqModel`] with a fresh state per request (the DeltaNet and PLE
-//! states are recurrent).
+//! On CUDA a prefill chunk runs device-resident (`dev.rs`: the streams on the GPU through
+//! every layer). Decode, and every host without CUDA, runs the host forward here: the
+//! projections through the normal matvec dispatch (the GPU for the layers
+//! [`Qwen4Model::plan_gpu`] sizes), attention through the tiled CPU kernels
+//! (`attn_tiled`; a restricted query over its picked positions alone,
+//! `decode_half_keys`), the rest on the host. The engine drives it as a [`SeqModel`] with
+//! a fresh state per request (the DeltaNet and PLE states are recurrent).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -50,10 +53,13 @@ use rustllama_kernels_cpu as k;
 use rustllama_tensor::{Dtype, Tensor};
 
 use crate::gen_arch::{
-    md_bool, md_bool_array, md_f32, md_u32, missing, mm, trace, trace_on, CatProj, SeqModel,
+    md_bool, md_bool_array, md_f32, md_u32, missing, mm, mm_multi, trace, trace_on, CatProj,
+    SeqModel,
 };
 use crate::llama_arch::{load_norm, load_weight, LlamaLoadError};
 use crate::llama_config::ConfigError;
+
+mod dev;
 
 #[inline]
 pub(crate) fn sigmoid(x: f32) -> f32 {
@@ -148,17 +154,77 @@ pub(crate) fn table_tensor(gguf: &Gguf, name: &str) -> Result<Tensor, LlamaLoadE
     }
 }
 
+/// `m` rows of `t` (`[rows][kd]`, row-major blocks) from row `r0`: the tensor itself where
+/// that is all of it, else a view of its storage (no copy). A fused projection is split
+/// into its parts this way once, at load, and every path — host dispatch and device forward
+/// alike — runs the parts: the CUDA cache keys a weight by its host address, so the fused
+/// tensor and a part starting at the same byte must never both be uploaded.
+fn row_view(t: &Tensor, r0: usize, m: usize, kd: usize) -> Tensor {
+    if r0 == 0 && (m * kd) as u64 == t.element_count() {
+        return t.clone();
+    }
+    let rb = t.dtype.byte_size(kd as u64) as usize;
+    Tensor {
+        device: t.device.clone(),
+        dtype: t.dtype,
+        shape: vec![m as u64, kd as u64],
+        strides: vec![kd as i64, 1],
+        storage: t.storage.slice(r0 * rb, m * rb),
+        name: format!("{}.rows{r0}", t.name),
+        dim_order: rustllama_tensor::DimOrder::RowMajor,
+    }
+}
+
+/// The parts of `p` (`kd` wide) as `rows` row runs, in order: each a part of the file's or a
+/// [`row_view`] of a fused one. An error where a run would cross two of the file's tensors
+/// or the counts do not add up.
+fn row_split<const N: usize>(
+    p: &CatProj,
+    kd: usize,
+    rows: [usize; N],
+    what: &str,
+) -> Result<[Tensor; N], LlamaLoadError> {
+    let parts = p.tensors();
+    let mut out = Vec::with_capacity(N);
+    let (mut pi, mut r0) = (0usize, 0usize);
+    for m in rows {
+        let t = parts
+            .get(pi)
+            .ok_or_else(|| bad(format!("{what}: fewer rows than {rows:?}")))?;
+        let have = t.element_count() as usize / kd;
+        // A row of whole blocks (every row-wise kernel's premise).
+        let whole = t.dtype.byte_size((m * kd) as u64) == m as u64 * t.dtype.byte_size(kd as u64);
+        if m == 0 || r0 + m > have || !whole {
+            return Err(bad(format!(
+                "{what}: rows {rows:?} do not split its tensors"
+            )));
+        }
+        out.push(row_view(t, r0, m, kd));
+        r0 += m;
+        if r0 == have {
+            pi += 1;
+            r0 = 0;
+        }
+    }
+    if pi != parts.len() {
+        return Err(bad(format!("{what}: more rows than {rows:?}")));
+    }
+    out.try_into()
+        .map_err(|_| bad(format!("{what}: {N} parts")))
+}
+
 /// One hyper-connection mix (HF `GatedResidual`).
 pub struct HcMix {
     /// Per-stream RMSNorm weight `[hc * d]` (the `1 +` folded in).
     norm: Vec<f32>,
-    /// `[rank (+ hc), hc * d]`: the mix's down-projection, then (where it injects) the
-    /// injection weights' rows (`{p}_down_inject`, or `{p}_down` + `{p}_inject`).
-    down: CatProj,
+    /// `[rank, hc * d]`: the mix's down-projection.
+    down: Tensor,
+    /// `[hc, hc * d]`: the injection weights, where the mix injects. The file stores them
+    /// after the down rows (`{p}_down_inject`) or apart (`{p}_down` + `{p}_inject`).
+    inj: Option<Tensor>,
     /// `[hc * d, rank]`.
     up: Tensor,
     rank: usize,
-    inject: bool,
 }
 
 impl HcMix {
@@ -183,22 +249,52 @@ impl HcMix {
         } else {
             CatProj::load(gguf, &down_name, &[])?
         };
-        let rows = down.rows(hc * d);
+        Self::new(
+            load_norm(gguf, &format!("{p}_norm.weight"))?,
+            &down,
+            load_weight(gguf, &format!("{p}_up.weight"))?,
+            hc,
+            d,
+            inject,
+            &down_name,
+        )
+    }
+
+    fn new(
+        norm: Vec<f32>,
+        down: &CatProj,
+        up: Tensor,
+        hc: usize,
+        d: usize,
+        inject: bool,
+        what: &str,
+    ) -> Result<Self, LlamaLoadError> {
+        let w = hc * d;
+        let rows = down.rows(w);
         let rank = rows
             .checked_sub(if inject { hc } else { 0 })
             .filter(|&r| r > 0)
-            .ok_or_else(|| bad(format!("{down_name}: {rows} rows")))?;
+            .ok_or_else(|| bad(format!("{what}: {rows} rows")))?;
+        let (down, inj) = if inject {
+            let [a, b] = row_split(down, w, [rank, hc], what)?;
+            (a, Some(b))
+        } else {
+            let [a] = row_split(down, w, [rank], what)?;
+            (a, None)
+        };
         Ok(HcMix {
-            norm: load_norm(gguf, &format!("{p}_norm.weight"))?,
+            norm,
             down,
-            up: load_weight(gguf, &format!("{p}_up.weight"))?,
+            inj,
+            up,
             rank,
-            inject,
         })
     }
 
     fn bytes(&self) -> u64 {
-        self.down.tensors().iter().map(tensor_bytes).sum::<u64>() + tensor_bytes(&self.up)
+        tensor_bytes(&self.down)
+            + self.inj.as_ref().map_or(0, tensor_bytes)
+            + tensor_bytes(&self.up)
     }
 }
 
@@ -207,43 +303,34 @@ impl HcMix {
 fn hc_mix(m: &HcMix, h: &[f32], n: usize, d: usize, hc: usize, eps: f32) -> (Vec<f32>, Vec<f32>) {
     let w = hc * d;
     let mut hn = vec![0f32; n * w];
-    groups_rmsnorm(h, &m.norm, &mut hn, d, eps);
-    let rows = m.rank + if m.inject { hc } else { 0 };
-    let mut dn = vec![0f32; n * rows];
-    m.down.mm(&hn, &mut dn, w, n);
-    let inv_hc = 1.0 / hc as f32;
-    let mut lo = vec![0f32; n * m.rank];
-    for r in 0..n {
-        for (a, b) in lo[r * m.rank..(r + 1) * m.rank]
-            .iter_mut()
-            .zip(&dn[r * rows..r * rows + m.rank])
-        {
-            *a = silu(b * inv_hc);
-        }
-    }
-    let mut up = vec![0f32; n * w];
-    mm(&m.up, &lo, &mut up, w, m.rank, n);
-    let mut mix = vec![0f32; n * d];
-    mix.par_chunks_mut(d).enumerate().for_each(|(r, o)| {
-        for s in 0..hc {
-            let b = r * w + s * d;
-            for ((a, u), x) in o.iter_mut().zip(&up[b..b + d]).zip(&hn[b..b + d]) {
-                *a += sigmoid(*u) * x;
-            }
-        }
-        o.iter_mut().for_each(|v| *v *= inv_hc);
+    hprof::tm("hc mix: stream norms", || {
+        groups_rmsnorm(h, &m.norm, &mut hn, d, eps)
     });
-    let inj = if m.inject {
-        (0..n)
-            .flat_map(|r| {
-                let dn = &dn;
-                (0..hc).map(move |s| 2.0 * sigmoid(dn[r * rows + m.rank + s] * inv_hc))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    (mix, inj)
+    // The down rows and the injection rows over one quantization of `hn`.
+    let mut lo = vec![0f32; n * m.rank];
+    let mut ij = vec![0f32; if m.inj.is_some() { n * hc } else { 0 }];
+    hprof::tm("hc mix: down proj", || match &m.inj {
+        Some(wi) => mm_multi(&[&m.down, wi], &hn, &mut [&mut lo, &mut ij], w, n),
+        None => mm(&m.down, &hn, &mut lo, m.rank, w, n),
+    });
+    let inv_hc = 1.0 / hc as f32;
+    lo.iter_mut().for_each(|b| *b = silu(*b * inv_hc));
+    let mut up = vec![0f32; n * w];
+    hprof::tm("hc mix: up proj", || mm(&m.up, &lo, &mut up, w, m.rank, n));
+    let mut mix = vec![0f32; n * d];
+    hprof::tm("hc mix: combine", || {
+        mix.par_chunks_mut(d).enumerate().for_each(|(r, o)| {
+            for s in 0..hc {
+                let b = r * w + s * d;
+                for ((a, u), x) in o.iter_mut().zip(&up[b..b + d]).zip(&hn[b..b + d]) {
+                    *a += sigmoid(*u) * x;
+                }
+            }
+            o.iter_mut().for_each(|v| *v *= inv_hc);
+        })
+    });
+    ij.iter_mut().for_each(|b| *b = 2.0 * sigmoid(*b * inv_hc));
+    (mix, ij)
 }
 
 /// `h[r][s] += inj[r][s] * y[r]` for each of the `hc` streams.
@@ -260,18 +347,84 @@ fn inject(h: &mut [f32], inj: &[f32], y: &[f32], d: usize, hc: usize) {
     });
 }
 
+/// `RUSTLLAMA_PHASE_PROFILE=1` for the host forward: its stages timed by wall clock (the
+/// GPU projections in them are host round trips, so they are inside) and summed over a
+/// chunk, the table printed to stderr after each multi-row chunk.
+mod hprof {
+    use std::cell::RefCell;
+    use std::time::Instant;
+
+    thread_local! {
+        static ACC: RefCell<Vec<(&'static str, f64, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn on() -> bool {
+        crate::dev_seq::prof::on()
+    }
+
+    /// `f`, timed under `label` when on.
+    pub(super) fn tm<R>(label: &'static str, f: impl FnOnce() -> R) -> R {
+        if !on() {
+            return f();
+        }
+        let t = Instant::now();
+        let r = f();
+        add(label, t);
+        r
+    }
+
+    /// The time since `t` under `label` (when on).
+    pub(super) fn add(label: &'static str, t: Instant) {
+        if !on() {
+            return;
+        }
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        ACC.with(|a| {
+            let mut a = a.borrow_mut();
+            match a.iter_mut().find(|e| e.0 == label) {
+                Some(e) => {
+                    e.1 += us;
+                    e.2 += 1;
+                }
+                None => a.push((label, us, 1)),
+            }
+        });
+    }
+
+    /// Print (and clear) the stages of a chunk of `rows` rows that took `total` us.
+    pub(super) fn print(tag: &str, rows: usize, total: f64) {
+        let mut ops = ACC.with(|a| std::mem::take(&mut *a.borrow_mut()));
+        if rows < 2 || !on() {
+            return;
+        }
+        let covered: f64 = ops.iter().map(|o| o.1).sum();
+        eprintln!(
+            "[{tag} profile] {rows} rows: {total:.0} us, {:.0} us outside the stages below",
+            total - covered
+        );
+        ops.sort_by(|x, y| y.1.total_cmp(&x.1));
+        for (l, us, c) in ops {
+            eprintln!(
+                "  {us:12.0} us {:5.1}% {c:6}  {l}",
+                100.0 * us / total.max(1e-9)
+            );
+        }
+    }
+}
+
 pub(crate) fn tensor_bytes(t: &Tensor) -> u64 {
     t.dtype.byte_size(t.element_count())
 }
 
 /// A Gated DeltaNet layer's weights.
 pub struct DnLayer {
-    /// `[2 qk + vd + vd, d]`: q | k | v (the convolved channels), then z
-    /// (`attn_qkv_gate`, or `attn_qkv` + `attn_gate`).
-    qkv_z: CatProj,
-    /// `[2 n_v, d]`: beta's rows, then alpha's (`ssm_beta_alpha`, or `ssm_beta` +
-    /// `ssm_alpha`).
-    beta_alpha: CatProj,
+    /// `[2 qk + vd, d]`: q | k | v, the convolved channels; then `[vd, d]`, the output
+    /// gate z. The file fuses them (`attn_qkv_gate`) or not (`attn_qkv` + `attn_gate`).
+    qkv: Tensor,
+    z: Tensor,
+    /// `[n_v, d]` each (`ssm_beta_alpha`, beta's rows first, or `ssm_beta` + `ssm_alpha`).
+    beta: Tensor,
+    alpha: Tensor,
     /// Depthwise conv taps, `[channels][kernel]`.
     conv: Vec<f32>,
     /// `-exp(A_log)` per value head.
@@ -452,6 +605,9 @@ pub struct Qwen4Model {
     plan: Option<Arc<crate::accel::MultiGpuPlan>>,
     /// The host experts, registered by address: the dispatch keeps them on the CPU.
     _host_reg: Option<crate::accel::MoeHostExperts>,
+    /// The CUDA device-resident prefill's per-GPU state, built on its first use
+    /// (`None`: it does not apply to this model here).
+    dev: std::sync::OnceLock<Option<dev::Q4Dev>>,
 }
 
 /// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
@@ -510,6 +666,9 @@ pub struct Qwen4State {
     ple_prev: Vec<u64>,
     /// The PLE convolution's input history: the last `(kernel - 1) * dilation` rows.
     ple_hist: Vec<f32>,
+    /// The device prefill's K/V mirrors of this request (`dev.rs`); the host K/V above
+    /// stays the truth.
+    dev: Option<Box<dev::DevSt>>,
 }
 
 /// `true` when the engine should load `gguf` as a [`Qwen4Model`].
@@ -590,17 +749,24 @@ impl Qwen4Model {
                         conv.len()
                     )));
                 }
+                let qkv_z = CatProj::load(
+                    gguf,
+                    &t("attn_qkv_gate.weight"),
+                    &[&t("attn_qkv.weight"), &t("attn_gate.weight")],
+                )?;
+                let [qkv, z] = row_split(&qkv_z, d, [ch, inner], &t("attn_qkv_gate.weight"))?;
+                let beta_alpha = CatProj::load(
+                    gguf,
+                    &t("ssm_beta_alpha.weight"),
+                    &[&t("ssm_beta.weight"), &t("ssm_alpha.weight")],
+                )?;
+                let [beta, alpha] =
+                    row_split(&beta_alpha, d, [n_v, n_v], &t("ssm_beta_alpha.weight"))?;
                 Mixer::Dn(DnLayer {
-                    qkv_z: CatProj::load(
-                        gguf,
-                        &t("attn_qkv_gate.weight"),
-                        &[&t("attn_qkv.weight"), &t("attn_gate.weight")],
-                    )?,
-                    beta_alpha: CatProj::load(
-                        gguf,
-                        &t("ssm_beta_alpha.weight"),
-                        &[&t("ssm_beta.weight"), &t("ssm_alpha.weight")],
-                    )?,
+                    qkv,
+                    z,
+                    beta,
+                    alpha,
                     conv,
                     a: n("ssm_a")?,
                     dt_bias: n("ssm_dt.bias")?,
@@ -774,6 +940,7 @@ impl Qwen4Model {
             host_experts: vec![false; n_layers],
             plan: None,
             _host_reg: None,
+            dev: std::sync::OnceLock::new(),
         };
         m.plan_gpu();
         let host_layers = m.host_experts.iter().filter(|&&h| h).count();
@@ -819,15 +986,10 @@ impl Qwen4Model {
             + tensor_bytes(&m.sh_up)
             + tensor_bytes(&m.sh_down)
             + match &l.mixer {
-                Mixer::Dn(x) => {
-                    x.qkv_z
-                        .tensors()
-                        .iter()
-                        .chain(x.beta_alpha.tensors())
-                        .map(tensor_bytes)
-                        .sum::<u64>()
-                        + tensor_bytes(&x.out)
-                }
+                Mixer::Dn(x) => [&x.qkv, &x.z, &x.beta, &x.alpha, &x.out]
+                    .into_iter()
+                    .map(tensor_bytes)
+                    .sum::<u64>(),
                 Mixer::Attn(x) => {
                     tensor_bytes(&x.wq)
                         + tensor_bytes(&x.wk)
@@ -1097,6 +1259,7 @@ impl Qwen4Model {
             len: 0,
             ple_prev,
             ple_hist,
+            dev: None,
         }
     }
 
@@ -1109,7 +1272,9 @@ impl Qwen4Model {
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
             let last = ci + 1 == n_chunks;
-            self.run_rows(chunk, st, last.then_some(&mut *logits));
+            if !self.run_rows_dev(chunk, st, last.then_some(&mut *logits)) {
+                self.run_rows(chunk, st, last.then_some(&mut *logits));
+            }
         }
         crate::accel::set_n_gpu_layers(prev);
     }
@@ -1121,8 +1286,11 @@ impl Qwen4Model {
         let pos0 = st.len;
         let tr = trace_on();
         crate::accel::set_n_gpu_layers(self.gpu_dense);
+        let t_all = std::time::Instant::now();
         let mut e = vec![0f32; n * d];
-        k::embed_lookup_tensor(&self.token_embd, ids, &mut e, d);
+        hprof::tm("embed", || {
+            k::embed_lookup_tensor(&self.token_embd, ids, &mut e, d)
+        });
         let mut h = vec![0f32; n * w];
         h.par_chunks_mut(w)
             .zip(e.par_chunks(d))
@@ -1142,7 +1310,7 @@ impl Qwen4Model {
             let last = |v: &[f32], width: usize| v[(n - 1) * width..].to_vec();
             if let Some(p) = self.ple.as_ref().filter(|p| p.layer == li) {
                 let before = if trl { last(&h, w) } else { Vec::new() };
-                self.ple_block(p, st, ids, &mut h, n);
+                hprof::tm("ple", || self.ple_block(p, st, ids, &mut h, n));
                 if trl {
                     let added: Vec<f32> = h[(n - 1) * w..]
                         .iter()
@@ -1151,8 +1319,10 @@ impl Qwen4Model {
                         .collect();
                     trace(&format!("layer {li} ple"), &added);
                 }
+                dev::check_point(|| dev::ck_tag(li, "ple"), &h, n, w);
             }
             let (x, inj) = hc_mix(&l.attn_hc, &h, n, d, hc, self.eps);
+            dev::check_point(|| dev::ck_tag(li, "mix"), &x, n, d);
             if trl {
                 trace(&format!("layer {li} attn mix"), &last(&x, d));
             }
@@ -1164,22 +1334,40 @@ impl Qwen4Model {
             if trl {
                 trace(&format!("layer {li} mixer out"), &last(&y, d));
             }
-            inject(&mut h, &inj, &y, d, hc);
+            let kind = if matches!(l.mixer, Mixer::Dn(_)) {
+                "dn"
+            } else {
+                "attn"
+            };
+            dev::check_point(|| dev::ck_tag(li, &format!("{kind} out")), &y, n, d);
+            hprof::tm("inject", || inject(&mut h, &inj, &y, d, hc));
+            dev::check_point(|| dev::ck_tag(li, kind), &h, n, w);
             let (x, inj) = hc_mix(&l.ffn_hc, &h, n, d, hc, self.eps);
-            let y = self.moe(li, &l.moe, &x, n);
+            dev::check_point(|| dev::ck_tag(li, "ffn mix"), &x, n, d);
+            let y = hprof::tm("moe", || self.moe(li, &l.moe, &x, n));
             if trl {
                 trace(&format!("layer {li} moe out"), &last(&y, d));
             }
-            inject(&mut h, &inj, &y, d, hc);
+            dev::check_point(|| dev::ck_tag(li, "ffn out"), &y, n, d);
+            hprof::tm("inject", || inject(&mut h, &inj, &y, d, hc));
+            dev::check_point(|| dev::ck_tag(li, "ffn"), &h, n, w);
             if tr && (li < 4 || li % 8 == 7 || li + 1 == self.layers.len()) {
                 trace(&format!("layer {li}"), &h[(n - 1) * w..]);
             }
         }
         st.len += n;
+        self.head(&h[(n - 1) * w..], logits);
+        hprof::print("qwen4 host", n, t_all.elapsed().as_secs_f64() * 1e6);
+    }
+
+    /// The head over the last row's streams `hrow` (`[hc][d]`): its mix, then the LM head
+    /// into `logits` (none where the caller wants none, or the bench skips it).
+    fn head(&self, hrow: &[f32], logits: Option<&mut [f32]>) {
         let Some(logits) = logits.filter(|_| !crate::accel::head_skipped()) else {
             return;
         };
-        let (x, _) = hc_mix(&self.out_mix, &h[(n - 1) * w..], 1, d, hc, self.eps);
+        let d = self.d;
+        let (x, _) = hc_mix(&self.out_mix, hrow, 1, d, self.hc, self.eps);
         crate::accel::set_current_layer_idx(0);
         crate::accel::set_n_gpu_layers(if self.head_on_gpu { u32::MAX } else { 0 });
         crate::llama_arch::matvec_tensor_dispatch(
@@ -1190,19 +1378,17 @@ impl Qwen4Model {
             d,
         );
         crate::accel::set_n_gpu_layers(self.gpu_dense);
-        if tr {
+        if trace_on() {
             trace("head mix", &x);
             trace("logits", &logits[..self.vocab]);
         }
     }
 
-    /// The PLE block: `h += gv + silu(conv(norm_conv(gv)))`, `gv[s] = sigmoid(gate_s) *
-    /// value` with `gate_s` the signed square root of `key_s · norm_query(h)_s / sqrt(d)`.
-    fn ple_block(&self, p: &Ple, st: &mut Qwen4State, ids: &[i32], h: &mut [f32], n: usize) {
-        let (d, hc, eps) = (self.d, self.hc, self.eps);
-        let w = hc * d;
+    /// The PLE table rows of `ids` (`heads` a token) after the context in `st`, which they
+    /// advance.
+    fn ple_ids(&self, p: &Ple, st: &mut Qwen4State, ids: &[i32]) -> Vec<i32> {
         let heads = p.hash.heads();
-        let mut rows = vec![0i32; n * heads];
+        let mut rows = vec![0i32; ids.len() * heads];
         for (r, &t) in ids.iter().enumerate() {
             let t = t.max(0) as u64;
             p.hash
@@ -1212,7 +1398,16 @@ impl Qwen4Model {
                 *last = t;
             }
         }
-        let ed = heads * p.dim;
+        rows
+    }
+
+    /// The PLE block: `h += gv + silu(conv(norm_conv(gv)))`, `gv[s] = sigmoid(gate_s) *
+    /// value` with `gate_s` the signed square root of `key_s · norm_query(h)_s / sqrt(d)`.
+    fn ple_block(&self, p: &Ple, st: &mut Qwen4State, ids: &[i32], h: &mut [f32], n: usize) {
+        let (d, hc, eps) = (self.d, self.hc, self.eps);
+        let w = hc * d;
+        let rows = self.ple_ids(p, st, ids);
+        let ed = p.hash.heads() * p.dim;
         let mut emb = vec![0f32; n * ed];
         k::embed_lookup_tensor(&p.table, &rows, &mut emb, p.dim);
         let mut key = vec![0f32; n * w];
@@ -1272,28 +1467,40 @@ impl Qwen4Model {
         let qk = n_k * dk;
         let vd = n_v * dv;
         let ch = 2 * qk + vd;
-        let rows = ch + vd;
-        let mut p = vec![0f32; n * rows];
-        l.qkv_z.mm(x, &mut p, d, n);
-        let mut ba = vec![0f32; n * 2 * n_v];
-        l.beta_alpha.mm(x, &mut ba, d, n);
+        let mut p = vec![0f32; n * ch];
+        let mut zb = vec![0f32; n * vd];
+        let mut be = vec![0f32; n * n_v];
+        let mut al = vec![0f32; n * n_v];
+        // The four in-projections over one quantization of `x`.
+        hprof::tm("deltanet: in proj", || {
+            mm_multi(
+                &[&l.qkv, &l.z, &l.beta, &l.alpha],
+                x,
+                &mut [&mut p, &mut zb, &mut be, &mut al],
+                d,
+                n,
+            )
+        });
         // The causal conv over the q|k|v channels, token by token, then SiLU.
         let mut c = vec![0f32; n * ch];
-        for r in 0..n {
-            k::delta_net::conv1d_depthwise_step_f32(
-                &p[r * rows..r * rows + ch],
-                &l.conv,
-                conv,
-                &mut c[r * ch..(r + 1) * ch],
-                ch,
-                conv_k,
-            );
-        }
-        k::delta_net::silu_f32_inplace(&mut c);
+        hprof::tm("deltanet: conv", || {
+            for r in 0..n {
+                k::delta_net::conv1d_depthwise_step_f32(
+                    &p[r * ch..(r + 1) * ch],
+                    &l.conv,
+                    conv,
+                    &mut c[r * ch..(r + 1) * ch],
+                    ch,
+                    conv_k,
+                );
+            }
+            k::delta_net::silu_f32_inplace(&mut c);
+        });
         // Each value head's recurrence over the rows (heads in parallel); its output
         // RMSNormed and gated by sigmoid(z).
         let eps = self.eps;
         let qs = 1.0 / (dk as f32).sqrt();
+        let t_rule = std::time::Instant::now();
         let per_head: Vec<Vec<f32>> = s
             .par_chunks_mut(dk * dv)
             .enumerate()
@@ -1311,14 +1518,13 @@ impl Qwen4Model {
                     k::delta_net::l2norm_f32_inplace(&mut q, 1e-6);
                     k::delta_net::l2norm_f32_inplace(&mut kk, 1e-6);
                     q.iter_mut().for_each(|z| *z *= qs);
-                    let bar = &ba[r * 2 * n_v..(r + 1) * 2 * n_v];
-                    let beta = sigmoid(bar[h]);
-                    let g = l.a[h] * softplus(bar[n_v + h] + l.dt_bias[h]);
+                    let beta = sigmoid(be[r * n_v + h]);
+                    let g = l.a[h] * softplus(al[r * n_v + h] + l.dt_bias[h]);
                     let o = &mut out[r * dv..(r + 1) * dv];
                     k::delta_net::delta_rule_step_f32_with_scratch(
                         &q, &kk, v, g, beta, sh, o, dk, dv, &mut vt,
                     );
-                    let z = &p[r * rows + ch + h * dv..r * rows + ch + (h + 1) * dv];
+                    let z = &zb[r * vd + h * dv..r * vd + (h + 1) * dv];
                     let ss = o.iter().map(|v| v * v).sum::<f32>() / dv as f32;
                     let inv = 1.0 / (ss + eps).sqrt();
                     for ((a, wn), zv) in o.iter_mut().zip(&l.norm).zip(z) {
@@ -1335,8 +1541,9 @@ impl Qwen4Model {
                     .copy_from_slice(&out[r * dv..(r + 1) * dv]);
             }
         }
+        hprof::add("deltanet: delta rule + gated norm", t_rule);
         let mut y = vec![0f32; n * d];
-        mm(&l.out, &core, &mut y, d, vd, n);
+        hprof::tm("deltanet: out proj", || mm(&l.out, &core, &mut y, d, vd, n));
         y
     }
 
@@ -1353,6 +1560,15 @@ impl Qwen4Model {
         }
     }
 
+    /// The first row of a chunk at `pos0` (`n` rows) whose query the indexer restricts: a
+    /// query at `p` has `(p + 1) / ratio` complete groups behind it, and sees all of them
+    /// (dense causal attention) while that is at most its budget. `n` where no row is.
+    fn sparse_from(&self, pos0: usize, n: usize) -> usize {
+        ((self.ix_groups + 1) * self.ix_ratio - 1)
+            .saturating_sub(pos0)
+            .min(n)
+    }
+
     fn attention(
         &self,
         l: &AttnLayer,
@@ -1366,19 +1582,40 @@ impl Qwen4Model {
         let nq2 = nh * 2 * hd;
         let nk = nkv * hd;
         let eps = self.eps;
+        let idim = self.ix_dim;
         let mut qg = vec![0f32; n * nq2];
-        mm(&l.wq, x, &mut qg, nq2, d, n);
         let mut kk = vec![0f32; n * nk];
-        mm(&l.wk, x, &mut kk, nk, d, n);
         let mut v = vec![0f32; n * nk];
-        mm(&l.wv, x, &mut v, nk, d, n);
-        qg.par_chunks_mut(nq2).enumerate().for_each(|(r, row)| {
-            for head in row.chunks_mut(2 * hd) {
-                let q = &mut head[..hd];
-                rms_w(q, &l.q_norm, eps);
-                self.rope_heads(q, hd, pos0 + r);
-            }
+        let mut ik = vec![0f32; if l.indexer.is_some() { n * idim } else { 0 }];
+        // q | gate, k, v and the raw index keys over one quantization of `x`.
+        hprof::tm("attn: q/k/v proj", || match &l.indexer {
+            Some(ix) => mm_multi(
+                &[&l.wq, &l.wk, &l.wv, &ix.wk],
+                x,
+                &mut [&mut qg, &mut kk, &mut v, &mut ik],
+                d,
+                n,
+            ),
+            None => mm_multi(
+                &[&l.wq, &l.wk, &l.wv],
+                x,
+                &mut [&mut qg, &mut kk, &mut v],
+                d,
+                n,
+            ),
         });
+        // The queries apart from their gates, head-normed and rotated: `[n][nh][hd]`.
+        let mut q = vec![0f32; n * nh * hd];
+        q.par_chunks_mut(nh * hd)
+            .zip(qg.par_chunks(nq2))
+            .enumerate()
+            .for_each(|(r, (qr, row))| {
+                for (qh, head) in qr.chunks_mut(hd).zip(row.chunks(2 * hd)) {
+                    qh.copy_from_slice(&head[..hd]);
+                    rms_w(qh, &l.q_norm, eps);
+                    self.rope_heads(qh, hd, pos0 + r);
+                }
+            });
         kk.par_chunks_mut(nk).enumerate().for_each(|(r, row)| {
             for head in row.chunks_mut(hd) {
                 rms_w(head, &l.k_norm, eps);
@@ -1387,40 +1624,139 @@ impl Qwen4Model {
         });
         st.k.extend(kk.iter().map(|&z| f16::from_f32(z)));
         st.v.extend(v.iter().map(|&z| f16::from_f32(z)));
-        let picks = match &l.indexer {
-            Some(ix) => self.index_select(ix, st, x, n, pos0),
-            None => vec![None; n],
-        };
+        let (s0, picks) = hprof::tm("attn: indexer", || match &l.indexer {
+            Some(ix) => {
+                self.index_extend(ix, st, &ik, n, pos0);
+                let s0 = self.sparse_from(pos0, n);
+                let picks = if s0 < n {
+                    let w = self.ix_heads * idim;
+                    let mut iq = vec![0f32; (n - s0) * w];
+                    mm(&ix.wq, &x[s0 * d..], &mut iq, w, d, n - s0);
+                    self.index_pick(ix, &st.comp, &mut iq, s0, pos0)
+                } else {
+                    Vec::new()
+                };
+                (s0, picks)
+            }
+            None => (n, Vec::new()),
+        });
+        let mut a = vec![0f32; n * nh * hd];
+        hprof::tm("attn: scores + softmax + PV (host)", || {
+            self.attend_host(st, &q, &mut a, pos0, s0, &picks)
+        });
+        // The output gate, sigmoid of each head's second half of `qg`.
+        a.par_chunks_mut(nh * hd)
+            .zip(qg.par_chunks(nq2))
+            .for_each(|(ar, row)| {
+                for (ah, head) in ar.chunks_mut(hd).zip(row.chunks(2 * hd)) {
+                    ah.iter_mut()
+                        .zip(&head[hd..])
+                        .for_each(|(o, g)| *o *= sigmoid(*g));
+                }
+            });
+        let mut o = vec![0f32; n * d];
+        hprof::tm("attn: o proj", || mm(&l.wo, &a, &mut o, d, nh * hd, n));
+        o
+    }
+
+    /// `a` (`[n][nh][hd]`) = the attention of the chunk's queries `q` (rows at `pos0..`) over
+    /// the layer's f16 K/V (every position through the chunk's last): a row before `s0`
+    /// causally over every key, row `s0 + i` over the positions `picks[i]` alone. The tiled
+    /// CPU kernels where they run (`attn_tiled`: rows sharing each key tile, scores and
+    /// softmax in registers, spread over the pool), else one (row, head) a task.
+    fn attend_host(
+        &self,
+        st: &AttnState,
+        q: &[f32],
+        a: &mut [f32],
+        pos0: usize,
+        s0: usize,
+        picks: &[Vec<u32>],
+    ) {
+        let (nh, nkv, hd) = (self.n_heads, self.n_kv, self.hd);
+        let w = nh * hd;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            use half::slice::HalfFloatSliceExt;
+            use k::attn_tiled as at;
+            if at::usable(hd) && nh.is_multiple_of(nkv) {
+                let layout = at::Layout::position_major(nkv, hd, 0);
+                let (kb, vb): (&[u16], &[u16]) = (st.k.reinterpret_cast(), st.v.reinterpret_cast());
+                let (ad, asp) = a.split_at_mut(s0 * w);
+                if s0 == 1 {
+                    at::decode_half_ex(
+                        &q[..w],
+                        kb,
+                        vb,
+                        false,
+                        ad,
+                        nh,
+                        nkv,
+                        hd,
+                        layout,
+                        pos0 + 1,
+                        at::Opts::plain(hd),
+                    );
+                } else if s0 > 1 {
+                    at::prefill_half_ex(
+                        &q[..s0 * w],
+                        kb,
+                        vb,
+                        false,
+                        ad,
+                        nh,
+                        nkv,
+                        hd,
+                        layout,
+                        pos0,
+                        s0,
+                        at::Opts::plain(hd),
+                    );
+                }
+                asp.par_chunks_mut(w)
+                    .zip(q[s0 * w..].par_chunks(w))
+                    .zip(picks.par_iter())
+                    .for_each(|((ar, qr), keys)| {
+                        at::decode_half_keys(
+                            qr,
+                            kb,
+                            vb,
+                            false,
+                            ar,
+                            nh,
+                            nkv,
+                            hd,
+                            layout,
+                            keys,
+                            at::Opts::plain(hd),
+                        )
+                    });
+                return;
+            }
+        }
         let group = (nh / nkv).max(1);
         let scale = 1.0 / (hd as f32).sqrt();
+        let nk = nkv * hd;
         let (ks, vs) = (&st.k, &st.v);
-        let mut a = vec![0f32; n * nh * hd];
         a.par_chunks_mut(hd).enumerate().for_each(|(idx, out)| {
             let (r, head) = (idx / nh, idx % nh);
             let p = pos0 + r;
-            let q = &qg[r * nq2 + head * 2 * hd..r * nq2 + head * 2 * hd + hd];
-            let gate = &qg[r * nq2 + head * 2 * hd + hd..r * nq2 + (head + 1) * 2 * hd];
+            let qh = &q[r * w + head * hd..r * w + (head + 1) * hd];
             let goff = (head / group).min(nkv - 1) * hd;
             let mut picked;
             let mut dense;
-            let keys: &mut dyn Iterator<Item = usize> = match &picks[r] {
-                Some(v) => {
-                    picked = v.iter().copied();
-                    &mut picked
-                }
-                None => {
-                    dense = 0..p + 1;
-                    &mut dense
-                }
+            let keys: &mut dyn Iterator<Item = usize> = if r < s0 {
+                dense = 0..p + 1;
+                &mut dense
+            } else {
+                picked = picks[r - s0].iter().map(|&t| t as usize);
+                &mut picked
             };
-            let mut scores: Vec<(usize, f32)> = Vec::with_capacity(p + 1);
+            let mut scores: Vec<(usize, f32)> = Vec::new();
             let mut mx = f32::NEG_INFINITY;
             for j in keys {
                 let kr = &ks[j * nk + goff..j * nk + goff + hd];
-                let mut dot = 0f32;
-                for t in 0..hd {
-                    dot += q[t] * kr[t].to_f32();
-                }
+                let dot: f32 = qh.iter().zip(kr).map(|(a, b)| a * b.to_f32()).sum();
                 let s = dot * scale;
                 mx = mx.max(s);
                 scores.push((j, s));
@@ -1433,37 +1769,20 @@ impl Qwen4Model {
             out.fill(0.0);
             for &(j, wgt) in &scores {
                 let vr = &vs[j * nk + goff..j * nk + goff + hd];
-                for t in 0..hd {
-                    out[t] += wgt * vr[t].to_f32();
-                }
+                out.iter_mut()
+                    .zip(vr)
+                    .for_each(|(o, v)| *o += wgt * v.to_f32());
             }
             let inv = 1.0 / denom;
-            for (o, g) in out.iter_mut().zip(gate) {
-                *o *= inv * sigmoid(*g);
-            }
+            out.iter_mut().for_each(|o| *o *= inv);
         });
-        let mut o = vec![0f32; n * d];
-        mm(&l.wo, &a, &mut o, d, nh * hd, n);
-        o
     }
 
-    /// Extend the layer's index keys by the chunk's rows and pick, per row, the key
-    /// positions its query attends: `None` while every complete group behind it would
-    /// be picked (dense causal attention), else the top groups' positions (ascending)
-    /// plus the query's own incomplete group.
-    fn index_select(
-        &self,
-        ix: &Indexer,
-        st: &mut AttnState,
-        x: &[f32],
-        n: usize,
-        pos0: usize,
-    ) -> Vec<Option<Vec<usize>>> {
-        let d = self.d;
-        let (ih, idim, ratio, budget) = (self.ix_heads, self.ix_dim, self.ix_ratio, self.ix_groups);
-        let eps = self.eps;
-        let mut ik = vec![0f32; n * idim];
-        mm(&ix.wk, x, &mut ik, idim, d, n);
+    /// Extend the layer's index keys by the chunk's raw ones `ik` (`[n][ix_dim]`, rows at
+    /// `pos0..`): each group of `ratio` positions completed, its mean RMSNormed and rotated
+    /// at the group's first position.
+    fn index_extend(&self, ix: &Indexer, st: &mut AttnState, ik: &[f32], n: usize, pos0: usize) {
+        let (idim, ratio) = (self.ix_dim, self.ix_ratio);
         for r in 0..n {
             let p = pos0 + r;
             st.raw.extend_from_slice(&ik[r * idim..(r + 1) * idim]);
@@ -1474,27 +1793,34 @@ impl Qwen4Model {
                 }
                 let inv = 1.0 / (st.raw.len() / idim) as f32;
                 kc.iter_mut().for_each(|a| *a *= inv);
-                rms_w(&mut kc, &ix.k_norm, eps);
+                rms_w(&mut kc, &ix.k_norm, self.eps);
                 self.rope_heads(&mut kc, idim, p + 1 - ratio);
                 st.comp.extend_from_slice(&kc);
                 st.raw.clear();
             }
         }
-        if (pos0 + n) / ratio <= budget {
-            return vec![None; n];
-        }
-        let mut iq = vec![0f32; n * ih * idim];
-        mm(&ix.wq, x, &mut iq, ih * idim, d, n);
-        let comp = &st.comp;
+    }
+
+    /// The key positions each row `s0..` of a chunk at `pos0` attends, its index query in
+    /// `iq` (`[rows][ix_heads * ix_dim]`, head-normed and rotated here): the `ix_groups`
+    /// best-scored complete groups of `comp`, ascending, then the row's own incomplete group.
+    /// Every row here has more complete groups than that ([`Self::sparse_from`]).
+    fn index_pick(
+        &self,
+        ix: &Indexer,
+        comp: &[f32],
+        iq: &mut [f32],
+        s0: usize,
+        pos0: usize,
+    ) -> Vec<Vec<u32>> {
+        let (ih, idim, ratio, budget) = (self.ix_heads, self.ix_dim, self.ix_ratio, self.ix_groups);
+        let eps = self.eps;
         let scale = 1.0 / (idim as f32).sqrt();
         iq.par_chunks_mut(ih * idim)
             .enumerate()
-            .map(|(r, q)| {
-                let p = pos0 + r;
+            .map(|(i, q)| {
+                let p = pos0 + s0 + i;
                 let complete = (p + 1) / ratio;
-                if complete <= budget {
-                    return None;
-                }
                 for head in q.chunks_mut(idim) {
                     rms_w(head, &ix.q_norm, eps);
                 }
@@ -1508,7 +1834,10 @@ impl Qwen4Model {
                             * scale
                     })
                     .collect();
-                Some(select_positions(&scores, budget, ratio, p))
+                select_positions(&scores, budget, ratio, p)
+                    .into_iter()
+                    .map(|t| t as u32)
+                    .collect()
             })
             .collect()
     }
@@ -1552,7 +1881,7 @@ impl Qwen4Model {
     }
 
     fn moe(&self, li: usize, m: &Moe, x: &[f32], n: usize) -> Vec<f32> {
-        if let Some(y) = self.moe_dev(li, m, x, n) {
+        if let Some(y) = hprof::tm("moe: on the GPU (of moe)", || self.moe_dev(li, m, x, n)) {
             return y;
         }
         let d = self.d;
@@ -1763,6 +2092,9 @@ impl SeqModel for Qwen4Model {
         st.ple_prev.clone_from(&c.ple_prev);
         st.ple_hist.clone_from(&c.ple_hist);
         st.len = c.len;
+        if let Some(d) = st.dev.as_mut() {
+            d.kv_len = d.kv_len.min(c.len);
+        }
         true
     }
 
@@ -1870,13 +2202,18 @@ mod tests {
         let down = f32_tensor("down", rank + hc, w, 1);
         let dw = rustllama_tensor::as_slice_f32(&down).to_vec();
         let norm: Vec<f32> = (0..w).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
-        let m = HcMix {
-            norm: norm.clone(),
-            down: CatProj::new(vec![down]),
-            up: f32_tensor("up", w, rank, 2),
-            rank,
-            inject: true,
-        };
+        // A fused down | inject tensor, split into row views at load.
+        let m = HcMix::new(
+            norm.clone(),
+            &CatProj::new(vec![down]),
+            f32_tensor("up", w, rank, 2),
+            hc,
+            d,
+            true,
+            "down",
+        )
+        .unwrap();
+        assert_eq!(m.rank, rank);
         let h: Vec<f32> = (0..n * w)
             .map(|i| ((i * 37 % 23) as f32 - 11.0) * 0.13)
             .collect();
@@ -1891,13 +2228,16 @@ mod tests {
                 dw[r0 * w..r1 * w].to_vec(),
             )
         };
-        let split = HcMix {
+        let split = HcMix::new(
             norm,
-            down: CatProj::new(vec![part("down", 0, rank), part("inject", rank, rank + hc)]),
-            up: f32_tensor("up", w, rank, 2),
-            rank,
-            inject: true,
-        };
+            &CatProj::new(vec![part("down", 0, rank), part("inject", rank, rank + hc)]),
+            f32_tensor("up", w, rank, 2),
+            hc,
+            d,
+            true,
+            "down",
+        )
+        .unwrap();
         let (mix2, inj2) = hc_mix(&split, &h, n, d, hc, 1e-6);
         let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
         assert!(close(&mix, &mix2) && close(&inj, &inj2), "split, batched");

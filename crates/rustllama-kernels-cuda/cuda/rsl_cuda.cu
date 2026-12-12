@@ -6686,7 +6686,9 @@ extern "C" int rsl_cuda_delta_net_chunk_f32(const float *q, const float *k, cons
 }
 
 // o[r] = rmsnorm(o[r]) * w * silu(z[r]) over `rows` rows of `width` (the host's
-// gated_rmsnorm_f32_scratch a head). A warp a row.
+// gated_rmsnorm_f32_scratch a head) — or, with SIG, `* sigmoid(z[r])` (Qwen4's DeltaNet
+// output gate). A warp a row.
+template <bool SIG>
 __global__ void hyb_gated_rmsnorm_kernel(float *__restrict__ o, const float *__restrict__ z,
                                          const float *__restrict__ w, int rows, int width,
                                          float eps) {
@@ -6702,7 +6704,8 @@ __global__ void hyb_gated_rmsnorm_kernel(float *__restrict__ o, const float *__r
     const float inv = 1.0f / sqrtf(ss / (float)width + eps);
     for (int i = lane; i < width; i += 32) {
         const float gv = g[i];
-        x[i] = x[i] * inv * w[i] * (gv / (1.0f + expf(-gv)));
+        const float gate = SIG ? 1.0f / (1.0f + expf(-gv)) : gv / (1.0f + expf(-gv));
+        x[i] = x[i] * inv * w[i] * gate;
     }
 }
 
@@ -6710,9 +6713,18 @@ extern "C" int rsl_cuda_hyb_gated_rmsnorm(rsl_cuda_stream *s, float *o, const fl
                                           const float *w, int rows, int width, float eps) {
     if (!s || !o || !z || !w || rows <= 0 || width <= 0) return -1;
     cudaSetDevice(s->device);
-    hyb_gated_rmsnorm_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(o, z, w, rows,
-                                                                                width, eps);
+    hyb_gated_rmsnorm_kernel<false><<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(
+        o, z, w, rows, width, eps);
     return rsl_cuda_check("rsl_cuda_hyb_gated_rmsnorm");
+}
+
+extern "C" int rsl_cuda_hyb_gated_rmsnorm_sig(rsl_cuda_stream *s, float *o, const float *z,
+                                              const float *w, int rows, int width, float eps) {
+    if (!s || !o || !z || !w || rows <= 0 || width <= 0) return -1;
+    cudaSetDevice(s->device);
+    hyb_gated_rmsnorm_kernel<true><<<(unsigned)((rows + 7) / 8), 256, 0, s->stream>>>(
+        o, z, w, rows, width, eps);
+    return rsl_cuda_check("rsl_cuda_hyb_gated_rmsnorm_sig");
 }
 
 // The gated attention's q / k / v after their projections, `n` rows (the host's
@@ -6811,6 +6823,325 @@ extern "C" int rsl_cuda_hyb_attn_gate(rsl_cuda_stream *s, float *a, const float 
     hyb_attn_gate_kernel<<<(unsigned)((total + 255) / 256), 256, 0, s->stream>>>(a, qg, total,
                                                                                 hd);
     return rsl_cuda_check("rsl_cuda_hyb_attn_gate");
+}
+
+// ============================================================================
+// Qwen4 (qwen4exp; qwen4_arch/dev.rs): the four-stream hyper-connection residual, the PLE
+// block and the QSA indexer's sparse attention — what its per-layer device forward needs
+// beyond the hybrid's DeltaNet and gated-attention ops above. Each is the host forward's
+// f32 arithmetic, in its order.
+// ============================================================================
+
+static inline unsigned q4_blocks(long long total, int threads) {
+    return (unsigned)((total + threads - 1) / threads);
+}
+
+// h[r][s][c] = e[r][c]: the embedding into each stream (h [n][hc][d], w = hc d).
+__global__ void q4_bcast_kernel(float *__restrict__ h, const float *__restrict__ e,
+                                long long total, int w, int d) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    h[i] = e[(i / w) * d + (int)(i % d)];
+}
+
+extern "C" int rsl_cuda_q4_bcast(rsl_cuda_stream *s, float *h, const float *e, int n, int hc,
+                                 int d) {
+    if (!s || !h || !e || n <= 0 || hc <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    const long long total = (long long)n * hc * d;
+    q4_bcast_kernel<<<q4_blocks(total, 256), 256, 0, s->stream>>>(h, e, total, hc * d, d);
+    return rsl_cuda_check("rsl_cuda_q4_bcast");
+}
+
+// y[g] = rmsnorm(x[g]) * w[g % ng] over `groups` d-wide groups (x / y [groups][d], may be
+// one buffer; w [ng][d]): each stream's norm of [rows][ng][d]. A block a group.
+__global__ void q4_groups_rmsnorm_kernel(const float *x, const float *__restrict__ w, float *y,
+                                         int ng, int d, float eps) {
+    __shared__ float sh[32];
+    const long long g = blockIdx.x;
+    const float *xr = x + g * d;
+    float *yr = y + g * d;
+    const float *wr = w + (g % ng) * d;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        const float v = xr[i];
+        ss += v * v;
+    }
+    ss = rsl_block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)d + eps);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = xr[i] * inv * wr[i];
+}
+
+extern "C" int rsl_cuda_q4_groups_rmsnorm(rsl_cuda_stream *s, const float *x, const float *w,
+                                          float *y, int groups, int ng, int d, float eps) {
+    if (!s || !x || !w || !y || groups <= 0 || ng <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    q4_groups_rmsnorm_kernel<<<(unsigned)groups, 256, 0, s->stream>>>(x, w, y, ng, d, eps);
+    return rsl_cuda_check("rsl_cuda_q4_groups_rmsnorm");
+}
+
+// The mix's activations in place: dn [n][rank] = silu(dn / hc) and, where it injects, ij
+// [n][hc] = 2 sigmoid(ij / hc).
+__global__ void q4_hc_act_kernel(float *__restrict__ dn, float *__restrict__ ij, long long nd,
+                                 long long ni, float inv_hc) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nd) {
+        const float b = dn[i] * inv_hc;
+        dn[i] = b / (1.0f + expf(-b));
+    } else if (i < nd + ni) {
+        const float b = ij[i - nd] * inv_hc;
+        ij[i - nd] = 2.0f * (1.0f / (1.0f + expf(-b)));
+    }
+}
+
+extern "C" int rsl_cuda_q4_hc_act(rsl_cuda_stream *s, float *dn, float *ij, int n, int rank,
+                                  int hc) {
+    if (!s || !dn || n <= 0 || rank <= 0 || hc <= 0) return -1;
+    cudaSetDevice(s->device);
+    const long long nd = (long long)n * rank, ni = ij ? (long long)n * hc : 0;
+    q4_hc_act_kernel<<<q4_blocks(nd + ni, 256), 256, 0, s->stream>>>(dn, ij, nd, ni,
+                                                                     1.0f / (float)hc);
+    return rsl_cuda_check("rsl_cuda_q4_hc_act");
+}
+
+// mix[r][c] = (sum over streams s of sigmoid(up[r][s][c]) * hn[r][s][c]) / hc.
+__global__ void q4_hc_combine_kernel(const float *__restrict__ up, const float *__restrict__ hn,
+                                     float *__restrict__ mix, long long total, int hc, int d,
+                                     float inv_hc) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long long r = i / d;
+    const long long b = r * hc * d + (i - r * d);
+    float acc = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        const float u = up[b + (long long)s * d];
+        acc += (1.0f / (1.0f + expf(-u))) * hn[b + (long long)s * d];
+    }
+    mix[i] = acc * inv_hc;
+}
+
+extern "C" int rsl_cuda_q4_hc_combine(rsl_cuda_stream *s, const float *up, const float *hn,
+                                      float *mix, int n, int hc, int d) {
+    if (!s || !up || !hn || !mix || n <= 0 || hc <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    const long long total = (long long)n * d;
+    q4_hc_combine_kernel<<<q4_blocks(total, 256), 256, 0, s->stream>>>(up, hn, mix, total, hc,
+                                                                       d, 1.0f / (float)hc);
+    return rsl_cuda_check("rsl_cuda_q4_hc_combine");
+}
+
+// h[r][s][c] += inj[r][s] * y[r][c].
+__global__ void q4_hc_inject_kernel(float *__restrict__ h, const float *__restrict__ inj,
+                                    const float *__restrict__ y, long long total, int hc, int d) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long long rs = i / d;
+    const long long r = rs / hc;
+    h[i] += inj[rs] * y[r * d + (i - rs * d)];
+}
+
+extern "C" int rsl_cuda_q4_hc_inject(rsl_cuda_stream *s, float *h, const float *inj,
+                                     const float *y, int n, int hc, int d) {
+    if (!s || !h || !inj || !y || n <= 0 || hc <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    const long long total = (long long)n * hc * d;
+    q4_hc_inject_kernel<<<q4_blocks(total, 256), 256, 0, s->stream>>>(h, inj, y, total, hc, d);
+    return rsl_cuda_check("rsl_cuda_q4_hc_inject");
+}
+
+// The PLE gate of a stream: gv[r][s] = sigmoid(ssqrt(kn[r][s] . qn[r][s] * scale)) *
+// value[r], ssqrt the signed square root with its magnitude floored at 1e-6 (0 stays 0). A
+// block a (row, stream); `gv` may be `kn` (a block reads its group whole before the barrier
+// in the sum, then writes it), so neither is __restrict__.
+__global__ void q4_ple_gate_kernel(const float *kn, const float *__restrict__ qn,
+                                   const float *__restrict__ value, float *gv, int hc, int d,
+                                   float scale) {
+    __shared__ float sh[32];
+    const long long g = blockIdx.x;
+    const long long r = g / hc;
+    const float *a = kn + g * d, *b = qn + g * d;
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) dot += a[i] * b[i];
+    dot = rsl_block_sum(dot, sh);
+    float x = dot * scale;
+    x = x == 0.0f ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(x), 1e-6f)), x);
+    const float sg = 1.0f / (1.0f + expf(-x));
+    for (int i = threadIdx.x; i < d; i += blockDim.x) gv[g * d + i] = sg * value[r * d + i];
+}
+
+extern "C" int rsl_cuda_q4_ple_gate(rsl_cuda_stream *s, const float *kn, const float *qn,
+                                    const float *value, float *gv, int n, int hc, int d,
+                                    float scale) {
+    if (!s || !kn || !qn || !value || !gv || n <= 0 || hc <= 0 || d <= 0) return -1;
+    cudaSetDevice(s->device);
+    q4_ple_gate_kernel<<<(unsigned)(n * hc), 256, 0, s->stream>>>(kn, qn, value, gv, hc, d,
+                                                                  scale);
+    return rsl_cuda_check("rsl_cuda_q4_ple_gate");
+}
+
+// The PLE's causal dilated conv + SiLU and both residual adds: h[t][c] += gv[t][c] +
+// silu(sum_j w[c][j] x[t - (K-1-j) dil][c]) over x = the normed gate ([n][ch]), the rows
+// before the chunk read from `hist` ([(K-1) dil][ch], oldest first). A thread a (row, channel).
+__global__ void q4_dconv_kernel(float *__restrict__ h, const float *__restrict__ gv,
+                                const float *__restrict__ x, const float *__restrict__ w,
+                                const float *__restrict__ hist, long long total, int ch, int K,
+                                int dil) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int t = (int)(i / ch), c = (int)(i % ch);
+    const int hrows = (K - 1) * dil;
+    float acc = 0.0f;
+    for (int j = 0; j < K; ++j) {
+        const int u = t - (K - 1 - j) * dil;
+        const float v = u >= 0 ? x[(long long)u * ch + c] : hist[(long long)(hrows + u) * ch + c];
+        acc += w[(long long)c * K + j] * v;
+    }
+    h[i] += gv[i] + acc / (1.0f + expf(-acc));
+}
+
+// `hist` advanced past the chunk: the last (K-1) dil rows of hist ++ x. A thread a channel,
+// rows ascending (row i reads row i + n, not yet overwritten).
+__global__ void q4_dconv_hist_kernel(const float *__restrict__ x, float *__restrict__ hist,
+                                     int n, int ch, int hrows) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    for (int i = 0; i < hrows; ++i) {
+        const int src = i + n;
+        hist[(long long)i * ch + c] =
+            src < hrows ? hist[(long long)src * ch + c] : x[(long long)(src - hrows) * ch + c];
+    }
+}
+
+extern "C" int rsl_cuda_q4_ple_conv(rsl_cuda_stream *s, float *h, const float *gv,
+                                    const float *x, const float *w, float *hist, int n, int ch,
+                                    int K, int dil) {
+    if (!s || !h || !gv || !x || !w || !hist || n <= 0 || ch <= 0 || K < 2 || dil < 1)
+        return -1;
+    cudaSetDevice(s->device);
+    const long long total = (long long)n * ch;
+    q4_dconv_kernel<<<q4_blocks(total, 256), 256, 0, s->stream>>>(h, gv, x, w, hist, total, ch,
+                                                                  K, dil);
+    q4_dconv_hist_kernel<<<q4_blocks(ch, 128), 128, 0, s->stream>>>(x, hist, n, ch,
+                                                                    (K - 1) * dil);
+    return rsl_cuda_check("rsl_cuda_q4_ple_conv");
+}
+
+// Sparse attention over picked keys (the QSA indexer's): `rows` query rows, row r attending
+// keys keys[koff[r] .. koff[r + 1]] — positions into the head-major f16 mirrors km / vm
+// (`cap` positions a head). q / out [rows][nh][HD], `scale` applied to q. A block a (kv head,
+// row), a warp a q head of the group: 32-key K / V tiles staged in shared memory, a lane a run
+// of HD / 32 dims, each key's score one warp sum, the softmax online per warp.
+template <int HD>
+__global__ void q4_attn_keys_kernel(const float *__restrict__ q, const __half *__restrict__ km,
+                                    const __half *__restrict__ vm, float *__restrict__ out,
+                                    const int *__restrict__ keys, const int *__restrict__ koff,
+                                    int nh, int nkv, int cap, float scale) {
+    constexpr int T = 32, PL = HD / 32, CPR = HD / 8;
+    extern __shared__ __align__(16) unsigned char q4_attn_smem[];
+    __half *ks = (__half *)q4_attn_smem;
+    __half *vs = ks + T * HD;
+    const int j = blockIdx.x, r = blockIdx.y;
+    const int g = nh / nkv;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool on = w < g;
+    const int h = j * g + (on ? w : 0);
+    const int k0 = koff[r], k1 = koff[r + 1];
+    float qv[PL], o[PL];
+    const float *qr = q + ((size_t)r * nh + h) * HD + lane * PL;
+#pragma unroll
+    for (int i = 0; i < PL; ++i) {
+        qv[i] = qr[i] * scale;
+        o[i] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    const __half *kh = km + (size_t)j * cap * HD;
+    const __half *vh = vm + (size_t)j * cap * HD;
+    for (int t0 = k0; t0 < k1; t0 += T) {
+        const int nt = min(T, k1 - t0);
+        __syncthreads();
+        for (int c = threadIdx.x; c < nt * CPR; c += blockDim.x) {
+            const int t = c / CPR, e = (c - t * CPR) * 8;
+            const size_t src = (size_t)keys[t0 + t] * HD + e;
+            *(uint4 *)(ks + t * HD + e) = *(const uint4 *)(kh + src);
+            *(uint4 *)(vs + t * HD + e) = *(const uint4 *)(vh + src);
+        }
+        __syncthreads();
+        if (!on) continue;
+        float sc[T];
+        float tm = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float p = 0.0f;
+            if (t < nt) {
+                const __half *kr = ks + t * HD + lane * PL;
+#pragma unroll
+                for (int i = 0; i < PL; i += 2) {
+                    const float2 kf = __half22float2(*(const __half2 *)(kr + i));
+                    p += qv[i] * kf.x + qv[i + 1] * kf.y;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) p += __shfl_xor_sync(0xffffffffu, p, off);
+            sc[t] = t < nt ? p : -INFINITY;
+            tm = fmaxf(tm, sc[t]);
+        }
+        const float mn = fmaxf(m, tm);
+        const float cor = expf(m - mn);
+        l *= cor;
+#pragma unroll
+        for (int i = 0; i < PL; ++i) o[i] *= cor;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < nt) {
+                const float p = expf(sc[t] - mn);
+                l += p;
+                const __half *vr = vs + t * HD + lane * PL;
+#pragma unroll
+                for (int i = 0; i < PL; i += 2) {
+                    const float2 vf = __half22float2(*(const __half2 *)(vr + i));
+                    o[i] += p * vf.x;
+                    o[i + 1] += p * vf.y;
+                }
+            }
+        }
+        m = mn;
+    }
+    if (!on) return;
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    float *orow = out + ((size_t)r * nh + h) * HD + lane * PL;
+#pragma unroll
+    for (int i = 0; i < PL; ++i) orow[i] = o[i] * inv;
+}
+
+extern "C" int rsl_cuda_q4_attn_keys(rsl_cuda_stream *s, const float *q, const void *km,
+                                     const void *vm, float *out, const int *keys,
+                                     const int *koff, int rows, int nh, int nkv, int hd, int cap,
+                                     float scale) {
+    if (!s || !q || !km || !vm || !out || !keys || !koff || rows <= 0 || rows > 65535 ||
+        nh <= 0 || nkv <= 0 || nh % nkv != 0 || nh / nkv > 32 || cap <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    const dim3 grid((unsigned)nkv, (unsigned)rows);
+    const unsigned threads = (unsigned)(nh / nkv) * 32;
+    const size_t smem = (size_t)2 * 32 * hd * sizeof(__half);
+    const __half *k = (const __half *)km, *v = (const __half *)vm;
+    switch (hd) {
+    case 64:
+        q4_attn_keys_kernel<64><<<grid, threads, smem, s->stream>>>(q, k, v, out, keys, koff, nh,
+                                                                    nkv, cap, scale);
+        break;
+    case 128:
+        q4_attn_keys_kernel<128><<<grid, threads, smem, s->stream>>>(q, k, v, out, keys, koff,
+                                                                     nh, nkv, cap, scale);
+        break;
+    case 256:
+        q4_attn_keys_kernel<256><<<grid, threads, smem, s->stream>>>(q, k, v, out, keys, koff,
+                                                                     nh, nkv, cap, scale);
+        break;
+    default:
+        return -1;
+    }
+    return rsl_cuda_check("rsl_cuda_q4_attn_keys");
 }
 
 // ============================================================================

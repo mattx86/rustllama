@@ -1671,6 +1671,97 @@ extern "C" {
         nh: c_int,
         hd: c_int,
     ) -> c_int;
+    fn rsl_cuda_hyb_gated_rmsnorm_sig(
+        s: *mut RslCudaStreamRaw,
+        o: *mut f32,
+        z: *const f32,
+        w: *const f32,
+        rows: c_int,
+        width: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_cuda_q4_bcast(
+        s: *mut RslCudaStreamRaw,
+        h: *mut f32,
+        e: *const f32,
+        n: c_int,
+        hc: c_int,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q4_groups_rmsnorm(
+        s: *mut RslCudaStreamRaw,
+        x: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        groups: c_int,
+        ng: c_int,
+        d: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_cuda_q4_hc_act(
+        s: *mut RslCudaStreamRaw,
+        dn: *mut f32,
+        ij: *mut f32,
+        n: c_int,
+        rank: c_int,
+        hc: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q4_hc_combine(
+        s: *mut RslCudaStreamRaw,
+        up: *const f32,
+        hn: *const f32,
+        mix: *mut f32,
+        n: c_int,
+        hc: c_int,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q4_hc_inject(
+        s: *mut RslCudaStreamRaw,
+        h: *mut f32,
+        inj: *const f32,
+        y: *const f32,
+        n: c_int,
+        hc: c_int,
+        d: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q4_ple_gate(
+        s: *mut RslCudaStreamRaw,
+        kn: *const f32,
+        qn: *const f32,
+        value: *const f32,
+        gv: *mut f32,
+        n: c_int,
+        hc: c_int,
+        d: c_int,
+        scale: f32,
+    ) -> c_int;
+    fn rsl_cuda_q4_ple_conv(
+        s: *mut RslCudaStreamRaw,
+        h: *mut f32,
+        gv: *const f32,
+        x: *const f32,
+        w: *const f32,
+        hist: *mut f32,
+        n: c_int,
+        ch: c_int,
+        k: c_int,
+        dil: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q4_attn_keys(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        km: *const c_void,
+        vm: *const c_void,
+        out: *mut f32,
+        keys: *const c_int,
+        koff: *const c_int,
+        rows: c_int,
+        nh: c_int,
+        nkv: c_int,
+        hd: c_int,
+        cap: c_int,
+        scale: f32,
+    ) -> c_int;
     fn rsl_cuda_softcap_f32(
         s: *mut RslCudaStreamRaw,
         x: *mut f32,
@@ -8363,6 +8454,258 @@ pub unsafe fn hyb_attn_gate(
         n as c_int,
         nh as c_int,
         hd as c_int,
+    ))
+}
+
+/// [`hyb_gated_rmsnorm`] gated by `sigmoid(z)` instead of `silu(z)` (Qwen4's DeltaNet).
+///
+/// # Safety
+/// As [`hyb_gated_rmsnorm`].
+pub unsafe fn hyb_gated_rmsnorm_sig(
+    stream: &CudaStream,
+    o: *mut f32,
+    z: *const f32,
+    w: *const f32,
+    rows: usize,
+    width: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_hyb_gated_rmsnorm_sig(
+        stream.raw(),
+        o,
+        z,
+        w,
+        rows as c_int,
+        width as c_int,
+        eps,
+    ))
+}
+
+/// Qwen4's embedding into its `hc` residual streams: `h[r][s] = e[r]` (`h` `[n][hc][d]`,
+/// `e` `[n][d]`).
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above.
+pub unsafe fn q4_bcast(
+    stream: &CudaStream,
+    h: *mut f32,
+    e: *const f32,
+    n: usize,
+    hc: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_bcast(
+        stream.raw(),
+        h,
+        e,
+        n as c_int,
+        hc as c_int,
+        d as c_int,
+    ))
+}
+
+/// `y[g] = rmsnorm(x[g]) * w[g % ng]` over `groups` `d`-wide groups (`x` / `y` may be one
+/// buffer; `w` `[ng][d]`): every stream's RMSNorm of `[rows][ng][d]`.
+///
+/// # Safety
+/// Live device pointers on `stream`: `x` / `y` `groups * d`, `w` `ng * d` floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_groups_rmsnorm(
+    stream: &CudaStream,
+    x: *const f32,
+    w: *const f32,
+    y: *mut f32,
+    groups: usize,
+    ng: usize,
+    d: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_groups_rmsnorm(
+        stream.raw(),
+        x,
+        w,
+        y,
+        groups as c_int,
+        ng as c_int,
+        d as c_int,
+        eps,
+    ))
+}
+
+/// A hyper-connection mix's activations in place: `dn` `[n][rank]` = `silu(dn / hc)`, and
+/// `ij` `[n][hc]` (null where the mix does not inject) = `2 sigmoid(ij / hc)`.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above (`ij` may be null).
+pub unsafe fn q4_hc_act(
+    stream: &CudaStream,
+    dn: *mut f32,
+    ij: *mut f32,
+    n: usize,
+    rank: usize,
+    hc: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_hc_act(
+        stream.raw(),
+        dn,
+        ij,
+        n as c_int,
+        rank as c_int,
+        hc as c_int,
+    ))
+}
+
+/// A hyper-connection mix's output: `mix[r] = sum_s sigmoid(up[r][s]) * hn[r][s] / hc`
+/// (`up` / `hn` `[n][hc][d]`, `mix` `[n][d]`).
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above.
+pub unsafe fn q4_hc_combine(
+    stream: &CudaStream,
+    up: *const f32,
+    hn: *const f32,
+    mix: *mut f32,
+    n: usize,
+    hc: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_hc_combine(
+        stream.raw(),
+        up,
+        hn,
+        mix,
+        n as c_int,
+        hc as c_int,
+        d as c_int,
+    ))
+}
+
+/// A block's output into the streams: `h[r][s] += inj[r][s] * y[r]` (`h` `[n][hc][d]`,
+/// `inj` `[n][hc]`, `y` `[n][d]`).
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above.
+pub unsafe fn q4_hc_inject(
+    stream: &CudaStream,
+    h: *mut f32,
+    inj: *const f32,
+    y: *const f32,
+    n: usize,
+    hc: usize,
+    d: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_hc_inject(
+        stream.raw(),
+        h,
+        inj,
+        y,
+        n as c_int,
+        hc as c_int,
+        d as c_int,
+    ))
+}
+
+/// Qwen4's PLE gate a stream: `gv[r][s] = sigmoid(ssqrt(kn[r][s] · qn[r][s] * scale)) *
+/// value[r]` (`kn` / `qn` / `gv` `[n][hc][d]`, `value` `[n][d]`). `gv` may be `kn`.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_ple_gate(
+    stream: &CudaStream,
+    kn: *const f32,
+    qn: *const f32,
+    value: *const f32,
+    gv: *mut f32,
+    n: usize,
+    hc: usize,
+    d: usize,
+    scale: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_ple_gate(
+        stream.raw(),
+        kn,
+        qn,
+        value,
+        gv,
+        n as c_int,
+        hc as c_int,
+        d as c_int,
+        scale,
+    ))
+}
+
+/// Qwen4's PLE convolution and residual adds: `h[t] += gv[t] + silu(conv(x)[t])`, the
+/// causal depthwise conv of `x` (`[n][ch]`) with `k` taps (`w` `[ch][k]`) at dilation `dil`,
+/// the rows before the chunk from `hist` (`[(k-1) dil][ch]`, oldest first), which is then
+/// advanced past the chunk.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above; `x` does not overlap `h` or `hist`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_ple_conv(
+    stream: &CudaStream,
+    h: *mut f32,
+    gv: *const f32,
+    x: *const f32,
+    w: *const f32,
+    hist: *mut f32,
+    n: usize,
+    ch: usize,
+    k: usize,
+    dil: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_ple_conv(
+        stream.raw(),
+        h,
+        gv,
+        x,
+        w,
+        hist,
+        n as c_int,
+        ch as c_int,
+        k as c_int,
+        dil as c_int,
+    ))
+}
+
+/// Attention over picked keys (Qwen4's QSA indexer): `rows` query rows (`q` / `out`
+/// `[rows][nh][hd]`), row `r` attending the positions `keys[koff[r]..koff[r + 1]]` of the
+/// head-major f16 mirrors `km` / `vm` (`[nkv][cap][hd]`), scores `scale · q·k`. `hd` 64, 128
+/// or 256; a GQA group of at most 32 heads.
+///
+/// # Safety
+/// Live device pointers on `stream`, sized as above; every key `< cap`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_attn_keys(
+    stream: &CudaStream,
+    q: *const f32,
+    km: *const c_void,
+    vm: *const c_void,
+    out: *mut f32,
+    keys: *const i32,
+    koff: *const i32,
+    rows: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    cap: usize,
+    scale: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_attn_keys(
+        stream.raw(),
+        q,
+        km,
+        vm,
+        out,
+        keys,
+        koff,
+        rows as c_int,
+        nh as c_int,
+        nkv as c_int,
+        hd as c_int,
+        cap as c_int,
+        scale,
     ))
 }
 
@@ -20209,6 +20552,49 @@ impl CudaMatvecCache {
             .unwrap()
             .download_at(o_out * 4, ob)
             && consume_error_count() == 0
+    }
+
+    /// [`Self::moe_ffn_prefill_rows`] over DEVICE rows: `x` in, the FFN's output written to
+    /// `out` (both `[n, d_model]` on this stream) — a per-layer device forward's MoE layer
+    /// (Qwen4's), no host round trip. A host-expert layer's experts stream through the
+    /// staging buffer as there (the caller checked [`Self::moe_stage_ready`]). False where
+    /// it does not run (`out` unspecified).
+    ///
+    /// # Safety
+    /// `x` and `out` are live, non-overlapping device pointers on this stream, `[n,
+    /// d_model]` each.
+    pub unsafe fn moe_ffn_prefill_dev(
+        &mut self,
+        m: &StepMoe<'_>,
+        x: *const f32,
+        out: *mut f32,
+        n: usize,
+        d_model: usize,
+    ) -> bool {
+        let r = m.routing;
+        if n == 0 || self.stream_window_layers > 0 || !m.fits(d_model) || !m.experts_fit(d_model) {
+            return false;
+        }
+        let l = MoePfLayout::new(
+            n,
+            r.top_k,
+            r.n_exp,
+            d_model,
+            m.d_ff,
+            m.shared.map_or(0, |s| s.3),
+            false,
+        );
+        if !Self::ensure_scratch(&mut self.moe_pf_slab, &self.stream, l.total * 4) {
+            return false;
+        }
+        if m.host.is_some() && !self.moe_stage_begin(m) {
+            return false;
+        }
+        if !self.moe_ffn_prefill_resident(m, x, out, n, d_model, false) {
+            self.moe_stage_settle();
+            return false;
+        }
+        consume_error_count() == 0
     }
 
     /// The device table of every expert's gate | up | down device pointers of MoE layer

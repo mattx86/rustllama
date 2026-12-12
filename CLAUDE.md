@@ -773,8 +773,11 @@ commands in the chat REPL/TUI mirror this verb set):
   silu(down · hn / hc))[s] * hn[s])`, `inj = 2 sigmoid(inject · hn / hc)` — `hc_*_down_inject`
   holds the rank-256 down rows and then the `hc` inject rows (or `hc_*_down` + `hc_*_inject`
   apart, as Qwen3.8-Flash-Next's GGUFs store them — and `attn_qkv` + `attn_gate`,
-  `ssm_beta` + `ssm_alpha`: `gen_arch::CatProj` loads a projection whole or in parts and
-  concatenates the parts' outputs per row, the input quantized once); the head reads
+  `ssm_beta` + `ssm_alpha`: `gen_arch::CatProj` loads a projection whole or in parts, and
+  the load splits it into row views of the file's tensors, one per output (`row_split`: no
+  copy; the CUDA cache keys a weight by its address, so a fused tensor and a part starting at
+  its first byte must never both be uploaded), run as one multi-matrix call over one
+  quantization of the input); the head reads
   `output_hc_*` (no inject, no final norm). Three of every four layers are Gated DeltaNet
   (`attn_qkv_gate` = q | k | v | z, value head h reading key head h % n_k — the GGUF's
   tiled order), the fourth gated attention (`attn_q` per head = q 256 | gate 256, q / k
@@ -822,6 +825,52 @@ commands in the chat REPL/TUI mirror this verb set):
   Our f32-activation run is as far from llama.cpp (0.21) as from our int8-activation
   default (0.20): both W8A8 schemes (per-32 for Q8_0, per-256 for the K-quants) add the
   same noise, and the greedy texts part only at near-ties (London / Lyon, 0.07 apart).
+  PREFILL on CUDA is DEVICE-RESIDENT (`qwen4_arch/dev.rs`, `run_rows_dev`; chunks of at
+  least `RUSTLLAMA_QWEN4_DEV_MIN_ROWS`, default 64): a chunk's four streams stay on the GPU
+  through every layer of a pipeline stage — the mixes and injections (`q4_groups_rmsnorm`,
+  `q4_hc_act`, `q4_hc_combine`, `q4_hc_inject`), the PLE block (`q4_ple_gate`,
+  `q4_ple_conv`; its IQ4_NL table rows looked up on the host — no device row decode for
+  IQ4_NL), DeltaNet on the hybrid forward's kernels (`hyb_conv_silu`, `hyb_delta_rule` —
+  value heads tiled `h % n_k` as Qwen3.5's — and `hyb_gated_rmsnorm_sig`, gated by sigmoid
+  where Qwen3.5 gates by SiLU), the attention's q / k / v post into an f16 K/V mirror per
+  GPU (`dev_seq::DevKv` in `DevSt`; the host K/V stays the truth — each layer's new rows
+  come down as it runs, and a mirror is re-seeded from the host past the positions it
+  holds), the tensor-core flash prefill for the rows the indexer leaves dense, `q4_attn_keys`
+  for the rows it restricts (a block a (kv head, row), a warp a q head, 32-key tiles of the
+  picked positions; the group scores and top-k stay on the host: the index keys and queries
+  come down, the picks go up), and the MoE through `accel::cuda_moe_prefill_dev` (device
+  rows in and out; a host-expert layer streamed). Over two GPUs each stage runs on its own
+  GPU (`pipeline_layer_cuda_device`, the host dispatch's routing, so both share one device
+  copy of each weight), the streams crossing through the host. The DeltaNet and PLE states
+  go up before a chunk and come back after it. A chunk that fails part-way is undone (the
+  host state as it was) and the host forward runs it; after a failed launch every later
+  chunk does. The host forward had run every op with a host round trip around it and
+  attended on the CPU a (row, head) a task: a 2030-token prompt took ~120 s on the 2x RTX
+  3070 Ti box (half of it attention), the GPUs near idle, and an agent client's ~10K-token
+  first turn did not answer for minutes. Now a fresh 2030-token prompt prefills in ~2.6 s
+  and a fresh ~10K-token first turn answers in ~18 s; a server's FIRST request adds the
+  weights' first upload and the cold page faults of the PLE table and the host experts
+  (~20 s at 2K tokens). The GPUs run in bursts between the host-expert staging and the
+  host's PLE lookups. `RUSTLLAMA_QWEN4_DEVICE=0|1`
+  (default: the f16 tensor-core prefill and f16 K/V verdicts). Decode stays on the host
+  forward. Its attention — and every host without CUDA, and a declined chunk — runs the
+  tiled CPU kernels (`attn_tiled::{prefill,decode}_half_ex`; a restricted row over its
+  picked positions alone, `attn_tiled::decode_half_keys`, the key-subset form, graded
+  against the scalar reference): the host 2030-token prefill ~120 -> ~55 s.
+  `RUSTLLAMA_QWEN4_DEV_CHECK=1` runs each device chunk on the host forward first (then undone)
+  and prints the device's relative L2 distance from it per layer (streams, mixes, block
+  outputs — sampled rows), per attention layer's K / V, per DeltaNet state, and the
+  sampled rows' next-token logprobs; `=2` ISOLATES each block (the device's mixer and FFN
+  read the host run's inputs). Isolated, f32 activations on both sides (the int8 GEMM
+  verdicts off, `RUSTLLAMA_CPU_W8A8=0`), 2019 tokens: DeltaNet outputs 2-8e-6, attention
+  1-3e-4 (the fp16 tensor-core flash), K 1e-5, V and the MoE the same bits (the host forward
+  runs its MoE on the same kernels), DeltaNet states 3e-5, logits 3e-5, every sampled row's
+  top token the same. CHAINED those differences grow to ~0.3 of the streams by the last
+  layer — some DeltaNet layers amplify an input change ~30x, near-tie expert picks flip —
+  and the sampled rows' top tokens agree 27 / 34 (mean |Δ| 1.0 on the host's top token):
+  this model's own sensitivity (the host's int8 vs f32 activations move the top
+  alternatives' logprobs by as much, 0.5-0.8 nats), so greedy texts part at near-ties
+  ('**Paris**' vs 'Paris.').
 - **GLM-5.3-Flash (`glm5-next`, `rustllama-models/src/glm5next_arch.rs`, `Glm5NextModel`):**
   a third `SeqModel` (`seq_arch` / `load_seq_model`). Four residual streams under mHC
   (`hc_{attn,ffn}_{fn,base,scale}`): the streams' unweighted RMSNorm projected to pre /
@@ -1046,6 +1095,9 @@ commands in the chat REPL/TUI mirror this verb set):
   (`/v1/messages`, for Claude Code), and the **Ollama** API (`/api/*`), plus
   `/healthz`, `/v1/capabilities`, `/v1/tuning_summary`, and model
   load/default/unload endpoints. Server tracing goes to **stdout**, not stderr.
+  `sysinfo` is built without its `multithread` feature: its refreshes (every `/v1/metrics`
+  poll reads the CPU frequencies) had run as jobs on rayon's global pool, and behind a
+  prefill's work there a poll waited seconds — an agent client's status line stalled.
 - **Reasoning models** (`rustllama-server/src/reasoning.rs`,
   `rustllama-tokenizer/src/reasoning.rs`): the thinking span comes back APART from the
   answer — OpenAI `message.reasoning_content` / `delta.reasoning_content`, Anthropic
