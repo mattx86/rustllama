@@ -37,6 +37,8 @@ pub struct ChatRequest {
     /// same name.
     pub typical_p: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// OpenAI's newer name for `max_tokens`; it wins where both are sent.
+    pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub stop: Vec<String>,
     pub seed: Option<u64>,
@@ -943,7 +945,7 @@ async fn compact_chat_request(
         &wire_messages_to_json(&req.messages),
         tools.as_ref(),
         request_template_kwargs(req).as_ref(),
-        req.max_tokens.unwrap_or(0) as usize,
+        req.max_completion_tokens.or(req.max_tokens).unwrap_or(0) as usize,
         mode,
     )
     .await?;
@@ -2542,9 +2544,13 @@ fn build_sampling_with_base(req: &ChatRequest, base: SamplingParams) -> Sampling
     if let Some(tp) = req.typical_p {
         s.typical_p = tp;
     }
-    if let Some(m) = req.max_tokens {
-        s.max_tokens = m;
-    }
+    // No limit asked = as many tokens as the context leaves (OpenAI's semantics): the
+    // handler's `clamp_max_tokens_to_ctx` cuts MAX_TOKENS_UNSET to the room after the
+    // prompt. The engine default (512) cut an agent's tool call off mid-arguments.
+    s.max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(crate::MAX_TOKENS_UNSET);
     if let Some(rp) = req.repeat_penalty {
         s.repeat_penalty = rp;
     }
@@ -3021,6 +3027,9 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
         {
             return overflow.openai();
         }
+    } else if sampling.max_tokens == crate::MAX_TOKENS_UNSET {
+        // No prompt count on this path (the paged engine): the old fixed default.
+        sampling.max_tokens = crate::MAX_TOKENS_UNCOUNTED;
     }
     let handle = match permit.acquire_gate().await {
         Ok(h) => h,
@@ -3342,6 +3351,9 @@ async fn chat_stream(state: AppState, req: ChatRequest, sched: ReqSchedule) -> R
         {
             return overflow.openai();
         }
+    } else if sampling.max_tokens == crate::MAX_TOKENS_UNSET {
+        // No prompt count on this path (the paged engine): the old fixed default.
+        sampling.max_tokens = crate::MAX_TOKENS_UNCOUNTED;
     }
 
     // Wait on the per-model gate. Earlier admission + tokenization

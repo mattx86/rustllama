@@ -1157,11 +1157,25 @@ pub(crate) fn clamp_max_tokens_to_ctx(
         });
     }
     let room = (max_ctx - prompt_len) as u32;
-    if sampling.max_tokens > room {
+    if sampling.max_tokens == MAX_TOKENS_UNSET {
+        // A few positions held back: the chat path tokenizes its prompt in pieces
+        // (split at `<|`), which can come to a token or two more than this count, and
+        // the engines refuse `prompt + max_tokens > max_ctx` outright.
+        sampling.max_tokens = room.saturating_sub(UNSET_ROOM_MARGIN).max(1);
+    } else if sampling.max_tokens > room {
         sampling.max_tokens = room;
     }
     None
 }
+
+/// `max_tokens` of a request that set no limit (OpenAI chat: as many as the context
+/// leaves). [`clamp_max_tokens_to_ctx`] resolves it to the room after the prompt; a path
+/// that cannot count its prompt uses [`MAX_TOKENS_UNCOUNTED`] — never pass it to an
+/// engine as is (they size buffers by `max_tokens`).
+pub(crate) const MAX_TOKENS_UNSET: u32 = u32::MAX;
+/// The fixed generation limit where the prompt length is unknown.
+pub(crate) const MAX_TOKENS_UNCOUNTED: u32 = 512;
+const UNSET_ROOM_MARGIN: u32 = 32;
 
 /// A prompt longer than the model's context window. The server does not shorten a
 /// conversation unless `[server].compaction` asks it to (off by default: an agent

@@ -136,7 +136,9 @@ pub fn template_kwargs(
         kw.entry("enable_thinking").or_insert(Value::Bool(on));
         kw.entry("thinking").or_insert(Value::Bool(on));
     }
-    if let Some(e) = &thinking.effort {
+    // "none" is OpenAI's off switch, carried by `enable_thinking` above; no template
+    // takes it as an effort (Qwen4's raises on it: xhigh / high / low / off only).
+    if let Some(e) = thinking.effort.as_ref().filter(|e| e.as_str() != "none") {
         kw.entry("reasoning_effort")
             .or_insert_with(|| Value::String(e.clone()));
     }
@@ -221,7 +223,7 @@ mod tests {
         let kw = template_kwargs(None, &t).unwrap();
         assert_eq!(kw["enable_thinking"], json!(false));
         assert_eq!(kw["thinking"], json!(false));
-        assert_eq!(kw["reasoning_effort"], json!("none"));
+        assert!(kw.get("reasoning_effort").is_none());
         // enable_thinking beats the effort; explicit kwargs beat both.
         let t = ThinkingRequest::from_openai(Some(true), Some("none"));
         let mut explicit = TemplateKwargs::new();

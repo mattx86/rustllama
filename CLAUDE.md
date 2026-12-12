@@ -1146,6 +1146,12 @@ commands in the chat REPL/TUI mirror this verb set):
   nothing left loaded the K/V mirrors and scratch go too (`CudaMatvecCache::release_all`).
   Other contiguous models' requests are held off (all their gate permits) while their
   weights are cleared; they re-upload on their next request.
+- **Generation limit:** an OpenAI chat request with no `max_tokens` / `max_completion_tokens`
+  (the latter wins) generates as far as the context leaves (`MAX_TOKENS_UNSET`, resolved by
+  `clamp_max_tokens_to_ctx` to the room after the prompt less 32 positions; 512 where the
+  prompt cannot be counted). It was the engine default, 512: an agent client (Hermes) that
+  sends no limit had its tool call cut off mid-arguments. `reasoning_effort: "none"` turns
+  thinking off and is not passed to the template as an effort (Qwen4's raises on it).
 - **Context overflow + compaction** (`rustllama-server/src/compaction.rs`): the server
   does NOT shorten a conversation by default (`[server].compaction = "off"`, env
   `RUSTLLAMA_COMPACTION`) — an agent client (opencode, Claude Code) compacts its own
