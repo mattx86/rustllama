@@ -4358,6 +4358,7 @@ version = "0.1.1"
 dependencies = [
  "directories",
  "fs2",
+ "libc",
  "libloading",
  "serde",
  "serde_json",

@@ -17,6 +17,9 @@ use std::cell::Cell;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
+mod fatal;
+
 thread_local! {
     /// Set while this thread is executing the crash-log panic hook. Lets the
     /// hook detect (and refuse) re-entry on the same thread — see the hook.
@@ -25,12 +28,16 @@ thread_local! {
 
 /// Install the panic hook. Idempotent — only the first call sticks.
 /// Pass the rustllama version + a tag (e.g. "serve", "chat", "lsp") so
-/// the crash log identifies which subcommand was running.
+/// the crash log identifies which subcommand was running. On Linux it also
+/// installs the fatal-signal report (`fatal`: a SIGSEGV's thread, pc and the
+/// code addresses on its stack, to stderr).
 pub fn install_panic_hook(version: &str, tag: &str) {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     if INSTALLED.set(()).is_err() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    fatal::install();
     let version = version.to_string();
     let tag = tag.to_string();
     let prior = std::panic::take_hook();

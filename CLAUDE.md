@@ -1694,6 +1694,18 @@ verdicts and ran every gated kernel off — the CPU's int8-activation matvecs to
 - Windows hang debugging: attach `cdb.exe` non-invasively for symbolized stacks;
   sample the CPU delta before bisecting. Never write a self-recursive
   `OnceLock` init (caused a past deadlock).
+- Linux crash report (`rustllama-runtime/src/crash/fatal.rs`, installed with the panic
+  hook): a SIGSEGV / SIGBUS / SIGILL / SIGFPE prints one block on stderr — the thread's
+  name and tid, the fault address, pc / sp, the executable's load base, and every word of
+  the faulting thread's stack (128 KiB from sp) that points into its code, as `exe+0x…`
+  for `addr2line -f -C -e rustllama <offset>` — then Rust's stack-overflow check or the
+  default action runs as before. A Qwen4 server had died on a call through a corrupted
+  pointer (`segfault at 531376 ip 0000000000531376`, thread `tokio-rt-worker`, ~1.3 s into
+  a 13K-token prefill) with nothing but the kernel's line (no panic; apport takes the core);
+  seven Hermes-like replays, six under gdb, did not crash. A thread spawned without a name
+  inherits its creator's, so `tokio-rt-worker` can be a runtime library's helper thread.
+  `RUSTLLAMA_SIGNAL_REPORT=0` leaves the handlers alone; `RUSTLLAMA_QWEN4_DEVICE=0` takes
+  Qwen4 off its device prefill.
 
 ## Release builds
 
