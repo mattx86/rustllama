@@ -7288,8 +7288,9 @@ __global__ void q4_ix_pick_kernel(const float *__restrict__ scores, int *__restr
     };
 
     unsigned upper = 0; // the fields found so far, in place (the threshold, as it grows)
+    int rank = k;       // the rank to find within the population sharing `upper`'s fields
     for (int pass = 0; pass < 3; ++pass) {
-        const int s = 20 - 12 * pass;     // the field's shift: 20, 8, 0
+        const int s = pass == 0 ? 20 : (pass == 1 ? 8 : 0); // the field's shift: 20, 8, 0
         const int fb = pass == 2 ? 8 : 12; // the field's width: 12, 12, 8 bits
         const unsigned umask = ((1u << fb) - 1) << s;
         const unsigned above = pass == 0 ? 0u : (~0u << (s + fb));
@@ -7302,15 +7303,25 @@ __global__ void q4_ix_pick_kernel(const float *__restrict__ scores, int *__restr
         }
         __syncthreads();
         if (t == 0) {
-            int acc = 0, found = 0;
+            // The bucket the rank falls in, counting from the top. Each pass narrows the
+            // population to the scores sharing the threshold's fields found so far, and
+            // the rank within it drops by the count above the found bucket: the k-th
+            // largest overall is the (k - top)-th largest of the bucket its top fields
+            // land in. Leaving the rank at k would look for the k-th within a population
+            // of as few as the tie count — a too-low threshold (or a fall-through to 0),
+            // more groups above it than k, and the picks overrunning the row's CSR slot.
+            int acc = 0, found = 0, top = 0;
             for (int b = bins - 1; b >= 0; --b) {
-                acc += hist[b];
-                if (acc >= k) {
+                const int c = hist[b];
+                if (acc + c >= rank) {
                     found = b;
+                    top = acc;
                     break;
                 }
+                acc += c;
             }
-            st[3] = found; // the bucket the k-th largest falls in
+            st[3] = found;
+            rank -= top;
         }
         __syncthreads();
         upper |= (unsigned)st[3] << s;
