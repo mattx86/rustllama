@@ -71,11 +71,6 @@ fn layer_device(li: usize) -> u32 {
     accel::pipeline_layer_cuda_device(li).unwrap_or(0)
 }
 
-fn i32_bytes(v: &[i32]) -> &[u8] {
-    // SAFETY: i32 has no padding; same memory, byte view.
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
-}
-
 fn u16_bytes(v: &[u16]) -> &[u8] {
     // SAFETY: u16 has no padding; same memory, byte view.
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
@@ -132,6 +127,9 @@ enum Kind {
     Attn {
         qn: Off,
         kn: Off,
+        /// The indexer's per-head query norm (one head's `ix_dim` floats), `None` when
+        /// this layer has no indexer.
+        ix_qn: Option<Off>,
         /// Index among the part's attention layers (its mirror slot).
         slot: usize,
     },
@@ -149,6 +147,75 @@ struct PleDev {
 pub(super) struct DevSt {
     kv: Vec<DevKv>,
     pub(super) kv_len: usize,
+    /// The QSA indexer's device scratch, one per part (only touched when that part has an
+    /// attention layer with an indexer).
+    ix: Vec<DevIx>,
+}
+
+/// The QSA indexer's device scratch for one part: a copy of the current layer's complete
+/// group keys (`comp`, re-uploaded every layer) and the restricted rows' group scores. Both
+/// grow on demand — a grow never needs to copy, since the comp is re-uploaded by the caller
+/// and the scores are overwritten by every layer's `q4_ix_score`.
+struct DevIx {
+    comp: Option<ck::DevBuf>,
+    comp_floats: usize,
+    scores: Option<ck::DevBuf>,
+    scores_floats: usize,
+}
+
+impl DevIx {
+    fn new() -> Self {
+        Self {
+            comp: None,
+            comp_floats: 0,
+            scores: None,
+            scores_floats: 0,
+        }
+    }
+
+    /// Grow the two buffers to at least `comp_floats` group keys and `scores_floats` scores.
+    fn reserve(
+        &mut self,
+        g: &ck::CudaMatvecCache,
+        comp_floats: usize,
+        scores_floats: usize,
+    ) -> bool {
+        if comp_floats > self.comp_floats {
+            let cap = comp_floats
+                .max(self.comp_floats * 2)
+                .max(256)
+                .next_multiple_of(256);
+            let Some(nb) = g.dev_alloc(cap * 4) else {
+                return false;
+            };
+            self.comp = Some(nb);
+            self.comp_floats = cap;
+        }
+        if scores_floats > self.scores_floats {
+            let cap = scores_floats
+                .max(self.scores_floats * 2)
+                .max(256)
+                .next_multiple_of(256);
+            let Some(nb) = g.dev_alloc(cap * 4) else {
+                return false;
+            };
+            self.scores = Some(nb);
+            self.scores_floats = cap;
+        }
+        true
+    }
+
+    fn comp(&self) -> *const f32 {
+        self.comp.as_ref().expect("comp reserved").at::<f32>(0) as *const f32
+    }
+
+    fn comp_buf(&self) -> &ck::DevBuf {
+        self.comp.as_ref().expect("comp reserved")
+    }
+
+    fn scores(&self) -> *mut f32 {
+        self.scores.as_ref().expect("scores reserved").at::<f32>(0)
+    }
 }
 
 /// A part's activation scratch for up to `lay.rows` rows.
@@ -193,8 +260,6 @@ struct Lay {
     hist: Off,
     /// Floats a row of `hn`.
     wh: usize,
-    /// Keys a sparse row attends at most.
-    kmax: usize,
     total: usize,
 }
 
@@ -378,10 +443,12 @@ impl Qwen4Model {
             Box::new(DevSt {
                 kv: Vec::new(),
                 kv_len: 0,
+                ix: Vec::new(),
             })
         });
         if ds.kv.len() != dev.parts.len() {
             ds.kv = dev.parts.iter().map(|_| DevKv::new()).collect();
+            ds.ix = dev.parts.iter().map(|_| DevIx::new()).collect();
             ds.kv_len = 0;
         }
         let kv_from = ds.kv_len.min(pos0);
@@ -396,6 +463,7 @@ impl Qwen4Model {
                 p,
                 &mut scratch[pi],
                 &mut ds.kv[pi],
+                &mut ds.ix[pi],
                 st,
                 ids,
                 ple_rows.as_deref(),
@@ -742,6 +810,7 @@ impl Qwen4Model {
                     Kind::Attn {
                         qn: pk.push(&m.q_norm),
                         kn: pk.push(&m.k_norm),
+                        ix_qn: m.indexer.as_ref().map(|ix| pk.push(&ix.q_norm)),
                         slot: n_attn - 1,
                     }
                 }
@@ -851,7 +920,6 @@ impl Qwen4Model {
             ssm_stride,
             hist,
             wh,
-            kmax,
             total: at,
         }
     }
@@ -865,6 +933,7 @@ impl Qwen4Model {
         p: &Part,
         sc: &mut Option<Scratch>,
         kv: &mut DevKv,
+        ix: &mut DevIx,
         st: &mut Qwen4State,
         ids: &[i32],
         ple_rows: Option<&[i32]>,
@@ -892,6 +961,18 @@ impl Qwen4Model {
                 || !self.seed_kv(p, &mut seq, kv, st, kv_from, pos0))
         {
             return Err(Fail::Decline);
+        }
+        // The indexer's device scratch: the complete groups' keys and the restricted rows'
+        // group scores, sized for this chunk's window.
+        if p.lay
+            .iter()
+            .any(|ld| matches!(ld.kind, Kind::Attn { ix_qn: Some(_), .. }))
+        {
+            let groups = (pos0 + n) / self.ix_ratio;
+            let s0 = self.sparse_from(pos0, n);
+            if !ix.reserve(seq.cache(), groups * self.ix_dim, (n - s0) * groups) {
+                return Err(Fail::Decline);
+            }
         }
         let tf = prof::fwd_begin(seq.cache(), "qwen4", n);
         {
@@ -965,9 +1046,29 @@ impl Qwen4Model {
                     },
                     _,
                 ) => self.dev_dn(seq.cache(), p, s, m, [conv, a, dt, norm], idx, n),
-                (Mixer::Attn(m), Kind::Attn { qn, kn, slot }, LayerState::Attn(a)) => {
-                    self.dev_attn(seq.cache(), p, s, kv, m, a, [qn, kn], slot, n, pos0)
-                }
+                (
+                    Mixer::Attn(m),
+                    Kind::Attn {
+                        qn,
+                        kn,
+                        ix_qn,
+                        slot,
+                    },
+                    LayerState::Attn(a),
+                ) => self.dev_attn(
+                    seq.cache(),
+                    p,
+                    s,
+                    kv,
+                    ix,
+                    m,
+                    a,
+                    [qn, kn],
+                    ix_qn,
+                    slot,
+                    n,
+                    pos0,
+                ),
                 _ => false,
             };
             let kind = if matches!(ld.kind, Kind::Dn { .. }) {
@@ -1440,9 +1541,11 @@ impl Qwen4Model {
         p: &Part,
         s: &Scratch,
         kv: &DevKv,
+        ixd: &DevIx,
         m: &AttnLayer,
         a: &mut AttnState,
         [qn, kn]: [Off; 2],
+        ix_qn: Option<Off>,
         slot: usize,
         n: usize,
         pos0: usize,
@@ -1529,76 +1632,129 @@ impl Qwen4Model {
             None => n,
         };
         prof::end(g, t, || "attn: K/V + index keys down".into());
-        // The restricted rows' index queries, scored against the complete groups on the host.
-        let mut picks: Vec<Vec<u32>> = Vec::new();
+        // The restricted rows' index queries, scored and picked on the device against the
+        // complete groups' keys (the host's cumulative `comp`, mirrored to the device here).
+        let mut ok = true;
         if let (Some(ix), true) = (&m.indexer, s0 < n) {
+            let Some(ix_qn) = ix_qn else {
+                return false;
+            };
             let wq = ih * idim;
             // SAFETY: row s0 of the chunk's n rows of `x`.
             if !accel::cuda_mm(g, &ix.wq, unsafe { x.add(s0 * d) }, s.p(iq), wq, d, n - s0) {
                 return false;
             }
             let t = prof::begin(g);
-            let mut qb = vec![0f32; (n - s0) * wq];
-            if !g.dev_download(&s.buf, iq * 4, bytes_of_mut(&mut qb)) {
-                return false;
-            }
-            picks = self.index_pick(ix, &a.comp, &mut qb, s0, pos0);
-            prof::end(g, t, || "attn: index picks (host)".into());
+            let groups = (pos0 + n) / self.ix_ratio;
+            // The complete groups' keys, mirrored from the host's cumulative `comp`; then the
+            // restricted rows' queries normalized + roped in place, scored against every
+            // complete group, and the top `ix_groups` per row written as CSR straight into
+            // the scratch regions `q4_attn_keys` below reads.
+            ok = g.dev_upload(ixd.comp_buf(), 0, bytes_of(&a.comp))
+                && unsafe {
+                    ck::q4_ix_post(
+                        g.stream(),
+                        s.p(iq),
+                        p.small(ix_qn),
+                        p.small(p.inv),
+                        n - s0,
+                        wq,
+                        ih,
+                        idim,
+                        self.rope_dim,
+                        pos0 + s0,
+                        self.eps,
+                    )
+                }
+                .is_ok()
+                && unsafe {
+                    ck::q4_ix_score(
+                        g.stream(),
+                        s.p(iq),
+                        ixd.comp(),
+                        ixd.scores(),
+                        n - s0,
+                        wq,
+                        ih,
+                        idim,
+                        groups,
+                        pos0 + s0,
+                        self.ix_ratio,
+                        1.0 / (idim as f32).sqrt(),
+                    )
+                }
+                .is_ok()
+                && unsafe {
+                    ck::q4_ix_pick_scan(
+                        g.stream(),
+                        s.buf.at::<i32>(lay.koff),
+                        pos0 + s0,
+                        self.ix_ratio,
+                        self.ix_groups,
+                        n - s0,
+                    )
+                }
+                .is_ok()
+                && unsafe {
+                    ck::q4_ix_pick(
+                        g.stream(),
+                        ixd.scores(),
+                        s.buf.at::<i32>(lay.keys),
+                        s.buf.at::<i32>(lay.koff),
+                        n - s0,
+                        groups,
+                        pos0 + s0,
+                        self.ix_ratio,
+                        self.ix_groups,
+                    )
+                }
+                .is_ok();
+            prof::end(g, t, || "attn: index picks (device)".into());
         }
         let t = prof::begin(g);
         // SAFETY (each launch): the scratch rows for n rows; the mirror's positions up to
         // pos0 + n are written (seeded before, this chunk's by the post above), every pick
         // is one of them.
-        let mut ok = s0 == 0
-            || unsafe {
-                ck::flash_attn_prefill_f16_tc(
-                    g.stream(),
-                    q,
-                    km as *const f32,
-                    vm as *const f32,
-                    att,
-                    nh,
-                    nkv,
-                    hd,
-                    kv.cap,
-                    pos0,
-                    s0,
-                    0,
-                    0.0,
-                    true,
-                )
-            }
-            .is_ok();
-        if ok && s0 < n {
-            let mut keys: Vec<i32> = Vec::new();
-            let mut koff: Vec<i32> = Vec::with_capacity(n - s0 + 1);
-            koff.push(0);
-            for pk in &picks {
-                keys.extend(pk.iter().map(|&t| t as i32));
-                koff.push(keys.len() as i32);
-            }
-            ok = picks.len() == n - s0
-                && keys.len() <= lay.rows * lay.kmax
-                && g.dev_upload(&s.buf, lay.keys * 4, i32_bytes(&keys))
-                && g.dev_upload(&s.buf, lay.koff * 4, i32_bytes(&koff))
-                && unsafe {
-                    ck::q4_attn_keys(
+        ok = ok
+            && (s0 == 0
+                || unsafe {
+                    ck::flash_attn_prefill_f16_tc(
                         g.stream(),
-                        q.add(s0 * nq),
-                        km as *const c_void,
-                        vm as *const c_void,
-                        att.add(s0 * nq),
-                        s.buf.at::<i32>(lay.keys),
-                        s.buf.at::<i32>(lay.koff),
-                        n - s0,
+                        q,
+                        km as *const f32,
+                        vm as *const f32,
+                        att,
                         nh,
                         nkv,
                         hd,
                         kv.cap,
-                        1.0 / (hd as f32).sqrt(),
+                        pos0,
+                        s0,
+                        0,
+                        0.0,
+                        true,
                     )
                 }
-                .is_ok();
+                .is_ok());
+        if ok && s0 < n {
+            ok = unsafe {
+                ck::q4_attn_keys(
+                    g.stream(),
+                    q.add(s0 * nq),
+                    km as *const c_void,
+                    vm as *const c_void,
+                    att.add(s0 * nq),
+                    s.buf.at::<i32>(lay.keys),
+                    s.buf.at::<i32>(lay.koff),
+                    n - s0,
+                    nh,
+                    nkv,
+                    hd,
+                    kv.cap,
+                    1.0 / (hd as f32).sqrt(),
+                )
+            }
+            .is_ok();
         }
         // SAFETY: the scratch rows for n rows (the gate the second half of each `qg` head).
         ok = ok && unsafe { ck::hyb_attn_gate(g.stream(), att, qg, n, nh, hd) }.is_ok();

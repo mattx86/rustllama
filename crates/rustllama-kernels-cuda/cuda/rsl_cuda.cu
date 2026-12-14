@@ -7145,6 +7145,230 @@ extern "C" int rsl_cuda_q4_attn_keys(rsl_cuda_stream *s, const float *q, const v
 }
 
 // ============================================================================
+// Qwen4 QSA indexer: the device's picks.
+//
+// The indexer restricts a chunk's rows to the positions their best-scored complete
+// groups cover (host: `index_pick` — the scores and the top-k). These kernels do it on
+// the device: the queries' post (norm + rope), the group scores over a mirror of the
+// host's complete groups, and the radix selection that writes the picks' CSR straight
+// into the scratch's keys/koff for `rsl_cuda_q4_attn_keys`. The scores are >= 0 (relu'd
+// dots), so their bit patterns order as unsigned — the radix select's keys.
+// ===========================================================================
+
+// The indexer's query post: RMSNorm each `hd`-wide head of a chunk's index queries, then
+// the NeoX partial rope on the first `rd` dims (host: `rms_w` + `rope_heads`, in that
+// order, in place). One block a (row, head), a thread a dim. Row `r`'s position is
+// `pos0 + r`. The rms sum is a warp tree + the warps' through shared memory, not the
+// host's sequential one (~1 ulp apart), as the gated attention's q post is.
+__global__ void q4_ix_post_kernel(float *__restrict__ q, const float *__restrict__ qn,
+                                  const float *__restrict__ inv, int stride, int hd, int rd,
+                                  int pos0, float eps) {
+    __shared__ float sh[1024 + 32];
+    const int r = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    float *x = q + (size_t)r * stride + (size_t)h * hd;
+    const float v = x[t];
+    float ss = v * v;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    if ((t & 31) == 0) sh[1024 + (t >> 5)] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int wi = 0; wi < (hd >> 5); ++wi) tot += sh[1024 + wi];
+    float y = v * (1.0f / sqrtf(tot / (float)hd + eps)) * qn[t];
+    sh[t] = y;
+    __syncthreads();
+    const int half = rd >> 1;
+    if (t < rd) {
+        const int i = t < half ? t : t - half;
+        float sn, cs;
+        sincosf((float)(pos0 + r) * inv[i], &sn, &cs);
+        y = t < half ? sh[t] * cs - sh[t + half] * sn : sh[t - half] * sn + sh[t] * cs;
+    }
+    x[t] = y;
+}
+
+extern "C" int rsl_cuda_q4_ix_post(rsl_cuda_stream *s, float *q, const float *qn,
+                                   const float *inv, int rows, int stride, int ih, int hd,
+                                   int rd, int pos0, float eps) {
+    if (!q || !qn || !inv || rows <= 0 || ih <= 0 || hd <= 0 || (hd & 31) || hd > 1024 ||
+        stride < ih * hd || rd < 0 || (rd & 1) || rd > hd || pos0 < 0)
+        return -1;
+    q4_ix_post_kernel<<<dim3(rows, ih), hd, 0, s->stream>>>(q, qn, inv, stride, hd, rd, pos0, eps);
+    return rsl_cuda_check("rsl_cuda_q4_ix_post");
+}
+
+// The indexer's scores: row `r` against group `g` is `scale` times the sum over the
+// indexer heads of relu(q_h . kc_g) — the normed + rotated query heads against the
+// mirror's groups (host: `index_pick`'s score loop, one sequential dot a head; a group's
+// key is `hd` wide, shared by every head). One block a row, its warps taking the row's
+// groups in turn; a group's dot is a warp sum, its lanes striding the head's dims. The
+// order differs from the host's (~1 ulp), which only matters where two groups' scores tie
+// at the pick's cut. Groups at or past a row's complete count are neither read nor
+// written (the pick reads only those).
+__global__ void q4_ix_score_kernel(const float *__restrict__ q, const float *__restrict__ comp,
+                                   float *__restrict__ scores, int stride, int ih, int hd,
+                                   int score_stride, int base, int ratio, float scale) {
+    const int r = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int complete = (base + r + 1) / ratio;
+    const float *qr = q + (size_t)r * stride;
+    float *srow = scores + (size_t)r * score_stride;
+    for (int g = w; g < complete; g += (blockDim.x >> 5)) {
+        const float *cg = comp + (size_t)g * hd;
+        float acc = 0.0f;
+        for (int h = 0; h < ih; ++h) {
+            const float *qh = qr + h * hd;
+            float d = 0.0f;
+            for (int t = lane; t < hd; t += 32) d += qh[t] * cg[t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+            acc += fmaxf(d, 0.0f);
+        }
+        if (lane == 0) srow[g] = acc * scale;
+    }
+}
+
+extern "C" int rsl_cuda_q4_ix_score(rsl_cuda_stream *s, const float *q, const float *comp,
+                                    float *scores, int rows, int stride, int ih, int hd,
+                                    int score_stride, int base, int ratio, float scale) {
+    if (!q || !comp || !scores || rows <= 0 || ih <= 0 || hd <= 0 || stride < ih * hd ||
+        score_stride < 0 || base < 0 || ratio <= 0 || scale <= 0.0f)
+        return -1;
+    q4_ix_score_kernel<<<rows, 256, 0, s->stream>>>(q, comp, scores, stride, ih, hd,
+                                                     score_stride, base, ratio, scale);
+    return rsl_cuda_check("rsl_cuda_q4_ix_score");
+}
+
+// The picks' CSR starts: row `r`'s key count — its `budget` best complete groups'
+// `ratio` positions each, plus its incomplete group's tail — and the prefix into the
+// flat keys (the same closed form `select_positions`' output length has). One thread:
+// the counts are O(rows) and this runs once a layer.
+__global__ void q4_ix_pick_scan_kernel(int *__restrict__ koff, int base, int ratio, int budget,
+                                       int rows) {
+    int acc = 0;
+    koff[0] = 0;
+    for (int r = 0; r < rows; ++r) {
+        const int p = base + r;
+        const int complete = (p + 1) / ratio;
+        const int k = budget < complete ? budget : complete;
+        acc += k * ratio + (p - complete * ratio + 1);
+        koff[r + 1] = acc;
+    }
+}
+
+extern "C" int rsl_cuda_q4_ix_pick_scan(rsl_cuda_stream *s, int *koff, int base, int ratio,
+                                        int budget, int rows) {
+    if (!koff || base < 0 || ratio <= 0 || budget < 0 || rows <= 0) return -1;
+    q4_ix_pick_scan_kernel<<<1, 1, 0, s->stream>>>(koff, base, ratio, budget, rows);
+    return rsl_cuda_check("rsl_cuda_q4_ix_pick_scan");
+}
+
+// The indexer's picks: each restricted row's `budget` best complete groups — ties to the
+// lower group, the host's `rank_desc` — ascending, written as their `ratio` positions
+// plus the row's incomplete group's tail, packed at keys[koff[r]] (the CSR
+// `rsl_cuda_q4_attn_keys` reads). One block a row: three radix passes (12 + 12 + 8 bits)
+// find the k-th largest score's bits — the scores are >= 0, so their bit patterns order
+// as unsigned (-0.0 and +0.0 given one pattern; the host's comparisons treat them equal)
+// — then one ascending scan takes the groups above the threshold and the ties below the
+// cut. The selected groups go through shared memory; the writes are parallel.
+__global__ void q4_ix_pick_kernel(const float *__restrict__ scores, int *__restrict__ keys,
+                                  int *__restrict__ koff, int score_stride, int base, int ratio,
+                                  int budget) {
+    __shared__ int hist[4096];
+    __shared__ int st[4]; // [0] the threshold's bits, [1] groups above it, [2] ties taken
+    extern __shared__ int sel[];
+    const int r = blockIdx.x, t = threadIdx.x, nthr = blockDim.x;
+    const int p = base + r;
+    const int complete = (p + 1) / ratio;
+    const int k = budget < complete ? budget : complete;
+    const float *row = scores + (size_t)r * score_stride;
+    int *ko = keys + (size_t)koff[r];
+    auto bits_at = [&](int g) -> unsigned {
+        const unsigned b = __float_as_uint(row[g]);
+        return b == 0x80000000u ? 0u : b; // -0.0 and +0.0 are one value to the host
+    };
+
+    unsigned upper = 0; // the fields found so far, in place (the threshold, as it grows)
+    for (int pass = 0; pass < 3; ++pass) {
+        const int s = 20 - 12 * pass;     // the field's shift: 20, 8, 0
+        const int fb = pass == 2 ? 8 : 12; // the field's width: 12, 12, 8 bits
+        const unsigned umask = ((1u << fb) - 1) << s;
+        const unsigned above = pass == 0 ? 0u : (~0u << (s + fb));
+        const int bins = 1 << fb;
+        for (int i = t; i < bins; i += nthr) hist[i] = 0;
+        __syncthreads();
+        for (int g = t; g < complete; g += nthr) {
+            const unsigned b = bits_at(g);
+            if ((b & above) == upper) atomicAdd(&hist[(b & umask) >> s], 1);
+        }
+        __syncthreads();
+        if (t == 0) {
+            int acc = 0, found = 0;
+            for (int b = bins - 1; b >= 0; --b) {
+                acc += hist[b];
+                if (acc >= k) {
+                    found = b;
+                    break;
+                }
+            }
+            st[3] = found; // the bucket the k-th largest falls in
+        }
+        __syncthreads();
+        upper |= (unsigned)st[3] << s;
+        __syncthreads();
+    }
+    if (t == 0) {
+        st[0] = (int)upper;
+        st[1] = 0;
+        st[2] = 0;
+    }
+    __syncthreads();
+    const unsigned tb = (unsigned)st[0];
+    for (int g = t; g < complete; g += nthr) {
+        const unsigned b = bits_at(g);
+        if (b > tb)
+            atomicAdd(&st[1], 1);
+        else if (b == tb)
+            atomicAdd(&st[2], 1);
+    }
+    __syncthreads();
+    // Thread 0 takes the groups ascending: all above the threshold, then `k - gt` of the
+    // ties below the cut (the host's `rank_desc` + `top_k_ascending`).
+    if (t == 0) {
+        const int gt = st[1], take_eq = k - gt;
+        int nsel = 0, ties = 0;
+        for (int g = 0; g < complete; ++g) {
+            const unsigned b = bits_at(g);
+            if (b > tb) {
+                sel[nsel++] = g;
+            } else if (b == tb && ties < take_eq) {
+                sel[nsel++] = g;
+                ++ties;
+            }
+        }
+        st[2] = nsel;
+    }
+    __syncthreads();
+    const int nsel = st[2];
+    for (int j = t; j < nsel; j += nthr) {
+        const int g = sel[j];
+        for (int m = 0; m < ratio; ++m) ko[j * ratio + m] = g * ratio + m;
+    }
+    const int tail = p - complete * ratio + 1;
+    for (int m = t; m < tail; m += nthr) ko[nsel * ratio + m] = complete * ratio + m;
+}
+
+extern "C" int rsl_cuda_q4_ix_pick(rsl_cuda_stream *s, const float *scores, int *keys,
+                                   int *koff, int rows, int score_stride, int base, int ratio,
+                                   int budget) {
+    if (!scores || !keys || !koff || rows <= 0 || score_stride < 0 || base < 0 || ratio <= 0 ||
+        budget <= 0 || budget > 4096)
+        return -1;
+    q4_ix_pick_kernel<<<rows, 256, budget * (int)sizeof(int), s->stream>>>(
+        scores, keys, koff, score_stride, base, ratio, budget);
+    return rsl_cuda_check("rsl_cuda_q4_ix_pick");
+}
+
+// ============================================================================
 // Dense weight matrices (f32 / f16 / bf16 as stored) times f32 activations, device in
 // and out: y[t][r] = sum_c W[r][c] x[t][c]. The unquantized tensors a quantized GGUF keeps
 // (Gemma 3n's AltUp / LAuReL / per-layer projections in F16, Gemma 4's per-layer model

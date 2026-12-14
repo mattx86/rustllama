@@ -1762,6 +1762,52 @@ extern "C" {
         cap: c_int,
         scale: f32,
     ) -> c_int;
+    fn rsl_cuda_q4_ix_post(
+        s: *mut RslCudaStreamRaw,
+        q: *mut f32,
+        qn: *const f32,
+        inv: *const f32,
+        rows: c_int,
+        stride: c_int,
+        ih: c_int,
+        hd: c_int,
+        rd: c_int,
+        pos0: c_int,
+        eps: f32,
+    ) -> c_int;
+    fn rsl_cuda_q4_ix_score(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        comp: *const f32,
+        scores: *mut f32,
+        rows: c_int,
+        stride: c_int,
+        ih: c_int,
+        hd: c_int,
+        score_stride: c_int,
+        base: c_int,
+        ratio: c_int,
+        scale: f32,
+    ) -> c_int;
+    fn rsl_cuda_q4_ix_pick_scan(
+        s: *mut RslCudaStreamRaw,
+        koff: *mut c_int,
+        base: c_int,
+        ratio: c_int,
+        budget: c_int,
+        rows: c_int,
+    ) -> c_int;
+    fn rsl_cuda_q4_ix_pick(
+        s: *mut RslCudaStreamRaw,
+        scores: *const f32,
+        keys: *mut c_int,
+        koff: *mut c_int,
+        rows: c_int,
+        score_stride: c_int,
+        base: c_int,
+        ratio: c_int,
+        budget: c_int,
+    ) -> c_int;
     fn rsl_cuda_softcap_f32(
         s: *mut RslCudaStreamRaw,
         x: *mut f32,
@@ -8706,6 +8752,144 @@ pub unsafe fn q4_attn_keys(
         hd as c_int,
         cap as c_int,
         scale,
+    ))
+}
+
+/// The QSA indexer's query post (Qwen4): RMSNorm every `hd`-wide head of `rows` index
+/// queries and the NeoX partial rope on the first `rd` dims, in place — the host's
+/// `rms_w` + `rope_heads`, in that order. Row `r`'s head `h` is at `q[r * stride + h * hd]`
+/// (its position `pos0 + r`); `qn` is one head's norm weights, `inv` the rope's `rd / 2`
+/// inverse frequencies.
+///
+/// # Safety
+/// Live device pointers on `stream`; `q` is `rows * stride` readable and writable floats;
+/// `qn` is `hd` readable floats; `inv` is `rd / 2` readable floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_ix_post(
+    stream: &CudaStream,
+    q: *mut f32,
+    qn: *const f32,
+    inv: *const f32,
+    rows: usize,
+    stride: usize,
+    ih: usize,
+    hd: usize,
+    rd: usize,
+    pos0: usize,
+    eps: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_ix_post(
+        stream.raw(),
+        q,
+        qn,
+        inv,
+        rows as c_int,
+        stride as c_int,
+        ih as c_int,
+        hd as c_int,
+        rd as c_int,
+        pos0 as c_int,
+        eps,
+    ))
+}
+
+/// The QSA indexer's scores (Qwen4): row `r` against group `g` is `scale` times the sum
+/// over the `ih` indexer heads of `relu(q_h . kc_g)` — the normed + rotated query heads
+/// (`q`, `[rows][ih][hd]`) against the complete groups' index keys (`comp`, `[groups][hd]`,
+/// a group's key shared by every head; the first `(base + rows) / ratio` of them), written
+/// to `scores` (`[rows][score_stride]`). Groups at or past a row's complete count are
+/// left as they are.
+///
+/// # Safety
+/// Live device pointers on `stream`; `q` is `rows * stride` readable floats; `comp` is
+/// `((base + rows) / ratio) * hd` readable floats; `scores` is `rows * score_stride`
+/// writable floats.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_ix_score(
+    stream: &CudaStream,
+    q: *const f32,
+    comp: *const f32,
+    scores: *mut f32,
+    rows: usize,
+    stride: usize,
+    ih: usize,
+    hd: usize,
+    score_stride: usize,
+    base: usize,
+    ratio: usize,
+    scale: f32,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_ix_score(
+        stream.raw(),
+        q,
+        comp,
+        scores,
+        rows as c_int,
+        stride as c_int,
+        ih as c_int,
+        hd as c_int,
+        score_stride as c_int,
+        base as c_int,
+        ratio as c_int,
+        scale,
+    ))
+}
+
+/// The QSA indexer's picks' CSR starts (Qwen4): row `r`'s key count — its `budget` best
+/// complete groups' `ratio` positions each, plus its incomplete group's tail — and the
+/// prefix into the flat keys, into `koff` (`rows + 1`).
+///
+/// # Safety
+/// Live device pointer on `stream`; `koff` is `rows + 1` writable ints.
+pub unsafe fn q4_ix_pick_scan(
+    stream: &CudaStream,
+    koff: *mut i32,
+    base: usize,
+    ratio: usize,
+    budget: usize,
+    rows: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_ix_pick_scan(
+        stream.raw(),
+        koff,
+        base as c_int,
+        ratio as c_int,
+        budget as c_int,
+        rows as c_int,
+    ))
+}
+
+/// The QSA indexer's picks (Qwen4): each of `rows` restricted rows' `budget` best
+/// complete groups — ties to the lower group — ascending, written as their `ratio`
+/// positions plus the row's incomplete group's tail, packed at `keys[koff[r]]` (the CSR
+/// `q4_attn_keys` reads). `scores` is `q4_ix_score`'s output (`[rows][score_stride]`),
+/// `base` the first row's absolute position, `koff` `q4_ix_pick_scan`'s output.
+///
+/// # Safety
+/// Live device pointers on `stream`; `scores` is `rows * score_stride` readable floats;
+/// `koff` is `rows + 1` readable ints; `keys` covers `koff[rows]` writable ints.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn q4_ix_pick(
+    stream: &CudaStream,
+    scores: *const f32,
+    keys: *mut i32,
+    koff: *const i32,
+    rows: usize,
+    score_stride: usize,
+    base: usize,
+    ratio: usize,
+    budget: usize,
+) -> Result<(), CudaError> {
+    rc(rsl_cuda_q4_ix_pick(
+        stream.raw(),
+        scores,
+        keys,
+        koff as *mut i32,
+        rows as c_int,
+        score_stride as c_int,
+        base as c_int,
+        ratio as c_int,
+        budget as c_int,
     ))
 }
 
