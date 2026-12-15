@@ -11655,6 +11655,12 @@ impl ContiguousEngine {
             engine.cumulative_stats = Arc::clone(&self.cumulative_stats);
             engine.ema_tok_s_bits = Arc::clone(&self.ema_tok_s_bits);
             let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Token, String>>(4);
+            // Per-request `logprobs` (the OpenAI `top_logprobs` knob) reaches
+            // the engine as `SamplingParams::logprobs`; derive `k` here (the
+            // same idiom `drive_generation` uses) and pass it through, or the
+            // seq path silently drops every token's logprobs. `None` ⇒ the
+            // common path is byte-identical (no logits clone, no logprob work).
+            let logprobs_k = sampling.logprobs.map(|k| k as usize);
             tokio::task::spawn_blocking(move || {
                 let ids = match tokenizer.encode(&prompt, tokenizer.add_bos_token()) {
                     Ok(ids) => ids.into_iter().map(|v| v as i32).collect::<Vec<i32>>(),
@@ -11663,7 +11669,7 @@ impl ContiguousEngine {
                         return;
                     }
                 };
-                if let Err(e) = engine.generate_token_ids_streaming(&ids, &sampling, None, &tx) {
+                if let Err(e) = engine.generate_token_ids_streaming(&ids, &sampling, logprobs_k, &tx) {
                     let _ = tx.blocking_send(Err(e.to_string()));
                 }
             });
