@@ -6842,6 +6842,13 @@ struct ModelObject {
     /// until then, which is enough to know the endpoint is wired.
     #[serde(skip_serializing_if = "Option::is_none")]
     dimensions: Option<u32>,
+    /// The context window the model is actually served with (tokens) —
+    /// the loaded `n_ctx`, not the architecture's training length.
+    /// OpenAI-compatible clients use this to size requests and to know
+    /// when a prompt would overflow. `None` only before the model has
+    /// been lazy-loaded (discovery callers see the field omitted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_length: Option<u32>,
     /// MoE (mixture-of-experts) info, present only when the loaded
     /// chat model is MoE. Absent on dense models and on the embedding
     /// / reranker entries. Lets clients render a "8 routed, top-2"
@@ -6898,6 +6905,7 @@ async fn get_model(
             model_card: None,
             purpose: Some("embedding"),
             dimensions,
+            context_length: None,
             moe: None,
         })
         .into_response();
@@ -6919,6 +6927,7 @@ async fn get_model(
             model_card: None,
             purpose: Some("rerank"),
             dimensions,
+            context_length: None,
             moe: None,
         })
         .into_response();
@@ -6961,6 +6970,7 @@ async fn get_model(
         model_card,
         purpose: None,
         dimensions: None,
+        context_length: Some(serving.engine.n_ctx()),
         moe,
     })
     .into_response()
@@ -7003,6 +7013,12 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelListResp> {
             model_card,
             purpose: None,
             dimensions: None,
+            // The served context window. `s.engine.n_ctx()` is the loaded
+            // context (config `[server].ctx_size` / per-model override),
+            // not the architecture's training length — that's what an
+            // OpenAI client needs to size a request. Omitted until the
+            // model is resolved/loaded.
+            context_length: serving.as_ref().map(|s| s.engine.n_ctx()),
             moe,
         });
     }
@@ -7027,6 +7043,9 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelListResp> {
             model_card: None,
             purpose: Some("embedding"),
             dimensions,
+            // Embedding/reranker slots don't carry a chat context window;
+            // leave it unset (the field is omitted from the response).
+            context_length: None,
             moe: None,
         });
     }
@@ -7048,6 +7067,7 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelListResp> {
             model_card: None,
             purpose: Some("rerank"),
             dimensions,
+            context_length: None,
             moe: None,
         });
     }
