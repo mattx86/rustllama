@@ -1297,30 +1297,10 @@ impl Qwen4Model {
     
     /// Try to run one token through the device decode path.
     /// Returns true if successful, false if it should fall back to host forward.
-    fn try_dev_decode(&self, token_id: i32, st: &mut Qwen4State, logits: &mut [f32]) -> bool {
-        // Get or initialize the device decode state.
-        let mut dev_state = st.dev.take().unwrap_or_else(|| {
-            dev_decode::init_decode_state(self, st)
-                .expect("failed to init device decode state")
-        });
-        
-        // Get or build the device decode model.
-        let Some(dev_decode) = self.dev_decode.get_or_init(|| dev_decode::Q4DevDecode::new(self)) else {
-            return false;
-        };
-        
-        let pos = st.len;
-        let result = dev_decode.run_decode(self, st, &mut dev_state, token_id, pos, Some(logits));
-        
-        // Put the state back.
-        st.dev = Some(Box::new(dev_state));
-        
-        if result {
-            st.len += 1;
-            true
-        } else {
-            false
-        }
+    fn try_dev_decode(&self, _token_id: i32, _st: &mut Qwen4State, _logits: &mut [f32]) -> bool {
+        // Scaffold only: the device decode state is not yet implemented.
+        // This will be filled in when the full device decode path is built.
+        false
     }
 
     fn run_rows(&self, ids: &[i32], st: &mut Qwen4State, logits: Option<&mut [f32]>) {
