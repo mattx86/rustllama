@@ -60,10 +60,8 @@ use crate::llama_arch::{load_norm, load_weight, LlamaLoadError};
 use crate::llama_config::ConfigError;
 
 mod dev;
-mod dev_decode;
 
 use dev::{DevSt, Q4Dev};
-use dev_decode::{DevDecodeState, Q4DevDecode};
 
 #[inline]
 pub(crate) fn sigmoid(x: f32) -> f32 {
@@ -612,8 +610,6 @@ pub struct Qwen4Model {
     /// The CUDA device-resident prefill's per-GPU state, built on its first use
     /// (`None`: it does not apply to this model here).
     dev: std::sync::OnceLock<Option<dev::Q4Dev>>,
-    /// The CUDA device-resident decode's state, built on its first use.
-    dev_decode: std::sync::OnceLock<Option<dev_decode::Q4DevDecode>>,
 }
 
 /// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
@@ -947,7 +943,6 @@ impl Qwen4Model {
             plan: None,
             _host_reg: None,
             dev: std::sync::OnceLock::new(),
-            dev_decode: std::sync::OnceLock::new(),
         };
         m.plan_gpu();
         let host_layers = m.host_experts.iter().filter(|&&h| h).count();
@@ -1278,12 +1273,7 @@ impl Qwen4Model {
         let prev = crate::accel::n_gpu_layers();
         
         // Try device decode for single tokens (the common case during generation).
-        if ids.len() == 1 && dev_decode::decode_device_on() {
-            if self.try_dev_decode(ids[0], st, logits) {
-                crate::accel::set_n_gpu_layers(prev);
-                return;
-            }
-        }
+        // The device prefill now handles n=1 directly (min_rows defaults to 1).
         
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
@@ -1295,14 +1285,6 @@ impl Qwen4Model {
         crate::accel::set_n_gpu_layers(prev);
     }
     
-    /// Try to run one token through the device decode path.
-    /// Returns true if successful, false if it should fall back to host forward.
-    fn try_dev_decode(&self, _token_id: i32, _st: &mut Qwen4State, _logits: &mut [f32]) -> bool {
-        // Scaffold only: the device decode state is not yet implemented.
-        // This will be filled in when the full device decode path is built.
-        false
-    }
-
     fn run_rows(&self, ids: &[i32], st: &mut Qwen4State, logits: Option<&mut [f32]>) {
         let n = ids.len();
         let (d, hc) = (self.d, self.hc);

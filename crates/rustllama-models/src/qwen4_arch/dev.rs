@@ -51,17 +51,17 @@ fn device_on() -> bool {
     })
 }
 
-/// The shortest chunk the device prefill takes (`RUSTLLAMA_QWEN4_DEV_MIN_ROWS`, default 64:
-/// below it a host-expert layer's experts run on the CPU either way, and the states' round
-/// trip weighs more).
+/// The shortest chunk the device prefill takes (`RUSTLLAMA_QWEN4_DEV_MIN_ROWS`, default 1:
+/// decode runs through the same device path as prefill, reusing all its kernels; the states'
+/// round trip is small relative to the GPU matvec win at n=1).
 fn min_rows() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("RUSTLLAMA_QWEN4_DEV_MIN_ROWS")
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(64)
-            .max(2)
+            .unwrap_or(1)
+            .max(1)
     })
 }
 
