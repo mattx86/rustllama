@@ -13,7 +13,7 @@ use super::{Qwen4Model, Qwen4State};
 use crate::accel;
 
 /// Whether device decode is enabled.
-fn decode_device_on() -> bool {
+pub(super) fn decode_device_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| accel::env_override("RUSTLLAMA_QWEN4_DEV_DECODE").unwrap_or(true))
 }
@@ -29,7 +29,7 @@ pub(super) struct Q4DevDecode {
 }
 
 impl Q4DevDecode {
-    fn new(_model: &Qwen4Model) -> Option<Self> {
+    pub(super) fn new(_model: &Qwen4Model) -> Option<Self> {
         // Placeholder — would build parts from the model's layer structure.
         Some(Self {
             failed: AtomicBool::new(false),
