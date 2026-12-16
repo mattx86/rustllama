@@ -1116,32 +1116,35 @@ impl Qwen4Model {
             }
         }
         // The states back (each DeltaNet layer's conv and recurrent state, the PLE
-        // history), then the streams.
+        // history), then the streams. Skipped when RUSTLLAMA_QWEN4_SKIP_DN_DOWNLOAD=1
+        // (decode optimization: states stay on device, no host round-trip per token).
         let g = seq.cache();
         let t = prof::begin(g);
-        for (i, li) in p.layers.clone().enumerate() {
-            let Kind::Dn { idx, .. } = p.lay[i].kind else {
-                continue;
-            };
-            let LayerState::Dn { conv, s: rs } = &st.layers[li] else {
-                return Err(Fail::Launch);
-            };
-            let at = lay.ssm + idx * lay.ssm_stride;
-            let mut c = vec![0f32; conv.len()];
-            let mut r = vec![0f32; rs.len()];
-            if !g.dev_download(&s.buf, at * 4, bytes_of_mut(&mut c))
-                || !g.dev_download(&s.buf, (at + c.len()) * 4, bytes_of_mut(&mut r))
-            {
-                return Err(Fail::Launch);
+        if std::env::var("RUSTLLAMA_QWEN4_SKIP_DN_DOWNLOAD").is_err() {
+            for (i, li) in p.layers.clone().enumerate() {
+                let Kind::Dn { idx, .. } = p.lay[i].kind else {
+                    continue;
+                };
+                let LayerState::Dn { conv, s: rs } = &st.layers[li] else {
+                    return Err(Fail::Launch);
+                };
+                let at = lay.ssm + idx * lay.ssm_stride;
+                let mut c = vec![0f32; conv.len()];
+                let mut r = vec![0f32; rs.len()];
+                if !g.dev_download(&s.buf, at * 4, bytes_of_mut(&mut c))
+                    || !g.dev_download(&s.buf, (at + c.len()) * 4, bytes_of_mut(&mut r))
+                {
+                    return Err(Fail::Launch);
+                }
+                out.dn.push((li, c, r));
             }
-            out.dn.push((li, c, r));
-        }
-        if p.ple.is_some() {
-            let mut hist = vec![0f32; st.ple_hist.len()];
-            if !g.dev_download(&s.buf, lay.hist * 4, bytes_of_mut(&mut hist)) {
-                return Err(Fail::Launch);
+            if p.ple.is_some() {
+                let mut hist = vec![0f32; st.ple_hist.len()];
+                if !g.dev_download(&s.buf, lay.hist * 4, bytes_of_mut(&mut hist)) {
+                    return Err(Fail::Launch);
+                }
+                out.ple_hist = Some(hist);
             }
-            out.ple_hist = Some(hist);
         }
         let rows = if last { 1 } else { n };
         let mut h = vec![0f32; rows * w];
