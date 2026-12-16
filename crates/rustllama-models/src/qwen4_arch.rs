@@ -1854,7 +1854,7 @@ impl Qwen4Model {
     /// does not run. The host path ran a GEMM per picked expert and matrix, each with its
     /// own host round trip — or, for the host experts, the CPU.
     fn moe_dev(&self, li: usize, m: &Moe, x: &[f32], n: usize) -> Option<Vec<f32>> {
-        if n < 2 || li as u32 >= self.gpu_dense || !crate::accel::cuda_active() {
+        if n == 0 || li as u32 >= self.gpu_dense || !crate::accel::cuda_active() {
             return None;
         }
         let d = self.d;

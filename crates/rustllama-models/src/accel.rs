@@ -13423,7 +13423,7 @@ pub fn cuda_moe_prefill_rows(
     d_model: usize,
     layer_idx: usize,
 ) -> bool {
-    if !cuda_active() || n < 2 || crate::imatrix_collect::is_collecting() {
+    if !cuda_active() || n == 0 || crate::imatrix_collect::is_collecting() {
         return false;
     }
     if m.host.is_some() && n < moe_stream_min_rows() {
