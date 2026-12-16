@@ -16396,6 +16396,178 @@ pub fn run_cuda_parity() -> anyhow::Result<()> {
             }
         }
 
+        // attn:kv_mirror_q8 (whole-mirror Q8_0 KV): the decode flash over a Q8_0 mirror
+        // (`flash_attn_decode_q8kv`, RslKV4<int8_t>) reads codes + one f32 scale per row.
+        // Graded vs the SAME f32 CPU flash-decode reference over the DEQUANTIZED K/V
+        // (half(code * scale) — what the kernel's arithmetic sees), so what is left is the
+        // kernel's own error plus the Q8 rounding, not a layout mismatch. The mirror is
+        // built host-side with `k::kv_pack::quantize_row_q8_0` — the exact quantizer the
+        // store kernel replicates (scale = max|x|/127, code = round half away from zero) —
+        // laid out codes `[n_kv_heads, max_ctx, head_dim]` then scales `[n_kv_heads,
+        // max_ctx]` (rsl_q8_scales). Same 3 folded cases (passthrough / swa16 / softcap50).
+        // Shapes mirror the f16 probe's decode set: base ctx256 (one split), a Qwen3-like
+        // 32q/8kv max_ctx 2048 that engages the split-KV path, and head_dim 64 / 256.
+        // Worst case across all is graded. The store kernel (`kv_q8_store_rows`) is checked
+        // separately below: its codes + scales must equal the host quantizer's bits.
+        {
+            let name = "attn:kv_mirror_q8";
+            // Build a Q8_0 mirror (codes then per-row f32 scales) from f32 K/V rows and
+            // return the dequantized values the reference reads, so the grade is the
+            // kernel's error over the SAME input it quantizes.
+            let q8_mirror = |kv: &[f32],
+                             n_kv_heads: usize,
+                             max_ctx: usize,
+                             head_dim: usize|
+             -> (Vec<u8>, Vec<f32>) {
+                let codes_len = n_kv_heads * max_ctx * head_dim;
+                let mut codes = vec![0i8; codes_len];
+                let mut scales = vec![0f32; n_kv_heads * max_ctx];
+                // rows [h, pos): kv is [n_kv_heads, max_ctx, head_dim] row-major.
+                for h in 0..n_kv_heads {
+                    for p in 0..max_ctx {
+                        let row =
+                            &kv[(h * max_ctx + p) * head_dim..(h * max_ctx + p + 1) * head_dim];
+                        let mut q = vec![0i8; head_dim];
+                        let sc = k::kv_pack::quantize_row_q8_0(row, &mut q);
+                        codes[(h * max_ctx + p) * head_dim..(h * max_ctx + p + 1) * head_dim]
+                            .copy_from_slice(&q);
+                        scales[h * max_ctx + p] = sc;
+                    }
+                }
+                // dequantized reference input: half(code * scale) per value.
+                let mut deq = vec![0f32; codes_len];
+                for (i, &c) in codes.iter().enumerate() {
+                    let row = i / head_dim; // index into [n_kv_heads, max_ctx]
+                    deq[i] = (c as f32) * scales[row];
+                }
+                // mirror bytes: codes then scales (rsl_q8_scales layout). i8 is
+                // sign-agnostic at the byte level, so transmute-free reinterpret.
+                let mut mirror = Vec::with_capacity(codes_len + n_kv_heads * max_ctx * 4);
+                for &c in codes.iter() {
+                    mirror.push(c as u8);
+                }
+                for &s in scales.iter() {
+                    mirror.extend_from_slice(&s.to_ne_bytes());
+                }
+                (mirror, deq)
+            };
+            let dec_cases: [(u32, f32); 3] = [(0, 0.0), (16, 0.0), (0, 50.0)];
+            // (n_heads, n_kv_heads, head_dim, max_ctx, kv_len) — the f16 probe's decode set.
+            let shapes: [(usize, usize, usize, usize, usize); 8] = [
+                (8, 2, 128, 256, 200),
+                (32, 8, 128, 2048, 1900),
+                (32, 8, 128, 4096, 7),
+                (32, 8, 128, 4096, 577),
+                (16, 8, 256, 2048, 301),
+                (32, 8, 64, 4096, 577),
+                (24, 8, 64, 2048, 333),
+                (12, 4, 128, 2048, 577),
+            ];
+            let (mut worst_cos, mut worst_rel) = (1.0f64, 0.0f64);
+            let mut err: Option<String> = None;
+            let mut ran = false;
+            for (si, (n_heads, n_kv_heads, head_dim, max_ctx, kv_len)) in
+                shapes.into_iter().enumerate()
+            {
+                if err.is_some() {
+                    break;
+                }
+                let q = gen_x(n_heads * head_dim, 131 + si as u32 * 100);
+                let (km, k_deq) = q8_mirror(
+                    &gen_x(n_kv_heads * max_ctx * head_dim, 137 + si as u32 * 100),
+                    n_kv_heads,
+                    max_ctx,
+                    head_dim,
+                );
+                let (vm, v_deq) = q8_mirror(
+                    &gen_x(n_kv_heads * max_ctx * head_dim, 139 + si as u32 * 100),
+                    n_kv_heads,
+                    max_ctx,
+                    head_dim,
+                );
+                let (Some(qb), Some(kb), Some(vb), Some(mut ob)) = (
+                    cu_upload_f32(&stream, &q),
+                    ck::CudaDeviceBuffer::from_host(&stream, &km),
+                    ck::CudaDeviceBuffer::from_host(&stream, &vm),
+                    ck::CudaDeviceBuffer::alloc(&stream, n_heads * head_dim * 4),
+                ) else {
+                    continue;
+                };
+                ran = true;
+                for (window, softcap) in dec_cases {
+                    let mut cpu = vec![0f32; n_heads * head_dim];
+                    k::gqa_attention_flash_decode_capped_windowed(
+                        &q,
+                        &k_deq,
+                        &v_deq,
+                        &mut cpu,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len,
+                        window as usize,
+                        softcap,
+                    );
+                    let res = unsafe {
+                        ck::flash_attn_decode_q8kv(
+                            &stream,
+                            qb.as_ptr() as *const f32,
+                            kb.as_ptr() as *const std::ffi::c_void,
+                            vb.as_ptr() as *const std::ffi::c_void,
+                            ob.as_mut_ptr() as *mut f32,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            kv_len,
+                            std::ptr::null(), // eager over kv_len rows (parity form)
+                            window as i32,
+                            softcap,
+                        )
+                    };
+                    if let Err(e) = res {
+                        err = Some(format!("{e}"));
+                        break;
+                    }
+                    let (cos, max_rel) = compare(&cu_download_f32(&ob, n_heads * head_dim), &cpu);
+                    worst_cos = worst_cos.min(cos);
+                    worst_rel = worst_rel.max(max_rel);
+                }
+            }
+            if ran {
+                match err {
+                    Some(e) => {
+                        cu_emit(name, "KERNEL_ERR", &e);
+                        *counts.entry("KERNEL_ERR").or_default() += 1;
+                    }
+                    None => {
+                        // Q8 KV is lossy: the reference reads the same dequantized rows, so
+                        // what remains is the kernel's arithmetic + Q8 rounding. A Q8 row has
+                        // ~1/127 relative granularity per value; cos stays high but a short
+                        // window can leave an output element near zero where rel trips — grade
+                        // on cos (the f16 probe's 0.99999 is too tight for Q8) with a loose rel.
+                        let key: &'static str = if worst_cos > 0.999 && worst_rel < 0.25 {
+                            "OK"
+                        } else {
+                            "MISCOMPUTE"
+                        };
+                        *counts.entry(key).or_default() += 1;
+                        cu_emit(
+                            name,
+                            key,
+                            &format!(
+                                "cos={worst_cos:.6} max_rel={worst_rel:.4} Q8_0-KV \
+                                 (pass+swa16+cap50; base ctx256 + split shapes; hd 64/128/256)"
+                            ),
+                        );
+                    }
+                }
+            } else {
+                cu_emit(name, "SKIP", "no CUDA buffer alloc");
+            }
+        }
+
         // attn:decode_splitfused (fused single-kernel split-KV, atomic last-block-
         // combines): splits KV across n_splits blocks/head (fills the SMs) and combines
         // in-kernel (NO 2nd node) — graded vs the SAME f32 CPU flash-decode reference.

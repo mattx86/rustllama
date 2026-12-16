@@ -757,6 +757,16 @@ pub enum Command {
         /// (Stage 1e-b). The accepted prefill cost is not measured here.
         #[arg(long)]
         kv_mirror_f16: bool,
+        /// Whole-mirror Q8_0 KV decode A/B (the `attn:kv_mirror_q8` mirror): force the
+        /// shared attention KV mirror f16 then Q8 on one f32-KV-storage load, measure
+        /// DECODE tok/s, and persist the PERF verdict `attn:kv_mirror_q8_faster` that
+        /// (with the correctness verdict) auto-enables the Q8 mirror only where it's
+        /// measured faster. The Q8 decode flash dequantizes codes+scales per K/V read, so
+        /// at a short (L2-resident) mirror it is compute-bound and SLOWER than f16; it can
+        /// win only where the mirror is DRAM-bandwidth-bound (long context), so this A/Bs
+        /// decode at a representative depth. CUDA-only; fail-closed.
+        #[arg(long)]
+        kv_mirror_q8: bool,
         /// Sweep the MoE tiered-expert VRAM margin (the headroom reserved below
         /// free VRAM when projecting the expert-promotion budget) and persist the
         /// per-model margin with the best decode tok/s. A smaller margin promotes
@@ -1709,6 +1719,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             q4k_direct,
             pipe_decode,
             kv_mirror_f16,
+            kv_mirror_q8,
             moe_vram_margin,
             cacheblend,
             batching,
@@ -1828,6 +1839,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 decode_pipeline,
                 decode_split_fused,
                 kv_mirror_f16,
+                kv_mirror_q8,
                 moe_vram_margin,
                 cacheblend,
                 batching,
@@ -2076,6 +2088,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             if kv_mirror_f16 {
                 return cmd_tune_kv_mirror_f16(&config_path, model, repeats);
+            }
+            if kv_mirror_q8 {
+                return cmd_tune_kv_mirror_q8(&config_path, model, repeats);
             }
             if moe_vram_margin {
                 return cmd_tune_moe_vram_margin(
@@ -8651,6 +8666,124 @@ fn cmd_tune_kv_mirror_f16(
         _ => println!(
             "  → not measured (a `model bench` arm produced no decode timing); verdict left \
              unset — mirror stays f32"
+        ),
+    }
+    Ok(())
+}
+
+/// `tune --kv-mirror-q8` (Stage 1e-b companion): A/B the whole-mirror Q8_0 KV decode win
+/// and persist the PERF verdict `attn:kv_mirror_q8_faster`, which — ANDed with the
+/// correctness verdict `attn:kv_mirror_q8` — `accel::kv_mirror_q8_enabled` reads to
+/// auto-enable the Q8 mirror only where it's measured faster on this device+model. The Q8
+/// decode flash dequantizes codes+scales per K/V read, so at a short (L2-resident) mirror
+/// it is COMPUTE-bound and SLOWER than f16; it can win only where the mirror is large
+/// enough to be DRAM-bandwidth-bound (long context). This A/Bs decode at a representative
+/// depth and banks the winner, fail-closed. CUDA-only; on any other host it persists
+/// nothing — the mirror stays f16 (the default). The OFF arm is the f16 mirror (what Q8
+/// must beat), forced via `RUSTLLAMA_KV_MIRROR_F16=1` + `RUSTLLAMA_KV_MIRROR_Q8=0`.
+fn cmd_tune_kv_mirror_q8(
+    config_path: &std::path::Path,
+    model_override: Option<String>,
+    repeats: u32,
+) -> anyhow::Result<()> {
+    let cfg = rustllama_config::load(config_path).unwrap_or_default();
+    let model_path = effective_model_path(model_override, &cfg, config_path)?;
+
+    println!("rustllama tune --kv-mirror-q8");
+    println!("  model = {}", model_path.display());
+
+    // The Q8 mirror is part of the CUDA device-resident attention path: nothing to
+    // measure off CUDA.
+    if !rustllama_models::accel::cuda_active() {
+        println!("  → not measured (no active NVIDIA GPU); verdict left unset — mirror stays f16");
+        return Ok(());
+    }
+    // Each arm is its own `model bench` PROCESS, f32 host K/V (the mirror's element type
+    // is orthogonal to it), the env pair picking the mirror — as serve, where the decision
+    // is made once a process. A representative decode at a DEEPER context than the f16
+    // sweep: Q8 only wins where the mirror outgrows L2 and goes DRAM-bandwidth-bound, so
+    // this uses a long prompt (a real K/V range) + many decode tokens. The OFF arm is the
+    // f16 mirror (Q8 must beat it); the ON arm forces Q8 (and keeps TC prefill on, which
+    // the shared mirror rides).
+    let model_str = model_path.to_string_lossy().to_string();
+    let reps = repeats.max(3).to_string();
+    let arm = |q8: bool| -> (Option<f64>, bool) {
+        // The env pair picks the mirror; TC prefill is forced on (the shared mirror rides it).
+        let envs: [(&str, &str); 3] = if q8 {
+            [
+                ("RUSTLLAMA_FLASH_PREFILL_TC", "1"),
+                ("RUSTLLAMA_KV_MIRROR_Q8", "1"),
+                ("RUSTLLAMA_KV_MIRROR_F16", "0"),
+            ]
+        } else {
+            [
+                ("RUSTLLAMA_FLASH_PREFILL_TC", "1"),
+                ("RUSTLLAMA_KV_MIRROR_Q8", "0"),
+                ("RUSTLLAMA_KV_MIRROR_F16", "1"),
+            ]
+        };
+        let text = tune_bench_child(
+            &[
+                "--model",
+                &model_str,
+                "--kv-dtype",
+                "f32",
+                "--ctx-size",
+                "4096",
+                "--prompt-tokens",
+                "2048",
+                "--decode-tokens",
+                "128",
+                "--repeats",
+                &reps,
+            ],
+            &envs,
+        );
+        // The Q8 decode flash logs "q8_0-mirror ... ENGAGED" when it runs; the f16 arm
+        // logs "f16-mirror ... ENGAGED". Confirm the intended mirror actually engaged.
+        let marker = if q8 { "q8_0-mirror" } else { "f16-mirror" };
+        let engaged = text.as_deref().is_some_and(|t| {
+            t.lines()
+                .any(|l| l.contains("decode flash") && l.contains(marker) && l.contains("ENGAGED"))
+        });
+        (
+            text.as_deref()
+                .and_then(|t| bench_stat(t, "decode", "median")),
+            engaged,
+        )
+    };
+    let (off, _) = arm(false); // f16 mirror (baseline)
+    let (on, engaged) = arm(true); // Q8 mirror
+    // The decode win must clear run-to-run noise. Fail-closed otherwise.
+    const WIN_MARGIN: f64 = 1.03;
+    match (off, on) {
+        (Some(off), Some(on)) if engaged => {
+            let win = on > off * WIN_MARGIN;
+            println!("  f16 mirror (OFF) = {off:.1} tok/s");
+            println!(
+                "  Q8 mirror (ON)   = {on:.1} tok/s  ({:+.1}%)",
+                (on / off - 1.0) * 100.0
+            );
+            println!(
+                "  → {}",
+                if win {
+                    "ENABLE — Q8 KV mirror speeds decode here (DRAM-bound mirror; accepting the dequant cost)"
+                } else {
+                    "keep f16 mirror — Q8 KV is not a decode win here (mirror still L2-resident / compute-bound)"
+                }
+            );
+            let name = rustllama_tuner::VERDICT_ATTN_KV_MIRROR_Q8_FASTER;
+            persist_kernel_verdicts(&[(name.to_string(), win)])?;
+            println!("  → persisted verdict {name} = {win}");
+        }
+        (Some(_), Some(_)) => println!(
+            "  → not measured (the Q8 K/V mirror never engaged: head_dim not 16-aligned, or \
+             the TC-prefill gate the shared mirror rides on is off); verdict left unset — \
+             mirror stays f16"
+        ),
+        _ => println!(
+            "  → not measured (a `model bench` arm produced no decode timing); verdict left \
+             unset — mirror stays f16"
         ),
     }
     Ok(())

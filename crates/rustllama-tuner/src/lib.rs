@@ -374,6 +374,14 @@ pub const VERDICT_ATTN_KV_MIRROR_F16: &str = "attn:kv_mirror_f16";
 /// until a perf stage lands. Mirrors the `step:dev_resident_cuda_graph_faster`
 /// pattern, heeding the split-KV lesson that an eager win ≠ a production-graph win.
 pub const VERDICT_ATTN_KV_MIRROR_F16_FASTER: &str = "attn:kv_mirror_f16_faster";
+/// Perf gate for whole-mirror Q8_0 KV (companion to the `attn:kv_mirror_q8` correctness
+/// probe): banked ONLY where the Q8 mirror is measured FASTER than f16 in the production
+/// decode path. The Q8 decode flash dequantizes codes+scales per K/V read, so at a short
+/// (L2-resident) mirror it is COMPUTE-bound and ~7x SLOWER than f16 — this gate keeps it
+/// OFF there. It can win only where the mirror is large enough to be DRAM-bandwidth-bound
+/// (long context), so `tune --kv-mirror-q8` A/Bs decode at a representative depth and banks
+/// the winner, fail-closed. Read by `accel::kv_mirror_q8_enabled`, ANDed with correctness.
+pub const VERDICT_ATTN_KV_MIRROR_Q8_FASTER: &str = "attn:kv_mirror_q8_faster";
 /// GPU paged attention (Phase C): the CUDA block-table flash-decode kernel
 /// (`flash_attn_decode_paged_f32`) graded vs the CPU gather + flash-decode
 /// reference over pass / SWA / soft-cap. Read by `accel::dev_attn_paged_enabled`;

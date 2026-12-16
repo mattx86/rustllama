@@ -2420,6 +2420,88 @@ extern "C" {
         softcap: f32,
     ) -> c_int;
 
+    // Q8_0 K/V mirror: quantized twin of the f16 mirror. Each mirror holds the
+    // int8 codes [n_kv_heads, max_ctx, head_dim] followed by one f32 absmax scale
+    // per row [n_kv_heads * max_ctx]; the kernels locate the scale array with
+    // rsl_q8_scales(). Same KV bytes as f16 is NOT the point — this halves KV vs
+    // f16 at the cost of an on-store quant + a per-row rescale in attention.
+    // Store the post-RoPE rows quantized (scatter twin) …
+    fn rsl_cuda_kv_q8_store_rows(
+        s: *mut RslCudaStreamRaw,
+        km: *mut c_void,
+        vm: *mut c_void,
+        k: *const f32,
+        v: *const f32,
+        n_rows: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        base: c_int,
+        d_pos: *const c_int,
+    ) -> c_int;
+
+    // … fused q/k-RMSNorm + RoPE + Q8_0 store for the d_pos (one position per
+    // row) path, the Q8_0 twin of qkv_post_f32's mirror write.
+    fn rsl_cuda_qkv_post_q8_dpos(
+        s: *mut RslCudaStreamRaw,
+        q: *mut f32,
+        k: *mut f32,
+        v: *const f32,
+        qw: *const f32,
+        kw: *const f32,
+        inv_freq: *const f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        d_pos: *const c_int,
+        eps: f32,
+        kmirror: *mut c_void,
+        vmirror: *mut c_void,
+        max_ctx: c_int,
+        il: c_int,
+    ) -> c_int;
+
+    // Decode flash over the Q8_0 mirror: q/out f32, k/v point into the mirror
+    // (codes + scales). Per-row scales ride through the Q·K dot and the P·V
+    // weighting. Same semantics as rsl_cuda_flash_attn_decode_f32.
+    fn rsl_cuda_flash_attn_decode_q8kv(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        kv_len: c_int,
+        d_pos: *const c_int,
+        window: c_int,
+        softcap: f32,
+    ) -> c_int;
+
+    // Prefill flash over the Q8_0 mirror via the tensor-core path: dequant the
+    // [kv_len_base, kv_len_base+n_new) window to an f16 staging buffer (`deq`,
+    // deq_bytes >= 2 * n_kv_heads * kv_len * head_dim * 2) and run the f16 TC
+    // kernel. Returns -2 (and disarms act_quant) on an unsupported shape.
+    fn rsl_cuda_flash_attn_prefill_q8kv_tc(
+        s: *mut RslCudaStreamRaw,
+        q: *const f32,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut f32,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        head_dim: c_int,
+        max_ctx: c_int,
+        kv_len_base: c_int,
+        n_new: c_int,
+        window: c_int,
+        softcap: f32,
+        deq: *mut c_void,
+        deq_bytes: usize,
+    ) -> c_int;
+
     // f16 twin of rsl_cuda_kv_scatter_rows_f32: scatter n_new post-RoPE f32 rows
     // into the head-major KV mirror at col_base, converting to f16 on store
     // (mirror as *mut u16 ≈ __half). Serves prefill (n_new) + decode (n_new=1).
@@ -7723,6 +7805,193 @@ pub unsafe fn qkv_post_f32(
     }
 }
 
+/// Q8_0 twin of [`kv_scatter_rows_f32`]: store `n_rows` post-RoPE K/V rows into the
+/// Q8_0 mirror as int8 codes + one f32 absmax scale per row. `d_pos` selects the
+/// destination positions (null ⇒ contiguous from `base`); mirrors sized for the
+/// codes+scales layout (`n_kv_heads*max_ctx*head_dim` codes + `n_kv_heads*max_ctx` f32).
+///
+/// SAFETY: `km`/`vm` device pointers sized for the Q8_0 mirror; `k`/`v` ≥
+/// `n_rows*n_kv_heads*head_dim` f32; `d_pos` (or null) `n_rows` i32 device ptr;
+/// `base + n_rows <= max_ctx` on the contiguous path.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn kv_q8_store_rows(
+    stream: &CudaStream,
+    km: *mut c_void,
+    vm: *mut c_void,
+    k: *const f32,
+    v: *const f32,
+    n_rows: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    base: usize,
+    d_pos: *const c_int,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_kv_q8_store_rows(
+        stream.raw(),
+        km,
+        vm,
+        k,
+        v,
+        n_rows as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        base as c_int,
+        d_pos,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Fused q/k-RMSNorm + RoPE + Q8_0 store for the d_pos path — the Q8_0 twin of the
+/// d_pos mirror write in [`qkv_post_f32`]. `il` rotates interleaved pairs.
+///
+/// SAFETY: device pointers on `stream`; `q`/`k` `[n_rows, n_heads|n_kv_heads, head_dim]`
+/// f32, the norms (`head_dim`), `inv_freq` (`head_dim/2`), mirrors sized for the
+/// Q8_0 layout; `d_pos` `n_rows` i32 device ptr.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qkv_post_q8_dpos(
+    stream: &CudaStream,
+    q: *mut f32,
+    k: *mut f32,
+    v: *const f32,
+    q_norm: *const f32,
+    k_norm: *const f32,
+    inv_freq: *const f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    d_pos: *const c_int,
+    eps: f32,
+    kmirror: *mut c_void,
+    vmirror: *mut c_void,
+    max_ctx: usize,
+    il: bool,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_qkv_post_q8_dpos(
+        stream.raw(),
+        q,
+        k,
+        v,
+        q_norm,
+        k_norm,
+        inv_freq,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        d_pos,
+        eps,
+        kmirror,
+        vmirror,
+        max_ctx as c_int,
+        il as c_int,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Decode flash over the Q8_0 mirror: `q`/`out` f32 `[n_heads, head_dim]`, `k`/`v`
+/// point into the mirror (codes + scales). Per-row scales ride through the Q·K dot
+/// and the P·V weighting. Same semantics as [`flash_attn_decode_f32`].
+///
+/// SAFETY: all device pointers on `stream`; `d_pos` `kv_len` i32 device ptr;
+/// `n_heads % n_kv_heads == 0`; mirrors sized for the Q8_0 layout.
+#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_decode_q8kv(
+    stream: &CudaStream,
+    q: *const f32,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len: usize,
+    d_pos: *const c_int,
+    window: i32,
+    softcap: f32,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_flash_attn_decode_q8kv(
+        stream.raw(),
+        q,
+        k,
+        v,
+        out,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        kv_len as c_int,
+        d_pos,
+        window as c_int,
+        softcap,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Prefill flash over the Q8_0 mirror via the f16 tensor-core path: dequant the
+/// `[kv_len_base, kv_len_base + n_new)` window into the f16 staging buffer `deq`
+/// (≥ `2 * n_kv_heads * kv_len * head_dim * 2` bytes) and run the f16 TC kernel.
+/// `rc == -2` ⇒ unsupported shape (caller disarms act_quant), not a hard fault.
+///
+/// SAFETY: `q`/`out` `[n_new, n_heads, head_dim]` f32; `k`/`v` into the Q8_0 mirror;
+/// `deq` a device f16 staging buffer of `deq_bytes`.
+#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_prefill_q8kv_tc(
+    stream: &CudaStream,
+    q: *const f32,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut f32,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    max_ctx: usize,
+    kv_len_base: usize,
+    n_new: usize,
+    window: i32,
+    softcap: f32,
+    deq: *mut c_void,
+    deq_bytes: usize,
+) -> Result<(), CudaError> {
+    let rc = rsl_cuda_flash_attn_prefill_q8kv_tc(
+        stream.raw(),
+        q,
+        k,
+        v,
+        out,
+        n_heads as c_int,
+        n_kv_heads as c_int,
+        head_dim as c_int,
+        max_ctx as c_int,
+        kv_len_base as c_int,
+        n_new as c_int,
+        window as c_int,
+        softcap,
+        deq,
+        deq_bytes,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
 /// `x[r][c] += bias[c]` over `n` rows of width `d` (device pointers on `stream`).
 ///
 /// # Safety
@@ -12262,6 +12531,13 @@ pub struct CudaMatvecCache {
     // the TC prefill path so the scalar prefill never reads an f16 mirror.
     // Fail-closed off ⇒ the f32 mirror path is byte-identical to before.
     kv_mirror_f16: bool,
+    // Q8_0 (int8-quantized) whole-mirror KV: codes [n_kv_heads, max_ctx, head_dim]
+    // int8 + scales [n_kv_heads*max_ctx] f32, so bytes/mirror =
+    // n_kv_heads * max_ctx * (head_dim + 4). Set by `accel` from the
+    // `attn:kv_mirror_q8` verdict (+ env force), fail-closed off. Mutually
+    // exclusive with kv_mirror_f16 (one mirror buffer, one dtype); disabling
+    // lazy mode (the packed mirror matches no HostKv slab dtype).
+    kv_mirror_q8: bool,
     // Device-resident PREFILL activation slab (the batched analogue of
     // `attn_act`): hidden|h_norm|q|k|v|attn_out|o|h_norm2[|gate|up|act], each
     // ×n_new rows. Separate from the single-row `attn_act` so prefill and decode
@@ -12273,6 +12549,11 @@ pub struct CudaMatvecCache {
     /// Two of them: a block writes the one its predecessor's still-running drain is not
     /// reading (the second is only allocated once a drain is left running).
     prefill_kv_stage: [Option<RawDevBuf>; 2],
+    /// Q8_0 prefill flash dequant staging: the f16 TC kernel reads f16 K/V, so the
+    /// Q8 mirror window is dequantized here (codes+scales -> f16) before the TC
+    /// launch. Only allocated when the Q8 mirror is active — f16/f32 read the
+    /// mirror directly and never touch this buffer.
+    prefill_kv_deq: Option<RawDevBuf>,
     /// The eager prefill block's OWN N-layer norm slab (layer i's norms at
     /// `i * norm_floats`) and what each slot holds (`norm_slices_ident` of the host
     /// slices; 0 = nothing). Layer norms never change for a loaded model, so they are
@@ -12801,8 +13082,10 @@ impl CudaMatvecCache {
             prefill_moe_dev_sort: false,
             prefill_flash_tc: false,
             kv_mirror_f16: false,
+            kv_mirror_q8: false,
             prefill_act: None,
             prefill_kv_stage: [None, None],
+            prefill_kv_deq: None,
             prefill_norms: None,
             prefill_norm_ident: Vec::new(),
             prefill_res_pending: None,
@@ -13073,6 +13356,7 @@ impl CudaMatvecCache {
         self.free_moe_stage();
         self.prefill_act = None;
         self.prefill_kv_stage = [None, None];
+        self.prefill_kv_deq = None;
         self.prefill_norms = None;
     }
 
@@ -14682,9 +14966,11 @@ impl CudaMatvecCache {
 
     /// Lazy mode for a block over these host slabs: requested, and plain slabs of the
     /// mirror's element type (a write-back is then the drain's exact bytes; a packed or
-    /// converting slab keeps its drain).
+    /// converting slab keeps its drain). Q8_0 disables lazy: the packed mirror matches
+    /// no HostKv slab dtype, so write-back would need dequant.
     fn lazy_ok(&self, k: &HostKv<'_>, v: &HostKv<'_>) -> bool {
         self.kv_lazy
+            && !self.kv_mirror_q8
             && k.kind() == v.kind()
             && match k {
                 HostKv::F16(_) => self.kv_mirror_f16,
@@ -14983,7 +15269,24 @@ impl CudaMatvecCache {
     }
 
     pub fn set_kv_mirror_f16(&mut self, enabled: bool) {
+        // One mirror buffer, one dtype: f16 and Q8_0 are mutually exclusive.
+        if enabled {
+            self.kv_mirror_q8 = false;
+        }
         self.kv_mirror_f16 = enabled;
+    }
+
+    /// Q8_0 (int8-quantized) whole-mirror KV: codes [n_kv_heads, max_ctx, head_dim]
+    /// int8 + scales [n_kv_heads*max_ctx] f32, so bytes/mirror =
+    /// n_kv_heads * max_ctx * (head_dim + 4). Set by `accel` from the
+    /// `attn:kv_mirror_q8` verdict (+ env force), fail-closed off. Mutually
+    /// exclusive with kv_mirror_f16.
+    pub fn set_kv_mirror_q8(&mut self, enabled: bool) {
+        // One mirror buffer, one dtype: f16 and Q8_0 are mutually exclusive.
+        if enabled {
+            self.kv_mirror_f16 = false;
+        }
+        self.kv_mirror_q8 = enabled;
     }
 
     /// One grouped launch over the Q4_K — or Q5_K — matrices `mats` (kind, key, bytes, out,
@@ -15495,7 +15798,7 @@ impl CudaMatvecCache {
             n_layers as u32,
             d_kv as u32,
             max_ctx as u32,
-            self.kv_mirror_f16 as u32,
+            self.kv_mirror_f16 as u32 | (self.kv_mirror_q8 as u32) << 1,
         );
         if self.attn_mirror_ctx != mctx {
             self.rebuild_attn_mirrors(mctx, n_layers);
@@ -15516,7 +15819,14 @@ impl CudaMatvecCache {
             0
         };
         let norm_bytes = (no_bias + bias_floats) * 4;
-        let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
+        let mir_bytes = if self.kv_mirror_q8 {
+            // Q8_0 packs codes [n_kv_heads, max_ctx, head_dim] i8 + one f32 scale
+            // per (head, position): (head_dim + 4) bytes a row — the f16/f32
+            // per-element sizes below do not describe it.
+            n_kv_heads * max_ctx * (head_dim + 4)
+        } else {
+            d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }
+        };
         if !Self::ensure_scratch(&mut self.attn_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.attn_norms, &self.stream, norm_bytes)
             || !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
@@ -15773,7 +16083,32 @@ impl CudaMatvecCache {
                 return false;
             }
         }
-        if self.kv_mirror_f16 {
+        if self.kv_mirror_q8 {
+            // Q8_0 packed mirror: quantize+store K and V in ONE launch (int8 codes +
+            // per-row f32 absmax scales). d_pos=null => contiguous rows from `pos`
+            // (this token, n_new=1). The f16/f32 paths scatter K and V separately;
+            // the Q8 store kernel takes both mirrors + both rows in one go.
+            let km_base = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr as *mut c_void;
+            let vm_base = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr as *mut c_void;
+            if !unsafe {
+                kv_q8_store_rows(
+                    &self.stream,
+                    km_base,
+                    vm_base,
+                    pk,
+                    pv,
+                    1,
+                    n_kv_heads,
+                    head_dim,
+                    max_ctx,
+                    pos,
+                    std::ptr::null(),
+                )
+                .is_ok()
+            } {
+                return false;
+            }
+        } else if self.kv_mirror_f16 {
             // Whole-mirror f16 KV: convert-scatter this token's K/V (f32 slab) into
             // the f16 mirror at `pos` (n_new=1). One launch each for K and V.
             let km_base = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr as *mut u16;
@@ -15833,7 +16168,29 @@ impl CudaMatvecCache {
         // Whole-mirror f16 KV: read the f16 mirror via the f16kv kernel; else f32.
         let mir_ptr = self.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
         let vmir_ptr = self.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
-        let flash_ok = if self.kv_mirror_f16 {
+        let flash_ok = if self.kv_mirror_q8 {
+            // Decode flash over the Q8_0 mirror: codes + per-row scales ride through
+            // the Q·K dot and the P·V weighting — no f16/f32 mirror reinterpretation.
+            // d_pos=null (host pos), kv_len=pos+1.
+            unsafe {
+                flash_attn_decode_q8kv(
+                    &self.stream,
+                    pq,
+                    mir_ptr as *const c_void,
+                    vmir_ptr as *const c_void,
+                    pat,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    max_ctx,
+                    pos + 1,
+                    std::ptr::null(),
+                    window,
+                    softcap,
+                )
+                .is_ok()
+            }
+        } else if self.kv_mirror_f16 {
             unsafe {
                 flash_attn_decode_f16kv(
                     &self.stream,
@@ -16287,7 +16644,7 @@ impl CudaMatvecCache {
             n_layers as u32,
             d_kv as u32,
             max_ctx as u32,
-            self.kv_mirror_f16 as u32,
+            self.kv_mirror_f16 as u32 | (self.kv_mirror_q8 as u32) << 1,
         );
         if self.attn_mirror_ctx != mctx {
             self.rebuild_attn_mirrors(mctx, n_layers);
@@ -16342,7 +16699,14 @@ impl CudaMatvecCache {
         let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2;
         let norm_bytes = norm_floats * n_layers * 4;
         let norms_before = self.prefill_norms.as_ref().map(|b| b.ptr as usize);
-        let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
+        let mir_bytes = if self.kv_mirror_q8 {
+            // Q8_0 packs codes [n_kv_heads, max_ctx, head_dim] i8 + one f32 scale
+            // per (head, position): (head_dim + 4) bytes a row — the f16/f32
+            // per-element sizes below do not describe it.
+            n_kv_heads * max_ctx * (head_dim + 4)
+        } else {
+            d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }
+        };
         // Host slab element type: the drain staging and every host offset use it.
         // (A packed slab stages f16 rows; its codec encodes them on the drain.)
         let helem = k_cache.stage_elem_bytes();
@@ -16353,11 +16717,19 @@ impl CudaMatvecCache {
         // captured graphs.)
         let lazy = self.lazy_ok(&k_cache, &v_cache);
         let stage_bytes = 2 * n_new * d_kv * helem; // head-major K then V
+        // Q8_0 prefill flash dequant staging: the f16 TC kernel reads f16 K/V, so the
+        // Q8 mirror window [0, kv_len) is dequantized (codes+scales -> f16) into this
+        // buffer before the TC launch. K+V, f16, full window; only the Q8 mirror needs
+        // it — f16/f32 read the mirror directly. Sized per the kernel's deq_bytes gate.
+        let deq_bytes = 4 * n_kv_heads * (kv_len_base + n_new) * head_dim;
         if !Self::ensure_scratch(&mut self.prefill_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.prefill_kv_stage[si], &self.stream, stage_bytes)
             || !Self::ensure_scratch(&mut self.prefill_norms, &self.stream, norm_bytes)
             || !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
             || !Self::ensure_scratch(&mut self.attn_v_mirror[layer_idx], &self.stream, mir_bytes)
+            // The Q8 mirror's dequant staging — only when the Q8 mirror is active.
+            || (self.kv_mirror_q8
+                && !Self::ensure_scratch(&mut self.prefill_kv_deq, &self.stream, deq_bytes))
             // The MoE scratch too, before anything runs: past the attention residual add
             // the resident `hidden` is no longer the layer's input.
             || moe.is_some_and(|m| {
@@ -16580,7 +16952,14 @@ impl CudaMatvecCache {
             // norm + RoPE, and K/V into the mirror and the drain staging — six launches (each
             // a 1-2 us kernel plus a launch gap at a handful of tokens) down to one, the same
             // values in every buffer.
-            let fused_post = {
+            let fused_post = if this.kv_mirror_q8 {
+                // Q8_0 mirror: qkv_post_f32 writes the f16/f32 mirror only, and the
+                // Q8 fused store (qkv_post_q8_dpos) is single-row / d_pos-driven — the
+                // decode graph path, not a batched-prefill kernel. So Q8 prefill takes
+                // the unfused fallback below (bias, then batched norm+RoPE) and stores
+                // the post-RoPE K/V with one kv_q8_store_rows quantize launch.
+                false
+            } else {
                 let km = this.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
                 let vm = this.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
                 let sk = this.prefill_kv_stage[si].as_ref().unwrap().ptr as usize;
@@ -16674,9 +17053,30 @@ impl CudaMatvecCache {
             if !fused_post {
                 let km = this.attn_k_mirror[layer_idx].as_ref().unwrap().ptr;
                 let vm = this.attn_v_mirror[layer_idx].as_ref().unwrap().ptr;
-                // Whole-mirror f16 KV: scatter the post-RoPE f32 K/V into the f16 mirror
-                // (convert on store). Else the byte-identical f32 device→device scatter.
-                let scatter_ok = if this.kv_mirror_f16 {
+                // Q8_0 packed mirror: quantize+store the post-RoPE f32 K/V into the
+                // int8 mirror in ONE launch (codes + per-row f32 absmax scales).
+                // d_pos=null => contiguous rows from kv_len_base. The f16/f32 paths
+                // scatter K and V separately; the Q8 store takes both at once.
+                let scatter_ok = if this.kv_mirror_q8 {
+                    unsafe {
+                        kv_q8_store_rows(
+                            &this.stream,
+                            km as *mut c_void,
+                            vm as *mut c_void,
+                            pk,
+                            pv,
+                            n_new,
+                            n_kv_heads,
+                            head_dim,
+                            max_ctx,
+                            kv_len_base,
+                            std::ptr::null(),
+                        )
+                        .is_ok()
+                    }
+                } else if this.kv_mirror_f16 {
+                    // Whole-mirror f16 KV: scatter the post-RoPE f32 K/V into the f16 mirror
+                    // (convert on store). Else the byte-identical f32 device→device scatter.
                     unsafe {
                         kv_scatter_rows_f16(
                             &this.stream,
@@ -16877,7 +17277,32 @@ impl CudaMatvecCache {
             // TC kernel is lossy (fp16) but graded vs the CPU ref (attn:prefill_tc).
             let use_flash_tc = this.prefill_flash_tc && head_dim % 16 == 0;
             unsafe {
-                let flash_res = if use_flash_tc {
+                let flash_res = if this.kv_mirror_q8 {
+                    // Q8_0 mirror: the f16 TC kernel can't read the packed int8+scales
+                    // layout, so the kernel dequants the [0, kv_len) window into the f16
+                    // staging buffer (`prefill_kv_deq`, sized in the block's staging chain
+                    // above) and runs the TC kernel over it. An unsupported shape (rc == -2)
+                    // disarms act_quant itself and fails the layer -> caller falls back.
+                    let deq = this.prefill_kv_deq.as_ref().unwrap().ptr as *mut c_void;
+                    arm_act_quant(&this.stream);
+                    flash_attn_prefill_q8kv_tc(
+                        &this.stream,
+                        pq,
+                        km_ptr as *const c_void,
+                        vm_ptr as *const c_void,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        kv_len_base,
+                        n_new,
+                        window,
+                        softcap,
+                        deq,
+                        deq_bytes,
+                    )
+                } else if use_flash_tc {
                     // The o projection quantizes `pat` under its hold below: the GQA kernel
                     // writes that quantization as it stores the output (arm_act_quant).
                     arm_act_quant(&this.stream);
@@ -17389,7 +17814,7 @@ impl CudaMatvecCache {
             n_layers as u32,
             d_kv as u32,
             max_ctx as u32,
-            self.kv_mirror_f16 as u32,
+            self.kv_mirror_f16 as u32 | (self.kv_mirror_q8 as u32) << 1,
         );
         if self.attn_mirror_ctx != mctx {
             self.rebuild_attn_mirrors(mctx, n_layers);
@@ -17955,7 +18380,7 @@ impl CudaMatvecCache {
             n_layers as u32,
             d_kv as u32,
             max_ctx as u32,
-            self.kv_mirror_f16 as u32,
+            self.kv_mirror_f16 as u32 | (self.kv_mirror_q8 as u32) << 1,
         );
         if self.attn_mirror_ctx != mctx {
             self.rebuild_attn_mirrors(mctx, n_layers);
@@ -17983,7 +18408,7 @@ impl CudaMatvecCache {
         if layer_idx == 0 {
             let mir_total = 2u64
                 * n_layers as u64
-                * (d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }) as u64;
+                * (if self.kv_mirror_q8 { n_kv_heads * max_ctx * (head_dim + 4) } else { d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 } }) as u64;
             let need = mir_total + 512 * 1024 * 1024;
             if device_free_bytes(self.stream.device()).map_or(false, |f| f < need) {
                 self.stream.q8_0_repack_reset();
@@ -17999,7 +18424,14 @@ impl CudaMatvecCache {
             0
         };
         let norm_bytes = (no_bias + bias_floats) * 4;
-        let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
+        let mir_bytes = if self.kv_mirror_q8 {
+            // Q8_0 packs codes [n_kv_heads, max_ctx, head_dim] i8 + one f32 scale
+            // per (head, position): (head_dim + 4) bytes a row — the f16/f32
+            // per-element sizes below do not describe it.
+            n_kv_heads * max_ctx * (head_dim + 4)
+        } else {
+            d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }
+        };
         if !Self::ensure_scratch(&mut self.attn_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(&mut self.attn_norms, &self.stream, norm_bytes)
             || !Self::ensure_scratch(&mut self.attn_k_mirror[layer_idx], &self.stream, mir_bytes)
@@ -18487,7 +18919,7 @@ impl CudaMatvecCache {
             n_layers as u32,
             d_kv as u32,
             max_ctx as u32,
-            self.kv_mirror_f16 as u32,
+            self.kv_mirror_f16 as u32 | (self.kv_mirror_q8 as u32) << 1,
         );
         if self.attn_mirror_ctx != mctx {
             self.rebuild_attn_mirrors(mctx, n_layers);
@@ -18510,7 +18942,7 @@ impl CudaMatvecCache {
         if self.step_graph_exec.is_none() {
             let mir_total = 2u64
                 * n_layers as u64
-                * (d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }) as u64;
+                * (if self.kv_mirror_q8 { n_kv_heads * max_ctx * (head_dim + 4) } else { d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 } }) as u64;
             let need = mir_total + 512 * 1024 * 1024; // mirrors + capture/slab headroom
             if device_free_bytes(self.stream.device()).map_or(false, |f| f < need) {
                 self.stream.q8_0_repack_reset();
@@ -18528,7 +18960,14 @@ impl CudaMatvecCache {
         let act_bytes = (5 * d_model + 2 * d_q + 2 * d_kv + 3 * d_ff + MOE_SMALL) * 4;
         let bias_floats = if has_bias { d_q + 2 * d_kv } else { 0 };
         let norm_floats = 2 * d_model + 2 * head_dim + head_dim / 2 + bias_floats;
-        let mir_bytes = d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 };
+        let mir_bytes = if self.kv_mirror_q8 {
+            // Q8_0 packs codes [n_kv_heads, max_ctx, head_dim] i8 + one f32 scale
+            // per (head, position): (head_dim + 4) bytes a row — the f16/f32
+            // per-element sizes below do not describe it.
+            n_kv_heads * max_ctx * (head_dim + 4)
+        } else {
+            d_kv * max_ctx * if self.kv_mirror_f16 { 2 } else { 4 }
+        };
         if !Self::ensure_scratch(&mut self.attn_act, &self.stream, act_bytes)
             || !Self::ensure_scratch(
                 &mut self.attn_norms,
@@ -18699,8 +19138,17 @@ impl CudaMatvecCache {
             // pointers it reads (K_i, V_i interleaved). Both must keep a stable device
             // address for the life of the exec, like the mirrors the graph bakes. A
             // failed alloc/upload just captures without the node (per-layer drain).
+            // Q8_0-packed mirror: the gather node reads every layer's mirror row at
+            // ONE of two element widths (the kernel's f16 flag — f16 or f32); the
+            // packed layout (int8 codes + per-row f32 scales) matches neither and
+            // there is no Q8 gather kernel. So Q8 never captures the drain node:
+            // the host slabs simply don't receive the mirror rows — the same reason
+            // lazy_ok excludes Q8 (write-back would need a dequant). `elem` below
+            // stays the f16/f32 staging width; Q8 never reaches it (and the D2H
+            // drain at the exec tail is gated by the same flag).
             let elem = if self.kv_mirror_f16 { 2 } else { 4 };
             let use_gather = decode_kv_gather_enabled()
+                && !self.kv_mirror_q8
                 && Self::ensure_scratch(
                     &mut self.step_kv_stage,
                     &self.stream,
@@ -19434,7 +19882,28 @@ impl CudaMatvecCache {
         //    the chain capturable). Whole-mirror f16 KV: a single convert-scatter
         //    per K/V (n_new=1) into the f16 mirror; else the per-head f32 memcpy.
         //    The K scatter is skipped when it was folded into the K norm-rope above.
-        if self.kv_mirror_f16 {
+        if self.kv_mirror_q8 {
+            // Q8_0 mirror: one quantize+store launch writes K AND V into the packed
+            // int8+scales layout — the f16/f32 scatter twins don't describe it.
+            // d_pos=null (host pos), contiguous rows from `pos` (this token, n_new=1).
+            chain_ok = chain_ok
+                && unsafe {
+                    kv_q8_store_rows(
+                        &self.stream,
+                        km_base as *mut c_void,
+                        vm_base as *mut c_void,
+                        pk,
+                        pv,
+                        1,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        pos,
+                        std::ptr::null(),
+                    )
+                    .is_ok()
+                };
+        } else if self.kv_mirror_f16 {
             chain_ok = chain_ok
                 && (fuse_kscatter
                     || unsafe {
@@ -19478,7 +19947,27 @@ impl CudaMatvecCache {
         // 6. Flash decode over [0, pos+1) against the mirror → attn_out (device).
         chain_ok = chain_ok
             && unsafe {
-                if self.kv_mirror_f16 {
+                if self.kv_mirror_q8 {
+                    // Q8_0 mirror: int8 codes + per-row f32 scales ride through the
+                    // Q·K dot and the P·V weighting. d_pos is null here (host pos),
+                    // so kv_len is authoritative — pos+1, same as the f16/f32 twins.
+                    flash_attn_decode_q8kv(
+                        &self.stream,
+                        pq,
+                        km_base as *const std::ffi::c_void,
+                        vm_base as *const std::ffi::c_void,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        pos + 1,
+                        std::ptr::null(),
+                        window,
+                        softcap,
+                    )
+                    .is_ok()
+                } else if self.kv_mirror_f16 {
                     flash_attn_decode_f16kv(
                         &self.stream,
                         pq,
@@ -19998,7 +20487,31 @@ impl CudaMatvecCache {
         //    per the shared-mirror dtype (`km_base`/`vm_base` point at the mirror bytes).
         //    The K scatter is skipped when it was folded into the K norm-rope above.
         let kv_f16 = self.kv_mirror_f16;
-        if kv_f16 {
+        if self.kv_mirror_q8 {
+            // Q8_0 packed mirror: ONE quantize+store launch writes K AND V at the
+            // device position d_pos[0] (int8 codes + per-row f32 absmax scales). The
+            // f16/f32 scatter twins can't describe the packed layout and the f16 K/V
+            // scatters below are gated off for Q8, so this is the whole store. `base`
+            // is unused when d_pos is non-null — the kernel reads the column from it,
+            // keeping the captured node static for the capture-once step graph.
+            chain_ok = chain_ok
+                && unsafe {
+                    kv_q8_store_rows(
+                        &self.stream,
+                        km_base as *mut std::ffi::c_void,
+                        vm_base as *mut std::ffi::c_void,
+                        pk,
+                        pv,
+                        1,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        0,
+                        d_pos,
+                    )
+                    .is_ok()
+                };
+        } else if kv_f16 {
             chain_ok = chain_ok
                 && (fuse_kscatter
                     || fuse_rope_post
@@ -20058,7 +20571,32 @@ impl CudaMatvecCache {
                 };
         }
         // 6. Flash decode over [0, d_pos[0]+1) against the mirror → attn_out.
-        if kv_f16 {
+        if self.kv_mirror_q8 {
+            // Q8_0 mirror: int8 codes + per-row f32 scales ride through the Q·K dot
+            // and the P·V weighting — no f16/f32 mirror reinterpretation. d_pos is
+            // non-null here, so the kernel takes kv_len from d_pos[0]+1 (the
+            // pos-independent grid keeps the captured node static); the host kv_len
+            // param is only the upper bound it overrides, hence max_ctx.
+            chain_ok = chain_ok
+                && unsafe {
+                    flash_attn_decode_q8kv(
+                        &self.stream,
+                        pq,
+                        km_base as *const std::ffi::c_void,
+                        vm_base as *const std::ffi::c_void,
+                        pat,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        max_ctx,
+                        max_ctx,
+                        d_pos,
+                        window,
+                        softcap,
+                    )
+                    .is_ok()
+                };
+        } else if kv_f16 {
             chain_ok = chain_ok
                 && unsafe {
                     flash_attn_decode_f16_dpos(
@@ -21687,7 +22225,7 @@ impl CudaMatvecCache {
             n_layers as u32,
             d_kv as u32,
             max_ctx as u32,
-            self.kv_mirror_f16 as u32,
+            self.kv_mirror_f16 as u32 | (self.kv_mirror_q8 as u32) << 1,
         );
         if self.attn_mirror_ctx != mctx {
             self.rebuild_attn_mirrors(mctx, n_layers);

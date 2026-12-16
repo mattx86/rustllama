@@ -12282,6 +12282,49 @@ fn kv_mirror_f16_for(head_dim: usize) -> bool {
     kv_mirror_f16_enabled() && head_dim % 16 == 0 && prefill_flash_tc_enabled()
 }
 
+/// Whether the shared attention KV mirror is stored Q8_0-packed — int8 codes +
+/// per-row f32 absmax scales (bytes/mirror = n_kv_heads * max_ctx * (head_dim + 4))
+/// — instead of f16/f32. Cuts the KV bytes BOTH readers stream to about a quarter
+/// of the f32 mirror (the decode Q8 flash and the prefill dequant→f16-TC flash),
+/// the same win shape as the f16 mirror but lossier. Gated on the correctness
+/// verdict (Q8 KV is lossy → graded within a Q8 tolerance by `doctor --cuda-parity
+/// attn:kv_mirror_q8`) AND the perf verdict (banked by the tune harness where the
+/// Q8 mirror measured FASTER on this box — the HW-adaptive lesson: a win must be
+/// measured per box, not assumed). Fail-closed: unmeasured ⇒ off (f16/f32 as
+/// before). `RUSTLLAMA_KV_MIRROR_Q8=1` force-enables (the on-pod A/B lever),
+/// `=0` disables.
+pub fn kv_mirror_q8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // Correctness AND perf verdict. The perf one (`attn:kv_mirror_q8_faster`) is
+        // banked by `tune --kv-mirror-q8` only where the Q8 decode A/B wins ⇒ default
+        // OFF until that stage measures a win. The correctness probe alone is NOT enough:
+        // the Q8 decode flash dequantizes per K/V read, so at a short (L2-resident) mirror
+        // it is compute-bound and ~7x slower than f16 — gating on speed keeps it off there.
+        verdict_gate_all(
+            "RUSTLLAMA_KV_MIRROR_Q8",
+            &[
+                "attn:kv_mirror_q8",
+                rustllama_tuner::VERDICT_ATTN_KV_MIRROR_Q8_FASTER,
+            ],
+        )
+    })
+}
+
+/// The effective per-model decision for storing the shared attention KV mirror as
+/// Q8_0-packed, folding in the two hard preconditions the f16 mirror also needs:
+/// head_dim 16-aligned (the TC dequant staging's requirement) AND the TC prefill
+/// path on (the mirror is shared prefill↔decode, and the Q8 prefill reader is the
+/// dequant→f16 TC kernel — the scalar prefill has no Q8 reader). Called at EVERY
+/// attention-block cache-lock site so the shared mirror's dtype is identical for
+/// prefill and decode. Stable per model (both inner gates are process-global /
+/// dim-fixed), so no flag flip mid-request that would realloc the mirror.
+/// Mutually exclusive with f16 (one mirror buffer, one dtype): the kernels-cuda
+/// setters enforce it — pushing q8 AFTER f16 makes Q8 win where both are banked.
+pub fn kv_mirror_q8_active(head_dim: usize) -> bool {
+    kv_mirror_q8_enabled() && head_dim % 16 == 0 && prefill_flash_tc_enabled()
+}
+
 /// Available physical RAM in bytes (`u64::MAX` when it cannot be queried) — the
 /// public face of `avail_phys_bytes` for sizing code outside this crate.
 pub fn available_ram_bytes() -> u64 {
@@ -12643,6 +12686,10 @@ pub fn try_decode_attn_block_cuda_f32(
     // Whole-mirror f16 KV: set BEFORE the seed (the seed allocs + fills the mirror
     // at this dtype). Shared with the prefill/graph paths via the same helper.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Q8_0 mirror (int8 codes + per-row f32 scales): pushed AFTER f16 so the
+    // kernels-cuda setters' mutual exclusion resolves to Q8 where both verdicts
+    // are banked — the q8 setter clears f16 and vice versa: one mirror, one dtype.
+    g.set_kv_mirror_q8(kv_mirror_q8_active(head_dim));
     cuda_sync_attn_kv(&mut g);
     g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
     // SAFETY: weight byte-slices outlive the call; host buffers are sized to the
@@ -12853,6 +12900,10 @@ pub fn try_prefill_attn_block_cuda_f32(
     // Whole-mirror f16 KV: store the shared mirror as f16 (prefill writes it, both
     // prefill-TC and decode read it). Gated to 16-aligned head_dim + TC prefill.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Q8_0 mirror (int8 codes + per-row f32 scales): pushed AFTER f16 so the
+    // kernels-cuda setters' mutual exclusion resolves to Q8 where both verdicts
+    // are banked — the q8 setter clears f16 and vice versa: one mirror, one dtype.
+    g.set_kv_mirror_q8(kv_mirror_q8_active(head_dim));
     cuda_sync_attn_kv(&mut g);
     // This GPU's mirrors are numbered within its pipeline stage, as decode numbers them.
     let (mirror_idx, mirror_layers) = pipeline_stage_local(layer_idx, n_layers, device);
@@ -13050,6 +13101,10 @@ pub fn try_decode_attn_block_cuda_graph_f32(
     // Whole-mirror f16 KV: set BEFORE the seed (same shared-mirror dtype as the
     // eager/prefill paths); the captured graph then reads/writes an f16 mirror.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Q8_0 mirror (int8 codes + per-row f32 scales): pushed AFTER f16 so the
+    // kernels-cuda setters' mutual exclusion resolves to Q8 where both verdicts
+    // are banked — the q8 setter clears f16 and vice versa: one mirror, one dtype.
+    g.set_kv_mirror_q8(kv_mirror_q8_active(head_dim));
     cuda_sync_attn_kv(&mut g);
     g.bind_attn_kv(layer_idx, k_cache.as_ptr() as usize);
     // Per-system Q4_K MMVQ rows choice (matvec:q4_k_rows4, LOSSLESS): push the process-
@@ -13591,6 +13646,10 @@ pub fn try_decode_step_cuda_graph_f32(
     // Whole-mirror f16 KV: same shared-mirror dtype as the other block paths (the
     // step graph seeds + writes + reads the mirror through `issue_layer_chain`).
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Q8_0 mirror (int8 codes + per-row f32 scales): pushed AFTER f16 so the
+    // kernels-cuda setters' mutual exclusion resolves to Q8 where both verdicts
+    // are banked — the q8 setter clears f16 and vice versa: one mirror, one dtype.
+    g.set_kv_mirror_q8(kv_mirror_q8_active(head_dim));
     if KV_MIRROR_REBUILD_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
         // Tuner probe: treat the host cache as replaced, so every layer's mirror is
         // re-seeded from it below.
@@ -13695,6 +13754,10 @@ pub fn try_prefill_step_cuda_graph_f32(
     // f32-mirror only) and the eager prefill block — which handles f16 — runs, so
     // the mirror dtype never mismatches what decode expects.
     g.set_kv_mirror_f16(kv_mirror_f16_active(head_dim));
+    // Q8_0 mirror (int8 codes + per-row f32 scales): pushed AFTER f16 so the
+    // kernels-cuda setters' mutual exclusion resolves to Q8 where both verdicts
+    // are banked — the q8 setter clears f16 and vice versa: one mirror, one dtype.
+    g.set_kv_mirror_q8(kv_mirror_q8_active(head_dim));
     cuda_sync_attn_kv(&mut g);
     for (i, kc) in k_caches.iter().enumerate() {
         g.bind_attn_kv(i, kc.addr());

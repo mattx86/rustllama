@@ -20959,6 +20959,140 @@ extern "C" int rsl_cuda_qk_norm_rope_f32(rsl_cuda_stream *s, float *buf,
     return rsl_cuda_check("rsl_cuda_qk_norm_rope_f32");
 }
 
+// ===========================================================================
+// Q8_0 K/V MIRROR (an explicit kv_dtype = "q8_0"; RUSTLLAMA_KV_MIRROR_PACKED). A layer's
+// K (or V) mirror is ONE device buffer laid out exactly as the host Q8_0 slab: the codes
+// `[n_kv_heads, max_ctx, head_dim]` int8, then one f32 scale per row `[n_kv_heads,
+// max_ctx]` — so the lazy host write-back and a re-seed are byte copies, and a mirror
+// rebuilt from the host holds the same bits. A row is quantized as the host quantizer
+// (rustllama_kernels_cpu::kv_pack::quantize_row_q8_0) does it: scale = max|x| / 127,
+// code = round(x / scale) half away from zero, clamped; an all-zero row scale 1, codes 0.
+// IEEE division and an unfused multiply, so the codes and scale are the host's bits.
+// The scales sit after every head's codes: one pointer per mirror, as the f16 / f32
+// mirrors, wherever the step graph and the blocks pass a mirror base.
+__device__ __forceinline__ const float *rsl_q8_scales(const void *mirror, int n_kv_heads,
+                                                      int max_ctx, int head_dim) {
+    return reinterpret_cast<const float *>(reinterpret_cast<const int8_t *>(mirror) +
+                                           (size_t)n_kv_heads * max_ctx * head_dim);
+}
+// One value's code under `inv` (NaN to 0, as the host's float-to-int cast).
+__device__ __forceinline__ int rsl_q8_code(float x, float inv) {
+    const float r = roundf(__fmul_rn(x, inv));
+    return r != r ? 0 : (int)fminf(fmaxf(r, -128.f), 127.f);
+}
+// The scale of a row whose largest magnitude is `amax` (warp-reduced), and its inverse.
+__device__ __forceinline__ float rsl_q8_scale(float amax, float *inv) {
+    if (amax == 0.f) {
+        *inv = 0.f; // every value is 0: codes 0
+        return 1.f;
+    }
+    const float sc = __fdiv_rn(amax, 127.f);
+    *inv = __fdiv_rn(1.f, sc);
+    return sc;
+}
+// Four values a lane (a 128-wide row over a warp, lane l holding elements 4l..4l+3):
+// the row's codes as one packed word a lane and its scale (every lane).
+__device__ __forceinline__ unsigned rsl_q8_quant4(float4 v, float *scale) {
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    float inv;
+    *scale = rsl_q8_scale(m, &inv);
+    return (unsigned)(rsl_q8_code(v.x, inv) & 0xff) |
+           ((unsigned)(rsl_q8_code(v.y, inv) & 0xff) << 8) |
+           ((unsigned)(rsl_q8_code(v.z, inv) & 0xff) << 16) |
+           ((unsigned)(rsl_q8_code(v.w, inv) & 0xff) << 24);
+}
+// One f32 row of `head_dim` (32 | head_dim, <= 256) into mirror row (h, pos) by ONE warp:
+// lane l quantizes elements [l E, l E + E), E = head_dim / 32 (2 / 4 / 8).
+__device__ __forceinline__ void rsl_q8_store_row(const float *src, int head_dim, void *mirror,
+                                                 int n_kv_heads, int max_ctx, int h, int pos,
+                                                 int lane) {
+    const int E = head_dim >> 5;
+    float x[8];
+    float m = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        if (i < E) {
+            x[i] = src[lane * E + i];
+            m = fmaxf(m, fabsf(x[i]));
+        }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    float inv;
+    const float sc = rsl_q8_scale(m, &inv);
+    int8_t *row = reinterpret_cast<int8_t *>(mirror) + ((size_t)h * max_ctx + pos) * head_dim;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        if (i < E) row[lane * E + i] = (int8_t)rsl_q8_code(x[i], inv);
+    if (lane == 0)
+        const_cast<float *>(rsl_q8_scales(mirror, n_kv_heads, max_ctx,
+                                          head_dim))[(size_t)h * max_ctx + pos] = sc;
+}
+
+// `n_rows` K and V rows (`[n_rows][n_kv_heads * head_dim]` f32 each) into the Q8_0 mirrors
+// at positions base + r — or d_pos[0] where d_pos is set (one decode row) — a warp a
+// (row, head, K | V). The prefill block's scatter where the fused post step has no form
+// (head_dim 64 / 256), and the decode step's where its q8 post kernel does not run.
+__global__ void kv_q8_store_rows_kernel(void *km, void *vm, const float *k, const float *v,
+                                        int n_rows, int n_kv_heads, int head_dim, int max_ctx,
+                                        int base, const int *d_pos) {
+    const long w = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const long per = (long)n_rows * n_kv_heads;
+    if (w >= 2 * per) return;
+    const bool is_v = w >= per;
+    const long r = is_v ? w - per : w;
+    const int row = (int)(r / n_kv_heads), h = (int)(r - (long)row * n_kv_heads);
+    const int pos = d_pos ? d_pos[0] : base + row;
+    rsl_q8_store_row((is_v ? v : k) + ((size_t)row * n_kv_heads + h) * head_dim, head_dim,
+                     is_v ? vm : km, n_kv_heads, max_ctx, h, pos, threadIdx.x & 31);
+}
+
+extern "C" int rsl_cuda_kv_q8_store_rows(rsl_cuda_stream *s, void *km, void *vm,
+                                         const float *k, const float *v, int n_rows,
+                                         int n_kv_heads, int head_dim, int max_ctx, int base,
+                                         const int *d_pos) {
+    if (!s || !km || !vm || !k || !v || n_rows <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+        head_dim % 32 != 0 || head_dim > 256 || max_ctx <= 0)
+        return -1;
+    if (!d_pos && (base < 0 || base + n_rows > max_ctx)) return -1;
+    cudaSetDevice(s->device);
+    const long warps = 2L * n_rows * n_kv_heads;
+    kv_q8_store_rows_kernel<<<(unsigned)((warps + 7) / 8), 256, 0, s->stream>>>(
+        km, vm, k, v, n_rows, n_kv_heads, head_dim, max_ctx, base, d_pos);
+    return rsl_cuda_check("rsl_cuda_kv_q8_store_rows");
+}
+
+// Rows [0, kv_len) of both Q8_0 mirrors as f16 (`dst`: K `[n_kv_heads, kv_len, head_dim]`,
+// then V the same), each value half(code * scale) — what the prefill attention reads. A
+// thread takes eight codes (one 8-byte load, one 16-byte store).
+__global__ void kv_q8_dequant_f16_kernel(__half *dst, const void *km, const void *vm,
+                                         int n_kv_heads, int head_dim, int max_ctx, int kv_len) {
+    const int g8 = head_dim >> 3;
+    const long per = (long)n_kv_heads * kv_len * g8;
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * per) return;
+    const bool is_v = i >= per;
+    const long r = is_v ? i - per : i;
+    const int e8 = (int)(r % g8);
+    const long ht = r / g8;
+    const int t = (int)(ht % kv_len), h = (int)(ht / kv_len);
+    const void *m = is_v ? vm : km;
+    const size_t row = (size_t)h * max_ctx + t;
+    const uint2 c = *reinterpret_cast<const uint2 *>(reinterpret_cast<const int8_t *>(m) +
+                                                     row * head_dim + e8 * 8);
+    const float sc = rsl_q8_scales(m, n_kv_heads, max_ctx, head_dim)[row];
+    alignas(16) __half o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned w = j < 4 ? c.x : c.y;
+        const int code = (int)(w << (24 - 8 * (j & 3))) >> 24;
+        o[j] = __float2half_rn(__fmul_rn((float)code, sc));
+    }
+    *reinterpret_cast<uint4 *>(dst + (is_v ? per * 8 : 0) + ((size_t)h * kv_len + t) * head_dim +
+                               e8 * 8) = *reinterpret_cast<const uint4 *>(o);
+}
+
 // Device-pos twin of qk_norm_rope_f32_kernel for the capture-once whole-decode-step
 // graph: base_pos from d_pos[0] (n_rows == 1, one decode token). Identical body/order
 // ⇒ bit-exact to qk_norm_rope_f32 at base_pos == d_pos[0], n_rows == 1, hence to the
@@ -21131,6 +21265,68 @@ extern "C" int rsl_cuda_qk_norm_rope_f32_dpos(rsl_cuda_stream *s, float *buf,
     qk_norm_rope_f32_dpos_kernel<<<n_heads, 256, 0, s->stream>>>(
         buf, w, inv_freq, n_heads, head_dim, d_pos, eps, (__half *)kmirror, max_ctx, il);
     return rsl_cuda_check("rsl_cuda_qk_norm_rope_f32_dpos");
+}
+
+// The decode step's q/k/v post step over Q8_0 mirrors in ONE launch: blocks [0, n_heads)
+// the q heads, the next n_kv_heads the k heads — each norm + RoPE as
+// qkv_norm_rope_scatter_dpos_kernel (`qw` / `kw` null: RoPE alone, as
+// qkv_rope_scatter_dpos_kernel), the same values — then each k row quantized into the K
+// mirror at d_pos[0] by the block's first warp once the row is final; the last n_kv_heads
+// blocks quantize the v rows. 256 threads: the norm's block reduction is qk_head_norm's.
+__global__ void qkv_post_q8_dpos_kernel(float *q, float *k, const float *v, const float *qw,
+                                        const float *kw, const float *inv_freq, int n_heads,
+                                        int n_kv_heads, int head_dim, const int *d_pos,
+                                        float eps, void *kmirror, void *vmirror, int max_ctx,
+                                        int il) {
+    const int b = blockIdx.x;
+    const int pos = d_pos[0];
+    const int half = head_dim / 2;
+    if (b < n_heads + n_kv_heads) {
+        const bool is_k = b >= n_heads;
+        const int head = is_k ? b - n_heads : b;
+        float *rowp = (is_k ? k : q) + (size_t)head * head_dim;
+        const float *w = is_k ? kw : qw;
+        if (w) {
+            qk_norm_rope_dpos_head(rowp, w, inv_freq, head, head_dim, d_pos, eps, nullptr,
+                                   max_ctx, il);
+        } else {
+            for (int j = threadIdx.x; j < half; j += blockDim.x) {
+                float angle = (float)pos * inv_freq[j];
+                float c = cosf(angle), si = sinf(angle);
+                const int lo = rsl_rope_lo(j, il), hi = rsl_rope_hi(j, half, il);
+                float x0 = rowp[lo];
+                float x1 = rowp[hi];
+                rowp[lo] = x0 * c - x1 * si;
+                rowp[hi] = x0 * si + x1 * c;
+            }
+        }
+        if (!is_k) return;
+        __syncthreads(); // the whole rotated row before it is quantized
+        if (threadIdx.x < 32)
+            rsl_q8_store_row(rowp, head_dim, kmirror, n_kv_heads, max_ctx, head, pos,
+                             threadIdx.x);
+        return;
+    }
+    const int hv = b - n_heads - n_kv_heads;
+    if (hv >= n_kv_heads || threadIdx.x >= 32) return;
+    rsl_q8_store_row(v + (size_t)hv * head_dim, head_dim, vmirror, n_kv_heads, max_ctx, hv, pos,
+                     threadIdx.x);
+}
+
+extern "C" int rsl_cuda_qkv_post_q8_dpos(rsl_cuda_stream *s, float *q, float *k, const float *v,
+                                         const float *qw, const float *kw,
+                                         const float *inv_freq, int n_heads, int n_kv_heads,
+                                         int head_dim, const int *d_pos, float eps,
+                                         void *kmirror, void *vmirror, int max_ctx, int il) {
+    if (!s || !q || !k || !v || !inv_freq || !d_pos || !kmirror || !vmirror || n_heads <= 0 ||
+        n_kv_heads <= 0 || head_dim <= 0 || head_dim % 32 != 0 || head_dim > 256 ||
+        max_ctx <= 0)
+        return -1;
+    cudaSetDevice(s->device);
+    qkv_post_q8_dpos_kernel<<<n_heads + 2 * n_kv_heads, 256, 0, s->stream>>>(
+        q, k, v, qw, kw, inv_freq, n_heads, n_kv_heads, head_dim, d_pos, eps, kmirror, vmirror,
+        max_ctx, il);
+    return rsl_cuda_check("rsl_cuda_qkv_post_q8_dpos");
 }
 
 // Gather column d_pos[0] of `n_bufs` head-major KV mirrors ([n_kv_heads, max_ctx,
@@ -21424,7 +21620,18 @@ __global__ void qkv_post_w128_kernel(const RslQkvKs kp, float *__restrict__ q, c
         return;
     }
     const size_t mo = ((size_t)h * max_ctx + base_pos + row) * 128 + lane * 4;
-    rsl_store4_kv(kind == 1 ? km : vm, mf16, mo, val);
+    if (mf16 == 2) {
+        // Q8_0 mirror (see rsl_q8_store_row): the warp's row as codes + one scale.
+        void *m = kind == 1 ? km : vm;
+        float sc;
+        const unsigned c = rsl_q8_quant4(val, &sc);
+        *reinterpret_cast<unsigned *>(reinterpret_cast<int8_t *>(m) + mo) = c;
+        if (lane == 0)
+            const_cast<float *>(rsl_q8_scales(m, n_kv_heads, max_ctx,
+                                              128))[(size_t)h * max_ctx + base_pos + row] = sc;
+    } else {
+        rsl_store4_kv(kind == 1 ? km : vm, mf16, mo, val);
+    }
     void *st = kind == 1 ? ks : vs;
     if (st) rsl_store4_kv(st, sf16, ((size_t)h * n_new + row) * 128 + lane * 4, val);
 }
@@ -21432,7 +21639,8 @@ __global__ void qkv_post_w128_kernel(const RslQkvKs kp, float *__restrict__ q, c
 // The fused post-q/k/v step above. 1 (nothing launched) where it does not apply — head_dim
 // other than 128, a buffer not 16-byte aligned, or RUSTLLAMA_PREFILL_QKV_POST=0 — and the
 // caller runs the separate kernels (biases included). `ks`/`vs` may be null (no host
-// staging), as may each bias. Takes every pending q / k / v K-split hand-off
+// staging), as may each bias. `mf16` is the mirror's element type: 0 f32, 1 f16, 2 Q8_0
+// (codes + a scale a row, rsl_q8_store_row's layout). Takes every pending q / k / v K-split hand-off
 // (rsl_cuda_gemm_defer_qkv): the ones for q / k / v are summed in the kernel, any other —
 // and all of them where nothing is launched — reduced into their outputs first.
 extern "C" int rsl_cuda_qkv_post_f32(rsl_cuda_stream *s, float *q, const float *k,
@@ -23340,9 +23548,15 @@ extern "C" int rsl_cuda_flash_attn_decode_splitfused_gqa_f32(
 // mirror). A lane's 4 contiguous dims are one 16-byte (f32) or 8-byte (f16) load. The
 // depth-2 prefetch registers hold the RAW word (RslKV4<KT>::raw_t) and convert at USE —
 // converting at load time would stall on the load right there and defeat the prefetch.
+//
+// int8_t is the Q8_0 mirror (rsl_q8_store_row): four codes a 4-byte load, converted to
+// floats; `kScaled` marks a type whose rows carry a per-row scale after the codes
+// (rsl_q8_scales), which the bodies load beside each position's words and apply to the
+// dot (K) and to the probability (V) — the attention over the dequantized rows.
 template <typename KT> struct RslKV4;
 template <> struct RslKV4<float> {
     using raw_t = float4;
+    static constexpr bool kScaled = false;
     __device__ static __forceinline__ raw_t load(const float *p) {
         return *reinterpret_cast<const float4 *>(p);
     }
@@ -23350,6 +23564,7 @@ template <> struct RslKV4<float> {
 };
 template <> struct RslKV4<__half> {
     using raw_t = uint2; // 4 halves, little-endian: .x = h0|h1, .y = h2|h3
+    static constexpr bool kScaled = false;
     __device__ static __forceinline__ raw_t load(const __half *p) {
         return *reinterpret_cast<const uint2 *>(p);
     }
@@ -23359,6 +23574,26 @@ template <> struct RslKV4<__half> {
         return make_float4(a.x, a.y, b.x, b.y);
     }
 };
+template <> struct RslKV4<int8_t> {
+    using raw_t = unsigned; // 4 codes, little-endian
+    static constexpr bool kScaled = true;
+    __device__ static __forceinline__ raw_t load(const int8_t *p) {
+        return *reinterpret_cast<const unsigned *>(p);
+    }
+    __device__ static __forceinline__ float4 cvt(const raw_t &r) {
+        return make_float4((float)((int)(r << 24) >> 24), (float)((int)(r << 16) >> 24),
+                           (float)((int)(r << 8) >> 24), (float)((int)r >> 24));
+    }
+};
+// A row's scale (1 for an unscaled type, which never reads `sc`).
+template <typename KT>
+__device__ __forceinline__ float rsl_kv_row_scale(const float *sc, size_t row) {
+    if constexpr (RslKV4<KT>::kScaled) return sc[row];
+    else return 1.f;
+}
+__device__ __forceinline__ float4 rsl_f4_mul(float4 a, float s) {
+    return make_float4(a.x * s, a.y * s, a.z * s, a.w * s);
+}
 
 template <int VC, typename KT>
 __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
@@ -23375,6 +23610,9 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
     if (hh >= n_heads || sp >= n_splits) return;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int kv_h = hh / n_gqa;
+    // Q8_0 mirror: each row's scale (after every kv head's codes).
+    const float *ksc = KV::kScaled ? rsl_q8_scales(k, n_heads / n_gqa, max_ctx, head_dim) : nullptr;
+    const float *vsc = KV::kScaled ? rsl_q8_scales(v, n_heads / n_gqa, max_ctx, head_dim) : nullptr;
     float4 qreg[VC], accf[VC];
 #pragma unroll
     for (int c = 0; c < VC; ++c) {
@@ -23391,6 +23629,7 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
     if (t0 < t_start) t0 += ((t_start - t0 + W - 1) / W) * W;
     // Depth-2 register prefetch over t = t0, t0+W, ... < c1 (raw words; see RslKV4).
     typename KV::raw_t kb[2][VC], vb[2][VC];
+    float ksb[2] = {1.f, 1.f}, vsb[2] = {1.f, 1.f};
     int nload = t0;
 #pragma unroll
     for (int s2 = 0; s2 < 2; ++s2) {
@@ -23401,6 +23640,8 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
                 kb[s2][c] = KV::load(k + kv_off + 128 * c + 4 * lane);
                 vb[s2][c] = KV::load(v + kv_off + 128 * c + 4 * lane);
             }
+            ksb[s2] = rsl_kv_row_scale<KT>(ksc, (size_t)kv_h * max_ctx + nload);
+            vsb[s2] = rsl_kv_row_scale<KT>(vsc, (size_t)kv_h * max_ctx + nload);
             nload += W;
         }
     }
@@ -23419,18 +23660,20 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
         for (int off = 16; off > 0; off >>= 1)
             partial += __shfl_down_sync(0xffffffffu, partial, off);
         float s_dot = __shfl_sync(0xffffffffu, partial, 0) * scale;
+        if constexpr (KV::kScaled) s_dot *= ksb[sl];
         if (softcap > 0.f) s_dot = softcap * tanhf(s_dot / softcap);
         float m_new = fmaxf(m, s_dot);
         float rescale = isfinite(m) ? expf(m - m_new) : 0.f;
         float p = expf(s_dot - m_new);
         l = l * rescale + p;
+        const float pv = KV::kScaled ? p * vsb[sl] : p; // the V row's scale on its weight
 #pragma unroll
         for (int c = 0; c < VC; ++c) {
             const float4 vf = KV::cvt(vb[sl][c]);
-            accf[c].x = accf[c].x * rescale + p * vf.x;
-            accf[c].y = accf[c].y * rescale + p * vf.y;
-            accf[c].z = accf[c].z * rescale + p * vf.z;
-            accf[c].w = accf[c].w * rescale + p * vf.w;
+            accf[c].x = accf[c].x * rescale + pv * vf.x;
+            accf[c].y = accf[c].y * rescale + pv * vf.y;
+            accf[c].z = accf[c].z * rescale + pv * vf.z;
+            accf[c].w = accf[c].w * rescale + pv * vf.w;
         }
         m = m_new;
         if (nload < c1) {
@@ -23440,6 +23683,8 @@ __device__ __forceinline__ void flash_decode_splitfused_pipe4_body(
                 kb[sl][c] = KV::load(k + kv_off + 128 * c + 4 * lane);
                 vb[sl][c] = KV::load(v + kv_off + 128 * c + 4 * lane);
             }
+            ksb[sl] = rsl_kv_row_scale<KT>(ksc, (size_t)kv_h * max_ctx + nload);
+            vsb[sl] = rsl_kv_row_scale<KT>(vsc, (size_t)kv_h * max_ctx + nload);
             nload += W;
         }
     }
@@ -23536,25 +23781,26 @@ __global__ void flash_attn_decode_splitfused_pipe4_f32_dpos_kernel(
 // kernels: grid = n_heads (32 blocks on a 48-SM part), each warp walking ~kv_len/8
 // positions serially with 2-byte loads → 304 us/layer at kv 2048 (~4.5% of DRAM BW,
 // 56% of decode). Same split-KV + float4-lane + depth-2 prefetch body as f32.
-template <int VC>
+// (KT int8_t: the Q8_0 mirror's twins.)
+template <int VC, typename KT = __half>
 __global__ void flash_attn_decode_splitfused_pipe4_f16_kernel(
-    const float *q, const __half *k, const __half *v, float *partials, int *counter,
+    const float *q, const KT *k, const KT *v, float *partials, int *counter,
     float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, int kv_len,
     int n_splits, float scale, int window, float softcap) {
-    flash_decode_splitfused_pipe4_body<VC, __half>(q, k, v, partials, counter, out,
-                                                   n_heads, n_gqa, head_dim, max_ctx,
-                                                   kv_len, n_splits, scale, window, softcap);
+    flash_decode_splitfused_pipe4_body<VC, KT>(q, k, v, partials, counter, out,
+                                               n_heads, n_gqa, head_dim, max_ctx,
+                                               kv_len, n_splits, scale, window, softcap);
 }
 
-template <int VC>
+template <int VC, typename KT = __half>
 __global__ void flash_attn_decode_splitfused_pipe4_f16_dpos_kernel(
-    const float *q, const __half *k, const __half *v, float *partials, int *counter,
+    const float *q, const KT *k, const KT *v, float *partials, int *counter,
     float *out, int n_heads, int n_gqa, int head_dim, int max_ctx, const int *d_pos,
     int n_splits, float scale, int window, float softcap) {
-    flash_decode_splitfused_pipe4_body<VC, __half>(q, k, v, partials, counter, out,
-                                                   n_heads, n_gqa, head_dim, max_ctx,
-                                                   d_pos[0] + 1, n_splits, scale, window,
-                                                   softcap);
+    flash_decode_splitfused_pipe4_body<VC, KT>(q, k, v, partials, counter, out,
+                                               n_heads, n_gqa, head_dim, max_ctx,
+                                               d_pos[0] + 1, n_splits, scale, window,
+                                               softcap);
 }
 
 // ===========================================================================
@@ -23812,12 +24058,14 @@ template <int NG> struct RslDecTile {
 
 // One warp step over TP positions starting at pos0 (< c1); positions >= c1 were loaded
 // from row c1 - 1 (finite) and are masked to probability 0.
+// (A scaled type — the Q8_0 mirror — carries each position's K / V row scale in ks / vs.)
 template <int VC, int NG, typename KV>
 __device__ __forceinline__ void rsl_dec_tile_step(
     const typename KV::raw_t (&kt)[RslDecTile<NG>::TP][VC],
-    const typename KV::raw_t (&vt)[RslDecTile<NG>::TP][VC], const float4 (&qreg)[NG][VC],
-    float4 (&acc)[NG][VC], float &m_mine, float &l_mine, int pos0, int c1, float scale,
-    float softcap, int lane) {
+    const typename KV::raw_t (&vt)[RslDecTile<NG>::TP][VC],
+    const float (&ks)[RslDecTile<NG>::TP], const float (&vs)[RslDecTile<NG>::TP],
+    const float4 (&qreg)[NG][VC], float4 (&acc)[NG][VC], float &m_mine, float &l_mine, int pos0,
+    int c1, float scale, float softcap, int lane) {
     using T = RslDecTile<NG>;
     constexpr int TP = T::TP, NV = T::NV, SH = T::SH;
     float part[NV];
@@ -23825,7 +24073,10 @@ __device__ __forceinline__ void rsl_dec_tile_step(
     for (int t = 0; t < TP; ++t) {
         float4 kf[VC];
 #pragma unroll
-        for (int c = 0; c < VC; ++c) kf[c] = KV::cvt(kt[t][c]);
+        for (int c = 0; c < VC; ++c) {
+            kf[c] = KV::cvt(kt[t][c]);
+            if constexpr (KV::kScaled) kf[c] = rsl_f4_mul(kf[c], ks[t]);
+        }
 #pragma unroll
         for (int g = 0; g < NG; ++g) {
             float d = 0.f;
@@ -23863,7 +24114,10 @@ __device__ __forceinline__ void rsl_dec_tile_step(
     for (int c = 0; c < VC; ++c) {
         float4 vf[TP];
 #pragma unroll
-        for (int t = 0; t < TP; ++t) vf[t] = KV::cvt(vt[t][c]);
+        for (int t = 0; t < TP; ++t) {
+            vf[t] = KV::cvt(vt[t][c]);
+            if constexpr (KV::kScaled) vf[t] = rsl_f4_mul(vf[t], vs[t]);
+        }
 #pragma unroll
         for (int g = 0; g < NG; ++g) {
             float4 a = acc[g][c];
@@ -23953,11 +24207,18 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
         }
     float m_mine = -INFINITY, l_mine = 0.f;
     typename KV::raw_t kb[2][TP][VA], vb[2][TP][VA];
+    float ksb[2][TP], vsb[2][TP]; // a scaled type's row scales (else unread)
     const int ll = VC ? lane : (lane & 15);
     const KT *kh = k + (size_t)kv_h * max_ctx * head_dim + 4 * ll;
     const KT *vh = v + (size_t)kv_h * max_ctx * head_dim + 4 * ll;
+    const float *ksh = KV::kScaled
+                           ? rsl_q8_scales(k, n_kv_heads, max_ctx, head_dim) + (size_t)kv_h * max_ctx
+                           : nullptr;
+    const float *vsh = KV::kScaled
+                           ? rsl_q8_scales(v, n_kv_heads, max_ctx, head_dim) + (size_t)kv_h * max_ctx
+                           : nullptr;
     auto load = [&](typename KV::raw_t (&kd)[TP][VA], typename KV::raw_t (&vd)[TP][VA],
-                    int tile) {
+                    float (&kds)[TP], float (&vds)[TP], int tile) {
 #pragma unroll
         for (int t = 0; t < TP; ++t) {
             const int pos = min(c0 + tile * TP + t, c1 - 1);
@@ -23966,18 +24227,20 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
                 kd[t][c] = KV::load(kh + (size_t)pos * head_dim + 128 * c);
                 vd[t][c] = KV::load(vh + (size_t)pos * head_dim + 128 * c);
             }
+            kds[t] = rsl_kv_row_scale<KT>(ksh, pos);
+            vds[t] = rsl_kv_row_scale<KT>(vsh, pos);
         }
     };
-    if (warp < n_tiles) load(kb[0], vb[0], warp);
-    if (warp + W < n_tiles) load(kb[1], vb[1], warp + W);
+    if (warp < n_tiles) load(kb[0], vb[0], ksb[0], vsb[0], warp);
+    if (warp + W < n_tiles) load(kb[1], vb[1], ksb[1], vsb[1], warp + W);
     for (int i = warp; i < n_tiles; i += 2 * W) {
-        rsl_dec_tile_step<VA, NG, KV>(kb[0], vb[0], qreg, acc, m_mine, l_mine, c0 + i * TP, c1,
-                                      scale, softcap, lane);
-        if (i + 2 * W < n_tiles) load(kb[0], vb[0], i + 2 * W);
+        rsl_dec_tile_step<VA, NG, KV>(kb[0], vb[0], ksb[0], vsb[0], qreg, acc, m_mine, l_mine,
+                                      c0 + i * TP, c1, scale, softcap, lane);
+        if (i + 2 * W < n_tiles) load(kb[0], vb[0], ksb[0], vsb[0], i + 2 * W);
         if (i + W >= n_tiles) break;
-        rsl_dec_tile_step<VA, NG, KV>(kb[1], vb[1], qreg, acc, m_mine, l_mine,
+        rsl_dec_tile_step<VA, NG, KV>(kb[1], vb[1], ksb[1], vsb[1], qreg, acc, m_mine, l_mine,
                                       c0 + (i + W) * TP, c1, scale, softcap, lane);
-        if (i + 3 * W < n_tiles) load(kb[1], vb[1], i + 3 * W);
+        if (i + 3 * W < n_tiles) load(kb[1], vb[1], ksb[1], vsb[1], i + 3 * W);
     }
     // Publish the warp's per-head state; m / l are uniform over a head's lanes.
     if (lon) {
@@ -24094,16 +24357,17 @@ __device__ __forceinline__ void flash_decode_gqa_tile_body(
     }
 }
 
-template <int VC, int NG>
+// (KT int8_t: the Q8_0 mirror's twin.)
+template <int VC, int NG, typename KT = __half>
 __global__ void __launch_bounds__(32 * RSL_FLASH_DECODE_W)
-flash_attn_decode_gqa_tile_f16_kernel(const float *q, const __half *k, const __half *v,
+flash_attn_decode_gqa_tile_f16_kernel(const float *q, const KT *k, const KT *v,
                                       float *partials, int *counter, float *out,
                                       int n_kv_heads, int G, int head_dim, int max_ctx, int kv_len,
                                       const int *d_pos, int n_splits, int split_pos,
                                       float scale, int window, float softcap) {
-    flash_decode_gqa_tile_body<VC, NG, __half>(q, k, v, partials, counter, out, n_kv_heads, G,
-                                               head_dim, max_ctx, d_pos ? d_pos[0] + 1 : kv_len,
-                                               n_splits, split_pos, scale, window, softcap);
+    flash_decode_gqa_tile_body<VC, NG, KT>(q, k, v, partials, counter, out, n_kv_heads, G,
+                                           head_dim, max_ctx, d_pos ? d_pos[0] + 1 : kv_len,
+                                           n_splits, split_pos, scale, window, softcap);
 }
 // The power-of-two group the tiled decode runs a group of n_gqa as (0: none; see the body).
 static inline int rsl_gqa_tile_ng(int n_gqa) {
@@ -24277,11 +24541,15 @@ static int rsl_f16_tile_slots(int dev, int ngt, int vc, size_t shmem) {
 // Launch the f16 split-KV decode (kv_len >= 1, or d_pos != nullptr for the graph twin).
 // Pure launch — capture-safe. Returns false when ineligible (head_dim not 128/256,
 // split count 1, or the partials/counter scratch not pre-sized) → caller falls back.
-static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *q,
-                                               const __half *k, const __half *v, float *out,
-                                               int n_heads, int n_gqa, int head_dim,
-                                               int max_ctx, int kv_len, const int *d_pos,
-                                               float scale, int window, float softcap) {
+// KT int8_t runs the same kernels over a Q8_0 mirror (RslKV4<int8_t>): the tiled GQA kernel,
+// else the per-head pipe4 one (no GQA pipe4 twin; the tiled kernel is the default).
+template <typename KT>
+static inline bool rsl_launch_decode_split(rsl_cuda_stream *s, const float *q, const KT *k,
+                                           const KT *v, float *out, int n_heads, int n_gqa,
+                                           int head_dim, int max_ctx, int kv_len,
+                                           const int *d_pos, float scale, int window,
+                                           float softcap) {
+    constexpr bool kF16 = std::is_same<KT, __half>::value;
     // head_dim 128 / 256; 64 on the tiled GQA kernel alone (its VC 0 form).
     const bool hd64 = head_dim == 64;
     if (!hd64 && (head_dim % 128 != 0 || head_dim / 128 > 2)) return false;
@@ -24293,7 +24561,8 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
     // kernel takes any group up to 8 (padded to a power of two), the pipe4 one 2 / 4 / 8.
     const bool tile = rsl_f16_tile_on();
     if (hd64 && !tile) return false;
-    const int ngt = tile ? rsl_gqa_tile_ng(n_gqa) : (rsl_gqa_ng_supported(n_gqa) ? n_gqa : 0);
+    const int ngt = tile ? rsl_gqa_tile_ng(n_gqa)
+                         : (kF16 && rsl_gqa_ng_supported(n_gqa) ? n_gqa : 0);
     if (hd64 && !(rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0)) return false;
     if (rsl_f16_gqa_on() && n_gqa > 1 && ngt > 0 && n_heads % n_gqa == 0) {
         const int n_kv_heads = n_heads / n_gqa;
@@ -24324,16 +24593,16 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
             if (!logged_g) {
                 logged_g = 1;
                 fprintf(stderr,
-                        "[rustllama] decode flash: f16-mirror GQA-shared split-KV ENGAGED "
+                        "[rustllama] decode flash: %s-mirror GQA-shared split-KV ENGAGED "
                         "(n_kv_heads=%d n_gqa=%d n_splits=%d -> %d blocks) (logged once)\n",
-                        n_kv_heads, n_gqa, ns_g, n_kv_heads * ns_g);
+                        kF16 ? "f16" : "q8_0", n_kv_heads, n_gqa, ns_g, n_kv_heads * ns_g);
             }
             dim3 block(32, RSL_FLASH_DECODE_W);
             dim3 grid((unsigned)n_kv_heads, (unsigned)ns_g);
             if (tile) {
                 const int spos = rsl_dec_tile_split_pos();
 #define RSL_F16_TILE_LAUNCH(VC, NG)                                                        \
-    flash_attn_decode_gqa_tile_f16_kernel<VC, NG><<<grid, block, shmem_g, s->stream>>>(   \
+    flash_attn_decode_gqa_tile_f16_kernel<VC, NG, KT><<<grid, block, shmem_g, s->stream>>>( \
         q, k, v, s->fd_partials, s->fd_counter, out, n_kv_heads, n_gqa, head_dim, max_ctx,  \
         kv_len, d_pos, ns_g, spos, scale, window, softcap)
                 switch (ngt * 10 + vc) {
@@ -24350,20 +24619,22 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
 #undef RSL_F16_TILE_LAUNCH
                 return true;
             }
+            if constexpr (kF16) {
 #define RSL_F16_GQA_LAUNCH(VC, NG)                                                         \
     flash_attn_decode_gqa_pipe4_f16_kernel<VC, NG><<<grid, block, shmem_g, s->stream>>>(  \
         q, k, v, s->fd_partials, s->fd_counter, out, n_kv_heads, head_dim, max_ctx, kv_len, \
         d_pos, ns_g, scale, window, softcap)
-            switch (n_gqa * 10 + (vc2 ? 2 : 1)) {
-            case 21: RSL_F16_GQA_LAUNCH(1, 2); break;
-            case 22: RSL_F16_GQA_LAUNCH(2, 2); break;
-            case 41: RSL_F16_GQA_LAUNCH(1, 4); break;
-            case 42: RSL_F16_GQA_LAUNCH(2, 4); break;
-            case 81: RSL_F16_GQA_LAUNCH(1, 8); break;
-            case 82: RSL_F16_GQA_LAUNCH(2, 8); break;
-            }
+                switch (n_gqa * 10 + (vc2 ? 2 : 1)) {
+                case 21: RSL_F16_GQA_LAUNCH(1, 2); break;
+                case 22: RSL_F16_GQA_LAUNCH(2, 2); break;
+                case 41: RSL_F16_GQA_LAUNCH(1, 4); break;
+                case 42: RSL_F16_GQA_LAUNCH(2, 4); break;
+                case 81: RSL_F16_GQA_LAUNCH(1, 8); break;
+                case 82: RSL_F16_GQA_LAUNCH(2, 8); break;
+                }
 #undef RSL_F16_GQA_LAUNCH
-            return true;
+                return true;
+            }
         }
     }
     if (hd64) return false; // the per-head kernels below take 128 / 256
@@ -24375,10 +24646,10 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
     if (!logged) {
         logged = 1;
         fprintf(stderr,
-                "[rustllama] decode flash: f16-mirror split-KV ENGAGED (n_heads=%d "
-                "n_splits=%d -> %d blocks; 8-byte lane loads + depth-2 prefetch) "
+                "[rustllama] decode flash: %s-mirror split-KV ENGAGED (n_heads=%d "
+                "n_splits=%d -> %d blocks; lane-word loads + depth-2 prefetch) "
                 "(logged once)\n",
-                n_heads, n_splits, n_heads * n_splits);
+                kF16 ? "f16" : "q8_0", n_heads, n_splits, n_heads * n_splits);
     }
     dim3 block(32, RSL_FLASH_DECODE_W);
     dim3 grid((unsigned)n_heads, (unsigned)n_splits);
@@ -24386,24 +24657,33 @@ static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *
         (size_t)(RSL_FLASH_DECODE_W * head_dim + 2 * RSL_FLASH_DECODE_W) * sizeof(float);
     if (d_pos) {
         if (vc2)
-            flash_attn_decode_splitfused_pipe4_f16_dpos_kernel<2><<<grid, block, shmem, s->stream>>>(
+            flash_attn_decode_splitfused_pipe4_f16_dpos_kernel<2, KT><<<grid, block, shmem, s->stream>>>(
                 q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
                 max_ctx, d_pos, n_splits, scale, window, softcap);
         else
-            flash_attn_decode_splitfused_pipe4_f16_dpos_kernel<1><<<grid, block, shmem, s->stream>>>(
+            flash_attn_decode_splitfused_pipe4_f16_dpos_kernel<1, KT><<<grid, block, shmem, s->stream>>>(
                 q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
                 max_ctx, d_pos, n_splits, scale, window, softcap);
     } else {
         if (vc2)
-            flash_attn_decode_splitfused_pipe4_f16_kernel<2><<<grid, block, shmem, s->stream>>>(
+            flash_attn_decode_splitfused_pipe4_f16_kernel<2, KT><<<grid, block, shmem, s->stream>>>(
                 q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
                 max_ctx, kv_len, n_splits, scale, window, softcap);
         else
-            flash_attn_decode_splitfused_pipe4_f16_kernel<1><<<grid, block, shmem, s->stream>>>(
+            flash_attn_decode_splitfused_pipe4_f16_kernel<1, KT><<<grid, block, shmem, s->stream>>>(
                 q, k, v, s->fd_partials, s->fd_counter, out, n_heads, n_gqa, head_dim,
                 max_ctx, kv_len, n_splits, scale, window, softcap);
     }
     return true;
+}
+
+static inline bool rsl_launch_decode_f16_split(rsl_cuda_stream *s, const float *q,
+                                               const __half *k, const __half *v, float *out,
+                                               int n_heads, int n_gqa, int head_dim,
+                                               int max_ctx, int kv_len, const int *d_pos,
+                                               float scale, int window, float softcap) {
+    return rsl_launch_decode_split<__half>(s, q, k, v, out, n_heads, n_gqa, head_dim, max_ctx,
+                                           kv_len, d_pos, scale, window, softcap);
 }
 
 // Host launch switch by VC = head_dim/128 (head_dim%128==0 required). Capture-safe.
@@ -24901,13 +25181,19 @@ extern "C" int rsl_cuda_flash_attn_decode_f32_dpos(rsl_cuda_stream *s,
 // whole-step graph already collapses the per-layer launch overhead (the dominant decode
 // cost), so the base kernel captures cleanly and delivers the launch-collapse win; the
 // split/pipe f16 paths are a later increment.
-__global__ void flash_attn_decode_f16_dpos_kernel(const float *q, const __half *k,
-                                                  const __half *v, float *out,
+__device__ __forceinline__ float rsl_kv_elem(__half x) { return __half2float(x); }
+__device__ __forceinline__ float rsl_kv_elem(int8_t x) { return (float)x; }
+// (KT int8_t: over a Q8_0 mirror, each row's scale on its dot / its probability — the split
+// kernels' fallback where those cannot run; `kv_len` where `d_pos` is null, eager.)
+template <typename KT>
+__global__ void flash_attn_decode_f16_dpos_kernel(const float *q, const KT *k,
+                                                  const KT *v, float *out,
                                                   int n_heads, int n_gqa,
                                                   int head_dim, int max_ctx,
                                                   const int *d_pos, float scale,
-                                                  int window, float softcap) {
-    int kv_len = d_pos[0] + 1;
+                                                  int window, float softcap, int kv_len_h) {
+    constexpr bool QS = RslKV4<KT>::kScaled;
+    int kv_len = d_pos ? d_pos[0] + 1 : kv_len_h;
     extern __shared__ float smem[];
     float *sh_acc = smem;                                   // [W * head_dim]
     float *sh_m = sh_acc + RSL_FLASH_DECODE_W * head_dim;   // [W]
@@ -24919,6 +25205,8 @@ __global__ void flash_attn_decode_f16_dpos_kernel(const float *q, const __half *
     const int warp = threadIdx.y;
     const int kv_h = hh / n_gqa;
     const int q_off = hh * head_dim;
+    const float *ksc = QS ? rsl_q8_scales(k, n_heads / n_gqa, max_ctx, head_dim) : nullptr;
+    const float *vsc = QS ? rsl_q8_scales(v, n_heads / n_gqa, max_ctx, head_dim) : nullptr;
 
     float qreg[(RSL_FLASH_MAX_HEAD_DIM + 31) / 32];
     float acc[(RSL_FLASH_MAX_HEAD_DIM + 31) / 32];
@@ -24934,18 +25222,20 @@ __global__ void flash_attn_decode_f16_dpos_kernel(const float *q, const __half *
         const int kv_off = (kv_h * max_ctx + t) * head_dim;
         float partial = 0.f;
         for (int seg = 0, d = lane; d < head_dim; ++seg, d += 32)
-            partial += qreg[seg] * __half2float(k[kv_off + d]);
+            partial += qreg[seg] * rsl_kv_elem(k[kv_off + d]);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             partial += __shfl_down_sync(0xffffffffu, partial, off);
         float s_dot = __shfl_sync(0xffffffffu, partial, 0) * scale;
+        if constexpr (QS) s_dot *= ksc[(size_t)kv_h * max_ctx + t];
         if (softcap > 0.f) s_dot = softcap * tanhf(s_dot / softcap);
         float m_new = fmaxf(m, s_dot);
         float rescale = isfinite(m) ? expf(m - m_new) : 0.f;
         float p = expf(s_dot - m_new);
         l = l * rescale + p;
+        const float pv = QS ? p * vsc[(size_t)kv_h * max_ctx + t] : p;
         for (int seg = 0, d = lane; d < head_dim; ++seg, d += 32)
-            acc[seg] = acc[seg] * rescale + p * __half2float(v[kv_off + d]);
+            acc[seg] = acc[seg] * rescale + pv * rsl_kv_elem(v[kv_off + d]);
         m = m_new;
     }
 
@@ -25343,10 +25633,56 @@ extern "C" int rsl_cuda_flash_attn_decode_f16_dpos(rsl_cuda_stream *s, const flo
     dim3 grid((unsigned)n_heads);
     size_t shmem = (size_t)(RSL_FLASH_DECODE_W * head_dim + 2 * RSL_FLASH_DECODE_W) *
                    sizeof(float);
-    flash_attn_decode_f16_dpos_kernel<<<grid, block, shmem, s->stream>>>(
+    flash_attn_decode_f16_dpos_kernel<__half><<<grid, block, shmem, s->stream>>>(
         q, (const __half *)k, (const __half *)v, out, n_heads, n_gqa, head_dim,
-        max_ctx, d_pos, scale, window, softcap);
+        max_ctx, d_pos, scale, window, softcap, 0);
     return rsl_cuda_check("rsl_cuda_flash_attn_decode_f16_dpos");
+}
+
+// Decode attention over Q8_0 K/V mirrors (rsl_q8_store_row's layout): the f16 entry's
+// kernels instantiated for int8_t — the tiled GQA split, else the per-head pipe4 split, else
+// the one-block-a-head walk. `d_pos` set: the step graph's form (kv_len = d_pos[0] + 1,
+// capture-safe, the split scratch pre-sized); null: eager over `kv_len` rows (the parity
+// probe), sizing the scratch where it may.
+extern "C" int rsl_cuda_flash_attn_decode_q8kv(rsl_cuda_stream *s, const float *q, const void *k,
+                                             const void *v, float *out, int n_heads,
+                                             int n_kv_heads, int head_dim, int max_ctx,
+                                             int kv_len, const int *d_pos, int window,
+                                             float softcap) {
+    if (!s || !q || !k || !v || !out) return -1;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0) return -1;
+    if ((n_heads % n_kv_heads) != 0) return -1;
+    if (head_dim % 32 != 0 || head_dim > 256) return -1;
+    cudaSetDevice(s->device);
+    if (!d_pos && kv_len <= 0) {
+        cudaMemsetAsync(out, 0, (size_t)n_heads * head_dim * sizeof(float), s->stream);
+        return rsl_cuda_check("rsl_cuda_flash_attn_decode_q8kv");
+    }
+    const int n_gqa = n_heads / n_kv_heads;
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    if (rsl_f16_split_on()) {
+        if (!d_pos) {
+            const size_t need = (size_t)n_heads * RSL_F16_GQA_MAX_SPLITS * (head_dim + 2);
+            if (s->fd_partials_cap < need || s->fd_counter_cap < (size_t)n_heads) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                cudaStreamIsCapturing(s->stream, &cap);
+                if (cap == cudaStreamCaptureStatusNone)
+                    rsl_cuda_ensure_fd_scratch(s, n_heads, head_dim);
+            }
+        }
+        if (rsl_launch_decode_split<int8_t>(s, q, (const int8_t *)k, (const int8_t *)v, out,
+                                            n_heads, n_gqa, head_dim, max_ctx, kv_len, d_pos,
+                                            scale, window, softcap))
+            return rsl_cuda_check("rsl_cuda_flash_attn_decode_q8kv");
+    }
+    dim3 block(32, RSL_FLASH_DECODE_W);
+    dim3 grid((unsigned)n_heads);
+    size_t shmem = (size_t)(RSL_FLASH_DECODE_W * head_dim + 2 * RSL_FLASH_DECODE_W) *
+                   sizeof(float);
+    flash_attn_decode_f16_dpos_kernel<int8_t><<<grid, block, shmem, s->stream>>>(
+        q, (const int8_t *)k, (const int8_t *)v, out, n_heads, n_gqa, head_dim, max_ctx, d_pos,
+        scale, window, softcap, kv_len);
+    return rsl_cuda_check("rsl_cuda_flash_attn_decode_q8kv");
 }
 
 // f16-KV twin of flash_attn_decode_f32_kernel (whole-mirror f16 KV): IDENTICAL
@@ -27781,6 +28117,40 @@ extern "C" int rsl_cuda_flash_attn_prefill_f16_tc(rsl_cuda_stream *s,
 #undef RSL_REGO_K2
 #undef RSL_REGO_K4
     return rsl_cuda_check("rsl_cuda_flash_attn_prefill_f16_tc");
+}
+
+// Prefill attention over Q8_0 K/V mirrors: rows [0, kv_len_base + n_new) of both are
+// dequantized to f16 into `deq` (kv_q8_dequant_f16_kernel: K `[n_kv_heads, kv_len,
+// head_dim]`, then V), and the f16 tensor-core entry above runs over that as a mirror of
+// kv_len positions a head — the same kernels, split and quantizing epilogue as the f16
+// mirror's, over half(code * scale). The pass reads a byte a value and writes two; the
+// attention reads what it reads over the f16 mirror. `deq` is the caller's (sized before
+// a graph capture); -2 where it is too small or the f16 path cannot run (head_dim % 16).
+extern "C" int rsl_cuda_flash_attn_prefill_q8kv_tc(rsl_cuda_stream *s, const float *q,
+                                                 const void *k, const void *v, float *out,
+                                                 int n_heads, int n_kv_heads, int head_dim,
+                                                 int max_ctx, int kv_len_base, int n_new,
+                                                 int window, float softcap, void *deq,
+                                                 size_t deq_bytes) {
+    if (!s || !q || !k || !v || !out) return -1;
+    if (n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || max_ctx <= 0 || n_new <= 0 ||
+        kv_len_base < 0 || kv_len_base + n_new > max_ctx)
+        return -1;
+    const int kv_len = kv_len_base + n_new;
+    const size_t half_elems = (size_t)n_kv_heads * kv_len * head_dim;
+    if (!deq || head_dim % 32 != 0 || head_dim > 256 || deq_bytes < 2 * half_elems * 2) {
+        s->act_quant_armed = false; // spent, as the f16 entry spends it
+        return -2;
+    }
+    cudaSetDevice(s->device);
+    const long threads = (long)(2 * half_elems / 8);
+    kv_q8_dequant_f16_kernel<<<(unsigned)((threads + 255) / 256), 256, 0, s->stream>>>(
+        (__half *)deq, k, v, n_kv_heads, head_dim, max_ctx, kv_len);
+    const __half *dk = (const __half *)deq;
+    return rsl_cuda_flash_attn_prefill_f16_tc(s, q, (const float *)dk,
+                                              (const float *)(dk + half_elems), out, n_heads,
+                                              n_kv_heads, head_dim, kv_len, kv_len_base, n_new,
+                                              window, softcap, 1);
 }
 
 // A BIDIRECTIONAL encoder's attention (EmbeddingGemma): flash_attn_prefill_gqa_kernel's BI
