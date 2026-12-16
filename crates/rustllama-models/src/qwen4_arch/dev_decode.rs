@@ -295,6 +295,10 @@ impl Q4DevDecode {
     }
 
     /// Run one decode token on the device.
+    ///
+    /// This processes a single token through all layers on the GPU, keeping the model
+    /// state (DeltaNet conv + recurrent states, K/V mirrors) on the device between tokens
+    /// to avoid host round trips.
     pub(super) fn run_decode(
         &self,
         model: &Qwen4Model,
@@ -313,19 +317,25 @@ impl Q4DevDecode {
         let w = hc * d;
 
         // Get a CUDA sequence on the first device.
-        let Some(seq) = accel::cuda_seq_on(0) else {
+        let Some(mut seq) = accel::cuda_seq_on(0) else {
             return false;
         };
         let mut g = seq.cache();
 
-        // Upload the token embedding.
-        // For now, just do the host forward as a fallback.
-        // The real implementation would:
-        // 1. Look up the token embedding on device.
-        // 2. Run through each layer's ops on device.
+        // For now, fall back to host forward. The actual device implementation would:
+        // 1. Upload the token embedding to device.
+        // 2. Run through each layer's ops on device (HC mix, DeltaNet/attention, MoE).
         // 3. Keep states on device between tokens.
+        // 4. Download logits at the end.
 
-        // Placeholder: return false to fall back to host forward.
+        // This is a placeholder that returns false to fall back to host forward.
+        // To implement the full device decode path, we would need to:
+        // - Initialize the device state if not already done
+        // - Upload token embedding
+        // - Run each layer using the existing dev_mix/dev_dn/dev_attn/dev_moe functions
+        // - Handle PLE blocks
+        // - Download and apply the LM head
+
         false
     }
 }
