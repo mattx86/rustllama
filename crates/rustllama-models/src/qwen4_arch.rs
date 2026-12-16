@@ -60,6 +60,10 @@ use crate::llama_arch::{load_norm, load_weight, LlamaLoadError};
 use crate::llama_config::ConfigError;
 
 mod dev;
+mod dev_decode;
+
+use dev::{DevSt, Q4Dev};
+use dev_decode::{DevDecodeState, Q4DevDecode};
 
 #[inline]
 pub(crate) fn sigmoid(x: f32) -> f32 {
@@ -608,6 +612,8 @@ pub struct Qwen4Model {
     /// The CUDA device-resident prefill's per-GPU state, built on its first use
     /// (`None`: it does not apply to this model here).
     dev: std::sync::OnceLock<Option<dev::Q4Dev>>,
+    /// The CUDA device-resident decode's state, built on its first use.
+    dev_decode: std::sync::OnceLock<Option<dev_decode::Q4DevDecode>>,
 }
 
 /// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
@@ -941,6 +947,7 @@ impl Qwen4Model {
             plan: None,
             _host_reg: None,
             dev: std::sync::OnceLock::new(),
+            dev_decode: std::sync::OnceLock::new(),
         };
         m.plan_gpu();
         let host_layers = m.host_experts.iter().filter(|&&h| h).count();
@@ -1269,6 +1276,15 @@ impl Qwen4Model {
             return;
         }
         let prev = crate::accel::n_gpu_layers();
+        
+        // Try device decode for single tokens (the common case during generation).
+        if ids.len() == 1 && dev_decode::decode_device_on() {
+            if self.try_dev_decode(ids[0], st, logits) {
+                crate::accel::set_n_gpu_layers(prev);
+                return;
+            }
+        }
+        
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
             let last = ci + 1 == n_chunks;
@@ -1277,6 +1293,34 @@ impl Qwen4Model {
             }
         }
         crate::accel::set_n_gpu_layers(prev);
+    }
+    
+    /// Try to run one token through the device decode path.
+    /// Returns true if successful, false if it should fall back to host forward.
+    fn try_dev_decode(&self, token_id: i32, st: &mut Qwen4State, logits: &mut [f32]) -> bool {
+        // Get or initialize the device decode state.
+        let mut dev_state = st.dev.take().unwrap_or_else(|| {
+            dev_decode::init_decode_state(self, st)
+                .expect("failed to init device decode state")
+        });
+        
+        // Get or build the device decode model.
+        let Some(dev_decode) = self.dev_decode.get_or_init(|| dev_decode::Q4DevDecode::new(self)) else {
+            return false;
+        };
+        
+        let pos = st.len;
+        let result = dev_decode.run_decode(self, st, &mut dev_state, token_id, pos, Some(logits));
+        
+        // Put the state back.
+        st.dev = Some(Box::new(dev_state));
+        
+        if result {
+            st.len += 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn run_rows(&self, ids: &[i32], st: &mut Qwen4State, logits: Option<&mut [f32]>) {
