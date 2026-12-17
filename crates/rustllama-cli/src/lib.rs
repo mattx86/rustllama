@@ -14417,6 +14417,15 @@ fn bench(
     let mut last_generated: Vec<u32> = Vec::new();
     let pipe_steps0 = rustllama_models::pipe_decode::device_steps();
     let redraws0 = rustllama_models::pipe_decode::redraws();
+    
+    // Check if speculative decoding should be used (RUSTLLAMA_BENCH_SPEC=1)
+    let use_spec = std::env::var("RUSTLLAMA_BENCH_SPEC").is_ok();
+    let ngram_cfg = if use_spec {
+        cpu.ngram_speculative()
+    } else {
+        None
+    };
+    
     for r in 0..repeats {
         cpu.clear_prefix_cache();
         // Profile the LAST run only: earlier runs carry one-time warm-up (allocs, staging).
@@ -14424,9 +14433,39 @@ fn bench(
             rustllama_kernels_cuda::phase_prof::reset();
         }
         let t = std::time::Instant::now();
-        last_generated = cpu
-            .generate_token_ids(&prompt_ids, decode_tokens, &sampling)
-            .map_err(|e| anyhow::anyhow!("generate failed: {e}"))?;
+        
+        if let Some(cfg) = ngram_cfg {
+            // Use speculative decoding path (returns TokenStream, collect synchronously)
+            let mut stream = match cpu.speculate_ngram_stream_from_ids(
+                prompt_ids.to_vec(),
+                cfg,
+                sampling.clone(),
+            ) {
+                Ok(s) => s,
+                Err(e) => return Err(anyhow::anyhow!("speculative generate failed: {e}")),
+            };
+            
+            let mut generated = Vec::new();
+            use futures::StreamExt as _;
+            let result = futures::executor::block_on(async {
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(token) => generated.push(token.id),
+                        Err(e) => return Err(anyhow::anyhow!("stream error: {e}")),
+                    }
+                }
+                Ok(())
+            });
+            
+            result.map_err(|e| anyhow::anyhow!("speculative decode failed: {e}"))?;
+            last_generated = generated;
+        } else {
+            // Classic synchronous path
+            last_generated = cpu
+                .generate_token_ids(&prompt_ids, decode_tokens, &sampling)
+                .map_err(|e| anyhow::anyhow!("generate failed: {e}"))?;
+        }
+        
         let wall = t.elapsed().as_secs_f64() * 1000.0;
         let stats = cpu.last_request_stats();
         let pf_ms = stats.prefill_ms;
