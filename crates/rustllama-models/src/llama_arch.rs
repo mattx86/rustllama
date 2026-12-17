@@ -2847,10 +2847,20 @@ pub fn load_external_nextn_head(
     let gguf = Gguf::open(gguf_path)
         .map_err(|e| LlamaLoadError::Eagle(format!("failed to open external NextN GGUF: {e}")))?;
 
-    // Find the last layer index in this GGUF by looking for blk.{N}.nextn tensors.
-    // Try from a high index downward (the draft model typically has 1 block at index 0,
-    // but the tensor names may use the target model's layer numbering).
-    let prefix = "blk.0.nextn";
+    // Find the layer index that has nextn tensors by trying common indices.
+    // Draft models may use different numbering than the target model.
+    let mut prefix = None;
+    for idx in [0, 40, cfg.n_layers - 1] {
+        let candidate = format!("blk.{idx}.nextn.eh_proj.weight");
+        if gguf.tensor(&candidate).is_some() {
+            prefix = Some(format!("blk.{idx}.nextn"));
+            break;
+        }
+    }
+    
+    let prefix = prefix.ok_or_else(|| LlamaLoadError::Eagle(
+        "no blk.{N}.nextn.* tensors found in external GGUF".into()
+    ))?;
     
     // Load the four required tensors using the existing helpers
     let eh_proj = load_weight(&gguf, &format!("{prefix}.eh_proj.weight"))?;
