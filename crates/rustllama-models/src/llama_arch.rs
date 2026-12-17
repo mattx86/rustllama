@@ -2871,24 +2871,40 @@ pub fn load_external_nextn_head(
     let shared_head_norm = load_optional_norm(&gguf, &format!("{prefix}.shared_head_norm.weight"))
         .unwrap_or_else(|| vec![1.0f32; cfg.d_model]); // default to identity if missing
     
-    // Validate eh_proj shape: expected [2*d_model, d_model]
-    let d_model = cfg.d_model;
-    let expected_rows = 2 * d_model;
-    let expected_cols = d_model;
-    
+    // Infer d_model from the eh_proj shape instead of relying on cfg.d_model
+    // (which may not be fully populated during engine initialization).
+    // Expected shape: [2*d_model, d_model]
     if eh_proj.shape.len() != 2 {
         return Err(LlamaLoadError::Eagle(format!(
-            "eh_proj has {} dims, expected 2", eh_proj.shape.len()
+            "eh_proj has {} dims, expected 2",
+            eh_proj.shape.len()
         )));
     }
     
     let rows = eh_proj.shape[0] as usize;
     let cols = eh_proj.shape[1] as usize;
     
-    if rows != expected_rows || cols != expected_cols {
+    // d_model should be cols, and rows should be 2*cols
+    let inferred_d_model = cols;
+    if rows != 2 * inferred_d_model {
         return Err(LlamaLoadError::Eagle(format!(
-            "eh_proj shape mismatch: expected [{}, {}], got [{}x{}]",
-            expected_rows, expected_cols, rows, cols
+            "eh_proj shape mismatch: expected [{}x{}], got [{}x{}]",
+            2 * inferred_d_model, inferred_d_model, rows, cols
+        )));
+    }
+    
+    // Validate that the norms have the right length for this d_model
+    if embed_norm.len() != inferred_d_model {
+        return Err(LlamaLoadError::Eagle(format!(
+            "enorm has {} elements, expected {}",
+            embed_norm.len(), inferred_d_model
+        )));
+    }
+    
+    if hidden_norm.len() != inferred_d_model {
+        return Err(LlamaLoadError::Eagle(format!(
+            "hnorm has {} elements, expected {}",
+            hidden_norm.len(), inferred_d_model
         )));
     }
     
