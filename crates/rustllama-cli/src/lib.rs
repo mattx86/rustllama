@@ -14420,7 +14420,10 @@ fn bench(
     
     // Check if speculative decoding should be used (RUSTLLAMA_BENCH_SPEC=1)
     let use_spec = std::env::var("RUSTLLAMA_BENCH_SPEC").is_ok();
-    let ngram_cfg = if use_spec {
+    
+    // Try MTP first (more effective), fall back to ngram
+    let mtp_enabled = if use_spec { cpu.mtp_speculative() } else { false };
+    let ngram_cfg = if use_spec && !mtp_enabled {
         cpu.ngram_speculative()
     } else {
         None
@@ -14434,7 +14437,32 @@ fn bench(
         }
         let t = std::time::Instant::now();
         
-        if let Some(cfg) = ngram_cfg {
+        if mtp_enabled {
+            // Use MTP speculative decoding (returns TokenStream, collect synchronously)
+            let mut stream = match cpu.speculate_mtp_stream_from_ids(
+                prompt_ids.to_vec(),
+                sampling.clone(),
+                None,  // No tree widths, use default linear MTP
+            ) {
+                Ok(s) => s,
+                Err(e) => return Err(anyhow::anyhow!("MTP speculative generate failed: {e}")),
+            };
+            
+            let mut generated = Vec::new();
+            use futures::StreamExt as _;
+            let result = futures::executor::block_on(async {
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(token) => generated.push(token.id),
+                        Err(e) => return Err(anyhow::anyhow!("MTP stream error: {e}")),
+                    }
+                }
+                Ok(())
+            });
+            
+            result.map_err(|e| anyhow::anyhow!("MTP decode failed: {e}"))?;
+            last_generated = generated;
+        } else if let Some(cfg) = ngram_cfg {
             // Use speculative decoding path (returns TokenStream, collect synchronously)
             let mut stream = match cpu.speculate_ngram_stream_from_ids(
                 prompt_ids.to_vec(),
