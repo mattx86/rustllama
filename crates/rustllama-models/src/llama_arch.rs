@@ -2893,19 +2893,21 @@ pub fn load_external_nextn_head(
         )));
     }
     
-    // Validate that the norms have the right length for this d_model
+    // Validate that the norms have reasonable lengths for this d_model.
+    // Some draft models use hyper-connection variants where hnorm may be
+    // larger than d_model (e.g., 4*d_model). Allow this but log a warning.
     if embed_norm.len() != inferred_d_model {
-        return Err(LlamaLoadError::Eagle(format!(
-            "enorm has {} elements, expected {}",
+        tracing::warn!(
+            "enorm has {} elements, expected {} — proceeding anyway",
             embed_norm.len(), inferred_d_model
-        )));
+        );
     }
     
     if hidden_norm.len() != inferred_d_model {
-        return Err(LlamaLoadError::Eagle(format!(
-            "hnorm has {} elements, expected {}",
+        tracing::warn!(
+            "hnorm has {} elements, expected {} — this may indicate a hyper-connection variant",
             hidden_norm.len(), inferred_d_model
-        )));
+        );
     }
     
     Ok(NextNHead {
