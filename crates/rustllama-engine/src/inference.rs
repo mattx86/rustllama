@@ -4853,15 +4853,26 @@ impl ContiguousEngine {
             ));
         }
         
-        // Attach to the model weights
-        self.model.weights.nextn_head = Some(head);
-        
-        tracing::info!(
-            path = %path.display(),
-            "external NextN/MTP draft head attached — MTP speculation enabled"
-        );
-        
-        Ok(())
+        // Try to get mutable access to the model weights through the Arc.
+        // This works if we're the only holder of the Arc (which should be true
+        // during engine initialization before any requests are processed).
+        match Arc::get_mut(&mut self.model) {
+            Some(model) => {
+                model.weights.nextn_head = Some(head);
+                tracing::info!(
+                    path = %path.display(),
+                    "external NextN/MTP draft head attached — MTP speculation enabled"
+                );
+                Ok(())
+            }
+            None => {
+                // Arc has multiple references - can't mutate. This shouldn't happen
+                // during initialization, but if it does, we need a different approach.
+                Err(ContiguousEngineError::Other(
+                    "cannot attach external NextN head: model Arc has other references".into()
+                ))
+            }
+        }
     }
 
     /// Whether EAGLE speculation is enabled AND the loaded model can use it: a
