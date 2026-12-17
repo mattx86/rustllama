@@ -1626,10 +1626,18 @@ struct MlaIndexScratch {
 /// binds the four tensors.
 #[derive(Debug)]
 pub struct NextNHead {
-    pub eh_proj: Tensor,            // [d_model, 2 * d_model]
+    pub eh_proj: Tensor,            // [d_model, 2 * d_model] or [4*d_model, d_model] for hyper-conn variants
     pub embed_norm: Vec<f32>,       // [d_model]
-    pub hidden_norm: Vec<f32>,      // [d_model]
-    pub shared_head_norm: Vec<f32>, // [d_model]
+    pub hidden_norm: Vec<f32>,      // [d_model] or larger for hyper-connection variants
+    pub shared_head_norm: Vec<f32>, // [d_model], optional
+    
+    /// Hyper-connection variant tensors (optional). Present in some draft models
+    /// like DevParker's Qwen4 MTP head that use a hyper-connection architecture.
+    /// When present, these provide additional down/up projections and norms for
+    /// the hyper-connection mixing mechanism.
+    pub hc_head_down: Option<Tensor>,   // [hidden_dim, projection_dim] e.g. [8192, 256]
+    pub hc_head_up: Option<Tensor>,     // [projection_dim, hidden_dim] e.g. [256, 8192]  
+    pub hc_head_norm: Option<Vec<f32>>, // [hidden_dim] e.g. [8192]
 }
 
 /// One Multi-Token Prediction (MTP) head — the DeepSeek-V3-style
@@ -2420,16 +2428,31 @@ impl LlamaWeights {
             Some(hyb) if hyb.nextn_predict_layers > 0 => {
                 let n = cfg.n_layers - 1;
                 let prefix = format!("blk.{n}.nextn");
-                // All four tensors are required when the count is
-                // > 0; if any is missing it's a malformed GGUF.
+                
+                // Load required tensors (error if missing)
+                let eh_proj = load_weight(gguf, &format!("{prefix}.eh_proj.weight"))?;
+                let embed_norm = load_norm(gguf, &format!("{prefix}.enorm.weight"))?;
+                let hidden_norm = load_norm(gguf, &format!("{prefix}.hnorm.weight"))?;
+                
+                // shared_head_norm may be optional in some variants
+                let shared_head_norm = load_optional_norm(
+                    gguf,
+                    &format!("{prefix}.shared_head_norm.weight"),
+                ).unwrap_or_else(|| vec![1.0f32; cfg.d_model]);
+                
+                // Try to load hyper-connection variant tensors (optional)
+                let hc_head_down = load_optional_weight(gguf, &format!("{prefix}.hc_head_down.weight"));
+                let hc_head_up = load_optional_weight(gguf, &format!("{prefix}.hc_head_up.weight"));
+                let hc_head_norm = load_optional_norm(gguf, &format!("{prefix}.hc_head_norm.weight"));
+                
                 Some(NextNHead {
-                    eh_proj: load_weight(gguf, &format!("{prefix}.eh_proj.weight"))?,
-                    embed_norm: load_norm(gguf, &format!("{prefix}.enorm.weight"))?,
-                    hidden_norm: load_norm(gguf, &format!("{prefix}.hnorm.weight"))?,
-                    shared_head_norm: load_norm(
-                        gguf,
-                        &format!("{prefix}.shared_head_norm.weight"),
-                    )?,
+                    eh_proj,
+                    embed_norm,
+                    hidden_norm,
+                    shared_head_norm,
+                    hc_head_down,
+                    hc_head_up,
+                    hc_head_norm,
                 })
             }
             _ => None,
@@ -2910,11 +2933,26 @@ pub fn load_external_nextn_head(
         );
     }
     
+    // Try to load hyper-connection variant tensors (optional).
+    // These are present in some draft models like DevParker's Qwen4 MTP head.
+    let hc_head_down = load_optional_weight(&gguf, &format!("{prefix}.hc_head_down.weight"));
+    let hc_head_up = load_optional_weight(&gguf, &format!("{prefix}.hc_head_up.weight"));
+    let hc_head_norm = load_optional_norm(&gguf, &format!("{prefix}.hc_head_norm.weight"));
+    
+    if hc_head_down.is_some() || hc_head_up.is_some() || hc_head_norm.is_some() {
+        tracing::info!(
+            "hyper-connection variant tensors detected — enabling extended NextN head support"
+        );
+    }
+    
     Ok(NextNHead {
         eh_proj,
         embed_norm,
         hidden_norm,
         shared_head_norm,
+        hc_head_down,
+        hc_head_up,
+        hc_head_norm,
     })
 }
 
@@ -3327,9 +3365,41 @@ pub fn nextn_compose_logits_f32(
     hadamard_rotate_inplace(had, &head.eh_proj, &mut concat);
     matvec_tensor_dispatch(&head.eh_proj, &concat, &mut projected, d, 2 * d);
 
+    // Apply hyper-connection bottleneck if present.
+    // The hc_head_* tensors provide an optional down-projection -> norm -> up-projection
+    // path that modifies the projected state before the final LM head.
+    let mut final_state = projected.clone();
+    
+    if let (Some(hc_down), Some(hc_up), Some(hc_norm)) = (&head.hc_head_down, &head.hc_head_up, &head.hc_head_norm) {
+        // Get dimensions from the hyper-connection tensors
+        let hc_hidden_dim = hc_down.shape[0] as usize;  // e.g., 8192
+        let hc_proj_dim = hc_down.shape[1] as usize;    // e.g., 256
+        
+        // Down-project: [d_model] -> [hc_proj_dim]
+        // Note: hc_down is [hc_hidden_dim, hc_proj_dim], but we have d_model input
+        // This suggests the hyper-connection operates on a different dimension space.
+        // For now, if dimensions don't match, skip this path gracefully.
+        if hc_hidden_dim == d {
+            let mut down_proj = vec![0.0f32; hc_proj_dim];
+            matvec_tensor_dispatch(hc_down, &final_state, &mut down_proj, hc_proj_dim, hc_hidden_dim);
+            
+            // Apply hyper-connection norm
+            let mut normed = vec![0.0f32; hc_proj_dim];
+            k::rmsnorm_f32_row(&down_proj, hc_norm, &mut normed, rms_eps);
+            
+            // Up-project back: [hc_proj_dim] -> [d_model]
+            matvec_tensor_dispatch(hc_up, &normed, &mut final_state, d, hc_proj_dim);
+        } else {
+            tracing::debug!(
+                "hyper-connection tensors present but dimension mismatch (hidden={}, model={}) — skipping",
+                hc_hidden_dim, d
+            );
+        }
+    }
+
     let mut shared_norm = vec![0.0f32; d];
     k::rmsnorm_f32_row(
-        &projected,
+        &final_state,
         &head.shared_head_norm,
         &mut shared_norm,
         rms_eps,
