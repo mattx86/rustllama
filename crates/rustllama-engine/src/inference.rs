@@ -4838,6 +4838,32 @@ impl ContiguousEngine {
         Ok(())
     }
 
+    /// Attach an external NextN/MTP draft head loaded from a companion GGUF.
+    /// This enables MTP speculation on hybrid models that have NextN tensors
+    /// in a separate file (like DevParker's draft model). The head is validated
+    /// against the target model's config before attachment.
+    pub fn attach_external_nextn_head(&mut self, path: &std::path::Path) -> Result<()> {
+        let head = rustllama_models::llama_arch::load_external_nextn_head(path, &self.model.cfg)
+            .map_err(|e| ContiguousEngineError::Other(format!("external NextN head load failed: {e}")))?;
+        
+        // Verify the model supports MTP (must be hybrid with nextn capability)
+        if !self.model_supports_mtp() {
+            return Err(ContiguousEngineError::Other(
+                "model does not support MTP speculation (not hybrid or missing nextn config)".into()
+            ));
+        }
+        
+        // Attach to the model weights
+        self.model.weights.nextn_head = Some(head);
+        
+        tracing::info!(
+            path = %path.display(),
+            "external NextN/MTP draft head attached — MTP speculation enabled"
+        );
+        
+        Ok(())
+    }
+
     /// Whether EAGLE speculation is enabled AND the loaded model can use it: a
     /// dense/MoE model (NOT hybrid / MLA — those take different forward bodies
     /// the EAGLE tip forward doesn't cover). The dense contiguous tree verify

@@ -746,6 +746,14 @@ pub struct InferenceConfig {
     /// Default 8. Ignored when `speculative_draft_path` is unset.
     #[serde(default = "default_speculative_draft_k")]
     pub speculative_draft_k: u32,
+    /// Path to an external GGUF containing NextN/MTP draft head tensors
+    /// (`blk.{N}.nextn.*`). When set on a hybrid model, loads the head
+    /// separately and attaches it for MTP speculation. Takes precedence
+    /// over in-model NextN heads if present. Useful for draft models
+    /// like DevParker's that ship only the head tensors without full
+    /// SSM/attention blocks.
+    #[serde(default)]
+    pub nextn_head_path: Option<String>,
     /// MoE expert-pin cache budget in MB. `0` (default) disables the
     /// cache. When set on a MoE model, the engine VirtualLocks the
     /// observed-hot routed experts' weight pages in RAM (LRU-evicting

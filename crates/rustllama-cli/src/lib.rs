@@ -5349,6 +5349,24 @@ async fn load_serve_model(
                  sampling; grammar requests fall back to the classic sampler)"
             );
         }
+        
+        // External NextN/MTP draft head (for hybrid models like Qwen4)
+        if let Some(nextn_path) = cfg.inference.nextn_head_path.as_deref() {
+            let nextn_path = std::path::Path::new(nextn_path);
+            
+            // Attach the external NextN head to enable MTP speculation
+            cpu.attach_external_nextn_head(nextn_path)
+                .map_err(|e| anyhow::anyhow!(
+                    "failed to attach external NextN head {}: {e}",
+                    nextn_path.display()
+                ))?;
+            
+            tracing::info!(
+                path = %nextn_path.display(),
+                "external NextN/MTP draft head attached — MTP speculation enabled"
+            );
+        }
+        
         if cfg.inference.speculative_ngram {
             spec_ngram_winner = Some(rustllama_engine::speculative::NgramDrafterConfig {
                 n_match: cfg.inference.ngram_n_match as usize,

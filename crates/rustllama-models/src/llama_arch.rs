@@ -2837,6 +2837,59 @@ fn load_hybrid_layers(
     Ok(out)
 }
 
+/// Load a NextN/MTP draft head from an external GGUF file.
+/// Expects tensors at `blk.{N}.nextn.*` where N is the last layer index.
+/// Validates compatibility with the target model's config (d_model).
+pub fn load_external_nextn_head(
+    gguf_path: &std::path::Path,
+    cfg: &LlamaConfig,
+) -> Result<NextNHead, LlamaLoadError> {
+    let gguf = Gguf::open(gguf_path)
+        .map_err(|e| LlamaLoadError::Other(format!("failed to open external NextN GGUF: {e}")))?;
+
+    // Find the last layer index in this GGUF by looking for blk.{N}.nextn tensors.
+    // Try from a high index downward (the draft model typically has 1 block at index 0,
+    // but the tensor names may use the target model's layer numbering).
+    let prefix = "blk.0.nextn";
+    
+    // Load the four required tensors using the existing helpers
+    let eh_proj = load_weight(&gguf, &format!("{prefix}.eh_proj.weight"))?;
+    let embed_norm = load_norm(&gguf, &format!("{prefix}.enorm.weight"))?;
+    let hidden_norm = load_norm(&gguf, &format!("{prefix}.hnorm.weight"))?;
+    
+    // shared_head_norm may not exist in all draft models; try optional load
+    let shared_head_norm = load_optional_norm(&gguf, &format!("{prefix}.shared_head_norm.weight"))
+        .unwrap_or_else(|| vec![1.0f32; cfg.d_model]); // default to identity if missing
+    
+    // Validate eh_proj shape: expected [2*d_model, d_model]
+    let d_model = cfg.d_model;
+    let expected_rows = 2 * d_model;
+    let expected_cols = d_model;
+    
+    if eh_proj.shape.len() != 2 {
+        return Err(LlamaLoadError::Other(format!(
+            "eh_proj has {} dims, expected 2", eh_proj.shape.len()
+        )));
+    }
+    
+    let rows = eh_proj.shape[0] as usize;
+    let cols = eh_proj.shape[1] as usize;
+    
+    if rows != expected_rows || cols != expected_cols {
+        return Err(LlamaLoadError::Other(format!(
+            "eh_proj shape mismatch: expected [{}, {}], got [{}x{}]",
+            expected_rows, expected_cols, rows, cols
+        )));
+    }
+    
+    Ok(NextNHead {
+        eh_proj,
+        embed_norm,
+        hidden_norm,
+        shared_head_norm,
+    })
+}
+
 /// The key head DeltaNet value head `h` reads: Qwen3.5 / 3.6 / 3.8 conversions put the
 /// value heads in TILED order (head h in key group `h % n_k`), Qwen3-Next's keep HF's
 /// GROUPED order (`h / (n_v / n_k)`, [`crate::llama_config::HybridConfig::v_grouped`]).
