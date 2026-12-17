@@ -4846,10 +4846,10 @@ impl ContiguousEngine {
         let head = rustllama_models::llama_arch::load_external_nextn_head(path, &self.model.cfg)
             .map_err(|e| ContiguousEngineError::Other(format!("external NextN head load failed: {e}")))?;
         
-        // Verify the model supports MTP (must be hybrid with nextn capability)
-        if !self.model_supports_mtp() {
+        // Verify the model is hybrid (MTP only works on hybrid architectures).
+        if !self.model.weights.is_hybrid() {
             return Err(ContiguousEngineError::Other(
-                "model does not support MTP speculation (not hybrid or missing nextn config)".into()
+                "model does not support MTP speculation (not hybrid)".into()
             ));
         }
         
