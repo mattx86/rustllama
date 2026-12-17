@@ -1227,6 +1227,7 @@ impl Default for InferenceConfig {
             ssm_prefill_chunked: false,
             speculative_draft_path: None,
             speculative_draft_k: default_speculative_draft_k(),
+            nextn_head_path: None,
             ngram_n_match: 3,
             ngram_n_draft: 4,
             speculative_suffix: false,
