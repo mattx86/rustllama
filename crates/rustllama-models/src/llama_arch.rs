@@ -13614,12 +13614,14 @@ impl LlamaModel {
         dn_cache: &mut DeltaNetCache,
         main_logits_out: &mut [f32],
         nextn_logits_out: &mut [f32],
+        external_head: Option<&NextNHead>,
     ) {
         let cfg = &self.cfg;
-        let head = self
-            .weights
-            .nextn_head
-            .as_ref()
+        // Prefer the externally-attached head (from [inference].nextn_head_path)
+        // over the in-model one. The engine stores it separately because the
+        // model Arc may have other references that prevent mutation.
+        let head = external_head
+            .or(self.weights.nextn_head.as_ref())
             .expect("forward_one_hybrid_with_nextn_logits called but model has no NextN head");
         assert_eq!(main_logits_out.len(), cfg.vocab_size);
         assert_eq!(nextn_logits_out.len(), cfg.vocab_size);

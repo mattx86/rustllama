@@ -353,6 +353,14 @@ pub struct ContiguousEngine {
     /// (an adapter attached at runtime is visible to every fork) and per-request
     /// lookups (reads) don't contend with the rare attach (write).
     lora: Arc<std::sync::RwLock<rustllama_models::lora::LoraRegistry>>,
+    /// P-external — an externally-loaded NextN/MTP draft head (companion GGUF,
+    /// from `[inference].nextn_head_path`). `Some` enables MTP speculation on a
+    /// hybrid model whose in-model GGUF does NOT carry NextN tensors. Stored here
+    /// (not inside `model.weights`) to avoid the Arc::get_mut ownership issue:
+    /// by the time attach is called, the pagelock registry already holds a clone
+    /// of the model Arc. The forward path checks this field as a fallback when
+    /// `model.weights.nextn_head` is None.
+    external_nextn_head: Option<Arc<rustllama_models::llama_arch::NextNHead>>,
 }
 
 impl Drop for ContiguousEngine {
@@ -2745,8 +2753,8 @@ impl ContiguousEngine {
             lora: Arc::new(std::sync::RwLock::new(
                 rustllama_models::lora::LoraRegistry::new(),
             )),
+            external_nextn_head: None,
         };
-        // The worst case above (N snapshots x a full-context anchor) is an upper
         // bound, not a budget: at a 23.8K context it is 28 GB for a 4B model. The
         // pool's default byte cap (`prefix_cache::default_max_bytes`, 0 = uncapped
         // by explicit override) is the budget; take the smaller.
@@ -3471,6 +3479,7 @@ impl ContiguousEngine {
             lora: Arc::new(std::sync::RwLock::new(
                 rustllama_models::lora::LoraRegistry::new(),
             )),
+            external_nextn_head: None,
         })
     }
 
@@ -3647,6 +3656,7 @@ impl ContiguousEngine {
             lora: Arc::new(std::sync::RwLock::new(
                 rustllama_models::lora::LoraRegistry::new(),
             )),
+            external_nextn_head: None,
         })
     }
 
@@ -4762,9 +4772,18 @@ impl ContiguousEngine {
     }
 
     /// True when the loaded model is hybrid and carries a NextN head —
-    /// the precondition for the MTP self-speculative driver.
+    /// either in-model or externally attached via `nextn_head_path`.
     fn model_supports_mtp(&self) -> bool {
-        self.model.weights.is_hybrid() && self.model.weights.nextn_head.is_some()
+        self.model.weights.is_hybrid() 
+            && (self.model.weights.nextn_head.is_some() || self.external_nextn_head.is_some())
+    }
+
+    /// The effective NextN head for MTP speculation: prefers the externally-attached
+    /// head (from `[inference].nextn_head_path`) over the in-model one. Returns None
+    /// if neither source has a head. Used by the speculative driver to pass the head
+    /// into forward functions that would otherwise read `model.weights.nextn_head`.
+    pub fn effective_nextn_head(&self) -> Option<&rustllama_models::llama_arch::NextNHead> {
+        self.external_nextn_head.as_deref().or(self.model.weights.nextn_head.as_ref())
     }
 
     /// Enable (or clear) tree-structured MTP speculation (Feature 4). Set at load
@@ -4807,7 +4826,7 @@ impl ContiguousEngine {
     fn model_supports_tree(&self) -> bool {
         let w = &self.model.weights;
         if w.is_hybrid() {
-            w.mtp_heads.is_some() || w.nextn_head.is_some()
+            w.mtp_heads.is_some() || w.nextn_head.is_some() || self.external_nextn_head.is_some()
         } else {
             w.mtp_heads.is_some()
         }
@@ -4846,26 +4865,17 @@ impl ContiguousEngine {
         let head = rustllama_models::llama_arch::load_external_nextn_head(path, &self.model.cfg)
             .map_err(|e| ContiguousEngineError::Other(format!("external NextN head load failed: {e}")))?;
         
-        // Try to get mutable access to the model weights through the Arc.
-        // This works if we're the only holder of the Arc (which should be true
-        // during engine initialization before any requests are processed).
-        match Arc::get_mut(&mut self.model) {
-            Some(model) => {
-                model.weights.nextn_head = Some(head);
-                tracing::info!(
-                    path = %path.display(),
-                    "external NextN/MTP draft head attached — MTP speculation enabled"
-                );
-                Ok(())
-            }
-            None => {
-                // Arc has multiple references - can't mutate. This shouldn't happen
-                // during initialization, but if it does, we need a different approach.
-                Err(ContiguousEngineError::Other(
-                    "cannot attach external NextN head: model Arc has other references".into()
-                ))
-            }
-        }
+        // Store as an engine-level field (like eagle_head). The model's weights
+        // are behind an Arc that may have other references (pagelock registry),
+        // so we can't mutate them directly. Instead, the speculative driver
+        // checks effective_nextn_head() which prefers this external head.
+        self.external_nextn_head = Some(Arc::new(head));
+        
+        tracing::info!(
+            path = %path.display(),
+            "external NextN/MTP draft head attached — MTP speculation enabled"
+        );
+        Ok(())
     }
 
     /// Whether EAGLE speculation is enabled AND the loaded model can use it: a
@@ -8832,6 +8842,7 @@ fn mtp_round(
     repeat: f32,
     frequency: f32,
     presence: f32,
+    external_nextn: Option<&rustllama_models::llama_arch::NextNHead>,
 ) -> Result<MtpRoundOutcome> {
     // Non-default sampling penalties must be applied to the TARGET logits
     // before the accept/reject verify — mirroring the classic sampler,
@@ -9015,6 +9026,7 @@ fn mtp_round(
                         dn,
                         &mut main_logits,
                         &mut nextn_logits,
+                        external_nextn,
                     );
                 }
                 _ => unreachable!("contiguous_ok checked above"),
@@ -9208,6 +9220,7 @@ fn tree_mtp_round(
     repeat: f32,
     frequency: f32,
     presence: f32,
+    external_nextn: Option<&rustllama_models::llama_arch::NextNHead>,
 ) -> Result<MtpRoundOutcome> {
     use crate::speculative::build_mtp_tree;
     let penalize = repeat != 1.0 || frequency != 0.0 || presence != 0.0;
@@ -9452,6 +9465,7 @@ fn tree_mtp_round_hybrid(
     repeat: f32,
     frequency: f32,
     presence: f32,
+    external_nextn: Option<&rustllama_models::llama_arch::NextNHead>,
 ) -> Result<MtpRoundOutcome> {
     use crate::speculative::{
         build_mtp_tree, tree_accept_reject, tree_accept_reject_greedy, tree_depths,
@@ -11317,6 +11331,10 @@ impl ContiguousEngine {
         let cumulative_stats = self.cumulative_stats.clone();
         let last_stats = self.last_stats.clone();
         let ema_tok_s_bits = Arc::clone(&self.ema_tok_s_bits);
+        // External NextN head (from [inference].nextn_head_path): snapshotted
+        // here so the stream can pass it into round functions that would
+        // otherwise read model.weights.nextn_head (which we can't mutate).
+        let external_nextn = self.external_nextn_head.clone();
         // Route every forward onto the SYCL worker thread (warmed USM +
         // persistent stream), exactly like the ngram path.
         let worker = self.sycl_worker.submitter();
@@ -11464,6 +11482,7 @@ impl ContiguousEngine {
                 let tw = tree_widths.clone();
                 let mc = max_ctx;
                 let eagle_c = eagle.clone();
+                let ext_nextn_c = external_nextn.clone();
                 let joined = worker
                     .run_blocking(move || {
                         let out = if let Some(head) = eagle_c.as_ref() {
@@ -11485,12 +11504,14 @@ impl ContiguousEngine {
                                     &model_c, &state_c, ni, np, &widths, mc,
                                     greedy_spec, &mut rng_c, vocab_c,
                                     repeat_pen, freq_pen, pres_pen,
+                                    ext_nextn_c.as_ref(),
                                 )
                             } else {
                                 tree_mtp_round(
                                     &model_c, &state_c, ni, np, &widths, mc,
                                     greedy_spec, &mut rng_c, vocab_c,
                                     repeat_pen, freq_pen, pres_pen,
+                                    ext_nextn_c.as_ref(),
                                 )
                             }
                         } else {
@@ -11498,6 +11519,7 @@ impl ContiguousEngine {
                                 &model_c, &state_c, ni, np, pend, allow_spec,
                                 greedy_spec, &mut rng_c, vocab_c,
                                 repeat_pen, freq_pen, pres_pen,
+                                ext_nextn_c.as_ref(),
                             )
                         };
                         (out, rng_c)
