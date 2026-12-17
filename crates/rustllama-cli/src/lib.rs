@@ -5229,6 +5229,26 @@ async fn load_serve_model(
             )
             .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
         };
+        
+        // External NextN/MTP draft head (for hybrid models like Qwen4).
+        // MUST be attached immediately after engine creation, before any
+        // other setup code that might clone the model Arc. The attach uses
+        // Arc::get_mut which requires exclusive ownership.
+        if let Some(nextn_path) = cfg.inference.nextn_head_path.as_deref() {
+            let nextn_path = std::path::Path::new(nextn_path);
+            
+            cpu.attach_external_nextn_head(nextn_path)
+                .map_err(|e| anyhow::anyhow!(
+                    "failed to attach external NextN head {}: {e}",
+                    nextn_path.display()
+                ))?;
+            
+            tracing::info!(
+                path = %nextn_path.display(),
+                "external NextN/MTP draft head attached — MTP speculation enabled"
+            );
+        }
+        
         // K-cache mean-centering bias sidecar (explicit path
         // from config, else auto-discovery beside the model).
         // A malformed / basis-mismatched sidecar fails the
@@ -5350,22 +5370,9 @@ async fn load_serve_model(
             );
         }
         
-        // External NextN/MTP draft head (for hybrid models like Qwen4)
-        if let Some(nextn_path) = cfg.inference.nextn_head_path.as_deref() {
-            let nextn_path = std::path::Path::new(nextn_path);
-            
-            // Attach the external NextN head to enable MTP speculation
-            cpu.attach_external_nextn_head(nextn_path)
-                .map_err(|e| anyhow::anyhow!(
-                    "failed to attach external NextN head {}: {e}",
-                    nextn_path.display()
-                ))?;
-            
-            tracing::info!(
-                path = %nextn_path.display(),
-                "external NextN/MTP draft head attached — MTP speculation enabled"
-            );
-        }
+        // NOTE: External NextN/MTP head attachment was moved to immediately
+        // after engine creation (see above) to avoid Arc::get_mut failures
+        // when other code has already cloned the model Arc.
         
         if cfg.inference.speculative_ngram {
             spec_ngram_winner = Some(rustllama_engine::speculative::NgramDrafterConfig {
