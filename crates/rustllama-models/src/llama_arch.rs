@@ -2845,7 +2845,7 @@ pub fn load_external_nextn_head(
     cfg: &LlamaConfig,
 ) -> Result<NextNHead, LlamaLoadError> {
     let gguf = Gguf::open(gguf_path)
-        .map_err(|e| LlamaLoadError::Other(format!("failed to open external NextN GGUF: {e}")))?;
+        .map_err(|e| LlamaLoadError::Eagle(format!("failed to open external NextN GGUF: {e}")))?;
 
     // Find the last layer index in this GGUF by looking for blk.{N}.nextn tensors.
     // Try from a high index downward (the draft model typically has 1 block at index 0,
@@ -2867,7 +2867,7 @@ pub fn load_external_nextn_head(
     let expected_cols = d_model;
     
     if eh_proj.shape.len() != 2 {
-        return Err(LlamaLoadError::Other(format!(
+        return Err(LlamaLoadError::Eagle(format!(
             "eh_proj has {} dims, expected 2", eh_proj.shape.len()
         )));
     }
@@ -2876,7 +2876,7 @@ pub fn load_external_nextn_head(
     let cols = eh_proj.shape[1] as usize;
     
     if rows != expected_rows || cols != expected_cols {
-        return Err(LlamaLoadError::Other(format!(
+        return Err(LlamaLoadError::Eagle(format!(
             "eh_proj shape mismatch: expected [{}, {}], got [{}x{}]",
             expected_rows, expected_cols, rows, cols
         )));
