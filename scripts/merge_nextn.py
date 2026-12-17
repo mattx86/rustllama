@@ -31,6 +31,18 @@ def merge_nextn_head(main_path: str, nextn_path: str, output_path: str):
     print(f"Loading main model: {main_path}")
     reader_main = gguf.GGUFReader(main_path)
     
+    # Get architecture from main model
+    arch = None
+    for key, value in reader_main.fields.items():
+        if key.name == "general.architecture":
+            arch = value.parts[0].decode('utf-8') if isinstance(value.parts[0], bytes) else str(value.parts[0])
+            break
+    
+    if not arch:
+        arch = "qwen4exp"  # default fallback
+    
+    print(f"  Architecture: {arch}")
+    
     print(f"Loading NextN head: {nextn_path}")
     reader_nextn = gguf.GGUFReader(nextn_path)
     
@@ -46,10 +58,14 @@ def merge_nextn_head(main_path: str, nextn_path: str, output_path: str):
     
     print(f"\nCreating merged output: {output_path}")
     
-    # Create writer and copy metadata from main model
-    writer = gguf.GGUFWriter(output_path)
-    for key, value in reader_main.inference_data.items():
-        writer.add_key(key, value)
+    # Create writer with correct architecture
+    writer = gguf.GGUFWriter(output_path, arch)
+    
+    # Copy all metadata from main model (skip some that are auto-generated)
+    skip_keys = {"general.name", "general.path"}  # These might cause issues
+    for field in reader_main.fields:
+        if field.name not in skip_keys:
+            writer.add_field(field.name, field.array)
     
     # Copy all tensors from main model
     print("Copying main model tensors...")
