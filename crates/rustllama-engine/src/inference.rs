@@ -4839,19 +4839,12 @@ impl ContiguousEngine {
     }
 
     /// Attach an external NextN/MTP draft head loaded from a companion GGUF.
-    /// This enables MTP speculation on hybrid models that have NextN tensors
+    /// This enables MTP speculation on models that have NextN tensors
     /// in a separate file (like DevParker's draft model). The head is validated
     /// against the target model's config before attachment.
     pub fn attach_external_nextn_head(&mut self, path: &std::path::Path) -> Result<()> {
         let head = rustllama_models::llama_arch::load_external_nextn_head(path, &self.model.cfg)
             .map_err(|e| ContiguousEngineError::Other(format!("external NextN head load failed: {e}")))?;
-        
-        // Verify the model is hybrid (MTP only works on hybrid architectures).
-        if !self.model.weights.is_hybrid() {
-            return Err(ContiguousEngineError::Other(
-                "model does not support MTP speculation (not hybrid)".into()
-            ));
-        }
         
         // Try to get mutable access to the model weights through the Arc.
         // This works if we're the only holder of the Arc (which should be true
