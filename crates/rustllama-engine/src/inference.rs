@@ -5331,6 +5331,7 @@ impl ContiguousEngine {
             // Forks SHARE the resident LoRA registry (an adapter attached at
             // runtime is visible to every concurrent fork).
             lora: Arc::clone(&self.lora),
+            external_nextn_head: self.external_nextn_head.clone(),
         }
     }
 
@@ -11504,14 +11505,14 @@ impl ContiguousEngine {
                                     &model_c, &state_c, ni, np, &widths, mc,
                                     greedy_spec, &mut rng_c, vocab_c,
                                     repeat_pen, freq_pen, pres_pen,
-                                    ext_nextn_c.as_ref(),
+                                    ext_nextn_c.as_deref(),
                                 )
                             } else {
                                 tree_mtp_round(
                                     &model_c, &state_c, ni, np, &widths, mc,
                                     greedy_spec, &mut rng_c, vocab_c,
                                     repeat_pen, freq_pen, pres_pen,
-                                    ext_nextn_c.as_ref(),
+                                    ext_nextn_c.as_deref(),
                                 )
                             }
                         } else {
@@ -11519,7 +11520,7 @@ impl ContiguousEngine {
                                 &model_c, &state_c, ni, np, pend, allow_spec,
                                 greedy_spec, &mut rng_c, vocab_c,
                                 repeat_pen, freq_pen, pres_pen,
-                                ext_nextn_c.as_ref(),
+                                ext_nextn_c.as_deref(),
                             )
                         };
                         (out, rng_c)
