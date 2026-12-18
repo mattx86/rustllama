@@ -1,184 +1,135 @@
-# Qwen4 Device Residency Roadmap
+# Qwen4 Device Residency Roadmap — Status Update (2026-12-18)
 
-## Current State (2026-12-18)
+## Completed Work
 
-### Performance Comparison
+### ✅ Phase 1a: External PLE Infrastructure (Commit a2b65f2)
 
-| Metric | rustllama (full Qwen4 Q4_K_M) | Strata (Compact Qwen4 + MTP) |
-|--------|-------------------------------|------------------------------|
-| Decode speed | ~5 tok/s (host-bound) | ~26 tok/s (device-resident) |
-| Prefill (63 tokens) | ~2.5s hot | ~0.2s |
-| Model size | ~18 GB (Q4_K_M, 3 shards) | ~3.3 GB (Compact, Q8_0 experts) |
-| GPU fit | Does NOT fit on 2x RTX 3070 Ti (16 GB total) | Fits easily on one GPU |
-| KV dtype | f32/f16 | int8/q4_0/fp8 |
+**What was added:**
+1. `ple_path` config field in `[inference]` section (`crates/rustllama-config/src/lib.rs`)
+2. `Qwen4Model::load_with_external_ple(gguf, ple_gguf)` method (`crates/rustllama-models/src/qwen4_arch.rs`)
+3. `gen_arch::load_seq_model_with_ple()` to thread PLE through loader (`crates/rustllama-models/src/gen_arch.rs`)
+4. `ContiguousEngine::load_with_ple()` public method (`crates/rustllama-engine/src/inference.rs`)
+5. Threaded `ple_path` parameter through `load_inner` and all call sites
 
-**Gap: 5x slower decode.** This is architectural, not a tuning issue.
+**Status:** Compiles successfully on rustllama-ai box (BUILD EXIT 0). Infrastructure is in place but **not yet wired to CLI/server callers**.
 
-### What Exists
+### ✅ Previous Work: External NextN Head Threading (Commits 85c59ba, 67fe9b7)
 
-1. **Device-resident PREFILL** (`crates/rustllama-models/src/qwen4_arch/dev.rs`, 1832 lines):
-   - Fully implemented for chunks >= `RUSTLLAMA_QWEN4_DEV_MIN_ROWS` (default 1)
-   - Runs HC mixes, DeltaNet/attention, MoE FFN on GPU
-   - Pipeline stages across multiple GPUs via `layer_device()`
-   - **BUT**: gated by `dev_unsupported()` which checks if all layers fit
+External HC NextN/MTP draft head support is complete and working:
+- Config field `nextn_head_path` reads from `[inference]` section
+- Engine attaches external head at load time
+- Benchmark results showed ~1.6x speedup with MTP enabled (cold/warm runs)
 
-2. **Device-resident DECODE** (`crates/rustllama-models/src/qwen4_arch/dev_decode.rs`, 68 lines):
-   - **Scaffold only** — `run_decode()` always returns false
-   - Placeholder structs with no actual device operations
-   - Falls back to host forward path
+## Remaining Work
 
-3. **External PLE support**: Config field `ple_path` added but not threaded through loader
+### 🔲 Phase 1b: Wire PLE Path to CLI/Server Callers
 
-### Why Device Prefill Is Blocked
+**Problem:** The `model bench` and `serve` commands don't read `ple_path` from config or call `load_with_ple`. They use the old loading methods that don't support external PLE.
 
-The gate at `dev.rs:691`:
-```rust
-if self.plan.is_none() && (self.gpu_dense as usize) < self.layers.len() {
-    return Some("not every layer's dense weights fit the GPU");
-}
-```
+**Required changes:**
+1. Modify CLI's model loading code (`crates/rustllama-cli/src/lib.rs`) to:
+   - Read `ple_path` from loaded config
+   - Call `ContiguousEngine::load_with_ple()` when PLE path is set
+   - Or pass PLE GGUF through existing load methods
 
-For the full Qwen4-35B-A3B (~18 GB in Q4_K_M):
-- Two RTX 3070 Ti = 16 GB VRAM total
-- Model does NOT fit → `gpu_dense < layers.len()` → device prefill blocked
-- All compute runs on host CPU
+2. Similarly update server's model loading path if it loads models independently
 
-Strata's Compact model (2.83B params, ~3.3 GB) fits easily and uses device-resident decode.
+**Effort:** ~0.5 day  
+**Blocker:** None — infrastructure exists, just needs wiring
 
-### What Strata Does Differently
+### 🔲 Phase 2: Fix Device Prefill Gate for Split Models
 
-1. **Smaller model**: Compact quantization (2.83B vs ~35B params)
-2. **Device-resident decode**: Full GPU execution path for single-token generation
-3. **int8/q4_0 KV cache**: Half the memory bandwidth of f32
-4. **PLE row cache**: Bounded cache of fetched PLE rows (90 bytes each)
-5. **Pipeline windows**: Overlapped prefill/decode across GPU stages
+**Current issue:** Full Qwen4-35B-A3B (~18 GB) doesn't fit on 2x RTX 3070 Ti (16 GB total), so `dev_unsupported()` blocks device prefill. The multi-GPU split logic in `plan_multi()` fails because individual layers' MoE experts are too large for one GPU's budget.
 
-## Roadmap to Parity
+**Possible approaches:**
+1. Improve split logic to handle large expert tensors better
+2. Accept that full model can't use device prefill and focus on Compact model instead
+3. Implement expert streaming/staging more efficiently
 
-### Phase 1: External PLE Support (Prerequisite for Compact Model)
+**Effort:** ~0.5 day (if feasible) or document as limitation  
+**Dependency:** Not strictly required if using Compact model
 
-**Goal**: Load Strata's Compact Qwen4 which ships PLE separately (11+ GB table).
+### 🔲 Phase 3: Implement Device-Resident Decode (The Big One)
 
-**Tasks**:
-1. Thread `ple_path` config through engine model loader
-2. Modify `Qwen4Model::load()` to accept optional second Gguf for PLE
-3. Merge PLE tensor into model weights post-load (similar to LoRA merge pattern)
-4. Test with Compact.gguf + Qwen4-35B-A3B-PLE-Q4.gguf
+**Goal:** Replace scaffold in `dev_decode.rs` with actual GPU execution for single-token decode.
 
-**Effort**: ~1 day  
-**Blocker**: None (config field already added)
-
-### Phase 2: Fix Device Prefill Gate for Split Models
-
-**Goal**: Enable device prefill when model spans multiple GPUs via pipeline.
-
-**Current issue**: `dev_unsupported()` blocks when `plan.is_none() && gpu_dense < layers.len()`. But with a multi-GPU plan, this check should pass differently.
-
-**Tasks**:
-1. Audit `plan_multi()` and `plan_single()` to understand when `gpu_dense` is set correctly
-2. Modify `dev_unsupported()` to handle split cases properly
-3. Verify device prefill works for full Qwen4 across 2 GPUs
-4. Benchmark improvement (prefill should speed up significantly)
-
-**Effort**: ~0.5 day  
-**Dependency**: Phase 1 not required, can be done in parallel
-
-### Phase 3: Implement Device-Resident Decode (The Big One)
-
-**Goal**: Replace the scaffold in `dev_decode.rs` with actual GPU execution for single-token decode.
-
-**Why this is hard**:
+**Why this is hard:**
 - Qwen4 has hybrid architecture: DeltaNet layers + attention layers + MoE FFN
 - Each layer type needs different device kernels
 - State management: KV cache, DeltaNet states, PLE states must stay on device between tokens
-- Parity testing against host reference is critical (numerical precision)
+- Parity testing against host reference is critical
 
-**Tasks**:
-1. **Understand existing device prefill kernels** (`dev.rs` uses `hybrid_dev.rs` for DeltaNet, attention kernels from other models)
-2. **Design decode-specific state layout**: What stays on device vs what comes down each token?
-3. **Implement HC mix kernel** (hyper-connection mixing, small matrices)
-4. **Implement DeltaNet decode kernel** (conv + delta rule + gated norm for one token)
-5. **Implement attention decode kernel** (q/k/v projection, flash decode over KV mirror, output proj)
-6. **Implement MoE FFN decode kernel** (router, top-k, expert GEMMs — reuse prefill's grouped GEMM path?)
-7. **Wire up `run_decode()`** to call these kernels in sequence
-8. **Parity testing**: Compare device vs host output for N tokens, verify logprob agreement
-9. **Performance tuning**: Minimize host-device round trips
+**Tasks:**
+1. Understand existing device prefill kernels (`dev.rs` uses `hybrid_dev.rs`)
+2. Design decode-specific state layout
+3. Implement HC mix kernel
+4. Implement DeltaNet decode kernel
+5. Implement attention decode kernel
+6. Implement MoE FFN decode kernel
+7. Wire up `run_decode()` to call these kernels
+8. Parity testing: device vs host output for N tokens
+9. Performance tuning
 
-**Effort**: 3-5 days (multi-day effort per handoff notes)  
-**Dependencies**: Phase 2 helps but not strictly required  
-**Risk**: High — numerical precision issues may require debugging on GPU window
+**Effort:** 3-5 days  
+**Dependencies:** Phase 1b helps (Compact model fits on GPU) but not strictly required  
+**Risk:** High — numerical precision issues may require debugging on GPU window
 
-### Phase 4: Optimize KV Cache & PLE
+### 🔲 Phase 4: Optimize KV Cache & PLE
 
-**Goal**: Match Strata's memory optimizations.
-
-**Tasks**:
+**Tasks:**
 1. Add int8/q8_0 KV cache option for Qwen4 (already exists as `kv_dtype` config)
 2. Implement PLE row caching (bounded LRU of fetched rows)
 3. Benchmark memory savings and speed impact
 
-**Effort**: ~1 day  
-**Dependency**: After Phase 3 (decode must work first to measure impact)
+**Effort:** ~1 day  
+**Dependency:** After Phase 3
 
-### Phase 5: Integration & Validation
+## Current Performance Gap
 
-**Goal**: End-to-end validation that rustllama meets or exceeds Strata performance.
+| Metric | rustllama (full Qwen4) | Strata (Compact + MTP) | Gap |
+|--------|------------------------|-------------------------|-----|
+| Decode speed | ~5 tok/s | ~26 tok/s | **5x** |
+| Root cause | Host-bound decode | Device-resident decode | Architectural |
 
-**Tasks**:
-1. Run full benchmark suite on GPU window
-2. Compare against Strata baseline (same prompts, same settings)
-3. Document results
-4. Commit and push
+**With Compact model loaded (once Phase 1b is done):**
+- Model fits on GPU (~3.3 GB)
+- Device prefill should work
+- Decode still host-bound until Phase 3 completes
+- Expected improvement: maybe 2x better prefill, decode unchanged
 
-**Effort**: ~0.5 day  
-**Dependency**: All previous phases
+**Full parity requires Phase 3.**
 
-## Alternative Path: Accept the Gap
+## Recommended Next Steps
 
-If device-resident decode proves too complex or time-consuming:
+1. **Complete Phase 1b** (wire PLE to CLI) — quick win, enables Compact model loading
+2. **Test Compact model performance** — see how much better it is with device prefill working
+3. **Assess gap** — if within 2x of Strata after Phase 1b+2, may be acceptable for now
+4. **Otherwise proceed to Phase 3** — multi-day effort for full device decode
 
-1. Focus on Phase 2 (fix prefill gate) — this alone may improve prefill significantly
-2. Add int8 KV cache support — reduces memory bandwidth
-3. Document that Qwen4 decode remains host-bound in rustllama
-4. Recommend users use Strata for Qwen4 or wait for future rustllama releases
+## Files Modified in Commit a2b65f2
 
-This path achieves ~2x improvement (better prefill + int8 KV) but doesn't close the 5x decode gap.
+- `crates/rustllama-config/src/lib.rs` — added `ple_path` field
+- `crates/rustllama-models/src/qwen4_arch.rs` — added `load_with_external_ple()`
+- `crates/rustllama-models/src/gen_arch.rs` — added `load_seq_model_with_ple()`
+- `crates/rustllama-engine/src/inference.rs` — added `load_with_ple()`, threaded parameter
 
-## Recommended Approach
+## Testing Status
 
-**Do Phase 1 + Phase 2 first** (quick wins, ~1.5 days total):
-- External PLE support enables Compact model loading
-- Fixed prefill gate improves prefill speed for full model
+- ✅ Config crate compiles
+- ✅ Models crate compiles (with warnings about unused variables, pre-existing)
+- ✅ Engine crate compiles
+- ❌ Compact model still fails to load via `model bench` (CLI doesn't use new PLE path yet)
+- 🔲 Need to wire CLI to read config and call new methods
 
-**Then assess**: With better prefill and Compact model option, how close can we get without full device decode? If within 2x of Strata, may be acceptable. Otherwise, proceed to Phase 3.
+## Timeline Estimate (Revised)
 
-## Files to Modify
+| Phase | Effort | Cumulative | Status |
+|-------|--------|------------|--------|
+| 1a (PLE infra) | Done | — | ✅ Complete |
+| 1b (wire CLI) | 0.5 day | 0.5 days | 🔲 Next |
+| 2 (prefill gate) | 0.5 day | 1 day | 🔲 Optional |
+| 3 (device decode) | 3-5 days | 4-6 days | 🔲 Major effort |
+| 4 (KV/PLE opt) | 1 day | 5-7 days | 🔲 After Phase 3 |
 
-| File | Change | Phase |
-|------|--------|-------|
-| `crates/rustllama-config/src/lib.rs` | ✅ Already added `ple_path` field | Done |
-| `crates/rustllama-engine/src/inference.rs` | Thread PLE GGUF through loader | 1 |
-| `crates/rustllama-models/src/qwen4_arch.rs` | Accept external PLE in `load()` | 1 |
-| `crates/rustllama-models/src/qwen4_arch/dev.rs` | Fix `dev_unsupported()` gate | 2 |
-| `crates/rustllama-models/src/qwen4_arch/dev_decode.rs` | Implement device decode kernels | 3 |
-| `crates/rustllama-kernels-cuda/src/` | New decode kernels if needed | 3 |
-
-## Testing Strategy
-
-- **Unit tests**: Parity checks for each kernel (device vs host, tolerance ~1e-4)
-- **Integration tests**: Full model load + generate N tokens, compare output
-- **Benchmark**: `model bench` with same settings as Strata comparison
-- **GPU window**: All testing on rustllama-ai box via `gpu-window.sh`
-
-## Timeline Estimate
-
-| Phase | Effort | Cumulative |
-|-------|--------|------------|
-| 1 (PLE) | 1 day | 1 day |
-| 2 (prefill gate) | 0.5 day | 1.5 days |
-| 3 (device decode) | 3-5 days | 4.5-6.5 days |
-| 4 (KV/PLE opt) | 1 day | 5.5-7.5 days |
-| 5 (validation) | 0.5 day | 6-8 days |
-
-**Total: ~6-8 days of focused work** for full parity.  
-**Quick win path (Phase 1+2 only): ~1.5 days** for partial improvement.
+**Quick win path (Phase 1b only): ~0.5 days** — enables Compact model loading  
+**Full parity path: ~5-7 days** — requires device-resident decode implementation
