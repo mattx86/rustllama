@@ -1510,12 +1510,12 @@ impl ContiguousEngine {
     /// Load a model from a GGUF, without a tokenizer. Only the token-ID API
     /// is available; calls to [`Engine::generate`] / [`Engine::chat`] error.
     pub fn load(path: &Path, max_ctx: usize) -> Result<Self> {
-        Self::load_inner(path, max_ctx, false, KvDtype::F32, "contiguous", 0, None)
+        Self::load_inner(path, max_ctx, false, KvDtype::F32, "contiguous", 0, None, None)
     }
 
     /// Load a model **and** a tokenizer from the same GGUF.
     pub fn load_with_tokenizer(path: &Path, max_ctx: usize) -> Result<Self> {
-        Self::load_inner(path, max_ctx, true, KvDtype::F32, "contiguous", 0, None)
+        Self::load_inner(path, max_ctx, true, KvDtype::F32, "contiguous", 0, None, None)
     }
 
     /// Same as [`load_with_tokenizer`] but with an explicit KV-cache dtype.
@@ -1534,6 +1534,7 @@ impl ContiguousEngine {
             "contiguous",
             0,
             None,
+            None,
         )
     }
 
@@ -1550,7 +1551,7 @@ impl ContiguousEngine {
         kv_dtype: KvDtype,
         kv_layout: &str,
     ) -> Result<Self> {
-        Self::load_inner(path, max_ctx, with_tokenizer, kv_dtype, kv_layout, 0, None)
+        Self::load_inner(path, max_ctx, with_tokenizer, kv_dtype, kv_layout, 0, None, None)
     }
 
     /// Variant of [`Self::load_with_options_and_layout`] that takes
@@ -1575,6 +1576,7 @@ impl ContiguousEngine {
             kv_layout,
             kv_page_size,
             None,
+            None,
         )
     }
 
@@ -1598,6 +1600,28 @@ impl ContiguousEngine {
             kv_layout,
             kv_page_size,
             lora,
+            None,
+        )
+    }
+
+    /// Load with an external PLE (Per-Layer Embedding) GGUF path.
+    /// Used for models like Strata's Compact Qwen4 that ship the PLE table separately.
+    pub fn load_with_ple(
+        path: &Path,
+        max_ctx: usize,
+        with_tokenizer: bool,
+        kv_dtype: KvDtype,
+        ple_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::load_inner(
+            path,
+            max_ctx,
+            with_tokenizer,
+            kv_dtype,
+            "contiguous",
+            0,
+            None,
+            ple_path,
         )
     }
 
@@ -1764,6 +1788,7 @@ impl ContiguousEngine {
         kv_layout: &str,
         kv_page_size: u32,
         lora: Option<&Path>,
+        ple_path: Option<&Path>,
     ) -> Result<Self> {
         // Model DIRECTORY (an MLX affine checkpoint, or an AWQ/GPTQ folder
         // export): there is no GGUF tensor table to open, so route it through
@@ -1877,7 +1902,14 @@ impl ContiguousEngine {
         let mut gen_model: Option<rustllama_models::gen_arch::SeqLoaded> = None;
         if mamba_model.is_none() {
             if let Some(arch) = rustllama_models::gen_arch::seq_arch(&gguf) {
-                let gm = rustllama_models::gen_arch::load_seq_model(&gguf).map_err(|e| {
+                // Load external PLE GGUF if provided (for models like Strata's Compact Qwen4).
+                let ple_gguf = ple_path.and_then(|p| {
+                    Gguf::open(p).ok()
+                });
+                let gm = rustllama_models::gen_arch::load_seq_model_with_ple(
+                    &gguf,
+                    ple_gguf.as_ref(),
+                ).map_err(|e| {
                     ContiguousEngineError::Other(format!(
                         "{arch}: generic forward load failed: {e}"
                     ))
@@ -3127,6 +3159,7 @@ impl ContiguousEngine {
             KvDtype::F32,
             "contiguous",
             0,
+            None,
             None,
         )?;
         engine.attach_mmproj(mmproj_path, image_placeholder, placeholder_mode)?;

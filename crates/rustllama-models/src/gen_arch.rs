@@ -556,6 +556,15 @@ pub fn seq_arch(gguf: &Gguf) -> Option<String> {
 
 /// Load `gguf` as the [`SeqModel`] [`seq_arch`] names.
 pub fn load_seq_model(gguf: &Gguf) -> Result<SeqLoaded, LlamaLoadError> {
+    load_seq_model_with_ple(gguf, None)
+}
+
+/// Load a sequence model with an optional external PLE GGUF.
+/// Used for models like Strata's Compact Qwen4 that ship PLE separately.
+pub fn load_seq_model_with_ple(
+    gguf: &Gguf,
+    ple_gguf: Option<&Gguf>,
+) -> Result<SeqLoaded, LlamaLoadError> {
     if crate::inkling_arch::detect(gguf) {
         let m = crate::inkling_arch::InklingModel::load(gguf)?;
         return Ok(SeqLoaded {
@@ -590,7 +599,10 @@ pub fn load_seq_model(gguf: &Gguf) -> Result<SeqLoaded, LlamaLoadError> {
         });
     }
     if crate::qwen4_arch::detect(gguf) {
-        let m = crate::qwen4_arch::Qwen4Model::load(gguf)?;
+        let m = match ple_gguf {
+            Some(pg) => crate::qwen4_arch::Qwen4Model::load_with_external_ple(gguf, pg)?,
+            None => crate::qwen4_arch::Qwen4Model::load(gguf)?,
+        };
         return Ok(SeqLoaded {
             arch: m.arch.clone(),
             vocab: m.vocab,

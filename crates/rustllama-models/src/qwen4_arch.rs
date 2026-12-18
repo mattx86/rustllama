@@ -680,6 +680,17 @@ pub fn detect(gguf: &Gguf) -> bool {
 
 impl Qwen4Model {
     pub fn load(gguf: &Gguf) -> Result<Self, LlamaLoadError> {
+        Self::load_inner(gguf, None)
+    }
+
+    /// Load with an external PLE GGUF (for models like Strata's Compact Qwen4
+    /// that ship the per-layer embedding table separately). The `ple_gguf`
+    /// should contain the `per_layer_token_embd.weight` tensor.
+    pub fn load_with_external_ple(gguf: &Gguf, ple_gguf: &Gguf) -> Result<Self, LlamaLoadError> {
+        Self::load_inner(gguf, Some(ple_gguf))
+    }
+
+    fn load_inner(gguf: &Gguf, ple_gguf: Option<&Gguf>) -> Result<Self, LlamaLoadError> {
         let arch = gguf
             .architecture()
             .ok_or_else(|| missing("general.architecture".into()))?
@@ -861,7 +872,11 @@ impl Qwen4Model {
                 {
                     return Err(bad(format!("{arch}: PLE n-gram metadata")));
                 }
-                let table = table_tensor(gguf, "per_layer_token_embd.weight")?;
+                // Use external PLE GGUF if provided, else fall back to main GGUF.
+                let table = match ple_gguf {
+                    Some(pg) => table_tensor(pg, "per_layer_token_embd.weight")?,
+                    None => table_tensor(gguf, "per_layer_token_embd.weight")?,
+                };
                 let dim =
                     md_u32(gguf, &key("embedding_length_per_layer_input")).unwrap_or(128) as usize;
                 let rows = table.element_count() as usize / dim.max(1);

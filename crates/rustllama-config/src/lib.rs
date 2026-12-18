@@ -754,6 +754,13 @@ pub struct InferenceConfig {
     /// SSM/attention blocks.
     #[serde(default)]
     pub nextn_head_path: Option<String>,
+    /// External PLE (Per-Layer Embedding) GGUF path. When set, loads the
+    /// `per_layer_token_embd.weight` tensor from this separate file instead
+    /// of requiring it in the main model GGUF. Useful for models like Strata's
+    /// Compact Qwen4 that ship PLE separately (11+ GB table). Takes precedence
+    /// over in-model PLE if present.
+    #[serde(default)]
+    pub ple_path: Option<String>,
     /// MoE expert-pin cache budget in MB. `0` (default) disables the
     /// cache. When set on a MoE model, the engine VirtualLocks the
     /// observed-hot routed experts' weight pages in RAM (LRU-evicting
@@ -1228,6 +1235,7 @@ impl Default for InferenceConfig {
             speculative_draft_path: None,
             speculative_draft_k: default_speculative_draft_k(),
             nextn_head_path: None,
+            ple_path: None,
             ngram_n_match: 3,
             ngram_n_draft: 4,
             speculative_suffix: false,
