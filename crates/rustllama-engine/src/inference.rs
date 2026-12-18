@@ -1625,6 +1625,30 @@ impl ContiguousEngine {
         )
     }
 
+    /// Full-featured load with all options including external PLE.
+    /// Mirrors load_with_options_layout_page_size_and_lora but adds ple_path.
+    pub fn load_with_options_layout_page_size_lora_and_ple(
+        path: &Path,
+        max_ctx: usize,
+        with_tokenizer: bool,
+        kv_dtype: KvDtype,
+        kv_layout: &str,
+        kv_page_size: u32,
+        lora: Option<&Path>,
+        ple_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::load_inner(
+            path,
+            max_ctx,
+            with_tokenizer,
+            kv_dtype,
+            kv_layout,
+            kv_page_size,
+            lora,
+            ple_path,
+        )
+    }
+
     /// Read the autotuned MoE VRAM margin (bytes) for `model_id` from the tuner
     /// cache, if `tune --moe-vram-margin` / `--all` recorded one on this system
     /// (keyed by the system fingerprint + model file stem). Best-effort: any

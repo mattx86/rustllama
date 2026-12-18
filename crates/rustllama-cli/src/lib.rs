@@ -5218,7 +5218,10 @@ async fn load_serve_model(
             ContiguousEngine::load_auto(path, max_ctx)
                 .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
         } else {
-            ContiguousEngine::load_with_options_layout_page_size_and_lora(
+            // Check if external PLE is configured (for models like Strata's Compact Qwen4).
+            let ple_path = cfg.inference.ple_path.as_deref().map(std::path::Path::new);
+            
+            ContiguousEngine::load_with_options_layout_page_size_lora_and_ple(
                 path,
                 max_ctx,
                 true,
@@ -5226,6 +5229,7 @@ async fn load_serve_model(
                 &applied_layout,
                 applied_page_size,
                 startup_lora,
+                ple_path,
             )
             .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
         };
