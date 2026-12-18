@@ -813,6 +813,17 @@ impl Qwen4Model {
             let up_big = w("ffn_up_exps.weight")?;
             let down_big = w("ffn_down_exps.weight")?;
             let d_ff = gate_big.element_count() as usize / (n_exp * d);
+            // Guard against degenerate expert dimensions (e.g., Strata's Compact Qwen4
+            // where experts may use a different layout or operate on smaller dims).
+            if d_ff == 0 {
+                return Err(anyhow::anyhow!(
+                    "qwen4exp: invalid MoE expert dimensions: d_ff=0 (gate tensor has {} elements, expected at least {} for n_exp={} experts with d={})",
+                    gate_big.element_count(),
+                    n_exp * d,
+                    n_exp,
+                    d
+                ));
+            }
             let views = |b: &Tensor, r: usize, c: usize| {
                 (0..n_exp)
                     .map(|e| crate::moe::expert_view(b, e, r, c))
