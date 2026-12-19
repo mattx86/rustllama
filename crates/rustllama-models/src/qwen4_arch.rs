@@ -50,7 +50,7 @@ use half::f16;
 use rayon::prelude::*;
 use rustllama_gguf::{Gguf, MetadataValue};
 use rustllama_kernels_cpu as k;
-use rustllama_tensor::{Dtype, Tensor};
+use rustllama_tensor::{Dtype, Shape, Tensor};
 
 use crate::gen_arch::{
     md_bool, md_bool_array, md_f32, md_u32, missing, mm, mm_multi, trace, trace_on, CatProj,
