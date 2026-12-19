@@ -11,9 +11,7 @@
 //! The format is documented in Strata's source at:
 //! https://github.com/Niko1221/Strata/blob/main/engine/include/strata/artifact/strata_reader.hpp
 
-use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use half::f16;
@@ -225,49 +223,31 @@ impl StrataFileReader {
     }
 
     fn parse_header(mmap: &Mmap) -> Result<StrataHeader, StrataError> {
-        // The header starts after the 6-byte magic
-        // Based on strata_reader.hpp, the layout is:
-        // - flags: u32
-        // - profile: u16  
-        // - num_sections: u16
-        // - layout: u8
-        // - page_size: u32
-        // - section_table_offset: u32
-        // - tile_layout_id: u16
-        // - sections[6]: each 64 bytes
-        
-        if mmap.len() < 100 {
+        // Header layout (from strata_layout.hpp):
+        // - magic[8]: "STRATA\0\x01" at offset 0
+        // - flags: u32 at offset 8
+        // - profile: u16 at offset 12
+        // - num_sections: u16 at offset 14
+        // Then section table at either 0x10 (4K) or 0x20 (16K)
+
+        if mmap.len() < 16 {
             return Err(StrataError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "File too small for header",
             )));
         }
-        
-        let mut offset = 6; // Skip magic
-        
-        let flags = u32::from_le_bytes(mmap[offset..offset+4].try_into().unwrap());
-        offset += 4;
-        
-        let profile = u16::from_le_bytes(mmap[offset..offset+2].try_into().unwrap());
-        offset += 2;
-        
-        let num_sections = u16::from_le_bytes(mmap[offset..offset+2].try_into().unwrap());
-        offset += 2;
-        
-        let layout = mmap[offset];
-        offset += 1;
-        
-        let page_size = u32::from_le_bytes(mmap[offset..offset+4].try_into().unwrap());
-        offset += 4;
-        
-        let section_table_offset = u32::from_le_bytes(mmap[offset..offset+4].try_into().unwrap());
-        offset += 4;
-        
-        let tile_layout_id = u16::from_le_bytes(mmap[offset..offset+2].try_into().unwrap());
-        // Skip padding to align
-        
-        // Parse section entries (each 64 bytes)
-        let mut sections = [SectionEntry {
+
+        let flags = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+        let profile = u16::from_le_bytes(mmap[12..14].try_into().unwrap());
+        let num_sections = u16::from_le_bytes(mmap[14..16].try_into().unwrap());
+
+        if num_sections != 6 {
+            return Err(StrataError::UnsupportedVersion { version: num_sections });
+        }
+
+        // Try both layouts and pick the valid one
+        let mut best_layout = None;
+        let mut best_sections = [SectionEntry {
             file_offset: 0,
             byte_length: 0,
             sha256: [0; 32],
@@ -275,42 +255,76 @@ impl StrataFileReader {
             flags: 0,
             reserved: 0,
         }; 6];
-        
-        // Section table is at section_table_offset from the start of the header frame
-        let table_start = 6 + section_table_offset as usize;
-        
-        for i in 0..num_sections.min(6) as usize {
-            let entry_offset = table_start + i * 64;
-            
-            if entry_offset + 64 > mmap.len() {
+
+        for &(table_off, page_size, layout_id) in &[
+            (STRATA_TABLE_OFFSET_4K, STRATA_PAGE_SIZE_4K, 0u8),
+            (STRATA_TABLE_OFFSET_16K, STRATA_PAGE_SIZE_16K, 1u8),
+        ] {
+            if table_off + 6 * 64 > mmap.len() {
+                continue;
+            }
+
+            let mut sections = [SectionEntry {
+                file_offset: 0,
+                byte_length: 0,
+                sha256: [0; 32],
+                section_id: 0,
+                flags: 0,
+                reserved: 0,
+            }; 6];
+
+            let mut valid = true;
+            for i in 0..6 {
+                let entry_off = table_off + i * 64;
+
+                sections[i] = SectionEntry {
+                    file_offset: u64::from_le_bytes(mmap[entry_off..entry_off+8].try_into().unwrap()),
+                    byte_length: u64::from_le_bytes(mmap[entry_off+8..entry_off+16].try_into().unwrap()),
+                    sha256: mmap[entry_off+16..entry_off+48].try_into().unwrap(),
+                    section_id: u32::from_le_bytes(mmap[entry_off+48..entry_off+52].try_into().unwrap()),
+                    flags: u32::from_le_bytes(mmap[entry_off+52..entry_off+56].try_into().unwrap()),
+                    reserved: u64::from_le_bytes(mmap[entry_off+56..entry_off+64].try_into().unwrap()),
+                };
+
+                // Validate: section_id must equal index, offset must be page-aligned
+                if sections[i].section_id != i as u32 {
+                    valid = false;
+                    break;
+                }
+                if sections[i].byte_length > 0 && sections[i].file_offset % page_size != 0 {
+                    valid = false;
+                    break;
+                }
+            }
+
+            if valid {
+                best_layout = Some(layout_id);
+                best_sections = sections;
                 break;
             }
-            
-            sections[i] = SectionEntry {
-                file_offset: u64::from_le_bytes(mmap[entry_offset..entry_offset+8].try_into().unwrap()),
-                byte_length: u64::from_le_bytes(mmap[entry_offset+8..entry_offset+16].try_into().unwrap()),
-                sha256: mmap[entry_offset+16..entry_offset+48].try_into().unwrap(),
-                section_id: u32::from_le_bytes(mmap[entry_offset+48..entry_offset+52].try_into().unwrap()),
-                flags: u32::from_le_bytes(mmap[entry_offset+52..entry_offset+56].try_into().unwrap()),
-                reserved: u64::from_le_bytes(mmap[entry_offset+56..entry_offset+64].try_into().unwrap()),
-            };
         }
-        
-        let engram_shard_sha256 = if mmap.len() >= table_start + 6*64 + 32 {
-            mmap[table_start + 6*64..table_start + 6*64 + 32].try_into().unwrap()
+
+        let layout = best_layout.ok_or_else(|| StrataError::SectionNotFound { id: 0 })?;
+        let page_size = if layout == 0 { STRATA_PAGE_SIZE_4K } else { STRATA_PAGE_SIZE_16K };
+        let section_table_offset = if layout == 0 { STRATA_TABLE_OFFSET_4K as u32 } else { STRATA_TABLE_OFFSET_16K as u32 };
+
+        // Engram shard SHA256 is at section_table_offset + 384 bytes
+        let engram_off = section_table_offset as usize + 6 * 64;
+        let engram_shard_sha256 = if engram_off + 32 <= mmap.len() {
+            mmap[engram_off..engram_off+32].try_into().unwrap()
         } else {
             [0; 32]
         };
-        
+
         Ok(StrataHeader {
             flags,
             profile,
             num_sections,
             layout,
-            page_size,
+            page_size: page_size as u32,
             section_table_offset,
-            tile_layout_id,
-            sections,
+            tile_layout_id: 0, // Not used in current implementation
+            sections: best_sections,
             engram_shard_sha256,
         })
     }
@@ -547,15 +561,21 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     out[sb_idx * 256 + i] = payload[i] as f32 * eff[i / 64];
                 }
             },
-            SkCodec::S2_K | SkCodec::S2_E8P => {
-                // 2-bit symmetric half-integer: q in 0..3, value = (q - 1.5) * eff
-                // Packed 4 values per byte
+            SkCodec::S2_K => {
+                // 2-bit unsigned: q in 0..3, value = (q - 1.5) * eff
                 for i in 0..256 {
                     let byte_idx = i / 4;
                     let bit_offset = (i % 4) * 2;
                     let q = (payload[byte_idx] >> bit_offset) & 0x3;
-                    out[sb_idx * 256 + i] = (q as f32 - 1.5) * eff[i / 64];
+                    out[sb_idx * 256 + i] = (q as f32 - half) * eff[i / 64];
                 }
+            }
+            SkCodec::S2_E8P => {
+                // E8P Gosset codebook: 32 uint16 pairs, each covering 8 weights
+                // Low byte = codebook index (0-255), high byte = sign bits
+                // TODO: Implement E8P codebook table lookup
+                // For now, placeholder that produces zeros
+                out[sb_idx * 256..(sb_idx + 1) * 256].iter_mut().for_each(|v| *v = 0.0);
             },
             SkCodec::S3_K => {
                 // 3-bit symmetric half-integer: q in 0..7, value = (q - 3.5) * eff
