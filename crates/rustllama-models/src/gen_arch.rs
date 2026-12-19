@@ -565,7 +565,7 @@ pub fn load_seq_model_with_ple(
     gguf: &Gguf,
     ple_gguf: Option<&Gguf>,
 ) -> Result<SeqLoaded, LlamaLoadError> {
-    Self::load_seq_model_inner(gguf, ple_gguf, None)
+    load_seq_model_inner(gguf, ple_gguf, None)
 }
 
 /// Load with an external .strata container for Strata's Compact Qwen4 model.
@@ -576,7 +576,7 @@ pub fn load_seq_model_with_ple_and_strata(
     ple_gguf: Option<&Gguf>,
     strata_path: Option<&std::path::Path>,
 ) -> Result<SeqLoaded, LlamaLoadError> {
-    Self::load_seq_model_inner(gguf, ple_gguf, strata_path)
+    load_seq_model_inner(gguf, ple_gguf, strata_path)
 }
 
 fn load_seq_model_inner(
