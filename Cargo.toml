@@ -4,6 +4,7 @@ members = [
     "crates/rustllama-gguf",
     "crates/rustllama-rag",
     "crates/rustllama-safetensors",
+    "crates/rustllama-strata",
     "crates/rustllama-tensor",
     "crates/rustllama-tokenizer",
     "crates/rustllama-kernels-cpu",

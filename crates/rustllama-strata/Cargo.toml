@@ -1,0 +1,22 @@
+[package]
+name = "rustllama-strata"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Reader for Strata's .strata v1.1 container format — parse the binary header, section table, manifest JSON, expert directory, and decode S_K quantized MoE expert bodies."
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+memmap2.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+rustllama-tensor = { path = "../rustllama-tensor" }
+
+[dev-dependencies]

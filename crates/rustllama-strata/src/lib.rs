@@ -1,0 +1,656 @@
+//! Reader for Strata's `.strata` v1.1 container format.
+//!
+//! The `.strata` file is a proprietary binary container used by the Strata inference
+//! engine to store large MoE models with tiered memory placement. This crate provides:
+//!
+//! - Parsing of the binary header and section table
+//! - Extraction of the JSON manifest (model config, tensor metadata)
+//! - Reading the expert directory (Section 3) which maps (layer, expert) → body offset
+//! - Decoding S_K quantized expert bodies from Section 4
+//!
+//! The format is documented in Strata's source at:
+//! https://github.com/Niko1221/Strata/blob/main/engine/include/strata/artifact/strata_reader.hpp
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use half::f16;
+use memmap2::Mmap;
+use serde_json::Value;
+use thiserror::Error;
+
+/// Errors that can occur when reading a .strata file.
+#[derive(Error, Debug)]
+pub enum StrataError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Invalid magic bytes: expected 'STRATA\\0\\x01', got {got:?}")]
+    InvalidMagic { got: [u8; 8] },
+
+    #[error("Unsupported format version: {version}")]
+    UnsupportedVersion { version: u16 },
+
+    #[error("Section {id} not found in section table")]
+    SectionNotFound { id: u32 },
+
+    #[error("Expert directory index out of bounds: {index} (max {max})")]
+    ExpertIndexOutOfBounds { index: usize, max: usize },
+
+    #[error("Manifest JSON parse error: {0}")]
+    ManifestParse(#[from] serde_json::Error),
+
+    #[error("Unknown S_K codec ID: {id}")]
+    UnknownCodec { id: u8 },
+
+    #[error("Expert body size mismatch: expected {expected}, got {actual}")]
+    BodySizeMismatch { expected: usize, actual: usize },
+}
+
+/// The magic bytes at the start of every .strata file (8 bytes: "STRATA\0\x01").
+const STRATA_MAGIC: &[u8; 8] = b"STRATA\x00\x01";
+
+/// Section IDs in the .strata container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionId {
+    /// Section 0: Header frame (contains the section table)
+    Header = 0,
+    /// Section 1: Trunk tensors (dense weights, embeddings, etc.)
+    Trunk = 1,
+    /// Section 2: Pre-knowing data (lookahead buffers, screening IDs)
+    PreKnowing = 2,
+    /// Section 3: Expert directory (maps layer/expert → body offset in S4)
+    ExpertDir = 3,
+    /// Section 4: Expert bodies (raw Q4S-encoded MoE expert weights)
+    ExpertBody = 4,
+    /// Section 5: Self-check / checksum data
+    SelfCheck = 5,
+}
+
+/// A single entry in the section table.
+#[derive(Debug, Clone, Copy)]
+pub struct SectionEntry {
+    pub file_offset: u64,
+    pub byte_length: u64,
+    pub sha256: [u8; 32],
+    pub section_id: u32,
+    pub flags: u32,
+    pub reserved: u64,
+}
+
+/// The file header of a .strata container.
+#[derive(Debug, Clone)]
+pub struct StrataHeader {
+    pub flags: u32,
+    pub profile: u16,
+    pub num_sections: u16,
+    pub layout: u8, // 0 = Page4K, 1 = Page16K
+    pub page_size: u32,
+    pub section_table_offset: u32,
+    pub tile_layout_id: u16,
+    pub sections: [SectionEntry; 6],
+    pub engram_shard_sha256: [u8; 32],
+}
+
+/// An entry in the expert directory (Section 3).
+#[derive(Debug, Clone, Copy)]
+pub struct ExpertEntry {
+    pub expert_id: u16,
+    pub gu_code_id: u8,   // S_K codec for gate/up matrix
+    pub dn_code_id: u8,   // S_K codec for down matrix
+    pub cluster_id: u16,
+    pub flags: u16,
+    pub body_offset: u64, // offset within Section 4
+    pub body_bytes: u32,
+    pub dn_offset: u32,
+    pub aux_offsets: [u32; 2],
+}
+
+/// The Q4S blob header prepended to each expert in VRAM (not in the file itself).
+#[derive(Debug, Clone, Copy)]
+pub struct Q4sBlobHeader {
+    pub magic: u32,       // 0x31533451 ("Q4S1")
+    pub gu_code: u8,      // S_K code for W_gu [2*n_ff, n_embd]
+    pub dn_code: u8,      // S_K code for W_dn [n_embd, n_ff]
+    pub flags: u16,       // bit 0: has S_xd prefix
+    pub dn_off: u32,      // byte offset of W_dn from body start
+    pub body_bytes: u32,
+    pub sxd_off: i32,     // byte offset of fp16 S_xd[n_ff], -1 if absent
+    pub gu_off: u32,      // byte offset of W_gu from body start
+    pub layer: u32,
+    pub expert: u32,
+}
+
+/// S_K codec identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkCodec {
+    S1_25 = 0,
+    S1_5  = 1,
+    S2_K  = 2,
+    S3_K  = 3,
+    S4_K  = 4,
+    S5_K  = 5,
+    S6_K  = 6,
+    S2_E8P = 7,
+    S8_K  = 8,
+}
+
+impl SkCodec {
+    /// Superblock size in bytes for this codec.
+    pub fn superblock_bytes(self) -> usize {
+        match self {
+            SkCodec::S1_25 => 48,
+            SkCodec::S1_5  => 58,
+            SkCodec::S2_K  => 70,
+            SkCodec::S3_K  => 102,
+            SkCodec::S4_K  => 134,
+            SkCodec::S5_K  => 166,
+            SkCodec::S6_K  => 198,
+            SkCodec::S2_E8P => 70, // Same as S2_K structurally
+            SkCodec::S8_K  => 262,
+        }
+    }
+
+    /// Number of weights per superblock (always 256).
+    pub const WEIGHTS_PER_SB: usize = 256;
+}
+
+/// Main reader for a .strata file.
+pub struct StrataFileReader {
+    mmap: Mmap,
+    header: StrataHeader,
+    manifest: Value,
+    expert_dir: Vec<ExpertEntry>,
+    
+    // Cached section offsets for fast access
+    trunk_offset: u64,
+    trunk_len: u64,
+    expert_body_offset: u64,
+    expert_body_len: u64,
+}
+
+impl StrataFileReader {
+    /// Open and parse a .strata file.
+    pub fn open(path: &Path) -> Result<Self, StrataError> {
+        let file = File::open(path)?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        
+        // Check magic bytes (8 bytes: "STRATA\0\x01")
+        if mmap.len() < 8 || &mmap[..8] != STRATA_MAGIC {
+            return Err(StrataError::InvalidMagic {
+                got: mmap.get(..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 8]),
+            });
+        }
+        
+        // Parse header (starting at offset 8, after the 8-byte magic)
+        let header = Self::parse_header(&mmap)?;
+        
+        // Find and parse the manifest JSON from Section 0 or as a separate section
+        let manifest = Self::extract_manifest(&mmap, &header)?;
+        
+        // Parse expert directory from Section 3
+        let expert_dir = Self::parse_expert_directory(&mmap, &header)?;
+        
+        // Cache section offsets
+        let (trunk_offset, trunk_len) = header.sections[1..2]
+            .first()
+            .map(|s| (s.file_offset, s.byte_length))
+            .unwrap_or((0, 0));
+        
+        let (expert_body_offset, expert_body_len) = header.sections[4..5]
+            .first()
+            .map(|s| (s.file_offset, s.byte_length))
+            .unwrap_or((0, 0));
+        
+        Ok(Self {
+            mmap,
+            header,
+            manifest,
+            expert_dir,
+            trunk_offset,
+            trunk_len,
+            expert_body_offset,
+            expert_body_len,
+        })
+    }
+
+    fn parse_header(mmap: &Mmap) -> Result<StrataHeader, StrataError> {
+        // The header starts after the 6-byte magic
+        // Based on strata_reader.hpp, the layout is:
+        // - flags: u32
+        // - profile: u16  
+        // - num_sections: u16
+        // - layout: u8
+        // - page_size: u32
+        // - section_table_offset: u32
+        // - tile_layout_id: u16
+        // - sections[6]: each 64 bytes
+        
+        if mmap.len() < 100 {
+            return Err(StrataError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "File too small for header",
+            )));
+        }
+        
+        let mut offset = 6; // Skip magic
+        
+        let flags = u32::from_le_bytes(mmap[offset..offset+4].try_into().unwrap());
+        offset += 4;
+        
+        let profile = u16::from_le_bytes(mmap[offset..offset+2].try_into().unwrap());
+        offset += 2;
+        
+        let num_sections = u16::from_le_bytes(mmap[offset..offset+2].try_into().unwrap());
+        offset += 2;
+        
+        let layout = mmap[offset];
+        offset += 1;
+        
+        let page_size = u32::from_le_bytes(mmap[offset..offset+4].try_into().unwrap());
+        offset += 4;
+        
+        let section_table_offset = u32::from_le_bytes(mmap[offset..offset+4].try_into().unwrap());
+        offset += 4;
+        
+        let tile_layout_id = u16::from_le_bytes(mmap[offset..offset+2].try_into().unwrap());
+        // Skip padding to align
+        
+        // Parse section entries (each 64 bytes)
+        let mut sections = [SectionEntry {
+            file_offset: 0,
+            byte_length: 0,
+            sha256: [0; 32],
+            section_id: 0,
+            flags: 0,
+            reserved: 0,
+        }; 6];
+        
+        // Section table is at section_table_offset from the start of the header frame
+        let table_start = 6 + section_table_offset as usize;
+        
+        for i in 0..num_sections.min(6) as usize {
+            let entry_offset = table_start + i * 64;
+            
+            if entry_offset + 64 > mmap.len() {
+                break;
+            }
+            
+            sections[i] = SectionEntry {
+                file_offset: u64::from_le_bytes(mmap[entry_offset..entry_offset+8].try_into().unwrap()),
+                byte_length: u64::from_le_bytes(mmap[entry_offset+8..entry_offset+16].try_into().unwrap()),
+                sha256: mmap[entry_offset+16..entry_offset+48].try_into().unwrap(),
+                section_id: u32::from_le_bytes(mmap[entry_offset+48..entry_offset+52].try_into().unwrap()),
+                flags: u32::from_le_bytes(mmap[entry_offset+52..entry_offset+56].try_into().unwrap()),
+                reserved: u64::from_le_bytes(mmap[entry_offset+56..entry_offset+64].try_into().unwrap()),
+            };
+        }
+        
+        let engram_shard_sha256 = if mmap.len() >= table_start + 6*64 + 32 {
+            mmap[table_start + 6*64..table_start + 6*64 + 32].try_into().unwrap()
+        } else {
+            [0; 32]
+        };
+        
+        Ok(StrataHeader {
+            flags,
+            profile,
+            num_sections,
+            layout,
+            page_size,
+            section_table_offset,
+            tile_layout_id,
+            sections,
+            engram_shard_sha256,
+        })
+    }
+
+    fn extract_manifest(mmap: &Mmap, header: &StrataHeader) -> Result<Value, StrataError> {
+        // The manifest JSON is typically stored in Section 0 (header frame) 
+        // or as a separate section. Look for it after the section table.
+        
+        // Try to find JSON by looking for '{' after the header
+        let search_start = 6 + header.section_table_offset as usize + (header.num_sections as usize * 64);
+        
+        // Scan for the start of JSON
+        let mut json_start = None;
+        for i in search_start..mmap.len().saturating_sub(1000) {
+            if mmap[i] == b'{' {
+                json_start = Some(i);
+                break;
+            }
+        }
+        
+        let json_start = json_start.ok_or_else(|| StrataError::SectionNotFound { id: 0 })?;
+        
+        // Find the end of the JSON (matching closing brace)
+        let mut depth = 0;
+        let mut json_end = json_start;
+        
+        for i in json_start..mmap.len() {
+            match mmap[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        json_end = i + 1;
+                        break;
+                    }
+                },
+                _ => {}
+            }
+        }
+        
+        let json_bytes = &mmap[json_start..json_end];
+        let manifest: Value = serde_json::from_slice(json_bytes)?;
+        
+        Ok(manifest)
+    }
+
+    fn parse_expert_directory(mmap: &Mmap, header: &StrataHeader) -> Result<Vec<ExpertEntry>, StrataError> {
+        // Expert directory is in Section 3
+        let dir_section = &header.sections[3];
+        
+        if dir_section.file_offset + dir_section.byte_length > mmap.len() as u64 {
+            return Err(StrataError::SectionNotFound { id: 3 });
+        }
+        
+        let dir_data = &mmap[dir_section.file_offset as usize..(dir_section.file_offset + dir_section.byte_length) as usize];
+        
+        // Each entry is 32 bytes
+        let num_entries = dir_data.len() / 32;
+        
+        let mut entries = Vec::with_capacity(num_entries);
+        
+        for i in 0..num_entries {
+            let offset = i * 32;
+            
+            if offset + 32 > dir_data.len() {
+                break;
+            }
+            
+            entries.push(ExpertEntry {
+                expert_id: u16::from_le_bytes(dir_data[offset..offset+2].try_into().unwrap()),
+                gu_code_id: dir_data[offset+2],
+                dn_code_id: dir_data[offset+3],
+                cluster_id: u16::from_le_bytes(dir_data[offset+4..offset+6].try_into().unwrap()),
+                flags: u16::from_le_bytes(dir_data[offset+6..offset+8].try_into().unwrap()),
+                body_offset: u64::from_le_bytes(dir_data[offset+8..offset+16].try_into().unwrap()),
+                body_bytes: u32::from_le_bytes(dir_data[offset+16..offset+20].try_into().unwrap()),
+                dn_offset: u32::from_le_bytes(dir_data[offset+20..offset+24].try_into().unwrap()),
+                aux_offsets: [
+                    u32::from_le_bytes(dir_data[offset+24..offset+28].try_into().unwrap()),
+                    u32::from_le_bytes(dir_data[offset+28..offset+32].try_into().unwrap()),
+                ],
+            });
+        }
+        
+        Ok(entries)
+    }
+
+    /// Get the manifest JSON.
+    pub fn manifest(&self) -> &Value {
+        &self.manifest
+    }
+
+    /// Get the number of experts in the directory.
+    pub fn num_experts(&self) -> usize {
+        self.expert_dir.len()
+    }
+
+    /// Read one expert's raw body bytes from Section 4.
+    pub fn read_expert_body(&self, dir_index: usize) -> Result<&[u8], StrataError> {
+        if dir_index >= self.expert_dir.len() {
+            return Err(StrataError::ExpertIndexOutOfBounds {
+                index: dir_index,
+                max: self.expert_dir.len(),
+            });
+        }
+        
+        let entry = &self.expert_dir[dir_index];
+        let abs_offset = self.expert_body_offset + entry.body_offset;
+        let end = abs_offset + entry.body_bytes as u64;
+        
+        if end > self.mmap.len() as u64 {
+            return Err(StrataError::BodySizeMismatch {
+                expected: entry.body_bytes as usize,
+                actual: (self.mmap.len() as u64 - abs_offset) as usize,
+            });
+        }
+        
+        Ok(&self.mmap[abs_offset as usize..end as usize])
+    }
+
+    /// Get the expert directory entry for a given index.
+    pub fn expert_entry(&self, dir_index: usize) -> Option<&ExpertEntry> {
+        self.expert_dir.get(dir_index)
+    }
+
+    /// Decode an expert's gate/up and down matrices from its raw body.
+    /// Returns (gate_up, down) as f32 arrays with shapes [2*n_ff, n_embd] and [n_embd, n_ff].
+    pub fn decode_expert(&self, dir_index: usize, n_embd: usize, n_ff: usize) -> Result<(Vec<f32>, Vec<f32>), StrataError> {
+        let body = self.read_expert_body(dir_index)?;
+        let entry = self.expert_dir.get(dir_index).ok_or(StrataError::ExpertIndexOutOfBounds {
+            index: dir_index,
+            max: self.expert_dir.len(),
+        })?;
+        
+        let gu_codec = SkCodec::try_from(entry.gu_code_id)
+            .map_err(|_| StrataError::UnknownCodec { id: entry.gu_code_id })?;
+        let dn_codec = SkCodec::try_from(entry.dn_code_id)
+            .map_err(|_| StrataError::UnknownCodec { id: entry.dn_code_id })?;
+        
+        // Calculate expected sizes
+        let qk_s = 256;
+        let gu_rows = 2 * n_ff;
+        let dn_rows = n_embd;
+        
+        let gu_cols = n_embd;
+        let dn_cols = n_ff;
+        
+        let gu_n_sb_per_row = gu_cols / qk_s;
+        let dn_n_sb_per_row = dn_cols / qk_s;
+        
+        let gu_sb_bytes = gu_codec.superblock_bytes();
+        let dn_sb_bytes = dn_codec.superblock_bytes();
+        
+        let gu_data_size = gu_rows * gu_n_sb_per_row * gu_sb_bytes;
+        let dn_data_size = dn_rows * dn_n_sb_per_row * dn_sb_bytes;
+        
+        // Decode gate/up
+        let mut gate_up = vec![0.0f32; gu_rows * gu_cols];
+        for row in 0..gu_rows {
+            let row_offset = row * gu_n_sb_per_row * gu_sb_bytes;
+            let row_data = &body[row_offset..row_offset + gu_n_sb_per_row * gu_sb_bytes];
+            
+            decode_sk_row(row_data, gu_codec, &mut gate_up[row * gu_cols..(row + 1) * gu_cols]);
+        }
+        
+        // Decode down
+        let mut down = vec![0.0f32; dn_rows * dn_cols];
+        for row in 0..dn_rows {
+            let row_offset = gu_data_size + row * dn_n_sb_per_row * dn_sb_bytes;
+            let row_data = &body[row_offset..row_offset + dn_n_sb_per_row * dn_sb_bytes];
+            
+            decode_sk_row(row_data, dn_codec, &mut down[row * dn_cols..(row + 1) * dn_cols]);
+        }
+        
+        Ok((gate_up, down))
+    }
+}
+
+impl TryFrom<u8> for SkCodec {
+    type Error = StrataError;
+    
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(SkCodec::S1_25),
+            1 => Ok(SkCodec::S1_5),
+            2 => Ok(SkCodec::S2_K),
+            3 => Ok(SkCodec::S3_K),
+            4 => Ok(SkCodec::S4_K),
+            5 => Ok(SkCodec::S5_K),
+            6 => Ok(SkCodec::S6_K),
+            7 => Ok(SkCodec::S2_E8P),
+            8 => Ok(SkCodec::S8_K),
+            _ => Err(StrataError::UnknownCodec { id: value }),
+        }
+    }
+}
+
+/// Decode one row of S_K quantized weights (256 values per superblock).
+fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
+    let n_sb = out.len() / 256;
+    let sb_bytes = codec.superblock_bytes();
+    
+    for sb_idx in 0..n_sb {
+        let sb_offset = sb_idx * sb_bytes;
+        let sb_data = &raw[sb_offset..sb_offset + sb_bytes];
+        
+        // Parse header: 2 bytes fp16 D scale + 4 bytes u multipliers
+        let d_bits = u16::from_le_bytes(sb_data[0..2].try_into().unwrap());
+        let d_scale = f16::from_bits(d_bits).to_f32();
+        
+        let u_vals = [
+            sb_data[2] as f32 / 255.0,
+            sb_data[3] as f32 / 255.0,
+            sb_data[4] as f32 / 255.0,
+            sb_data[5] as f32 / 255.0,
+        ];
+        
+        // Effective scale per sub-group (64 weights each)
+        let eff = [
+            d_scale * u_vals[0],
+            d_scale * u_vals[1],
+            d_scale * u_vals[2],
+            d_scale * u_vals[3],
+        ];
+        
+        let payload = &sb_data[6..];
+        
+        match codec {
+            SkCodec::S8_K => {
+                // 256 int8 values directly
+                for i in 0..256 {
+                    out[sb_idx * 256 + i] = payload[i] as f32 * eff[i / 64];
+                }
+            },
+            SkCodec::S2_K | SkCodec::S2_E8P => {
+                // 2-bit symmetric half-integer: q in 0..3, value = (q - 1.5) * eff
+                // Packed 4 values per byte
+                for i in 0..256 {
+                    let byte_idx = i / 4;
+                    let bit_offset = (i % 4) * 2;
+                    let q = (payload[byte_idx] >> bit_offset) & 0x3;
+                    out[sb_idx * 256 + i] = (q as f32 - 1.5) * eff[i / 64];
+                }
+            },
+            SkCodec::S3_K => {
+                // 3-bit symmetric half-integer: q in 0..7, value = (q - 3.5) * eff
+                // Packed across bytes with bit shifting
+                for i in 0..256 {
+                    let bit_pos = i * 3;
+                    let byte_idx = bit_pos / 8;
+                    let bit_offset = bit_pos % 8;
+                    
+                    let q = if bit_offset <= 5 {
+                        (payload[byte_idx] >> bit_offset) & 0x7
+                    } else {
+                        ((payload[byte_idx] >> bit_offset) | (payload.get(byte_idx + 1).copied().unwrap_or(0) << (8 - bit_offset))) & 0x7
+                    };
+                    
+                    out[sb_idx * 256 + i] = (q as f32 - 3.5) * eff[i / 64];
+                }
+            },
+            SkCodec::S4_K => {
+                // 4-bit symmetric half-integer: q in 0..15, value = (q - 7.5) * eff
+                // Nibbles: low then high per byte
+                for i in 0..256 {
+                    let byte_idx = i / 2;
+                    let is_high = i % 2;
+                    
+                    let q = if is_high == 0 {
+                        payload[byte_idx] & 0xF
+                    } else {
+                        (payload[byte_idx] >> 4) & 0xF
+                    };
+                    
+                    out[sb_idx * 256 + i] = (q as f32 - 7.5) * eff[i / 64];
+                }
+            },
+            SkCodec::S5_K => {
+                // 5-bit symmetric half-integer: q in 0..31, value = (q - 15.5) * eff
+                for i in 0..256 {
+                    let bit_pos = i * 5;
+                    let byte_idx = bit_pos / 8;
+                    let bit_offset = bit_pos % 8;
+                    
+                    let q = if bit_offset <= 3 {
+                        (payload[byte_idx] >> bit_offset) & 0x1F
+                    } else {
+                        ((payload[byte_idx] >> bit_offset) | (payload.get(byte_idx + 1).copied().unwrap_or(0) << (8 - bit_offset))) & 0x1F
+                    };
+                    
+                    out[sb_idx * 256 + i] = (q as f32 - 15.5) * eff[i / 64];
+                }
+            },
+            SkCodec::S6_K => {
+                // 6-bit symmetric half-integer: q in 0..63, value = (q - 31.5) * eff
+                for i in 0..256 {
+                    let bit_pos = i * 6;
+                    let byte_idx = bit_pos / 8;
+                    let bit_offset = bit_pos % 8;
+                    
+                    let q = if bit_offset <= 2 {
+                        (payload[byte_idx] >> bit_offset) & 0x3F
+                    } else {
+                        ((payload[byte_idx] >> bit_offset) | (payload.get(byte_idx + 1).copied().unwrap_or(0) << (8 - bit_offset))) & 0x3F
+                    };
+                    
+                    out[sb_idx * 256 + i] = (q as f32 - 31.5) * eff[i / 64];
+                }
+            },
+            SkCodec::S1_5 | SkCodec::S1_25 => {
+                // These require special tables (ternary / lattice) - placeholder for now
+                // Will be implemented after subagent analysis completes
+                out[sb_idx * 256..(sb_idx + 1) * 256].iter_mut().for_each(|v| *v = 0.0);
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    #[test]
+    fn test_codec_sizes() {
+        assert_eq!(SkCodec::S2_K.superblock_bytes(), 70);
+        assert_eq!(SkCodec::S3_K.superblock_bytes(), 102);
+        assert_eq!(SkCodec::S4_K.superblock_bytes(), 134);
+        assert_eq!(SkCodec::S8_K.superblock_bytes(), 262);
+    }
+    
+    #[test]
+    fn test_decode_s2k() {
+        // Create a simple S2_K superblock with known values
+        let mut sb = vec![0u8; 70];
+        
+        // D scale = 1.0 (fp16 bits 0x3C00)
+        sb[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        
+        // u multipliers = [255, 255, 255, 255] -> eff = 1.0 for all sub-groups
+        sb[2..6].copy_from_slice(&[255, 255, 255, 255]);
+        
+        // Payload: all zeros -> q=0 -> value = (0 - 1.5) * 1.0 = -1.5
+        // (payload is bytes 6..70, already zero)
+        
+        let mut out = vec![0.0f32; 256];
+        decode_sk_row(&sb, SkCodec::S2_K, &mut out);
+        
+        // All values should be -1.5
+        assert!(out.iter().all(|&v| (v + 1.5).abs() < 1e-6));
+    }
+}
