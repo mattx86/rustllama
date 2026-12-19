@@ -106,6 +106,34 @@ External HC NextN/MTP draft head support is complete and working:
 3. **Assess gap** — if within 2x of Strata after Phase 1b+2, may be acceptable for now
 4. **Otherwise proceed to Phase 3** — multi-day effort for full device decode
 
+## Investigation Findings (2026-12-19)
+
+### Compact Qwen4 Architecture Incompatibility
+
+After investigating Strata's Compact Qwen4 model, we discovered a fundamental architecture mismatch:
+
+**What we found:**
+- Compact.gguf (3.4 GB) is a GGUF conversion of Strata's proprietary `.strata` format (15 GB)
+- The model uses **Qwen3.8-Flash-Next architecture**: hyper-connections + GDN (Gated Delta Net) layers + sparse attention
+- Expert tensors have shape `256×1×256`, NOT standard MoE FFN layout `[n_exp][d_ff][d_model]`
+- These "experts" are likely GDN state parameters or hyper-connection weights, not traditional FFN experts
+
+**Root cause:**
+rustllama's Qwen4 loader expects standard transformer MoE architecture:
+```rust
+let d_ff = gate_big.element_count() / (n_exp * d);  // Yields 0 for Compact model
+```
+
+For Compact: `65536 / (256 × 2048) = 0` → triggers our guard (commit 9c1c740)
+
+**Options:**
+1. ✅ **Document as unsupported** — Compact uses different architecture than rustllama supports
+2. 🔲 **Implement GDN/hyper-connection support** — major effort (~3-5 days), requires Strata engine reverse-engineering
+3. ✅ **Use full Qwen4** — already works, ~5 tok/s (host-bound decode until Phase 3)
+
+**Recommendation:** 
+Document Compact as unsupported for now. Focus on Phase 3 (device-resident decode) to improve full Qwen4 performance from ~5 tok/s toward Strata's ~26 tok/s. The architectural gap makes Compact support a much larger effort than initially estimated.
+
 ## Files Modified in Commit a2b65f2
 
 - `crates/rustllama-config/src/lib.rs` — added `ple_path` field
