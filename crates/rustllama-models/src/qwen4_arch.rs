@@ -680,17 +680,32 @@ pub fn detect(gguf: &Gguf) -> bool {
 
 impl Qwen4Model {
     pub fn load(gguf: &Gguf) -> Result<Self, LlamaLoadError> {
-        Self::load_inner(gguf, None)
+        Self::load_inner(gguf, None, None)
     }
 
     /// Load with an external PLE GGUF (for models like Strata's Compact Qwen4
     /// that ship the per-layer embedding table separately). The `ple_gguf`
     /// should contain the `per_layer_token_embd.weight` tensor.
     pub fn load_with_external_ple(gguf: &Gguf, ple_gguf: &Gguf) -> Result<Self, LlamaLoadError> {
-        Self::load_inner(gguf, Some(ple_gguf))
+        Self::load_inner(gguf, Some(ple_gguf), None)
     }
 
-    fn load_inner(gguf: &Gguf, ple_gguf: Option<&Gguf>) -> Result<Self, LlamaLoadError> {
+    /// Load with an external .strata container for real MoE expert weights.
+    /// This is needed when the GGUF export has placeholder tensors (256x1x256 shapes)
+    /// but the actual weights are in Strata's proprietary binary format.
+    pub fn load_with_strata(
+        gguf: &Gguf,
+        ple_gguf: Option<&Gguf>,
+        strata_path: Option<&std::path::Path>,
+    ) -> Result<Self, LlamaLoadError> {
+        Self::load_inner(gguf, ple_gguf, strata_path)
+    }
+
+    fn load_inner(
+        gguf: &Gguf,
+        ple_gguf: Option<&Gguf>,
+        strata_path: Option<&std::path::Path>,
+    ) -> Result<Self, LlamaLoadError> {
         let arch = gguf
             .architecture()
             .ok_or_else(|| missing("general.architecture".into()))?
@@ -813,28 +828,74 @@ impl Qwen4Model {
             let up_big = w("ffn_up_exps.weight")?;
             let down_big = w("ffn_down_exps.weight")?;
             let d_ff = gate_big.element_count() as usize / (n_exp * d);
-            // Guard against degenerate expert dimensions (e.g., Strata's Compact Qwen4
-            // where experts may use a different layout or operate on smaller dims).
-            if d_ff == 0 {
-                return Err(bad(format!(
-                    "qwen4exp: invalid MoE expert dimensions: d_ff=0 (gate tensor has {} elements, expected at least {} for n_exp={} experts with d={})",
-                    gate_big.element_count(),
-                    n_exp * d,
-                    n_exp,
-                    d
-                )));
-            }
-            let views = |b: &Tensor, r: usize, c: usize| {
-                (0..n_exp)
-                    .map(|e| crate::moe::expert_view(b, e, r, c))
-                    .collect::<Vec<_>>()
+            
+            // If we have a .strata path and the GGUF has placeholder experts,
+            // load real weights from the container.
+            let (gate_views, up_views, down_views) = if d_ff == 0 {
+                if let Some(strata_path) = strata_path {
+                    // Load from .strata container
+                    let reader = rustllama_strata::StrataFileReader::open(strata_path)
+                        .map_err(|e| bad(format!("qwen4exp: failed to open .strata: {}", e)))?;
+                    
+                    // Decode all experts (this is expensive but necessary)
+                    let mut gate_tensors = Vec::with_capacity(n_exp);
+                    let mut up_tensors = Vec::with_capacity(n_exp);
+                    let mut down_tensors = Vec::with_capacity(n_exp);
+                    
+                    for expert_idx in 0..n_exp {
+                        // Get expert entry from directory
+                        let dir_index = i * n_exp + expert_idx;
+                        let entry = reader.expert_entry(dir_index)
+                            .ok_or_else(|| bad(format!("qwen4exp: expert {} not found in .strata", expert_idx)))?;
+                        
+                        // Decode gate/up and down matrices
+                        // For Compact Qwen4: n_embd=2048, moe_intermediate_size=512
+                        let (gate_up, down) = reader.decode_expert(dir_index, d, 512)
+                            .map_err(|e| bad(format!("qwen4exp: failed to decode expert {}: {}", expert_idx, e)))?;
+                        
+                        // Split gate_up into gate and up (each is [d_ff, d])
+                        let gate_slice = &gate_up[..d * 512];
+                        let up_slice = &gate_up[d * 512..];
+                        
+                        // Create tensors from slices
+                        let gate_t = Tensor::from_f32_slice(gate_slice, &[512, d])
+                            .map_err(|e| bad(format!("qwen4exp: invalid gate tensor shape: {}", e)))?;
+                        let up_t = Tensor::from_f32_slice(up_slice, &[512, d])
+                            .map_err(|e| bad(format!("qwen4exp: invalid up tensor shape: {}", e)))?;
+                        let down_t = Tensor::from_f32_slice(&down, &[d, 512])
+                            .map_err(|e| bad(format!("qwen4exp: invalid down tensor shape: {}", e)))?;
+                        
+                        gate_tensors.push(gate_t);
+                        up_tensors.push(up_t);
+                        down_tensors.push(down_t);
+                    }
+                    
+                    // Return views instead of big tensors
+                    (gate_tensors, up_tensors, down_tensors)
+                } else {
+                    return Err(bad(format!(
+                        "qwen4exp: invalid MoE expert dimensions: d_ff=0 (gate tensor has {} elements, expected at least {} for n_exp={} experts with d={}). Provide a .strata path to load real weights.",
+                        gate_big.element_count(),
+                        n_exp * d,
+                        n_exp,
+                        d
+                    )));
+                }
+            } else {
+                // Normal path: use views from big tensors
+                let views = |b: &Tensor, r: usize, c: usize| {
+                    (0..n_exp)
+                        .map(|e| crate::moe::expert_view(b, e, r, c))
+                        .collect::<Vec<_>>()
+                };
+                (views(&gate_big, d_ff, d), views(&up_big, d_ff, d), views(&down_big, d, d_ff))
             };
             let sh_gate = w("ffn_gate_shexp.weight")?;
             let d_ff_sh = sh_gate.element_count() as usize / d;
             let moe = Moe {
-                gate: views(&gate_big, d_ff, d),
-                up: views(&up_big, d_ff, d),
-                down: views(&down_big, d, d_ff),
+                gate: gate_views,
+                up: up_views,
+                down: down_views,
                 gate_exps: gate_big,
                 up_exps: up_big,
                 down_exps: down_big,

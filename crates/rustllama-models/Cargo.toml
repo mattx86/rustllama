@@ -67,6 +67,10 @@ rustllama-npu = { path = "../rustllama-npu" }
 # Vendored into the model crate since the patch-flattening step is
 # tightly coupled to `VisionConfig` (patch_size + n_channels + image_size).
 image.workspace = true
+# Native .strata container reader for Strata's Compact Qwen4 format.
+# Reads expert weights from the proprietary binary container when a GGUF
+# export has placeholder tensors (256x1x256 shapes).
+rustllama-strata = { path = "../rustllama-strata" }
 
 # POSIX available-RAM query for the adaptive USM gate (`avail_phys_bytes`):
 # Linux reads `/proc/meminfo` and falls back to `libc::sysinfo`; macOS uses

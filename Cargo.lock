@@ -4320,6 +4320,7 @@ dependencies = [
  "rustllama-kernels-mlx",
  "rustllama-kernels-sycl",
  "rustllama-npu",
+ "rustllama-strata",
  "rustllama-tensor",
  "rustllama-tuner",
  "serde_json",
