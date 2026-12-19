@@ -858,12 +858,21 @@ impl Qwen4Model {
                         let up_slice = &gate_up[d * 512..];
                         
                         // Create tensors from slices
-                        let gate_t = Tensor::from_f32_slice(gate_slice, &[512, d])
-                            .map_err(|e| bad(format!("qwen4exp: invalid gate tensor shape: {}", e)))?;
-                        let up_t = Tensor::from_f32_slice(up_slice, &[512, d])
-                            .map_err(|e| bad(format!("qwen4exp: invalid up tensor shape: {}", e)))?;
-                        let down_t = Tensor::from_f32_slice(&down, &[d, 512])
-                            .map_err(|e| bad(format!("qwen4exp: invalid down tensor shape: {}", e)))?;
+                        let gate_t = Tensor::from_vec_f32(
+                            format!("qwen4exp.{}.ffn_gate_exps.weight", i),
+                            Shape::new(&[512, d]),
+                            gate_slice.to_vec()
+                        );
+                        let up_t = Tensor::from_vec_f32(
+                            format!("qwen4exp.{}.ffn_up_exps.weight", i),
+                            Shape::new(&[512, d]),
+                            up_slice.to_vec()
+                        );
+                        let down_t = Tensor::from_vec_f32(
+                            format!("qwen4exp.{}.ffn_down_exps.weight", i),
+                            Shape::new(&[d, 512]),
+                            down.to_vec()
+                        );
                         
                         gate_tensors.push(gate_t);
                         up_tensors.push(up_t);
