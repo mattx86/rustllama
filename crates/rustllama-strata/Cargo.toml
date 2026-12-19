@@ -17,6 +17,7 @@ half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytemuck.workspace = true
+zstd = "0.13"
 rustllama-tensor = { path = "../rustllama-tensor" }
 
 [dev-dependencies]

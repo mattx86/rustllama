@@ -12,12 +12,14 @@
 //! https://github.com/Niko1221/Strata/blob/main/engine/include/strata/artifact/strata_reader.hpp
 
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use half::f16;
 use memmap2::Mmap;
 use serde_json::Value;
 use thiserror::Error;
+use zstd::Decoder;
 
 /// Errors that can occur when reading a .strata file.
 #[derive(Error, Debug)]
@@ -39,6 +41,9 @@ pub enum StrataError {
 
     #[error("Manifest JSON parse error: {0}")]
     ManifestParse(#[from] serde_json::Error),
+
+    #[error("ZSTD decompression failed: {0}")]
+    ZstdDecompress(String),
 
     #[error("Unknown S_K codec ID: {id}")]
     UnknownCodec { id: u8 },
@@ -330,44 +335,36 @@ impl StrataFileReader {
     }
 
     fn extract_manifest(mmap: &Mmap, header: &StrataHeader) -> Result<Value, StrataError> {
-        // The manifest JSON is typically stored in Section 0 (header frame) 
-        // or as a separate section. Look for it after the section table.
+        // Section 0 contains ZSTD-compressed JSON manifest
+        let manifest_section = &header.sections[0];
+
+        if manifest_section.file_offset + manifest_section.byte_length > mmap.len() as u64 {
+            return Err(StrataError::SectionNotFound { id: 0 });
+        }
+
+        let compressed_data = &mmap[manifest_section.file_offset as usize..
+            (manifest_section.file_offset + manifest_section.byte_length) as usize];
+
+        // Decompress ZSTD data using a simple read loop
+        let mut decoder = Decoder::new(compressed_data)
+            .map_err(|e| StrataError::ZstdDecompress(e.to_string()))?;
+
+        let mut decompressed = Vec::with_capacity(manifest_section.byte_length as usize * 4); // Estimate expansion
+        let mut buf = [0u8; 8192];
         
-        // Try to find JSON by looking for '{' after the header
-        let search_start = 6 + header.section_table_offset as usize + (header.num_sections as usize * 64);
-        
-        // Scan for the start of JSON
-        let mut json_start = None;
-        for i in search_start..mmap.len().saturating_sub(1000) {
-            if mmap[i] == b'{' {
-                json_start = Some(i);
-                break;
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => break, // EOF
+                Ok(n) => {
+                    decompressed.extend_from_slice(&buf[..n]);
+                }
+                Err(e) => return Err(StrataError::ZstdDecompress(e.to_string())),
             }
         }
-        
-        let json_start = json_start.ok_or_else(|| StrataError::SectionNotFound { id: 0 })?;
-        
-        // Find the end of the JSON (matching closing brace)
-        let mut depth = 0;
-        let mut json_end = json_start;
-        
-        for i in json_start..mmap.len() {
-            match mmap[i] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        json_end = i + 1;
-                        break;
-                    }
-                },
-                _ => {}
-            }
-        }
-        
-        let json_bytes = &mmap[json_start..json_end];
-        let manifest: Value = serde_json::from_slice(json_bytes)?;
-        
+
+        // Parse as JSON
+        let manifest: Value = serde_json::from_slice(&decompressed)?;
+
         Ok(manifest)
     }
 
@@ -481,7 +478,7 @@ impl StrataFileReader {
         let dn_sb_bytes = dn_codec.superblock_bytes();
         
         let gu_data_size = gu_rows * gu_n_sb_per_row * gu_sb_bytes;
-        let dn_data_size = dn_rows * dn_n_sb_per_row * dn_sb_bytes;
+        let _dn_data_size = dn_rows * dn_n_sb_per_row * dn_sb_bytes; // Not used in current decode logic
         
         // Decode gate/up
         let mut gate_up = vec![0.0f32; gu_rows * gu_cols];
@@ -567,7 +564,7 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     let byte_idx = i / 4;
                     let bit_offset = (i % 4) * 2;
                     let q = (payload[byte_idx] >> bit_offset) & 0x3;
-                    out[sb_idx * 256 + i] = (q as f32 - half) * eff[i / 64];
+                    out[sb_idx * 256 + i] = (q as f32 - 1.5) * eff[i / 64];
                 }
             }
             SkCodec::S2_E8P => {
