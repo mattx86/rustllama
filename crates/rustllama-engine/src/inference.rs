@@ -1510,12 +1510,12 @@ impl ContiguousEngine {
     /// Load a model from a GGUF, without a tokenizer. Only the token-ID API
     /// is available; calls to [`Engine::generate`] / [`Engine::chat`] error.
     pub fn load(path: &Path, max_ctx: usize) -> Result<Self> {
-        Self::load_inner(path, max_ctx, false, KvDtype::F32, "contiguous", 0, None, None)
+        Self::load_inner(path, max_ctx, false, KvDtype::F32, "contiguous", 0, None, None, None)
     }
 
     /// Load a model **and** a tokenizer from the same GGUF.
     pub fn load_with_tokenizer(path: &Path, max_ctx: usize) -> Result<Self> {
-        Self::load_inner(path, max_ctx, true, KvDtype::F32, "contiguous", 0, None, None)
+        Self::load_inner(path, max_ctx, true, KvDtype::F32, "contiguous", 0, None, None, None)
     }
 
     /// Same as [`load_with_tokenizer`] but with an explicit KV-cache dtype.
@@ -1535,6 +1535,7 @@ impl ContiguousEngine {
             0,
             None,
             None,
+            None,
         )
     }
 
@@ -1551,7 +1552,7 @@ impl ContiguousEngine {
         kv_dtype: KvDtype,
         kv_layout: &str,
     ) -> Result<Self> {
-        Self::load_inner(path, max_ctx, with_tokenizer, kv_dtype, kv_layout, 0, None, None)
+        Self::load_inner(path, max_ctx, with_tokenizer, kv_dtype, kv_layout, 0, None, None, None)
     }
 
     /// Variant of [`Self::load_with_options_and_layout`] that takes
@@ -1575,6 +1576,7 @@ impl ContiguousEngine {
             kv_dtype,
             kv_layout,
             kv_page_size,
+            None,
             None,
             None,
         )
@@ -1601,6 +1603,7 @@ impl ContiguousEngine {
             kv_page_size,
             lora,
             None,
+            None,
         )
     }
 
@@ -1622,6 +1625,7 @@ impl ContiguousEngine {
             0,
             None,
             ple_path,
+            None,
         )
     }
 
@@ -3213,6 +3217,7 @@ impl ContiguousEngine {
             KvDtype::F32,
             "contiguous",
             0,
+            None,
             None,
             None,
         )?;
