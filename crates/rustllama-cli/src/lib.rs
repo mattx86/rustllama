@@ -5241,7 +5241,7 @@ async fn load_serve_model(
             // Check if external PLE is configured (for models like Strata's Compact Qwen4).
             let ple_path = cfg.inference.ple_path.as_deref().map(std::path::Path::new);
             
-            ContiguousEngine::load_with_options_layout_page_size_lora_and_ple(
+            ContiguousEngine::load_with_options_layout_page_size_lora_ple_and_strata(
                 path,
                 max_ctx,
                 true,
@@ -5250,6 +5250,7 @@ async fn load_serve_model(
                 applied_page_size,
                 startup_lora,
                 ple_path,
+                startup_strata,
             )
             .map_err(|e| anyhow::anyhow!("failed to load model {}: {e}", path.display()))?
         };

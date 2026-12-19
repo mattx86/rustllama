@@ -565,6 +565,25 @@ pub fn load_seq_model_with_ple(
     gguf: &Gguf,
     ple_gguf: Option<&Gguf>,
 ) -> Result<SeqLoaded, LlamaLoadError> {
+    Self::load_seq_model_inner(gguf, ple_gguf, None)
+}
+
+/// Load with an external .strata container for Strata's Compact Qwen4 model.
+/// When the GGUF export has placeholder expert tensors (256x1x256 shapes),
+/// this provides the real MoE expert weights from Strata's proprietary binary format.
+pub fn load_seq_model_with_ple_and_strata(
+    gguf: &Gguf,
+    ple_gguf: Option<&Gguf>,
+    strata_path: Option<&std::path::Path>,
+) -> Result<SeqLoaded, LlamaLoadError> {
+    Self::load_seq_model_inner(gguf, ple_gguf, strata_path)
+}
+
+fn load_seq_model_inner(
+    gguf: &Gguf,
+    ple_gguf: Option<&Gguf>,
+    strata_path: Option<&std::path::Path>,
+) -> Result<SeqLoaded, LlamaLoadError> {
     if crate::inkling_arch::detect(gguf) {
         let m = crate::inkling_arch::InklingModel::load(gguf)?;
         return Ok(SeqLoaded {
@@ -599,9 +618,11 @@ pub fn load_seq_model_with_ple(
         });
     }
     if crate::qwen4_arch::detect(gguf) {
-        let m = match ple_gguf {
-            Some(pg) => crate::qwen4_arch::Qwen4Model::load_with_external_ple(gguf, pg)?,
-            None => crate::qwen4_arch::Qwen4Model::load(gguf)?,
+        let m = match (ple_gguf, strata_path) {
+            (Some(pg), Some(sp)) => crate::qwen4_arch::Qwen4Model::load_with_strata(gguf, Some(pg), Some(sp))?,
+            (Some(pg), None) => crate::qwen4_arch::Qwen4Model::load_with_external_ple(gguf, pg)?,
+            (None, Some(sp)) => crate::qwen4_arch::Qwen4Model::load_with_strata(gguf, None, Some(sp))?,
+            (None, None) => crate::qwen4_arch::Qwen4Model::load(gguf)?,
         };
         return Ok(SeqLoaded {
             arch: m.arch.clone(),

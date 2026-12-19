@@ -1646,6 +1646,34 @@ impl ContiguousEngine {
             kv_page_size,
             lora,
             ple_path,
+            None, // No strata path
+        )
+    }
+
+    /// Load with an external .strata container for Strata's Compact Qwen4 model.
+    /// When the GGUF export has placeholder expert tensors (256x1x256 shapes),
+    /// this provides the real MoE expert weights from Strata's proprietary binary format.
+    pub fn load_with_options_layout_page_size_lora_ple_and_strata(
+        path: &Path,
+        max_ctx: usize,
+        with_tokenizer: bool,
+        kv_dtype: KvDtype,
+        kv_layout: &str,
+        kv_page_size: u32,
+        lora: Option<&Path>,
+        ple_path: Option<&Path>,
+        strata_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::load_inner(
+            path,
+            max_ctx,
+            with_tokenizer,
+            kv_dtype,
+            kv_layout,
+            kv_page_size,
+            lora,
+            ple_path,
+            strata_path,
         )
     }
 
@@ -1813,6 +1841,7 @@ impl ContiguousEngine {
         kv_page_size: u32,
         lora: Option<&Path>,
         ple_path: Option<&Path>,
+        strata_path: Option<&Path>,
     ) -> Result<Self> {
         // Model DIRECTORY (an MLX affine checkpoint, or an AWQ/GPTQ folder
         // export): there is no GGUF tensor table to open, so route it through
@@ -1930,9 +1959,10 @@ impl ContiguousEngine {
                 let ple_gguf = ple_path.and_then(|p| {
                     Gguf::open(p).ok()
                 });
-                let gm = rustllama_models::gen_arch::load_seq_model_with_ple(
+                let gm = rustllama_models::gen_arch::load_seq_model_with_ple_and_strata(
                     &gguf,
                     ple_gguf.as_ref(),
+                    strata_path,
                 ).map_err(|e| {
                     ContiguousEngineError::Other(format!(
                         "{arch}: generic forward load failed: {e}"
