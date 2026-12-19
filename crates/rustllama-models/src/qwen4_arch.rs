@@ -50,7 +50,7 @@ use half::f16;
 use rayon::prelude::*;
 use rustllama_gguf::{Gguf, MetadataValue};
 use rustllama_kernels_cpu as k;
-use rustllama_tensor::{Dtype, Shape, Tensor};
+use rustllama_tensor::{Dtype, Tensor};
 
 use crate::gen_arch::{
     md_bool, md_bool_array, md_f32, md_u32, missing, mm, mm_multi, trace, trace_on, CatProj,
@@ -860,18 +860,18 @@ impl Qwen4Model {
                         // Create tensors from slices
                         let gate_t = Tensor::from_vec_f32(
                             format!("qwen4exp.{}.ffn_gate_exps.weight", i),
-                            Shape::new(&[512, d]),
-                            gate_slice.to_vec()
+                            vec![512, d as u64],
+                            gate_slice.to_vec(),
                         );
                         let up_t = Tensor::from_vec_f32(
                             format!("qwen4exp.{}.ffn_up_exps.weight", i),
-                            Shape::new(&[512, d]),
-                            up_slice.to_vec()
+                            vec![512, d as u64],
+                            up_slice.to_vec(),
                         );
                         let down_t = Tensor::from_vec_f32(
                             format!("qwen4exp.{}.ffn_down_exps.weight", i),
-                            Shape::new(&[d, 512]),
-                            down.to_vec()
+                            vec![d as u64, 512],
+                            down.to_vec(),
                         );
                         
                         gate_tensors.push(gate_t);
