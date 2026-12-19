@@ -134,6 +134,28 @@ For Compact: `65536 / (256 × 2048) = 0` → triggers our guard (commit 9c1c740)
 **Recommendation:** 
 Document Compact as unsupported for now. Focus on Phase 3 (device-resident decode) to improve full Qwen4 performance from ~5 tok/s toward Strata's ~26 tok/s. The architectural gap makes Compact support a much larger effort than initially estimated.
 
+### Critical Finding: Compact.gguf Is Not the Real Model
+
+Further investigation revealed that **Compact.gguf (3.4 GB) is NOT what Strata actually runs**:
+
+- Strata runs `Qwen4-35B-A3B-Compact.strata` (15 GB) — proprietary container format
+- The 3.4 GB Compact.gguf appears to be an incomplete/broken GGUF conversion
+- Expert tensors (`256×1×256`) don't match any valid MoE FFN layout
+- These tensors may be GDN state parameters or hyper-connection weights mislabeled as "experts"
+
+**Why implementing GDN/hyper-connection support for this file is futile:**
+1. We'd be reverse-engineering a broken conversion, not the real architecture
+2. Even if we fixed the loader, the model would likely produce garbage output
+3. The real Compact model requires `.strata` format support (another major effort)
+
+**Correct paths forward:**
+1. ✅ **Use full Qwen4-35B-A3B GGUF** — already works in rustllama (~5 tok/s)
+2. 🔲 **Implement Phase 3** (device-resident decode) — improves to ~15-20 tok/s estimated
+3. 🔲 **Request proper GGUF export from Strata team** — if they can convert their `.strata` Compact to a valid GGUF
+4. ❌ **Don't pursue Compact.gguf support** — it's not the real model
+
+The roadmap doc should reflect this critical finding before any implementation work begins.
+
 ## Files Modified in Commit a2b65f2
 
 - `crates/rustllama-config/src/lib.rs` — added `ple_path` field
