@@ -409,6 +409,7 @@ impl StrataFileReader {
     }
 
     /// Read one expert's raw body bytes from Section 4.
+    /// The body_offset in the expert directory is an ABSOLUTE file offset.
     pub fn read_expert_body(&self, dir_index: usize) -> Result<&[u8], StrataError> {
         if dir_index >= self.expert_dir.len() {
             return Err(StrataError::ExpertIndexOutOfBounds {
@@ -418,7 +419,8 @@ impl StrataFileReader {
         }
         
         let entry = &self.expert_dir[dir_index];
-        let abs_offset = self.expert_body_offset + entry.body_offset;
+        // body_offset is absolute, not relative to Section 4
+        let abs_offset = entry.body_offset;
         let end = abs_offset + entry.body_bytes as u64;
         
         if end > self.mmap.len() as u64 {
