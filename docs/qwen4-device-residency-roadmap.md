@@ -51,28 +51,32 @@ External HC NextN/MTP draft head support is complete and working:
 
 ### 🔲 Phase 3: Implement Device-Resident Decode (The Big One)
 
-**Goal:** Replace scaffold in `dev_decode.rs` with actual GPU execution for single-token decode.
+**Current status (2026-12-19):** PARTIALLY COMPLETE — device prefill already handles n=1 decode!
 
-**Why this is hard:**
-- Qwen4 has hybrid architecture: DeltaNet layers + attention layers + MoE FFN
-- Each layer type needs different device kernels
-- State management: KV cache, DeltaNet states, PLE states must stay on device between tokens
-- Parity testing against host reference is critical
+**What we discovered:**
+- The device prefill in `dev.rs` has `min_rows()` defaulting to 1, meaning it processes single tokens through the same GPU path as prefill
+- Benchmark on full Qwen4-35B-A3B shows: **decode = 4.35 tok/s** with device prefill active
+- No fallback to host forward occurs during decode (no warning logs)
+- The scaffold in `dev_decode.rs` is **never imported or used** — it's dead code
 
-**Tasks:**
-1. Understand existing device prefill kernels (`dev.rs` uses `hybrid_dev.rs`)
-2. Design decode-specific state layout
-3. Implement HC mix kernel
-4. Implement DeltaNet decode kernel
-5. Implement attention decode kernel
-6. Implement MoE FFN decode kernel
-7. Wire up `run_decode()` to call these kernels
-8. Parity testing: device vs host output for N tokens
-9. Performance tuning
+**The real bottleneck:**
+- Full Qwen4 (~42 GB) doesn't fit on 2x RTX 3070 Ti (16 GB total)
+- Model loads with `host_expert_layers=20` — half the MoE experts stay on host
+- Each decode token requires host round trips for those 20 layers' expert computations
+- This limits decode to ~4.35 tok/s vs Strata's ~26 tok/s (which runs Compact variant fully on GPU)
 
-**Effort:** 3-5 days  
-**Dependencies:** Phase 1b helps (Compact model fits on GPU) but not strictly required  
-**Risk:** High — numerical precision issues may require debugging on GPU window
+**What "Phase 3" actually requires:**
+1. ✅ **Device kernels for decode** — already implemented in `dev.rs` (same as prefill)
+2. ❌ **All experts on GPU** — impossible with current VRAM; would need model quantization or smaller variant
+3. 🔲 **Optimize host expert path** — reduce round-trip overhead for the 20 host layers
+
+**Revised assessment:**
+Phase 3 as originally described (implementing device decode from scratch) is **already done**. The performance gap is due to VRAM constraints forcing host expert placement, not missing device kernels. To close the gap:
+- Use a smaller/quantized model that fits entirely on GPU, OR
+- Implement more efficient expert streaming/staging for host layers, OR  
+- Accept ~4.35 tok/s as the practical limit for full Qwen4 on this hardware
+
+**Effort:** ~0 days (already implemented) + optional optimization work if pursuing higher throughput
 
 ### 🔲 Phase 4: Optimize KV Cache & PLE
 
