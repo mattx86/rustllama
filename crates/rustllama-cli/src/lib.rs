@@ -152,6 +152,12 @@ pub enum Command {
         /// paged path).
         #[arg(long, value_name = "GGUF")]
         eagle_head: Option<std::path::PathBuf>,
+        /// Native .strata container for Strata's Compact Qwen4 model. When the
+        /// GGUF export has placeholder expert tensors (256x1x256 shapes), this
+        /// provides the real MoE expert weights from Strata's proprietary binary
+        /// format. Applied to the FIRST `--model` (the server default).
+        #[arg(long, value_name = "STRATA")]
+        strata: Option<std::path::PathBuf>,
         /// Bind address — overrides `[server].bind_addr`. Accepts an
         /// IPv4/IPv6 literal or hostname (IPv6 needs no brackets here,
         /// e.g. `--ip ::1`). Bind `0.0.0.0` (or `::`) to expose the
@@ -1376,6 +1382,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             model,
             lora,
             eagle_head,
+            strata,
             ip,
             port,
             api_key,
@@ -1389,6 +1396,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 model,
                 lora,
                 eagle_head,
+                strata,
                 ip,
                 port,
                 api_key,
@@ -4270,6 +4278,7 @@ async fn serve(
     models: Vec<std::path::PathBuf>,
     lora: Option<std::path::PathBuf>,
     eagle_head: Option<std::path::PathBuf>,
+    strata: Option<std::path::PathBuf>,
     ip: Option<String>,
     port: Option<u16>,
     api_key: Option<String>,
@@ -4547,6 +4556,9 @@ async fn serve(
     // P10b: the `[model].eagle_head` / `--eagle-head` companion attaches to the
     // FIRST (default) startup model only. Cloned out of `cfg` like the LoRA path.
     let startup_eagle_path = cfg.model.eagle_head.clone();
+    // Strata's native .strata container for Compact Qwen4 expert weights.
+    // Applied to the FIRST (default) startup model only.
+    let startup_strata_path = strata.clone();
     // Everything the per-model load reads besides the model: kept by the server's
     // on-demand loader (below), so a model loaded later comes back as at startup.
     let load_env = ServeLoadEnv {
@@ -4567,7 +4579,12 @@ async fn serve(
         } else {
             None
         };
-        let loaded_one = load_serve_model(&load_env, path, startup_lora, startup_eagle).await?;
+        let startup_strata: Option<&std::path::Path> = if model_idx == 0 {
+            startup_strata_path.as_deref()
+        } else {
+            None
+        };
+        let loaded_one = load_serve_model(&load_env, path, startup_lora, startup_eagle, startup_strata).await?;
         loaded_startup.push(loaded_one);
     }
     if startup_models.is_empty() {
@@ -4912,12 +4929,14 @@ struct ServeLoadEnv {
 /// Load one model the way `serve` does at startup: the first-load autotune, the
 /// GPU-residency env, then the paged or contiguous engine with every config and tuner
 /// knob applied. `startup_lora` / `startup_eagle`: the default model's merge-at-load
-/// adapter and EAGLE head.
+/// adapter and EAGLE head. `startup_strata`: Strata's native container for Compact Qwen4
+/// expert weights (when the GGUF has placeholder tensors).
 async fn load_serve_model(
     env: &ServeLoadEnv,
     path: &std::path::PathBuf,
     startup_lora: Option<&std::path::Path>,
     startup_eagle: Option<&std::path::Path>,
+    startup_strata: Option<&std::path::Path>,
 ) -> anyhow::Result<(rustllama_server::ServingModel, String)> {
     use rustllama_engine::paged_batch::PagedBatchEngine;
     use rustllama_engine::{ContiguousEngine, Engine};
