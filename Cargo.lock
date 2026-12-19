@@ -4424,6 +4424,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustllama-strata"
+version = "0.1.1"
+dependencies = [
+ "bytemuck",
+ "half",
+ "memmap2",
+ "rustllama-tensor",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "rustllama-tensor"
 version = "0.1.1"
 dependencies = [

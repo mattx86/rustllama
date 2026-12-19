@@ -52,6 +52,14 @@ pub enum StrataError {
 /// The magic bytes at the start of every .strata file (8 bytes: "STRATA\0\x01").
 const STRATA_MAGIC: &[u8; 8] = b"STRATA\x00\x01";
 
+/// Section table offsets for the two layouts.
+const STRATA_TABLE_OFFSET_4K: usize = 0x10;
+const STRATA_TABLE_OFFSET_16K: usize = 0x20;
+
+/// Page sizes for alignment checking.
+const STRATA_PAGE_SIZE_4K: u64 = 4096;
+const STRATA_PAGE_SIZE_16K: u64 = 16384;
+
 /// Section IDs in the .strata container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionId {
