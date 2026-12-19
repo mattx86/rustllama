@@ -4653,6 +4653,7 @@ async fn serve(
         startup_models.first().cloned(),
         startup_lora_path.clone(),
         startup_eagle_path.clone(),
+        startup_strata_path.clone(),
     ));
     for (id, path) in startup_sources {
         state.note_source(&id, path).await;
@@ -5722,6 +5723,7 @@ fn serve_model_loader(
     default_path: Option<std::path::PathBuf>,
     lora: Option<std::path::PathBuf>,
     eagle: Option<std::path::PathBuf>,
+    strata: Option<std::path::PathBuf>,
 ) -> rustllama_server::ModelLoader {
     let env = std::sync::Arc::new(env);
     let same_file = |a: &std::path::Path, b: &std::path::Path| {
@@ -5750,8 +5752,9 @@ fn serve_model_loader(
             .is_some_and(|d| same_file(d, &req.path));
         let lora = lora.clone().filter(|_| is_default);
         let eagle = eagle.clone().filter(|_| is_default);
+        let strata_path = strata.clone().filter(|_| is_default);
         Box::pin(async move {
-            load_serve_model(&env, &req.path, lora.as_deref(), eagle.as_deref())
+            load_serve_model(&env, &req.path, lora.as_deref(), eagle.as_deref(), strata_path.as_deref())
                 .await
                 .map(|(serving, _)| serving)
                 .map_err(|e| format!("{e:#}"))
