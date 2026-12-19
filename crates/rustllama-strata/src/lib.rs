@@ -11,6 +11,8 @@
 //! The format is documented in Strata's source at:
 //! https://github.com/Niko1221/Strata/blob/main/engine/include/strata/artifact/strata_reader.hpp
 
+mod e8p_table;
+
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -570,9 +572,31 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
             SkCodec::S2_E8P => {
                 // E8P Gosset codebook: 32 uint16 pairs, each covering 8 weights
                 // Low byte = codebook index (0-255), high byte = sign bits
-                // TODO: Implement E8P codebook table lookup
-                // For now, placeholder that produces zeros
-                out[sb_idx * 256..(sb_idx + 1) * 256].iter_mut().for_each(|v| *v = 0.0);
+                // Based on Strata's decode_s2_e8p implementation
+                for g in 0..4 {
+                    let eff_g = eff[g];
+                    for c8 in 0..8 {
+                        let pos = 6 + (g * 8 + c8) * 2;
+                        let cw = u16::from_le_bytes(payload[pos..pos+2].try_into().unwrap());
+                        let cb = (cw & 0xFF) as usize;
+                        let signs = (cw >> 8) & 0xFF;
+                        
+                        let row_t = &e8p_table::E8P_TABLE[cb];
+                        let base = g * 64 + c8 * 8;
+                        
+                        for j in 0..8 {
+                            let mag = row_t[j] as f32;
+                            let val = if mag == 0.0 {
+                                0.0
+                            } else if (signs >> j) & 1 != 0 {
+                                -mag
+                            } else {
+                                mag
+                            };
+                            out[sb_idx * 256 + base + j] = val * eff_g;
+                        }
+                    }
+                }
             },
             SkCodec::S3_K => {
                 // 3-bit symmetric half-integer: q in 0..7, value = (q - 3.5) * eff
