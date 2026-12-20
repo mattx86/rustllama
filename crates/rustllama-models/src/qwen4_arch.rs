@@ -833,26 +833,33 @@ impl Qwen4Model {
             // load real weights from the container.
             let (gate_views, up_views, down_views) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
-                    // Load from .strata container with memory-efficient f16 storage.
-                    // Write f16 bytes directly into the storage buffer — no intermediate
-                    // f16 vec, no byte-conversion pass. Decode in chunks of 32 experts
-                    // to keep temporary f32 allocations small.
+                    // Load from .strata container with Q4_K quantized storage.
+                    // Decode to f32, then encode to Q4_K blocks (144 bytes per 256 elements
+                    // vs f16's 512 bytes — 3.5x memory reduction).
                     let reader = rustllama_strata::StrataFileReader::open(strata_path)
                         .map_err(|e| bad(format!("qwen4exp: failed to open .strata: {}", e)))?;
                     
                     eprintln!(
-                        "qwen4exp: loading {} experts from .strata container (f16 direct)...",
+                        "qwen4exp: loading {} experts from .strata container (Q4_K quantized)...",
                         n_exp
                     );
+                    
+                    // Q4_K block size is 256 elements, each block is 144 bytes
+                    const Q4K_BLOCK_ELEMS: usize = 256;
+                    const Q4K_BLOCK_BYTES: usize = 144;
                     
                     let gate_elems = n_exp * 512 * d;
                     let up_elems = n_exp * 512 * d;
                     let down_elems = n_exp * d * 512;
                     
-                    // Allocate byte buffers directly (f16 = 2 bytes per element)
-                    let mut gate_bytes = vec![0u8; gate_elems * 2];
-                    let mut up_bytes = vec![0u8; up_elems * 2];
-                    let mut down_bytes = vec![0u8; down_elems * 2];
+                    // Calculate byte sizes for Q4_K encoded data
+                    let gate_blocks = (gate_elems + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                    let up_blocks = (up_elems + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                    let down_blocks = (down_elems + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                    
+                    let mut gate_bytes = vec![0u8; gate_blocks * Q4K_BLOCK_BYTES];
+                    let mut up_bytes = vec![0u8; up_blocks * Q4K_BLOCK_BYTES];
+                    let mut down_bytes = vec![0u8; down_blocks * Q4K_BLOCK_BYTES];
                     
                     const CHUNK: usize = 32;
                     for chunk_start in (0..n_exp).step_by(CHUNK) {
@@ -877,35 +884,26 @@ impl Qwen4Model {
                                     ))
                                 })?;
                             
-                            // Write f16 bytes directly into the storage buffers
-                            let gate_off = expert_idx * 512 * d * 2;
-                            let up_off = expert_idx * 512 * d * 2;
-                            let down_off = expert_idx * d * 512 * 2;
+                            // Encode gate (first half of gate_up) to Q4_K
+                            let gate_src = &gate_up[..512 * d];
+                            let gate_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
+                            rustllama_gguf::encode_q4_k(gate_src, &mut gate_bytes[gate_dst_off..]);
                             
-                            // Gate: first half of gate_up (512*d values)
-                            for j in 0..(512 * d) {
-                                let bytes = half::f16::from_f32(gate_up[j]).to_le_bytes();
-                                gate_bytes[gate_off + j*2..gate_off + j*2 + 2].copy_from_slice(&bytes);
-                            }
+                            // Encode up (second half of gate_up) to Q4_K
+                            let up_src = &gate_up[512 * d..];
+                            let up_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
+                            rustllama_gguf::encode_q4_k(up_src, &mut up_bytes[up_dst_off..]);
                             
-                            // Up: second half of gate_up (512*d values)
-                            for j in 0..(512 * d) {
-                                let bytes = half::f16::from_f32(gate_up[512 * d + j]).to_le_bytes();
-                                up_bytes[up_off + j*2..up_off + j*2 + 2].copy_from_slice(&bytes);
-                            }
-                            
-                            // Down (d*512 values)
-                            for j in 0..(d * 512) {
-                                let bytes = half::f16::from_f32(down[j]).to_le_bytes();
-                                down_bytes[down_off + j*2..down_off + j*2 + 2].copy_from_slice(&bytes);
-                            }
+                            // Encode down to Q4_K
+                            let down_dst_off = expert_idx * d * 512 / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
+                            rustllama_gguf::encode_q4_k(&down, &mut down_bytes[down_dst_off..]);
                         }
                     }
                     
-                    // Create big tensors from byte buffers (no extra copy)
+                    // Create big tensors from Q4_K encoded byte buffers
                     let gate_big = Tensor {
                         device: Device::Cpu,
-                        dtype: Dtype::F16,
+                        dtype: Dtype::Q4_KRaw,
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
                         storage: Storage::CpuOwned(gate_bytes.into()),
@@ -915,7 +913,7 @@ impl Qwen4Model {
                     
                     let up_big = Tensor {
                         device: Device::Cpu,
-                        dtype: Dtype::F16,
+                        dtype: Dtype::Q4_KRaw,
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
                         storage: Storage::CpuOwned(up_bytes.into()),
@@ -925,7 +923,7 @@ impl Qwen4Model {
                     
                     let down_big = Tensor {
                         device: Device::Cpu,
-                        dtype: Dtype::F16,
+                        dtype: Dtype::Q4_KRaw,
                         strides: contiguous_strides(&vec![n_exp as u64, d as u64, 512]),
                         shape: vec![n_exp as u64, d as u64, 512],
                         storage: Storage::CpuOwned(down_bytes.into()),
