@@ -887,16 +887,16 @@ impl Qwen4Model {
                             // Encode gate (first half of gate_up) to Q4_K
                             let gate_src = &gate_up[..512 * d];
                             let gate_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
-                            rustllama_gguf::encode_q4_k(gate_src, &mut gate_bytes[gate_dst_off..]);
+                            rustllama_gguf::encode_k::encode_q4_k(gate_src, &mut gate_bytes[gate_dst_off..]);
                             
                             // Encode up (second half of gate_up) to Q4_K
                             let up_src = &gate_up[512 * d..];
                             let up_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
-                            rustllama_gguf::encode_q4_k(up_src, &mut up_bytes[up_dst_off..]);
+                            rustllama_gguf::encode_k::encode_q4_k(up_src, &mut up_bytes[up_dst_off..]);
                             
                             // Encode down to Q4_K
                             let down_dst_off = expert_idx * d * 512 / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
-                            rustllama_gguf::encode_q4_k(&down, &mut down_bytes[down_dst_off..]);
+                            rustllama_gguf::encode_k::encode_q4_k(&down, &mut down_bytes[down_dst_off..]);
                         }
                     }
                     
