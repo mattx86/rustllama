@@ -842,7 +842,14 @@ impl Qwen4Model {
                     let mut up_tensors = Vec::with_capacity(n_exp);
                     let mut down_tensors = Vec::with_capacity(n_exp);
                     
+                    eprintln!("qwen4exp: loading {} experts from .strata container...", n_exp);
+                    
                     for expert_idx in 0..n_exp {
+                        // Log progress every 100 experts
+                        if expert_idx % 100 == 0 {
+                            eprintln!("qwen4exp: decoded {}/{} experts", expert_idx, n_exp);
+                        }
+                        
                         // Get expert entry from directory
                         let dir_index = i * n_exp + expert_idx;
                         let entry = reader.expert_entry(dir_index)
