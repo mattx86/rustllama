@@ -833,33 +833,33 @@ impl Qwen4Model {
             // load real weights from the container.
             let (gate_views, up_views, down_views) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
-                    // Load from .strata container with Q4_K quantized storage.
-                    // Decode to f32, then encode to Q4_K blocks (144 bytes per 256 elements
-                    // vs f16's 512 bytes — 3.5x memory reduction).
+                    // Load from .strata container with Q8_0 quantized storage.
+                    // Decode to f32, then encode to Q8_0 blocks (32 bytes per 32 elements
+                    // vs f16's 64 bytes — 2x memory reduction, faster encoding than Q4_K).
                     let reader = rustllama_strata::StrataFileReader::open(strata_path)
                         .map_err(|e| bad(format!("qwen4exp: failed to open .strata: {}", e)))?;
                     
                     eprintln!(
-                        "qwen4exp: loading {} experts from .strata container (Q4_K quantized)...",
+                        "qwen4exp: loading {} experts from .strata container (Q8_0 quantized)...",
                         n_exp
                     );
                     
-                    // Q4_K block size is 256 elements, each block is 144 bytes
-                    const Q4K_BLOCK_ELEMS: usize = 256;
-                    const Q4K_BLOCK_BYTES: usize = 144;
+                    // Q8_0 block size is 32 elements, each block is 34 bytes (1 f32 scale + 32 i8 values)
+                    const Q8_0_BLOCK_ELEMS: usize = 32;
+                    const Q8_0_BLOCK_BYTES: usize = 34;
                     
                     let gate_elems = n_exp * 512 * d;
                     let up_elems = n_exp * 512 * d;
                     let down_elems = n_exp * d * 512;
                     
-                    // Calculate byte sizes for Q4_K encoded data
-                    let gate_blocks = (gate_elems + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
-                    let up_blocks = (up_elems + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
-                    let down_blocks = (down_elems + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                    // Calculate byte sizes for Q8_0 encoded data
+                    let gate_blocks = (gate_elems + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
+                    let up_blocks = (up_elems + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
+                    let down_blocks = (down_elems + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
                     
-                    let mut gate_bytes = vec![0u8; gate_blocks * Q4K_BLOCK_BYTES];
-                    let mut up_bytes = vec![0u8; up_blocks * Q4K_BLOCK_BYTES];
-                    let mut down_bytes = vec![0u8; down_blocks * Q4K_BLOCK_BYTES];
+                    let mut gate_bytes = vec![0u8; gate_blocks * Q8_0_BLOCK_BYTES];
+                    let mut up_bytes = vec![0u8; up_blocks * Q8_0_BLOCK_BYTES];
+                    let mut down_bytes = vec![0u8; down_blocks * Q8_0_BLOCK_BYTES];
                     
                     const CHUNK: usize = 32;
                     for chunk_start in (0..n_exp).step_by(CHUNK) {
@@ -884,39 +884,39 @@ impl Qwen4Model {
                                     ))
                                 })?;
                             
-                            // Encode gate (first half of gate_up) to Q4_K
+                            // Encode gate (first half of gate_up) to Q8_0
                             let gate_src = &gate_up[..512 * d];
-                            let gate_blocks_needed = (gate_src.len() + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
-                            let mut gate_enc = vec![0u8; gate_blocks_needed * Q4K_BLOCK_BYTES];
-                            rustllama_gguf::encode_k::encode_q4_k(gate_src, &mut gate_enc);
+                            let gate_blocks_needed = (gate_src.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
+                            let mut gate_enc = vec![0u8; gate_blocks_needed * Q8_0_BLOCK_BYTES];
+                            rustllama_gguf::encode::encode_q8_0(gate_src, &mut gate_enc);
                             
                             // Copy into the big buffer at the correct offset
-                            let gate_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
+                            let gate_dst_off = expert_idx * 512 * d / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES;
                             gate_bytes[gate_dst_off..gate_dst_off + gate_enc.len()].copy_from_slice(&gate_enc);
                             
-                            // Encode up (second half of gate_up) to Q4_K
+                            // Encode up (second half of gate_up) to Q8_0
                             let up_src = &gate_up[512 * d..];
-                            let up_blocks_needed = (up_src.len() + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
-                            let mut up_enc = vec![0u8; up_blocks_needed * Q4K_BLOCK_BYTES];
-                            rustllama_gguf::encode_k::encode_q4_k(up_src, &mut up_enc);
+                            let up_blocks_needed = (up_src.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
+                            let mut up_enc = vec![0u8; up_blocks_needed * Q8_0_BLOCK_BYTES];
+                            rustllama_gguf::encode::encode_q8_0(up_src, &mut up_enc);
                             
-                            let up_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
+                            let up_dst_off = expert_idx * 512 * d / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES;
                             up_bytes[up_dst_off..up_dst_off + up_enc.len()].copy_from_slice(&up_enc);
                             
-                            // Encode down to Q4_K
-                            let down_blocks_needed = (down.len() + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
-                            let mut down_enc = vec![0u8; down_blocks_needed * Q4K_BLOCK_BYTES];
-                            rustllama_gguf::encode_k::encode_q4_k(&down, &mut down_enc);
+                            // Encode down to Q8_0
+                            let down_blocks_needed = (down.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
+                            let mut down_enc = vec![0u8; down_blocks_needed * Q8_0_BLOCK_BYTES];
+                            rustllama_gguf::encode::encode_q8_0(&down, &mut down_enc);
                             
-                            let down_dst_off = expert_idx * d * 512 / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
+                            let down_dst_off = expert_idx * d * 512 / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES;
                             down_bytes[down_dst_off..down_dst_off + down_enc.len()].copy_from_slice(&down_enc);
                         }
                     }
                     
-                    // Create big tensors from Q4_K encoded byte buffers
+                    // Create big tensors from Q8_0 encoded byte buffers
                     let gate_big = Tensor {
                         device: Device::Cpu,
-                        dtype: Dtype::Q4_KRaw,
+                        dtype: Dtype::Q8_0Raw,
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
                         storage: Storage::CpuOwned(gate_bytes.into()),
@@ -926,7 +926,7 @@ impl Qwen4Model {
                     
                     let up_big = Tensor {
                         device: Device::Cpu,
-                        dtype: Dtype::Q4_KRaw,
+                        dtype: Dtype::Q8_0Raw,
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
                         storage: Storage::CpuOwned(up_bytes.into()),
@@ -936,7 +936,7 @@ impl Qwen4Model {
                     
                     let down_big = Tensor {
                         device: Device::Cpu,
-                        dtype: Dtype::Q4_KRaw,
+                        dtype: Dtype::Q8_0Raw,
                         strides: contiguous_strides(&vec![n_exp as u64, d as u64, 512]),
                         shape: vec![n_exp as u64, d as u64, 512],
                         storage: Storage::CpuOwned(down_bytes.into()),
