@@ -576,7 +576,7 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                 for g in 0..4 {
                     let eff_g = eff[g];
                     for c8 in 0..8 {
-                        let pos = 6 + (g * 8 + c8) * 2;
+                        let pos = (g * 8 + c8) * 2;
                         let cw = u16::from_le_bytes(payload[pos..pos+2].try_into().unwrap());
                         let cb = (cw & 0xFF) as usize;
                         let signs = (cw >> 8) & 0xFF;
