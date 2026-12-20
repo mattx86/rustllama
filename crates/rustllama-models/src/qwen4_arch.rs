@@ -50,7 +50,8 @@ use half::f16;
 use rayon::prelude::*;
 use rustllama_gguf::{Gguf, MetadataValue};
 use rustllama_kernels_cpu as k;
-use rustllama_tensor::{Dtype, Tensor};
+use rustllama_tensor::{Dtype, Tensor, Device, Storage, DimOrder, contiguous_strides};
+use bytemuck;
 
 use crate::gen_arch::{
     md_bool, md_bool_array, md_f32, md_u32, missing, mm, mm_multi, trace, trace_on, CatProj,
@@ -833,61 +834,109 @@ impl Qwen4Model {
             // load real weights from the container.
             let (gate_views, up_views, down_views) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
-                    // Load from .strata container
+                    // Load from .strata container with memory-efficient f16 storage
                     let reader = rustllama_strata::StrataFileReader::open(strata_path)
                         .map_err(|e| bad(format!("qwen4exp: failed to open .strata: {}", e)))?;
                     
-                    // Decode all experts (this is expensive but necessary)
-                    let mut gate_tensors = Vec::with_capacity(n_exp);
-                    let mut up_tensors = Vec::with_capacity(n_exp);
-                    let mut down_tensors = Vec::with_capacity(n_exp);
+                    eprintln!(
+                        "qwen4exp: loading {} experts from .strata container (f16 mode)...",
+                        n_exp
+                    );
                     
-                    eprintln!("qwen4exp: loading {} experts from .strata container...", n_exp);
+                    // Build big tensors in f16 to halve memory usage
+                    let mut gate_data = vec![half::f16::from_f32(0.0); n_exp * 512 * d];
+                    let mut up_data = vec![half::f16::from_f32(0.0); n_exp * 512 * d];
+                    let mut down_data = vec![half::f16::from_f32(0.0); n_exp * d * 512];
                     
                     for expert_idx in 0..n_exp {
-                        // Log progress every 100 experts
-                        if expert_idx % 100 == 0 {
+                        // Log progress every 50 experts
+                        if expert_idx % 50 == 0 {
                             eprintln!("qwen4exp: decoded {}/{} experts", expert_idx, n_exp);
                         }
                         
-                        // Get expert entry from directory
                         let dir_index = i * n_exp + expert_idx;
-                        let entry = reader.expert_entry(dir_index)
-                            .ok_or_else(|| bad(format!("qwen4exp: expert {} not found in .strata", expert_idx)))?;
+                        let entry = reader.expert_entry(dir_index).ok_or_else(|| {
+                            bad(format!(
+                                "qwen4exp: expert {} not found in .strata",
+                                expert_idx
+                            ))
+                        })?;
                         
-                        // Decode gate/up and down matrices
-                        // For Compact Qwen4: n_embd=2048, moe_intermediate_size=512
-                        let (gate_up, down) = reader.decode_expert(dir_index, d, 512)
-                            .map_err(|e| bad(format!("qwen4exp: failed to decode expert {}: {}", expert_idx, e)))?;
+                        // Decode gate/up and down matrices as f32
+                        let (gate_up, down) =
+                            reader.decode_expert(dir_index, d, 512).map_err(|e| {
+                                bad(format!(
+                                    "qwen4exp: failed to decode expert {}: {}",
+                                    expert_idx, e
+                                ))
+                            })?;
                         
-                        // Split gate_up into gate and up (each is [d_ff, d])
-                        let gate_slice = &gate_up[..d * 512];
-                        let up_slice = &gate_up[d * 512..];
+                        // Convert to f16 and store in big arrays
+                        let gate_offset = expert_idx * 512 * d;
+                        let up_offset = expert_idx * 512 * d;
+                        let down_offset = expert_idx * d * 512;
                         
-                        // Create tensors from slices
-                        let gate_t = Tensor::from_vec_f32(
-                            format!("qwen4exp.{}.ffn_gate_exps.weight", i),
-                            vec![512, d as u64],
-                            gate_slice.to_vec(),
-                        );
-                        let up_t = Tensor::from_vec_f32(
-                            format!("qwen4exp.{}.ffn_up_exps.weight", i),
-                            vec![512, d as u64],
-                            up_slice.to_vec(),
-                        );
-                        let down_t = Tensor::from_vec_f32(
-                            format!("qwen4exp.{}.ffn_down_exps.weight", i),
-                            vec![d as u64, 512],
-                            down.to_vec(),
-                        );
+                        // Gate: first half of gate_up
+                        for j in 0..(512 * d) {
+                            gate_data[gate_offset + j] = half::f16::from_f32(gate_up[j]);
+                        }
                         
-                        gate_tensors.push(gate_t);
-                        up_tensors.push(up_t);
-                        down_tensors.push(down_t);
+                        // Up: second half of gate_up
+                        for j in 0..(512 * d) {
+                            up_data[up_offset + j] = half::f16::from_f32(gate_up[512 * d + j]);
+                        }
+                        
+                        // Down
+                        for j in 0..(d * 512) {
+                            down_data[down_offset + j] = half::f16::from_f32(down[j]);
+                        }
                     }
                     
-                    // Return views instead of big tensors
-                    (gate_tensors, up_tensors, down_tensors)
+                    // Create big tensors from f16 data
+                    let gate_big = Tensor {
+                        device: Device::Cpu,
+                        dtype: Dtype::F16,
+                        strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
+                        shape: vec![n_exp as u64, 512, d as u64],
+                        storage: Storage::CpuOwned(
+                            bytemuck::cast_slice(&gate_data).to_vec().into()
+                        ),
+                        name: format!("qwen4exp.{}.ffn_gate_exps.weight", i),
+                        dim_order: DimOrder::RowMajor,
+                    };
+                    
+                    let up_big = Tensor {
+                        device: Device::Cpu,
+                        dtype: Dtype::F16,
+                        strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
+                        shape: vec![n_exp as u64, 512, d as u64],
+                        storage: Storage::CpuOwned(
+                            bytemuck::cast_slice(&up_data).to_vec().into()
+                        ),
+                        name: format!("qwen4exp.{}.ffn_up_exps.weight", i),
+                        dim_order: DimOrder::RowMajor,
+                    };
+                    
+                    let down_big = Tensor {
+                        device: Device::Cpu,
+                        dtype: Dtype::F16,
+                        strides: contiguous_strides(&vec![n_exp as u64, d as u64, 512]),
+                        shape: vec![n_exp as u64, d as u64, 512],
+                        storage: Storage::CpuOwned(
+                            bytemuck::cast_slice(&down_data).to_vec().into()
+                        ),
+                        name: format!("qwen4exp.{}.ffn_down_exps.weight", i),
+                        dim_order: DimOrder::RowMajor,
+                    };
+                    
+                    // Use expert_view for zero-copy per-expert tensors
+                    let views = |b: &Tensor, r: usize, c: usize| {
+                        (0..n_exp)
+                            .map(|e| crate::moe::expert_view(b, e, r, c))
+                            .collect::<Vec<_>>()
+                    };
+                    
+                    (views(&gate_big, 512, d), views(&up_big, 512, d), views(&down_big, d, 512))
                 } else {
                     return Err(bad(format!(
                         "qwen4exp: invalid MoE expert dimensions: d_ff=0 (gate tensor has {} elements, expected at least {} for n_exp={} experts with d={}). Provide a .strata path to load real weights.",
