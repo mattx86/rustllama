@@ -51,7 +51,6 @@ use rayon::prelude::*;
 use rustllama_gguf::{Gguf, MetadataValue};
 use rustllama_kernels_cpu as k;
 use rustllama_tensor::{Dtype, Tensor, Device, Storage, DimOrder, contiguous_strides};
-use bytemuck;
 
 use crate::gen_arch::{
     md_bool, md_bool_array, md_f32, md_u32, missing, mm, mm_multi, trace, trace_on, CatProj,
@@ -899,7 +898,7 @@ impl Qwen4Model {
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
                         storage: Storage::CpuOwned(
-                            bytemuck::cast_slice(&gate_data).to_vec().into()
+                            gate_data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into()
                         ),
                         name: format!("qwen4exp.{}.ffn_gate_exps.weight", i),
                         dim_order: DimOrder::RowMajor,
@@ -911,7 +910,7 @@ impl Qwen4Model {
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
                         storage: Storage::CpuOwned(
-                            bytemuck::cast_slice(&up_data).to_vec().into()
+                            up_data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into()
                         ),
                         name: format!("qwen4exp.{}.ffn_up_exps.weight", i),
                         dim_order: DimOrder::RowMajor,
@@ -923,7 +922,7 @@ impl Qwen4Model {
                         strides: contiguous_strides(&vec![n_exp as u64, d as u64, 512]),
                         shape: vec![n_exp as u64, d as u64, 512],
                         storage: Storage::CpuOwned(
-                            bytemuck::cast_slice(&down_data).to_vec().into()
+                            down_data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into()
                         ),
                         name: format!("qwen4exp.{}.ffn_down_exps.weight", i),
                         dim_order: DimOrder::RowMajor,
