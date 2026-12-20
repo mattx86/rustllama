@@ -886,17 +886,30 @@ impl Qwen4Model {
                             
                             // Encode gate (first half of gate_up) to Q4_K
                             let gate_src = &gate_up[..512 * d];
+                            let gate_blocks_needed = (gate_src.len() + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                            let mut gate_enc = vec![0u8; gate_blocks_needed * Q4K_BLOCK_BYTES];
+                            rustllama_gguf::encode_k::encode_q4_k(gate_src, &mut gate_enc);
+                            
+                            // Copy into the big buffer at the correct offset
                             let gate_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
-                            rustllama_gguf::encode_k::encode_q4_k(gate_src, &mut gate_bytes[gate_dst_off..]);
+                            gate_bytes[gate_dst_off..gate_dst_off + gate_enc.len()].copy_from_slice(&gate_enc);
                             
                             // Encode up (second half of gate_up) to Q4_K
                             let up_src = &gate_up[512 * d..];
+                            let up_blocks_needed = (up_src.len() + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                            let mut up_enc = vec![0u8; up_blocks_needed * Q4K_BLOCK_BYTES];
+                            rustllama_gguf::encode_k::encode_q4_k(up_src, &mut up_enc);
+                            
                             let up_dst_off = expert_idx * 512 * d / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
-                            rustllama_gguf::encode_k::encode_q4_k(up_src, &mut up_bytes[up_dst_off..]);
+                            up_bytes[up_dst_off..up_dst_off + up_enc.len()].copy_from_slice(&up_enc);
                             
                             // Encode down to Q4_K
+                            let down_blocks_needed = (down.len() + Q4K_BLOCK_ELEMS - 1) / Q4K_BLOCK_ELEMS;
+                            let mut down_enc = vec![0u8; down_blocks_needed * Q4K_BLOCK_BYTES];
+                            rustllama_gguf::encode_k::encode_q4_k(&down, &mut down_enc);
+                            
                             let down_dst_off = expert_idx * d * 512 / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES;
-                            rustllama_gguf::encode_k::encode_q4_k(&down, &mut down_bytes[down_dst_off..]);
+                            down_bytes[down_dst_off..down_dst_off + down_enc.len()].copy_from_slice(&down_enc);
                         }
                     }
                     
