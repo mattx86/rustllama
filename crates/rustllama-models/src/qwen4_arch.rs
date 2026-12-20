@@ -833,73 +833,82 @@ impl Qwen4Model {
             // load real weights from the container.
             let (gate_views, up_views, down_views) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
-                    // Load from .strata container with memory-efficient f16 storage
+                    // Load from .strata container with memory-efficient f16 storage.
+                    // Write f16 bytes directly into the storage buffer — no intermediate
+                    // f16 vec, no byte-conversion pass. Decode in chunks of 32 experts
+                    // to keep temporary f32 allocations small.
                     let reader = rustllama_strata::StrataFileReader::open(strata_path)
                         .map_err(|e| bad(format!("qwen4exp: failed to open .strata: {}", e)))?;
                     
                     eprintln!(
-                        "qwen4exp: loading {} experts from .strata container (f16 mode)...",
+                        "qwen4exp: loading {} experts from .strata container (f16 direct)...",
                         n_exp
                     );
                     
-                    // Build big tensors in f16 to halve memory usage
-                    let mut gate_data = vec![half::f16::from_f32(0.0); n_exp * 512 * d];
-                    let mut up_data = vec![half::f16::from_f32(0.0); n_exp * 512 * d];
-                    let mut down_data = vec![half::f16::from_f32(0.0); n_exp * d * 512];
+                    let gate_elems = n_exp * 512 * d;
+                    let up_elems = n_exp * 512 * d;
+                    let down_elems = n_exp * d * 512;
                     
-                    for expert_idx in 0..n_exp {
-                        // Log progress every 50 experts
-                        if expert_idx % 50 == 0 {
-                            eprintln!("qwen4exp: decoded {}/{} experts", expert_idx, n_exp);
-                        }
+                    // Allocate byte buffers directly (f16 = 2 bytes per element)
+                    let mut gate_bytes = vec![0u8; gate_elems * 2];
+                    let mut up_bytes = vec![0u8; up_elems * 2];
+                    let mut down_bytes = vec![0u8; down_elems * 2];
+                    
+                    const CHUNK: usize = 32;
+                    for chunk_start in (0..n_exp).step_by(CHUNK) {
+                        let chunk_end = (chunk_start + CHUNK).min(n_exp);
+                        eprintln!("qwen4exp: layer {} experts {}/{}", i, chunk_end, n_exp);
                         
-                        let dir_index = i * n_exp + expert_idx;
-                        let entry = reader.expert_entry(dir_index).ok_or_else(|| {
-                            bad(format!(
-                                "qwen4exp: expert {} not found in .strata",
-                                expert_idx
-                            ))
-                        })?;
-                        
-                        // Decode gate/up and down matrices as f32
-                        let (gate_up, down) =
-                            reader.decode_expert(dir_index, d, 512).map_err(|e| {
+                        for expert_idx in chunk_start..chunk_end {
+                            let dir_index = i * n_exp + expert_idx;
+                            let entry = reader.expert_entry(dir_index).ok_or_else(|| {
                                 bad(format!(
-                                    "qwen4exp: failed to decode expert {}: {}",
-                                    expert_idx, e
+                                    "qwen4exp: expert {} not found in .strata",
+                                    expert_idx
                                 ))
                             })?;
-                        
-                        // Convert to f16 and store in big arrays
-                        let gate_offset = expert_idx * 512 * d;
-                        let up_offset = expert_idx * 512 * d;
-                        let down_offset = expert_idx * d * 512;
-                        
-                        // Gate: first half of gate_up
-                        for j in 0..(512 * d) {
-                            gate_data[gate_offset + j] = half::f16::from_f32(gate_up[j]);
-                        }
-                        
-                        // Up: second half of gate_up
-                        for j in 0..(512 * d) {
-                            up_data[up_offset + j] = half::f16::from_f32(gate_up[512 * d + j]);
-                        }
-                        
-                        // Down
-                        for j in 0..(d * 512) {
-                            down_data[down_offset + j] = half::f16::from_f32(down[j]);
+                            
+                            // Decode gate/up and down matrices as f32
+                            let (gate_up, down) =
+                                reader.decode_expert(dir_index, d, 512).map_err(|e| {
+                                    bad(format!(
+                                        "qwen4exp: failed to decode expert {}: {}",
+                                        expert_idx, e
+                                    ))
+                                })?;
+                            
+                            // Write f16 bytes directly into the storage buffers
+                            let gate_off = expert_idx * 512 * d * 2;
+                            let up_off = expert_idx * 512 * d * 2;
+                            let down_off = expert_idx * d * 512 * 2;
+                            
+                            // Gate: first half of gate_up (512*d values)
+                            for j in 0..(512 * d) {
+                                let bytes = half::f16::from_f32(gate_up[j]).to_le_bytes();
+                                gate_bytes[gate_off + j*2..gate_off + j*2 + 2].copy_from_slice(&bytes);
+                            }
+                            
+                            // Up: second half of gate_up (512*d values)
+                            for j in 0..(512 * d) {
+                                let bytes = half::f16::from_f32(gate_up[512 * d + j]).to_le_bytes();
+                                up_bytes[up_off + j*2..up_off + j*2 + 2].copy_from_slice(&bytes);
+                            }
+                            
+                            // Down (d*512 values)
+                            for j in 0..(d * 512) {
+                                let bytes = half::f16::from_f32(down[j]).to_le_bytes();
+                                down_bytes[down_off + j*2..down_off + j*2 + 2].copy_from_slice(&bytes);
+                            }
                         }
                     }
                     
-                    // Create big tensors from f16 data
+                    // Create big tensors from byte buffers (no extra copy)
                     let gate_big = Tensor {
                         device: Device::Cpu,
                         dtype: Dtype::F16,
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
-                        storage: Storage::CpuOwned(
-                            gate_data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into()
-                        ),
+                        storage: Storage::CpuOwned(gate_bytes.into()),
                         name: format!("qwen4exp.{}.ffn_gate_exps.weight", i),
                         dim_order: DimOrder::RowMajor,
                     };
@@ -909,9 +918,7 @@ impl Qwen4Model {
                         dtype: Dtype::F16,
                         strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
                         shape: vec![n_exp as u64, 512, d as u64],
-                        storage: Storage::CpuOwned(
-                            up_data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into()
-                        ),
+                        storage: Storage::CpuOwned(up_bytes.into()),
                         name: format!("qwen4exp.{}.ffn_up_exps.weight", i),
                         dim_order: DimOrder::RowMajor,
                     };
@@ -921,9 +928,7 @@ impl Qwen4Model {
                         dtype: Dtype::F16,
                         strides: contiguous_strides(&vec![n_exp as u64, d as u64, 512]),
                         shape: vec![n_exp as u64, d as u64, 512],
-                        storage: Storage::CpuOwned(
-                            down_data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().into()
-                        ),
+                        storage: Storage::CpuOwned(down_bytes.into()),
                         name: format!("qwen4exp.{}.ffn_down_exps.weight", i),
                         dim_order: DimOrder::RowMajor,
                     };
