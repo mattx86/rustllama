@@ -1167,7 +1167,7 @@ impl Qwen4Model {
                     m.down_exps.as_ref(),
                 ];
                 tensors.into_iter().filter_map(|t| {
-                    let b = t.storage.as_bytes();
+                    let b = t?.storage.as_bytes();
                     Some((b.as_ptr() as usize, b.len()))
                 })
             })
@@ -1973,9 +1973,9 @@ impl Qwen4Model {
             &m.router,
             &spec,
             None,
-            &m.gate_exps,
-            &m.up_exps,
-            &m.down_exps,
+            m.gate_exps.as_ref().unwrap(),
+            m.up_exps.as_ref().unwrap(),
+            m.down_exps.as_ref().unwrap(),
             m.gate.len(),
             m.top_k,
             m.d_ff,
