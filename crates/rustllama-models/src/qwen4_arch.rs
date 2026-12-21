@@ -838,145 +838,53 @@ impl Qwen4Model {
             let d_ff = gate_big.element_count() as usize / (n_exp * d);
             
             // If we have a .strata path and the GGUF has placeholder experts,
-            // load real weights from the container.
-            let (gate_views, up_views, down_views) = if d_ff == 0 {
+            // use on-demand expert cache instead of loading all upfront.
+            let (gate_views, up_views, down_views, expert_cache) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
-                    // Load from .strata container with Q8_0 quantized storage.
-                    // Decode to f32, then encode to Q8_0 blocks (32 bytes per 32 elements
-                    // vs f16's 64 bytes — 2x memory reduction, faster encoding than Q4_K).
-                    let reader = rustllama_strata::StrataFileReader::open(strata_path)
-                        .map_err(|e| bad(format!("qwen4exp: failed to open .strata: {}", e)))?;
+                    // Create expert cache for on-demand decoding from .strata.
+                    // Budget: ~10 GB for Q8_0 cached experts (fits in 30 GB RAM with overhead).
+                    // Each expert is ~6 MB (gate+up+down as Q8_0), so ~1,600 experts cached.
+                    let cache_budget = 10 * 1024 * 1024 * 1024; // 10 GB
+                    
+                    let mut cache = crate::expert_cache::ExpertCache::open(
+                        strata_path.to_str().ok_or_else(|| bad("invalid .strata path"))?,
+                        d,
+                        512, // d_ff for Compact Qwen4
+                        n_exp,
+                        cache_budget,
+                    ).map_err(|e| bad(format!("qwen4exp: failed to create expert cache: {}", e)))?;
                     
                     eprintln!(
-                        "qwen4exp: loading {} experts from .strata container (Q8_0 quantized)...",
-                        n_exp
+                        "qwen4exp: initializing on-demand expert cache ({} experts, {} GB budget)",
+                        n_layers * n_exp,
+                        cache_budget / (1024 * 1024 * 1024)
                     );
                     
-                    // Q8_0 block size is 32 elements, each block is 34 bytes (1 f32 scale + 32 i8 values)
-                    const Q8_0_BLOCK_ELEMS: usize = 32;
-                    const Q8_0_BLOCK_BYTES: usize = 34;
-                    
-                    let gate_elems = n_exp * 512 * d;
-                    let up_elems = n_exp * 512 * d;
-                    let down_elems = n_exp * d * 512;
-                    
-                    // Calculate byte sizes for Q8_0 encoded data
-                    let gate_blocks = (gate_elems + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
-                    let up_blocks = (up_elems + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
-                    let down_blocks = (down_elems + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
-                    
-                    let mut gate_bytes = vec![0u8; gate_blocks * Q8_0_BLOCK_BYTES];
-                    let mut up_bytes = vec![0u8; up_blocks * Q8_0_BLOCK_BYTES];
-                    let mut down_bytes = vec![0u8; down_blocks * Q8_0_BLOCK_BYTES];
-                    
-                    const CHUNK: usize = 32;
-                    for chunk_start in (0..n_exp).step_by(CHUNK) {
-                        let chunk_end = (chunk_start + CHUNK).min(n_exp);
-                        eprintln!("qwen4exp: layer {} experts {}/{}", i, chunk_end, n_exp);
-                        
-                        for expert_idx in chunk_start..chunk_end {
-                            let dir_index = i * n_exp + expert_idx;
-                            let entry = reader.expert_entry(dir_index).ok_or_else(|| {
-                                bad(format!(
-                                    "qwen4exp: expert {} not found in .strata",
-                                    expert_idx
-                                ))
-                            })?;
-                            
-                            // Decode gate/up and down matrices as f32
-                            let (gate_up, down) =
-                                reader.decode_expert(dir_index, d, 512).map_err(|e| {
-                                    bad(format!(
-                                        "qwen4exp: failed to decode expert {}: {}",
-                                        expert_idx, e
-                                    ))
-                                })?;
-                            
-                            // Encode gate (first half of gate_up) to Q8_0
-                            let gate_src = &gate_up[..512 * d];
-                            let gate_blocks_needed = (gate_src.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
-                            let mut gate_enc = vec![0u8; gate_blocks_needed * Q8_0_BLOCK_BYTES];
-                            rustllama_gguf::encode::encode_q8_0(gate_src, &mut gate_enc);
-                            
-                            // Copy into the big buffer at the correct offset
-                            let gate_dst_off = expert_idx * 512 * d / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES;
-                            gate_bytes[gate_dst_off..gate_dst_off + gate_enc.len()].copy_from_slice(&gate_enc);
-                            
-                            // Encode up (second half of gate_up) to Q8_0
-                            let up_src = &gate_up[512 * d..];
-                            let up_blocks_needed = (up_src.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
-                            let mut up_enc = vec![0u8; up_blocks_needed * Q8_0_BLOCK_BYTES];
-                            rustllama_gguf::encode::encode_q8_0(up_src, &mut up_enc);
-                            
-                            let up_dst_off = expert_idx * 512 * d / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES;
-                            up_bytes[up_dst_off..up_dst_off + up_enc.len()].copy_from_slice(&up_enc);
-                            
-                            // Encode down to Q8_0
-                            let down_blocks_needed = (down.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS;
-                            let mut down_enc = vec![0u8; down_blocks_needed * Q8_0_BLOCK_BYTES];
-                            rustllama_gguf::encode::encode_q8_0(&down, &mut down_enc);
-                            
-                            let down_dst_off = expert_idx * d * 512 / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES;
-                            down_bytes[down_dst_off..down_dst_off + down_enc.len()].copy_from_slice(&down_enc);
-                        }
-                    }
-                    
-                    // Create big tensors from Q8_0 encoded byte buffers
-                    let gate_big = Tensor {
-                        device: Device::Cpu,
-                        dtype: Dtype::Q8_0Raw,
-                        strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
-                        shape: vec![n_exp as u64, 512, d as u64],
-                        storage: Storage::CpuOwned(gate_bytes.into()),
-                        name: format!("qwen4exp.{}.ffn_gate_exps.weight", i),
-                        dim_order: DimOrder::RowMajor,
-                    };
-                    
-                    let up_big = Tensor {
-                        device: Device::Cpu,
-                        dtype: Dtype::Q8_0Raw,
-                        strides: contiguous_strides(&vec![n_exp as u64, 512, d as u64]),
-                        shape: vec![n_exp as u64, 512, d as u64],
-                        storage: Storage::CpuOwned(up_bytes.into()),
-                        name: format!("qwen4exp.{}.ffn_up_exps.weight", i),
-                        dim_order: DimOrder::RowMajor,
-                    };
-                    
-                    let down_big = Tensor {
-                        device: Device::Cpu,
-                        dtype: Dtype::Q8_0Raw,
-                        strides: contiguous_strides(&vec![n_exp as u64, d as u64, 512]),
-                        shape: vec![n_exp as u64, d as u64, 512],
-                        storage: Storage::CpuOwned(down_bytes.into()),
-                        name: format!("qwen4exp.{}.ffn_down_exps.weight", i),
-                        dim_order: DimOrder::RowMajor,
-                    };
-                    
-                    // Use expert_view for zero-copy per-expert tensors
-                    let views = |b: &Tensor, r: usize, c: usize| {
-                        (0..n_exp)
-                            .map(|e| crate::moe::expert_view(b, e, r, c))
-                            .collect::<Vec<_>>()
-                    };
-                    
-                    (views(&gate_big, 512, d), views(&up_big, 512, d), views(&down_big, d, 512))
+                    // Return empty views + the cache.
+                    // The MoE forward pass will use cache.get_expert() when cache is present.
+                    (Vec::new(), Vec::new(), Vec::new(), Some(Arc::new(cache)))
                 } else {
                     return Err(bad(format!(
                         "qwen4exp: invalid MoE expert dimensions: d_ff=0 (gate tensor has {} elements, expected at least {} for n_exp={} experts with d={}). Provide a .strata path to load real weights.",
                         gate_big.element_count(),
-                        n_exp * d,
+                        n_exp * 512 * d,
                         n_exp,
                         d
                     )));
                 }
             } else {
-                // Normal path: use views from big tensors
+                // Normal path: load from GGUF with real expert weights (pre-loaded)
                 let views = |b: &Tensor, r: usize, c: usize| {
                     (0..n_exp)
                         .map(|e| crate::moe::expert_view(b, e, r, c))
                         .collect::<Vec<_>>()
                 };
-                (views(&gate_big, d_ff, d), views(&up_big, d_ff, d), views(&down_big, d, d_ff))
+                (
+                    views(&gate_big, d_ff, d),
+                    views(&up_big, d_ff, d),
+                    views(&down_big, d, d_ff),
+                    None, // No cache when experts pre-loaded from GGUF
+                )
             };
             let sh_gate = w("ffn_gate_shexp.weight")?;
             let d_ff_sh = sh_gate.element_count() as usize / d;
