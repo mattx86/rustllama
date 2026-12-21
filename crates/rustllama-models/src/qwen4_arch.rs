@@ -488,6 +488,8 @@ pub struct Moe {
     /// On-demand expert cache for .strata loading (None when experts pre-loaded from GGUF).
     /// When present, gate/up/down vectors are empty and tensors are fetched via cache.
     cache: Option<Arc<crate::expert_cache::ExpertCache>>,
+    /// Number of experts (from router tensor shape). Needed when gate vector is empty (cache mode).
+    n_exp: usize,
 }
 
 pub struct Layer {
@@ -908,6 +910,7 @@ impl Qwen4Model {
                 // HF `norm_topk_prob` (default true; no GGUF key).
                 norm: md_bool(gguf, &key("expert_weights_norm")).unwrap_or(true),
                 cache: expert_cache,
+                n_exp,
             };
             layers.push(Layer {
                 attn_hc: HcMix::load(gguf, &t("hc_attn"), hc, d, true)?,
@@ -1998,7 +2001,8 @@ impl Qwen4Model {
             return y;
         }
         let d = self.d;
-        let ne = m.gate.len();
+        // Use n_exp from struct (works even when gate vector is empty in cache mode).
+        let ne = m.n_exp;
         let mut lg = vec![0f32; n * ne];
         mm(&m.router, x, &mut lg, ne, d, n);
         let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
