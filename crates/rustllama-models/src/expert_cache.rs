@@ -84,6 +84,8 @@ impl ExpertCache {
     
     /// Get expert tensors, decoding on-demand if not cached
     pub fn get_expert(&self, layer: usize, expert_idx: usize) -> Result<(Tensor, Option<Tensor>, Tensor), String> {
+        eprintln!("expert_cache::get_expert(layer={}, expert={})", layer, expert_idx);
+        
         // Check if already cached
         {
             let mut cache = self.cache.lock().unwrap();
@@ -92,6 +94,8 @@ impl ExpertCache {
                 let mut counter = self.access_counter.lock().unwrap();
                 *counter += 1;
                 entry.last_access = *counter;
+                
+                eprintln!("expert_cache: HIT (layer={}, expert={})", layer, expert_idx);
                 
                 return Ok((
                     entry.gate.clone(),
@@ -103,6 +107,8 @@ impl ExpertCache {
         
         // Not cached: decode on-demand
         let dir_index = layer * self.n_experts + expert_idx;
+        
+        eprintln!("expert_cache: MISS, decoding expert {} from .strata", dir_index);
         
         // Decode from .strata file
         let (gate_up, down) = self.reader.decode_expert(dir_index, self.d, self.d_ff)
