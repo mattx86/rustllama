@@ -490,6 +490,8 @@ pub struct Moe {
     cache: Option<Arc<crate::expert_cache::ExpertCache>>,
     /// Number of experts (from router tensor shape). Needed when gate vector is empty (cache mode).
     n_exp: usize,
+    /// Actual d_ff for expert FFN (512 for Compact Qwen4). Used when cache is active.
+    cached_d_ff: usize,
 }
 
 pub struct Layer {
@@ -911,6 +913,7 @@ impl Qwen4Model {
                 norm: md_bool(gguf, &key("expert_weights_norm")).unwrap_or(true),
                 cache: expert_cache,
                 n_exp,
+                cached_d_ff: if d_ff == 0 { 512 } else { d_ff }, // Use 512 for Compact Qwen4 when cache is active
             };
             layers.push(Layer {
                 attn_hc: HcMix::load(gguf, &t("hc_attn"), hc, d, true)?,
@@ -2043,7 +2046,7 @@ impl Qwen4Model {
                 &rows,
                 x,
                 d,
-                m.d_ff,
+                m.cached_d_ff, // Use cached_d_ff (512) instead of d_ff (0) when cache is active
                 false,
                 Some(cache),
                 li,
