@@ -114,6 +114,19 @@ impl ExpertCache {
         let (gate_up, down) = self.reader.decode_expert(dir_index, self.d, self.d_ff)
             .map_err(|e| format!("Failed to decode expert {}: {}", dir_index, e))?;
         
+        // Debug: print statistics about decoded tensors
+        let gate_stats = Self::tensor_stats(&gate_up[..self.d_ff * self.d]);
+        let up_stats = Self::tensor_stats(&gate_up[self.d_ff * self.d..]);
+        let down_stats = Self::tensor_stats(&down);
+        
+        eprintln!(
+            "expert_cache: decoded expert {} - gate[min={:.4}, max={:.4}, mean={:.4}], up[min={:.4}, max={:.4}, mean={:.4}], down[min={:.4}, max={:.4}, mean={:.4}]",
+            dir_index,
+            gate_stats.min, gate_stats.max, gate_stats.mean,
+            up_stats.min, up_stats.max, up_stats.mean,
+            down_stats.min, down_stats.max, down_stats.mean
+        );
+        
         // Encode gate and up separately as Q8_0
         let gate_src = &gate_up[..self.d_ff * self.d];
         let mut gate_enc = vec![0u8; (gate_src.len() + Q8_0_BLOCK_ELEMS - 1) / Q8_0_BLOCK_ELEMS * Q8_0_BLOCK_BYTES];
@@ -233,4 +246,33 @@ impl ExpertCache {
         let current = self.current_cache_bytes.lock().unwrap();
         (cache.len(), *current, self.max_cache_bytes)
     }
+    
+    /// Calculate statistics about a tensor slice for debugging
+    fn tensor_stats(data: &[f32]) -> TensorStats {
+        if data.is_empty() {
+            return TensorStats { min: 0.0, max: 0.0, mean: 0.0 };
+        }
+        
+        let mut min = f32::MAX;
+        let mut max = f32::MIN;
+        let mut sum = 0.0f64;
+        
+        for &val in data {
+            if val < min { min = val; }
+            if val > max { max = val; }
+            sum += val as f64;
+        }
+        
+        TensorStats {
+            min,
+            max,
+            mean: (sum / data.len() as f64) as f32,
+        }
+    }
+}
+
+struct TensorStats {
+    min: f32,
+    max: f32,
+    mean: f32,
 }
