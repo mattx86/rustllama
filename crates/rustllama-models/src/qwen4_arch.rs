@@ -486,6 +486,9 @@ pub struct Moe {
     d_ff_sh: usize,
     top_k: usize,
     norm: bool,
+    /// On-demand expert cache for .strata loading (None when experts pre-loaded from GGUF).
+    /// When present, gate/up/down vectors are empty and tensors are fetched via cache.
+    cache: Option<Arc<crate::expert_cache::ExpertCache>>,
 }
 
 pub struct Layer {
