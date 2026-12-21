@@ -59,7 +59,7 @@ impl ExpertCache {
         n_experts: usize,
         max_cache_bytes: usize,
     ) -> Result<Self, String> {
-        let reader = StrataFileReader::open(strata_path)
+        let reader = StrataFileReader::open(std::path::Path::new(strata_path))
             .map_err(|e| format!("Failed to open .strata: {}", e))?;
         
         Ok(Self {
@@ -153,7 +153,7 @@ impl ExpertCache {
         };
         
         // Calculate cache size for this expert
-        let expert_bytes = gate.storage.len() + up.storage.len() + down.storage.len();
+        let expert_bytes = gate.storage.len_bytes() + up.storage.len_bytes() + down.storage.len_bytes();
         
         // Check if we need to evict
         let mut current = self.current_cache_bytes.lock().unwrap();
@@ -196,9 +196,9 @@ impl ExpertCache {
             }
             
             if let Some(entry) = cache.remove(&key) {
-                let evicted_bytes = entry.gate.storage.len() + 
-                    entry.up.as_ref().map_or(0, |u| u.storage.len()) + 
-                    entry.down.storage.len();
+                let evicted_bytes = entry.gate.storage.len_bytes() + 
+                    entry.up.as_ref().map_or(0, |u| u.storage.len_bytes()) + 
+                    entry.down.storage.len_bytes();
                 *current -= evicted_bytes;
             }
         }
