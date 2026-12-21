@@ -2375,9 +2375,9 @@ pub(crate) fn run_routed_with_cache<'a>(
                 let (gate, up, down) = &owned_tensors[i];
                 let x = if weight_input { &scaled[i][..] } else { x };
                 ExpertRef {
-                    gate: gate.as_ref(),
-                    up: up.as_ref().map(|t| t.as_ref()),
-                    down: down.as_ref(),
+                    gate: gate,
+                    up: up.as_ref(),
+                    down: down,
                     x,
                 }
             })
