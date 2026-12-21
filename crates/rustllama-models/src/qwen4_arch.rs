@@ -612,6 +612,9 @@ pub struct Qwen4Model {
     /// The CUDA device-resident prefill's per-GPU state, built on its first use
     /// (`None`: it does not apply to this model here).
     dev: std::sync::OnceLock<Option<dev::Q4Dev>>,
+    /// Dynamic expert cache for on-demand .strata loading (when d_ff==0 and strata_path provided).
+    /// Holds decoded Q8_0 tensors with LRU eviction; None when experts are pre-loaded from GGUF.
+    expert_cache: Option<Arc<crate::expert_cache::ExpertCache>>,
 }
 
 /// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
@@ -1112,6 +1115,7 @@ impl Qwen4Model {
             plan: None,
             _host_reg: None,
             dev: std::sync::OnceLock::new(),
+            expert_cache: None,
         };
         m.plan_gpu();
         let host_layers = m.host_experts.iter().filter(|&&h| h).count();
