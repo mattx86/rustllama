@@ -152,17 +152,18 @@ pub enum SkCodec {
 
 impl SkCodec {
     /// Superblock size in bytes for this codec.
+    /// Matches Strata's SUPERBLOCK_BYTES from tools/squant/pipeline.py
     pub fn superblock_bytes(self) -> usize {
         match self {
-            SkCodec::S1_25 => 48,
-            SkCodec::S1_5  => 58,
-            SkCodec::S2_K  => 70,
-            SkCodec::S3_K  => 102,
-            SkCodec::S4_K  => 134,
-            SkCodec::S5_K  => 166,
-            SkCodec::S6_K  => 198,
-            SkCodec::S2_E8P => 70, // Same as S2_K structurally
-            SkCodec::S8_K  => 262,
+            SkCodec::S1_5 => 48,   // S1.5: 6 B hdr + 40 B lattice + 2 B fine
+            SkCodec::S2_K => 58,   // S2_K: 6 B hdr + 52 B ternary (base-3)
+            SkCodec::S1_25 => 70,  // S1.25: 6 B hdr + 64 B 2-bit codes
+            SkCodec::S3_K => 102,  // S3_K: 6 B hdr + 96 B 3-bit codes
+            SkCodec::S4_K => 134,  // S4_K: 6 B hdr + 128 B 4-bit codes
+            SkCodec::S5_K => 166,  // S5_K: 6 B hdr + 160 B 5-bit codes
+            SkCodec::S6_K => 198,  // S6_K: 6 B hdr + 192 B 6-bit codes
+            SkCodec::S2_E8P => 70, // Same as S1_25 structurally (we added this)
+            SkCodec::S8_K => 262,  // S8_K: 6 B hdr + 256 B int8 codes
         }
     }
 
@@ -508,16 +509,17 @@ impl TryFrom<u8> for SkCodec {
     type Error = StrataError;
     
     fn try_from(value: u8) -> Result<Self, Self::Error> {
+        // Match Strata's codec ID mapping (from tools/squant/pipeline.py)
         match value {
-            0 => Ok(SkCodec::S1_25),
-            1 => Ok(SkCodec::S1_5),
-            2 => Ok(SkCodec::S2_K),
-            3 => Ok(SkCodec::S3_K),
-            4 => Ok(SkCodec::S4_K),
-            5 => Ok(SkCodec::S5_K),
-            6 => Ok(SkCodec::S6_K),
-            7 => Ok(SkCodec::S2_E8P),
-            8 => Ok(SkCodec::S8_K),
+            0 => Ok(SkCodec::S1_5),   // S1.5
+            1 => Ok(SkCodec::S2_K),   // S2_K
+            2 => Ok(SkCodec::S1_25),  // S1.25
+            3 => Ok(SkCodec::S3_K),   // S3_K
+            4 => Ok(SkCodec::S4_K),   // S4_K
+            5 => Ok(SkCodec::S5_K),   // S5_K
+            6 => Ok(SkCodec::S6_K),   // S6_K
+            7 => Ok(SkCodec::S2_E8P), // S2_E8P (not in Strata's list, but we support it)
+            8 => Ok(SkCodec::S8_K),   // S8_K
             _ => Err(StrataError::UnknownCodec { id: value }),
         }
     }
