@@ -2303,7 +2303,7 @@ pub(crate) type ExpertMats<'a> = (&'a Tensor, Option<&'a Tensor>, &'a Tensor);
 /// a .strata file on first access) and passed as owned Tensors. When `None`, uses
 /// the pre-loaded borrowed-reference path identical to [`run_routed`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_routed_with_cache(
+pub(crate) fn run_routed_with_cache<'a>(
     rows: &[Vec<(usize, f32)>],
     x: &[f32],
     d: usize,
@@ -2311,7 +2311,7 @@ pub(crate) fn run_routed_with_cache(
     weight_input: bool,
     cache: Option<&crate::expert_cache::ExpertCache>,
     layer_idx: usize,
-    mats_preloaded: &dyn Fn(usize) -> ExpertMats<'_>,
+    mats_preloaded: &'a dyn Fn(usize) -> ExpertMats<'a>,
     act: &ExpertAct,
     out_scale: &dyn Fn(usize) -> f32,
     out: &mut [f32],
