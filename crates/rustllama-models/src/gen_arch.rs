@@ -2298,6 +2298,144 @@ pub(crate) fn experts_one_row(es: &[ExpertRef], d: usize, ff: usize, act: &Exper
 /// where up is `None` — up, down.
 pub(crate) type ExpertMats<'a> = (&'a Tensor, Option<&'a Tensor>, &'a Tensor);
 
+/// Like [`run_routed`], but accepts an optional expert cache for on-demand decoding.
+/// When `cache` is `Some`, experts are decoded from the cache (which may decode from
+/// a .strata file on first access) and passed as owned Tensors. When `None`, uses
+/// the pre-loaded borrowed-reference path identical to [`run_routed`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_routed_with_cache(
+    rows: &[Vec<(usize, f32)>],
+    x: &[f32],
+    d: usize,
+    ff: usize,
+    weight_input: bool,
+    cache: Option<&crate::expert_cache::ExpertCache>,
+    layer_idx: usize,
+    mats_preloaded: &dyn Fn(usize) -> ExpertMats<'_>,
+    act: &ExpertAct,
+    out_scale: &dyn Fn(usize) -> f32,
+    out: &mut [f32],
+) {
+    let picked: Vec<usize> = (0..rows.len()).filter(|&e| !rows[e].is_empty()).collect();
+    if picked.is_empty() {
+        return;
+    }
+
+    // If cache is present, decode experts on-demand into a temporary buffer.
+    // Otherwise, use the pre-loaded path (identical to run_routed).
+    let owned_tensors: Vec<(Tensor, Option<Tensor>, Tensor)> = if let Some(cache) = cache {
+        picked
+            .iter()
+            .map(|&e| {
+                cache
+                    .get_expert(layer_idx, e)
+                    .unwrap_or_else(|err| {
+                        panic!("expert cache decode failed for layer {layer_idx} expert {e}: {err}")
+                    })
+            })
+            .collect()
+    } else {
+        // Pre-loaded path: borrow from the provided closure.
+        // We need to collect them into owned form for uniform handling below.
+        picked
+            .iter()
+            .map(|&e| {
+                let (gate, up, down) = mats_preloaded(e);
+                // Clone to own — this is the fallback when no cache is present.
+                // In practice, the pre-loaded path should use run_routed directly.
+                (gate.clone(), up.cloned(), down.clone())
+            })
+            .collect()
+    };
+
+    let add = |out: &mut [f32], y: &mut [f32], e: usize, wgt: f32| {
+        let s = out_scale(e);
+        if s != 1.0 {
+            y.iter_mut().for_each(|a| *a *= s);
+        }
+        let wgt = if weight_input { 1.0 } else { wgt };
+        out.iter_mut()
+            .zip(y.iter())
+            .for_each(|(a, b)| *a += wgt * b);
+    };
+
+    if x.len() == d {
+        let scaled: Vec<Vec<f32>> = if weight_input {
+            picked
+                .iter()
+                .map(|&e| x.iter().map(|&b| b * rows[e][0].1).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let refs: Vec<ExpertRef> = picked
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| {
+                let (gate, up, down) = &owned_tensors[i];
+                let x = if weight_input { &scaled[i][..] } else { x };
+                ExpertRef {
+                    gate: gate.as_ref(),
+                    up: up.as_ref().map(|t| t.as_ref()),
+                    down: down.as_ref(),
+                    x,
+                }
+            })
+            .collect();
+        let mut y = experts_one_row(&refs, d, ff, &|i, g, u, a| act(picked[i], g, u, a));
+        for (i, &e) in picked.iter().enumerate() {
+            add(&mut out[..d], &mut y[i * d..(i + 1) * d], e, rows[e][0].1);
+        }
+        return;
+    }
+
+    for (i, &e) in picked.iter().enumerate() {
+        let picks = &rows[e];
+        let c = picks.len();
+        let mut xin = vec![0f32; c * d];
+        for (j, &(r, w)) in picks.iter().enumerate() {
+            let src = &x[r * d..(r + 1) * d];
+            let dst = &mut xin[j * d..(j + 1) * d];
+            if weight_input {
+                dst.iter_mut().zip(src).for_each(|(a, b)| *a = b * w);
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        let (gw, uw, dw) = &owned_tensors[i];
+        let mut a = vec![0f32; c * ff];
+        match uw {
+            None => {
+                let mut gu = vec![0f32; c * 2 * ff];
+                mm(gw.as_ref(), &xin, &mut gu, 2 * ff, d, c);
+                for (j, r) in gu.chunks(2 * ff).enumerate() {
+                    let (g, u) = r.split_at(ff);
+                    act(e, g, u, &mut a[j * ff..(j + 1) * ff]);
+                }
+            }
+            Some(uw) => {
+                let mut g = vec![0f32; c * ff];
+                let mut u = vec![0f32; c * ff];
+                mm(gw.as_ref(), &xin, &mut g, ff, d, c);
+                mm(uw.as_ref(), &xin, &mut u, ff, d, c);
+                for (j, (g, u)) in g.chunks(ff).zip(u.chunks(ff)).enumerate() {
+                    act(e, g, u, &mut a[j * ff..(j + 1) * ff]);
+                }
+            }
+        }
+        let mut y = vec![0f32; c * d];
+        mm(dw.as_ref(), &a, &mut y, d, ff, c);
+        for (j, &(r, w)) in picks.iter().enumerate() {
+            add(
+                &mut out[r * d..(r + 1) * d],
+                &mut y[j * d..(j + 1) * d],
+                e,
+                w,
+            );
+        }
+    }
+}
+
 /// A routed FFN's experts over `x` (`[n][d]`), added into `out`: `rows[e]` = expert e's
 /// (row, weight) picks, run in expert order; `mats(e)` its matrices; `act(e, gate, up,
 /// out)` its activation of one row (`ff` each); `out_scale(e)` multiplies its output rows

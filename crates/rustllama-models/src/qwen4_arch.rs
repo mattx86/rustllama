@@ -2019,24 +2019,59 @@ impl Qwen4Model {
                 rows[e].push((r, pr[e] / t));
             }
         }
+        
+        // Record routing patterns if cache is present (for future hot-expert preloading).
+        if let Some(cache) = &m.cache {
+            for row_idx in 0..n {
+                let picks = &rows[row_idx];
+                for &(expert_idx, _) in picks {
+                    cache.record_routing(li, expert_idx);
+                }
+            }
+        }
+        
         let mut out = vec![0f32; n * d];
         crate::accel::set_n_gpu_layers(self.gpu_experts);
         crate::accel::set_current_layer_idx(li as u32);
-        crate::gen_arch::run_routed(
-            &rows,
-            x,
-            d,
-            m.d_ff,
-            false,
-            &|e| (&m.gate[e], Some(&m.up[e]), &m.down[e]),
-            &|_, g, u, a| {
-                a.iter_mut()
-                    .zip(g.iter().zip(u))
-                    .for_each(|(a, (gv, uv))| *a = silu(*gv) * uv)
-            },
-            &|_| 1.0,
-            &mut out,
-        );
+        
+        // Use cache-aware path if expert cache is present (on-demand .strata decoding).
+        // Otherwise, use the pre-loaded borrowed-reference path.
+        if let Some(cache) = &m.cache {
+            crate::gen_arch::run_routed_with_cache(
+                &rows,
+                x,
+                d,
+                m.d_ff,
+                false,
+                Some(cache),
+                li,
+                &|_e| panic!("preloaded path should not be used when cache is present"),
+                &|_, g, u, a| {
+                    a.iter_mut()
+                        .zip(g.iter().zip(u))
+                        .for_each(|(a, (gv, uv))| *a = silu(*gv) * uv)
+                },
+                &|_| 1.0,
+                &mut out,
+            );
+        } else {
+            crate::gen_arch::run_routed(
+                &rows,
+                x,
+                d,
+                m.d_ff,
+                false,
+                &|e| (&m.gate[e], Some(&m.up[e]), &m.down[e]),
+                &|_, g, u, a| {
+                    a.iter_mut()
+                        .zip(g.iter().zip(u))
+                        .for_each(|(a, (gv, uv))| *a = silu(*gv) * uv)
+                },
+                &|_| 1.0,
+                &mut out,
+            );
+        }
+        
         crate::accel::set_n_gpu_layers(self.gpu_dense);
         let y = swiglu(&m.sh_gate, &m.sh_up, &m.sh_down, x, n, d, m.d_ff_sh);
         out.par_chunks_mut(d)
