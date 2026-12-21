@@ -59,6 +59,8 @@ use crate::gen_arch::{
 use crate::llama_arch::{load_norm, load_weight, LlamaLoadError};
 use crate::llama_config::ConfigError;
 
+mod expert_cache;
+
 mod dev;
 
 use dev::{DevSt, Q4Dev};
