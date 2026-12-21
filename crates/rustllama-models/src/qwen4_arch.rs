@@ -473,9 +473,10 @@ pub struct Moe {
     down: Vec<Tensor>,
     /// The whole `[n_exp, ..]` expert tensors `gate` / `up` / `down` are views of: the
     /// GPU prefill takes a layer's experts as these ([`Qwen4Model::moe_dev`]).
-    gate_exps: Tensor,
-    up_exps: Tensor,
-    down_exps: Tensor,
+    /// None when using on-demand .strata cache (no big packed tensors).
+    gate_exps: Option<Tensor>,
+    up_exps: Option<Tensor>,
+    down_exps: Option<Tensor>,
     sh_gate: Tensor,
     sh_up: Tensor,
     sh_down: Tensor,
@@ -892,9 +893,11 @@ impl Qwen4Model {
                 gate: gate_views,
                 up: up_views,
                 down: down_views,
-                gate_exps: gate_big,
-                up_exps: up_big,
-                down_exps: down_big,
+                // Pass the big tensors (may be placeholders when using cache).
+                // GPU prefill code checks for cache presence and skips these when on-demand.
+                gate_exps: Some(gate_big),
+                up_exps: Some(up_big),
+                down_exps: Some(down_big),
                 router,
                 sh_gate,
                 sh_up: w("ffn_up_shexp.weight")?,
@@ -906,6 +909,7 @@ impl Qwen4Model {
                 top_k: top_k.clamp(1, n_exp),
                 // HF `norm_topk_prob` (default true; no GGUF key).
                 norm: md_bool(gguf, &key("expert_weights_norm")).unwrap_or(true),
+                cache: expert_cache,
             };
             layers.push(Layer {
                 attn_hc: HcMix::load(gguf, &t("hc_attn"), hc, d, true)?,
@@ -1091,7 +1095,12 @@ impl Qwen4Model {
     /// A layer's routed experts' bytes.
     fn expert_bytes(l: &Layer) -> u64 {
         let m = &l.moe;
-        tensor_bytes(&m.gate_exps) + tensor_bytes(&m.up_exps) + tensor_bytes(&m.down_exps)
+        // When using on-demand cache, gate_exps/up_exps/down_exps may be None or placeholders.
+        // Only count them if present (they're Some(gate_big) etc. even in cache mode).
+        let gate_bytes = m.gate_exps.as_ref().map_or(0, |t| tensor_bytes(t));
+        let up_bytes = m.up_exps.as_ref().map_or(0, |t| tensor_bytes(t));
+        let down_bytes = m.down_exps.as_ref().map_or(0, |t| tensor_bytes(t));
+        gate_bytes + up_bytes + down_bytes
     }
 
     /// The staging buffer a host-expert layer's GPU prefill streams its experts through.
@@ -1100,11 +1109,16 @@ impl Qwen4Model {
             .iter()
             .map(|l| {
                 let m = &l.moe;
+                // Handle Optional gate_exps/up_exps/down_exps (None when using on-demand cache).
+                let gate_size = m.gate_exps.as_ref().map_or(0, |t| t.storage.as_bytes().len());
+                let up_size = m.up_exps.as_ref().map_or(0, |t| t.storage.as_bytes().len());
+                let down_size = m.down_exps.as_ref().map_or(0, |t| t.storage.as_bytes().len());
+                
                 rustllama_kernels_cuda::moe_stage_need(
                     [
-                        m.gate_exps.storage.as_bytes().len(),
-                        m.up_exps.storage.as_bytes().len(),
-                        m.down_exps.storage.as_bytes().len(),
+                        gate_size,
+                        up_size,
+                        down_size,
                     ],
                     m.gate.len(),
                 ) as u64
@@ -1148,9 +1162,15 @@ impl Qwen4Model {
             .filter(|(_, &h)| h)
             .flat_map(|(l, _)| {
                 let m = &l.moe;
-                [&m.gate_exps, &m.up_exps, &m.down_exps].map(|t| {
+                // Handle Optional gate_exps/up_exps/down_exps (None when using on-demand cache).
+                let tensors: Vec<Option<&Tensor>> = vec![
+                    m.gate_exps.as_ref(),
+                    m.up_exps.as_ref(),
+                    m.down_exps.as_ref(),
+                ];
+                tensors.into_iter().filter_map(|t| {
                     let b = t.storage.as_bytes();
-                    (b.as_ptr() as usize, b.len())
+                    Some((b.as_ptr() as usize, b.len()))
                 })
             })
             .collect();
@@ -1938,6 +1958,11 @@ impl Qwen4Model {
     /// does not run. The host path ran a GEMM per picked expert and matrix, each with its
     /// own host round trip — or, for the host experts, the CPU.
     fn moe_dev(&self, li: usize, m: &Moe, x: &[f32], n: usize) -> Option<Vec<f32>> {
+        // Skip GPU acceleration when using on-demand .strata cache (CPU-only mode).
+        if m.cache.is_some() {
+            return None;
+        }
+        
         if n == 0 || li as u32 >= self.gpu_dense || !crate::accel::cuda_active() {
             return None;
         }
