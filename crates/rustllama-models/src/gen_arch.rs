@@ -2407,7 +2407,7 @@ pub(crate) fn run_routed_with_cache<'a>(
         match uw {
             None => {
                 let mut gu = vec![0f32; c * 2 * ff];
-                mm(gw.as_ref(), &xin, &mut gu, 2 * ff, d, c);
+                mm(gw, &xin, &mut gu, 2 * ff, d, c);
                 for (j, r) in gu.chunks(2 * ff).enumerate() {
                     let (g, u) = r.split_at(ff);
                     act(e, g, u, &mut a[j * ff..(j + 1) * ff]);
@@ -2416,15 +2416,15 @@ pub(crate) fn run_routed_with_cache<'a>(
             Some(uw) => {
                 let mut g = vec![0f32; c * ff];
                 let mut u = vec![0f32; c * ff];
-                mm(gw.as_ref(), &xin, &mut g, ff, d, c);
-                mm(uw.as_ref(), &xin, &mut u, ff, d, c);
+                mm(gw, &xin, &mut g, ff, d, c);
+                mm(uw, &xin, &mut u, ff, d, c);
                 for (j, (g, u)) in g.chunks(ff).zip(u.chunks(ff)).enumerate() {
                     act(e, g, u, &mut a[j * ff..(j + 1) * ff]);
                 }
             }
         }
         let mut y = vec![0f32; c * d];
-        mm(dw.as_ref(), &a, &mut y, d, ff, c);
+        mm(dw, &a, &mut y, d, ff, c);
         for (j, &(r, w)) in picks.iter().enumerate() {
             add(
                 &mut out[r * d..(r + 1) * d],
