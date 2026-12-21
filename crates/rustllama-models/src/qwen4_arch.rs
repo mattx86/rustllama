@@ -846,7 +846,7 @@ impl Qwen4Model {
                     let cache_budget = 10 * 1024 * 1024 * 1024; // 10 GB
                     
                     let mut cache = crate::expert_cache::ExpertCache::open(
-                        strata_path.to_str().ok_or_else(|| bad("invalid .strata path"))?,
+                        strata_path.to_str().ok_or_else(|| bad("invalid .strata path".to_string()))?,
                         d,
                         512, // d_ff for Compact Qwen4
                         n_exp,
