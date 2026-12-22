@@ -600,7 +600,7 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                 let pl = &sb_data[6..]; // payload starts at byte 6
                 
                 for b in 0..32 {
-                    let idx8 = pl[2 * b];
+                    let idx8 = pl[2 * b] as usize;
                     let sgn8 = pl[2 * b + 1];
                     
                     // Load 4 bytes from E8P table at index idx8 (two uint32s)
