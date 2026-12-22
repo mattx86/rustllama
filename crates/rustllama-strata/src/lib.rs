@@ -666,7 +666,15 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     }
                     
                     // Scale by effective scale for this sub-group
-                    out[sb_idx * 256 + t] = val * eff[t / 64];
+                    let scaled = val * eff[t / 64];
+                    
+                    // Log first few final outputs for debugging
+                    if t < 8 {
+                        eprintln!("strata_reader: S2_E8P output - t={}, val={}, eff[{}]={}, scaled={}", 
+                                  t, val, t / 64, eff[t / 64], scaled);
+                    }
+                    
+                    out[sb_idx * 256 + t] = scaled;
                 }
             },
             SkCodec::S3_K => {
