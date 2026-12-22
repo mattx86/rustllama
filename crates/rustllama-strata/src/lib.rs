@@ -405,6 +405,8 @@ impl StrataFileReader {
         // Each entry is 32 bytes
         let num_entries = dir_data.len() / 32;
         
+        eprintln!("strata_reader: parsing {} expert directory entries", num_entries);
+        
         let mut entries = Vec::with_capacity(num_entries);
         
         for i in 0..num_entries {
@@ -412,6 +414,11 @@ impl StrataFileReader {
             
             if offset + 32 > dir_data.len() {
                 break;
+            }
+            
+            // Log first few entries' raw bytes for debugging
+            if i < 3 {
+                eprintln!("strata_reader: expert_dir[{}] raw bytes (hex): {:?}", i, &dir_data[offset..offset+32]);
             }
             
             entries.push(ExpertEntry {
