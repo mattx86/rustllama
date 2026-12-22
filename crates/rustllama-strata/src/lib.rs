@@ -640,8 +640,12 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                           sb_idx, eff, &pl[..16.min(pl.len())]);
                 
                 for b in 0..32 {
-                    let idx8 = pl[2 * b] as usize;
-                    let sgn8 = pl[2 * b + 1];
+                    // Read uint16 at position 2*b (little-endian)
+                    let cw = u16::from_le_bytes([pl[2 * b], pl[2 * b + 1]]);
+                    
+                    // Extract codebook index (low byte) and signs (high byte)
+                    let idx8 = (cw & 0xFF) as usize;
+                    let sgn8 = (cw >> 8) & 0xFF;
                     
                     // Load 4 bytes from E8P table at index idx8 (two uint32s)
                     let gx_lo = ld32_u16(&e8p_table::E8P_TABLE[idx8][0..4]);
