@@ -670,19 +670,30 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
             },
             SkCodec::S3_K => {
                 // 3-bit symmetric half-integer: q in 0..7, value = (q - 3.5) * eff
-                // Packed across bytes with bit shifting
+                // Split representation: low 2 bits + high 1 bit (NOT contiguous 3-bit packing!)
+                // Low 2 bits: 4 values per byte at pl_off[0..64]
+                // High 1 bit: 8 values per byte at pl_off[64..96]
+                
+                let lo_base = &payload[..64];   // First 64 bytes: low 2 bits
+                let hi_base = &payload[64..96]; // Next 32 bytes: high 1 bit
+                
                 for i in 0..256 {
-                    let bit_pos = i * 3;
-                    let byte_idx = bit_pos / 8;
-                    let bit_offset = bit_pos % 8;
+                    let idx = i;
                     
-                    let q = if bit_offset <= 5 {
-                        (payload[byte_idx] >> bit_offset) & 0x7
-                    } else {
-                        ((payload[byte_idx] >> bit_offset) | (payload.get(byte_idx + 1).copied().unwrap_or(0) << (8 - bit_offset))) & 0x7
-                    };
+                    // Extract low 2 bits from lo_base
+                    let lo_byte_idx = idx >> 2;  // idx / 4
+                    let lo_bit_shift = (idx & 3) * 2;  // (idx % 4) * 2
+                    let lo = (lo_base[lo_byte_idx] >> lo_bit_shift) & 0x3;
                     
-                    out[sb_idx * 256 + i] = (q as f32 - 3.5) * eff[i / 64];
+                    // Extract high 1 bit from hi_base
+                    let hi_byte_idx = idx >> 3;  // idx / 8
+                    let hi_bit_shift = idx & 7;  // idx % 8
+                    let hi = (hi_base[hi_byte_idx] >> hi_bit_shift) & 0x1;
+                    
+                    // Combine: q = lo | (hi << 2), then subtract half (3.5)
+                    let q = (lo | (hi << 2)) as f32 - 3.5;
+                    
+                    out[sb_idx * 256 + i] = q * eff[i / 64];
                 }
             },
             SkCodec::S4_K => {
