@@ -217,6 +217,11 @@ impl StrataFileReader {
         // Parse header (starting at offset 8, after the 8-byte magic)
         let header = Self::parse_header(&mmap)?;
         
+        eprintln!("strata_reader: parsed header - layout={:?}, num_sections={}", header.layout, header.num_sections);
+        for (i, section) in header.sections.iter().enumerate() {
+            eprintln!("  Section {}: offset={}, length={}", i, section.file_offset, section.byte_length);
+        }
+        
         // Find and parse the manifest JSON from Section 0 or as a separate section
         let manifest = Self::extract_manifest(&mmap, &header)?;
         
