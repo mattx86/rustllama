@@ -23,6 +23,22 @@ use serde_json::Value;
 use thiserror::Error;
 use zstd::Decoder;
 
+/// Load 4 bytes as uint32 (little-endian), matching Strata's ld32_u16()
+fn ld32_u16(p: &[u8]) -> u32 {
+    let lo = u16::from_le_bytes([p[0], p[1]]) as u32;
+    let hi = u16::from_le_bytes([p[2], p[3]]) as u32;
+    (lo << 16) | hi
+}
+
+/// SWAR signed8_e8p: convert Gosset shell codes to int8 values
+/// Matches Strata's signed8_e8p() exactly from nemochonk_codecs.hpp
+fn signed8_e8p(gx: u32, s4: u32) -> u32 {
+    let sp = (s4.wrapping_mul(0x0020_4081)) & 0x0101_0101;
+    let nz = ((gx.wrapping_add(0x0303_0303)) >> 2) & 0x0101_0101;
+    let c = sp & nz;
+    (gx ^ (c.wrapping_mul(0xFF))) + c
+}
+
 /// Errors that can occur when reading a .strata file.
 #[derive(Error, Debug)]
 pub enum StrataError {
@@ -514,7 +530,7 @@ impl TryFrom<u8> for SkCodec {
     type Error = StrataError;
     
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        // Match Strata's C++ reference (engine/include/strata/quant/sk_codecs.hpp)
+        // Match Strata's codec IDs (from sk_codecs.hpp + nemochonk_codecs.hpp)
         match value {
             0 => Ok(SkCodec::S1_25),  // S1.25: 48 B
             1 => Ok(SkCodec::S1_5),   // S1.5: 58 B
@@ -523,7 +539,7 @@ impl TryFrom<u8> for SkCodec {
             4 => Ok(SkCodec::S4_K),   // S4_K: 134 B
             5 => Ok(SkCodec::S5_K),   // S5_K: 166 B
             6 => Ok(SkCodec::S6_K),   // S6_K: 198 B
-            7 => Ok(SkCodec::S2_E8P), // Not in C++ ref, but we support it
+            7 => Ok(SkCodec::S2_E8P), // S2_E8P: 70 B (NemoChonk, but Qwen4 uses it!)
             8 => Ok(SkCodec::S8_K),   // S8_K: 262 B
             _ => Err(StrataError::UnknownCodec { id: value }),
         }
@@ -579,29 +595,32 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
             SkCodec::S2_E8P => {
                 // E8P Gosset codebook: 32 uint16 pairs, each covering 8 weights
                 // Low byte = codebook index (0-255), high byte = sign bits
-                // Based on Strata's decode_s2_e8p implementation
-                for g in 0..4 {
-                    let eff_g = eff[g];
-                    for c8 in 0..8 {
-                        let pos = (g * 8 + c8) * 2;
-                        let cw = u16::from_le_bytes(payload[pos..pos+2].try_into().unwrap());
-                        let cb = (cw & 0xFF) as usize;
-                        let signs = (cw >> 8) & 0xFF;
-                        
-                        let row_t = &e8p_table::E8P_TABLE[cb];
-                        let base = g * 64 + c8 * 8;
-                        
-                        for j in 0..8 {
-                            let mag = row_t[j] as f32;
-                            let val = if mag == 0.0 {
-                                0.0
-                            } else if (signs >> j) & 1 != 0 {
-                                -mag
-                            } else {
-                                mag
-                            };
-                            out[sb_idx * 256 + base + j] = val * eff_g;
-                        }
+                // Uses Strata's exact SWAR-based decode algorithm
+                
+                let pl = &sb_data[6..]; // payload starts at byte 6
+                
+                for b in 0..32 {
+                    let idx8 = pl[2 * b];
+                    let sgn8 = pl[2 * b + 1];
+                    
+                    // Load 4 bytes from E8P table at index idx8 (two uint32s)
+                    let gx_lo = ld32_u16(&e8p_table::E8P_TABLE[idx8][0..4]);
+                    let gx_hi = ld32_u16(&e8p_table::E8P_TABLE[idx8][4..8]);
+                    
+                    // Apply signed8_e8p SWAR operation to get int8 values
+                    let sx_lo = signed8_e8p(gx_lo, (sgn8 & 0x0F) as u32);
+                    let sx_hi = signed8_e8p(gx_hi, (sgn8 >> 4) as u32);
+                    
+                    // Scale factor for this group of 8 weights
+                    let sc = eff[b >> 3];
+                    
+                    // Extract 4 int8 values from each uint32 and multiply by scale
+                    let base = b * 8;
+                    for k in 0..4 {
+                        let q_lo = ((sx_lo >> (8 * k)) & 0xFF) as i8;
+                        let q_hi = ((sx_hi >> (8 * k)) & 0xFF) as i8;
+                        out[sb_idx * 256 + base + k] = q_lo as f32 * sc;
+                        out[sb_idx * 256 + base + 4 + k] = q_hi as f32 * sc;
                     }
                 }
             },
