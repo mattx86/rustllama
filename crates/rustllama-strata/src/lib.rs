@@ -454,6 +454,11 @@ impl StrataFileReader {
         let abs_offset = section4_offset + entry.body_offset;
         let end = abs_offset + entry.body_bytes as u64;
         
+        eprintln!(
+            "strata_reader: read_expert_body[{}] - section4_offset={}, body_offset={}, abs_offset={}, body_bytes={}",
+            dir_index, section4_offset, entry.body_offset, abs_offset, entry.body_bytes
+        );
+        
         if end > self.mmap.len() as u64 {
             return Err(StrataError::BodySizeMismatch {
                 expected: entry.body_bytes as usize,
