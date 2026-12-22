@@ -655,8 +655,15 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     let mag = e8p_table::E8P_TABLE[cb_idx][k] as f32;
                     
                     // Check sign bit and apply negation if needed
-                    let sign_bit = (pl[2 * b + 1] >> k) & 1;
+                    let sign_byte = pl[2 * b + 1];
+                    let sign_bit = (sign_byte >> k) & 1;
                     let val = if sign_bit != 0 { -mag } else { mag };
+                    
+                    // Log first few iterations for debugging
+                    if t < 8 {
+                        eprintln!("strata_reader: S2_E8P debug - t={}, b={}, k={}, cb_idx={}, mag={}, sign_byte=0x{:02X}, sign_bit={}, val={}", 
+                                  t, b, k, cb_idx, mag, sign_byte, sign_bit, val);
+                    }
                     
                     // Scale by effective scale for this sub-group
                     out[sb_idx * 256 + t] = val * eff[t / 64];
