@@ -636,6 +636,9 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                 
                 let pl = &sb_data[6..]; // payload starts at byte 6
                 
+                eprintln!("strata_reader: S2_E8P - sb_idx={}, eff={:?}, first few payload bytes: {:?}", 
+                          sb_idx, eff, &pl[..16.min(pl.len())]);
+                
                 for b in 0..32 {
                     let idx8 = pl[2 * b] as usize;
                     let sgn8 = pl[2 * b + 1];
