@@ -512,8 +512,8 @@ impl StrataFileReader {
         })?;
         
         eprintln!(
-            "strata_reader: decode_expert[{}] - gu_code_id={}, dn_code_id={}",
-            dir_index, entry.gu_code_id, entry.dn_code_id
+            "strata_reader: decode_expert[{}] - gu_code_id={}, dn_code_id={}, d={}, d_ff={}, dn_offset={}",
+            dir_index, entry.gu_code_id, entry.dn_code_id, n_embd, n_ff, entry.dn_offset
         );
         
         let gu_codec = SkCodec::try_from(entry.gu_code_id)
