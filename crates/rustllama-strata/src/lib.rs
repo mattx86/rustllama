@@ -593,6 +593,9 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
         let d_bits = u16::from_le_bytes(sb_data[0..2].try_into().unwrap());
         let d_scale = f16::from_bits(d_bits).to_f32();
         
+        eprintln!("strata_reader: decode_sk_row - sb_idx={}, d_bits=0x{:04X}, d_scale={}", 
+                  sb_idx, d_bits, d_scale);
+        
         let u_vals = [
             sb_data[2] as f32 / 255.0,
             sb_data[3] as f32 / 255.0,
@@ -763,5 +766,25 @@ mod tests {
         
         // All values should be -1.5
         assert!(out.iter().all(|&v| (v + 1.5).abs() < 1e-6));
+    }
+}
+#[cfg(test)]
+mod fp16_tests {
+    use half::f16;
+    
+    #[test]
+    fn test_fp16_0x3c00() {
+        let bits = 0x3C00u16;
+        let val = f16::from_bits(bits);
+        assert_eq!(val.to_f32(), 1.0, "0x3C00 should be 1.0 in fp16");
+    }
+    
+    #[test]
+    fn test_fp16_from_bytes() {
+        let bytes = [0u8, 60u8];
+        let bits = u16::from_le_bytes(bytes);
+        assert_eq!(bits, 0x3C00);
+        let val = f16::from_bits(bits);
+        assert_eq!(val.to_f32(), 1.0);
     }
 }
