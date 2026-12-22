@@ -489,6 +489,11 @@ impl StrataFileReader {
             });
         }
         
+        // Log first 16 bytes for debugging
+        let preview_len = std::cmp::min(16, entry.body_bytes as usize);
+        eprintln!("strata_reader: read_expert_body[{}] - first {} bytes (hex): {:?}", 
+                  dir_index, preview_len, &self.mmap[abs_offset as usize..abs_offset as usize + preview_len]);
+        
         Ok(&self.mmap[abs_offset as usize..end as usize])
     }
 
