@@ -634,42 +634,32 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                 }
             }
             SkCodec::S2_E8P => {
-                // E8P Gosset codebook: 32 uint16 pairs, each covering 8 weights
-                // Low byte = codebook index (0-255), high byte = sign bits
-                // Uses Strata's exact SWAR-based decode algorithm
+                // E8P Gosset codebook: 32 codebook entries, each covering 8 weights
+                // Simple byte-by-byte decode matching Strata's reference implementation
                 
                 let pl = &sb_data[6..]; // payload starts at byte 6
                 
-                eprintln!("strata_reader: S2_E8P - sb_idx={}, eff={:?}, first few payload bytes: {:?}", 
-                          sb_idx, eff, &pl[..16.min(pl.len())]);
+                eprintln!(
+                    "strata_reader: S2_E8P - sb_idx={}, eff={:?}, first few payload bytes: {:?}",
+                    sb_idx,
+                    eff,
+                    &pl[..16.min(pl.len())]
+                );
                 
-                for b in 0..32 {
-                    // Read uint16 at position 2*b (little-endian)
-                    let cw = u16::from_le_bytes([pl[2 * b], pl[2 * b + 1]]);
+                for t in 0..256 {
+                    let b = t >> 3;  // Which codebook entry (0..31)
+                    let k = t & 7;   // Which weight in that entry (0..7)
                     
-                    // Extract codebook index (low byte) and signs (high byte)
-                    let idx8 = (cw & 0xFF) as usize;
-                    let sgn8 = (cw >> 8) & 0xFF;
+                    // Read codebook index and look up magnitude
+                    let cb_idx = pl[2 * b] as usize;
+                    let mag = e8p_table::E8P_TABLE[cb_idx][k] as f32;
                     
-                    // Load 4 bytes from E8P table at index idx8 (two uint32s)
-                    let gx_lo = ld32_u16(&e8p_table::E8P_TABLE[idx8][0..4]);
-                    let gx_hi = ld32_u16(&e8p_table::E8P_TABLE[idx8][4..8]);
+                    // Check sign bit and apply negation if needed
+                    let sign_bit = (pl[2 * b + 1] >> k) & 1;
+                    let val = if sign_bit != 0 { -mag } else { mag };
                     
-                    // Apply signed8_e8p SWAR operation to get int8 values
-                    let sx_lo = signed8_e8p(gx_lo, (sgn8 & 0x0F) as u32);
-                    let sx_hi = signed8_e8p(gx_hi, (sgn8 >> 4) as u32);
-                    
-                    // Scale factor for this group of 8 weights
-                    let sc = eff[b >> 3];
-                    
-                    // Extract 4 int8 values from each uint32 and multiply by scale
-                    let base = b * 8;
-                    for k in 0..4 {
-                        let q_lo = ((sx_lo >> (8 * k)) & 0xFF) as i8;
-                        let q_hi = ((sx_hi >> (8 * k)) & 0xFF) as i8;
-                        out[sb_idx * 256 + base + k] = q_lo as f32 * sc;
-                        out[sb_idx * 256 + base + 4 + k] = q_hi as f32 * sc;
-                    }
+                    // Scale by effective scale for this sub-group
+                    out[sb_idx * 256 + t] = val * eff[t / 64];
                 }
             },
             SkCodec::S3_K => {
