@@ -547,13 +547,17 @@ impl StrataFileReader {
             decode_sk_row(row_data, gu_codec, &mut gate_up[row * gu_cols..(row + 1) * gu_cols]);
         }
         
-        // Decode down
+        // Decode down using dn_offset from the expert directory entry
         let mut down = vec![0.0f32; dn_rows * dn_cols];
         for row in 0..dn_rows {
-            let row_offset = gu_data_size + row * dn_n_sb_per_row * dn_sb_bytes;
+            let row_offset = entry.dn_offset as usize + row * dn_n_sb_per_row * dn_sb_bytes;
             let row_data = &body[row_offset..row_offset + dn_n_sb_per_row * dn_sb_bytes];
             
-            decode_sk_row(row_data, dn_codec, &mut down[row * dn_cols..(row + 1) * dn_cols]);
+            decode_sk_row(
+                row_data,
+                dn_codec,
+                &mut down[row * dn_cols..(row + 1) * dn_cols],
+            );
         }
         
         Ok((gate_up, down))
