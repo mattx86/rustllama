@@ -461,6 +461,11 @@ impl StrataFileReader {
             max: self.expert_dir.len(),
         })?;
         
+        eprintln!(
+            "strata_reader: decode_expert[{}] - gu_code_id={}, dn_code_id={}",
+            dir_index, entry.gu_code_id, entry.dn_code_id
+        );
+        
         let gu_codec = SkCodec::try_from(entry.gu_code_id)
             .map_err(|_| StrataError::UnknownCodec { id: entry.gu_code_id })?;
         let dn_codec = SkCodec::try_from(entry.dn_code_id)
