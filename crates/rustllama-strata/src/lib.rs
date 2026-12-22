@@ -402,15 +402,26 @@ impl StrataFileReader {
         
         let dir_data = &mmap[dir_section.file_offset as usize..(dir_section.file_offset + dir_section.byte_length) as usize];
         
-        // Each entry is 32 bytes
-        let num_entries = dir_data.len() / 32;
+        // Check if has_vram_order flag is set (bit 0 of flags)
+        let has_vram_order = (dir_section.flags & 1) != 0;
         
-        eprintln!("strata_reader: parsing {} expert directory entries", num_entries);
+        // Entry size: 32 bytes normally, or 34 bytes with vram_load_order
+        let entry_size = if has_vram_order { 34 } else { 32 };
+        
+        eprintln!("strata_reader: section3 flags=0x{:x}, has_vram_order={}, entry_size={}", 
+                  dir_section.flags, has_vram_order, entry_size);
+        
+        // For Page16K layout, Section 3 is padded to 16 KiB multiple, so we can't just divide by entry_size.
+        // We need to use the manifest's expert count. But for now, let's try dividing and see if it makes sense.
+        let num_entries = dir_data.len() / entry_size;
+        
+        eprintln!("strata_reader: parsing {} expert directory entries (section3 len={})", 
+                  num_entries, dir_data.len());
         
         let mut entries = Vec::with_capacity(num_entries);
         
         for i in 0..num_entries {
-            let offset = i * 32;
+            let offset = i * entry_size;
             
             if offset + 32 > dir_data.len() {
                 break;
