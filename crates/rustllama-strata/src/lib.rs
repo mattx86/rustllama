@@ -225,20 +225,34 @@ impl StrataFileReader {
         // Find and parse the manifest JSON from Section 0 or as a separate section
         let manifest = Self::extract_manifest(&mmap, &header)?;
         
-        // Debug: log all tensor names in manifest to check for sq.e8p_tables
-        if let Some(tensors) = manifest.get("tensors") {
-            if let Some(obj) = tensors.as_object() {
-                eprintln!("strata_reader: manifest has {} tensors", obj.len());
-                for (name, _) in obj.iter().take(20) {
-                    eprintln!("strata_reader:   tensor '{}'", name);
-                }
-                // Check specifically for e8p table
-                if obj.contains_key("sq.e8p_tables") {
-                    eprintln!("strata_reader: *** FOUND sq.e8p_tables in manifest! ***");
-                } else {
-                    eprintln!("strata_reader: *** NO sq.e8p_tables found - will use canonical table ***");
-                }
+        // Debug: log ALL top-level keys in manifest to understand structure
+        if let Some(obj) = manifest.as_object() {
+            eprintln!("strata_reader: manifest has {} top-level keys", obj.len());
+            for (key, _) in obj.iter().take(10) {
+                eprintln!("strata_reader:   key '{}'", key);
             }
+            
+            // Check for tensors specifically
+            if let Some(tensors) = obj.get("tensors") {
+                if let Some(tensor_obj) = tensors.as_object() {
+                    eprintln!("strata_reader: manifest.tensors has {} entries", tensor_obj.len());
+                    for (name, _) in tensor_obj.iter().take(20) {
+                        eprintln!("strata_reader:   tensor '{}'", name);
+                    }
+                    // Check specifically for e8p table
+                    if tensor_obj.contains_key("sq.e8p_tables") {
+                        eprintln!("strata_reader: *** FOUND sq.e8p_tables in manifest! ***");
+                    } else {
+                        eprintln!("strata_reader: *** NO sq.e8p_tables found - will use canonical table ***");
+                    }
+                } else {
+                    eprintln!("strata_reader: manifest.tensors is not an object (type: {:?})", tensors);
+                }
+            } else {
+                eprintln!("strata_reader: *** NO 'tensors' key in manifest ***");
+            }
+        } else {
+            eprintln!("strata_reader: manifest is not a JSON object");
         }
         
         // Parse expert directory from Section 3
