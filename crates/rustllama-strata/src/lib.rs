@@ -534,6 +534,10 @@ impl StrataFileReader {
 
     /// Decode an expert's gate/up and down matrices from its raw body.
     /// Returns (gate_up, down) as f32 arrays with shapes [2*n_ff, n_embd] and [n_embd, n_ff].
+    ///
+    /// Body layout (from Strata's q4_codec.hpp):
+    ///   [S_xd header: 1024 bytes of fp16 scales][W_gu: dno-1024 bytes][W_dn: rest + padding]
+    /// The S_xd header must be skipped before decoding gate/up weights.
     pub fn decode_expert(&self, dir_index: usize, n_embd: usize, n_ff: usize) -> Result<(Vec<f32>, Vec<f32>), StrataError> {
         let body = self.read_expert_body(dir_index)?;
         let entry = self.expert_dir.get(dir_index).ok_or(StrataError::ExpertIndexOutOfBounds {
@@ -568,16 +572,21 @@ impl StrataFileReader {
         let gu_data_size = gu_rows * gu_n_sb_per_row * gu_sb_bytes;
         let _dn_data_size = dn_rows * dn_n_sb_per_row * dn_sb_bytes; // Not used in current decode logic
         
-        // Decode gate/up
+        // Skip the S_xd header (1024 bytes of fp16 normalization scales)
+        // W_gu starts at offset 1024, not 0
+        let sxd_header_size = 1024;
+        
+        // Decode gate/up starting after the S_xd header
         let mut gate_up = vec![0.0f32; gu_rows * gu_cols];
         for row in 0..gu_rows {
-            let row_offset = row * gu_n_sb_per_row * gu_sb_bytes;
+            let row_offset = sxd_header_size + row * gu_n_sb_per_row * gu_sb_bytes;
             let row_data = &body[row_offset..row_offset + gu_n_sb_per_row * gu_sb_bytes];
             
             decode_sk_row(row_data, gu_codec, &mut gate_up[row * gu_cols..(row + 1) * gu_cols]);
         }
         
         // Decode down using dn_offset from the expert directory entry
+        // Note: dn_offset is relative to body start (after S_xd header)
         let mut down = vec![0.0f32; dn_rows * dn_cols];
         for row in 0..dn_rows {
             let row_offset = entry.dn_offset as usize + row * dn_n_sb_per_row * dn_sb_bytes;
