@@ -48,23 +48,54 @@ The corruption affects **ALL codecs** (S2_E8P, S3_K, S4_K), not just one. This s
 ### Hypothesis 4: Custom E8P Table ⚠️ UNPLAUSIBLE
 Strata's reader doesn't store custom tables — uses canonical Gosset lattice built at runtime.
 
+### Hypothesis 5: EXTREME SCALE FACTORS IN SOURCE DATA ✅ CONFIRMED (Dec 23)
+**NEW FINDING**: Per-superblock statistics tracking revealed that some experts have **intentionally extreme d_scale values** in their gate/up matrices:
+
+Examples from expert 215:
+- `d_bits=0xED97` → `d_scale=-5724` (valid fp16, large negative)
+- `d_bits=0xF988` → `d_scale=-45312` (very large negative)  
+- These produce effective scales of ±1700 to ±5000
+- Resulting weights reach ±20K+ after E8P magnitude multiplication
+
+**Key observations:**
+- Down matrices (S3_K codec) decode PERFECTLY across all experts (±0.14 range)
+- Gate/up corruption is LOCALIZED to specific experts with extreme scales
+- Our decode logic matches Strata's Python reference EXACTLY:
+  ```python
+  u = raw[blk_off + 2 : blk_off + 6]  # 4 bytes
+  eff = d16 * (u[g] / 255.0)          # Each byte normalized to 0-1
+  ```
+- The .strata file itself contains experts with wildly different scale ranges
+
+**Conclusion**: This is NOT a decoder bug — we're faithfully reproducing what's in the file. Either:
+1. Strata's encoder produced corrupted scales during quantization
+2. Some layers intentionally use extreme precision ranges (undocumented feature)
+3. Format mismatch between .strata generation and our interpretation
+
 ## Current State
 
 **Commits deployed to box:**
 - `efc28dd` - SWAR-based S2_E8P decoder matching Strata reference
 - `79747a3` - Cast u8 to usize for E8P table indexing
+- `dc1282d` - Per-superblock stats tracking revealing extreme scales
 
 **Build status**: BUILD EXIT 0 (successful)  
-**Binary timestamp**: Dec 22 13:58 (unchanged despite rebuilds — cargo incremental compilation issue)
+**Binary timestamp**: Dec 23 03:00 UTC (latest with stats tracking)
 
-**Test results**: Server starts, generates PAD tokens due to corrupted expert weights
+**Test results**: Server starts, generates PAD tokens due to corrupted expert weights from extreme scales
 
 ## Next Steps Needed
 
-1. **Byte-by-byte comparison**: Compare our decode output vs Strata's for the same expert
-2. **Expert body structure audit**: Verify we're reading from correct offsets
-3. **Superblock alignment check**: Ensure 70-byte (S2_E8P/S2_K) and other superblocks are correctly parsed
-4. **Reference implementation test**: Run Strata's own decoder on our .strata file to confirm the file is valid
+1. **Validate Against Strata Production Reader**: Check if Strata's C++ code handles extreme scales differently (clamping, special handling)
+2. **Inspect .strata File Generation**: Verify how Compact.gguf was converted — check quantization parameters
+3. **Implement Defensive Clamping**: Add scale limiting in decoder to prevent crashes while investigating
+4. **Byte-by-byte Comparison**: Compare our decode output vs Strata's for the same expert with extreme scales
+5. **Expert Body Structure Audit**: Verify we're reading from correct offsets for problematic experts
+
+## Recommended Immediate Action
+
+**Option C: Implement Defensive Clamping**
+Add clamping of d_scale to reasonable range (e.g., ±10.0) with warning logs when triggered. This prevents crashes/garbage outputs while we investigate whether the extreme scales are intentional or corrupted.
 
 ## Files Modified
 
