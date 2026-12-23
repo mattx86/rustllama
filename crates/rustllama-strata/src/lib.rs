@@ -597,8 +597,11 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
         let d_bits = u16::from_le_bytes(sb_data[0..2].try_into().unwrap());
         let d_scale = f16::from_bits(d_bits).to_f32();
         
-        eprintln!("strata_reader: decode_sk_row - sb_idx={}, d_bits=0x{:04X}, d_scale={}", 
-                  sb_idx, d_bits, d_scale);
+        // Log ALL superblock scales for debugging (not just first few)
+        if sb_idx < 8 || !d_scale.is_finite() {
+            eprintln!("strata_reader: decode_sk_row - sb_idx={}, d_bits=0x{:04X}, d_scale={}", 
+                      sb_idx, d_bits, d_scale);
+        }
         
         let u_vals = [
             sb_data[2] as f32 / 255.0,
