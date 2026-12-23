@@ -225,6 +225,22 @@ impl StrataFileReader {
         // Find and parse the manifest JSON from Section 0 or as a separate section
         let manifest = Self::extract_manifest(&mmap, &header)?;
         
+        // Debug: log all tensor names in manifest to check for sq.e8p_tables
+        if let Some(tensors) = manifest.get("tensors") {
+            if let Some(obj) = tensors.as_object() {
+                eprintln!("strata_reader: manifest has {} tensors", obj.len());
+                for (name, _) in obj.iter().take(20) {
+                    eprintln!("strata_reader:   tensor '{}'", name);
+                }
+                // Check specifically for e8p table
+                if obj.contains_key("sq.e8p_tables") {
+                    eprintln!("strata_reader: *** FOUND sq.e8p_tables in manifest! ***");
+                } else {
+                    eprintln!("strata_reader: *** NO sq.e8p_tables found - will use canonical table ***");
+                }
+            }
+        }
+        
         // Parse expert directory from Section 3
         let expert_dir = Self::parse_expert_directory(&mmap, &header)?;
         
