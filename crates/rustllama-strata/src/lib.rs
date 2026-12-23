@@ -577,12 +577,25 @@ impl StrataFileReader {
         let sxd_header_size = 1024;
         
         // Decode gate/up starting after the S_xd header
-        let mut gate_up = vec![0.0f32; gu_rows * gu_cols];
+        // Note: Strata stores gate/up INTERLEAVED (g0, u0, g1, u1, ...) not contiguous
+        let mut gate_up_interleaved = vec![0.0f32; gu_rows * gu_cols];
         for row in 0..gu_rows {
             let row_offset = sxd_header_size + row * gu_n_sb_per_row * gu_sb_bytes;
             let row_data = &body[row_offset..row_offset + gu_n_sb_per_row * gu_sb_bytes];
             
-            decode_sk_row(row_data, gu_codec, &mut gate_up[row * gu_cols..(row + 1) * gu_cols]);
+            decode_sk_row(row_data, gu_codec, &mut gate_up_interleaved[row * gu_cols..(row + 1) * gu_cols]);
+        }
+        
+        // De-interleave: even rows -> gate, odd rows -> up
+        let mut gate_up = vec![0.0f32; gu_rows * gu_cols];
+        for i in 0..n_ff {
+            // Gate row i comes from interleaved row 2*i
+            let inter_row = 2 * i;
+            gate_up[i * gu_cols..(i + 1) * gu_cols].copy_from_slice(&gate_up_interleaved[inter_row * gu_cols..(inter_row + 1) * gu_cols]);
+            
+            // Up row i comes from interleaved row 2*i + 1
+            let inter_row = 2 * i + 1;
+            gate_up[(n_ff + i) * gu_cols..(n_ff + i + 1) * gu_cols].copy_from_slice(&gate_up_interleaved[inter_row * gu_cols..(inter_row + 1) * gu_cols]);
         }
         
         // Decode down using dn_offset from the expert directory entry
