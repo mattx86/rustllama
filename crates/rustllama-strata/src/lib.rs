@@ -649,6 +649,12 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     &pl[..16.min(pl.len())]
                 );
                 
+                // Track stats for this superblock
+                let mut min_val = f32::MAX;
+                let mut max_val = f32::MIN;
+                let mut sum = 0.0f32;
+                let mut nan_count = 0;
+                
                 for t in 0..256 {
                     let b = t >> 3;  // Which codebook entry (0..31)
                     let k = t & 7;   // Which weight in that entry (0..7)
@@ -662,24 +668,28 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     let sign_bit = (sign_byte >> k) & 1;
                     let val = if sign_bit != 0 { -mag } else { mag };
                     
-                    // Log first few iterations for debugging
-                    if t < 8 {
-                        eprintln!("strata_reader: S2_E8P debug - t={}, b={}, k={}, cb_idx={}, mag={}, sign_byte=0x{:02X}, sign_bit={}, val={}", 
-                                  t, b, k, cb_idx, mag, sign_byte, sign_bit, val);
-                    }
-                    
                     // Scale by effective scale for this sub-group
                     let scaled = val * eff[t / 64];
                     
-                    // Log first few final outputs for debugging
-                    if t < 8 {
-                        eprintln!("strata_reader: S2_E8P output - t={}, val={}, eff[{}]={}, scaled={}", 
-                                  t, val, t / 64, eff[t / 64], scaled);
+                    // Track stats
+                    if scaled.is_nan() {
+                        nan_count += 1;
+                    } else {
+                        min_val = min_val.min(scaled);
+                        max_val = max_val.max(scaled);
+                        sum += scaled;
                     }
                     
                     out[sb_idx * 256 + t] = scaled;
                 }
-            },
+                
+                // Log superblock summary (first few + problematic ones)
+                if sb_idx < 4 || nan_count > 0 || max_val.abs() > 10.0 {
+                    eprintln!(
+                        "strata_reader: S2_E8P sb_summary - sb_idx={}, eff=[{:.3}, {:.3}, {:.3}, {:.3}], min={:.3}, max={:.3}, mean={:.3}, nan_count={}", 
+                        sb_idx, eff[0], eff[1], eff[2], eff[3], min_val, max_val, sum / 256.0, nan_count
+                    );
+                }            },
             SkCodec::S3_K => {
                 // 3-bit symmetric half-integer: q in 0..7, value = (q - 3.5) * eff
                 // Split representation: low 2 bits + high 1 bit (NOT contiguous 3-bit packing!)
