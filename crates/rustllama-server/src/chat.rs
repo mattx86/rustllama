@@ -1100,8 +1100,27 @@ async fn chat_with_tools(state: AppState, req: ChatRequest, sched: ReqSchedule) 
                 .into_response();
         }
     };
-    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
+    let mut split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
     let opened_reasoning = rustllama_tokenizer::reasoning::prompt_opened_reasoning(&prompt);
+    // Smarter `auto`: when the rendered prompt opens a reasoning span because the
+    // chat template defaults to thinking-on (e.g. Qwen4's `<think>` primer) but the
+    // request did NOT explicitly ask for thinking, do not split — every token goes
+    // to `content`. A properly terminated span from an explicit thinking request
+    // (`enable_thinking` / `reasoning_effort` / a template kwarg) still splits. This
+    // matches how engines like Strata serve hybrid models with thinking off by
+    // default, so clients that never asked for reasoning get the answer, not an
+    // empty `content` with everything hidden in `reasoning_content`.
+    if split_reasoning
+        && opened_reasoning.is_some()
+        && req.enable_thinking.is_none()
+        && req.reasoning_effort.is_none()
+        && req
+            .chat_template_kwargs
+            .as_ref()
+            .map_or(true, |k| k.get("enable_thinking").is_none())
+    {
+        split_reasoning = false;
+    }
 
     // Count prompt tokens up-front — the rendered prompt is already in scope.
     let prompt_tokens = tokenizer
@@ -1317,8 +1336,27 @@ async fn chat_stream_with_tools(state: AppState, req: ChatRequest, sched: ReqSch
                 .into_response();
         }
     };
-    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
+    let mut split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
     let opened_reasoning = rustllama_tokenizer::reasoning::prompt_opened_reasoning(&prompt);
+    // Smarter `auto`: when the rendered prompt opens a reasoning span because the
+    // chat template defaults to thinking-on (e.g. Qwen4's `<think>` primer) but the
+    // request did NOT explicitly ask for thinking, do not split — every token goes
+    // to `content`. A properly terminated span from an explicit thinking request
+    // (`enable_thinking` / `reasoning_effort` / a template kwarg) still splits. This
+    // matches how engines like Strata serve hybrid models with thinking off by
+    // default, so clients that never asked for reasoning get the answer, not an
+    // empty `content` with everything hidden in `reasoning_content`.
+    if split_reasoning
+        && opened_reasoning.is_some()
+        && req.enable_thinking.is_none()
+        && req.reasoning_effort.is_none()
+        && req
+            .chat_template_kwargs
+            .as_ref()
+            .map_or(true, |k| k.get("enable_thinking").is_none())
+    {
+        split_reasoning = false;
+    }
 
     let mut sampling = build_sampling_with_base(
         &req,
@@ -3001,7 +3039,7 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
     }
     let model = req.model.unwrap_or_else(|| serving.model_id.clone());
     let want_logprobs = sampling.logprobs.is_some();
-    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
+    let mut split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
     let msgs: Vec<ChatMessage> = match wire_messages_to_engine(req.messages) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -3015,6 +3053,18 @@ async fn chat_blocking(state: AppState, req: ChatRequest, sched: ReqSchedule) ->
     } else {
         None
     };
+    // Smarter `auto`: same rule as the streaming path — when the prompt opens a
+    // reasoning span only because the template defaults to thinking-on and the
+    // request did not ask for thinking, do not split.
+    if split_reasoning
+        && opened_reasoning.is_some()
+        && req.enable_thinking.is_none()
+        && req.reasoning_effort.is_none()
+        && req.chat_template_kwargs.as_ref().map_or(true, |k| k.get("enable_thinking").is_none())
+    {
+        split_reasoning = false;
+        // opened_reasoning is only used when splitting; drop it to match.
+    }
     let shared_cpu = serving.cpu_engine.clone();
     let prompt_tokens = shared_cpu
         .as_ref()
@@ -3319,19 +3369,35 @@ async fn chat_stream(state: AppState, req: ChatRequest, sched: ReqSchedule) -> R
         req.response_format.as_ref().map(|r| r.kind.as_str()),
         Some("diff")
     );
-    let split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
+    let mut split_reasoning = crate::reasoning::split_enabled(req.reasoning_format.as_deref());
     let msgs: Vec<ChatMessage> = match wire_messages_to_engine(req.messages) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let kwargs = sampling.chat_template_kwargs.as_ref();
+    // Smarter `auto`: when the prompt opens a reasoning span only because the
+    // template defaults to thinking-on and the request did not ask for thinking,
+    // do not split — every token goes to `content`.
+    let opened_by_template = if split_reasoning {
+        serving
+            .engine
+            .tokenizer_arc()
+            .and_then(|t| crate::reasoning::opened_by_messages(&t, &msgs, kwargs))
+    } else {
+        None
+    };
+    if split_reasoning
+        && opened_by_template.is_some()
+        && req.enable_thinking.is_none()
+        && req.reasoning_effort.is_none()
+        && req.chat_template_kwargs.as_ref().map_or(true, |k| k.get("enable_thinking").is_none())
+    {
+        split_reasoning = false;
+    }
     let reasoning = crate::reasoning::splitter(
         split_reasoning,
         if split_reasoning {
-            serving
-                .engine
-                .tokenizer_arc()
-                .and_then(|t| crate::reasoning::opened_by_messages(&t, &msgs, kwargs))
+            opened_by_template
         } else {
             None
         },
