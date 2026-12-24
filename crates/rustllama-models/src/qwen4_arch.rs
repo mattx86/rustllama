@@ -863,6 +863,22 @@ impl Qwen4Model {
                         cache_budget / (1024 * 1024 * 1024)
                     );
                     
+                    // Preload a subset of experts to avoid cold-start latency during generation.
+                    // Strategy: preload the first 8 experts from each layer (320 total).
+                    // This covers common routing patterns without excessive startup time.
+                    let preload_count = std::cmp::min(8, n_exp);
+                    eprintln!("qwen4exp: preloading {} experts per layer ({} total)...", preload_count, n_layers * preload_count);
+                    
+                    for layer in 0..n_layers {
+                        for expert_idx in 0..preload_count {
+                            let dir_index = layer * n_exp + expert_idx;
+                            // Decode and cache this expert (ignore errors - some may not exist)
+                            let _ = cache.get_expert(layer, expert_idx);
+                        }
+                    }
+                    
+                    eprintln!("qwen4exp: preloading complete");
+                    
                     // Return empty views + the cache.
                     // The MoE forward pass will use cache.get_expert() when cache is present.
                     (Vec::new(), Vec::new(), Vec::new(), Some(Arc::new(cache)))
