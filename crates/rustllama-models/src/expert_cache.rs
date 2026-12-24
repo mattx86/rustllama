@@ -119,13 +119,16 @@ impl ExpertCache {
         let up_stats = Self::tensor_stats(&gate_up[self.d_ff * self.d..]);
         let down_stats = Self::tensor_stats(&down);
         
-        eprintln!(
-            "expert_cache: decoded expert {} - gate[min={:.4}, max={:.4}, mean={:.4}], up[min={:.4}, max={:.4}, mean={:.4}], down[min={:.4}, max={:.4}, mean={:.4}]",
-            dir_index,
-            gate_stats.min, gate_stats.max, gate_stats.mean,
-            up_stats.min, up_stats.max, up_stats.mean,
-            down_stats.min, down_stats.max, down_stats.mean
-        );
+        // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+            eprintln!(
+                "expert_cache: decoded expert {} - gate[min={:.4}, max={:.4}, mean={:.4}], up[min={:.4}, max={:.4}, mean={:.4}], down[min={:.4}, max={:.4}, mean={:.4}]",
+                dir_index,
+                gate_stats.min, gate_stats.max, gate_stats.mean,
+                up_stats.min, up_stats.max, up_stats.mean,
+                down_stats.min, down_stats.max, down_stats.mean
+            );
+        }
         
         // Encode gate and up separately as Q8_0
         let gate_src = &gate_up[..self.d_ff * self.d];
