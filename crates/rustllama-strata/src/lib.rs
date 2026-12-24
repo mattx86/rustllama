@@ -507,10 +507,13 @@ impl StrataFileReader {
         let abs_offset = section4_offset + entry.body_offset;
         let end = abs_offset + entry.body_bytes as u64;
         
-        eprintln!(
-            "strata_reader: read_expert_body[{}] - section4_offset={}, body_offset={}, abs_offset={}, body_bytes={}",
-            dir_index, section4_offset, entry.body_offset, abs_offset, entry.body_bytes
-        );
+        // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+            eprintln!(
+                "strata_reader: read_expert_body[{}] - section4_offset={}, body_offset={}, abs_offset={}, body_bytes={}",
+                dir_index, section4_offset, entry.body_offset, abs_offset, entry.body_bytes
+            );
+        }
         
         if end > self.mmap.len() as u64 {
             return Err(StrataError::BodySizeMismatch {
@@ -519,10 +522,12 @@ impl StrataFileReader {
             });
         }
         
-        // Log first 16 bytes for debugging
+        // Log first 16 bytes for debugging (only if RUSTLLAMA_STRATA_DEBUG is set)
         let preview_len = std::cmp::min(16, entry.body_bytes as usize);
-        eprintln!("strata_reader: read_expert_body[{}] - first {} bytes (hex): {:?}", 
-                  dir_index, preview_len, &self.mmap[abs_offset as usize..abs_offset as usize + preview_len]);
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+            eprintln!("strata_reader: read_expert_body[{}] - first {} bytes (hex): {:?}", 
+                      dir_index, preview_len, &self.mmap[abs_offset as usize..abs_offset as usize + preview_len]);
+        }
         
         Ok(&self.mmap[abs_offset as usize..end as usize])
     }
@@ -545,10 +550,13 @@ impl StrataFileReader {
             max: self.expert_dir.len(),
         })?;
         
-        eprintln!(
-            "strata_reader: decode_expert[{}] - gu_code_id={}, dn_code_id={}, d={}, d_ff={}, dn_offset={}",
-            dir_index, entry.gu_code_id, entry.dn_code_id, n_embd, n_ff, entry.dn_offset
-        );
+        // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+            eprintln!(
+                "strata_reader: decode_expert[{}] - gu_code_id={}, dn_code_id={}, d={}, d_ff={}, dn_offset={}",
+                dir_index, entry.gu_code_id, entry.dn_code_id, n_embd, n_ff, entry.dn_offset
+            );
+        }
         
         let gu_codec = SkCodec::try_from(entry.gu_code_id)
             .map_err(|_| StrataError::UnknownCodec { id: entry.gu_code_id })?;
@@ -649,8 +657,8 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
         let d_bits = u16::from_le_bytes(sb_data[0..2].try_into().unwrap());
         let d_scale = f16::from_bits(d_bits).to_f32();
         
-        // Log ALL superblock scales for debugging (not just first few)
-        if sb_idx < 8 || !d_scale.is_finite() {
+        // Log ALL superblock scales for debugging (only if RUSTLLAMA_STRATA_DEBUG is set)
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() && (sb_idx < 8 || !d_scale.is_finite()) {
             eprintln!("strata_reader: decode_sk_row - sb_idx={}, d_bits=0x{:04X}, d_scale={}", 
                       sb_idx, d_bits, d_scale);
         }
@@ -694,12 +702,15 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                 
                 let pl = &sb_data[6..]; // payload starts at byte 6
                 
-                eprintln!(
-                    "strata_reader: S2_E8P - sb_idx={}, eff={:?}, first few payload bytes: {:?}",
-                    sb_idx,
-                    eff,
-                    &pl[..16.min(pl.len())]
-                );
+                // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+                if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+                    eprintln!(
+                        "strata_reader: S2_E8P - sb_idx={}, eff={:?}, first few payload bytes: {:?}",
+                        sb_idx,
+                        eff,
+                        &pl[..16.min(pl.len())]
+                    );
+                }
                 
                 // Track stats for this superblock
                 let mut min_val = f32::MAX;
@@ -735,8 +746,8 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
                     out[sb_idx * 256 + t] = scaled;
                 }
                 
-                // Log superblock summary (first few + problematic ones)
-                if sb_idx < 4 || nan_count > 0 || max_val.abs() > 10.0 {
+                // Log superblock summary (first few + problematic ones) - only if RUSTLLAMA_STRATA_DEBUG is set
+                if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() && (sb_idx < 4 || nan_count > 0 || max_val.abs() > 10.0) {
                     eprintln!(
                         "strata_reader: S2_E8P sb_summary - sb_idx={}, eff=[{:.3}, {:.3}, {:.3}, {:.3}], min={:.3}, max={:.3}, mean={:.3}, nan_count={}", 
                         sb_idx, eff[0], eff[1], eff[2], eff[3], min_val, max_val, sum / 256.0, nan_count

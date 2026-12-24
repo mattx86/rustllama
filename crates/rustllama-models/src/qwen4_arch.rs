@@ -867,17 +867,26 @@ impl Qwen4Model {
                     // Strategy: preload the first 8 experts from each layer (320 total).
                     // This covers common routing patterns without excessive startup time.
                     let preload_count = std::cmp::min(8, n_exp);
-                    eprintln!("qwen4exp: preloading {} experts per layer ({} total)...", preload_count, n_layers * preload_count);
+                    eprintln!(
+                        "qwen4exp: preloading {} experts per layer ({} total) in parallel...",
+                        preload_count,
+                        n_layers * preload_count
+                    );
                     
-                    for layer in 0..n_layers {
-                        for expert_idx in 0..preload_count {
-                            let dir_index = layer * n_exp + expert_idx;
-                            // Decode and cache this expert (ignore errors - some may not exist)
-                            let _ = cache.get_expert(layer, expert_idx);
-                        }
-                    }
+                    // Build the list of (layer, expert_idx) pairs to preload
+                    let preload_indices: Vec<(usize, usize)> = (0..n_layers)
+                        .flat_map(|layer| (0..preload_count).map(move |expert_idx| (layer, expert_idx)))
+                        .collect();
                     
-                    eprintln!("qwen4exp: preloading complete");
+                    // Preload all experts in parallel using rayon
+                    let start = std::time::Instant::now();
+                    cache.preload_parallel(&preload_indices)
+                        .map_err(|e| bad(format!("qwen4exp: preload failed: {}", e)))?;
+                    eprintln!(
+                        "qwen4exp: preloaded {} experts in {:.2}s",
+                        preload_indices.len(),
+                        start.elapsed().as_secs_f64()
+                    );
                     
                     // Return empty views + the cache.
                     // The MoE forward pass will use cache.get_expert() when cache is present.

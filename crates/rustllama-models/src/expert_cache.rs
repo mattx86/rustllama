@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use rayon::prelude::*;
 use rustllama_strata::StrataFileReader;
 use rustllama_tensor::{Dtype, Tensor, Device, Storage, DimOrder, contiguous_strides};
 use rustllama_gguf::encode::encode_q8_0;
@@ -84,7 +85,10 @@ impl ExpertCache {
     
     /// Get expert tensors, decoding on-demand if not cached
     pub fn get_expert(&self, layer: usize, expert_idx: usize) -> Result<(Tensor, Option<Tensor>, Tensor), String> {
-        eprintln!("expert_cache::get_expert(layer={}, expert={})", layer, expert_idx);
+        // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+            eprintln!("expert_cache::get_expert(layer={}, expert={})", layer, expert_idx);
+        }
         
         // Check if already cached
         {
@@ -95,7 +99,10 @@ impl ExpertCache {
                 *counter += 1;
                 entry.last_access = *counter;
                 
-                eprintln!("expert_cache: HIT (layer={}, expert={})", layer, expert_idx);
+                // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+                if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+                    eprintln!("expert_cache: HIT (layer={}, expert={})", layer, expert_idx);
+                }
                 
                 return Ok((
                     entry.gate.clone(),
@@ -108,7 +115,10 @@ impl ExpertCache {
         // Not cached: decode on-demand
         let dir_index = layer * self.n_experts + expert_idx;
         
-        eprintln!("expert_cache: MISS, decoding expert {} from .strata", dir_index);
+        // Only log if RUSTLLAMA_STRATA_DEBUG is set (avoid flooding logs during generation)
+        if std::env::var("RUSTLLAMA_STRATA_DEBUG").is_ok() {
+            eprintln!("expert_cache: MISS, decoding expert {} from .strata", dir_index);
+        }
         
         // Decode from .strata file
         let (gate_up, down) = self.reader.decode_expert(dir_index, self.d, self.d_ff)
@@ -234,10 +244,41 @@ impl ExpertCache {
         let mut sorted: Vec<_> = profile.iter().cloned().collect();
         sorted.sort_by(|a, b| b.2.cmp(&a.2));
         
-        // Pre-load top N experts
-        for &(layer, expert_idx, _) in sorted.iter().take(max_experts) {
-            let result = self.get_expert(layer, expert_idx)?;
-            self.preloaded.insert((layer, expert_idx));
+        // Pre-load top N experts in parallel using rayon
+        let to_preload: Vec<(usize, usize)> = sorted.iter().take(max_experts)
+            .map(|&(layer, expert_idx, _)| (layer, expert_idx))
+            .collect();
+        
+        // Decode all experts in parallel (decode is CPU-bound, mmap reads are thread-safe)
+        let results: Vec<Result<(Tensor, Option<Tensor>, Tensor), String>> = to_preload
+            .par_iter()
+            .map(|&(layer, expert_idx)| self.get_expert(layer, expert_idx))
+            .collect();
+        
+        // Insert successful results into preloaded set
+        for ((layer, expert_idx), result) in to_preload.iter().zip(results.iter()) {
+            if result.is_ok() {
+                self.preloaded.insert((*layer, *expert_idx));
+            }
+        }
+        
+        Ok(())
+    }
+    
+    /// Pre-load a fixed set of experts (layer, expert_idx pairs) in parallel.
+    /// Used at startup to warm the cache without a routing profile.
+    pub fn preload_parallel(&mut self, indices: &[(usize, usize)]) -> Result<(), String> {
+        // Decode all experts in parallel
+        let results: Vec<Result<(Tensor, Option<Tensor>, Tensor), String>> = indices
+            .par_iter()
+            .map(|&(layer, expert_idx)| self.get_expert(layer, expert_idx))
+            .collect();
+        
+        // Track successful preloads
+        for ((layer, expert_idx), result) in indices.iter().zip(results.iter()) {
+            if result.is_ok() {
+                self.preloaded.insert((*layer, *expert_idx));
+            }
         }
         
         Ok(())
