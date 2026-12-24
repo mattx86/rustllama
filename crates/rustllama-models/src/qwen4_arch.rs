@@ -845,9 +845,9 @@ impl Qwen4Model {
             let (gate_views, up_views, down_views, expert_cache) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
                     // Create expert cache for on-demand decoding from .strata.
-                    // Budget: ~10 GB for Q8_0 cached experts (fits in 30 GB RAM with overhead).
-                    // Each expert is ~6 MB (gate+up+down as Q8_0), so ~1,600 experts cached.
-                    let cache_budget = 10 * 1024 * 1024 * 1024; // 10 GB
+                    // Budget: ~18 GB for Q8_0 cached experts (fits in 30 GB RAM with overhead).
+                    // Each expert is ~6 MB (gate+up+down as Q8_0), so ~3,000 experts cached.
+                    let cache_budget = 18 * 1024 * 1024 * 1024; // 18 GB
                     
                     let mut cache = crate::expert_cache::ExpertCache::open(
                         strata_path.to_str().ok_or_else(|| bad("invalid .strata path".to_string()))?,
