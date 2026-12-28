@@ -1864,7 +1864,10 @@ impl Qwen4Model {
         {
             use half::slice::HalfFloatSliceExt;
             use k::attn_tiled as at;
-            if at::usable(hd) && nh.is_multiple_of(nkv) {
+            // RUSTLLAMA_QWEN4_FORCE_SCALAR=1 skips the tiled kernel path (diagnostic:
+            // isolates a tiled-kernel bug from the indexer/hc/PLE logic).
+            let force_scalar = std::env::var("RUSTLLAMA_QWEN4_FORCE_SCALAR").map_or(false, |v| v == "1");
+            if !force_scalar && at::usable(hd) && nh.is_multiple_of(nkv) {
                 let layout = at::Layout::position_major(nkv, hd, 0);
                 let (kb, vb): (&[u16], &[u16]) = (st.k.reinterpret_cast(), st.v.reinterpret_cast());
                 let (ad, asp) = a.split_at_mut(s0 * w);
