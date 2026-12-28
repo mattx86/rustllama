@@ -1071,8 +1071,10 @@ impl Qwen4Model {
         // Initialize GGUF expert cache for host-expert layers to keep hot experts resident in RAM.
         // Budget: ~4 GB (roughly 600 experts at ~6 MB each), enough to cache the hottest experts
         // across all host-expert layers with LRU eviction.
+        // RUSTLLAMA_QWEN4_EXPERT_CACHE=0 disables it (diagnostic A/B against direct tensor access).
         let host_layer_count = m.host_experts.iter().filter(|&&h| h).count();
-        if host_layer_count > 0 {
+        let cache_disabled = std::env::var("RUSTLLAMA_QWEN4_EXPERT_CACHE").map(|v| v == "0").unwrap_or(false);
+        if host_layer_count > 0 && !cache_disabled {
             let cache_budget = 4 * 1024 * 1024 * 1024; // 4 GB
             m.gguf_expert_cache = Some(Arc::new(crate::gguf_expert_cache::GgufExpertCache::new(
                 d,
