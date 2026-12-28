@@ -2163,16 +2163,20 @@ impl Qwen4Model {
                 crate::accel::set_n_gpu_layers(self.gpu_experts);
                 crate::accel::set_current_layer_idx(li as u32);
                 
-                crate::gen_arch::run_routed(
+                // Use run_routed_with_cache to handle cached experts properly.
+                // The cache returns owned tensors, so we need to pass them through the cache-aware path.
+                crate::gen_arch::run_routed_with_cache(
                     &rows,
                     x,
                     d,
                     m.d_ff,
                     false,
+                    Some(gguf_cache),
+                    li,
                     &|e| {
-                        // Look up from our cached map
-                        expert_tensors.get(&e).map(|(g, u, d)| (g.clone(), u.clone(), d.clone()))
-                            .unwrap_or_else(|| (&m.gate[e], Some(&m.up[e]), &m.down[e]).clone())
+                        // Look up from our cached map (returns references)
+                        expert_tensors.get(&e).map(|(g, u, d)| (g.as_ref(), u.as_ref(), d.as_ref()))
+                            .unwrap_or_else(|| (&m.gate[e], Some(&m.up[e]), &m.down[e]))
                     },
                     &|_, g, u, a| {
                         a.iter_mut()
