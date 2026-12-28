@@ -44,6 +44,7 @@
 //! a fresh state per request (the DeltaNet and PLE states are recurrent).
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use half::f16;
@@ -621,6 +622,9 @@ pub struct Qwen4Model {
     /// Dynamic expert cache for on-demand .strata loading (when d_ff==0 and strata_path provided).
     /// Holds decoded Q8_0 tensors with LRU eviction; None when experts are pre-loaded from GGUF.
     expert_cache: Option<Arc<crate::expert_cache::ExpertCache>>,
+    /// Expert cache for GGUF-loaded models: keeps frequently-used experts resident in RAM
+    /// to avoid repeated CPU matvec operations. Tracks routing patterns for LRU eviction.
+    gguf_expert_cache: Option<Arc<crate::gguf_expert_cache::GgufExpertCache>>,
 }
 
 /// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
@@ -1060,8 +1064,28 @@ impl Qwen4Model {
             _host_reg: None,
             dev: std::sync::OnceLock::new(),
             expert_cache: None,
+            gguf_expert_cache: None, // Will be initialized after plan_gpu() if needed
         };
         m.plan_gpu();
+        
+        // Initialize GGUF expert cache for host-expert layers to keep hot experts resident in RAM.
+        // Budget: ~4 GB (roughly 600 experts at ~6 MB each), enough to cache the hottest experts
+        // across all host-expert layers with LRU eviction.
+        let host_layer_count = m.host_experts.iter().filter(|&&h| h).count();
+        if host_layer_count > 0 {
+            let cache_budget = 4 * 1024 * 1024 * 1024; // 4 GB
+            m.gguf_expert_cache = Some(Arc::new(crate::gguf_expert_cache::GgufExpertCache::new(
+                d,
+                m.layers[0].moe.d_ff, // Use first layer's d_ff as representative
+                cache_budget,
+            )));
+            eprintln!(
+                "qwen4exp: initialized GGUF expert cache ({} host layers, {} GB budget)",
+                host_layer_count,
+                cache_budget / (1024 * 1024 * 1024)
+            );
+        }
+        
         let host_layers = m.host_experts.iter().filter(|&&h| h).count();
         let stages: Vec<String> = match &m.plan {
             Some(p) => {
@@ -1154,6 +1178,27 @@ impl Qwen4Model {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// Byte split for the MoE VRAM-budget projection: `(expert_bytes, non_expert_bytes)`.
+    /// Mirrors [`LlamaModel::vram_byte_breakdown`] so the engine's tiered-expert promotion
+    /// path works for Qwen4 as well.
+    pub fn vram_byte_breakdown(&self) -> (u64, u64) {
+        let mut expert = 0u64;
+        let mut non_expert = tensor_bytes(&self.token_embd);
+        if let Some(out) = self.output.as_ref() {
+            non_expert += tensor_bytes(out);
+        }
+        // Output mix and PLE projections are non-expert.
+        non_expert += self.out_mix.bytes();
+        if let Some(p) = &self.ple {
+            non_expert += tensor_bytes(&p.key) + tensor_bytes(&p.value);
+        }
+        for l in &self.layers {
+            non_expert += Self::dense_bytes(l);
+            expert += Self::expert_bytes(l);
+        }
+        (expert, non_expert)
     }
 
     /// Place the weights over free VRAM: the LM head, the output mix and the PLE
@@ -2085,21 +2130,80 @@ impl Qwen4Model {
                 &mut out,
             );
         } else {
-            crate::gen_arch::run_routed(
-                &rows,
-                x,
-                d,
-                m.d_ff,
-                false,
-                &|e| (&m.gate[e], Some(&m.up[e]), &m.down[e]),
-                &|_, g, u, a| {
-                    a.iter_mut()
-                        .zip(g.iter().zip(u))
-                        .for_each(|(a, (gv, uv))| *a = silu(*gv) * uv)
-                },
-                &|_| 1.0,
-                &mut out,
-            );
+            // Use GGUF expert cache if available, otherwise fall back to direct tensor access.
+            // The cache keeps frequently-used experts resident in RAM to avoid repeated CPU matvec.
+            if let Some(gguf_cache) = &self.gguf_expert_cache {
+                // Record routing patterns for LRU tracking
+                for row_idx in 0..n {
+                    for &(expert_idx, _weight) in &rows[row_idx] {
+                        gguf_cache.record_routing(li, expert_idx);
+                    }
+                }
+                
+                // Fetch cached tensors (or cache them on first access).
+                // Build a map of expert_idx -> (gate, up, down) for this layer.
+                let mut expert_tensors: HashMap<usize, (Tensor, Option<Tensor>, Tensor)> = HashMap::new();
+                for row_idx in 0..n {
+                    for &(expert_idx, _weight) in &rows[row_idx] {
+                        if !expert_tensors.contains_key(&expert_idx) {
+                            let (gate, up, down) = gguf_cache.get_or_cache(
+                                li,
+                                expert_idx,
+                                &m.gate[expert_idx],
+                                Some(&m.up[expert_idx]),
+                                &m.down[expert_idx],
+                            );
+                            expert_tensors.insert(expert_idx, (gate, up, down));
+                        }
+                    }
+                }
+                
+                // Use the cached tensors in run_routed.
+                let mut out = vec![0f32; n * d];
+                crate::accel::set_n_gpu_layers(self.gpu_experts);
+                crate::accel::set_current_layer_idx(li as u32);
+                
+                crate::gen_arch::run_routed(
+                    &rows,
+                    x,
+                    d,
+                    m.d_ff,
+                    false,
+                    &|e| {
+                        // Look up from our cached map
+                        expert_tensors.get(&e).map(|(g, u, d)| (g.clone(), u.clone(), d.clone()))
+                            .unwrap_or_else(|| (&m.gate[e], Some(&m.up[e]), &m.down[e]).clone())
+                    },
+                    &|_, g, u, a| {
+                        a.iter_mut()
+                            .zip(g.iter().zip(u))
+                            .for_each(|(a, (gv, uv))| *a = silu(*gv) * uv)
+                    },
+                    &|_| 1.0,
+                    &mut out,
+                );
+            } else {
+                // No cache: use direct tensor access as before.
+                let mut out = vec![0f32; n * d];
+                crate::accel::set_n_gpu_layers(self.gpu_experts);
+                crate::accel::set_current_layer_idx(li as u32);
+                
+                crate::gen_arch::run_routed(
+                    &rows,
+                    x,
+                    d,
+                    m.d_ff,
+                    false,
+                    &|e| (&m.gate[e], Some(&m.up[e]), &m.down[e]),
+                    &|_, g, u, a| {
+                        a.iter_mut()
+                            .zip(g.iter().zip(u))
+                            .for_each(|(a, (gv, uv))| *a = silu(*gv) * uv)
+                    },
+                    &|_| 1.0,
+                    &mut out,
+                );
+            }
         }
         
         crate::accel::set_n_gpu_layers(self.gpu_dense);

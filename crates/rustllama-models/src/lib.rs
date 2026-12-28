@@ -13,6 +13,7 @@ mod dev_seq;
 pub mod dsv4_arch;
 pub mod embed_model;
 pub mod expert_cache;
+pub mod gguf_expert_cache;
 pub mod gen_arch;
 pub mod glm5next_arch;
 pub mod huge_pages;
