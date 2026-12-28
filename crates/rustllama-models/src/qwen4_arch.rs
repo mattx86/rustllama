@@ -2158,20 +2158,19 @@ impl Qwen4Model {
                     }
                 }
                 
-                // Use the cached tensors in run_routed_with_cache.
+                // Use the cached tensors in run_routed.
+                let mut out = vec![0f32; n * d];
                 crate::accel::set_n_gpu_layers(self.gpu_experts);
                 crate::accel::set_current_layer_idx(li as u32);
                 
-                // The closure returns references into expert_tensors (or falls back to model tensors).
-                let mut out = vec![0f32; n * d];
-                crate::gen_arch::run_routed_with_cache(
+                // Use run_routed with references to our cached tensors.
+                // The expert_tensors map keeps them alive for the duration of this call.
+                crate::gen_arch::run_routed(
                     &rows,
                     x,
                     d,
                     m.d_ff,
                     false,
-                    Some(gguf_cache),
-                    li,
                     &|e| {
                         // Return references from our local cache, or fall back to model tensors.
                         if let Some((g, u, d)) = expert_tensors.get(&e) {
