@@ -1186,9 +1186,8 @@ impl Qwen4Model {
     pub fn vram_byte_breakdown(&self) -> (u64, u64) {
         let mut expert = 0u64;
         let mut non_expert = tensor_bytes(&self.token_embd);
-        if let Some(out) = self.output.as_ref() {
-            non_expert += tensor_bytes(out);
-        }
+        // output is always present (not Optional), so just add its bytes directly.
+        non_expert += tensor_bytes(&self.output);
         // Output mix and PLE projections are non-expert.
         non_expert += self.out_mix.bytes();
         if let Some(p) = &self.ple {
