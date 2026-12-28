@@ -147,7 +147,7 @@ impl GgufExpertCache {
     /// Estimate tensor size in bytes (rough approximation for cache budgeting)
     fn estimate_tensor_bytes(t: &Tensor) -> usize {
         // Assume f32 storage as approximation
-        t.element_count() * std::mem::size_of::<f32>()
+        (t.element_count() as usize) * std::mem::size_of::<f32>()
     }
     
     /// Get statistics about cache usage
@@ -161,8 +161,8 @@ impl GgufExpertCache {
     /// Get the hottest experts based on routing counts
     pub fn hot_experts(&self, top_n: usize) -> Vec<(usize, usize, u64)> {
         let counts = self.routing_counts.lock().unwrap();
-        let mut sorted: Vec<_> = counts.iter().map(|(k, v)| (*k, *v)).collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut sorted: Vec<_> = counts.iter().map(|(k, v)| (k.0, k.1, *v)).collect();
+        sorted.sort_by(|a, b| b.2.cmp(&a.2));
         sorted.into_iter().take(top_n).collect()
     }
 }

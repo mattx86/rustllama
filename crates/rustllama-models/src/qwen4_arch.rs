@@ -2174,9 +2174,9 @@ impl Qwen4Model {
                     Some(gguf_cache),
                     li,
                     &|e| {
-                        // Look up from our cached map (returns references)
-                        expert_tensors.get(&e).map(|(g, u, d)| (g.as_ref(), u.as_ref(), d.as_ref()))
-                            .unwrap_or_else(|| (&m.gate[e], Some(&m.up[e]), &m.down[e]))
+                        // Look up from our cached map (returns owned tensors)
+                        expert_tensors.get(&e).map(|(g, u, d)| (g.clone(), u.clone(), d.clone()))
+                            .unwrap_or_else(|| (m.gate[e].clone(), Some(m.up[e].clone()), m.down[e].clone()))
                     },
                     &|_, g, u, a| {
                         a.iter_mut()
