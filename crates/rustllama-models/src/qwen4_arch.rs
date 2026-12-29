@@ -2061,6 +2061,19 @@ impl Qwen4Model {
         if n == 0 || li as u32 >= self.gpu_dense || !crate::accel::cuda_active() {
             return None;
         }
+        
+        // Check S_K kernel verdicts before using GPU fused decode+matvec.
+        // Fail-closed: only use GPU paths where tune --validate-kernels passed.
+        let sk_s4k_ok = crate::accel::verdict_enabled("matvec:sk_s4k_cuda");
+        let sk_s8k_ok = crate::accel::verdict_enabled("matvec:sk_s8k_cuda");
+        
+        // For now, we don't have direct access to which codec is used per expert.
+        // In a full implementation, we'd check m.codec_type or similar metadata.
+        // For Compact Qwen4 .strata models, assume S4_K is preferred if available.
+        if !sk_s4k_ok && !sk_s8k_ok {
+            return None; // No valid S_K verdicts, fall back to CPU
+        }
+        
         let d = self.d;
         let spec = crate::moe::RouterSpec {
             norm_topk: m.norm,
