@@ -185,6 +185,38 @@ extern "C" {
     ) -> c_int;
     // Additional S_K codec entry points (S1.5, S2_K, S3_K, S5_K, S6_K, S2_E8P)
     // can be added following the same pattern as needed.
+    // FWHT-128 transform for activation rotation before expert forward pass.
+    fn rsl_cuda_fwht128(
+        stream: *mut c_void,
+        x: *const f32,
+        y: *mut f32,
+        n128: c_int,
+    ) -> c_int;
+    // Grouped expert kernel for MoE prefill (multiple experts in parallel).
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_cuda_moe_grouped_sk_s4k(
+        stream: *mut c_void,
+        expert_weights: *const *const u8,
+        entry_offsets: *const i32,
+        x_rotated: *const f32,
+        out: *mut f32,
+        n_groups: c_int,
+        cap_entries: c_int,
+        n_embd: c_int,
+        n_ff: c_int,
+    ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn rsl_cuda_moe_grouped_sk_s8k(
+        stream: *mut c_void,
+        expert_weights: *const *const u8,
+        entry_offsets: *const i32,
+        x_rotated: *const f32,
+        out: *mut f32,
+        n_groups: c_int,
+        cap_entries: c_int,
+        n_embd: c_int,
+        n_ff: c_int,
+    ) -> c_int;
     fn rsl_cuda_memcpy_h2d(
         s: *mut RslCudaStreamRaw,
         dst_dev: *mut c_void,
@@ -3280,6 +3312,111 @@ pub fn matvec_sk_s8k(
             out.as_mut_ptr(),
             n_rows as c_int,
             n_sb_per_row as c_int,
+        )
+    };
+    
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// FWHT-128 transform: Fast Walsh-Hadamard Transform on activation vectors.
+/// Input/output must be multiples of 128 elements.
+pub fn fwht128(
+    stream: *mut c_void,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), CudaError> {
+    assert!(x.len() % 128 == 0);
+    assert_eq!(y.len(), x.len());
+    
+    let n128 = x.len() / 128;
+    
+    let rc = unsafe {
+        rsl_cuda_fwht128(
+            stream,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+            n128 as c_int,
+        )
+    };
+    
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Grouped expert kernel for MoE prefill (S4_K codec).
+/// Processes multiple experts in parallel with grid-stride loops.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_sk_s4k(
+    stream: *mut c_void,
+    expert_weights: &[*const u8],
+    entry_offsets: &[i32],
+    x_rotated: &[f32],
+    out: &mut [f32],
+    n_groups: usize,
+    cap_entries: usize,
+    n_embd: usize,
+    n_ff: usize,
+) -> Result<(), CudaError> {
+    assert_eq!(entry_offsets.len(), n_groups + 1);
+    assert!(x_rotated.len() >= n_embd);
+    assert!(out.len() >= cap_entries * n_embd);
+    
+    let rc = unsafe {
+        rsl_cuda_moe_grouped_sk_s4k(
+            stream,
+            expert_weights.as_ptr(),
+            entry_offsets.as_ptr(),
+            x_rotated.as_ptr(),
+            out.as_mut_ptr(),
+            n_groups as c_int,
+            cap_entries as c_int,
+            n_embd as c_int,
+            n_ff as c_int,
+        )
+    };
+    
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// Grouped expert kernel for MoE prefill (S8_K codec).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_sk_s8k(
+    stream: *mut c_void,
+    expert_weights: &[*const u8],
+    entry_offsets: &[i32],
+    x_rotated: &[f32],
+    out: &mut [f32],
+    n_groups: usize,
+    cap_entries: usize,
+    n_embd: usize,
+    n_ff: usize,
+) -> Result<(), CudaError> {
+    assert_eq!(entry_offsets.len(), n_groups + 1);
+    assert!(x_rotated.len() >= n_embd);
+    assert!(out.len() >= cap_entries * n_embd);
+    
+    let rc = unsafe {
+        rsl_cuda_moe_grouped_sk_s8k(
+            stream,
+            expert_weights.as_ptr(),
+            entry_offsets.as_ptr(),
+            x_rotated.as_ptr(),
+            out.as_mut_ptr(),
+            n_groups as c_int,
+            cap_entries as c_int,
+            n_embd as c_int,
+            n_ff as c_int,
         )
     };
     

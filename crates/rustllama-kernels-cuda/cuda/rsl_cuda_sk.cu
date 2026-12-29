@@ -374,3 +374,200 @@ extern "C" int rsl_cuda_matvec_sk_s8k(
 }
 
 // Additional codec entry points can be added following the same pattern
+// ============================================================================
+// FWHT-128 Transform (Fast Walsh-Hadamard Transform)
+// Warp-level implementation using __shfl_xor_sync for butterfly passes
+// ============================================================================
+
+__device__ __forceinline__ void fwht128_warp(
+    float& v0, float& v1, float& v2, float& v3, int lane
+) {
+    const float kNorm128 = 0.08838834764831845f; // 1/sqrt(128)
+    
+    // Stage 1: Local butterfly (4 elements per lane)
+    const float a0 = v0 + v1;
+    const float a1 = v0 - v1;
+    const float a2 = v2 + v3;
+    const float a3 = v2 - v3;
+    v0 = a0 + a2;
+    v1 = a1 + a3;
+    v2 = a0 - a2;
+    v3 = a1 - a3;
+    
+    // Stage 2: Warp-level butterfly (5 stages for 128 elements)
+    const uint32_t kFullMask = 0xffffffff;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool upper = (lane & mask) != 0;
+        const float p0 = __shfl_xor_sync(kFullMask, v0, mask);
+        const float p1 = __shfl_xor_sync(kFullMask, v1, mask);
+        const float p2 = __shfl_xor_sync(kFullMask, v2, mask);
+        const float p3 = __shfl_xor_sync(kFullMask, v3, mask);
+        v0 = upper ? (p0 - v0) : (v0 + p0);
+        v1 = upper ? (p1 - v1) : (v1 + p1);
+        v2 = upper ? (p2 - v2) : (v2 + p2);
+        v3 = upper ? (p3 - v3) : (v3 + p3);
+    }
+    
+    // Normalize: multiply by kNorm128
+    v0 *= kNorm128;
+    v1 *= kNorm128;
+    v2 *= kNorm128;
+    v3 *= kNorm128;
+}
+
+__global__ void __launch_bounds__(128)
+k_rsl_fwht128(const float* __restrict__ x, float* __restrict__ y, int n128) {
+    const int blk = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) +
+                    (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    
+    if (blk >= n128) return;
+    
+    const size_t off = static_cast<size_t>(blk) * 128 + static_cast<size_t>(lane) * 4;
+    const float4 f = *reinterpret_cast<const float4*>(x + off);
+    
+    float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+    fwht128_warp(v0, v1, v2, v3, lane);
+    
+    *reinterpret_cast<float4*>(y + off) = make_float4(v0, v1, v2, v3);
+}
+
+extern "C" int rsl_cuda_fwht128(
+    void* stream,
+    const float* x,
+    float* y,
+    int n128
+) {
+    // 128 threads per block = 4 warps, each processes one 128-element block
+    dim3 block(128);
+    dim3 grid((n128 + 3) / 4);
+    
+    k_rsl_fwht128<<<grid, block, 0, (cudaStream_t)stream>>>(x, y, n128);
+    
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// ============================================================================
+// Grouped Expert Kernel for MoE Prefill
+// Processes multiple experts in parallel with grid-stride loops
+// Based on Strata's k_q4s_grouped_gemv pattern
+// ============================================================================
+
+template <typename Decoder>
+__global__ void __launch_bounds__(128)
+k_rsl_sk_moe_grouped(
+    const uint8_t* const* __restrict__ expert_weights,  // Device array of expert pointers
+    const int32_t* __restrict__ entry_offsets,          // [n_entries+1] cumulative counts
+    const float* __restrict__ x_rotated,                // FWHT-rotated activations [n_embd]
+    float* __restrict__ out,                            // Output [n_entries, n_embd]
+    int n_groups,                                       // Number of expert groups
+    int cap_entries,                                    // Max entries per group
+    int n_embd,                                         // Embedding dimension (D)
+    int n_ff                                            // Feed-forward hidden dim (I)
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;  // 0..3
+    const int lane = static_cast<int>(threadIdx.x) & 31;  // 0..31
+    
+    // Each block processes one output row across multiple experts
+    const int row_base = static_cast<int>(blockIdx.x) * 4 + warp;
+    
+    if (row_base >= n_embd) return;
+    
+    // Grid-stride loop over expert groups
+    for (int g = static_cast<int>(blockIdx.y); g < n_groups; g += static_cast<int>(gridDim.y)) {
+        const int s0 = entry_offsets[g];
+        const int s1 = entry_offsets[g + 1];
+        
+        // Process entries in chunks of 4 for better memory access patterns
+        for (int e0 = s0; e0 < s1; e0 += 4) {
+            const int cnt = min(4, s1 - e0);
+            
+            #pragma unroll
+            for (int i = 0; i < cnt; i++) {
+                const int entry_idx = e0 + i;
+                
+                // Get this expert's weights
+                const uint8_t* weights = expert_weights[entry_idx];
+                
+                // Compute dot product with inline S_K decoding
+                float acc = 0.0f;
+                
+                const int n_sb_per_row = n_embd / 256;
+                const int sb_bytes = Decoder::superblock_bytes();
+                
+                for (int sb_idx = 0; sb_idx < n_sb_per_row; sb_idx++) {
+                    const uint8_t* sb = weights + row_base * n_sb_per_row * sb_bytes + sb_idx * sb_bytes;
+                    
+                    // Decode 8 weights for this lane
+                    float vals[8];
+                    Decoder::decode(sb, vals, lane);
+                    
+                    // Dot product with activation slice
+                    const float* x_slice = x_rotated + sb_idx * 256 + lane * 8;
+                    
+                    #pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        acc += vals[j] * x_slice[j];
+                    }
+                }
+                
+                // Warp reduction
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    acc += __shfl_down_sync(0xffffffff, acc, offset);
+                }
+                
+                // Lane 0 writes the result
+                if (lane == 0) {
+                    out[entry_idx * n_embd + row_base] = acc;
+                }
+            }
+        }
+    }
+}
+
+extern "C" int rsl_cuda_moe_grouped_sk_s4k(
+    void* stream,
+    const uint8_t** expert_weights,
+    const int32_t* entry_offsets,
+    const float* x_rotated,
+    float* out,
+    int n_groups,
+    int cap_entries,
+    int n_embd,
+    int n_ff
+) {
+    // S4_K: 134 bytes per superblock
+    dim3 block(128);  // 4 warps
+    dim3 grid((n_embd + 3) / 4, n_groups);
+    
+    k_rsl_sk_moe_grouped<struct S4KDecoder><<<grid, block, 0, (cudaStream_t)stream>>>(
+        expert_weights, entry_offsets, x_rotated, out,
+        n_groups, cap_entries, n_embd, n_ff
+    );
+    
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int rsl_cuda_moe_grouped_sk_s8k(
+    void* stream,
+    const uint8_t** expert_weights,
+    const int32_t* entry_offsets,
+    const float* x_rotated,
+    float* out,
+    int n_groups,
+    int cap_entries,
+    int n_embd,
+    int n_ff
+) {
+    // S8_K: 262 bytes per superblock
+    dim3 block(128);
+    dim3 grid((n_embd + 3) / 4, n_groups);
+    
+    k_rsl_sk_moe_grouped<struct S8KDecoder><<<grid, block, 0, (cudaStream_t)stream>>>(
+        expert_weights, entry_offsets, x_rotated, out,
+        n_groups, cap_entries, n_embd, n_ff
+    );
+    
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
