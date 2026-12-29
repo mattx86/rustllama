@@ -168,11 +168,21 @@ pub enum BlockFmt {
     Ma5 = 25,
     Ma6 = 26,
     Ma8 = 27,
+    /// Strata S_K quantization formats (compact MoE experts).
+    /// Each is a superblock-based format with variable byte sizes per 256 weights.
+    Sk1_5 = 28,  // Ternary base-3, 58 bytes/superblock
+    Sk2_K = 29,  // 2-bit unsigned, 70 bytes/superblock
+    Sk3_K = 30,  // 3-bit split representation, 102 bytes/superblock
+    Sk4_K = 31,  // 4-bit nibble-packed, 134 bytes/superblock (PRIORITY)
+    Sk5_K = 32,  // 5-bit split representation, 166 bytes/superblock
+    Sk6_K = 33,  // 6-bit split representation, 198 bytes/superblock
+    Sk2_E8P = 34, // 2-bit with E8P codebook, 70 bytes/superblock
+    Sk8_K = 35,  // Direct int8, 262 bytes/superblock (PRIORITY)
 }
 
 impl BlockFmt {
     /// Every format, in code order (`ALL[c].code() == c`).
-    pub const ALL: [BlockFmt; 28] = [
+    pub const ALL: [BlockFmt; 36] = [
         BlockFmt::Q4K,
         BlockFmt::Q8_0,
         BlockFmt::Q6K,
@@ -201,6 +211,14 @@ impl BlockFmt {
         BlockFmt::Ma5,
         BlockFmt::Ma6,
         BlockFmt::Ma8,
+        BlockFmt::Sk1_5,
+        BlockFmt::Sk2_K,
+        BlockFmt::Sk3_K,
+        BlockFmt::Sk4_K,
+        BlockFmt::Sk5_K,
+        BlockFmt::Sk6_K,
+        BlockFmt::Sk2_E8P,
+        BlockFmt::Sk8_K,
     ];
 
     /// Every code's bit (`1 << code`): the code masks the FFIs carry (the blocks' int8
