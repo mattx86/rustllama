@@ -223,7 +223,7 @@ impl BlockFmt {
 
     /// Every code's bit (`1 << code`): the code masks the FFIs carry (the blocks' int8
     /// codes in flag bits 8.., `RSL_FMT_MASK` in C++).
-    pub const MASK: u32 = (1u32 << Self::ALL.len()) - 1;
+    pub const MASK: u64 = (1u64 << Self::ALL.len()) - 1;
 
     /// The code the blocks take.
     pub fn code(self) -> i32 {

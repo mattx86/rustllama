@@ -52,6 +52,9 @@ pub enum SyclError {
     /// from the import API; callers fall back to copy-to-USM.
     #[error("L0 import unsupported (code {0}: 2=non-L0 backend, 3=loader missing, 4=zeMemAllocHost failed)")]
     L0ImportUnsupported(i32),
+    /// A kernel launch or execution failed (e.g., invalid arguments, device error).
+    #[error("SYCL kernel failed")]
+    KernelFailed,
 }
 
 pub type Result<T> = std::result::Result<T, SyclError>;
