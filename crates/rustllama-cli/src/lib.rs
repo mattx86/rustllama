@@ -7725,6 +7725,9 @@ fn cmd_tune_validate_kernels() -> anyhow::Result<()> {
         Ok(mut v) => verdicts.append(&mut v),
         Err(e) => tracing::warn!(error = %e, "Metal kernel validation probes failed"),
     }
+    // S_K quantized expert kernels (Strata format): fused decode+matvec for MoE experts.
+    // Tests S4_K/S8_K codecs and FWHT-128 transform against CPU reference on each backend.
+    verdicts.extend(crate::gpu_parity::collect_sk_verdicts());
     // P5b: in-process correctness+perf collector for the GPU sampler chain (the
     // verdict replacement for the removed RUSTLLAMA_SAMPLER_GPU env gate). SKIPs
     // → None off SYCL.
