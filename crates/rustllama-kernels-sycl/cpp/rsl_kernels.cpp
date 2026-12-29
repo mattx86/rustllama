@@ -3691,7 +3691,7 @@ struct RslSkDecoderS8K {
 static inline void fwht128_sycl(
     sycl::nd_item<1>& item, 
     float& v0, float& v1, float& v2, float& v3,
-    sycl::local_accessor<float, 1>& shared_mem
+    sycl::local_accessor<float, 1> shared_mem
 ) {
     const int lane = item.get_sub_group().get_local_linear_id() % 16;
     const float kNorm128 = 0.08838834764831845f; // 1/sqrt(128)
