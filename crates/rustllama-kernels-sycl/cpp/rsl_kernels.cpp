@@ -3685,12 +3685,13 @@ struct RslSkDecoderS8K {
 
 // ============================================================================
 // FWHT-128 Transform for Intel Sub-groups
-// Uses local memory for cross-lane communication (portable across SYCL versions)
+// Uses local memory passed as parameter (allocated at kernel launch)
 // ============================================================================
 
 static inline void fwht128_sycl(
     sycl::nd_item<1>& item, 
-    float& v0, float& v1, float& v2, float& v3
+    float& v0, float& v1, float& v2, float& v3,
+    sycl::local_accessor<float, 1>& shared_mem
 ) {
     const int lane = item.get_sub_group().get_local_linear_id() % 16;
     const float kNorm128 = 0.08838834764831845f; // 1/sqrt(128)
@@ -3706,10 +3707,6 @@ static inline void fwht128_sycl(
     v3 = a1 - a3;
     
     // Stage 2: Sub-group butterfly using local memory (4 stages for 16 lanes)
-    // Allocate local memory for all 16 lanes' values
-    sycl::handler h = item.get_handler();
-    sycl::local_accessor<float, 1> shared_mem(sycl::range<1>(64), h); // 16 lanes * 4 values
-    
     #pragma unroll
     for (int mask = 1; mask <= 8; mask <<= 1) {
         const bool upper = (lane & mask) != 0;
@@ -3857,6 +3854,9 @@ extern "C" int rsl_sycl_fwht128(
         sycl::range<1>(num_blocks * BLOCK_SIZE),
         sycl::range<1>(BLOCK_SIZE)
     ), [=](sycl::nd_item<1> item) {
+        // Allocate local memory at kernel launch time (proper SYCL pattern)
+        sycl::local_accessor<float, 1> shared_mem(sycl::range<1>(64), item.get_handler());
+        
         const int blk = item.get_group(0);
         const int sg_id = item.get_sub_group().get_local_linear_id() / 16;
         const int lane = item.get_sub_group().get_local_linear_id() % 16;
@@ -3876,8 +3876,8 @@ extern "C" int rsl_sycl_fwht128(
         v0 = f0[0]; v1 = f0[1]; v2 = f0[2]; v3 = f0[3];
         v4 = f1[0]; v5 = f1[1]; v6 = f1[2]; v7 = f1[3];
         
-        // Apply FWHT-128 transform
-        fwht128_sycl(item, v0, v1, v2, v3);
+        // Apply FWHT-128 transform (pass local memory as parameter)
+        fwht128_sycl(item, v0, v1, v2, v3, shared_mem);
         
         // Store results
         float4_t out0(v0, v1, v2, v3);
