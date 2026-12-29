@@ -1146,6 +1146,12 @@ pub enum ModelCmd {
         frequency_penalty: Option<f32>,
         #[arg(long)]
         seed: Option<u64>,
+        /// Native .strata container for Strata's Compact Qwen4 model. When the
+        /// GGUF export has placeholder expert tensors (256x1x256 shapes), this
+        /// provides the real MoE expert weights from Strata's proprietary binary
+        /// format.
+        #[arg(long, value_name = "STRATA")]
+        strata: Option<std::path::PathBuf>,
     },
 }
 
@@ -1621,6 +1627,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             presence_penalty,
             frequency_penalty,
             seed,
+            strata,
         }) => {
             let samp = BenchSampling {
                 temperature,
@@ -1651,6 +1658,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 backend,
                 threads,
                 samp,
+                strata.as_deref(),
             )
         }
         Command::Config(ConfigCmd::Show) => config_show(&config_path),
@@ -14137,6 +14145,7 @@ fn bench(
     backend: BenchBackend,
     threads: Option<usize>,
     samp: BenchSampling,
+    strata_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     use rustllama_engine::{ContiguousEngine, SamplingParams};
 
@@ -14202,6 +14211,9 @@ fn bench(
 
     println!("rustllama bench");
     println!("  model         = {}", model_path.display());
+    if let Some(s) = strata_path {
+        println!("  strata        = {} (.strata expert container)", s.display());
+    }
     println!("  ctx_size      = {ctx_size}");
     println!("  kv_dtype      = {kv_dtype_str}");
     println!("  flash         = {flash_enabled}");
@@ -14222,13 +14234,28 @@ fn bench(
     // must load the model under the same env the server would.
     promote_memory_env_from_config(&cfg.inference, &cfg.tuning, &tuned_key);
     let load_start = std::time::Instant::now();
-    let mut cpu = ContiguousEngine::load_with_options_and_layout(
-        &model_path,
-        ctx_size,
-        true,
-        kv_dtype,
-        &cfg.inference.kv_cache_layout,
-    )
+    // Use the strata-aware load path when --strata is provided (Compact Qwen4).
+    let mut cpu = if let Some(strata) = strata_path {
+        ContiguousEngine::load_with_options_layout_page_size_lora_ple_and_strata(
+            &model_path,
+            ctx_size,
+            true,
+            kv_dtype,
+            &cfg.inference.kv_cache_layout,
+            cfg.inference.page_size,
+            None, // no LoRA for bench
+            cfg.inference.ple_path.as_deref().map(std::path::Path::new),
+            Some(strata),
+        )
+    } else {
+        ContiguousEngine::load_with_options_and_layout(
+            &model_path,
+            ctx_size,
+            true,
+            kv_dtype,
+            &cfg.inference.kv_cache_layout,
+        )
+    }
     .map_err(|e| anyhow::anyhow!("load failed: {e}"))?;
     cpu.set_flash_attention(flash_enabled);
     // Resolve `n_gpu_layers` the SAME way `serve` does, rather than passing the
