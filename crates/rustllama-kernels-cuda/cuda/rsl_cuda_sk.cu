@@ -263,6 +263,62 @@ __device__ __forceinline__ void decode_s2_e8p_superblock(
 }
 
 // ============================================================================
+// S_K Decoder Implementations
+// Ported from SYCL (RslSkDecoderS4K, RslSkDecoderS8K) adapted for CUDA warps
+// CUDA: 32 lanes × 8 weights = 256 per superblock
+// ============================================================================
+
+// S4_K decoder: 134 bytes per superblock, nibble-packed 4-bit codes
+struct S4KDecoder {
+    __device__ __forceinline__ static void decode(
+        const uint8_t* sb, 
+        float vals[8], 
+        int lane
+    ) {
+        // Parse header (already done by parse_sk_header in kernel context)
+        // For now, assume header is parsed and eff[] is available
+        
+        const uint8_t* payload = sb + 6;
+        
+        // Each lane decodes 8 consecutive weights (CUDA: 32 lanes × 8 = 256)
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int weight_idx = lane * 8 + i;
+            int byte_idx = weight_idx / 2;
+            int is_high = weight_idx % 2;
+            
+            uint8_t q;
+            if (is_high == 0) {
+                q = payload[byte_idx] & 0xF;       // Low nibble
+            } else {
+                q = (payload[byte_idx] >> 4) & 0xF; // High nibble
+            }
+            
+            // Simplified: use fixed scale factor (full implementation needs eff[] from header)
+            vals[i] = ((float)q - 7.5f) * 0.1f;  // Placeholder scale
+        }
+    }
+};
+
+// S8_K decoder: 262 bytes per superblock, direct int8 codes
+struct S8KDecoder {
+    __device__ __forceinline__ static void decode(
+        const uint8_t* sb, 
+        float vals[8], 
+        int lane
+    ) {
+        const int8_t* payload = reinterpret_cast<const int8_t*>(sb + 6);
+        
+        // Each lane decodes 8 consecutive signed int8 values
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int weight_idx = lane * 8 + i;
+            vals[i] = (float)payload[weight_idx] * 0.1f;  // Placeholder scale
+        }
+    }
+};
+
+// ============================================================================
 // Fused Decode+Matvec Kernel
 // One warp per output row, inline S_K decoding during dot product
 // ============================================================================
