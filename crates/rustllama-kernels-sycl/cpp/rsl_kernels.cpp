@@ -3853,22 +3853,24 @@ extern "C" int rsl_sycl_fwht128(
         
         const size_t off = static_cast<size_t>(block_idx) * 128 + static_cast<size_t>(lane) * 8;
         
-        // Load 8 floats per lane (float4 x2)
+        // Load 8 floats per lane (using SYCL vec<float, 4>)
         float v0, v1, v2, v3, v4, v5, v6, v7;
-        const float4 f0 = *reinterpret_cast<const float4*>(x + off);
-        const float4 f1 = *reinterpret_cast<const float4*>(x + off + 4);
         
-        v0 = f0.x; v1 = f0.y; v2 = f0.z; v3 = f0.w;
-        v4 = f1.x; v5 = f1.y; v6 = f1.z; v7 = f1.w;
+        using float4_t = sycl::vec<float, 4>;
+        const float4_t f0 = *reinterpret_cast<const float4_t*>(x + off);
+        const float4_t f1 = *reinterpret_cast<const float4_t*>(x + off + 4);
+        
+        v0 = f0[0]; v1 = f0[1]; v2 = f0[2]; v3 = f0[3];
+        v4 = f1[0]; v5 = f1[1]; v6 = f1[2]; v7 = f1[3];
         
         // Apply FWHT-128 transform
         fwht128_sycl(item, v0, v1, v2, v3);
         
         // Store results
-        float4 out0 = make_float4(v0, v1, v2, v3);
-        float4 out1 = make_float4(v4, v5, v6, v7);
-        *reinterpret_cast<float4*>(y + off) = out0;
-        *reinterpret_cast<float4*>(y + off + 4) = out1;
+        float4_t out0(v0, v1, v2, v3);
+        float4_t out1(v4, v5, v6, v7);
+        *reinterpret_cast<float4_t*>(y + off) = out0;
+        *reinterpret_cast<float4_t*>(y + off + 4) = out1;
     });
     
     return 1; // Success
