@@ -891,3 +891,229 @@ mod fp16_tests {
         assert_eq!(val.to_f32(), 1.0);
     }
 }
+
+// ============================================================================
+// Phase 1: S_K Expert Forward Pass Pipeline (FWHT-128, SwiGLU, S_xd norm)
+// ============================================================================
+
+/// Fast Walsh-Hadamard Transform (128-element blocks).
+/// Applies butterfly passes and normalizes by 1/sqrt(128).
+/// In-place operation: x == y is safe.
+pub fn fwht128_inplace(data: &mut [f32]) {
+    const INV_SQRT_128: f32 = 0.08838834764831845; // 1/sqrt(128)
+    
+    let n_blocks = data.len() / 128;
+    
+    for b in 0..n_blocks {
+        let blk = &mut data[b * 128..(b + 1) * 128];
+        
+        // Butterfly passes: len = 1, 2, 4, ..., 64
+        let mut len = 1;
+        while len < 128 {
+            let step = len << 1;
+            for i in (0..128).step_by(step) {
+                for j in 0..len {
+                    let u = blk[i + j];
+                    let v = blk[i + j + len];
+                    blk[i + j] = u + v;
+                    blk[i + j + len] = u - v;
+                }
+            }
+            len <<= 1;
+        }
+        
+        // Normalize by 1/sqrt(128)
+        for i in 0..128 {
+            blk[i] *= INV_SQRT_128;
+        }
+    }
+}
+
+/// SwiGLU activation with optional clamping.
+/// silu(gate) * up, where silu(x) = x * sigmoid(x).
+pub fn swiglu(gate: f32, up: f32, lim: f32, post_silu: bool) -> f32 {
+    if lim > 0.0 {
+        // Clamp gate before SiLU
+        let g_clamped = gate.clamp(-lim, lim);
+        if post_silu {
+            // Apply SiLU first, then clamp result
+            let silu_val = g_clamped * sigmoid(g_clamped);
+            silu_val.clamp(-lim, lim) * up
+        } else {
+            // Standard: SiLU(gate) * up (no clamping of result)
+            let silu_val = g_clamped * sigmoid(g_clamped);
+            silu_val * up
+        }
+    } else {
+        // No clamping
+        let silu_val = gate * sigmoid(gate);
+        silu_val * up
+    }
+}
+
+/// Sigmoid function.
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Apply S_xd normalization to activations.
+/// act[i] = swiglu_val[i] / sxd_scale[i]
+pub fn apply_sxd_norm(act: &mut [f32], sxd: &[f16]) {
+    assert!(act.len() <= sxd.len(), "S_xd array too short");
+    
+    for i in 0..act.len() {
+        let scale = sxd[i].to_f32();
+        act[i] /= scale;
+    }
+}
+
+/// Complete expert forward pass pipeline.
+/// Stages: gate/up projection -> SwiGLU + S_xd norm + FWHT -> down projection.
+/// 
+/// # Arguments
+/// * `body` - Expert body bytes (Section 4 slab)
+/// * `gu_code` - S_K codec for gate/up matrix
+/// * `dn_code` - S_K codec for down matrix  
+/// * `n_embd` - Embedding dimension (D)
+/// * `n_ff` - Feed-forward hidden dimension (I)
+/// * `x_rot` - FWHT-rotated input activations [n_embd]
+/// * `lim` - Clamping limit for SwiGLU (0 = no clamping)
+/// * `post_silu` - Whether to clamp after SiLU instead of before
+/// * `out` - Output buffer [n_embd]
+pub fn expert_forward(
+    body: &[u8],
+    gu_code: SkCodec,
+    dn_code: SkCodec,
+    n_embd: usize,
+    n_ff: usize,
+    x_rot: &[f32],
+    lim: f32,
+    post_silu: bool,
+    out: &mut [f32],
+) -> Result<(), StrataError> {
+    assert!(x_rot.len() == n_embd, "input size mismatch");
+    assert!(out.len() == n_embd, "output size mismatch");
+    
+    // Stage 1: Gate/Up projection
+    // gu[2*n_ff] = W_gu . x_rot
+    let mut gu = vec![0.0f32; 2 * n_ff];
+    
+    // Calculate superblock sizes
+    let sb_bytes_gu = gu_code.superblock_bytes();
+    let sb_bytes_dn = dn_code.superblock_bytes();
+    
+    // W_gu starts after S_xd (if present)
+    // For now, assume no S_xd prefix (sxd_off = -1 case)
+    // TODO: Handle S_xd presence based on header flags
+    let w_gu_offset = 0;
+    
+    // Compute dot product for each row of W_gu
+    let n_sb_per_row_gu = n_embd / 256;
+    for r in 0..(2 * n_ff) {
+        let row_offset = w_gu_offset + r * n_sb_per_row_gu * sb_bytes_gu;
+        let row_data = &body[row_offset..row_offset + n_sb_per_row_gu * sb_bytes_gu];
+        
+        // Decode weights and compute dot product
+        let mut decoded_weights = vec![0.0f32; n_embd];
+        decode_sk_row(row_data, gu_code, &mut decoded_weights);
+        
+        // Dot product with input
+        let mut dot = 0.0f32;
+        for i in 0..n_embd {
+            dot += decoded_weights[i] * x_rot[i];
+        }
+        gu[r] = dot;
+    }
+    
+    // Stage 2: Activation + Normalization + FWHT
+    // act[n_ff] = FWHT(swiglu(gu) / S_xd)
+    let mut act = vec![0.0f32; n_ff];
+    
+    // For now, assume no S_xd normalization (use scale=1.0)
+    // TODO: Read S_xd from body if flags indicate presence
+    for i in 0..n_ff {
+        let gate_val = gu[i];
+        let up_val = gu[n_ff + i];
+        
+        let swiglu_val = swiglu(gate_val, up_val, lim, post_silu);
+        act[i] = swiglu_val; // No S_xd normalization for now
+    }
+    
+    // Apply FWHT-128 transform
+    fwht128_inplace(&mut act);
+    
+    // Stage 3: Down projection
+    // out[n_embd] = W_dn . act
+    let w_dn_offset = 2 * n_ff; // After gate/up weights
+    
+    let n_sb_per_row_dn = n_ff / 256;
+    for r in 0..n_embd {
+        let row_offset = w_dn_offset + r * n_sb_per_row_dn * sb_bytes_dn;
+        let row_data = &body[row_offset..row_offset + n_sb_per_row_dn * sb_bytes_dn];
+        
+        // Decode weights and compute dot product
+        let mut decoded_weights = vec![0.0f32; n_ff];
+        decode_sk_row(row_data, dn_code, &mut decoded_weights);
+        
+        // Dot product with activated input
+        let mut dot = 0.0f32;
+        for i in 0..n_ff {
+            dot += decoded_weights[i] * act[i];
+        }
+        out[r] = dot;
+    }
+    
+    Ok(())
+}
+
+#[cfg(test)]
+mod sk_pipeline_tests {
+    use super::*;
+    
+    #[test]
+    fn test_fwht128_identity() {
+        // FWHT(FWHT(x)) should approximately equal x (self-inverse property)
+        let mut data = vec![0.0f32; 128];
+        for i in 0..128 {
+            data[i] = (i as f32) * 0.1;
+        }
+        
+        let original = data.clone();
+        fwht128_inplace(&mut data);
+        fwht128_inplace(&mut data);
+        
+        // Should be close to original (within numerical precision)
+        for i in 0..128 {
+            assert!(
+                (data[i] - original[i]).abs() < 1e-4,
+                "FWHT self-inverse failed at index {}: {} vs {}",
+                i, data[i], original[i]
+            );
+        }
+    }
+    
+    #[test]
+    fn test_swiglu_basic() {
+        // silu(0) * 1 = 0
+        assert!(swiglu(0.0, 1.0, 0.0, false).abs() < 1e-6);
+        
+        // silu(1) * 1 ≈ 0.731 * 1 = 0.731
+        let result = swiglu(1.0, 1.0, 0.0, false);
+        assert!((result - 0.731).abs() < 0.01);
+        
+        // With clamping: silu(clamp(gate)) * up
+        let clamped = swiglu(100.0, 1.0, 5.0, false);
+        assert!(clamped.abs() < 100.0); // Should be bounded
+    }
+    
+    #[test]
+    fn test_sxd_norm() {
+        let mut act = vec![2.0f32, 4.0f32];
+        let sxd = vec![f16::from_f32(2.0), f16::from_f32(4.0)];
+        
+        apply_sxd_norm(&mut act, &sxd);
+        
+        assert!((act[0] - 1.0).abs() < 1e-6);
+        assert!((act[1] - 1.0).abs() < 1e-6);
+    }
+}
