@@ -270,6 +270,12 @@ __device__ __forceinline__ void decode_s2_e8p_superblock(
 
 // S4_K decoder: 134 bytes per superblock, nibble-packed 4-bit codes
 struct S4KDecoder {
+    static constexpr int BYTES = 134;
+    
+    __device__ __forceinline__ static int superblock_bytes() {
+        return BYTES;
+    }
+    
     __device__ __forceinline__ static void decode(
         const uint8_t* sb, 
         float vals[8], 
@@ -302,6 +308,12 @@ struct S4KDecoder {
 
 // S8_K decoder: 262 bytes per superblock, direct int8 codes
 struct S8KDecoder {
+    static constexpr int BYTES = 262;
+    
+    __device__ __forceinline__ static int superblock_bytes() {
+        return BYTES;
+    }
+    
     __device__ __forceinline__ static void decode(
         const uint8_t* sb, 
         float vals[8], 
