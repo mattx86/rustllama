@@ -3850,40 +3850,42 @@ extern "C" int rsl_sycl_fwht128(
     constexpr int BLOCK_SIZE = 64;
     const int num_blocks = (n128 + 3) / 4;
     
-    s->q.parallel_for(sycl::nd_range<1>(
-        sycl::range<1>(num_blocks * BLOCK_SIZE),
-        sycl::range<1>(BLOCK_SIZE)
-    ), [=](sycl::nd_item<1> item) {
-        // Allocate local memory at kernel launch time (proper SYCL pattern)
-        sycl::local_accessor<float, 1> shared_mem(sycl::range<1>(64), item.get_handler());
+    // Allocate local memory outside kernel lambda (proper SYCL pattern)
+    s->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> shared_mem(sycl::range<1>(64), h);
         
-        const int blk = item.get_group(0);
-        const int sg_id = item.get_sub_group().get_local_linear_id() / 16;
-        const int lane = item.get_sub_group().get_local_linear_id() % 16;
-        
-        const int block_idx = blk * 4 + sg_id;
-        if (block_idx >= n128) return;
-        
-        const size_t off = static_cast<size_t>(block_idx) * 128 + static_cast<size_t>(lane) * 8;
-        
-        // Load 8 floats per lane (using SYCL vec<float, 4>)
-        float v0, v1, v2, v3, v4, v5, v6, v7;
-        
-        using float4_t = sycl::vec<float, 4>;
-        const float4_t f0 = *reinterpret_cast<const float4_t*>(x + off);
-        const float4_t f1 = *reinterpret_cast<const float4_t*>(x + off + 4);
-        
-        v0 = f0[0]; v1 = f0[1]; v2 = f0[2]; v3 = f0[3];
-        v4 = f1[0]; v5 = f1[1]; v6 = f1[2]; v7 = f1[3];
-        
-        // Apply FWHT-128 transform (pass local memory as parameter)
-        fwht128_sycl(item, v0, v1, v2, v3, shared_mem);
-        
-        // Store results
-        float4_t out0(v0, v1, v2, v3);
-        float4_t out1(v4, v5, v6, v7);
-        *reinterpret_cast<float4_t*>(y + off) = out0;
-        *reinterpret_cast<float4_t*>(y + off + 4) = out1;
+        h.parallel_for(sycl::nd_range<1>(
+            sycl::range<1>(num_blocks * BLOCK_SIZE),
+            sycl::range<1>(BLOCK_SIZE)
+        ), [=](sycl::nd_item<1> item) {
+            const int blk = item.get_group(0);
+            const int sg_id = item.get_sub_group().get_local_linear_id() / 16;
+            const int lane = item.get_sub_group().get_local_linear_id() % 16;
+            
+            const int block_idx = blk * 4 + sg_id;
+            if (block_idx >= n128) return;
+            
+            const size_t off = static_cast<size_t>(block_idx) * 128 + static_cast<size_t>(lane) * 8;
+            
+            // Load 8 floats per lane (using SYCL vec<float, 4>)
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            
+            using float4_t = sycl::vec<float, 4>;
+            const float4_t f0 = *reinterpret_cast<const float4_t*>(x + off);
+            const float4_t f1 = *reinterpret_cast<const float4_t*>(x + off + 4);
+            
+            v0 = f0[0]; v1 = f0[1]; v2 = f0[2]; v3 = f0[3];
+            v4 = f1[0]; v5 = f1[1]; v6 = f1[2]; v7 = f1[3];
+            
+            // Apply FWHT-128 transform (pass local memory as parameter)
+            fwht128_sycl(item, v0, v1, v2, v3, shared_mem);
+            
+            // Store results
+            float4_t out0(v0, v1, v2, v3);
+            float4_t out1(v4, v5, v6, v7);
+            *reinterpret_cast<float4_t*>(y + off) = out0;
+            *reinterpret_cast<float4_t*>(y + off + 4) = out1;
+        });
     });
     
     return 1; // Success
