@@ -14242,7 +14242,7 @@ fn bench(
             true,
             kv_dtype,
             &cfg.inference.kv_cache_layout,
-            cfg.inference.page_size,
+            cfg.inference.kv_page_size,
             None, // no LoRA for bench
             cfg.inference.ple_path.as_deref().map(std::path::Path::new),
             Some(strata),
