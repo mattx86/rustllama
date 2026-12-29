@@ -183,6 +183,34 @@ mod imp {
         ) -> c_int;
         pub(super) fn rsl_sycl_xmx_available(s: *mut rsl_stream) -> c_int;
 
+        // S_K quantized expert matvec kernels (Strata format) for Intel SYCL GPUs.
+        // Fused decode+matvec with inline superblock decoding during dot product.
+        pub(super) fn rsl_sycl_matvec_sk_s4k(
+            s: *mut rsl_stream,
+            weights: *const u8,
+            x: *const f32,
+            out: *mut f32,
+            n_rows: c_int,
+            n_sb_per_row: c_int,
+        ) -> c_int;
+
+        pub(super) fn rsl_sycl_matvec_sk_s8k(
+            s: *mut rsl_stream,
+            weights: *const u8,
+            x: *const f32,
+            out: *mut f32,
+            n_rows: c_int,
+            n_sb_per_row: c_int,
+        ) -> c_int;
+
+        // FWHT-128 transform for activation rotation before expert forward pass.
+        pub(super) fn rsl_sycl_fwht128(
+            s: *mut rsl_stream,
+            x: *const f32,
+            y: *mut f32,
+            n128: c_int,
+        ) -> c_int;
+
         pub(super) fn rsl_rmsnorm_usm(
             s: *mut rsl_stream,
             x_usm: *const u16,
@@ -3162,6 +3190,105 @@ mod imp {
             );
         }
         consume_error()
+    }
+
+    /// S_K quantized expert matvec (S4_K codec): fused decode+matvec for MoE experts.
+    /// Weights are S_K superblock-encoded (134 bytes per 256-weight superblock).
+    pub fn matvec_sk_s4k(
+        stream: &SyclStream,
+        weights: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_rows: u32,
+        n_sb_per_row: u32,
+    ) -> Result<()> {
+        if n_rows == 0 || n_sb_per_row == 0 {
+            return Err(SyclError::InvalidShape(format!(
+                "matvec_sk_s4k: zero dim (n_rows={n_rows}, n_sb_per_row={n_sb_per_row})"
+            )));
+        }
+        
+        // SAFETY: caller owns the USM pointers + ensures they outlive the call.
+        unsafe {
+            let rc = rsl_sycl_matvec_sk_s4k(
+                stream.raw,
+                weights,
+                x,
+                out,
+                n_rows as c_int,
+                n_sb_per_row as c_int,
+            );
+            
+            if rc == 0 {
+                Err(SyclError::KernelFailed)
+            } else {
+                consume_error()
+            }
+        }
+    }
+
+    /// S_K quantized expert matvec (S8_K codec): fused decode+matvec for MoE experts.
+    /// Weights are S_K superblock-encoded (262 bytes per 256-weight superblock).
+    pub fn matvec_sk_s8k(
+        stream: &SyclStream,
+        weights: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_rows: u32,
+        n_sb_per_row: u32,
+    ) -> Result<()> {
+        if n_rows == 0 || n_sb_per_row == 0 {
+            return Err(SyclError::InvalidShape(format!(
+                "matvec_sk_s8k: zero dim (n_rows={n_rows}, n_sb_per_row={n_sb_per_row})"
+            )));
+        }
+        
+        // SAFETY: caller owns the USM pointers + ensures they outlive the call.
+        unsafe {
+            let rc = rsl_sycl_matvec_sk_s8k(
+                stream.raw,
+                weights,
+                x,
+                out,
+                n_rows as c_int,
+                n_sb_per_row as c_int,
+            );
+            
+            if rc == 0 {
+                Err(SyclError::KernelFailed)
+            } else {
+                consume_error()
+            }
+        }
+    }
+
+    /// FWHT-128 transform: Fast Walsh-Hadamard Transform on activation vectors.
+    /// Input/output must be multiples of 128 elements.
+    pub fn fwht128(
+        stream: &SyclStream,
+        x: *const f32,
+        y: *mut f32,
+        n128: u32,
+    ) -> Result<()> {
+        if n128 == 0 {
+            return Err(SyclError::InvalidShape("fwht128: n128 must be > 0".to_string()));
+        }
+        
+        // SAFETY: caller owns the USM pointers + ensures they outlive the call.
+        unsafe {
+            let rc = rsl_sycl_fwht128(
+                stream.raw,
+                x,
+                y,
+                n128 as c_int,
+            );
+            
+            if rc == 0 {
+                Err(SyclError::KernelFailed)
+            } else {
+                consume_error()
+            }
+        }
     }
 
     pub fn matvec_ptq1_0_packed_f32_usm(
