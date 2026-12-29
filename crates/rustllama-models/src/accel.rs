@@ -14875,7 +14875,7 @@ pub fn sycl_prefill_w8a8_codes() -> u32 {
     static CODES: OnceLock<u32> = OnceLock::new();
     *CODES.get_or_init(
         || match std::env::var("RUSTLLAMA_SYCL_W8A8").ok().as_deref() {
-            Some("1") => BlockFmt::MASK,
+            Some("1") => BlockFmt::MASK as u32,
             Some("0") => 0,
             _ => {
                 let base =
@@ -14907,7 +14907,7 @@ pub fn sycl_decode_w8a8_codes() -> u32 {
     static CODES: OnceLock<u32> = OnceLock::new();
     *CODES.get_or_init(
         || match std::env::var("RUSTLLAMA_SYCL_W8A8_DECODE").ok().as_deref() {
-            Some("1") => BlockFmt::MASK,
+            Some("1") => BlockFmt::MASK as u32,
             Some("0") => 0,
             _ => BlockFmt::ALL.iter().fold(0, |m, f| {
                 if kernel_verdict(&format!("matvec:w8a8_sycl:{}", f.name())) {
