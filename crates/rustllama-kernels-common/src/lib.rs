@@ -313,6 +313,15 @@ impl BlockFmt {
             BlockFmt::Ma5 => "ma5",
             BlockFmt::Ma6 => "ma6",
             BlockFmt::Ma8 => "ma8",
+            // S_K quantized expert formats (Strata container)
+            BlockFmt::Sk1_5 => "sk1_5",
+            BlockFmt::Sk2_K => "sk2_k",
+            BlockFmt::Sk3_K => "sk3_k",
+            BlockFmt::Sk4_K => "sk4_k",
+            BlockFmt::Sk5_K => "sk5_k",
+            BlockFmt::Sk6_K => "sk6_k",
+            BlockFmt::Sk2_E8P => "sk2_e8p",
+            BlockFmt::Sk8_K => "sk8_k",
         }
     }
 }
