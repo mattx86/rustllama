@@ -1513,6 +1513,9 @@ impl Qwen4Model {
             dev::check_point(|| dev::ck_tag(li, "mix"), &x, n, d);
             if trl {
                 trace(&format!("layer {li} attn mix"), &last(&x, d));
+                // Trace injection weight magnitudes (diagnostic: echo behavior suggests inj near-zero).
+                let inj_rms = (inj.iter().map(|v| v * v).sum::<f32>() / inj.len().max(1) as f32).sqrt();
+                eprintln!("qwen4 trace: layer {li} attn inj rms={inj_rms:.4} n={}", inj.len());
             }
             let y = match (&l.mixer, &mut st.layers[li]) {
                 (Mixer::Dn(m), LayerState::Dn { conv, s }) => self.delta_net(m, conv, s, &x, n),
@@ -1532,6 +1535,11 @@ impl Qwen4Model {
             dev::check_point(|| dev::ck_tag(li, kind), &h, n, w);
             let (x, inj) = hc_mix(&l.ffn_hc, &h, n, d, hc, self.eps);
             dev::check_point(|| dev::ck_tag(li, "ffn mix"), &x, n, d);
+            if trl {
+                // Trace FFN injection weight magnitudes.
+                let inj_rms = (inj.iter().map(|v| v * v).sum::<f32>() / inj.len().max(1) as f32).sqrt();
+                eprintln!("qwen4 trace: layer {li} ffn inj rms={inj_rms:.4} n={}", inj.len());
+            }
             let y = hprof::tm("moe", || self.moe(li, &l.moe, &x, n));
             if trl {
                 trace(&format!("layer {li} moe out"), &last(&y, d));
