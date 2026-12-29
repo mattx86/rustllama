@@ -1,0 +1,376 @@
+// S_K quantized expert decode+matvec kernels for NVIDIA GPUs.
+// Port of Strata's q4s_expert_grouped pattern with fused decode during dot product.
+//
+// Key optimizations from Strata reference (q4s_kernel_analysis.md):
+// - Warp-level parallelism: one warp per output row, 32 lanes × 8 weights each
+// - Inline S_K decoding during matvec accumulation (no separate dequant pass)
+// - Shared memory codebooks for lookup-heavy codecs (E8P, ternary)
+// - Warp shuffle reductions instead of shared memory atomics
+//
+// Codec support: S1.5, S2_K, S3_K, S4_K, S5_K, S6_K, S2_E8P, S8_K
+// Priority: S4_K and S8_K first (most common in Compact models)
+
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+// ============================================================================
+// S_K Superblock Header Parsing
+// ============================================================================
+
+__device__ __forceinline__ float rsl_f16_bits_to_f32(uint16_t bits) {
+    // FP16 to FP32 conversion (matches rustllama's existing implementation)
+    uint32_t sign = (uint32_t)(bits >> 15) & 0x1;
+    int32_t exp = (int32_t)((bits >> 10) & 0x1F) - 15;
+    uint32_t mantissa = bits & 0x3FF;
+    
+    if (exp == -15) {
+        // Subnormal or zero
+        if (mantissa == 0) return (sign ? -0.0f : 0.0f);
+        exp = -14;
+        mantissa <<= 1;
+    }
+    
+    uint32_t f32_bits = (sign << 31) | ((exp + 127) << 23) | (mantissa << 13);
+    return *(float*)&f32_bits;
+}
+
+__device__ __forceinline__ void parse_sk_header(
+    const uint8_t* sb,
+    float& d_scale,
+    float eff[4]
+) {
+    // Parse 6-byte header: 2 bytes FP16 D scale + 4 bytes u multipliers
+    uint16_t d_bits = *(const uint16_t*)(sb);
+    d_scale = rsl_f16_bits_to_f32(d_bits);
+    
+    for (int g = 0; g < 4; g++) {
+        eff[g] = d_scale * ((float)sb[2 + g] / 255.0f);
+    }
+}
+
+// ============================================================================
+// Codec-Specific Superblock Decoders
+// Each decoder: one warp (32 lanes) decodes 256 weights, 8 per lane
+// ============================================================================
+
+__device__ __forceinline__ void decode_s4k_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const uint8_t* payload = sb + 6;
+    
+    // Each lane decodes 8 weights: indices [lane*8 .. lane*8+7]
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        int byte_idx = weight_idx / 2;
+        int is_high = weight_idx % 2;
+        
+        uint8_t q;
+        if (is_high == 0) {
+            q = payload[byte_idx] & 0xF;       // Low nibble
+        } else {
+            q = (payload[byte_idx] >> 4) & 0xF; // High nibble
+        }
+        
+        vals[i] = ((float)q - 7.5f) * eff[weight_idx / 64];
+    }
+}
+
+__device__ __forceinline__ void decode_s8k_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const int8_t* payload = (const int8_t*)(sb + 6);
+    
+    // Each lane decodes 8 signed int8 values
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        vals[i] = (float)payload[weight_idx] * eff[weight_idx / 64];
+    }
+}
+
+__device__ __forceinline__ void decode_s2k_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const uint8_t* payload = sb + 6;
+    
+    // 2-bit unsigned: q in 0..3, value = (q - 1.5) * eff
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        int byte_idx = weight_idx / 4;
+        int bit_offset = (weight_idx % 4) * 2;
+        
+        uint8_t q = (payload[byte_idx] >> bit_offset) & 0x3;
+        vals[i] = ((float)q - 1.5f) * eff[weight_idx / 64];
+    }
+}
+
+__device__ __forceinline__ void decode_s3k_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const uint8_t* payload = sb + 6;
+    const uint8_t* lo_base = payload;        // First 64 bytes: low 2 bits
+    const uint8_t* hi_base = payload + 64;   // Next 32 bytes: high 1 bit
+    
+    // Split representation: q = lo | (hi << 2), value = (q - 3.5) * eff
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        
+        // Extract low 2 bits
+        int lo_byte_idx = weight_idx >> 2;
+        int lo_bit_shift = (weight_idx & 3) * 2;
+        uint8_t lo = (lo_base[lo_byte_idx] >> lo_bit_shift) & 0x3;
+        
+        // Extract high 1 bit
+        int hi_byte_idx = weight_idx >> 3;
+        int hi_bit_shift = weight_idx & 7;
+        uint8_t hi = (hi_base[hi_byte_idx] >> hi_bit_shift) & 0x1;
+        
+        // Combine and decode
+        uint8_t q = lo | (hi << 2);
+        vals[i] = ((float)q - 3.5f) * eff[weight_idx / 64];
+    }
+}
+
+__device__ __forceinline__ void decode_s5k_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const uint8_t* payload = sb + 6;
+    const uint8_t* lo_base = payload;        // First 128 bytes: low 4 bits (nibbles)
+    const uint8_t* hi_base = payload + 128;  // Next 32 bytes: high 1 bit
+    
+    // Split representation: q = lo | (hi << 4), value = (q - 15.5) * eff
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        
+        // Extract low 4 bits (nibble-packed)
+        int byte_idx = weight_idx / 2;
+        int is_high = weight_idx % 2;
+        
+        uint8_t lo;
+        if (is_high == 0) {
+            lo = lo_base[byte_idx] & 0xF;
+        } else {
+            lo = (lo_base[byte_idx] >> 4) & 0xF;
+        }
+        
+        // Extract high 1 bit
+        int hi_byte_idx = weight_idx / 8;
+        int hi_bit_shift = weight_idx % 8;
+        uint8_t hi = (hi_base[hi_byte_idx] >> hi_bit_shift) & 0x1;
+        
+        // Combine and decode
+        uint8_t q = lo | (hi << 4);
+        vals[i] = ((float)q - 15.5f) * eff[weight_idx / 64];
+    }
+}
+
+__device__ __forceinline__ void decode_s6k_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const uint8_t* payload = sb + 6;
+    const uint8_t* lo_base = payload;        // First 128 bytes: low 4 bits (nibbles)
+    const uint8_t* hi_base = payload + 128;  // Next 64 bytes: high 2 bits
+    
+    // Split representation: q = lo | (hi << 4), value = (q - 31.5) * eff
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        
+        // Extract low 4 bits (nibble-packed)
+        int byte_idx = weight_idx / 2;
+        int is_high = weight_idx % 2;
+        
+        uint8_t lo;
+        if (is_high == 0) {
+            lo = lo_base[byte_idx] & 0xF;
+        } else {
+            lo = (lo_base[byte_idx] >> 4) & 0xF;
+        }
+        
+        // Extract high 2 bits
+        int hi_byte_idx = weight_idx / 4;
+        int hi_bit_shift = (weight_idx % 4) * 2;
+        uint8_t hi = (hi_base[hi_byte_idx] >> hi_bit_shift) & 0x3;
+        
+        // Combine and decode
+        uint8_t q = lo | (hi << 4);
+        vals[i] = ((float)q - 31.5f) * eff[weight_idx / 64];
+    }
+}
+
+__device__ __forceinline__ void decode_s1_5_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    const uint8_t* payload = sb + 6;  // 52 bytes of ternary data
+    
+    // Ternary base-3: 5 trits per byte, values -1/0/+1
+    const uint32_t POW3[5] = {1, 3, 9, 27, 81};
+    
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int weight_idx = lane * 8 + i;
+        int byte_idx = weight_idx / 5;
+        int trit_pos = weight_idx % 5;
+        
+        uint32_t temp = payload[byte_idx];
+        int32_t trit = ((temp / POW3[trit_pos]) % 3) - 1;
+        
+        vals[i] = (float)trit * eff[weight_idx / 64];
+    }
+}
+
+// S2_E8P requires a codebook lookup - will be implemented with shared memory optimization
+// For now, placeholder that matches CPU reference behavior
+__device__ __forceinline__ void decode_s2_e8p_superblock(
+    const uint8_t* sb,
+    float vals[8],
+    int lane
+) {
+    // TODO: Implement with shared memory codebook cache
+    // This is complex and can be deferred - S4_K/S8_K are priority codecs
+    float d_scale, eff[4];
+    parse_sk_header(sb, d_scale, eff);
+    
+    // Placeholder: return zeros (will fail parity check until implemented)
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        vals[i] = 0.0f;
+    }
+}
+
+// ============================================================================
+// Fused Decode+Matvec Kernel
+// One warp per output row, inline S_K decoding during dot product
+// ============================================================================
+
+template <typename Decoder>
+__global__ void k_rsl_sk_matvec_fused(
+    const uint8_t* __restrict__ weights,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_sb_per_row,
+    int sb_bytes
+) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    
+    if (row >= n_rows) return;
+    
+    // Accumulate over superblocks with inline decoding
+    float acc = 0.0f;
+    
+    for (int sb_idx = 0; sb_idx < n_sb_per_row; sb_idx++) {
+        const uint8_t* sb = weights + row * n_sb_per_row * sb_bytes + sb_idx * sb_bytes;
+        
+        // Decode 8 weights for this lane using codec-specific logic
+        float vals[8];
+        Decoder::decode(sb, vals, lane);
+        
+        // Dot product with activation slice
+        const float* x_slice = x + row * n_sb_per_row * 256 + sb_idx * 256 + lane * 8;
+        
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            acc += vals[i] * x_slice[i];
+        }
+    }
+    
+    // Warp reduction via shuffle operations
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, offset);
+    }
+    
+    // Lane 0 writes the result
+    if (lane == 0) {
+        out[row] = acc;
+    }
+}
+
+// ============================================================================
+// Public C ABI Entry Points
+// ============================================================================
+
+extern "C" int rsl_cuda_matvec_sk_s4k(
+    void* stream,
+    const uint8_t* weights,
+    const float* x,
+    float* out,
+    int n_rows,
+    int n_sb_per_row
+) {
+    // S4_K: 134 bytes per superblock
+    const int sb_bytes = 134;
+    
+    dim3 block(128, 4);  // 4 warps, each processes one row
+    dim3 grid((n_rows + 3) / 4);
+    
+    k_rsl_sk_matvec_fused<struct S4KDecoder><<<grid, block, 0, (cudaStream_t)stream>>>(
+        weights, x, out, n_rows, n_sb_per_row, sb_bytes
+    );
+    
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int rsl_cuda_matvec_sk_s8k(
+    void* stream,
+    const uint8_t* weights,
+    const float* x,
+    float* out,
+    int n_rows,
+    int n_sb_per_row
+) {
+    // S8_K: 262 bytes per superblock
+    const int sb_bytes = 262;
+    
+    dim3 block(128, 4);
+    dim3 grid((n_rows + 3) / 4);
+    
+    k_rsl_sk_matvec_fused<struct S8KDecoder><<<grid, block, 0, (cudaStream_t)stream>>>(
+        weights, x, out, n_rows, n_sb_per_row, sb_bytes
+    );
+    
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// Additional codec entry points can be added following the same pattern

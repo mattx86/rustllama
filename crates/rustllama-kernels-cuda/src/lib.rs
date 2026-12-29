@@ -165,6 +165,26 @@ extern "C" {
         d_model: c_int,
         d_ff: c_int,
     ) -> c_int;
+    // S_K quantized expert matvec (Strata format): fused decode+matvec for MoE experts.
+    // One entry per codec variant; identical signature pattern to Q4_K/Q8_0/Q6_K above.
+    fn rsl_cuda_matvec_sk_s4k(
+        stream: *mut c_void,
+        weights: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_rows: c_int,
+        n_sb_per_row: c_int,
+    ) -> c_int;
+    fn rsl_cuda_matvec_sk_s8k(
+        stream: *mut c_void,
+        weights: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_rows: c_int,
+        n_sb_per_row: c_int,
+    ) -> c_int;
+    // Additional S_K codec entry points (S1.5, S2_K, S3_K, S5_K, S6_K, S2_E8P)
+    // can be added following the same pattern as needed.
     fn rsl_cuda_memcpy_h2d(
         s: *mut RslCudaStreamRaw,
         dst_dev: *mut c_void,
@@ -3199,6 +3219,70 @@ pub fn matvec_f32(
             k_dim as c_int,
         )
     };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// S_K quantized expert matvec (S4_K codec): fused decode+matvec for MoE experts.
+/// Weights are S_K superblock-encoded (134 bytes per 256-weight superblock).
+pub fn matvec_sk_s4k(
+    stream: *mut c_void,
+    weights: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    n_rows: usize,
+    n_sb_per_row: usize,
+) -> Result<(), CudaError> {
+    assert_eq!(weights.len(), n_rows * n_sb_per_row * 134);
+    assert_eq!(x.len(), n_rows * n_sb_per_row * 256);
+    assert!(out.len() >= n_rows);
+    
+    let rc = unsafe {
+        rsl_cuda_matvec_sk_s4k(
+            stream,
+            weights.as_ptr(),
+            x.as_ptr(),
+            out.as_mut_ptr(),
+            n_rows as c_int,
+            n_sb_per_row as c_int,
+        )
+    };
+    
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(CudaError::Kernel(rc))
+    }
+}
+
+/// S_K quantized expert matvec (S8_K codec): fused decode+matvec for MoE experts.
+/// Weights are S_K superblock-encoded (262 bytes per 256-weight superblock).
+pub fn matvec_sk_s8k(
+    stream: *mut c_void,
+    weights: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    n_rows: usize,
+    n_sb_per_row: usize,
+) -> Result<(), CudaError> {
+    assert_eq!(weights.len(), n_rows * n_sb_per_row * 262);
+    assert_eq!(x.len(), n_rows * n_sb_per_row * 256);
+    assert!(out.len() >= n_rows);
+    
+    let rc = unsafe {
+        rsl_cuda_matvec_sk_s8k(
+            stream,
+            weights.as_ptr(),
+            x.as_ptr(),
+            out.as_mut_ptr(),
+            n_rows as c_int,
+            n_sb_per_row as c_int,
+        )
+    };
+    
     if rc == 0 {
         Ok(())
     } else {

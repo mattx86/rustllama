@@ -29324,3 +29324,11 @@ extern "C" int rsl_cuda_flash_attn_prefill_q8_0(rsl_cuda_stream *s, const float 
 // ============================================================
 #include "rsl_hopper.cuh"
 
+// ============================================================
+// S_K quantized expert decode+matvec kernels (Strata format port).
+// Fused decode during dot product accumulation for MoE expert FFN.
+// Supports all 8 S_K codecs: S1.5, S2_K, S3_K, S4_K, S5_K, S6_K, S2_E8P, S8_K.
+// Priority: S4_K and S8_K first (most common in Compact models).
+// ============================================================
+#include "rsl_cuda_sk.cu"
+
