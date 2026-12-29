@@ -3706,8 +3706,9 @@ static inline void fwht128_sycl(
     v3 = a1 - a3;
     
     // Stage 2: Sub-group butterfly using local memory (4 stages for 16 lanes)
-    // Use work-group local memory for cross-lane communication
-    sycl::local<float, 64> shared_mem; // 16 lanes * 4 values
+    // Allocate local memory for all 16 lanes' values
+    sycl::handler h = item.get_handler();
+    sycl::local_accessor<float, 1> shared_mem(sycl::range<1>(64), h); // 16 lanes * 4 values
     
     #pragma unroll
     for (int mask = 1; mask <= 8; mask <<= 1) {
@@ -3793,17 +3794,9 @@ void rsl_sk_matvec_fused(
             }
         }
         
-        // Sub-group reduction using local memory (portable across SYCL versions)
-        sycl::local<float, 16> reduce_mem;
-        for (int offset = 8; offset > 0; offset >>= 1) {
-            reduce_mem[lane] = acc;
-            item.barrier(sycl::access::fence_space::local_space);
-            
-            if (lane + offset < 16) {
-                acc += reduce_mem[lane + offset];
-            }
-            item.barrier(sycl::access::fence_space::local_space);
-        }
+        // Sub-group reduction using sycl::reduce_over_group (proper SYCL pattern)
+        const auto sg = item.get_sub_group();
+        acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
         
         // Lane 0 writes the result
         if (lane == 0) {
