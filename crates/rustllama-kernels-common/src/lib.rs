@@ -268,6 +268,9 @@ impl BlockFmt {
             BlockFmt::Ma5 => PackedKind::Ma5,
             BlockFmt::Ma6 => PackedKind::Ma6,
             BlockFmt::Ma8 => PackedKind::Ma8,
+            // S_K quantized expert formats (Strata container) - no direct PackedKind mapping
+            // These are handled specially in the Strata loader and GPU kernels
+            _ => PackedKind::Q4_K, // Fallback for now
         }
     }
 
