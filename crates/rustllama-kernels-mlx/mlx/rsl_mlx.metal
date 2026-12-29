@@ -5829,3 +5829,225 @@ kernel void rsl_mlx_delta_net_chunk_phase2_kernel(
         }
     }
 }
+
+// ============================================================================
+// S_K Superblock Decoders (Strata format) for Apple Metal GPUs
+// Adapted from CUDA implementation: SIMD-group = 32 lanes, each decodes 8 weights
+// ============================================================================
+
+// FP16 to FP32 conversion helper
+static inline float sk_f16_bits_to_f32(uint16_t bits) {
+    uint32_t sign = (uint32_t)(bits >> 15) & 0x1;
+    int32_t exp = (int32_t)((bits >> 10) & 0x1F) - 15;
+    uint32_t mantissa = bits & 0x3FF;
+    
+    if (exp == -15) {
+        // Subnormal or zero
+        if (mantissa == 0) return (sign ? -0.0f : 0.0f);
+        exp = -14;
+        mantissa <<= 1;
+    }
+    
+    uint32_t f32_bits = (sign << 31) | ((exp + 127) << 23) | (mantissa << 13);
+    return *reinterpret_cast<float*>(&f32_bits);
+}
+
+// Parse S_K superblock header: 2 bytes FP16 D scale + 4 bytes u multipliers
+static inline void sk_parse_header(
+    device const uint8_t* sb,
+    float& d_scale,
+    float eff[4]
+) {
+    uint16_t d_bits = *reinterpret_cast<const uint16_t*>(sb);
+    d_scale = sk_f16_bits_to_f32(d_bits);
+    
+    for (int g = 0; g < 4; g++) {
+        eff[g] = d_scale * ((float)sb[2 + g] / 255.0f);
+    }
+}
+
+// S4_K fused decode+matvec: 134 bytes per superblock, nibble-packed 4-bit codes
+// One SIMD-group per output row, inline decoding during dot product accumulation
+kernel void rsl_mlx_matvec_sk_s4k_kernel(
+    device const uchar *w   [[buffer(0)]],
+    device const float *x   [[buffer(1)]],
+    device       float *out [[buffer(2)]],
+    constant int &n_rows    [[buffer(3)]],
+    constant int &n_sb_per_row [[buffer(4)]],
+    uint2 tgpos             [[threadgroup_position_in_grid]],
+    uint2 lane_v            [[thread_position_in_threadgroup]],
+    uint2 lane_count_v      [[threads_per_threadgroup]])
+{
+    const uint lane = lane_v.x;
+    const int row = (int)tgpos.x;
+    
+    if (row >= n_rows) return;
+    
+    float acc = 0.0f;
+    
+    // Accumulate over superblocks with inline decoding
+    for (int sb_idx = 0; sb_idx < n_sb_per_row; sb_idx++) {
+        device const uchar* sb = w + (ulong)row * n_sb_per_row * 134ul + (ulong)sb_idx * 134ul;
+        
+        float d_scale, eff[4];
+        sk_parse_header(sb, d_scale, eff);
+        
+        device const uchar* payload = sb + 6;
+        
+        // Each lane decodes 8 consecutive weights (SIMD-group = 32 lanes)
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int weight_idx = lane * 8 + i;
+            int byte_idx = weight_idx / 2;
+            int is_high = weight_idx % 2;
+            
+            uint8_t q;
+            if (is_high == 0) {
+                q = payload[byte_idx] & 0xF;       // Low nibble
+            } else {
+                q = (payload[byte_idx] >> 4) & 0xF; // High nibble
+            }
+            
+            float val = ((float)q - 7.5f) * eff[weight_idx / 64];
+            const float* x_slice = x + (ulong)row * n_sb_per_row * 256 + (ulong)sb_idx * 256 + lane * 8;
+            acc += val * x_slice[i];
+        }
+    }
+    
+    // SIMD-group reduction via simd_sum
+    acc = simd_sum(acc);
+    if (lane == 0) out[row] = acc;
+}
+
+// S8_K fused decode+matvec: 262 bytes per superblock, direct int8 codes
+kernel void rsl_mlx_matvec_sk_s8k_kernel(
+    device const uchar *w   [[buffer(0)]],
+    device const float *x   [[buffer(1)]],
+    device       float *out [[buffer(2)]],
+    constant int &n_rows    [[buffer(3)]],
+    constant int &n_sb_per_row [[buffer(4)]],
+    uint2 tgpos             [[threadgroup_position_in_grid]],
+    uint2 lane_v            [[thread_position_in_threadgroup]],
+    uint2 lane_count_v      [[threads_per_threadgroup]])
+{
+    const uint lane = lane_v.x;
+    const int row = (int)tgpos.x;
+    
+    if (row >= n_rows) return;
+    
+    float acc = 0.0f;
+    
+    // Accumulate over superblocks with inline decoding
+    for (int sb_idx = 0; sb_idx < n_sb_per_row; sb_idx++) {
+        device const uchar* sb = w + (ulong)row * n_sb_per_row * 262ul + (ulong)sb_idx * 262ul;
+        
+        float d_scale, eff[4];
+        sk_parse_header(sb, d_scale, eff);
+        
+        device const char* payload = reinterpret_cast<const char*>(sb + 6);
+        
+        // Each lane decodes 8 consecutive signed int8 values
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int weight_idx = lane * 8 + i;
+            float val = (float)payload[weight_idx] * eff[weight_idx / 64];
+            const float* x_slice = x + (ulong)row * n_sb_per_row * 256 + (ulong)sb_idx * 256 + lane * 8;
+            acc += val * x_slice[i];
+        }
+    }
+    
+    // SIMD-group reduction via simd_sum
+    acc = simd_sum(acc);
+    if (lane == 0) out[row] = acc;
+}
+
+// FWHT-128 transform using SIMD-group operations
+// Note: Metal doesn't have direct shuffle ops, use threadgroup shared memory
+kernel void rsl_mlx_fwht128_kernel(
+    device const float *x   [[buffer(0)]],
+    device       float *y   [[buffer(1)]],
+    constant int &n128      [[buffer(2)]],
+    uint gid                [[thread_position_in_grid]]
+) {
+    const int blk = (int)(gid / 32);
+    const int lane = (int)(gid % 32);
+    
+    if (blk >= n128) return;
+    
+    const size_t off = static_cast<size_t>(blk) * 128 + static_cast<size_t>(lane) * 4;
+    
+    // Load 4 floats per lane
+    float v0 = x[off + 0];
+    float v1 = x[off + 1];
+    float v2 = x[off + 2];
+    float v3 = x[off + 3];
+    
+    const float kNorm128 = 0.08838834764831845f; // 1/sqrt(128)
+    
+    // Stage 1: Local butterfly (4 elements per lane)
+    const float a0 = v0 + v1;
+    const float a1 = v0 - v1;
+    const float a2 = v2 + v3;
+    const float a3 = v2 - v3;
+    v0 = a0 + a2;
+    v1 = a1 + a3;
+    v2 = a0 - a2;
+    v3 = a1 - a3;
+    
+    // Stage 2: SIMD-group butterfly (5 stages for 128 elements with 32 lanes)
+    // Use threadgroup shared memory for cross-lane communication
+    threadgroup float shared[32];
+    
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool upper = (lane & mask) != 0;
+        
+        // v0 butterfly
+        shared[lane] = v0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float p0 = shared[lane ^ mask];
+        v0 = upper ? (p0 - v0) : (v0 + p0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        
+        // v1 butterfly
+        shared[lane] = v1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float p1 = shared[lane ^ mask];
+        v1 = upper ? (p1 - v1) : (v1 + p1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        
+        // v2 butterfly
+        shared[lane] = v2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float p2 = shared[lane ^ mask];
+        v2 = upper ? (p2 - v2) : (v2 + p2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        
+        // v3 butterfly
+        shared[lane] = v3;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float p3 = shared[lane ^ mask];
+        v3 = upper ? (p3 - v3) : (v3 + p3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    
+    // Normalize: multiply by kNorm128
+    v0 *= kNorm128;
+    v1 *= kNorm128;
+    v2 *= kNorm128;
+    v3 *= kNorm128;
+    
+    // Store results
+    y[off + 0] = v0;
+    y[off + 1] = v1;
+    y[off + 2] = v2;
+    y[off + 3] = v3;
+}
+
+// Additional S_K codec kernels can be added following the same pattern:
+// - rsl_mlx_matvec_sk_s1_5_kernel (ternary base-3, 58 bytes/sb)
+// - rsl_mlx_matvec_sk_s2_k_kernel (2-bit unsigned, 70 bytes/sb)
+// - rsl_mlx_matvec_sk_s3_k_kernel (3-bit split, 102 bytes/sb)
+// - rsl_mlx_matvec_sk_s5_k_kernel (5-bit split, 166 bytes/sb)
+// - rsl_mlx_matvec_sk_s6_k_kernel (6-bit split, 198 bytes/sb)
+// - rsl_mlx_matvec_sk_s2_e8p_kernel (codebook lookup, 70 bytes/sb)

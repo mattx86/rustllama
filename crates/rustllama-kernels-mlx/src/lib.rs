@@ -292,6 +292,35 @@ extern "C" {
         k: c_int,
         n: c_int,
     ) -> c_int;
+
+    // S_K quantized expert matvec kernels (Strata format) for Apple Metal GPUs.
+    // Fused decode+matvec with inline superblock decoding during dot product.
+    fn rsl_mlx_matvec_sk_s4k(
+        s: *mut RslMlxStreamRaw,
+        weights: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_rows: c_int,
+        n_sb_per_row: c_int,
+    ) -> c_int;
+
+    fn rsl_mlx_matvec_sk_s8k(
+        s: *mut RslMlxStreamRaw,
+        weights: *const u8,
+        x: *const f32,
+        out: *mut f32,
+        n_rows: c_int,
+        n_sb_per_row: c_int,
+    ) -> c_int;
+
+    // FWHT-128 transform for activation rotation before expert forward pass.
+    fn rsl_mlx_fwht128(
+        s: *mut RslMlxStreamRaw,
+        x: *const f32,
+        y: *mut f32,
+        n128: c_int,
+    ) -> c_int;
+
     fn rsl_mlx_matvec_q4_0_packed_f32(
         s: *mut RslMlxStreamRaw,
         w: *const c_void,
@@ -6680,3 +6709,108 @@ impl MlxMatvecCache {
 // touched by one thread at a time (the accel layer holds it behind a
 // mutex). The raw device pointers never alias host memory unsafely.
 unsafe impl Send for MlxMatvecCache {}
+
+// ============================================================================
+// S_K Quantized Expert Kernels (Strata format) for Apple Metal GPUs
+// Safe Rust wrappers with input validation and error handling
+// ============================================================================
+
+impl MlxMatvecCache {
+    /// S_K quantized expert matvec (S4_K codec): fused decode+matvec for MoE experts.
+    /// Weights are S_K superblock-encoded (134 bytes per 256-weight superblock).
+    pub fn matvec_sk_s4k(
+        &mut self,
+        weights: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        n_rows: usize,
+        n_sb_per_row: usize,
+    ) -> bool {
+        if n_rows == 0 || n_sb_per_row == 0 {
+            return false;
+        }
+        
+        // Validate buffer sizes
+        let expected_w = n_rows * n_sb_per_row * 134;
+        let expected_x = n_rows * n_sb_per_row * 256;
+        if weights.len() != expected_w || x.len() != expected_x || out.len() < n_rows {
+            return false;
+        }
+        
+        // SAFETY: caller owns the buffers + ensures they outlive the call.
+        let rc = unsafe {
+            rsl_mlx_matvec_sk_s4k(
+                self.stream.raw,
+                weights.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                n_rows as c_int,
+                n_sb_per_row as c_int,
+            )
+        };
+        
+        rc != 0
+    }
+
+    /// S_K quantized expert matvec (S8_K codec): fused decode+matvec for MoE experts.
+    /// Weights are S_K superblock-encoded (262 bytes per 256-weight superblock).
+    pub fn matvec_sk_s8k(
+        &mut self,
+        weights: &[u8],
+        x: &[f32],
+        out: &mut [f32],
+        n_rows: usize,
+        n_sb_per_row: usize,
+    ) -> bool {
+        if n_rows == 0 || n_sb_per_row == 0 {
+            return false;
+        }
+        
+        // Validate buffer sizes
+        let expected_w = n_rows * n_sb_per_row * 262;
+        let expected_x = n_rows * n_sb_per_row * 256;
+        if weights.len() != expected_w || x.len() != expected_x || out.len() < n_rows {
+            return false;
+        }
+        
+        // SAFETY: caller owns the buffers + ensures they outlive the call.
+        let rc = unsafe {
+            rsl_mlx_matvec_sk_s8k(
+                self.stream.raw,
+                weights.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                n_rows as c_int,
+                n_sb_per_row as c_int,
+            )
+        };
+        
+        rc != 0
+    }
+
+    /// FWHT-128 transform: Fast Walsh-Hadamard Transform on activation vectors.
+    /// Input/output must be multiples of 128 elements.
+    pub fn fwht128(
+        &mut self,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> bool {
+        if x.len() % 128 != 0 || y.len() != x.len() {
+            return false;
+        }
+        
+        let n128 = x.len() / 128;
+        
+        // SAFETY: caller owns the buffers + ensures they outlive the call.
+        let rc = unsafe {
+            rsl_mlx_fwht128(
+                self.stream.raw,
+                x.as_ptr(),
+                y.as_mut_ptr(),
+                n128 as c_int,
+            )
+        };
+        
+        rc != 0
+    }
+}
