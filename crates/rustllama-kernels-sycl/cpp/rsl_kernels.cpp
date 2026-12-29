@@ -3716,7 +3716,7 @@ static inline void fwht128_sycl(
         shared_mem[lane * 4 + 1] = v1;
         shared_mem[lane * 4 + 2] = v2;
         shared_mem[lane * 4 + 3] = v3;
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
         
         // Read from peer lane and butterfly
         int peer_lane = lane ^ mask;
@@ -3724,7 +3724,7 @@ static inline void fwht128_sycl(
         float p1 = shared_mem[peer_lane * 4 + 1];
         float p2 = shared_mem[peer_lane * 4 + 2];
         float p3 = shared_mem[peer_lane * 4 + 3];
-        item.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item.get_group());
         
         // Apply butterfly operation
         v0 = upper ? (p0 - v0) : (v0 + p0);
@@ -10623,7 +10623,7 @@ static inline sycl::event rsl_add_f32_nowait(
 // sub-group matvec (`_mmvq`) or GEMM dequant (`_deq`); false for an unknown code.
 template <typename T> struct RslTag { using type = T; };
 // Every code's bit: the code masks the FFIs carry (BlockFmt::MASK on the Rust side).
-constexpr unsigned RSL_FMT_MASK = (1u << RSL_FMT_COUNT) - 1u;
+constexpr uint64_t RSL_FMT_MASK = (1ull << RSL_FMT_COUNT) - 1ull;
 template <typename Fn>
 static inline bool rsl_block_kind_mmvq(int kind, Fn&& f) {
     switch (kind) {
@@ -12050,7 +12050,7 @@ int rsl_decode_attn_block_usm(
     // Bits 8 + c (flags is 64 bits wide: 28 codes reach bit 35): the block codes whose
     // matvecs run on int8 activations (W8A8, `rsl_block_mv_nowait`): each input is
     // quantized once into records in the slab.
-    const unsigned w8m = static_cast<unsigned>(flags >> 8) & RSL_FMT_MASK;
+    const uint64_t w8m = static_cast<uint64_t>(flags >> 8) & RSL_FMT_MASK;
     const auto w8 = [w8m](int k) { return k >= 0 && k < RSL_FMT_COUNT && ((w8m >> k) & 1u) != 0; };
     // Everything that could decline is checked BEFORE anything is staged or
     // submitted: with the residual chained in the slab, a block that gave up halfway
@@ -12539,7 +12539,7 @@ int rsl_prefill_block_usm(
     const size_t off_bv = off_bk + d_kv;
     // W8A8 (flags bits 8 + c, one a weight code c): one GEMM input quantized at a time —
     // int8 codes (N·K_max bytes, in float slots), per-32 scales and scaled sums.
-    const unsigned w8_codes = static_cast<unsigned>(flags >> 8) & RSL_FMT_MASK;
+    const uint64_t w8_codes = static_cast<uint64_t>(flags >> 8) & RSL_FMT_MASK;
     const bool w8a8 = w8_codes != 0;
     const int k_max_i = d_ff > d_q ? (d_ff > d_model ? d_ff : d_model) : (d_q > d_model ? d_q : d_model);
     const size_t k_max = static_cast<size_t>(k_max_i);
@@ -12783,7 +12783,7 @@ int rsl_moe_prefill_usm(rsl_stream* s, int n_tok, int d_model, int top_k,
         q.wait();
         s->mp_inflight = false;
     }
-    const unsigned w8_codes = static_cast<unsigned>(flags >> 8) & RSL_FMT_MASK;
+    const uint64_t w8_codes = static_cast<uint64_t>(flags >> 8) & RSL_FMT_MASK;
     const auto w8_on = [&](int kind) {
         return ((w8_codes >> kind) & 1u) != 0 && rsl_block_kind_w8(kind, [](auto, auto) {});
     };
