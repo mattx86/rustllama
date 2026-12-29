@@ -5080,7 +5080,7 @@ pub unsafe fn decode_attn_block_usm_raw(
         (chain.hidden_resident as i64)
             | ((chain.defer as i64) << 1)
             | ((extras.rope_interleaved as i64) << 2)
-            | (((extras.w8a8_codes & BlockFmt::MASK) as i64) << 8),
+            | (((extras.w8a8_codes as u64 & BlockFmt::MASK) as i64) << 8),
         extras
             .gen_ext()
             .as_ref()
@@ -5344,7 +5344,7 @@ pub unsafe fn prefill_block_usm_raw(
             | ((host_f16 as i64) << 2)
             | (((w.d_ff == 0) as i64) << 3)
             | ((extras.rope_interleaved as i64) << 4)
-            | (((w8a8_codes & BlockFmt::MASK) as i64) << 8),
+            | (((w8a8_codes as u64 & BlockFmt::MASK) as i64) << 8),
         gen.as_ref()
             .map_or(std::ptr::null(), |g| g as *const RslGenExt),
     );
@@ -5700,7 +5700,7 @@ pub unsafe fn moe_prefill_usm(
         shared
             .and_then(|s| s.scale)
             .map_or(std::ptr::null(), |v| v.as_ptr()),
-        ((w8a8_codes & BlockFmt::MASK) as i64) << 8,
+        ((w8a8_codes as u64 & BlockFmt::MASK) as i64) << 8,
     );
     imp::consume_error()?;
     Ok(ok == 1)
