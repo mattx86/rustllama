@@ -799,41 +799,92 @@ fn decode_sk_row(raw: &[u8], codec: SkCodec, out: &mut [f32]) {
             },
             SkCodec::S5_K => {
                 // 5-bit symmetric half-integer: q in 0..31, value = (q - 15.5) * eff
+                // Split representation: Low 4 bits + High 1 bit
+                // Low plane: pl_lo[0..127] (bytes 6..133) - 4-bit nibbles
+                // High plane: pl_hi[0..31] (bytes 134..165) - 1-bit flags
+                
+                let lo_base = &payload[..128];  // First 128 bytes: low 4 bits
+                let hi_base = &payload[128..160]; // Next 32 bytes: high 1 bit
+                
                 for i in 0..256 {
-                    let bit_pos = i * 5;
-                    let byte_idx = bit_pos / 8;
-                    let bit_offset = bit_pos % 8;
+                    // Extract low 4 bits (nibble-packed)
+                    let byte_idx = i / 2;
+                    let is_high = i % 2;
                     
-                    let q = if bit_offset <= 3 {
-                        (payload[byte_idx] >> bit_offset) & 0x1F
+                    let lo = if is_high == 0 {
+                        lo_base[byte_idx] & 0xF
                     } else {
-                        ((payload[byte_idx] >> bit_offset) | (payload.get(byte_idx + 1).copied().unwrap_or(0) << (8 - bit_offset))) & 0x1F
+                        (lo_base[byte_idx] >> 4) & 0xF
                     };
                     
-                    out[sb_idx * 256 + i] = (q as f32 - 15.5) * eff[i / 64];
+                    // Extract high 1 bit
+                    let hi_byte_idx = i / 8;
+                    let hi_bit_shift = i % 8;
+                    let hi = (hi_base[hi_byte_idx] >> hi_bit_shift) & 0x1;
+                    
+                    // Combine: q = lo | (hi << 4), then subtract half (15.5)
+                    let q = (lo | (hi << 4)) as f32 - 15.5;
+                    
+                    out[sb_idx * 256 + i] = q * eff[i / 64];
                 }
             },
             SkCodec::S6_K => {
                 // 6-bit symmetric half-integer: q in 0..63, value = (q - 31.5) * eff
+                // Split representation: Low 4 bits + High 2 bits
+                // Low plane: pl_lo[0..127] (bytes 6..133) - 4-bit nibbles  
+                // High plane: pl_hi[0..63] (bytes 134..197) - 2-bit pairs
+                
+                let lo_base = &payload[..128];  // First 128 bytes: low 4 bits
+                let hi_base = &payload[128..192]; // Next 64 bytes: high 2 bits
+                
                 for i in 0..256 {
-                    let bit_pos = i * 6;
-                    let byte_idx = bit_pos / 8;
-                    let bit_offset = bit_pos % 8;
+                    // Extract low 4 bits (nibble-packed)
+                    let byte_idx = i / 2;
+                    let is_high = i % 2;
                     
-                    let q = if bit_offset <= 2 {
-                        (payload[byte_idx] >> bit_offset) & 0x3F
+                    let lo = if is_high == 0 {
+                        lo_base[byte_idx] & 0xF
                     } else {
-                        ((payload[byte_idx] >> bit_offset) | (payload.get(byte_idx + 1).copied().unwrap_or(0) << (8 - bit_offset))) & 0x3F
+                        (lo_base[byte_idx] >> 4) & 0xF
                     };
                     
-                    out[sb_idx * 256 + i] = (q as f32 - 31.5) * eff[i / 64];
+                    // Extract high 2 bits
+                    let hi_byte_idx = i / 4;
+                    let hi_bit_shift = (i % 4) * 2;
+                    let hi = (hi_base[hi_byte_idx] >> hi_bit_shift) & 0x3;
+                    
+                    // Combine: q = lo | (hi << 4), then subtract half (31.5)
+                    let q = (lo | (hi << 4)) as f32 - 31.5;
+                    
+                    out[sb_idx * 256 + i] = q * eff[i / 64];
                 }
             },
-            SkCodec::S1_5 | SkCodec::S1_25 => {
-                // These require special tables (ternary / lattice) - placeholder for now
-                // Will be implemented after subagent analysis completes
-                out[sb_idx * 256..(sb_idx + 1) * 256].iter_mut().for_each(|v| *v = 0.0);
+            SkCodec::S1_5 => {
+                // Ternary base-3: 5 trits per byte, values -1/0/+1
+                // Payload: 52 bytes (bytes 6..57), encodes 260 trits (only 256 used)
+                
+                let pl = &payload[..52]; // 52 bytes of ternary data
+                
+                // Precompute powers of 3 for trit extraction
+                const POW3: [u32; 5] = [1, 3, 9, 27, 81];
+                
+                for i in 0..256 {
+                    let byte_idx = i / 5;
+                    let trit_pos = i % 5;
+                    
+                    // Extract trit: (byte / 3^pos) % 3 - 1
+                    let temp = pl[byte_idx] as u32;
+                    let trit = ((temp / POW3[trit_pos]) % 3) as i32 - 1;
+                    
+                    out[sb_idx * 256 + i] = trit as f32 * eff[i / 64];
+                }
             },
+            SkCodec::S1_25 => {
+                // S1.25 lattice codec - placeholder for now (not used in Compact models)
+                out[sb_idx * 256..(sb_idx + 1) * 256]
+                    .iter_mut()
+                    .for_each(|v| *v = 0.0);
+            }
         }
     }
 }
