@@ -3685,7 +3685,7 @@ struct RslSkDecoderS8K {
 
 // ============================================================================
 // FWHT-128 Transform for Intel Sub-groups
-// Uses sycl::group_shuffle instead of CUDA's __shfl_xor_sync
+// Uses local memory for cross-lane communication (portable across SYCL versions)
 // ============================================================================
 
 static inline void fwht128_sycl(
@@ -3705,17 +3705,30 @@ static inline void fwht128_sycl(
     v2 = a0 - a2;
     v3 = a1 - a3;
     
-    // Stage 2: Sub-group butterfly (4 stages for 128 elements with 16 lanes)
-    const auto sg = item.get_sub_group();
+    // Stage 2: Sub-group butterfly using local memory (4 stages for 16 lanes)
+    // Use work-group local memory for cross-lane communication
+    sycl::local<float, 64> shared_mem; // 16 lanes * 4 values
+    
     #pragma unroll
     for (int mask = 1; mask <= 8; mask <<= 1) {
         const bool upper = (lane & mask) != 0;
         
-        float p0 = sycl::group_shuffle(sg, v0, mask);
-        float p1 = sycl::group_shuffle(sg, v1, mask);
-        float p2 = sycl::group_shuffle(sg, v2, mask);
-        float p3 = sycl::group_shuffle(sg, v3, mask);
+        // Write all 4 values to local memory
+        shared_mem[lane * 4 + 0] = v0;
+        shared_mem[lane * 4 + 1] = v1;
+        shared_mem[lane * 4 + 2] = v2;
+        shared_mem[lane * 4 + 3] = v3;
+        item.barrier(sycl::access::fence_space::local_space);
         
+        // Read from peer lane and butterfly
+        int peer_lane = lane ^ mask;
+        float p0 = shared_mem[peer_lane * 4 + 0];
+        float p1 = shared_mem[peer_lane * 4 + 1];
+        float p2 = shared_mem[peer_lane * 4 + 2];
+        float p3 = shared_mem[peer_lane * 4 + 3];
+        item.barrier(sycl::access::fence_space::local_space);
+        
+        // Apply butterfly operation
         v0 = upper ? (p0 - v0) : (v0 + p0);
         v1 = upper ? (p1 - v1) : (v1 + p1);
         v2 = upper ? (p2 - v2) : (v2 + p2);
@@ -3780,9 +3793,16 @@ void rsl_sk_matvec_fused(
             }
         }
         
-        // Sub-group reduction via shuffle
+        // Sub-group reduction using local memory (portable across SYCL versions)
+        sycl::local<float, 16> reduce_mem;
         for (int offset = 8; offset > 0; offset >>= 1) {
-            acc += sycl::group_shuffle(item.get_sub_group(), acc, offset);
+            reduce_mem[lane] = acc;
+            item.barrier(sycl::access::fence_space::local_space);
+            
+            if (lane + offset < 16) {
+                acc += reduce_mem[lane + offset];
+            }
+            item.barrier(sycl::access::fence_space::local_space);
         }
         
         // Lane 0 writes the result

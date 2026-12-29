@@ -17,22 +17,7 @@
 // S_K Superblock Header Parsing
 // ============================================================================
 
-__device__ __forceinline__ float rsl_f16_bits_to_f32(uint16_t bits) {
-    // FP16 to FP32 conversion (matches rustllama's existing implementation)
-    uint32_t sign = (uint32_t)(bits >> 15) & 0x1;
-    int32_t exp = (int32_t)((bits >> 10) & 0x1F) - 15;
-    uint32_t mantissa = bits & 0x3FF;
-    
-    if (exp == -15) {
-        // Subnormal or zero
-        if (mantissa == 0) return (sign ? -0.0f : 0.0f);
-        exp = -14;
-        mantissa <<= 1;
-    }
-    
-    uint32_t f32_bits = (sign << 31) | ((exp + 127) << 23) | (mantissa << 13);
-    return *(float*)&f32_bits;
-}
+// Note: rsl_f16_bits_to_f32 is already defined in rsl_cuda.cu (included before this file)
 
 __device__ __forceinline__ void parse_sk_header(
     const uint8_t* sb,
