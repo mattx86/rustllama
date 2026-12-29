@@ -1752,6 +1752,12 @@ impl Qwen4Model {
     /// query at `p` has `(p + 1) / ratio` complete groups behind it, and sees all of them
     /// (dense causal attention) while that is at most its budget. `n` where no row is.
     fn sparse_from(&self, pos0: usize, n: usize) -> usize {
+        // RUSTLLAMA_QWEN4_FORCE_DENSE=1 forces all rows to use dense causal attention
+        // (bypasses the sparse indexer entirely). Diagnostic: isolates an indexer/sparse bug.
+        let force_dense = std::env::var("RUSTLLAMA_QWEN4_FORCE_DENSE").map_or(false, |v| v == "1");
+        if force_dense {
+            return n;
+        }
         ((self.ix_groups + 1) * self.ix_ratio - 1)
             .saturating_sub(pos0)
             .min(n)
