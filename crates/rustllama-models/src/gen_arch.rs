@@ -1347,6 +1347,7 @@ impl GenModel {
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) {
+        eprintln!("[DEBUG-FORWARD-TOKENS] Called with {} ids", ids.len());
         if ids.is_empty() {
             return;
         }
