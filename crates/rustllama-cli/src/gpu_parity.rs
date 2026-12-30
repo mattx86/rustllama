@@ -1666,11 +1666,11 @@ fn cpu_fwht128_reference(x: &[f32], y: &mut [f32]) {
 
 fn f16_to_f32(bits: u16) -> f32 {
     // FP16 to FP32 conversion
-    let sign = (bits >> 15) & 0x1;
-    let exp = ((bits >> 10) & 0x1F) as i32 - 15;
-    let mantissa = bits & 0x3FF;
+    let sign = ((bits >> 15) & 0x1) as u32;
+    let exp = (((bits >> 10) & 0x1F) as i32 - 15) as u32;
+    let mantissa = (bits & 0x3FF) as u32;
     
-    if exp == -15 {
+    if exp == 0 {
         // Subnormal or zero
         if mantissa == 0 {
             return if sign != 0 { -0.0 } else { 0.0 };
@@ -1684,11 +1684,11 @@ fn f16_to_f32(bits: u16) -> f32 {
         }
         m &= 0x3FF;
         
-        let f32_bits = (sign << 31) | ((e + 127) << 23) | (m << 13);
+        let f32_bits = (sign << 31) | (((e + 127) as u32) << 23) | (m << 13);
         return f32::from_bits(f32_bits);
     }
     
-    let f32_bits = (sign << 31) | ((exp + 127) << 23) | (mantissa << 13);
+    let f32_bits = (sign << 31) | (exp << 23) | (mantissa << 13);
     f32::from_bits(f32_bits)
 }
 
