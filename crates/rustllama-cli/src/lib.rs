@@ -14572,18 +14572,13 @@ fn bench(
             last_generated = generated;
         } else {
             // Classic synchronous path
-            eprintln!("[DEBUG] About to call generate_token_ids with {} prompt tokens, decoding {} tokens", 
-                prompt_ids.len(), decode_tokens);
             last_generated = cpu
                 .generate_token_ids(&prompt_ids, decode_tokens, &sampling)
                 .map_err(|e| anyhow::anyhow!("generate failed: {e}"))?;
-            eprintln!("[DEBUG] generate_token_ids returned {} tokens", last_generated.len());
         }
         
         let wall = t.elapsed().as_secs_f64() * 1000.0;
         let stats = cpu.last_request_stats();
-        eprintln!("[DEBUG] Stats: prefill_ms={} decode_ms={} decode_forwards={}", 
-            stats.prefill_ms, stats.decode_ms, stats.decode_forwards());
         let pf_ms = stats.prefill_ms;
         let dc_ms = stats.decode_ms;
         let tok_s = if dc_ms > 0.0 {

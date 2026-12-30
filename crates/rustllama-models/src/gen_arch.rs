@@ -1347,7 +1347,6 @@ impl GenModel {
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) {
-        eprintln!("[DEBUG-FORWARD-TOKENS] Called with {} ids", ids.len());
         if ids.is_empty() {
             return;
         }
@@ -1367,17 +1366,14 @@ impl GenModel {
 
     /// [`Self::forward_tokens`] on the host path.
     fn forward_host(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) {
-        eprintln!("[DEBUG-HOST-FWD] Running host forward on {} tokens", ids.len());
         let prev = crate::accel::n_gpu_layers();
         crate::accel::set_n_gpu_layers(self.gpu_layers);
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
             let last = ci + 1 == n_chunks;
-            eprintln!("[DEBUG-HOST-FWD] Chunk {}: running run_rows()", ci);
             self.run_rows(chunk, st, last.then_some(&mut *logits));
         }
         crate::accel::set_n_gpu_layers(prev);
-        eprintln!("[DEBUG-HOST-FWD] Host forward complete");
     }
 
     fn run_rows(&self, ids: &[i32], st: &mut GenState, mut logits: Option<&mut [f32]>) {

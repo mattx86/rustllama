@@ -356,14 +356,10 @@ impl GenModel {
     /// part-way, the K/V of every position done is moved to the host stores first, and
     /// the count done returned.
     pub(super) fn forward_dev(&self, ids: &[i32], st: &mut GenState, logits: &mut [f32]) -> usize {
-        eprintln!("[DEBUG-DEV-FWD] Checking if device forward applies...");
         if (st.dev.is_none() && st.len > 0) || matches!(self.dev.get(), Some(None)) {
-            eprintln!("[DEBUG-DEV-FWD] Device state invalid, returning 0");
             return 0;
         }
         if super::trace_on() || super::mm_check().is_some() || !accel::cuda_active() {
-            eprintln!("[DEBUG-DEV-FWD] trace/mm_check/cuda_active check failed: trace={} mm_check={} cuda_active={}", 
-                super::trace_on(), super::mm_check().is_some(), accel::cuda_active());
             return 0;
         }
         let Some(mut seq) = accel::cuda_seq() else {

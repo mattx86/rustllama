@@ -1449,28 +1449,24 @@ impl Qwen4Model {
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut Qwen4State, logits: &mut [f32]) {
-        eprintln!("[DEBUG-QWEN4-FWD] Called with {} ids", ids.len());
         if ids.is_empty() {
             return;
         }
         let prev = crate::accel::n_gpu_layers();
-        
-        // RUSTLLAMA_QWEN4_FORCE_HOST=1 diagnostic flag (device integration pending)
-        let force_host = std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1");
-        eprintln!(
-            "[DEBUG-QWEN4-FWD] force_host={} cuda_active={}",
-            force_host,
-            crate::accel::cuda_active()
-        );
 
-        // Always use host path for now (device integration pending)
-        eprintln!("[DEBUG-QWEN4-FWD] Using host path");
+        // Try device decode for single tokens (the common case during generation).
+        // The device prefill now handles n=1 directly (min_rows defaults to 1).
+        // RUSTLLAMA_QWEN4_FORCE_HOST=1 skips the device path entirely (diagnostic:
+        // isolates a device-prefill bug from the host forward).
+        let force_host = std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1");
+
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
             let last = ci + 1 == n_chunks;
-            self.run_rows(chunk, st, last.then_some(&mut *logits));
+            if !force_host && !self.run_rows_dev(chunk, st, last.then_some(&mut *logits)) {
+                self.run_rows(chunk, st, last.then_some(&mut *logits));
+            }
         }
-        
         crate::accel::set_n_gpu_layers(prev);
     }
     
