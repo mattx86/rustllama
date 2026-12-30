@@ -1468,12 +1468,25 @@ impl Qwen4Model {
             let done = self.forward_dev(ids, st, logits);
             eprintln!("[DEBUG-QWEN4-FWD] Device path returned {} (of {} ids)", done, ids.len());
             if done < ids.len() {
-                eprintln!("[DEBUG-QWEN4-FWD] Falling back to host for remaining {} ids", ids.len() - done);
-                self.forward_host(&ids[done..], st, logits);
+                eprintln!(
+                    "[DEBUG-QWEN4-FWD] Falling back to host for remaining {} ids",
+                    ids.len() - done
+                );
+                // Run host path on remaining ids
+                let n_chunks = (ids.len() - done).div_ceil(PREFILL_ROWS);
+                for (ci, chunk) in ids[done..].chunks(PREFILL_ROWS).enumerate() {
+                    let last = ci + 1 == n_chunks;
+                    self.run_rows(chunk, st, last.then_some(&mut *logits));
+                }
             }
         } else {
             eprintln!("[DEBUG-QWEN4-FWD] Using host path directly");
-            self.forward_host(ids, st, logits);
+            // Run all ids through host path
+            let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
+            for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
+                let last = ci + 1 == n_chunks;
+                self.run_rows(chunk, st, last.then_some(&mut *logits));
+            }
         }
         
         crate::accel::set_n_gpu_layers(prev);
