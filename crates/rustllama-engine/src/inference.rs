@@ -6306,6 +6306,7 @@ impl ContiguousEngine {
         // Prefill: the prompt past what the live state already holds; the last token
         // leaves the next-token logits in `logits`.
         let t_prefill = std::time::Instant::now();
+        eprintln!("[DEBUG-PREFILL] Starting prefill with {} tokens", prompt_ids.len());
         self.seq_prefill(
             mm,
             prompt_ids,
@@ -6315,6 +6316,7 @@ impl ContiguousEngine {
             &mut logits,
         );
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[DEBUG-PREFILL] Prefill completed in {:.3} ms", prefill_ms);
         let mut decode_ms = 0.0f64;
 
         let mut sampler = Sampler::new(sampling.clone());
@@ -6491,6 +6493,7 @@ impl ContiguousEngine {
                     delta_net_cache,
                     ..
                 } = &mut *state;
+                eprintln!("[DEBUG-DECODE] Step {}: running forward pass", step);
                 forward_one_via_backend_hybrid(
                     &self.model,
                     kv_backend,
@@ -6501,7 +6504,9 @@ impl ContiguousEngine {
                 );
             }
             chrome.span(&format!("decode_fwd_{step}"), t_fwd);
-            decode_ms += t_fwd.elapsed().as_secs_f64() * 1000.0;
+            let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
+            decode_ms += fwd_ms;
+            eprintln!("[DEBUG-DECODE] Step {} forward took {:.3} ms", step, fwd_ms);
 
             let t_sample = std::time::Instant::now();
             let next_tok = sampler.sample_with_grammar(&mut logits, &history, grammar.as_ref());
