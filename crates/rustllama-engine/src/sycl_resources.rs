@@ -79,6 +79,8 @@ impl From<sk::SyclError> for SyclResourcesError {
             sk::SyclError::L0ImportUnsupported(code) => {
                 SyclResourcesError::InvalidShape(format!("L0 import unsupported (code {code})"))
             }
+            // S_K kernel launch failure — surface as InvalidShape for graceful fallback.
+            sk::SyclError::KernelFailed => SyclResourcesError::InvalidShape("SYCL kernel failed".into()),
         }
     }
 }
