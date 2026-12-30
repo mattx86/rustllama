@@ -2062,14 +2062,9 @@ impl Qwen4Model {
             return None;
         }
         
-        // Check if this layer's experts are on GPU (not host-only).
-        // The S_K verdict check was placeholder code for .strata format models;
-        // standard GGUF models use regular Q4_K/Q8_0 which don't need S_K validation.
-        let li_u32 = li as u32;
-        if self.host_experts.get(li).copied().unwrap_or(true) {
-            return None; // This layer's experts are host-only, fall back to CPU
-        }
-
+        // Try device-resident MoE for this layer. The S_K verdict check was placeholder
+        // code that blocked ALL GPU MoE for standard GGUF models; removed it so the
+        // regular Q4_K/Q8_0 paths can run on GPU where the experts are placed.
         let d = self.d;
         let spec = crate::moe::RouterSpec {
             norm_topk: m.norm,
