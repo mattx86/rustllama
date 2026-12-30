@@ -1460,14 +1460,22 @@ impl Qwen4Model {
         // RUSTLLAMA_QWEN4_FORCE_HOST=1 skips the device path entirely (diagnostic:
         // isolates a device-prefill bug from the host forward).
         let force_host = std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1");
+        eprintln!("[DEBUG-QWEN4-FWD] force_host={} cuda_active={}", force_host, crate::accel::cuda_active());
         
-        let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
-        for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
-            let last = ci + 1 == n_chunks;
-            if !force_host && !self.run_rows_dev(chunk, st, last.then_some(&mut *logits)) {
-                self.run_rows(chunk, st, last.then_some(&mut *logits));
+        if !force_host && crate::accel::cuda_active() {
+            eprintln!("[DEBUG-QWEN4-FWD] Trying device path...");
+            // Device prefill/decode handles this
+            let done = self.forward_dev(ids, st, logits);
+            eprintln!("[DEBUG-QWEN4-FWD] Device path returned {} (of {} ids)", done, ids.len());
+            if done < ids.len() {
+                eprintln!("[DEBUG-QWEN4-FWD] Falling back to host for remaining {} ids", ids.len() - done);
+                self.forward_host(&ids[done..], st, logits);
             }
+        } else {
+            eprintln!("[DEBUG-QWEN4-FWD] Using host path directly");
+            self.forward_host(ids, st, logits);
         }
+        
         crate::accel::set_n_gpu_layers(prev);
     }
     
