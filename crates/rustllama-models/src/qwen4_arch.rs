@@ -641,9 +641,12 @@ impl Drop for StageClaim {
 /// its experts to the GPU once a chunk (432 MiB a layer on Qwen4-35B-A3B).
 const PREFILL_ROWS: usize = 2048;
 
-/// VRAM each GPU keeps free beyond the weights: the CUDA scratch of a 2048-row prefill
-/// (the MoE slab ~390 MiB, the batched projections' in / out) and the weight arena's slack.
-const GPU_RESERVE: u64 = 3 << 29;
+/// VRAM each GPU keeps free beyond the weights: the CUDA scratch of a prefill chunk
+/// (the MoE slab, the batched projections' in / out) and the weight arena's slack.
+/// Reduced from 1.5 GB to 0.75 GB: the MoE slab is ~390 MiB at 2048 rows, but decode
+/// uses n=1 (much smaller scratch), and the staging buffer for host experts is counted
+/// separately in plan_multi(). This allows more expert layers to fit on GPU.
+const GPU_RESERVE: u64 = 3 << 28; // 0.75 GB instead of 1.5 GB
 
 /// The recurrent part of a [`Qwen4State`] after `len` tokens ([`SeqModel::checkpoint`]):
 /// every DeltaNet layer's conv and recurrent state, the attention layers' incomplete index
