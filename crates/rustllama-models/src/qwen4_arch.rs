@@ -2161,9 +2161,9 @@ impl Qwen4Model {
             // Use GGUF expert cache if available, otherwise fall back to direct tensor access.
             // The cache keeps frequently-used experts resident in RAM to avoid repeated CPU matvec.
             if let Some(gguf_cache) = &self.gguf_expert_cache {
-                // Record routing patterns for LRU tracking
-                for row_idx in 0..n {
-                    for &(expert_idx, _weight) in &rows[row_idx] {
+                // Record routing patterns for LRU tracking (iterate over experts, not rows).
+                for (expert_idx, picks) in rows.iter().enumerate() {
+                    if !picks.is_empty() {
                         gguf_cache.record_routing(li, expert_idx);
                     }
                 }
@@ -2171,18 +2171,16 @@ impl Qwen4Model {
                 // Fetch cached tensors (or cache them on first access).
                 // Build a map of expert_idx -> (gate, up, down) for this layer.
                 let mut expert_tensors: HashMap<usize, (Tensor, Option<Tensor>, Tensor)> = HashMap::new();
-                for row_idx in 0..n {
-                    for &(expert_idx, _weight) in &rows[row_idx] {
-                        if !expert_tensors.contains_key(&expert_idx) {
-                            let (gate, up, down) = gguf_cache.get_or_cache(
-                                li,
-                                expert_idx,
-                                &m.gate[expert_idx],
-                                Some(&m.up[expert_idx]),
-                                &m.down[expert_idx],
-                            );
-                            expert_tensors.insert(expert_idx, (gate, up, down));
-                        }
+                for (expert_idx, picks) in rows.iter().enumerate() {
+                    if !picks.is_empty() && !expert_tensors.contains_key(&expert_idx) {
+                        let (gate, up, down) = gguf_cache.get_or_cache(
+                            li,
+                            expert_idx,
+                            &m.gate[expert_idx],
+                            Some(&m.up[expert_idx]),
+                            &m.down[expert_idx],
+                        );
+                        expert_tensors.insert(expert_idx, (gate, up, down));
                     }
                 }
                 
