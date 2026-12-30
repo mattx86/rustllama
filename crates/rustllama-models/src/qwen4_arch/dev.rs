@@ -413,15 +413,25 @@ impl Qwen4Model {
         logits: Option<&mut [f32]>,
     ) -> bool {
         let n = ids.len();
-        if n < min_rows()
+        let gate = n < min_rows()
             || n > PREFILL_ROWS
             || !device_on()
             || !accel::cuda_active()
             || crate::gen_arch::trace_on()
             || crate::imatrix_collect::is_collecting()
             // A split the engine has not installed yet: the layers' devices are not known.
-            || (self.plan.is_some() && !accel::pipeline_active())
-        {
+            || (self.plan.is_some() && !accel::pipeline_active());
+        eprintln!(
+            "[QWEN4-DEV] run_rows_dev n={} min_rows={} device_on={} cuda_active={} pipeline_active={} plan={:?} -> gate={}",
+            n,
+            min_rows(),
+            device_on(),
+            accel::cuda_active(),
+            accel::pipeline_active(),
+            self.plan.is_some(),
+            gate
+        );
+        if gate {
             return false;
         }
         let Some(dev) = self.dev.get_or_init(|| self.dev_build()).as_ref() else {
@@ -518,6 +528,13 @@ impl Qwen4Model {
         st.len += n;
         ds.kv_len = pos0 + n;
         st.dev = Some(ds);
+        eprintln!(
+            "[QWEN4-DEV] run_rows_dev DONE n={} parts={} h_len={} logits_wanted={}",
+            n,
+            dev.parts.len(),
+            h.len(),
+            logits.is_some()
+        );
         self.head(&h, logits);
         true
     }
