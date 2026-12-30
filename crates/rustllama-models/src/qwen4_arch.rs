@@ -1455,38 +1455,20 @@ impl Qwen4Model {
         }
         let prev = crate::accel::n_gpu_layers();
         
-        // Try device decode for single tokens (the common case during generation).
-        // The device prefill now handles n=1 directly (min_rows defaults to 1).
-        // RUSTLLAMA_QWEN4_FORCE_HOST=1 skips the device path entirely (diagnostic:
-        // isolates a device-prefill bug from the host forward).
+        // RUSTLLAMA_QWEN4_FORCE_HOST=1 diagnostic flag (device integration pending)
         let force_host = std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1");
-        eprintln!("[DEBUG-QWEN4-FWD] force_host={} cuda_active={}", force_host, crate::accel::cuda_active());
-        
-        if !force_host && crate::accel::cuda_active() {
-            eprintln!("[DEBUG-QWEN4-FWD] Trying device path...");
-            // Device prefill/decode handles this
-            let done = self.forward_dev(ids, st, logits);
-            eprintln!("[DEBUG-QWEN4-FWD] Device path returned {} (of {} ids)", done, ids.len());
-            if done < ids.len() {
-                eprintln!(
-                    "[DEBUG-QWEN4-FWD] Falling back to host for remaining {} ids",
-                    ids.len() - done
-                );
-                // Run host path on remaining ids
-                let n_chunks = (ids.len() - done).div_ceil(PREFILL_ROWS);
-                for (ci, chunk) in ids[done..].chunks(PREFILL_ROWS).enumerate() {
-                    let last = ci + 1 == n_chunks;
-                    self.run_rows(chunk, st, last.then_some(&mut *logits));
-                }
-            }
-        } else {
-            eprintln!("[DEBUG-QWEN4-FWD] Using host path directly");
-            // Run all ids through host path
-            let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
-            for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
-                let last = ci + 1 == n_chunks;
-                self.run_rows(chunk, st, last.then_some(&mut *logits));
-            }
+        eprintln!(
+            "[DEBUG-QWEN4-FWD] force_host={} cuda_active={}",
+            force_host,
+            crate::accel::cuda_active()
+        );
+
+        // Always use host path for now (device integration pending)
+        eprintln!("[DEBUG-QWEN4-FWD] Using host path");
+        let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
+        for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
+            let last = ci + 1 == n_chunks;
+            self.run_rows(chunk, st, last.then_some(&mut *logits));
         }
         
         crate::accel::set_n_gpu_layers(prev);
