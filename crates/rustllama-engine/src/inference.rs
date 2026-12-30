@@ -6341,12 +6341,12 @@ impl ContiguousEngine {
                 break;
             }
             let t_fwd = std::time::Instant::now();
-            eprintln!("[DEBUG-SEQ-DECODE] Step {}: running mm.forward()", step);
+            eprintln!("[DEBUG-SEQ-DECODE] Step {}: running mm.forward() on {} tokens", step, 1);
             mm.forward(&[next_tok as i32], state.as_mut(), &mut logits);
             ran.push(next_tok as i32);
             let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
             decode_ms += fwd_ms;
-            eprintln!("[DEBUG-SEQ-DECODE] Step {} forward took {:.3} ms", step, fwd_ms);
+            eprintln!("[DEBUG-SEQ-DECODE] Step {} forward took {:.3} ms (logits[0]={:.6})", step, fwd_ms, logits[0]);
         }
         self.seq_state_keep(sampling, ran, state, ckpt);
         self.commit_request_stats(seq_request_stats(
