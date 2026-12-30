@@ -1677,7 +1677,7 @@ fn f16_to_f32(bits: u16) -> f32 {
         }
         // Normalize subnormal
         let mut m = mantissa;
-        let mut e = -14;
+        let mut e: i32 = -14;
         while (m & 0x400) == 0 {
             m <<= 1;
             e -= 1;
