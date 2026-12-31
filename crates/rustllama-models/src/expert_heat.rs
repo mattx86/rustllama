@@ -341,10 +341,12 @@ impl HeatTierPolicy {
 
 /// Per-model state for the heat-based expert tier. Holds one [`HeatTierPolicy`]
 /// per host-expert layer, plus the device storage for promoted experts and a
-/// token counter to decide when to run a round.
+/// token counter to decide when to run a round. Interior-mutable so the model's
+/// `&self` forward can record routing without `&mut self`.
 pub struct HeatTierState {
-    /// One policy per host-expert layer (indexed by layer number).
-    policies: Vec<Option<HeatTierPolicy>>,
+    /// One policy per host-expert layer (indexed by layer number). Mutex-wrapped
+    /// because `moe()` takes `&self` but needs to mutate usage counts.
+    policies: std::sync::Mutex<Vec<Option<HeatTierPolicy>>>,
     /// Device-resident storage for promoted experts: (layer, expert_idx) -> Storage.
     /// When present, the dispatch uses this instead of the host tensor.
     promoted: std::sync::Mutex<std::collections::HashMap<(usize, usize), rustllama_tensor::Storage>>,
@@ -380,7 +382,7 @@ impl HeatTierState {
             }
         }
         Self {
-            policies,
+            policies: std::sync::Mutex::new(policies),
             promoted: std::sync::Mutex::new(std::collections::HashMap::new()),
             token_count: std::sync::atomic::AtomicU64::new(0),
             round_interval,
@@ -390,8 +392,10 @@ impl HeatTierState {
 
     /// Record that expert `e` in layer `li` was routed this token.
     pub fn add_use(&self, li: usize, e: usize) {
-        if let Some(ref mut p) = self.policies[li] {
-            p.add_use(e, 1.0);
+        if let Ok(mut policies) = self.policies.lock() {
+            if let Some(ref mut p) = policies[li] {
+                p.add_use(e, 1.0);
+            }
         }
     }
 
@@ -410,11 +414,13 @@ impl HeatTierState {
     /// so the caller can execute them (upload/demote) between tokens.
     pub fn round(&self) -> Vec<(usize, HeatTierPolicy::Swap)> {
         let mut out = Vec::new();
-        for (li, policy) in self.policies.iter_mut().enumerate() {
-            if let Some(ref mut p) = policy {
-                let swaps = p.round();
-                for swap in swaps {
-                    out.push((li, swap));
+        if let Ok(mut policies) = self.policies.lock() {
+            for (li, policy) in policies.iter_mut().enumerate() {
+                if let Some(ref mut p) = policy {
+                    let swaps = p.round();
+                    for swap in swaps {
+                        out.push((li, swap));
+                    }
                 }
             }
         }
