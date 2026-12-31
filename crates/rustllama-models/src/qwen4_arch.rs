@@ -1562,6 +1562,7 @@ impl Qwen4Model {
         }
         st.len += n;
         self.head(&h[(n - 1) * w..], logits);
+        eprintln!("[QWEN4-FWD] run_rows COMPLETE n={} elapsed_us={:.0}", n, t_all.elapsed().as_secs_f64() * 1e6);
         hprof::print("qwen4 host", n, t_all.elapsed().as_secs_f64() * 1e6);
     }
 
