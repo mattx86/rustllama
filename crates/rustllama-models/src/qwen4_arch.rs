@@ -1449,19 +1449,10 @@ impl Qwen4Model {
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut Qwen4State, logits: &mut [f32]) {
-        eprintln!(
-            "[QWEN4-FWD] forward_tokens n={} layers={} force_host={}",
-            ids.len(),
-            self.layers.len(),
-            std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1")
-        );
-        eprintln!("[QWEN4-FWD] checking ids.is_empty() len={}", ids.len());
         if ids.is_empty() {
             return;
         }
-        eprintln!("[QWEN4-FWD] past empty check, getting prev n_gpu_layers");
         let prev = crate::accel::n_gpu_layers();
-        eprintln!("[QWEN4-FWD] got prev={}, computing force_host", prev);
 
         // Try device decode for single tokens (the common case during generation).
         // The device prefill now handles n=1 directly (min_rows defaults to 1).
@@ -1470,12 +1461,13 @@ impl Qwen4Model {
         let force_host = std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1");
 
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
-        eprintln!("[QWEN4-FWD] entering chunk loop n_chunks={}", n_chunks);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
             let last = ci + 1 == n_chunks;
-            eprintln!("[QWEN4-FWD] chunk {} of {}, len={}", ci, n_chunks, chunk.len());
-            if !force_host && !self.run_rows_dev(chunk, st, last.then_some(&mut *logits)) {
-                eprintln!("[QWEN4-FWD] calling run_rows chunk={} len={}", ci, chunk.len());
+            // Try the device path unless forced to host; run_rows_dev returns false
+            // when it declines or fails, so the host forward takes the chunk. The
+            // force_host diagnostic must run the HOST path, not skip compute entirely.
+            let ran_dev = !force_host && self.run_rows_dev(chunk, st, last.then_some(&mut *logits));
+            if !ran_dev {
                 self.run_rows(chunk, st, last.then_some(&mut *logits));
             }
         }
@@ -1491,11 +1483,9 @@ impl Qwen4Model {
         crate::accel::set_n_gpu_layers(self.gpu_dense);
         let t_all = std::time::Instant::now();
         let mut e = vec![0f32; n * d];
-        eprintln!("[QWEN4-EMBED] before lookup n={} d={} token_embd elems={}", n, d, self.token_embd.element_count());
         hprof::tm("embed", || {
             k::embed_lookup_tensor(&self.token_embd, ids, &mut e, d)
         });
-        eprintln!("[QWEN4-EMBED] after lookup");
         let mut h = vec![0f32; n * w];
         h.par_chunks_mut(w)
             .zip(e.par_chunks(d))
@@ -1513,9 +1503,6 @@ impl Qwen4Model {
             // Each step of the first two layers too (the per-layer line below for more).
             let trl = tr && li < 2;
             let last = |v: &[f32], width: usize| v[(n - 1) * width..].to_vec();
-            if li < 3 {
-                eprintln!("[QWEN4-LAYER] layer {} start ple={}", li, self.ple.as_ref().map_or(false, |p| p.layer == li));
-            }
             if let Some(p) = self.ple.as_ref().filter(|p| p.layer == li) {
                 let before = if trl { last(&h, w) } else { Vec::new() };
                 hprof::tm("ple", || self.ple_block(p, st, ids, &mut h, n));
@@ -1573,7 +1560,6 @@ impl Qwen4Model {
         }
         st.len += n;
         self.head(&h[(n - 1) * w..], logits);
-        eprintln!("[QWEN4-FWD] run_rows COMPLETE n={} elapsed_us={:.0}", n, t_all.elapsed().as_secs_f64() * 1e6);
         hprof::print("qwen4 host", n, t_all.elapsed().as_secs_f64() * 1e6);
     }
 
@@ -2189,14 +2175,6 @@ impl Qwen4Model {
                 // Fetch cached tensors (or cache them on first access).
                 // Build a map of expert_idx -> (gate, up, down) for this layer.
                 let mut expert_tensors: HashMap<usize, (Tensor, Option<Tensor>, Tensor)> = HashMap::new();
-                eprintln!(
-                    "[QWEN4-MOE] layer={} rows.len()={} m.gate.len()={} m.up.len()={} m.down.len()={}",
-                    li,
-                    rows.len(),
-                    m.gate.len(),
-                    m.up.len(),
-                    m.down.len()
-                );
                 for (expert_idx, picks) in rows.iter().enumerate() {
                     if !picks.is_empty() && !expert_tensors.contains_key(&expert_idx) {
                         let (gate, up, down) = gguf_cache.get_or_cache(
