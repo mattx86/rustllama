@@ -2201,20 +2201,20 @@ impl Qwen4Model {
         
         // Record routing patterns if cache is present (for future hot-expert preloading).
         if let Some(cache) = &m.cache {
-            for row_idx in 0..n {
-                let picks = &rows[row_idx];
-                for &(expert_idx, _) in picks {
-                    cache.record_routing(li, expert_idx);
+            for e in 0..ne {
+                let picks = &rows[e];
+                for &(row_idx, _) in picks {
+                    cache.record_routing(li, e);
                 }
             }
         }
         
         // Record routing patterns for the heat tier (Strata-style expert promotion).
         if let Some(ref ht) = self.heat_tier {
-            for row_idx in 0..n {
-                let picks = &rows[row_idx];
-                for &(expert_idx, _) in picks {
-                    ht.add_use(li, expert_idx);
+            for e in 0..ne {
+                let picks = &rows[e];
+                for &(row_idx, _) in picks {
+                    ht.add_use(li, e);
                 }
             }
         }
