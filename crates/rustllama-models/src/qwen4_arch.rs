@@ -1467,9 +1467,11 @@ impl Qwen4Model {
         let force_host = std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1");
 
         let n_chunks = ids.len().div_ceil(PREFILL_ROWS);
+        eprintln!("[QWEN4-FWD] entering chunk loop n_chunks={}", n_chunks);
         for (ci, chunk) in ids.chunks(PREFILL_ROWS).enumerate() {
             let last = ci + 1 == n_chunks;
             if !force_host && !self.run_rows_dev(chunk, st, last.then_some(&mut *logits)) {
+                eprintln!("[QWEN4-FWD] calling run_rows chunk={} len={}", ci, chunk.len());
                 self.run_rows(chunk, st, last.then_some(&mut *logits));
             }
         }
