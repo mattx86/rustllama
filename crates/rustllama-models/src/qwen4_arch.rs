@@ -1595,6 +1595,7 @@ impl Qwen4Model {
         // Rounds happen between tokens (never inside one), so the expert layout
         // is stable for the duration of a forward pass.
         if let Some(ref ht) = self.heat_tier {
+            eprintln!("qwen4exp: heat tier tick called, n={}", n);
             ht.tick();
             
             // Diagnostic: log when we check for rounds.
