@@ -1505,6 +1505,9 @@ impl Qwen4Model {
             // Each step of the first two layers too (the per-layer line below for more).
             let trl = tr && li < 2;
             let last = |v: &[f32], width: usize| v[(n - 1) * width..].to_vec();
+            if li < 3 {
+                eprintln!("[QWEN4-LAYER] layer {} start ple={}", li, self.ple.as_ref().map_or(false, |p| p.layer == li));
+            }
             if let Some(p) = self.ple.as_ref().filter(|p| p.layer == li) {
                 let before = if trl { last(&h, w) } else { Vec::new() };
                 hprof::tm("ple", || self.ple_block(p, st, ids, &mut h, n));
