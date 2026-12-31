@@ -1449,6 +1449,12 @@ impl Qwen4Model {
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut Qwen4State, logits: &mut [f32]) {
+        eprintln!(
+            "[QWEN4-FWD] forward_tokens n={} layers={} force_host={}",
+            ids.len(),
+            self.layers.len(),
+            std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1")
+        );
         if ids.is_empty() {
             return;
         }
