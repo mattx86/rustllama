@@ -6368,6 +6368,12 @@ impl ContiguousEngine {
             rustllama_models::lora::scope_active_lora(self.lora_adapter_for(sampling)?);
         // F9-tail — canonical Mamba/SSM models decode through the selective-scan
         // forward, not the transformer backend (the `model` field is a shell).
+        eprintln!(
+            "[BENCH-PATH] generate_token_ids: seq_model.is_some()={} prompt={} n_new={}",
+            self.seq_model.is_some(),
+            prompt_ids.len(),
+            n_new
+        );
         if let Some(mm) = self.seq_model.clone() {
             return self.generate_token_ids_seq(mm.as_ref(), prompt_ids, n_new, sampling);
         }
