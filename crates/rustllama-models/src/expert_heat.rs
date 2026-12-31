@@ -340,16 +340,16 @@ impl HeatTierPolicy {
 }
 
 /// Per-model state for the heat-based expert tier. Holds one [`HeatTierPolicy`]
-/// per host-expert layer, plus the device storage for promoted experts and a
-/// token counter to decide when to run a round. Interior-mutable so the model's
-/// `&self` forward can record routing without `&mut self`.
+/// per host-expert layer, plus the device-resident tensors for promoted experts
+/// and a token counter to decide when to run a round. Interior-mutable so the
+/// model's `&self` forward can record routing without `&mut self`.
 pub struct HeatTierState {
     /// One policy per host-expert layer (indexed by layer number). Mutex-wrapped
     /// because `moe()` takes `&self` but needs to mutate usage counts.
     policies: std::sync::Mutex<Vec<Option<HeatTierPolicy>>>,
-    /// Device-resident storage for promoted experts: (layer, expert_idx) -> Storage.
-    /// When present, the dispatch uses this instead of the host tensor.
-    promoted: std::sync::Mutex<std::collections::HashMap<(usize, usize), rustllama_tensor::Storage>>,
+    /// Device-resident tensors for promoted experts: (layer, expert_idx) -> (gate, up, down).
+    /// When present, the dispatch uses these instead of the host tensor views.
+    promoted: std::sync::Mutex<std::collections::HashMap<(usize, usize), (rustllama_tensor::Tensor, Option<rustllama_tensor::Tensor>, rustllama_tensor::Tensor)>>,
     /// Token counter: run a round every `round_interval` tokens.
     token_count: std::sync::atomic::AtomicU64,
     /// How often to run a swap round (in tokens). Strata uses 4.
@@ -430,17 +430,17 @@ impl HeatTierState {
         out
     }
 
-    /// Get the device storage for a promoted expert, if any.
-    pub fn get_promoted(&self, li: usize, e: usize) -> Option<rustllama_tensor::Storage> {
+    /// Get the device-resident tensors for a promoted expert, if any.
+    pub fn get_promoted(&self, li: usize, e: usize) -> Option<(rustllama_tensor::Tensor, Option<rustllama_tensor::Tensor>, rustllama_tensor::Tensor)> {
         self.promoted.lock().unwrap().get(&(li, e)).cloned()
     }
 
-    /// Store device-resident storage for a promoted expert.
-    pub fn set_promoted(&self, li: usize, e: usize, storage: rustllama_tensor::Storage) {
-        self.promoted.lock().unwrap().insert((li, e), storage);
+    /// Store device-resident tensors for a promoted expert.
+    pub fn set_promoted(&self, li: usize, e: usize, gate: rustllama_tensor::Tensor, up: Option<rustllama_tensor::Tensor>, down: rustllama_tensor::Tensor) {
+        self.promoted.lock().unwrap().insert((li, e), (gate, up, down));
     }
 
-    /// Remove the device storage for an expert (demotion).
+    /// Remove the device-resident tensors for an expert (demotion).
     pub fn remove_promoted(&self, li: usize, e: usize) {
         self.promoted.lock().unwrap().remove(&(li, e));
     }

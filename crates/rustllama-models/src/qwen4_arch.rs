@@ -1610,7 +1610,7 @@ impl Qwen4Model {
                         let l = &self.layers[li];
                         let m = &l.moe;
                         let e = swap.in_key;
-                        // Upload gate, up, down as one blob (they're contiguous in the big tensor).
+                        // Upload gate, up, down as separate device allocations.
                         if let Some(ref gate_exps) = m.gate_exps {
                             if let Some(ref up_exps) = m.up_exps {
                                 if let Some(ref down_exps) = m.down_exps {
@@ -1618,11 +1618,53 @@ impl Qwen4Model {
                                     let gate_off = e * bytes_per_expert;
                                     let up_off = e * bytes_per_expert;
                                     let down_off = e * bytes_per_expert;
-                                    // For now, just promote gate as a placeholder.
-                                    // Full implementation: promote all three tensors together.
+                                    
+                                    // Upload each tensor's bytes to device.
                                     let gate_bytes = &gate_exps.storage.as_bytes()[gate_off..gate_off + bytes_per_expert];
-                                    if let Some(storage) = crate::accel::upload_bytes_to_device_on(gate_bytes, dev) {
-                                        ht.set_promoted(li, e, storage);
+                                    let up_bytes = &up_exps.storage.as_bytes()[up_off..up_off + bytes_per_expert];
+                                    let down_bytes = &down_exps.storage.as_bytes()[down_off..down_off + bytes_per_expert];
+                                    
+                                    if let Some(gate_storage) = crate::accel::upload_bytes_to_device_on(gate_bytes, dev) {
+                                        if let Some(up_storage) = crate::accel::upload_bytes_to_device_on(up_bytes, dev) {
+                                            if let Some(down_storage) = crate::accel::upload_bytes_to_device_on(down_bytes, dev) {
+                                                // Construct Tensors with device storage, same shape/dtype as host views.
+                                                // gate/up are [d_ff, d], down is [d, d_ff].
+                                                let d_ff = m.d_ff;
+                                                let d_model = self.d;
+                                                
+                                                let gate_tensor = rustllama_tensor::Tensor {
+                                                    device: rustllama_tensor::Device::Cuda(dev),
+                                                    dtype: gate_exps.dtype,
+                                                    shape: vec![d_ff, d_model],
+                                                    strides: crate::tensor::contiguous_strides(&[d_ff, d_model]),
+                                                    storage: gate_storage,
+                                                    name: format!("blk.{}.ffn_gate_exps.weight[{}]", li, e),
+                                                    dim_order: rustllama_tensor::DimOrder::GgmlNe,
+                                                };
+                                                
+                                                let up_tensor = rustllama_tensor::Tensor {
+                                                    device: rustllama_tensor::Device::Cuda(dev),
+                                                    dtype: up_exps.dtype,
+                                                    shape: vec![d_ff, d_model],
+                                                    strides: crate::tensor::contiguous_strides(&[d_ff, d_model]),
+                                                    storage: up_storage,
+                                                    name: format!("blk.{}.ffn_up_exps.weight[{}]", li, e),
+                                                    dim_order: rustllama_tensor::DimOrder::GgmlNe,
+                                                };
+                                                
+                                                let down_tensor = rustllama_tensor::Tensor {
+                                                    device: rustllama_tensor::Device::Cuda(dev),
+                                                    dtype: down_exps.dtype,
+                                                    shape: vec![d_model, d_ff],
+                                                    strides: crate::tensor::contiguous_strides(&[d_model, d_ff]),
+                                                    storage: down_storage,
+                                                    name: format!("blk.{}.ffn_down_exps.weight[{}]", li, e),
+                                                    dim_order: rustllama_tensor::DimOrder::GgmlNe,
+                                                };
+                                                
+                                                ht.set_promoted(li, e, gate_tensor, Some(up_tensor), down_tensor);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2257,6 +2299,19 @@ impl Qwen4Model {
                 // Fetch cached tensors (or cache them on first access).
                 // Build a map of expert_idx -> (gate, up, down) for this layer.
                 let mut expert_tensors: HashMap<usize, (Tensor, Option<Tensor>, Tensor)> = HashMap::new();
+                
+                // Also check heat tier for promoted experts and add them to the map.
+                if let Some(ref ht) = self.heat_tier {
+                    for (expert_idx, picks) in rows.iter().enumerate() {
+                        if !picks.is_empty() && !expert_tensors.contains_key(&expert_idx) {
+                            if let Some((gate, up, down)) = ht.get_promoted(li, expert_idx) {
+                                // Clone the device tensors into our local map.
+                                expert_tensors.insert(expert_idx, (gate, up, down));
+                            }
+                        }
+                    }
+                }
+                
                 for (expert_idx, picks) in rows.iter().enumerate() {
                     if !picks.is_empty() && !expert_tensors.contains_key(&expert_idx) {
                         let (gate, up, down) = gguf_cache.get_or_cache(
@@ -2279,7 +2334,8 @@ impl Qwen4Model {
                     m.d_ff,
                     false,
                     &|e| {
-                        // Return references from our local cache, or fall back to model tensors.
+                        // Return references from our local cache (which includes promoted experts),
+                        // or fall back to model tensors.
                         if let Some((g, u, d)) = expert_tensors.get(&e) {
                             (g, u.as_ref(), d)
                         } else {
