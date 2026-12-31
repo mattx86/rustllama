@@ -1490,7 +1490,7 @@ impl Qwen4Model {
         crate::accel::set_n_gpu_layers(self.gpu_dense);
         let t_all = std::time::Instant::now();
         let mut e = vec![0f32; n * d];
-        eprintln!("[QWEN4-EMBED] before lookup n={} d={} token_embd.len()={}", n, d, self.token_embd.len());
+        eprintln!("[QWEN4-EMBED] before lookup n={} d={} token_embd elems={}", n, d, self.token_embd.element_count());
         hprof::tm("embed", || {
             k::embed_lookup_tensor(&self.token_embd, ids, &mut e, d)
         });
