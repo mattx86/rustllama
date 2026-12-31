@@ -1633,30 +1633,30 @@ impl Qwen4Model {
                                                 let d_model = self.d;
                                                 
                                                 let gate_tensor = rustllama_tensor::Tensor {
-                                                    device: rustllama_tensor::Device::Cuda(dev),
+                                                    device: rustllama_tensor::Device::Sycl(dev),
                                                     dtype: gate_exps.dtype,
-                                                    shape: vec![d_ff, d_model],
-                                                    strides: crate::tensor::contiguous_strides(&[d_ff, d_model]),
+                                                    shape: vec![d_ff as u64, d_model as u64],
+                                                    strides: contiguous_strides(&[d_ff as i64, d_model as i64]),
                                                     storage: gate_storage,
                                                     name: format!("blk.{}.ffn_gate_exps.weight[{}]", li, e),
                                                     dim_order: rustllama_tensor::DimOrder::GgmlNe,
                                                 };
                                                 
                                                 let up_tensor = rustllama_tensor::Tensor {
-                                                    device: rustllama_tensor::Device::Cuda(dev),
+                                                    device: rustllama_tensor::Device::Sycl(dev),
                                                     dtype: up_exps.dtype,
-                                                    shape: vec![d_ff, d_model],
-                                                    strides: crate::tensor::contiguous_strides(&[d_ff, d_model]),
+                                                    shape: vec![d_ff as u64, d_model as u64],
+                                                    strides: contiguous_strides(&[d_ff as i64, d_model as i64]),
                                                     storage: up_storage,
                                                     name: format!("blk.{}.ffn_up_exps.weight[{}]", li, e),
                                                     dim_order: rustllama_tensor::DimOrder::GgmlNe,
                                                 };
                                                 
                                                 let down_tensor = rustllama_tensor::Tensor {
-                                                    device: rustllama_tensor::Device::Cuda(dev),
+                                                    device: rustllama_tensor::Device::Sycl(dev),
                                                     dtype: down_exps.dtype,
-                                                    shape: vec![d_model, d_ff],
-                                                    strides: crate::tensor::contiguous_strides(&[d_model, d_ff]),
+                                                    shape: vec![d_model as u64, d_ff as u64],
+                                                    strides: contiguous_strides(&[d_model as i64, d_ff as i64]),
                                                     storage: down_storage,
                                                     name: format!("blk.{}.ffn_down_exps.weight[{}]", li, e),
                                                     dim_order: rustllama_tensor::DimOrder::GgmlNe,
