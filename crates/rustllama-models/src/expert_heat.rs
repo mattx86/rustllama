@@ -370,7 +370,10 @@ impl HeatTierState {
         round_interval: u64,
         layer_devices: Vec<Option<u32>>,
     ) -> Self {
-        let mut policies = vec![None; n_layers];
+        let mut policies = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            policies.push(None);
+        }
         for (li, &is_host) in host_experts.iter().enumerate() {
             if is_host {
                 // Initialize with empty slots (all experts start non-resident).
@@ -412,7 +415,7 @@ impl HeatTierState {
 
     /// Run a swap round for all host-expert layers. Returns the planned swaps
     /// so the caller can execute them (upload/demote) between tokens.
-    pub fn round(&self) -> Vec<(usize, HeatTierPolicy::Swap)> {
+    pub fn round(&self) -> Vec<(usize, crate::expert_heat::Swap)> {
         let mut out = Vec::new();
         if let Ok(mut policies) = self.policies.lock() {
             for (li, policy) in policies.iter_mut().enumerate() {

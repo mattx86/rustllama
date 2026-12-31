@@ -1072,6 +1072,7 @@ impl Qwen4Model {
             dev: std::sync::OnceLock::new(),
             expert_cache: None,
             gguf_expert_cache: None, // Will be initialized after plan_gpu() if needed
+            heat_tier: None, // Will be initialized after plan_gpu() if CUDA is active and host experts exist
         };
         m.plan_gpu();
         
