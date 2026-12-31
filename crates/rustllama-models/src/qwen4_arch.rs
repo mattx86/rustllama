@@ -1485,9 +1485,11 @@ impl Qwen4Model {
         crate::accel::set_n_gpu_layers(self.gpu_dense);
         let t_all = std::time::Instant::now();
         let mut e = vec![0f32; n * d];
+        eprintln!("[QWEN4-EMBED] before lookup n={} d={} token_embd.len()={}", n, d, self.token_embd.len());
         hprof::tm("embed", || {
             k::embed_lookup_tensor(&self.token_embd, ids, &mut e, d)
         });
+        eprintln!("[QWEN4-EMBED] after lookup");
         let mut h = vec![0f32; n * w];
         h.par_chunks_mut(w)
             .zip(e.par_chunks(d))
