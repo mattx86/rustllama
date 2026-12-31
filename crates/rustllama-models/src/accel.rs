@@ -22977,10 +22977,17 @@ pub fn upload_bytes_to_sycl_device(bytes: &[u8]) -> Option<rustllama_tensor::Sto
 /// The free closure captures just the device index (managed memory is
 /// device-global, no stream to keep alive — simpler than the USM path).
 pub fn upload_bytes_to_cuda_managed(bytes: &[u8]) -> Option<rustllama_tensor::Storage> {
+    upload_bytes_to_cuda_managed_on(bytes, 0)
+}
+
+/// [`upload_bytes_to_cuda_managed`] onto a SPECIFIC device: `cudaSetDevice(device)`
+/// + `cudaMallocManaged` allocate in that device's context and the prefetch lands
+/// its pages there, so a multi-GPU MoE tier's promoted expert is device-resident on
+/// the card its layer is planned on (no fault-migration from device 0 during decode).
+pub fn upload_bytes_to_cuda_managed_on(bytes: &[u8], device: u32) -> Option<rustllama_tensor::Storage> {
     if !cuda_active() || bytes.is_empty() {
         return None;
     }
-    let device = 0u32; // single active CUDA device (mirrors the dispatch)
     let n = bytes.len();
     let raw = ck::malloc_managed(device, n)?;
     // Managed memory is host-accessible — a plain memcpy (the pages start
@@ -23023,9 +23030,23 @@ pub fn upload_bytes_to_cuda_managed(bytes: &[u8]) -> Option<rustllama_tensor::St
 /// memory; SYCL → USM (`Device(Sycl)`, DISTINCT from the preloaded-dense
 /// `SyclUsm` so the dispatch can honor it above the layer cutoff). `None` off
 /// GPU. (MLX unified joins when its managed producer lands — write-blind.)
+///
+/// Defaults to CUDA device 0 (the single-device path). For a multi-GPU box where
+/// the MoE tier must promote an expert onto the SAME device its layer is planned
+/// on, use [`upload_bytes_to_device_on`] with that layer's device index.
 pub fn upload_bytes_to_device(bytes: &[u8]) -> Option<rustllama_tensor::Storage> {
+    upload_bytes_to_device_on(bytes, 0)
+}
+
+/// Promote `bytes` onto a SPECIFIC CUDA device (managed memory + prefetch to it).
+/// The MoE heat tier calls this with the device its layer's plan assigns
+/// (`MultiGpuPlan::layer_device`), so a promoted expert settles on the card that
+/// will compute it instead of fault-migrating from device 0. `device` is ignored
+/// (defaults to the active SYCL device) when CUDA is not active — SYCL USM is a
+/// single shared context here, so per-device targeting only applies to CUDA.
+pub fn upload_bytes_to_device_on(bytes: &[u8], device: u32) -> Option<rustllama_tensor::Storage> {
     if cuda_active() {
-        return upload_bytes_to_cuda_managed(bytes);
+        return upload_bytes_to_cuda_managed_on(bytes, device);
     }
     upload_bytes_to_sycl_device(bytes)
 }
