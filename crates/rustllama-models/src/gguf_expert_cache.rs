@@ -92,12 +92,18 @@ impl GgufExpertCache {
             + up.as_ref().map_or(0, |u| Self::estimate_tensor_bytes(u))
             + Self::estimate_tensor_bytes(down);
         
-        // Check if we need to evict
+        // Check if we need to evict (do NOT hold current_cache_bytes across
+        // evict_lru — it re-locks that same Mutex, and std::sync::Mutex is not
+        // reentrant, so holding it here self-deadlocks the thread).
         {
-            let mut current = self.current_cache_bytes.lock().unwrap();
-            if *current + expert_bytes > self.max_cache_bytes {
+            let needs_evict = {
+                let current = self.current_cache_bytes.lock().unwrap();
+                *current + expert_bytes > self.max_cache_bytes
+            };
+            if needs_evict {
                 self.evict_lru(expert_bytes);
             }
+            let mut current = self.current_cache_bytes.lock().unwrap();
             *current += expert_bytes;
         }
         
