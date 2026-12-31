@@ -449,6 +449,11 @@ impl HeatTierState {
     pub fn layer_device(&self, li: usize) -> u32 {
         self.layer_devices.get(li).and_then(|&d| d).unwrap_or(0)
     }
+
+    /// Current token count (for diagnostics).
+    pub fn token_count(&self) -> u64 {
+        self.token_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
