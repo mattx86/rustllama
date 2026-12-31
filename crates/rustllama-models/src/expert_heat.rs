@@ -339,6 +339,109 @@ impl HeatTierPolicy {
     }
 }
 
+/// Per-model state for the heat-based expert tier. Holds one [`HeatTierPolicy`]
+/// per host-expert layer, plus the device storage for promoted experts and a
+/// token counter to decide when to run a round.
+pub struct HeatTierState {
+    /// One policy per host-expert layer (indexed by layer number).
+    policies: Vec<Option<HeatTierPolicy>>,
+    /// Device-resident storage for promoted experts: (layer, expert_idx) -> Storage.
+    /// When present, the dispatch uses this instead of the host tensor.
+    promoted: std::sync::Mutex<std::collections::HashMap<(usize, usize), rustllama_tensor::Storage>>,
+    /// Token counter: run a round every `round_interval` tokens.
+    token_count: std::sync::atomic::AtomicU64,
+    /// How often to run a swap round (in tokens). Strata uses 4.
+    round_interval: u64,
+    /// The CUDA device each host-expert layer's plan assigns (for multi-GPU promotion).
+    /// None = single GPU or no plan; defaults to device 0.
+    layer_devices: Vec<Option<u32>>,
+}
+
+impl HeatTierState {
+    /// Create a new heat tier state for `n_layers` layers, with policies initialized
+    /// for the host-expert layers. `slot_owner` describes the initial VRAM layout
+    /// per layer (-1 / usize::MAX = empty slot).
+    pub fn new(
+        n_layers: usize,
+        host_experts: &[bool],
+        cfg: HeatTierCfg,
+        round_interval: u64,
+        layer_devices: Vec<Option<u32>>,
+    ) -> Self {
+        let mut policies = vec![None; n_layers];
+        for (li, &is_host) in host_experts.iter().enumerate() {
+            if is_host {
+                // Initialize with empty slots (all experts start non-resident).
+                // The caller can pre-populate slot_owner if some experts are already promoted.
+                let n_keys = 256; // Qwen4 has 256 experts per layer
+                let pinned: Vec<usize> = vec![]; // No pinning initially
+                let slot_owner: Vec<usize> = vec![usize::MAX; 16]; // 16 slots per layer (tunable)
+                policies[li] = Some(HeatTierPolicy::init(n_keys, &pinned, &slot_owner, cfg.clone()));
+            }
+        }
+        Self {
+            policies,
+            promoted: std::sync::Mutex::new(std::collections::HashMap::new()),
+            token_count: std::sync::atomic::AtomicU64::new(0),
+            round_interval,
+            layer_devices,
+        }
+    }
+
+    /// Record that expert `e` in layer `li` was routed this token.
+    pub fn add_use(&self, li: usize, e: usize) {
+        if let Some(ref mut p) = self.policies[li] {
+            p.add_use(e, 1.0);
+        }
+    }
+
+    /// Check if we should run a round (every `round_interval` tokens).
+    pub fn should_round(&self) -> bool {
+        let count = self.token_count.load(std::sync::atomic::Ordering::Relaxed);
+        count % self.round_interval == 0 && count > 0
+    }
+
+    /// Increment the token counter.
+    pub fn tick(&self) {
+        self.token_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Run a swap round for all host-expert layers. Returns the planned swaps
+    /// so the caller can execute them (upload/demote) between tokens.
+    pub fn round(&self) -> Vec<(usize, HeatTierPolicy::Swap)> {
+        let mut out = Vec::new();
+        for (li, policy) in self.policies.iter_mut().enumerate() {
+            if let Some(ref mut p) = policy {
+                let swaps = p.round();
+                for swap in swaps {
+                    out.push((li, swap));
+                }
+            }
+        }
+        out
+    }
+
+    /// Get the device storage for a promoted expert, if any.
+    pub fn get_promoted(&self, li: usize, e: usize) -> Option<rustllama_tensor::Storage> {
+        self.promoted.lock().unwrap().get(&(li, e)).cloned()
+    }
+
+    /// Store device-resident storage for a promoted expert.
+    pub fn set_promoted(&self, li: usize, e: usize, storage: rustllama_tensor::Storage) {
+        self.promoted.lock().unwrap().insert((li, e), storage);
+    }
+
+    /// Remove the device storage for an expert (demotion).
+    pub fn remove_promoted(&self, li: usize, e: usize) {
+        self.promoted.lock().unwrap().remove(&(li, e));
+    }
+
+    /// Get the CUDA device for a layer's promotion target.
+    pub fn layer_device(&self, li: usize) -> u32 {
+        self.layer_devices.get(li).and_then(|&d| d).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

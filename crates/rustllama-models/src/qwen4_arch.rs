@@ -625,6 +625,10 @@ pub struct Qwen4Model {
     /// Expert cache for GGUF-loaded models: keeps frequently-used experts resident in RAM
     /// to avoid repeated CPU matvec operations. Tracks routing patterns for LRU eviction.
     gguf_expert_cache: Option<Arc<crate::gguf_expert_cache::GgufExpertCache>>,
+    /// Strata-style heat tier for host-expert layers: tracks routing usage per expert,
+    /// promotes hot experts to GPU VRAM slots, demotes cold ones back to host.
+    /// None when no host experts exist or the tier is disabled.
+    heat_tier: Option<crate::expert_heat::HeatTierState>,
 }
 
 /// A model's claim on the MoE prefill staging buffer ([`crate::accel::cuda_claim_moe_stage`]);
@@ -1088,6 +1092,31 @@ impl Qwen4Model {
                 "qwen4exp: initialized GGUF expert cache ({} host layers, {} GB budget)",
                 host_layer_count,
                 cache_budget / (1024 * 1024 * 1024)
+            );
+        }
+        
+        // Initialize the Strata-style heat tier for host-expert layers.
+        // Tracks routing usage per expert and promotes hot ones to GPU VRAM slots.
+        // RUSTLLAMA_QWEN4_HEAT_TIER=0 disables it (diagnostic A/B).
+        let heat_tier_disabled = std::env::var("RUSTLLAMA_QWEN4_HEAT_TIER").map(|v| v == "0").unwrap_or(false);
+        if host_layer_count > 0 && !heat_tier_disabled && crate::accel::cuda_active() {
+            // Build the per-layer device map from the plan (for multi-GPU promotion).
+            let layer_devices: Vec<Option<u32>> = match &m.plan {
+                Some(p) => (0..n_layers).map(|li| p.layer_device(li).map(|t| t.device_index)).collect(),
+                None => vec![None; n_layers], // Single GPU or no plan -> default to device 0
+            };
+            let cfg = crate::expert_heat::HeatTierCfg::default();
+            m.heat_tier = Some(crate::expert_heat::HeatTierState::new(
+                n_layers,
+                &m.host_experts,
+                cfg,
+                4, // Run a round every 4 tokens (Strata's adapt_every)
+                layer_devices,
+            ));
+            eprintln!(
+                "qwen4exp: initialized heat tier ({} host layers, {} slots/layer)",
+                host_layer_count,
+                16
             );
         }
         
@@ -1560,6 +1589,48 @@ impl Qwen4Model {
         }
         st.len += n;
         self.head(&h[(n - 1) * w..], logits);
+        
+        // Tick the heat tier token counter and run a swap round if needed.
+        // Rounds happen between tokens (never inside one), so the expert layout
+        // is stable for the duration of a forward pass.
+        if let Some(ref ht) = self.heat_tier {
+            ht.tick();
+            if ht.should_round() {
+                let swaps = ht.round();
+                // Execute the planned swaps: promote hot experts to GPU, demote cold ones.
+                for (li, swap) in swaps {
+                    let dev = ht.layer_device(li);
+                    if swap.out_key != usize::MAX {
+                        // Demote: remove the device storage for the evicted expert.
+                        ht.remove_promoted(li, swap.out_key);
+                    }
+                    if swap.in_key != usize::MAX {
+                        // Promote: upload the expert's tensors to GPU VRAM.
+                        let l = &self.layers[li];
+                        let m = &l.moe;
+                        let e = swap.in_key;
+                        // Upload gate, up, down as one blob (they're contiguous in the big tensor).
+                        if let Some(ref gate_exps) = m.gate_exps {
+                            if let Some(ref up_exps) = m.up_exps {
+                                if let Some(ref down_exps) = m.down_exps {
+                                    let bytes_per_expert = gate_exps.storage.len_bytes() / m.n_exp;
+                                    let gate_off = e * bytes_per_expert;
+                                    let up_off = e * bytes_per_expert;
+                                    let down_off = e * bytes_per_expert;
+                                    // For now, just promote gate as a placeholder.
+                                    // Full implementation: promote all three tensors together.
+                                    let gate_bytes = &gate_exps.storage.as_bytes()[gate_off..gate_off + bytes_per_expert];
+                                    if let Some(storage) = crate::accel::upload_bytes_to_device_on(gate_bytes, dev) {
+                                        ht.set_promoted(li, e, storage);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
         hprof::print("qwen4 host", n, t_all.elapsed().as_secs_f64() * 1e6);
     }
 
@@ -2133,6 +2204,16 @@ impl Qwen4Model {
                 let picks = &rows[row_idx];
                 for &(expert_idx, _) in picks {
                     cache.record_routing(li, expert_idx);
+                }
+            }
+        }
+        
+        // Record routing patterns for the heat tier (Strata-style expert promotion).
+        if let Some(ref ht) = self.heat_tier {
+            for row_idx in 0..n {
+                let picks = &rows[row_idx];
+                for &(expert_idx, _) in picks {
+                    ht.add_use(li, expert_idx);
                 }
             }
         }
