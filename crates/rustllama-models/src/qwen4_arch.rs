@@ -1455,6 +1455,7 @@ impl Qwen4Model {
             self.layers.len(),
             std::env::var("RUSTLLAMA_QWEN4_FORCE_HOST").map_or(false, |v| v == "1")
         );
+        eprintln!("[QWEN4-FWD] checking ids.is_empty() len={}", ids.len());
         if ids.is_empty() {
             return;
         }
