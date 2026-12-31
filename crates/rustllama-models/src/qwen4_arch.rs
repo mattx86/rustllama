@@ -1119,6 +1119,7 @@ impl Qwen4Model {
                 host_layer_count,
                 16
             );
+            eprintln!("qwen4exp: heat_tier is now Some({:p})", &m.heat_tier);
         }
         
         let host_layers = m.host_experts.iter().filter(|&&h| h).count();
