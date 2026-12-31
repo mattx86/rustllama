@@ -1596,8 +1596,20 @@ impl Qwen4Model {
         // is stable for the duration of a forward pass.
         if let Some(ref ht) = self.heat_tier {
             ht.tick();
+            
+            // Diagnostic: log when we check for rounds.
+            if n == 1 && std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                eprintln!("qwen4exp: heat tier tick, token_count={}, should_round={}", 
+                          ht.token_count(), ht.should_round());
+            }
+            
             if ht.should_round() {
                 let swaps = ht.round();
+                
+                // Diagnostic: log the swap decisions.
+                if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                    eprintln!("qwen4exp: heat tier round produced {} swaps", swaps.len());
+                }
                 // Execute the planned swaps: promote hot experts to GPU, demote cold ones.
                 for (li, swap) in swaps {
                     let dev = ht.layer_device(li);
