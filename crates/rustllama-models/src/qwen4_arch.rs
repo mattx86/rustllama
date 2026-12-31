@@ -2178,6 +2178,14 @@ impl Qwen4Model {
                 // Fetch cached tensors (or cache them on first access).
                 // Build a map of expert_idx -> (gate, up, down) for this layer.
                 let mut expert_tensors: HashMap<usize, (Tensor, Option<Tensor>, Tensor)> = HashMap::new();
+                eprintln!(
+                    "[QWEN4-MOE] layer={} rows.len()={} m.gate.len()={} m.up.len()={} m.down.len()={}",
+                    li,
+                    rows.len(),
+                    m.gate.len(),
+                    m.up.len(),
+                    m.down.len()
+                );
                 for (expert_idx, picks) in rows.iter().enumerate() {
                     if !picks.is_empty() && !expert_tensors.contains_key(&expert_idx) {
                         let (gate, up, down) = gguf_cache.get_or_cache(
