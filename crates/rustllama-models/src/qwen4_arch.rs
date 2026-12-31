@@ -1458,7 +1458,9 @@ impl Qwen4Model {
         if ids.is_empty() {
             return;
         }
+        eprintln!("[QWEN4-FWD] past empty check, getting prev n_gpu_layers");
         let prev = crate::accel::n_gpu_layers();
+        eprintln!("[QWEN4-FWD] got prev={}, computing force_host", prev);
 
         // Try device decode for single tokens (the common case during generation).
         // The device prefill now handles n=1 directly (min_rows defaults to 1).
