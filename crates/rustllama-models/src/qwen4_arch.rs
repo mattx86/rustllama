@@ -1502,6 +1502,138 @@ impl Qwen4Model {
                 self.run_rows(chunk, st, last.then_some(&mut *logits));
             }
         }
+        
+        // Tick the heat tier after all chunks are processed (once per forward_tokens call).
+        // This ensures the heat tier advances regardless of which path ran.
+        if let Some(ref ht) = self.heat_tier {
+            eprintln!("qwen4exp: heat tier tick in forward_tokens, n_ids={}", ids.len());
+            ht.tick();
+            
+            if ids.len() == 1 && std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                eprintln!(
+                    "qwen4exp: heat tier tick, token_count={}, should_round={}",
+                    ht.token_count(),
+                    ht.should_round()
+                );
+            }
+            
+            if ht.should_round() {
+                let swaps = ht.round();
+                
+                if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                    eprintln!("qwen4exp: heat tier round produced {} swaps", swaps.len());
+                }
+                
+                // Execute the planned swaps: promote hot experts to GPU, demote cold ones.
+                for (li, swap) in swaps {
+                    let dev = ht.layer_device(li);
+                    if swap.out_key != usize::MAX {
+                        // Demote: remove the device storage for the evicted expert.
+                        ht.remove_promoted(li, swap.out_key);
+                    }
+                    if swap.in_key != usize::MAX {
+                        // Promote: upload the hot expert's tensors to device.
+                        let l = &self.layers[li];
+                        let m = &l.moe;
+                        
+                        // Get the big packed tensors for this layer.
+                        if let (Some(gate_exps), Some(up_exps), Some(down_exps)) = 
+                            (&m.gate_exps, &m.up_exps, &m.down_exps) 
+                        {
+                            let bytes_per_expert = gate_exps.storage.len_bytes() / m.n_exp;
+                            let e = swap.in_key;
+                            let gate_off = e * bytes_per_expert;
+                            let up_off = e * bytes_per_expert;
+                            let down_off = e * bytes_per_expert;
+                            
+                            // Upload each tensor's bytes to device.
+                            let gate_bytes = &gate_exps.storage.as_bytes()
+                                [gate_off..gate_off + bytes_per_expert];
+                            let up_bytes = &up_exps.storage.as_bytes()
+                                [up_off..up_off + bytes_per_expert];
+                            let down_bytes = &down_exps.storage.as_bytes()
+                                [down_off..down_off + bytes_per_expert];
+                            
+                            if let Some(gate_storage) =
+                                crate::accel::upload_bytes_to_device_on(gate_bytes, dev)
+                            {
+                                if let Some(up_storage) =
+                                    crate::accel::upload_bytes_to_device_on(up_bytes, dev)
+                                {
+                                    if let Some(down_storage) =
+                                        crate::accel::upload_bytes_to_device_on(
+                                            down_bytes, dev,
+                                        )
+                                    {
+                                        // Construct Tensors with device storage, same shape/dtype as host views.
+                                        // gate/up are [d_ff, d], down is [d, d_ff].
+                                        let d_ff = m.d_ff;
+                                        let d_model = self.d;
+                                        
+                                        let gate_tensor = rustllama_tensor::Tensor {
+                                            device: rustllama_tensor::Device::Sycl(dev),
+                                            dtype: gate_exps.dtype,
+                                            shape: vec![d_ff as u64, d_model as u64],
+                                            strides: contiguous_strides(&[
+                                                d_ff as u64,
+                                                d_model as u64,
+                                            ]),
+                                            storage: gate_storage,
+                                            name: format!(
+                                                "blk.{}.ffn_gate_exps.weight[{}]",
+                                                li, e
+                                            ),
+                                            dim_order: rustllama_tensor::DimOrder::GgmlNe,
+                                        };
+                                        
+                                        let up_tensor = rustllama_tensor::Tensor {
+                                            device: rustllama_tensor::Device::Sycl(dev),
+                                            dtype: up_exps.dtype,
+                                            shape: vec![d_ff as u64, d_model as u64],
+                                            strides: contiguous_strides(&[
+                                                d_ff as u64,
+                                                d_model as u64,
+                                            ]),
+                                            storage: up_storage,
+                                            name: format!(
+                                                "blk.{}.ffn_up_exps.weight[{}]",
+                                                li, e
+                                            ),
+                                            dim_order: rustllama_tensor::DimOrder::GgmlNe,
+                                        };
+                                        
+                                        let down_tensor = rustllama_tensor::Tensor {
+                                            device: rustllama_tensor::Device::Sycl(dev),
+                                            dtype: down_exps.dtype,
+                                            shape: vec![d_model as u64, d_ff as u64],
+                                            strides: contiguous_strides(&[
+                                                d_model as u64,
+                                                d_ff as u64,
+                                            ]),
+                                            storage: down_storage,
+                                            name: format!(
+                                                "blk.{}.ffn_down_exps.weight[{}]",
+                                                li, e
+                                            ),
+                                            dim_order: rustllama_tensor::DimOrder::GgmlNe,
+                                        };
+                                        
+                                        ht.set_promoted(
+                                            li,
+                                            e,
+                                            gate_tensor,
+                                            Some(up_tensor),
+                                            down_tensor,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
         crate::accel::set_n_gpu_layers(prev);
     }
     
