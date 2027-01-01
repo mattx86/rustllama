@@ -1528,6 +1528,14 @@ impl Qwen4Model {
                 // Execute the planned swaps: promote hot experts to GPU, demote cold ones.
                 for (li, swap) in swaps {
                     let dev = ht.layer_device(li);
+                    
+                    if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                        eprintln!(
+                            "qwen4exp: processing swap layer={} in_key={} out_key={}",
+                            li, swap.in_key, swap.out_key
+                        );
+                    }
+                    
                     if swap.out_key != usize::MAX {
                         // Demote: remove the device storage for the evicted expert.
                         ht.remove_promoted(li, swap.out_key);
