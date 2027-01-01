@@ -1480,6 +1480,7 @@ impl Qwen4Model {
 
     /// Run `ids` after everything `st` has seen; the last token's logits into `logits`.
     pub fn forward_tokens(&self, ids: &[i32], st: &mut Qwen4State, logits: &mut [f32]) {
+        eprintln!("qwen4exp: forward_tokens ENTERED n={}", ids.len());
         if ids.is_empty() {
             return;
         }

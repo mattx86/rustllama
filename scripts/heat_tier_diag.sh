@@ -12,8 +12,9 @@ cd ~/rustllama-src
 
 export RUSTLLAMA_QWEN4_HEAT_DEBUG=1
 
-echo "Running bench with debug..."
-timeout 120 ./target/release/rustllama model bench \
+echo "Running bench with debug (skip autotune)..."
+export RUSTLLAMA_TUNE_CHILD=1
+timeout 180 ./target/release/rustllama model bench \
   --model "$MODEL" \
   --ctx-size 640 \
   --repeats 1 \
