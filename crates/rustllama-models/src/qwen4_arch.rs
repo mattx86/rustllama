@@ -1554,6 +1554,13 @@ impl Qwen4Model {
                             let down_bytes = &down_exps.storage.as_bytes()
                                 [down_off..down_off + bytes_per_expert];
                             
+                            if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                                eprintln!(
+                                    "qwen4exp: attempting promotion layer={} expert={} gate_bytes={} up_bytes={} down_bytes={}",
+                                    li, e, gate_bytes.len(), up_bytes.len(), down_bytes.len()
+                                );
+                            }
+                            
                             if let Some(gate_storage) =
                                 crate::accel::upload_bytes_to_device_on(gate_bytes, dev)
                             {
