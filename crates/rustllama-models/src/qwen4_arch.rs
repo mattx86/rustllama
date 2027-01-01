@@ -2453,6 +2453,13 @@ impl Qwen4Model {
                             if let Some((gate, up, down)) = ht.get_promoted(li, expert_idx) {
                                 // Clone the device tensors into our local map.
                                 expert_tensors.insert(expert_idx, (gate, up, down));
+                                // Diagnostic: log when a promoted tensor is used.
+                                if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                                    eprintln!(
+                                        "qwen4exp: using promoted tensor for layer={} expert={}",
+                                        li, expert_idx
+                                    );
+                                }
                             }
                         }
                     }

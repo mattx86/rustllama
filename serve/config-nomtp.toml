@@ -1,0 +1,5 @@
+[model]
+path = "/home/mcs/serve/models/ggml-org__Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+
+[inference]
+ctx_size = 4096
