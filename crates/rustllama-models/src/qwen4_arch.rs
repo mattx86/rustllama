@@ -856,9 +856,9 @@ impl Qwen4Model {
             let (gate_views, up_views, down_views, expert_cache) = if d_ff == 0 {
                 if let Some(strata_path) = strata_path {
                     // Create expert cache for on-demand decoding from .strata.
-                    // Budget: ~18 GB for Q8_0 cached experts (fits in 30 GB RAM with overhead).
-                    // Each expert is ~6 MB (gate+up+down as Q8_0), so ~3,000 experts cached.
-                    let cache_budget = 18 * 1024 * 1024 * 1024; // 18 GB
+                    // Budget: ~4 GB for Q8_0 cached experts (fits comfortably in RAM with overhead).
+                    // Each expert is ~6 MB (gate+up+down as Q8_0), so ~650 experts cached.
+                    let cache_budget = 4 * 1024 * 1024 * 1024; // 4 GB
                     
                     let mut cache = crate::expert_cache::ExpertCache::open(
                         strata_path.to_str().ok_or_else(|| bad("invalid .strata path".to_string()))?,
@@ -873,32 +873,11 @@ impl Qwen4Model {
                         n_layers * n_exp,
                         cache_budget / (1024 * 1024 * 1024)
                     );
-                    
-                    // Preload a subset of experts to avoid cold-start latency during generation.
-                    // Strategy: preload the first 8 experts from each layer (320 total).
-                    // This covers common routing patterns without excessive startup time.
-                    let preload_count = std::cmp::min(8, n_exp);
-                    eprintln!(
-                        "qwen4exp: preloading {} experts per layer ({} total) in parallel...",
-                        preload_count,
-                        n_layers * preload_count
-                    );
-                    
-                    // Build the list of (layer, expert_idx) pairs to preload
-                    let preload_indices: Vec<(usize, usize)> = (0..n_layers)
-                        .flat_map(|layer| (0..preload_count).map(move |expert_idx| (layer, expert_idx)))
-                        .collect();
-                    
-                    // Preload all experts in parallel using rayon
-                    let start = std::time::Instant::now();
-                    cache.preload_parallel(&preload_indices)
-                        .map_err(|e| bad(format!("qwen4exp: preload failed: {}", e)))?;
-                    eprintln!(
-                        "qwen4exp: preloaded {} experts in {:.2}s",
-                        preload_indices.len(),
-                        start.elapsed().as_secs_f64()
-                    );
-                    
+
+                    // Lazy loading only — no preloading. Experts are decoded on-demand
+                    // when first routed, avoiding upfront memory allocation that could OOM.
+                    // The LRU eviction will keep the cache within budget during inference.
+
                     // Return empty views + the cache.
                     // The MoE forward pass will use cache.get_expert() when cache is present.
                     (Vec::new(), Vec::new(), Vec::new(), Some(Arc::new(cache)))
@@ -1117,7 +1096,7 @@ impl Qwen4Model {
             eprintln!(
                 "qwen4exp: initialized heat tier ({} host layers, {} slots/layer)",
                 host_layer_count,
-                16
+                100
             );
             eprintln!("qwen4exp: heat_tier is now Some({:p})", &m.heat_tier);
         }
@@ -1785,6 +1764,13 @@ impl Qwen4Model {
                                     let gate_bytes = &gate_exps.storage.as_bytes()[gate_off..gate_off + bytes_per_expert];
                                     let up_bytes = &up_exps.storage.as_bytes()[up_off..up_off + bytes_per_expert];
                                     let down_bytes = &down_exps.storage.as_bytes()[down_off..down_off + bytes_per_expert];
+                                    
+                                    if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                                        eprintln!(
+                                            "qwen4exp: run_rows promoting layer={} expert={} gate_bytes={}",
+                                            li, e, gate_bytes.len()
+                                        );
+                                    }
                                     
                                     if let Some(gate_storage) = crate::accel::upload_bytes_to_device_on(gate_bytes, dev) {
                                         if let Some(up_storage) = crate::accel::upload_bytes_to_device_on(up_bytes, dev) {
@@ -2466,6 +2452,12 @@ impl Qwen4Model {
                 if let Some(ref ht) = self.heat_tier {
                     for (expert_idx, picks) in rows.iter().enumerate() {
                         if !picks.is_empty() && !expert_tensors.contains_key(&expert_idx) {
+                            if std::env::var("RUSTLLAMA_QWEN4_HEAT_DEBUG").is_ok() {
+                                eprintln!(
+                                    "qwen4exp: moe() checking heat tier for layer={} expert={}",
+                                    li, expert_idx
+                                );
+                            }
                             if let Some((gate, up, down)) = ht.get_promoted(li, expert_idx) {
                                 // Clone the device tensors into our local map.
                                 expert_tensors.insert(expert_idx, (gate, up, down));
